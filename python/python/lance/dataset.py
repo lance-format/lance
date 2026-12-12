@@ -4252,7 +4252,20 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["progress_callback"] = progress_callback
         if format_version is not None:
             kwargs["format_version"] = format_version
-        self._ds.create_index([column], index_type, name, replace, train, None, kwargs)
+        # A fragment build here returns no metadata: its callers merge the
+        # files with merge_index_metadata and commit an Index that names no
+        # index details or version, so an INVERTED segment is built at a
+        # version such a commit can describe.
+        self._ds.create_index(
+            [column],
+            index_type,
+            name,
+            replace,
+            train,
+            None,
+            kwargs,
+            legacy_fragment_commit=fragment_ids is not None,
+        )
 
     def _create_index_impl(
         self,

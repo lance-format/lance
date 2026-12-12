@@ -500,6 +500,32 @@ impl ScalarIndex for JsonIndex {
     }
 }
 
+/// Start the training request of a JSON index's target.
+///
+/// A JSON segment's own version gates nothing about its target's ASCII
+/// folding algorithm: a build that predates the preserving algorithm reads a
+/// JSON segment it understands and loads the NGram target inside it without
+/// refusing a target version it does not support, so it would fold query text
+/// the historical way. A JSON-wrapped NGram target is therefore trained as if
+/// it extended segments written before
+/// [`crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION`], and keeps the
+/// historical algorithm.
+fn new_target_training_request(
+    target_plugin: &dyn ScalarIndexPlugin,
+    target_trainer: &dyn BasicTrainer,
+    params: &JsonIndexParameters,
+    target_field: &Field,
+) -> Result<Box<dyn TrainingRequest>> {
+    let mut request = target_trainer.new_training_request(
+        params.target_index_parameters.as_deref().unwrap_or("{}"),
+        target_field,
+    )?;
+    if target_plugin.name().eq_ignore_ascii_case("ngram") {
+        request.set_compatible_index_version(crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION);
+    }
+    Ok(request)
+}
+
 /// Parameters for a [`JsonIndex`]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JsonIndexParameters {
@@ -1583,8 +1609,10 @@ impl BasicTrainer for JsonIndexPlugin {
                 format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", params.target_index_type).into(),
             )
         })?;
-        let target_request = target_trainer.new_training_request(
-            params.target_index_parameters.as_deref().unwrap_or("{}"),
+        let target_request = new_target_training_request(
+            target_plugin,
+            target_trainer,
+            &params,
             &Field::new("", target_type, true),
         )?;
 
@@ -1661,12 +1689,10 @@ impl BasicTrainer for JsonIndexPlugin {
                 format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", request.parameters.target_index_type).into(),
             )
         })?;
-        let target_request = target_trainer.new_training_request(
-            request
-                .parameters
-                .target_index_parameters
-                .as_deref()
-                .unwrap_or("{}"),
+        let target_request = new_target_training_request(
+            target_plugin,
+            target_trainer,
+            &request.parameters,
             &Field::new("", target_type, true),
         )?;
 

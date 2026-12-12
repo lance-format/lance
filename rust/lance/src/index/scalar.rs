@@ -599,6 +599,12 @@ impl BuiltScalarIndex {
 }
 
 /// Build a Scalar Index (returns details to store in the manifest)
+///
+/// `compatible_index_version` is the format version of the existing segments
+/// the new one extends or replaces, if any; the plugin keeps what that
+/// version selects (see
+/// [`lance_index::scalar::registry::TrainingRequest::set_compatible_index_version`]).
+/// `None` builds a new index.
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all)]
 pub(super) async fn build_scalar_index(
@@ -610,6 +616,7 @@ pub(super) async fn build_scalar_index(
     fragment_ids: Option<Vec<u32>>,
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
+    compatible_index_version: Option<u32>,
 ) -> Result<BuiltScalarIndex> {
     let inverted_params = (params.index_type.eq_ignore_ascii_case("inverted")
         || params.index_type.eq_ignore_ascii_case("fts"))
@@ -668,6 +675,9 @@ pub(super) async fn build_scalar_index(
     // at, which in turn names its document identity column -- the relabeling
     // below covers the types whose version is a single fixed constant.
     training_request.set_stable_row_ids(dataset.manifest.uses_stable_row_ids());
+    if let Some(index_version) = compatible_index_version {
+        training_request.set_compatible_index_version(index_version);
+    }
 
     // A zone map trained from the table reuses the write seeds its fragments
     // already carry and scans only the fragments without one. A caller that
@@ -782,7 +792,16 @@ pub(super) async fn build_scalar_index(
     // Only a stable-row-id dataset -- where the two domains genuinely
     // diverge -- needs the address-domain version these plugins actually
     // trained.
-    if !dataset.manifest.uses_stable_row_ids() {
+    //
+    // An NGram segment that folds with the preserving algorithm keeps its
+    // version: the version is what selects the algorithm, and it gates the
+    // segment from older readers.
+    let ngram_gates_policy = params
+        .index_type
+        .eq_ignore_ascii_case(BuiltinIndexType::NGram.as_str())
+        && created_index.index_version
+            >= lance_index::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION;
+    if !dataset.manifest.uses_stable_row_ids() && !ngram_gates_policy {
         if let Some(version) = row_id_domain_version(&params.index_type) {
             created_index.index_version = version;
         } else if params.index_type.eq_ignore_ascii_case("json") {
@@ -1653,6 +1672,9 @@ pub async fn initialize_scalar_index(
         .open_scalar_index(column_name, &source_index.uuid, &NoOpMetricsCollector)
         .await?;
 
+    // The copy is built at a version compatible with the source's, so it
+    // keeps what that version selects (an FTS or NGram index's ASCII folding
+    // algorithm), which the derived params do not carry.
     let params = source_scalar_index.derive_index_params()?;
     let index_type = source_scalar_index.index_type();
 
@@ -1682,16 +1704,14 @@ pub async fn initialize_scalar_index(
         )
         .name(source_index.name.clone())
         .copy_of_existing()
+        .compatible_index_version(source_index.index_version as u32)
         .await?;
     } else {
         target_dataset
-            .create_index(
-                &[column_name],
-                index_type,
-                Some(source_index.name.clone()),
-                &params,
-                false,
-            )
+            .create_index_builder(&[column_name], index_type, &params)
+            .name(source_index.name.clone())
+            .replace(false)
+            .compatible_index_version(source_index.index_version as u32)
             .await?;
     }
 

@@ -25,7 +25,8 @@
 //! everything"). Concretely:
 //!
 //! * Every trigram requirement is produced by [`trigrams_of_string`], which runs
-//!   the *same* tokenizer the index was built with, so a string shorter than a
+//!   the *same* tokenizer the index was built with, with the ASCII folding
+//!   algorithm the segment's version selects, so a string shorter than a
 //!   trigram (or with no alphanumeric run) contributes no requirement.
 //! * A character class (which is also how a case-insensitive letter arrives) is
 //!   enumerated only when it is small and the index spells every member as one
@@ -39,6 +40,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use regex_syntax::hir::{Class, Hir, HirKind};
 use roaring::RoaringTreemap;
+
+use lance_tokenizer::AsciiFoldingPolicy;
 
 use super::{NGRAM_N, NGRAM_TOKENIZER, ngram_to_token, token_to_ngram, tokenize_visitor};
 
@@ -170,14 +173,14 @@ impl RegexInfo {
     }
 
     /// A fixed literal string.
-    fn literal(s: &str) -> Self {
+    fn literal(s: &str, policy: AsciiFoldingPolicy) -> Self {
         let set = BTreeSet::from([s.to_string()]);
         Self {
             emptyable: s.is_empty(),
             exact: Some(set.clone()),
             prefix: set.clone(),
             suffix: set,
-            match_q: trigrams_of_string(s),
+            match_q: trigrams_of_string(s, policy),
         }
     }
 
@@ -206,13 +209,13 @@ impl RegexInfo {
     /// Enforce the size/length bounds, folding any information about to be
     /// discarded into `match_q` first so that precision loss never drops a
     /// necessary trigram. Idempotent.
-    fn bound(&mut self) {
+    fn bound(&mut self, policy: AsciiFoldingPolicy) {
         let oversized_exact = self.exact.as_ref().is_some_and(|exact| {
             exact.len() > MAX_SET_SIZE || exact.iter().any(|s| s.chars().count() > MAX_STRING_LEN)
         });
         if oversized_exact {
             let exact = self.exact.take().expect("checked above");
-            self.fold_into_match(&exact);
+            self.fold_into_match(&exact, policy);
         }
 
         self.prefix = self
@@ -222,7 +225,7 @@ impl RegexInfo {
             .collect();
         if self.prefix.len() > MAX_SET_SIZE {
             let prefix = std::mem::take(&mut self.prefix);
-            self.fold_into_match(&prefix);
+            self.fold_into_match(&prefix, policy);
         }
 
         self.suffix = self
@@ -232,14 +235,14 @@ impl RegexInfo {
             .collect();
         if self.suffix.len() > MAX_SET_SIZE {
             let suffix = std::mem::take(&mut self.suffix);
-            self.fold_into_match(&suffix);
+            self.fold_into_match(&suffix, policy);
         }
     }
 
     /// AND the trigrams of `set` (a complete set of possible affixes/strings)
     /// into `match_q`. Sound because the set is exhaustive for its role.
-    fn fold_into_match(&mut self, set: &BTreeSet<String>) {
-        let folded = trigrams_of_set(set.iter());
+    fn fold_into_match(&mut self, set: &BTreeSet<String>, policy: AsciiFoldingPolicy) {
+        let folded = trigrams_of_set(set.iter(), policy);
         let current = std::mem::replace(&mut self.match_q, TrigramQuery::All);
         self.match_q = TrigramQuery::and(vec![current, folded]);
     }
@@ -249,9 +252,9 @@ impl RegexInfo {
 /// tokens are normalized (lowercase, ASCII-folded, alphanumeric-bounded)
 /// exactly as they were stored. Returns `All` if `s` yields no trigram (too
 /// short, or no run of three alphanumeric characters).
-fn trigrams_of_string(s: &str) -> TrigramQuery {
+fn trigrams_of_string(s: &str, policy: AsciiFoldingPolicy) -> TrigramQuery {
     let mut tokens = Vec::new();
-    tokenize_visitor(&NGRAM_TOKENIZER, s, |ngram| {
+    tokenize_visitor(&NGRAM_TOKENIZER, policy, s, |ngram| {
         tokens.push(TrigramQuery::Trigram(ngram_to_token(ngram, NGRAM_N)));
     });
     TrigramQuery::and(tokens)
@@ -260,8 +263,14 @@ fn trigrams_of_string(s: &str) -> TrigramQuery {
 /// OR together the trigram conditions of each string in `set`. An empty set
 /// means "unknown" and yields `All` (no constraint); if any member yields `All`
 /// the whole OR is `All`.
-fn trigrams_of_set<'a>(set: impl IntoIterator<Item = &'a String>) -> TrigramQuery {
-    let queries: Vec<_> = set.into_iter().map(|s| trigrams_of_string(s)).collect();
+fn trigrams_of_set<'a>(
+    set: impl IntoIterator<Item = &'a String>,
+    policy: AsciiFoldingPolicy,
+) -> TrigramQuery {
+    let queries: Vec<_> = set
+        .into_iter()
+        .map(|s| trigrams_of_string(s, policy))
+        .collect();
     if queries.is_empty() {
         return TrigramQuery::All;
     }
@@ -313,9 +322,9 @@ fn singleton_char(class: &Class) -> Option<char> {
 /// The character the index stores for `c`, or `None` unless that is one lowercase
 /// letter or digit, the only spellings the tokenizer leaves alone when the class
 /// is tokenized again. Rejects separators, `ß` (stored `ss`) and `ℝ` (stored `R`).
-fn indexed_char(c: char) -> Option<char> {
+fn indexed_char(c: char, policy: AsciiFoldingPolicy) -> Option<char> {
     let mut tokens = Vec::new();
-    tokenize_visitor(&NGRAM_TOKENIZER, &format!("ab{c}cd"), |token| {
+    tokenize_visitor(&NGRAM_TOKENIZER, policy, &format!("ab{c}cd"), |token| {
         tokens.push(token.clone())
     });
     // One alphanumeric character in the middle yields exactly `ab?`, `b?c`, `?cd`.
@@ -330,7 +339,7 @@ fn indexed_char(c: char) -> Option<char> {
 
 /// The index's spelling of every character `class` matches, or `None` when the
 /// class is empty, too large, or [`indexed_char`] rejects a member.
-fn class_chars(class: &Class) -> Option<BTreeSet<String>> {
+fn class_chars(class: &Class, policy: AsciiFoldingPolicy) -> Option<BTreeSet<String>> {
     let ranges: Vec<(char, char)> = match class {
         Class::Unicode(u) => u.ranges().iter().map(|r| (r.start(), r.end())).collect(),
         Class::Bytes(b) if b.is_ascii() => b
@@ -350,23 +359,23 @@ fn class_chars(class: &Class) -> Option<BTreeSet<String>> {
     ranges
         .into_iter()
         .flat_map(|(start, end)| start..=end)
-        .map(|c| indexed_char(c).map(String::from))
+        .map(|c| indexed_char(c, policy).map(String::from))
         .collect()
 }
 
 /// Compute the [`RegexInfo`] for `hir` bottom-up.
-fn analyze(hir: &Hir) -> RegexInfo {
+fn analyze(hir: &Hir, policy: AsciiFoldingPolicy) -> RegexInfo {
     let mut info = match hir.kind() {
         // Zero-width: the empty match. Anchors (^, $, \b) carry no trigram.
         HirKind::Empty | HirKind::Look(_) => RegexInfo::empty_string(),
         HirKind::Literal(lit) => match std::str::from_utf8(&lit.0) {
-            Ok(s) => RegexInfo::literal(s),
+            Ok(s) => RegexInfo::literal(s, policy),
             // A literal that is not valid UTF-8 cannot be reasoned about here.
             Err(_) => RegexInfo::any_char(),
         },
         HirKind::Class(class) => match singleton_char(class) {
-            Some(ch) => RegexInfo::literal(ch.encode_utf8(&mut [0u8; 4])),
-            None => class_chars(class).map_or_else(RegexInfo::any_char, RegexInfo::one_of),
+            Some(ch) => RegexInfo::literal(ch.encode_utf8(&mut [0u8; 4]), policy),
+            None => class_chars(class, policy).map_or_else(RegexInfo::any_char, RegexInfo::one_of),
         },
         HirKind::Repetition(rep) if rep.min == 0 => RegexInfo {
             emptyable: true,
@@ -378,29 +387,29 @@ fn analyze(hir: &Hir) -> RegexInfo {
         HirKind::Repetition(rep) => {
             // Every match starts and ends with the required copies, so unroll
             // those; only an exact count leaves the matched set finite.
-            let inner = analyze(&rep.sub);
+            let inner = analyze(&rep.sub, policy);
             let copies = rep.min.min(MAX_UNROLL);
             let mut info = inner.clone();
             for _ in 1..copies {
-                info = concat_info(info, inner.clone());
+                info = concat_info(info, inner.clone(), policy);
             }
             if rep.max != Some(copies) {
                 info.exact = None;
             }
             info
         }
-        HirKind::Capture(cap) => analyze(&cap.sub),
-        HirKind::Concat(subs) => analyze_concat(subs),
-        HirKind::Alternation(subs) => analyze_alternation(subs),
+        HirKind::Capture(cap) => analyze(&cap.sub, policy),
+        HirKind::Concat(subs) => analyze_concat(subs, policy),
+        HirKind::Alternation(subs) => analyze_alternation(subs, policy),
     };
-    info.bound();
+    info.bound(policy);
     info
 }
 
-fn analyze_concat(subs: &[Hir]) -> RegexInfo {
+fn analyze_concat(subs: &[Hir], policy: AsciiFoldingPolicy) -> RegexInfo {
     let mut acc = RegexInfo::empty_string();
     for sub in subs {
-        acc = concat_info(acc, analyze(sub));
+        acc = concat_info(acc, analyze(sub, policy), policy);
     }
     acc
 }
@@ -408,14 +417,14 @@ fn analyze_concat(subs: &[Hir]) -> RegexInfo {
 /// Combine two adjacent sub-expressions. This is the subtle part: it recovers
 /// trigrams that straddle the junction via the cross product of `acc.suffix` and
 /// `next.prefix`.
-fn concat_info(acc: RegexInfo, next: RegexInfo) -> RegexInfo {
+fn concat_info(acc: RegexInfo, next: RegexInfo, policy: AsciiFoldingPolicy) -> RegexInfo {
     let emptyable = acc.emptyable && next.emptyable;
 
     // Trigrams spanning the junction (computed from the pre-merge affixes).
     let boundary = if acc.suffix.is_empty() || next.prefix.is_empty() {
         TrigramQuery::All
     } else {
-        trigrams_of_set(cross_concat(&acc.suffix, &next.prefix).iter())
+        trigrams_of_set(cross_concat(&acc.suffix, &next.prefix).iter(), policy)
     };
 
     // exact = acc.exact x next.exact, only while both are finite and small.
@@ -450,12 +459,12 @@ fn concat_info(acc: RegexInfo, next: RegexInfo) -> RegexInfo {
         suffix,
         match_q,
     };
-    info.bound();
+    info.bound(policy);
     info
 }
 
-fn analyze_alternation(subs: &[Hir]) -> RegexInfo {
-    let infos: Vec<RegexInfo> = subs.iter().map(analyze).collect();
+fn analyze_alternation(subs: &[Hir], policy: AsciiFoldingPolicy) -> RegexInfo {
+    let infos: Vec<RegexInfo> = subs.iter().map(|sub| analyze(sub, policy)).collect();
 
     let emptyable = infos.iter().any(|i| i.emptyable);
 
@@ -504,12 +513,16 @@ fn analyze_alternation(subs: &[Hir]) -> RegexInfo {
 /// Returns [`TrigramQuery::All`] when no useful condition can be derived (an
 /// unparsable pattern, or one with no trigram-able literal structure such as
 /// `a.b` or `.*`); callers must treat that as "recheck everything".
-pub fn regex_to_trigram_query(pattern: &str) -> TrigramQuery {
+///
+/// `policy` is the ASCII folding algorithm that the version of the segment
+/// the condition is evaluated against selects: a trigram derived with another
+/// algorithm may be one that segment never stored for the matching text.
+pub fn regex_to_trigram_query(pattern: &str, policy: AsciiFoldingPolicy) -> TrigramQuery {
     // An unparsable pattern cannot be accelerated; rechecking is still safe.
     let Ok(hir) = regex_syntax::parse(pattern) else {
         return TrigramQuery::All;
     };
-    let info = analyze(&hir);
+    let info = analyze(&hir, policy);
 
     let mut conditions = vec![info.match_q];
     if let Some(exact) = &info.exact {
@@ -517,10 +530,10 @@ pub fn regex_to_trigram_query(pattern: &str) -> TrigramQuery {
             // The expression matches nothing.
             return TrigramQuery::None;
         }
-        conditions.push(trigrams_of_set(exact.iter()));
+        conditions.push(trigrams_of_set(exact.iter(), policy));
     }
-    conditions.push(trigrams_of_set(info.prefix.iter()));
-    conditions.push(trigrams_of_set(info.suffix.iter()));
+    conditions.push(trigrams_of_set(info.prefix.iter(), policy));
+    conditions.push(trigrams_of_set(info.suffix.iter(), policy));
     TrigramQuery::and(conditions)
 }
 
@@ -529,8 +542,16 @@ pub fn regex_to_trigram_query(pattern: &str) -> TrigramQuery {
 /// leave the predicate to a full scan rather than route
 /// it to the index, which would otherwise have to ask the scan to recheck every
 /// row -- a path the index result type (`AtLeast`) does not support.
+///
+/// The planner does not know which policy each segment of the index has, so a
+/// pattern is routed only when every policy yields a condition.
 pub fn regex_can_use_index(pattern: &str) -> bool {
-    regex_to_trigram_query(pattern) != TrigramQuery::All
+    [
+        AsciiFoldingPolicy::Historical,
+        AsciiFoldingPolicy::PreserveNonAscii,
+    ]
+    .into_iter()
+    .all(|policy| regex_to_trigram_query(pattern, policy) != TrigramQuery::All)
 }
 
 /// Collect the distinct trigram tokens referenced anywhere in the tree.
@@ -595,7 +616,7 @@ mod tests {
     }
 
     fn q(pattern: &str) -> TrigramQuery {
-        regex_to_trigram_query(pattern)
+        regex_to_trigram_query(pattern, AsciiFoldingPolicy::Historical)
     }
 
     #[test]
@@ -703,21 +724,26 @@ mod tests {
     #[test]
     fn test_class_member_admits_its_row() {
         let dropped: Vec<char> = ('\0'..='\u{ffff}')
-            .filter(|c| indexed_char(*c).is_some())
+            .filter(|c| indexed_char(*c, AsciiFoldingPolicy::Historical).is_some())
             .filter(|c| {
                 let mut present = HashMap::new();
-                tokenize_visitor(&NGRAM_TOKENIZER, &format!("{c}bc"), |ngram| {
-                    // `ngram_to_token` takes nothing else.
-                    if ngram
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    {
-                        present.insert(
-                            ngram_to_token(ngram, NGRAM_N),
-                            RoaringTreemap::from_iter([0u64]),
-                        );
-                    }
-                });
+                tokenize_visitor(
+                    &NGRAM_TOKENIZER,
+                    AsciiFoldingPolicy::Historical,
+                    &format!("{c}bc"),
+                    |ngram| {
+                        // `ngram_to_token` takes nothing else.
+                        if ngram
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        {
+                            present.insert(
+                                ngram_to_token(ngram, NGRAM_N),
+                                RoaringTreemap::from_iter([0u64]),
+                            );
+                        }
+                    },
+                );
                 let query = q(&format!("[a\\u{{{:x}}}]bc", *c as u32));
                 query != TrigramQuery::All && !eval_trigram_query(&query, &present).contains(0)
             })

@@ -417,9 +417,13 @@ impl IndexMetadata {
     }
 
     /// Whether this segment carries a second copy of its physical fragment
-    /// membership in the manifest. Only the v4 covering FTS layout uses it.
+    /// membership in the manifest. The covering FTS layouts that store row
+    /// addresses use it: v4, and v5, which only changes the ASCII folding
+    /// algorithm and keeps v4's row-address postings. A released writer that predates
+    /// either layout would otherwise extend their coverage on a stable-ID row
+    /// move.
     pub(crate) fn stores_fts_fragment_membership(&self) -> bool {
-        self.index_version == 4
+        matches!(self.index_version, 4 | 5)
             && !self.covering_fields.is_empty()
             && self.index_details.as_ref().is_some_and(|details| {
                 IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Inverted)
@@ -1243,7 +1247,7 @@ mod tests {
         }
 
         // Future layouts and ordinary FTS keep their own coverage semantics.
-        for (version, fields) in [(5, vec![1]), (4, vec![]), (3, vec![1])] {
+        for (version, fields) in [(6, vec![1]), (4, vec![]), (5, vec![]), (3, vec![1])] {
             built.index_version = version;
             built.covering_fields = fields;
             let written = built.to_manifest_proto(contract).unwrap();
@@ -1253,6 +1257,32 @@ mod tests {
                 built
             );
         }
+    }
+
+    #[test]
+    fn v5_covering_fts_keeps_the_v4_recorded_membership() {
+        // v5 only changes the ASCII folding algorithm; its postings still hold row
+        // addresses, so a released writer must not extend its coverage either.
+        let contract = CoveringContract::Independent;
+        let mut built = index_metadata_with(vec![0], vec![1]);
+        built.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
+            value: vec![],
+        }));
+        built.index_version = 5;
+        built.fragment_bitmap = Some([1, 9].into_iter().collect());
+        let written = built.to_manifest_proto(contract).unwrap();
+        assert_eq!(
+            written.metadata[FTS_V4_INDEXED_FRAGMENTS],
+            hex::encode(&written.fragment_bitmap)
+        );
+
+        let mut rewritten = built;
+        rewritten.fragment_bitmap = Some([5, 9].into_iter().collect());
+        let mut old_writer = written;
+        old_writer.fragment_bitmap = pb::IndexMetadata::from(&rewritten).fragment_bitmap;
+        let narrowed = IndexMetadata::from_manifest_proto(old_writer, contract).unwrap();
+        assert_eq!(narrowed.fragment_bitmap, Some([9].into_iter().collect()));
     }
 
     #[test]

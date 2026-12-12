@@ -39,7 +39,8 @@ use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_in
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
     DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
-    InvertedIndexPlugin, METADATA_FILE, TOKENS_FILE, doc_index_storage_column,
+    InvertedIndexPlugin, METADATA_FILE, TOKENS_FILE, ascii_folding_policy_for_version,
+    doc_index_storage_column,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
@@ -49,6 +50,7 @@ use lance_index::scalar::{
 };
 use lance_table::format::IndexMetadata;
 use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
+use lance_tokenizer::AsciiFoldingPolicy;
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -814,7 +816,10 @@ pub(crate) async fn indexed_fts_index_params(
                 )
             })?;
         let document_granularity = DocumentGranularity::try_from(details.document_granularity)?;
-        let params = InvertedIndexParams::try_from(&details)?;
+        // The details do not record the folding algorithm; the segment's
+        // format version selects it.
+        let params = InvertedIndexParams::try_from(&details)?
+            .ascii_folding_policy(segment_ascii_folding_policy(index));
         found.push((document_granularity, params));
     }
     Ok(found)
@@ -1078,9 +1083,9 @@ pub(crate) fn normalize_inverted_details(
     index: &IndexMetadata,
     mut details: InvertedIndexDetails,
 ) -> Result<InvertedIndexDetails> {
-    if !matches!(index.index_version, 0..=4) {
+    if !matches!(index.index_version, 0..=5) {
         return Err(Error::invalid_input(format!(
-            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, 3, or 4",
+            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, 3, 4, or 5",
             index.name, index.index_version
         )));
     }
@@ -2158,6 +2163,9 @@ pub async fn load_segment_details(
     segments: &[IndexMetadata],
 ) -> Result<InvertedIndexDetails> {
     let mut expected_details: Option<InvertedIndexDetails> = None;
+    // The folding algorithm is part of the query contract too, but the
+    // details do not record it: each segment's format version selects it.
+    let mut expected_folding: Option<(AsciiFoldingPolicy, &IndexMetadata)> = None;
     for meta in segments {
         let details_any = fetch_index_details(dataset, column, meta).await?;
         let details =
@@ -2175,7 +2183,22 @@ pub async fn load_segment_details(
                 )));
             }
             Some(_) => {}
-            None => expected_details = Some(details),
+            None => expected_details = Some(details.clone()),
+        }
+        if details.ascii_folding {
+            let folding = segment_ascii_folding_policy(meta);
+            match expected_folding {
+                Some((expected, first)) if expected != folding => {
+                    return Err(Error::invalid_input(format!(
+                        "FTS index {} has segments that fold with different ASCII folding \
+                         algorithms: segment {} at index_version {} and segment {} at \
+                         index_version {}",
+                        meta.name, first.uuid, first.index_version, meta.uuid, meta.index_version
+                    )));
+                }
+                Some(_) => {}
+                None => expected_folding = Some((folding, meta)),
+            }
         }
     }
     expected_details.ok_or_else(|| {
@@ -2209,13 +2232,26 @@ fn inverted_index_details_semantically_equal(
     left == right
 }
 
+/// The ASCII folding algorithm an FTS segment folds with.
+///
+/// The segment's format version selects it; neither its manifest details nor
+/// the tokenizer parameters stored in its files record it.
+pub fn segment_ascii_folding_policy(segment: &IndexMetadata) -> AsciiFoldingPolicy {
+    ascii_folding_policy_for_version(u32::try_from(segment.index_version).unwrap_or(0))
+}
+
 /// Read one segment's [`InvertedIndexParams`], caching decoded values in the
 /// dataset's metadata cache by immutable segment UUID without populating the
 /// index partition cache.
+///
+/// The returned params carry the ASCII folding algorithm the segment's format
+/// version selects, so text tokenized with them -- unindexed rows, or a
+/// segment built from them -- folds the way the segment does.
 pub async fn load_segment_params(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<InvertedIndexParams> {
+    let policy = segment_ascii_folding_policy(segment);
     let params = dataset
         .table_state
         .metadata_cache
@@ -2229,7 +2265,7 @@ pub async fn load_segment_params(
             },
         )
         .await?;
-    Ok(params.as_ref().clone())
+    Ok(params.as_ref().clone().ascii_folding_policy(policy))
 }
 
 #[cfg(test)]
@@ -2534,7 +2570,7 @@ mod tests {
             dataset_version: 1,
             fragment_bitmap: None,
             index_details: None,
-            index_version: 5,
+            index_version: 6,
             created_at: None,
             base_id: None,
             files: None,
@@ -2547,7 +2583,40 @@ mod tests {
 
         let err = normalize_inverted_details(&metadata, details).unwrap_err();
 
-        assert!(err.to_string().contains("unsupported index_version 5"));
+        assert!(err.to_string().contains("unsupported index_version 6"));
+    }
+
+    /// The format version alone selects the folding algorithm; the details are
+    /// the same at every version.
+    #[rstest::rstest]
+    #[case::v3(3, AsciiFoldingPolicy::Historical)]
+    #[case::v4(4, AsciiFoldingPolicy::Historical)]
+    #[case::v5(5, AsciiFoldingPolicy::PreserveNonAscii)]
+    fn version_selects_ascii_folding_policy(
+        #[case] index_version: i32,
+        #[case] expected: AsciiFoldingPolicy,
+    ) {
+        let metadata = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fields: vec![1],
+            covering_fields: vec![],
+            name: "tags_idx".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: None,
+            index_version,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
+
+        assert!(normalize_inverted_details(&metadata, details).is_ok());
+        assert_eq!(segment_ascii_folding_policy(&metadata), expected);
     }
 
     #[test]
