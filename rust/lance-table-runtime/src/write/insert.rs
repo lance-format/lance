@@ -427,8 +427,13 @@ impl<'a> InsertBuilder<'a> {
         if let Some(targets) = &mut target_base_info {
             // Inherited connection defaults must not replace an existing
             // memory store. Only the caller's own options select a new one.
-            TargetBaseInfo::bind_memory_stores(targets, destination.map(Table::view), self.params)
-                .await?;
+            TargetBaseInfo::bind_memory_stores(
+                targets,
+                destination.map(Table::view),
+                self.params,
+                self.default_store_params.is_some(),
+            )
+            .await?;
         }
 
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {

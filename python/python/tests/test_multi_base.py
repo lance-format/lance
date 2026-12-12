@@ -19,17 +19,18 @@ from lance.fragment import write_fragments
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["transaction", "batch"])
-@pytest.mark.parametrize("prior_merge", [False, True], ids=["unused", "used"])
-def test_staged_write_retains_inherited_memory_store(batch, prior_merge):
+@pytest.mark.parametrize("case", ["unused", "matching_grant", "prior_merge"])
+def test_staged_write_retains_inherited_memory_store(batch, case):
+    options = {"primary_option": "value"}
     dataset = lance.write_dataset(
         pa.table({"id": [1, 2]}),
         "memory:///primary",
         session=lance.Session(),
-        storage_options={"primary_option": "value"},
+        storage_options=options,
         initial_bases=[DatasetBasePath("memory:///secondary", name="secondary", id=1)],
         max_rows_per_file=1,
     )
-    if prior_merge:
+    if case == "prior_merge":
         (
             dataset.merge_insert("id")
             .when_not_matched_insert_all()
@@ -39,14 +40,20 @@ def test_staged_write_retains_inherited_memory_store(batch, prior_merge):
     transaction = write_fragments(
         pa.table({"id": [4, 5]}),
         dataset,
+        session=dataset.session() if case == "matching_grant" else None,
         target_bases=["secondary"],
         return_transaction=True,
     )
+    grants = {"memory:///secondary": options} if case == "matching_grant" else None
     if batch:
-        committed = lance.LanceDataset.commit_batch(dataset, [transaction])["dataset"]
+        committed = lance.LanceDataset.commit_batch(
+            dataset, [transaction], base_store_params=grants
+        )["dataset"]
     else:
-        committed = lance.LanceDataset.commit(dataset, transaction)
-    expected = [1, 2, 3, 4, 5] if prior_merge else [1, 2, 4, 5]
+        committed = lance.LanceDataset.commit(
+            dataset, transaction, base_store_params=grants
+        )
+    expected = [1, 2, 3, 4, 5] if case == "prior_merge" else [1, 2, 4, 5]
     assert committed.to_table()["id"].to_pylist() == expected
 
 

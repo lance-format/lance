@@ -395,7 +395,11 @@ impl TableView<'_> {
         }
     }
 
-    async fn base_object_store(&self, base_id: u32) -> Result<Arc<ObjectStore>> {
+    pub(crate) async fn base_object_store(
+        &self,
+        base_id: u32,
+        initial_memory_store: Option<Arc<ObjectStore>>,
+    ) -> Result<Arc<ObjectStore>> {
         let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
             Error::invalid_input(format!("Dataset base path with ID {} not found", base_id))
         })?;
@@ -410,6 +414,22 @@ impl TableView<'_> {
         };
         let store = cell
             .get_or_try_init(|| async {
+                // A registered grant omits the primary connection defaults.
+                // On first use keep the writer's live memory files without
+                // copying those defaults into the grant. Explicit grants and
+                // request wrappers must resolve through their own bindings.
+                if let Some(store) = initial_memory_store
+                    && store_params.object_store_wrapper.is_none()
+                    && matches!(
+                        store_params
+                            .storage_options_accessor
+                            .as_ref()
+                            .map(|a| a.base_grant_origin()),
+                        Some(BaseGrantOrigin::Registered(_))
+                    )
+                {
+                    return Ok(store);
+                }
                 // Wrappers define a request or execution scope. Keep the
                 // fully resolved store in this dataset's OnceCell, but do not
                 // also put it in the global registry: provider-local state
@@ -519,7 +539,7 @@ impl TableView<'_> {
     /// when resolving a file whose metadata references an additional base.
     pub async fn object_store(&self, base_id: Option<u32>) -> Result<Arc<ObjectStore>> {
         match base_id {
-            Some(base_id) => self.base_object_store(base_id).await,
+            Some(base_id) => self.base_object_store(base_id, None).await,
             None => Ok(self.state.object_store.clone()),
         }
     }

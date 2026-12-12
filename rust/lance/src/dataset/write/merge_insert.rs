@@ -689,7 +689,8 @@ async fn resolve_target_bases(
     )
     .await?;
     if let Some(targets) = &mut targets {
-        TargetBaseInfo::bind_memory_stores(targets, Some(dataset.table_view()), None).await?;
+        TargetBaseInfo::bind_memory_stores(targets, Some(dataset.table_view()), None, false)
+            .await?;
     }
     Ok(targets)
 }

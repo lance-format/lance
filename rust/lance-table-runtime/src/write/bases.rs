@@ -491,6 +491,7 @@ impl TargetBaseInfo {
         targets: &mut [Self],
         destination: Option<TableView<'_>>,
         writer: Option<&WriteParams>,
+        inherited_defaults: bool,
     ) -> Result<()> {
         for target in targets {
             if target.base_id == PRIMARY_BASE_ID || !target.object_store.is_ephemeral_memory() {
@@ -516,7 +517,10 @@ impl TargetBaseInfo {
                             .is_some_and(|bindings| bindings.contains_key(&base.path))
                 });
                 if !explicit {
-                    store = table.object_store(Some(target.base_id)).await?;
+                    let initial = inherited_defaults
+                        .then(|| store.clone().scoped_to(&target.base_dir))
+                        .transpose()?;
+                    store = table.base_object_store(target.base_id, initial).await?;
                 }
             }
             target.object_store = store.scoped_to(&target.base_dir)?;
