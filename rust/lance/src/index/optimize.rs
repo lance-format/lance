@@ -142,10 +142,10 @@ use super::memory_progress::observing_progress;
 use super::scalar;
 use super::segment::{
     index_is_usable, index_type_is_known, merged_minor_version, rebuild_changes_index_version,
-    retain_committed_inverted_files, segment_has_bloomfilter_details, segment_has_inverted_details,
-    segment_has_label_list_details, segment_has_merge_primitive, segment_has_minhashlsh_details,
-    segment_has_vector_details, segment_has_zonemap_details, segment_is_behind,
-    unsupported_index_version, validate_segment_metadata,
+    segment_has_bloomfilter_details, segment_has_inverted_details, segment_has_label_list_details,
+    segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
+    segment_has_zonemap_details, segment_is_behind, unsupported_index_version,
+    validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
@@ -1976,7 +1976,7 @@ pub async fn commit_optimize_indices(
     }
 
     let mut new_indices = Vec::new();
-    for (name, mut segments) in by_name {
+    for (name, segments) in by_name {
         let incoming = validate_segment_metadata(&name, &segments)?;
         // A retained segment and a new one must not both answer for a fragment.
         for old in committed_segments
@@ -1992,13 +1992,6 @@ pub async fn commit_optimize_indices(
                      which it does not replace",
                     old.uuid
                 )));
-            }
-        }
-        for segment in &mut segments {
-            if segment_has_inverted_details(segment)
-                && let Some(files) = segment.files.as_mut()
-            {
-                retain_committed_inverted_files(files);
             }
         }
         new_indices.extend(segments);

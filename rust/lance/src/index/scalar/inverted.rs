@@ -1180,7 +1180,6 @@ async fn promote_segment(
         }
     }
     files.retain(|file| file.path != crate::index::provenance::STAGED_COVERAGE_FILE);
-    crate::index::segment::retain_committed_inverted_files(&mut files);
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"

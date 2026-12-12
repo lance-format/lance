@@ -1399,6 +1399,68 @@ pub fn as_legacy_row_id_segment(
     }
 }
 
+/// Construct a two-partition fixture without letting a merge coalesce the
+/// small inputs. Both inputs must be single-partition builds with the same params.
+#[cfg(test)]
+pub async fn two_partition_fts_segment(
+    dataset: &Dataset,
+    first: &lance_table::format::IndexMetadata,
+    second: &lance_table::format::IndexMetadata,
+) -> crate::Result<lance_table::format::IndexMetadata> {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use crate::index::scalar::inverted::read_fts_partition_ids;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::inverted::METADATA_FILE;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    let uuid = uuid::Uuid::new_v4();
+    let dest = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let mut files = Vec::new();
+    for (id, segment) in [first, second].into_iter().enumerate() {
+        let source = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+        let partitions = read_fts_partition_ids(&source).await?.unwrap();
+        assert_eq!(partitions.len(), 1);
+        for suffix in ["tokens.lance", "invert.lance", "docs.lance"] {
+            files.push(
+                source
+                    .copy_index_file_to(
+                        &format!("part_{}_{suffix}", partitions[0]),
+                        &format!("part_{id}_{suffix}"),
+                        &dest,
+                    )
+                    .await?,
+            );
+        }
+    }
+    let source = LanceIndexStore::from_dataset_for_existing(dataset, first).await?;
+    let reader = source.open_index_file(METADATA_FILE).await?;
+    let mut metadata = reader.schema().metadata.clone();
+    metadata.insert("partitions".into(), "[0,1]".into());
+    let fields = reader
+        .schema()
+        .fields
+        .iter()
+        .map(arrow_schema::Field::from)
+        .collect::<Vec<_>>();
+    let mut writer = dest
+        .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::new(fields)))
+        .await?;
+    if reader.num_rows() > 0 {
+        writer
+            .write_record_batch(reader.read_range(0..reader.num_rows(), None).await?)
+            .await?;
+    }
+    files.push(writer.finish_with_metadata(metadata).await?);
+    Ok(lance_table::format::IndexMetadata {
+        uuid,
+        fragment_bitmap: Some(
+            first.fragment_bitmap.as_ref().unwrap() | second.fragment_bitmap.as_ref().unwrap(),
+        ),
+        files: Some(dest.enrich_table_index_files(files)),
+        ..first.clone()
+    })
+}
+
 /// Rewrite every `docs.lance` in `store` to name its identity column
 /// [`lance_core::ROW_ID`], as a pre-`INVERTED_ROW_ADDR_DOMAIN_VERSION` writer
 /// did. The values are untouched: on a dataset that turned stable row ids on
@@ -1480,9 +1542,9 @@ pub async fn as_legacy_row_id_fts_segment(
     segment: lance_table::format::IndexMetadata,
 ) -> crate::Result<lance_table::format::IndexMetadata> {
     use crate::dataset::index::LanceIndexStoreExt;
-    use lance_index::scalar::{IndexStore, index_files_to_table};
     use lance_index::scalar::inverted::{InvertedIndexParams, InvertedIndexPlugin, METADATA_FILE};
     use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::{IndexStore, index_files_to_table};
 
     rewrite_fts_docs_to_row_id_column(dataset, &segment.uuid).await?;
     let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;

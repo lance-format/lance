@@ -5261,27 +5261,10 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
     ):
         """
-        Merge distributed scalar index metadata.
-
-        Vector, Bitmap, and FTS distributed indexing use independent segments.
-        For those index families, build segments with
+        This operation is no longer supported. Build independent segments with
         :meth:`create_index_uncommitted`, optionally merge caller-defined
         groups with :meth:`merge_existing_index_segments`, and publish them with
         :meth:`commit_existing_index_segments`.
-
-        Parameters
-        ----------
-        index_uuid: str
-            The shared UUID used when building fragment-level scalar indices.
-        index_type: str
-            Index type name. Must be one of the enum values in
-            :class:`lance.indices.SupportedDistributedIndices`
-            supported by scalar distributed merge.
-        batch_readhead: int, optional
-            Prefetch concurrency used by BTREE merge reader. Default: 1.
-        progress_callback: callable, optional
-            A callback that receives :class:`lance.progress.IndexProgress` events while
-            metadata is being merged.
         """
         # Normalize type
         t = index_type.upper()
@@ -5292,7 +5275,6 @@ class LanceDataset(pa.dataset.Dataset):
                 f"Only {', '.join(sorted(valid))} are supported, received {index_type}"
             )
 
-        # Merge physical index files at the index directory
         self._ds.merge_index_metadata(index_uuid, t, batch_readhead, progress_callback)
         return None
 

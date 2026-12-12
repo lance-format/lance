@@ -3921,9 +3921,7 @@ impl Dataset {
         self.merge_impl(stream, left_on, right_on).await
     }
 
-    /// Merge distributed index metadata into a single root artifact.
-    ///
-    /// FTS builds use independent segments. Build them with
+    /// This operation is no longer supported. Build independent segments with
     /// [`crate::index::CreateIndexBuilder::execute_uncommitted`] and publish them
     /// with [`crate::index::DatasetIndexExt::commit_existing_index_segments`].
     pub async fn merge_index_metadata(
@@ -3933,43 +3931,11 @@ impl Dataset {
         _batch_readhead: Option<usize>,
         _progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<()> {
-        match index_type {
-            IndexType::Inverted => Err(Error::invalid_input(
-                "FTS distributed indexing no longer supports merge_index_metadata; build independent \
-                 segments, optionally merge groups with merge_existing_index_segments(...), and \
-                 commit with commit_existing_index_segments(...)"
-                    .to_string(),
-            )),
-            IndexType::BTree => {
-                Err(Error::invalid_input(
-                    "BTree distributed indexing no longer supports merge_index_metadata; \
-                     build segments, optionally merge groups with merge_existing_index_segments(...), \
-                     and commit with commit_existing_index_segments(...)"
-                        .to_string(),
-                ))
-            }
-            IndexType::Bitmap => {
-                Err(Error::invalid_input(
-                    "Bitmap distributed indexing no longer supports merge_index_metadata; \
-                     build segments with create_index_uncommitted(...), merge them with \
-                     merge_existing_index_segments(...), and commit with \
-                     commit_existing_index_segments(...)"
-                        .to_string(),
-                ))
-            }
-            IndexType::IvfFlat | IndexType::IvfPq | IndexType::IvfSq | IndexType::Vector => {
-                Err(Error::invalid_input(
-                    "Vector distributed indexing no longer supports merge_index_metadata; \
-                     build segments, optionally merge groups with merge_existing_index_segments(...), \
-                     and commit with commit_existing_index_segments(...)"
-                        .to_string(),
-                ))
-            }
-            _ => Err(Error::invalid_input_source(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Unsupported index type (patched): {}", index_type),
-            )))),
-        }
+        Err(Error::invalid_input(format!(
+            "{index_type} distributed indexing no longer supports merge_index_metadata; \
+             build segments, optionally merge groups with merge_existing_index_segments(...), \
+             and commit with commit_existing_index_segments(...)"
+        )))
     }
 }
 

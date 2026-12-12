@@ -62,12 +62,12 @@ use crate::index::scalar::{
     index_matches_criteria,
 };
 use crate::index::segment::{
-    index_is_usable, merged_minor_version, retain_committed_inverted_files,
-    segment_has_bitmap_details, segment_has_bloomfilter_details, segment_has_btree_details,
-    segment_has_fmindex_details, segment_has_inverted_details, segment_has_label_list_details,
-    segment_has_minhashlsh_details, segment_has_ngram_details, segment_has_rtree_details,
-    segment_has_vector_details, segment_has_zonemap_details, validate_segment_index_details,
-    validate_segment_metadata, validate_segment_params_compatible,
+    index_is_usable, merged_minor_version, segment_has_bitmap_details,
+    segment_has_bloomfilter_details, segment_has_btree_details, segment_has_fmindex_details,
+    segment_has_inverted_details, segment_has_label_list_details, segment_has_minhashlsh_details,
+    segment_has_ngram_details, segment_has_rtree_details, segment_has_vector_details,
+    segment_has_zonemap_details, validate_segment_index_details, validate_segment_metadata,
+    validate_segment_params_compatible,
 };
 use crate::index::statistics::{
     IndexDescriptionImpl, collect_index_segment_statistics, index_statistics_frag_reuse,
@@ -247,11 +247,8 @@ pub(super) async fn build_index_metadata_from_segments(
                 file.file_metadata_size_bytes = Some(meta_size);
             }
         }
-        if is_inverted_index {
-            retain_committed_inverted_files(&mut files);
-            if !covering_fields.is_empty() {
-                files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            }
+        if is_inverted_index && !covering_fields.is_empty() {
+            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         }
         Ok::<_, Error>(IndexMetadata {
             uuid,

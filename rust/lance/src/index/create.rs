@@ -286,8 +286,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 .as_any()
                 .downcast_ref::<ScalarIndexParams>()
                 .is_some_and(|params| {
-                    params.index_type.eq_ignore_ascii_case("inverted")
-                        || params.index_type.eq_ignore_ascii_case("fts")
+                    scalar_plugin_name(&params.index_type).eq_ignore_ascii_case("inverted")
                 });
         // Load indices from the disk. Names are reserved against every index the
         // manifest carries: one this build cannot read still owns its name, and
@@ -509,13 +508,8 @@ impl<'a> CreateIndexBuilder<'a> {
                 please specify a different name or use replace=True"
             )));
         }
-        let index_type = if inverted_params.is_some() {
-            IndexType::Inverted
-        } else {
-            self.index_type
-        };
         ensure_index_uuid_allowed(
-            index_type,
+            self.index_type,
             self.params,
             self.fragments.as_deref(),
             self.index_uuid.as_ref(),
@@ -1204,6 +1198,15 @@ fn indexes_field(index: &IndexMetadata, field_id: i32) -> bool {
     input_field_ids(index).is_ok_and(|inputs| inputs.as_ref() == [field_id])
 }
 
+// "fts" is an alias for the "inverted" plugin.
+fn scalar_plugin_name(name: &str) -> &str {
+    if name.eq_ignore_ascii_case("fts") {
+        "inverted"
+    } else {
+        name
+    }
+}
+
 /// Returns true if an existing `IndexMetadata` matches the given type
 fn index_matches_type(
     idx: &IndexMetadata,
@@ -1222,15 +1225,8 @@ fn index_matches_type(
     if index_type == IndexType::Scalar
         && let Some(scalar_params) = params.as_any().downcast_ref::<ScalarIndexParams>()
     {
-        // "fts" is accepted as an alias of "inverted", the plugin name derived
-        // from the committed index's details type.
-        let requested = scalar_params.index_type.to_lowercase();
-        let requested = if requested == "fts" {
-            "inverted".to_string()
-        } else {
-            requested
-        };
-        return requested == plugin_name_from_details_url(&d.type_url);
+        return scalar_plugin_name(&scalar_params.index_type).to_lowercase()
+            == plugin_name_from_details_url(&d.type_url);
     }
 
     index_type.matches_details(d)
@@ -1328,7 +1324,8 @@ fn ensure_index_uuid_allowed(
         .and_then(lance_index::scalar::json::json_wrapped_target_type);
     let scalar_index_type = wrapped_target
         .as_deref()
-        .or_else(|| scalar_params.map(|params| params.index_type.as_str()));
+        .or_else(|| scalar_params.map(|params| params.index_type.as_str()))
+        .map(scalar_plugin_name);
 
     let unsafe_distributed_type = [
         IndexType::Bitmap,
