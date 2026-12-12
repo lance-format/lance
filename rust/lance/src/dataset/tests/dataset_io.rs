@@ -16,6 +16,7 @@ use super::dataset_versioning::FixedMemoryStoreProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
+use crate::dataset::blob::data_file_key_from_path;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
@@ -61,7 +62,7 @@ use lance_file::{
 };
 use lance_io::assert_io_eq;
 use lance_table::feature_flags;
-use lance_table::format::{BasePath, Fragment, pb};
+use lance_table::format::{BasePath, DataFile, DeletionFile, DeletionFileType, Fragment, pb};
 use lance_table::io::deletion::DELETIONS_DIR;
 use prost::Message;
 
@@ -84,6 +85,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
 };
 use rand::{SeedableRng, rngs::StdRng};
+use roaring::RoaringBitmap;
 use rstest::rstest;
 
 fn file_object_store_uri(path: &std::path::Path) -> String {
@@ -2948,6 +2950,195 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
         let actual = blob.unwrap().read().await.unwrap();
         assert_eq!(actual.as_ref(), expected);
     }
+}
+
+#[rstest]
+#[case::data_file("shared.lance", None)]
+#[case::blob_sidecar("nested/shared.lance", None)]
+#[case::deletion_file("other.lance", Some("_deletions/shared.bin"))]
+#[tokio::test]
+async fn test_deep_clone_rejects_path_collisions_before_copying(
+    #[case] second_filename: &str,
+    #[case] deletion_path: Option<&str>,
+) {
+    let test_dir = TempStdDir::default();
+    let source_dir = test_dir.join("source");
+    let target_dir = test_dir.join("target");
+    let bases = [source_dir.join("a"), source_dir.join("b")];
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        blob_field_with_options(
+            "blob",
+            false,
+            BlobFieldOptions::default().with_inline_size_threshold(1),
+        ),
+    ]));
+    let reader = |start| {
+        let mut blobs = BlobArrayBuilder::new(3);
+        for _ in 0..3 {
+            blobs
+                .push_bytes(if start == 0 {
+                    b"payload-a"
+                } else {
+                    b"payload-b"
+                })
+                .unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![start, start + 1, start + 2])),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema.clone())
+    };
+    let source = Dataset::write(
+        reader(0),
+        source_dir.to_str().unwrap(),
+        Some(WriteParams {
+            initial_bases: Some(
+                bases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, base)| {
+                        BasePath::new(i as u32 + 1, base.to_str().unwrap().to_string(), None, true)
+                    })
+                    .collect(),
+            ),
+            target_bases: Some(vec![1]),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut source = Dataset::write(
+        reader(100),
+        Arc::new(source),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            target_bases: Some(vec![2]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Model externally named files in two bases, including distinct data names
+    // whose Blob V2 sidecars share the same derived directory.
+    let mut manifest = source.manifest.as_ref().clone();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    assert_eq!(fragments.len(), 2);
+    for (i, (fragment, filename)) in fragments
+        .iter_mut()
+        .zip(["shared.lance", second_filename])
+        .enumerate()
+    {
+        let file = &mut fragment.files[0];
+        let original = file.path.clone();
+        let store = source.object_store(file.base_id).await.unwrap();
+        let data_dir = bases[i].join("data");
+        let data_path = Path::from_absolute_path(&data_dir).unwrap();
+        store
+            .copy(
+                &file.path_in(data_path.clone(), &store),
+                &DataFile::resolve_path(data_path, filename, &store),
+            )
+            .await
+            .unwrap();
+        std::fs::rename(
+            data_dir.join(data_file_key_from_path(&original)),
+            data_dir.join(data_file_key_from_path(filename)),
+        )
+        .unwrap();
+        file.path = filename.to_string();
+        if let Some(path) = deletion_path {
+            let mut encoded = Vec::new();
+            RoaringBitmap::from_iter([i as u32])
+                .serialize_into(&mut encoded)
+                .unwrap();
+            let stored = bases[i].join(path);
+            std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+            std::fs::write(stored, encoded).unwrap();
+            fragment.deletion_file = Some(DeletionFile {
+                read_version: manifest.version,
+                id: 0,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: Some(i as u32 + 1),
+                path: Some(path.to_string()),
+                inline: None,
+            });
+        }
+    }
+    manifest.version += 1;
+    write_manifest_file(
+        source.table_state.object_store.as_ref(),
+        source.table_state.commit_handler.as_ref(),
+        &source.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default(),
+        source.table_state.manifest_location.naming_scheme,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    source = source.checkout_version(manifest.version).await.unwrap();
+    let expected = if deletion_path.is_some() {
+        vec![1, 2, 100, 102]
+    } else {
+        vec![0, 1, 2, 100, 101, 102]
+    };
+    let batch = source.scan().try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &expected);
+
+    let error = source
+        .deep_clone(target_dir.to_str().unwrap(), manifest.version, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("conflicting sources"), "{message}");
+    assert!(
+        message.contains(deletion_path.unwrap_or("data/shared")),
+        "{message}"
+    );
+    for base in &bases {
+        assert!(
+            message.contains(Path::from_absolute_path(base).unwrap().as_ref()),
+            "{message}"
+        );
+    }
+    assert!(!target_dir.exists());
+}
+
+#[tokio::test]
+async fn test_deep_clone_allows_repeated_source_paths() {
+    let mut source = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(3), BatchCount::from(1)),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let manifest = Arc::make_mut(&mut source.manifest);
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    let mut repeated = fragments[0].clone();
+    repeated.id = 1;
+    fragments.push(repeated);
+
+    let paths = source
+        .collect_paths(&source.table_state.object_store)
+        .await
+        .unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0], paths[1]);
 }
 
 #[tokio::test]
