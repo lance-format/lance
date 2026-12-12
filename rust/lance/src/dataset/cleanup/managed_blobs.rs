@@ -9,13 +9,14 @@ use crate::Dataset;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
-use lance_table::format::{Fragment, is_detached_version};
+use lance_table::format::{Fragment, Manifest, is_detached_version};
+use lance_table::io::commit::ManifestLocation;
 use object_store::path::Path;
 use prost::Message;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tracing::warn;
 
 /// Cache identity includes the cleanup owner's base IDs.
@@ -102,6 +103,33 @@ impl std::error::Error for DetachedBlobScanError {
 const MANAGED_FRAGMENT_SCAN_CONCURRENCY: usize = 8;
 
 impl<'a> CleanupTask<'a> {
+    pub(super) async fn inspect_manifest_blobs(
+        &self,
+        manifest: &Arc<Manifest>,
+        location: &ManifestLocation,
+        retained: bool,
+        inspection: &Mutex<CleanupInspection>,
+    ) -> Result<bool> {
+        // Only a staging path may need finalization. For final manifests, scan
+        // this physical snapshot even when another path has the same version.
+        let snapshot = if is_detached_version(manifest.version)
+            && location.path.extension() != Some("manifest")
+        {
+            self.dataset
+                .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
+                .await?
+        } else {
+            let table = self
+                .dataset
+                .table_view()
+                .open_manifest_at(manifest.clone(), location.clone())
+                .await?;
+            Dataset::from_table(table, self.dataset.session())
+        };
+        self.inspect_managed_blobs(&snapshot, retained, inspection)
+            .await
+    }
+
     pub(super) async fn inspect_managed_blobs(
         &self,
         dataset: &Dataset,

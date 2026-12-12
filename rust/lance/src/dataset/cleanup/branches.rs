@@ -9,7 +9,7 @@ use super::locations::remove_prefix;
 use super::policy::build_cleanup_operation;
 use super::{
     CleanupAction, CleanupInspection, CleanupOperation, CleanupRunResult, CleanupTask,
-    DeleteExecution,
+    DeleteExecution, RetentionTags,
 };
 use crate::Dataset;
 use futures::TryStreamExt;
@@ -29,13 +29,13 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
-pub(super) async fn cleanup_cascade_branch_run(
-    mut operation: CleanupOperation<'_>,
+pub(super) fn cascade_branch_task<'a>(
+    mut operation: CleanupOperation<'a>,
     action: CleanupAction,
     ignored_manifests: HashSet<Path>,
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
-) -> Result<CleanupRunResult> {
+) -> Result<CleanupTask<'a>> {
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
     if action.deletes_files() {
@@ -49,9 +49,7 @@ pub(super) async fn cleanup_cascade_branch_run(
         false,
         delete_execution,
         managed_scan_permits,
-    )?
-    .run()
-    .await
+    )
 }
 
 impl<'a> CleanupTask<'a> {
@@ -110,6 +108,7 @@ impl<'a> CleanupTask<'a> {
     pub(super) async fn clean_referenced_branches(
         &self,
         referenced_branches: &[(String, u64)],
+        tags: &RetentionTags,
     ) -> Result<CleanupRunResult> {
         let final_result = Mutex::new(CleanupRunResult::default());
 
@@ -144,13 +143,14 @@ impl<'a> CleanupTask<'a> {
                         )
                         .await?
                         {
-                            let result = cleanup_cascade_branch_run(
+                            let result = cascade_branch_task(
                                 operation,
                                 action,
                                 ignored_manifests,
                                 self.delete_execution.clone(),
                                 Some(self.managed_scan_permits.clone()),
-                            )
+                            )?
+                            .run_with_tags(tags)
                             .await?;
                             final_result
                                 .lock()
@@ -174,6 +174,7 @@ impl<'a> CleanupTask<'a> {
         referenced_branches: &[(String, u64)],
         expiring_sources: &HashSet<u64>,
         removed_branch_manifests: &HashSet<Path>,
+        tags: &RetentionTags,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
         for (branch, root_version_number) in referenced_branches {
@@ -181,18 +182,27 @@ impl<'a> CleanupTask<'a> {
             // This avoids creating a dataset instance and prevents manifest deletion
             // during the retain operation.
             let branch_location = self.dataset.branch_location().find_branch(Some(branch))?;
-            self.manifest_locations(&branch_location.path)
+            let expiring_source = expiring_sources.contains(root_version_number);
+            let tagged_versions: HashSet<_> = tags
+                .on_branch(Some(branch))
+                .map(|(_, version)| *version)
+                .collect();
+            tags.include_manifests(Some(branch), self.manifest_locations(&branch_location.path))
                 .try_filter(|location| {
                     future::ready(!removed_branch_manifests.contains(&location.path))
                 })
                 .try_for_each_concurrent(
                     self.dataset.table_state.object_store.io_parallelism(),
                     |location| {
+                        // A tag can retain files owned by the parent even when
+                        // this cleanup has no reason to inspect the fork version.
+                        let inspect_lineage =
+                            expiring_source || tagged_versions.contains(&location.version);
                         self.process_branch_referenced_manifests(
                             &branch_location.path,
                             location,
                             *root_version_number,
-                            expiring_sources.contains(root_version_number),
+                            inspect_lineage,
                             &inspection,
                         )
                     },
@@ -297,11 +307,7 @@ impl<'a> CleanupTask<'a> {
         };
         let manifest = Arc::new(manifest);
         let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
-            let snapshot = self
-                .dataset
-                .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
-                .await?;
-            self.inspect_managed_blobs(&snapshot, true, inspection)
+            self.inspect_manifest_blobs(&manifest, &location, true, inspection)
                 .await?
         } else {
             false

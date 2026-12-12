@@ -240,6 +240,10 @@ impl VersionExpiry {
         self
     }
 
+    pub(super) fn is_tagged(&self, version: u64) -> bool {
+        self.tagged.contains(&version)
+    }
+
     /// Versions whose files descendant branches still use.
     pub(super) fn with_branch_held(mut self, branch_held: HashSet<u64>) -> Self {
         self.branch_held = branch_held;
@@ -282,7 +286,7 @@ impl VersionExpiry {
         let rule = self.thinning_rule(version, timestamp);
         if !hard_expired && rule.is_none() {
             Verdict::Retained
-        } else if self.tagged.contains(&version) {
+        } else if self.is_tagged(version) {
             Verdict::TaggedOld
         } else if self.branch_held.contains(&version) {
             Verdict::Retained
@@ -313,7 +317,7 @@ impl VersionExpiry {
             && (self.legacy_policy.before_version.is_some()
                 || self.legacy_policy.versions.is_some())
             && version < self.read_version
-            && !self.tagged.contains(&version)
+            && !self.is_tagged(version)
             && !self.branch_held.contains(&version)
             && self.legacy_policy.matches_version_filters(version)
     }

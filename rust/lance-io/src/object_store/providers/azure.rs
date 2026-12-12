@@ -345,6 +345,37 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
     ) -> Result<String> {
         Self::calculate_object_store_prefix_with_env(url, storage_options, &ENV_OPTIONS.0)
     }
+
+    fn storage_routes_match(
+        &self,
+        opened: &HashMap<String, String>,
+        current: &HashMap<String, String>,
+    ) -> bool {
+        let opendal = |options: &HashMap<String, String>| {
+            options.get("use_opendal").is_some_and(|v| str_is_truthy(v))
+        };
+        if opendal(opened) != opendal(current) {
+            return false;
+        }
+        if opendal(opened) {
+            // OpenDAL gives literal keys precedence over Azure aliases.
+            let opened = Self::normalize_opendal_azure_options(opened);
+            let current = Self::normalize_opendal_azure_options(current);
+            return ["endpoint", "account_name"]
+                .iter()
+                .all(|&key| opened.get(key) == current.get(key));
+        }
+        let opened = StorageOptions(opened.clone()).as_azure_options();
+        let current = StorageOptions(current.clone()).as_azure_options();
+        [
+            AzureConfigKey::Endpoint,
+            AzureConfigKey::AccountName,
+            AzureConfigKey::UseEmulator,
+            AzureConfigKey::UseFabricEndpoint,
+        ]
+        .iter()
+        .all(|key| opened.get(key) == current.get(key))
+    }
 }
 
 static ENV_OPTIONS: LazyLock<StorageOptions> = LazyLock::new(StorageOptions::from_env);

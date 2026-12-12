@@ -57,7 +57,9 @@ mod local_initial;
 pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
+use lance_io::object_store::{
+    CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
+};
 use lance_io::traits::{WriteExt, Writer};
 
 use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
@@ -244,6 +246,20 @@ pub fn write_manifest_file_to_path<'a>(
         );
         Ok(res)
     })
+}
+
+/// A snapshot protected by a storage or catalog tag during retention planning.
+#[derive(Debug)]
+pub struct VersionTag {
+    /// Name used to identify the tag in cleanup diagnostics.
+    pub name: String,
+    /// Branch containing the snapshot. Absence denotes the main branch.
+    pub branch: Option<String>,
+    /// Snapshot that must remain readable.
+    pub version: u64,
+    /// Catalog-selected manifest, including when stored outside the versions
+    /// directory. Storage-backed detached tags have no catalog manifest.
+    pub manifest: Option<ManifestLocation>,
 }
 
 #[derive(Debug, Clone)]
@@ -980,6 +996,31 @@ pub enum InitialManifestPublication {
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// Resolve storage and catalog tags to all snapshots a reader can reach on this table.
+    /// A handler with an external authority must fail if it cannot obtain the inventory.
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// # async fn example() -> Result<()> {
+    /// let store = lance_io::object_store::ObjectStore::memory();
+    /// let registry = lance_io::object_store::ObjectStoreRegistry::default();
+    /// let tags = ConditionalPutCommitHandler.resolve_version_tags("memory://table", &store, &registry, None, vec![]).await?;
+    /// assert!(tags.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn resolve_version_tags(
+        &self,
+        _table_uri: &str,
+        _object_store: &ObjectStore,
+        _registry: &ObjectStoreRegistry,
+        _store_params: Option<&ObjectStoreParams>,
+        storage_tags: Vec<VersionTag>,
+    ) -> Result<Vec<VersionTag>> {
+        Ok(storage_tags)
+    }
+
     /// A successful commit returns the generation from the final-path write.
     #[doc(hidden)]
     fn returns_written_manifest_etag(&self) -> bool {

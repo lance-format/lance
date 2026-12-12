@@ -19,7 +19,7 @@ use lance_namespace::models::{
     DescribeTableRequest, DescribeTableResponse, DescribeTableVersionRequest,
     DescribeTableVersionResponse, DescribeTransactionRequest, DropTableIndexRequest,
     ExplainTableQueryPlanRequest, GetTableStatsRequest, GetTableTagVersionRequest,
-    InsertIntoTableRequest, ListTableIndicesRequest, ListTableTagsRequest,
+    InsertIntoTableRequest, ListTableIndicesRequest, ListTableTagsRequest, ListTableTagsResponse,
     ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest, QueryTableRequest,
     RefreshMaterializedViewRequest, RestoreTableRequest, UpdateTableRequest,
     UpdateTableSchemaMetadataRequest, UpdateTableTagRequest,
@@ -1600,36 +1600,6 @@ impl PyRestNamespace {
     }
 }
 
-/// Get or create the DictWithModelDump class in Python.
-/// This class acts like a dict but also has model_dump() method.
-/// This allows it to work with both:
-/// - depythonize (which expects a dict/Mapping)
-/// - Python code that calls .model_dump() (like DirectoryNamespace wrapper)
-fn get_dict_with_model_dump_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    // Use a module-level cache via __builtins__
-    let builtins = py.import("builtins")?;
-    if builtins.hasattr("_DictWithModelDump")? {
-        return builtins.getattr("_DictWithModelDump");
-    }
-
-    // Create the class using exec
-    let locals = PyDict::new(py);
-    py.run(
-        c"class DictWithModelDump(dict):
-    def model_dump(self):
-        return dict(self)",
-        None,
-        Some(&locals),
-    )?;
-    let class = locals.get_item("DictWithModelDump")?.ok_or_else(|| {
-        pyo3::exceptions::PyRuntimeError::new_err("Failed to create DictWithModelDump class")
-    })?;
-
-    // Cache it
-    builtins.setattr("_DictWithModelDump", &class)?;
-    Ok(class)
-}
-
 /// Convert a Python namespace exception into a lance error, preserving the
 /// namespace error identity when the exception is a `lance_namespace`
 /// `LanceNamespaceError` carrying an error `code`, so callers can react to
@@ -1670,8 +1640,6 @@ fn namespace_error_from_py(method_name: &'static str, e: PyErr) -> lance_core::E
 
 /// Helper to call a Python namespace method with JSON serialization.
 /// For methods that take a request and return a response.
-/// Uses DictWithModelDump to pass a dict that also has model_dump() method,
-/// making it compatible with both depythonize and Python wrappers.
 async fn call_py_method<Req, Resp>(
     py_namespace: Arc<Py<PyAny>>,
     method_name: &'static str,
@@ -1690,27 +1658,10 @@ where
 
     let response_json = tokio::task::spawn_blocking(move || {
         Python::attach(|py| {
-            let json_module = py.import("json")?;
-            let request_dict = json_module.call_method1("loads", (&request_json,))?;
-
-            // Wrap dict in DictWithModelDump so it works with both depythonize and .model_dump()
-            let dict_class = get_dict_with_model_dump_class(py)?;
-            let request_arg = dict_class.call1((request_dict,))?;
-
-            // Call the Python method
-            let result = py_namespace.call_method1(py, method_name, (request_arg,))?;
-
-            // Convert response to dict, then to JSON
-            // Pydantic models have model_dump() method
-            let result_dict = if result.bind(py).hasattr("model_dump")? {
-                result.call_method0(py, "model_dump")?
-            } else {
-                result
-            };
-            let response_json: String = json_module
-                .call_method1("dumps", (result_dict,))?
-                .extract()?;
-            Ok::<_, PyErr>(response_json)
+            py.import("lance.namespace")?
+                .getattr("_call_from_native")?
+                .call1((py_namespace.bind(py), method_name, request_json))?
+                .extract::<String>()
         })
     })
     .await
@@ -1801,6 +1752,13 @@ impl LanceNamespaceTrait for PyLanceNamespace {
         request: ListTableVersionsRequest,
     ) -> lance_core::Result<ListTableVersionsResponse> {
         call_py_method(self.py_namespace.clone(), "list_table_versions", request).await
+    }
+
+    async fn list_table_tags(
+        &self,
+        request: ListTableTagsRequest,
+    ) -> lance_core::Result<ListTableTagsResponse> {
+        call_py_method(self.py_namespace.clone(), "list_table_tags", request).await
     }
 }
 

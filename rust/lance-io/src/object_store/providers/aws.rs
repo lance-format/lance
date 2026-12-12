@@ -354,6 +354,31 @@ impl AwsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
+    fn storage_routes_match(
+        &self,
+        opened: &HashMap<String, String>,
+        current: &HashMap<String, String>,
+    ) -> bool {
+        // OpenDAL and the native builder can choose different endpoints from
+        // the same options. Bucket addressing also changes the request path.
+        let route = |options: &HashMap<String, String>| {
+            let options = StorageOptions(options.clone());
+            let mut s3 = options.as_s3_options();
+            (
+                options
+                    .0
+                    .get("use_opendal")
+                    .is_some_and(|v| str_is_truthy(v)),
+                explicit_s3_profile(&options).map(str::to_owned),
+                s3.remove(&AmazonS3ConfigKey::S3Endpoint),
+                s3.remove(&AmazonS3ConfigKey::Endpoint),
+                s3.remove(&AmazonS3ConfigKey::VirtualHostedStyleRequest),
+                options.0.get("enable_virtual_host_style").cloned(),
+            )
+        };
+        route(opened) == route(current)
+    }
+
     async fn new_store(
         &self,
         mut base_path: Url,

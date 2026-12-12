@@ -7,7 +7,7 @@ use super::expiry::{
     ThinningAnchor, ThinningCandidate, ThinningSurvivors, Verdict as ExpiryVerdict, VersionExpiry,
 };
 use super::locations::remove_prefix;
-use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest};
+use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, RetentionTags};
 use crate::dataset::TRANSACTIONS_DIR;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
@@ -66,7 +66,7 @@ pub(super) async fn read_listed_manifest(
     match read_cleanup_manifest(object_store, &location, include_indexes).await {
         Err(error)
             if is_detached_version(location.version)
-                && location.path != canonical
+                && location.path.extension() != Some("manifest")
                 && error.is_not_found() =>
         {
             let location = ManifestLocation {
@@ -144,27 +144,31 @@ impl<'a> CleanupTask<'a> {
         &'a self,
         expiry: &VersionExpiry,
         inspection: CleanupInspection,
+        tags: &RetentionTags,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
         let survivors = Mutex::new(ThinningSurvivors::default());
-        self.manifest_locations(&self.dataset.table_state.base)
-            .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
-            .try_for_each_concurrent(
-                self.dataset.table_state.object_store.io_parallelism(),
-                |location| {
-                    let (inspection, survivors) = (&inspection, &survivors);
-                    async move {
-                        if let Some(candidate) = self
-                            .process_manifest_file(location.clone(), inspection, expiry, false)
-                            .await?
-                        {
-                            survivors.lock().unwrap().offer(candidate, location);
-                        }
-                        Ok(())
+        tags.include_manifests(
+            self.dataset.manifest.branch.as_deref(),
+            self.manifest_locations(&self.dataset.table_state.base),
+        )
+        .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
+        .try_for_each_concurrent(
+            self.dataset.table_state.object_store.io_parallelism(),
+            |location| {
+                let (inspection, survivors) = (&inspection, &survivors);
+                async move {
+                    if let Some(candidate) = self
+                        .process_manifest_file(location.clone(), inspection, expiry, false)
+                        .await?
+                    {
+                        survivors.lock().unwrap().offer(candidate, location);
                     }
-                },
-            )
-            .await?;
+                    Ok(())
+                }
+            },
+        )
+        .await?;
         // Survivors are only known once every manifest has been seen. Re-read
         // one manifest per occupied bucket, keeping the planning pass bounded by
         // bucket count rather than retaining large manifests in memory.
@@ -296,7 +300,11 @@ impl<'a> CleanupTask<'a> {
                 );
                 return Ok(None);
             }
-            Err(error) if location.version < self.read_version && error.is_not_found() => {
+            Err(error)
+                if location.version < self.read_version
+                    && !expiry.is_tagged(location.version)
+                    && error.is_not_found() =>
+            {
                 // Another cleanup may remove an old manifest after this cleanup lists it.
                 // The current manifest is never safe to skip because it anchors our snapshot.
                 debug!(target: "lance::dataset::cleanup",
@@ -318,15 +326,24 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
+        if expiry.is_tagged(location.version)
+            && (manifest.version != location.version
+                || manifest.branch != self.dataset.manifest.branch)
+        {
+            return Err(Error::invalid_input(format!(
+                "Tagged manifest {} on {:?} expected version {}, found {:?} version {}",
+                location.path,
+                self.dataset.manifest.branch,
+                location.version,
+                manifest.branch,
+                manifest.version
+            )));
+        }
         let is_detached = is_detached_version(manifest.version);
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
         if manifest.has_managed_blobs() {
-            let snapshot = self
-                .dataset
-                .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
-                .await?;
-            self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
+            self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
                 .await?;
         }
         let base_data = self.base_data_references(&manifest, in_working_set).await?;

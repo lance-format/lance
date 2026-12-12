@@ -149,6 +149,17 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
         self.calculate_object_store_prefix(url, storage_options)
             .map(Some)
     }
+
+    /// Compare location options that the store prefix omits before using a
+    /// fresh catalog tag list to delete files through an already open store.
+    #[doc(hidden)]
+    fn storage_routes_match(
+        &self,
+        _opened: &HashMap<String, String>,
+        _current: &HashMap<String, String>,
+    ) -> bool {
+        true
+    }
 }
 
 /// Default smallest cache size at which [`ObjectStoreRegistry::get_store()`]

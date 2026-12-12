@@ -1293,6 +1293,7 @@ async fn lineage_retention_covers_inherited_overlay_files() {
             &referenced_branches,
             &expiring_sources,
             &HashSet::new(),
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1527,6 +1528,7 @@ async fn lineage_retention_skips_inline_deletion_paths() {
             &referenced_branches,
             &expiring_sources,
             &HashSet::new(),
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1592,7 +1594,11 @@ async fn keep_set_covers_referenced_overlay_files() {
     )
     .unwrap();
     let inspection = task
-        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .process_manifests(
+            &legacy_expiry(&task),
+            CleanupInspection::default(),
+            &Default::default(),
+        )
         .await
         .unwrap();
     let kept: HashSet<&Path> = inspection
