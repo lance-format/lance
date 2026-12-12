@@ -818,6 +818,12 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         Ok(None)
     }
 
+    /// The bytes loading IVF partition `partition` brings into memory (0 when
+    /// it is in RAM), or `None` when the index cannot tell.
+    async fn ivf_partition_load_bytes(&self, _partition: usize) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Stream stored IVF row IDs in the query handle's row-ID domain.
     ///
     /// Returns `None` if the index cannot enumerate its stored membership.

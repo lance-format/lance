@@ -1420,6 +1420,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -2315,6 +2317,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let error = dataset
             .apply_commit(
@@ -2776,6 +2780,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let error = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
             .with_detached(true)

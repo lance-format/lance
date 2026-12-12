@@ -22,6 +22,7 @@ use lance_core::{
 use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
+use lance_table::format::{InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::{
     ReadBatchFutStream, ReadBatchTask, ReadBatchTaskStream, RowIdAndDeletesConfig,
@@ -30,12 +31,15 @@ use lance_table::utils::stream::{
 use tokio::sync::OnceCell;
 
 use super::{FileFragment, FragReadConfig, FragmentOpenCache, GenericFileReader};
+use crate::caches::DSMetadataCache;
 use crate::overlay::{
     OverlayReadPlanner, OverlayReadSelection, estimate_overlay_reads, merge_overlay_batch,
     plan_overlays, resolve_overlays,
 };
 use crate::read_budget::DecodedColumnWidths;
-use crate::rowids::{RowVersionKind, load_row_id_sequence, load_row_version_sequence};
+use crate::rowids::{
+    RowVersionKind, load_inline_row_ids, load_row_id_sequence, load_row_version_sequence,
+};
 
 const DEFAULT_BATCH_READ_SIZE: u32 = 1024;
 
@@ -176,16 +180,47 @@ impl FileFragment {
 
         let num_physical_rows = self.physical_rows().await?;
 
-        let mut reader = FragmentReader::try_new(
+        // A clone can request stable row IDs after open. Only deferred I/O
+        // needs to keep the original fragment and its store bindings alive.
+        let mut deferred = None;
+        let mut deferred_fragment = || {
+            deferred
+                .get_or_insert_with(|| Arc::new(self.clone()))
+                .clone()
+        };
+        let row_ids = match row_id_sequence {
+            Some(sequence) => ReaderRowIds::Loaded(sequence),
+            None if !self.table.manifest.uses_stable_row_ids() => ReaderRowIds::Addresses,
+            None => {
+                let source = match &self.metadata.row_id_meta {
+                    // Defer malformed lineage errors until row IDs are requested.
+                    Some(RowIdMeta::Inline(ids))
+                        if self.metadata.row_lineage_file(ROW_ID_FIELD_ID).is_ok() =>
+                    {
+                        RowIdSource::Inline {
+                            fragment_id: self.metadata.id,
+                            ids: ids.clone(),
+                            cache: self.table.state.metadata_cache.clone(),
+                        }
+                    }
+                    _ => RowIdSource::Fragment(deferred_fragment()),
+                };
+                ReaderRowIds::Deferred(Arc::new(DeferredRowIds {
+                    source,
+                    sequence: OnceCell::new(),
+                }))
+            }
+        };
+
+        let mut reader = FragmentReader::new(
             self.id(),
             deletion_vec,
-            row_id_sequence,
+            row_ids,
             opened_files,
             ArrowSchema::from(projection),
             self.count_rows().await?,
             num_physical_rows,
-            Arc::new(self.clone()),
-        )?;
+        );
 
         // Plan overlay resolution from coverage metadata (no files opened here); the
         // readers are opened lazily on read, pruned to the rows each read touches.
@@ -193,6 +228,7 @@ impl FileFragment {
             let planner = plan_overlays(self, projection)?;
             if !planner.is_empty() {
                 reader.overlay = Some(OverlayReadState {
+                    fragment: deferred_fragment(),
                     planner: Arc::new(planner),
                     read_config: Arc::new(read_config.clone()),
                     io_stats,
@@ -235,9 +271,7 @@ pub struct FragmentReader {
     /// The deleted row IDs
     deletion_vec: Option<Arc<DeletionVector>>,
 
-    /// Stable row IDs, shared by clones and loaded on demand by current readers.
-    /// An empty cell means not loaded; it does not mean row IDs are addresses.
-    row_id_sequence: Arc<OnceCell<Arc<RowIdSequence>>>,
+    row_ids: ReaderRowIds,
 
     /// ID of the fragment
     fragment_id: usize,
@@ -258,9 +292,6 @@ pub struct FragmentReader {
     /// If false, deleted rows will be removed from the batch, requiring a copy
     make_deletions_null: bool,
 
-    /// Snapshot and request-specific store binding for deferred sequence reads.
-    fragment: Arc<FileFragment>,
-
     /// The last_updated_at version sequence (loaded from fragment metadata)
     last_updated_at_sequence: Option<Arc<lance_table::rowids::version::RowDatasetVersionSequence>>,
 
@@ -280,10 +311,49 @@ pub struct FragmentReader {
     overlay: Option<OverlayReadState>,
 }
 
+#[derive(Clone, Debug)]
+enum ReaderRowIds {
+    Addresses,
+    Loaded(Arc<RowIdSequence>),
+    Deferred(Arc<DeferredRowIds>),
+}
+
+#[derive(Debug)]
+struct DeferredRowIds {
+    source: RowIdSource,
+    sequence: OnceCell<Arc<RowIdSequence>>,
+}
+
+#[derive(Debug)]
+enum RowIdSource {
+    Inline {
+        fragment_id: u64,
+        ids: InlineRowIds,
+        cache: Arc<DSMetadataCache>,
+    },
+    Fragment(Arc<FileFragment>),
+}
+
+impl RowIdSource {
+    async fn load(&self) -> Result<Arc<RowIdSequence>> {
+        match self {
+            Self::Inline {
+                fragment_id,
+                ids,
+                cache,
+            } => load_inline_row_ids(cache, *fragment_id, ids).await,
+            Self::Fragment(fragment) => {
+                load_row_id_sequence(fragment.table(), fragment.metadata()).await
+            }
+        }
+    }
+}
+
 /// What [`FragmentReader`] needs to resolve overlays at read time: the coverage
 /// plan and configuration for opening overlay readers once the read's rows are known.
 #[derive(Clone, Debug)]
 struct OverlayReadState {
+    fragment: Arc<FileFragment>,
     planner: Arc<OverlayReadPlanner>,
     read_config: Arc<FragReadConfig>,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
@@ -303,14 +373,13 @@ impl Clone for FragmentReader {
                 .collect::<Vec<_>>(),
             output_schema: self.output_schema.clone(),
             deletion_vec: self.deletion_vec.clone(),
-            row_id_sequence: self.row_id_sequence.clone(),
+            row_ids: self.row_ids.clone(),
             fragment_id: self.fragment_id,
             with_row_id: self.with_row_id,
             with_row_addr: self.with_row_addr,
             with_row_last_updated_at_version: self.with_row_last_updated_at_version,
             with_row_created_at_version: self.with_row_created_at_version,
             make_deletions_null: self.make_deletions_null,
-            fragment: self.fragment.clone(),
             last_updated_at_sequence: self.last_updated_at_sequence.clone(),
             created_at_sequence: self.created_at_sequence.clone(),
             num_rows: self.num_rows,
@@ -397,7 +466,7 @@ impl FragmentReader {
             estimate_overlay_reads(
                 &overlay.planner,
                 &ranges,
-                &self.fragment,
+                &overlay.fragment,
                 &overlay.read_config,
                 overlay.io_stats.as_ref(),
                 widths,
@@ -416,49 +485,51 @@ impl std::fmt::Display for FragmentReader {
 }
 
 impl FragmentReader {
-    #[allow(clippy::too_many_arguments)]
-    fn try_new(
+    fn new(
         fragment_id: usize,
         deletion_vec: Option<Arc<DeletionVector>>,
-        row_id_sequence: Option<Arc<RowIdSequence>>,
+        row_ids: ReaderRowIds,
         readers: Vec<Box<dyn GenericFileReader>>,
         output_schema: ArrowSchema,
         num_rows: usize,
         num_physical_rows: usize,
-        fragment: Arc<FileFragment>,
-    ) -> Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             readers,
             output_schema,
             deletion_vec,
-            row_id_sequence: Arc::new(OnceCell::new_with(row_id_sequence)),
+            row_ids,
             fragment_id,
             with_row_id: false,
             with_row_addr: false,
             with_row_last_updated_at_version: false,
             with_row_created_at_version: false,
             make_deletions_null: false,
-            fragment,
             last_updated_at_sequence: None,
             created_at_sequence: None,
             num_rows,
             num_physical_rows,
             overlay: None,
-        })
+        }
     }
 
     async fn row_id_sequence(&self) -> Result<Option<Arc<RowIdSequence>>> {
-        if !self.with_row_id || !self.fragment.table.manifest.uses_stable_row_ids() {
+        if !self.with_row_id {
             return Ok(None);
         }
-        // Readers may enable row IDs after open, including on a clone. Keep
-        // successful loads even when the session cache is disabled, but allow
-        // retries after a failed or cancelled load.
-        let sequence = self
-            .row_id_sequence
-            .get_or_try_init(|| load_row_id_sequence(&self.fragment.table, &self.fragment.metadata))
-            .await?;
-        Ok(Some(sequence.clone()))
+        match &self.row_ids {
+            ReaderRowIds::Addresses => Ok(None),
+            ReaderRowIds::Loaded(sequence) => Ok(Some(sequence.clone())),
+            ReaderRowIds::Deferred(deferred) => {
+                // Share successful loads across clones, but allow retry after
+                // an error or cancellation even when the session cache is off.
+                let ids = deferred
+                    .sequence
+                    .get_or_try_init(|| deferred.source.load())
+                    .await?;
+                Ok(Some(ids.clone()))
+            }
+        }
     }
 
     #[doc(hidden)]
@@ -553,7 +624,7 @@ impl FragmentReader {
         let plans = resolve_overlays(
             &overlay.planner,
             &selection,
-            &self.fragment,
+            &overlay.fragment,
             &overlay.read_config,
             overlay.io_stats.clone(),
         )

@@ -219,15 +219,13 @@ async fn test_prewarm_with_positions_populates_separate_position_cache() {
     );
 }
 
-#[tokio::test]
-async fn test_best_effort_prewarm_reports_missing_requested_positions() {
-    let tmpdir = TempObjDir::default();
+/// A V2 index with positions: two tokens in one document.
+async fn write_positioned_v2_index(tmpdir: &TempObjDir) -> Arc<LanceIndexStore> {
     let store = Arc::new(LanceIndexStore::new(
         ObjectStore::local().into(),
-        tmpdir.clone(),
+        (**tmpdir).clone(),
         Arc::new(LanceCache::no_cache()),
     ));
-
     let params = InvertedIndexParams::default()
         .with_position(true)
         .format_version(InvertedListFormatVersion::V2);
@@ -253,6 +251,45 @@ async fn test_best_effort_prewarm_reports_missing_requested_positions() {
     builder.docs.append(100, 2);
     builder.write(store.as_ref()).await.unwrap();
     write_test_metadata(&store, vec![0], params).await;
+    store
+}
+
+/// A posting list loaded for a search keeps the read charges of its
+/// postings and of a phrase's positions while it is held, unless the cache
+/// keeps them in RAM; grouped and per-token loads alike.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_loaded_posting_keeps_its_charges_while_held(
+    #[values(false, true)] per_token: bool,
+    #[values(false, true)] phrase: bool,
+) {
+    use crate::scalar::budget_test_util::{
+        assert_charge_while_held, budgeted, ram_and_below_ram_caches,
+    };
+    let tmpdir = TempObjDir::default();
+    let store = write_positioned_v2_index(&tmpdir).await;
+    for (cache, kept_in_ram) in ram_and_below_ram_caches() {
+        let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+        let mut posting_reader = PostingListReader::try_new(reader, &cache).await.unwrap();
+        if per_token {
+            posting_reader.grouping = PostingGrouping::None;
+        }
+        let (budget, metrics) = budgeted();
+        let posting = posting_reader
+            .posting_list(0, phrase, &metrics)
+            .await
+            .unwrap();
+        assert_eq!(posting.has_position(), phrase);
+        assert_charge_while_held(&budget, kept_in_ram);
+        drop(posting);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_best_effort_prewarm_reports_missing_requested_positions() {
+    let tmpdir = TempObjDir::default();
+    let store = write_positioned_v2_index(&tmpdir).await;
 
     let cache = Arc::new(LanceCache::with_backend(Arc::new(
         RejectPositionsCacheBackend::new(1 << 20),

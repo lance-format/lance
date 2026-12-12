@@ -521,6 +521,89 @@ async fn test_proven_fts_keeps_legacy_publication_without_transfer(
 }
 
 #[tokio::test]
+async fn test_unrebound_fts_receipt_cannot_restore_v0_staged_coverage() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::index::loading::DatasetIndexInternalExt;
+    use lance_index::metrics::NoOpMetricsCollector;
+
+    let mut table = write_staged_publication_fixture("memory://").await;
+    let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    table
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("sibling".into()),
+            &btree,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut table =
+        table.with_object_store_wrappers([
+            Arc::new(OverrideStagedIdentity { etag: None }) as Arc<dyn WrappingObjectStore>
+        ]);
+    let params = InvertedIndexParams::default();
+    let staged = CreateIndexBuilder::new(&mut table, &["text"], IndexType::Inverted, &params)
+        .fragments(vec![0, 1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let uuid = staged.uuid;
+    let directory = table.indices_dir().join(uuid.to_string());
+    let receipt = directory.clone().join(STAGED_COVERAGE_FILE);
+    let before = table
+        .table_state
+        .object_store
+        .read_one_all(&receipt)
+        .await
+        .unwrap();
+    compact_files(
+        &mut table,
+        CompactionOptions {
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let mut projected = staged.fragment_bitmap.clone().unwrap();
+    let reuse = table
+        .open_frag_reuse_index(&NoOpMetricsCollector)
+        .await
+        .unwrap()
+        .unwrap();
+    reuse.remap_fragment_bitmap(&mut projected).unwrap();
+    assert_eq!(&projected, table.fragment_bitmap().as_ref());
+
+    table
+        .commit_existing_index_segments("text_idx", "text", vec![staged])
+        .await
+        .unwrap();
+    let after = table
+        .table_state
+        .object_store
+        .read_one_all(&receipt)
+        .await
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "the staging receipt could not be transferred"
+    );
+    assert!(
+        table
+            .table_state
+            .object_store
+            .exists(&directory.join(lance_index::scalar::inverted::METADATA_FILE))
+            .await
+            .unwrap()
+    );
+    let indices = load_all_indices_by_name(&table, "text_idx").await.unwrap();
+    assert_eq!(indices[0].uuid, uuid);
+    assert!(indices[0].fragment_bitmap.as_ref().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_publish_staged_btree_from_latest_after_config_cleanup() {
     let dir = TempStrDir::default();
     let mut build = write_staged_publication_fixture(dir.as_str()).await;

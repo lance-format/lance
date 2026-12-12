@@ -40,7 +40,8 @@ use super::{
 };
 use crate::index::PreFilter;
 use crate::index::vector::ivf::search_memory::{
-    AdmittedPartition, PartitionReservation, admit_partitions, search_memory, with_partition_memory,
+    AdmittedPartition, PartitionReservation, admit_partitions, search_memory,
+    with_partition_holder, with_partition_memory,
 };
 
 #[cfg(test)]
@@ -862,7 +863,10 @@ pub(super) async fn search_partitions_batch(
                 pre_filter.clone(),
                 load_metrics.clone(),
             );
-            async move { Result::Ok((loaded.await?, probing_queries)) }
+            async move {
+                let (loaded, holder) = with_partition_holder(loaded).await;
+                Result::Ok((loaded?, probing_queries, holder))
+            }
         })
         .buffered(load_parallelism)
         .chunks(*STREAMING_SEARCH_BATCH_SIZE);
@@ -891,7 +895,7 @@ pub(super) async fn search_partitions_batch(
         // partitions in sorted order, so heap insertion order (and thus the
         // tie-break above) matches scoring the chunk on a single task.
         probes_per_query.fill(0);
-        for (_, probing_queries) in chunk.iter() {
+        for (_, probing_queries, _) in chunk.iter() {
             for (query_index, _) in probing_queries {
                 probes_per_query[*query_index] += 1;
             }
@@ -913,7 +917,7 @@ pub(super) async fn search_partitions_batch(
                 search_metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
                 let mut range_heaps = range_heaps;
                 scratch_pool.with_scratch(|scratch| -> Result<()> {
-                    for (partition, probing_queries) in chunk.iter() {
+                    for (partition, probing_queries, _) in chunk.iter() {
                         // Each partition's probing queries are in ascending order.
                         let start = probing_queries.partition_point(|(q, _)| *q < range.start);
                         let end = probing_queries.partition_point(|(q, _)| *q < range.end);

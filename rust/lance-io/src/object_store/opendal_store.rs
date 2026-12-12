@@ -5,9 +5,7 @@ use std::fmt;
 use std::ops::Range;
 
 use bytes::Bytes;
-use futures::{StreamExt, stream::BoxStream};
-#[cfg(feature = "tos")]
-use futures::{TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance_derive::async_trait;
 use object_store::path::Path;
 use object_store::{
@@ -16,9 +14,7 @@ use object_store::{
     RenameOptions,
 };
 use object_store_opendal::OpendalStore as InnerOpendalStore;
-#[cfg(feature = "tos")]
-use opendal::raw::percent_decode_path;
-use opendal::{ErrorKind, Operator};
+use opendal::{ErrorKind, Operator, raw::percent_decode_path};
 
 use crate::object_reader::ConditionalGetSupport;
 use crate::object_store::SnapshotGet;
@@ -34,13 +30,14 @@ use std::sync::{Arc, Mutex};
 /// The upstream bridge percent-encodes listed locations with [`Path::from`].
 /// Lance builds dataset base paths with [`Path::from_url_path`], so the
 /// request and the listing can spell the same directory differently. The default
-/// [`OSObjectStore::list_with_offset`] compares the normalized locations.
+/// [`OSObjectStore::list_with_offset`] filters after normalization because
+/// percent encoding can change a key's sort order.
 #[derive(Debug, Clone)]
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
+    operator: Operator,
+    is_directory_view: bool,
     snapshot_reads: Option<InnerOpendalStore>,
-    #[cfg(feature = "tos")]
-    tos: Option<Operator>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
     is_huggingface: bool,
@@ -49,13 +46,20 @@ pub(super) struct OpendalStore {
 impl OpendalStore {
     pub(super) fn new(operator: Operator) -> Self {
         Self {
-            #[cfg(feature = "tos")]
-            tos: (operator.info().scheme() == "tos").then(|| operator.clone()),
-            inner: InnerOpendalStore::new(operator),
+            inner: InnerOpendalStore::new(operator.clone()),
+            operator,
+            is_directory_view: false,
             snapshot_reads: None,
             is_huggingface: false,
             #[cfg(feature = "aws")]
             s3: None,
+        }
+    }
+
+    pub(super) fn directory_view(&self) -> Self {
+        Self {
+            is_directory_view: true,
+            ..self.clone()
         }
     }
 
@@ -74,6 +78,22 @@ impl OpendalStore {
     pub(super) fn with_huggingface_metadata(mut self) -> Self {
         self.is_huggingface = true;
         self
+    }
+}
+
+fn opendal_error(error: opendal::Error, path: &str) -> object_store::Error {
+    match error.kind() {
+        ErrorKind::NotFound => object_store::Error::NotFound {
+            path: path.to_owned(),
+            source: Box::new(error),
+        },
+        ErrorKind::Unsupported => object_store::Error::NotSupported {
+            source: Box::new(error),
+        },
+        _ => object_store::Error::Generic {
+            store: "OpendalStore",
+            source: Box::new(error),
+        },
     }
 }
 
@@ -143,7 +163,7 @@ struct RecursiveListingPrefix {
 
 impl RecursiveListingPrefix {
     fn new(requested: &Path) -> Option<Self> {
-        let listed = Path::from(opendal::raw::percent_decode_path(requested.as_ref()));
+        let listed = Path::from(percent_decode_path(requested.as_ref()));
         (requested != &listed).then(|| Self {
             requested: requested.clone(),
             listed,
@@ -187,82 +207,6 @@ fn normalize_object_meta(
         normalize_huggingface_etag(&mut meta);
     }
     Ok(meta)
-}
-
-#[cfg(feature = "tos")]
-fn list_tos_objects(
-    operator: Operator,
-    prefix: Option<&Path>,
-) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-    // The bridge filters out directories. For hierarchical TOS, marker objects
-    // must reach recursive deletion through the same listing and path wrappers
-    // as ordinary objects so each parent can be removed after its children.
-    let prefix = prefix.cloned();
-    stream::once(async move {
-        let path = match &prefix {
-            Some(prefix) => {
-                let raw = prefix.as_ref();
-                // Keep the bridge's prefix validation when bypassing its listing.
-                if raw.contains("%2F") || raw.contains("%2f") {
-                    return Err(object_store::Error::NotSupported {
-                        source: "path parts containing `/` cannot be mapped to an OpenDAL path"
-                            .into(),
-                    });
-                }
-                format!("{}/", percent_decode_path(raw))
-            }
-            None => String::new(),
-        };
-        let lister = operator
-            .lister_with(&path)
-            .recursive(true)
-            .await
-            .map_err(|error| tos_list_error(error, &path))?;
-        Ok(lister.map(move |entry| {
-            let entry = entry.map_err(|error| tos_list_error(error, &path))?;
-            let metadata = entry.metadata();
-            let last_modified = metadata
-                .last_modified()
-                .and_then(|value| {
-                    let timestamp = value.into_inner();
-                    chrono::DateTime::from_timestamp(
-                        timestamp.as_second(),
-                        timestamp.subsec_nanosecond() as u32,
-                    )
-                })
-                .unwrap_or_default();
-            Ok(ObjectMeta {
-                location: Path::from(entry.path()),
-                last_modified,
-                size: metadata.content_length(),
-                e_tag: metadata.etag().map(str::to_owned),
-                version: metadata.version().map(str::to_owned),
-            })
-        }))
-    })
-    .try_flatten()
-    .boxed()
-}
-
-#[cfg(feature = "tos")]
-fn tos_list_error(error: opendal::Error, path: &str) -> object_store::Error {
-    let kind = error.kind();
-    let source = Box::new(error);
-    match kind {
-        ErrorKind::NotFound => object_store::Error::NotFound {
-            path: path.to_owned(),
-            source,
-        },
-        ErrorKind::Unsupported => object_store::Error::NotSupported { source },
-        ErrorKind::PermissionDenied => object_store::Error::PermissionDenied {
-            path: path.to_owned(),
-            source,
-        },
-        kind => object_store::Error::Generic {
-            store: kind.into_static(),
-            source,
-        },
-    }
 }
 
 #[async_trait]
@@ -357,16 +301,35 @@ impl OSObjectStore for OpendalStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
+        if !self.is_directory_view {
+            return self.inner.delete_stream(locations);
+        }
+        let operator = self.operator.clone();
+        locations
+            .and_then(move |location| {
+                let operator = operator.clone();
+                async move {
+                    // This view bypasses the bridge to retain the trailing slash.
+                    // Apply its encoded-separator check before decoding the path.
+                    let raw = location.as_ref();
+                    if raw.contains("%2F") || raw.contains("%2f") {
+                        return Err(object_store::Error::NotSupported {
+                            source: "path parts containing `/` cannot be mapped to an OpenDAL path"
+                                .into(),
+                        });
+                    }
+                    let path = format!("{}/", percent_decode_path(raw));
+                    operator
+                        .delete(&path)
+                        .await
+                        .map_err(|error| opendal_error(error, &path))?;
+                    Ok(location)
+                }
+            })
+            .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        #[cfg(feature = "tos")]
-        let listed = match &self.tos {
-            Some(operator) => list_tos_objects(operator.clone(), prefix),
-            None => self.inner.list(prefix),
-        };
-        #[cfg(not(feature = "tos"))]
         let listed = self.inner.list(prefix);
         let prefix = prefix.and_then(RecursiveListingPrefix::new);
         let is_huggingface = self.is_huggingface;
@@ -401,8 +364,15 @@ impl OSObjectStore for OpendalStore {
                 normalize_huggingface_etag(object);
             }
         }
-        for common_prefix in &mut result.common_prefixes {
-            *common_prefix = normalize_delimited_location(common_prefix, prefix)?;
+        // Directory paths go directly to subsequent list/delete calls. Restore
+        // only the requested prefix so those calls do not decode literal escapes
+        // in descendants twice.
+        if let Some(prefix) = prefix.and_then(RecursiveListingPrefix::new) {
+            for common_prefix in &mut result.common_prefixes {
+                if let Some(location) = prefix.restore(common_prefix)? {
+                    *common_prefix = location;
+                }
+            }
         }
         Ok(result)
     }
@@ -517,6 +487,13 @@ mod tests {
                     .list_with_delimiter(Some(&base))
                     .await
                     .unwrap_err(),
+                store.inner.list(Some(&base)).try_next().await.unwrap_err(),
+                store
+                    .inner
+                    .list_with_offset(Some(&base), &report)
+                    .try_next()
+                    .await
+                    .unwrap_err(),
                 store.inner.get(&report).await.unwrap_err(),
                 store.inner.delete(&report).await.unwrap_err(),
             ];
@@ -614,5 +591,40 @@ mod tests {
         assert_eq!(delimited.objects.len(), 1);
         assert_eq!(delimited.objects[0].location, direct_location);
         assert_eq!(delimited.common_prefixes, vec![base.clone().join("data")]);
+    }
+
+    #[tokio::test]
+    async fn test_list_with_offset_orders_encoded_file_paths() {
+        let operator = Operator::new(Memory::default()).unwrap();
+        operator.create_dir("dataset/empty/").await.unwrap();
+        for path in ["dataset/a#b", "dataset/a$b"] {
+            operator.write(path, "data").await.unwrap();
+        }
+        let store = OpendalStore::new(operator);
+        let prefix = Path::from("dataset");
+        let offset = prefix.clone().join("a$b");
+        let locations = store
+            .list_with_offset(Some(&prefix), &offset)
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(locations, [prefix.join("a#b")]);
+    }
+
+    #[rstest]
+    #[case::uppercase("dataset/run%2Fone")]
+    #[case::lowercase("dataset/run%2fone")]
+    #[tokio::test]
+    async fn test_directory_view_rejects_encoded_separator(#[case] location: &str) {
+        let operator = Operator::new(Memory::default()).unwrap();
+        let nested_directory = "dataset/run/one/";
+        operator.create_dir(nested_directory).await.unwrap();
+        let store = OpendalStore::new(operator.clone());
+        let location = Path::parse(location).unwrap();
+        let error = store.directory_view().delete(&location).await.unwrap_err();
+        assert!(matches!(error, object_store::Error::NotSupported { .. }));
+        assert!(error.to_string().contains("path parts containing `/`"));
+        assert!(operator.exists(nested_directory).await.unwrap());
     }
 }

@@ -1032,6 +1032,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1057,6 +1059,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1080,6 +1084,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1120,6 +1126,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -1245,6 +1253,8 @@ mod tests {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
+                minor_version: 0,
             };
 
             let metric = metric_type_from_index_metadata(&index);

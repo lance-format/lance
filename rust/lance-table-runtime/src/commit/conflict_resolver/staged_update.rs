@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::commit::transactions::read_rebase_parent_manifest;
 use crate::io::deletion::deletion_mask_shrank;
 use arrow_schema::DataType;
 use lance_core::datatypes::Schema;
@@ -15,6 +16,8 @@ pub(super) struct RowHistory {
     read: Table,
     inserted_row_count: Option<u64>,
     latest: HashMap<u64, (u64, Option<DeletionFile>)>,
+    // Committed postimages whose last-updated stamp differs from our read snapshot.
+    inherited_stamps_to_check: HashMap<u64, Vec<Fragment>>,
     // First mutation of fragments absent at the staged read version.
     first_new_changes: HashMap<u64, u64>,
     superseded: Vec<(u64, u64, Option<DeletionFile>)>,
@@ -29,11 +32,19 @@ impl RowHistory {
             read: read.clone(),
             inserted_row_count,
             latest: HashMap::new(),
+            inherited_stamps_to_check: HashMap::new(),
             first_new_changes: HashMap::new(),
             superseded: Vec::new(),
             check_intermediate_keys: None,
             key_error: None,
         })
+    }
+
+    pub(super) fn require_inherited_stamp(&mut self, version: u64, fragment: &Fragment) {
+        self.inherited_stamps_to_check
+            .entry(version)
+            .or_default()
+            .push(fragment.clone());
     }
 }
 
@@ -85,7 +96,7 @@ impl TransactionRebase<'_> {
                 || !updated_fragments.iter().all(|written| {
                     self.initial_fragments
                         .get(&written.id)
-                        .is_some_and(|(read, _)| same_row_layout(read, written))
+                        .is_some_and(|(read, _)| is_deletion_only_post_image(written, read))
                 }))
         {
             self.affected_rows = None;
@@ -213,6 +224,27 @@ impl TransactionRebase<'_> {
                 ).into(),
             )
         };
+        for (version, fragments) in std::mem::take(&mut history.inherited_stamps_to_check) {
+            let parent_version = version.checked_sub(1).ok_or_else(|| {
+                Error::invalid_input("A committed fragment change must have a positive version")
+            })?;
+            let parent = read_rebase_parent_manifest(dataset, parent_version)
+                .await
+                .map_err(|error| {
+                    Error::retryable_commit_conflict_source(
+                        version,
+                        format!("Cannot verify retained row versions at parent {parent_version}: {error}").into(),
+                    )
+                })?;
+            for fragment in fragments {
+                if !parent
+                    .find_present_fragment(fragment.id)
+                    .is_some_and(|previous| is_deletion_only_post_image(&fragment, previous))
+                {
+                    return Err(conflict(fragment.id, version));
+                }
+            }
+        }
         let read = &history.read;
         let rows = self.affected_rows;
         let check_keys = history.check_intermediate_keys.unwrap_or(false);
@@ -450,7 +482,7 @@ fn overlaps_deletion(moved: &RowAddrSelection, deleted: &DeletionVector) -> bool
 }
 
 // Manifest assembly carries current overlays, clustering and generic metadata
-// forward. None of them changes the physical offsets in a staged row set.
+// forward. Last-updated stamps can advance without changing this layout.
 pub(super) fn same_row_layout(read: &Fragment, written: &Fragment) -> bool {
     let Fragment {
         id,
@@ -459,7 +491,7 @@ pub(super) fn same_row_layout(read: &Fragment, written: &Fragment) -> bool {
         deletion_file: _,
         row_id_meta,
         physical_rows,
-        last_updated_at_version_meta,
+        last_updated_at_version_meta: _,
         created_at_version_meta,
         clustering_id: _,
         metadata: _,
@@ -468,6 +500,5 @@ pub(super) fn same_row_layout(read: &Fragment, written: &Fragment) -> bool {
         && files == &written.files
         && row_id_meta == &written.row_id_meta
         && physical_rows == &written.physical_rows
-        && last_updated_at_version_meta == &written.last_updated_at_version_meta
         && created_at_version_meta == &written.created_at_version_meta
 }

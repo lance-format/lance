@@ -1268,14 +1268,33 @@ impl Planner {
                             let key = Box::new(self.parse_sql_expr(index)?);
                             GetFieldAccess::ListIndex { key }
                         }
-                        AccessExpr::Subscript(Subscript::Slice { .. }) => {
-                            return Err(Error::invalid_input("Slice subscript is not supported"));
-                        }
+                        AccessExpr::Subscript(Subscript::Slice {
+                            lower_bound,
+                            upper_bound,
+                            stride,
+                        }) => GetFieldAccess::ListRange {
+                            // Match DataFusion SQL: both bounds are required and
+                            // the array_slice kernel owns index/stride semantics.
+                            start: Box::new(self.parse_sql_expr(
+                                lower_bound.as_ref().ok_or_else(|| {
+                                    Error::invalid_input("Slice subscript requires a lower bound")
+                                })?,
+                            )?),
+                            stop: Box::new(self.parse_sql_expr(
+                                upper_bound.as_ref().ok_or_else(|| {
+                                    Error::invalid_input("Slice subscript requires an upper bound")
+                                })?,
+                            )?),
+                            stride: Box::new(match stride {
+                                Some(stride) => self.parse_sql_expr(stride)?,
+                                None => Expr::Literal(ScalarValue::Int64(Some(1)), None),
+                            }),
+                        },
                         _ => {
                             // Handle other cases like JSON access
                             // Note: JSON access is not supported in lance
                             return Err(Error::invalid_input(
-                                "Only dot notation or index access is supported for field access",
+                                "Only dot notation, index access, or array slicing is supported for field access",
                             ));
                         }
                     };
@@ -1342,8 +1361,7 @@ impl Planner {
         Ok(coerce_filter_type_to_boolean(resolved))
     }
 
-    /// Rewrite each `array_any_match(list, x -> predicate)` in a parsed filter
-    /// to `any_element(list, 'predicate')`, and reject any other lambda.
+    /// Rewrite supported list predicate lambdas in a filter to scalar calls.
     pub(crate) fn rewrite_filter_lambdas(&self, filter: &mut SQLExpr) -> Result<()> {
         crate::udf::rewrite_element_lambdas(filter, |list| {
             let expr = self.parse_sql_expr(list)?;
@@ -1584,9 +1602,9 @@ mod tests {
 
     use arrow::datatypes::{Float64Type, Int64Type};
     use arrow_array::{
-        ArrayRef, BooleanArray, Float32Array, Int32Array, Int64Array, RecordBatch, StringArray,
-        StructArray, Time32SecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+        Array, ArrayRef, BooleanArray, Float32Array, Int32Array, Int64Array, RecordBatch,
+        StringArray, StructArray, Time32SecondArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Fields, Schema};
     use datafusion::{
@@ -3457,6 +3475,170 @@ mod tests {
             .unwrap();
 
         assert_eq!(expr, expected);
+    }
+
+    #[rstest]
+    #[case::inclusive("1:3", "1, 3", vec![Some(10), None, Some(30)])]
+    #[case::stride("1:4:2", "1, 4, 2", vec![Some(10), Some(30)])]
+    #[case::negative("-3:-1", "-3, -1", vec![None, Some(30), Some(40)])]
+    #[case::reverse("4:1:-2", "4, 1, -2", vec![Some(40), None])]
+    #[case::clamped("-10:20", "-10, 20", vec![Some(10), None, Some(30), Some(40)])]
+    #[case::outside("8:10", "8, 10", vec![])]
+    #[case::wrong_direction("3:1", "3, 1", vec![])]
+    #[case::expression("1 + 1:4 - 1", "1 + 1, 4 - 1", vec![None, Some(30)])]
+    fn test_array_slice_expression(
+        #[case] bounds: &str,
+        #[case] arguments: &str,
+        #[case] expected: Vec<Option<i64>>,
+        #[values(false, true)] large: bool,
+    ) {
+        let rows = vec![
+            Some(vec![Some(10), None, Some(30), Some(40)]),
+            Some(vec![]),
+            None,
+        ];
+        let input: ArrayRef = if large {
+            Arc::new(arrow_array::LargeListArray::from_iter_primitive::<
+                Int64Type,
+                _,
+                _,
+            >(rows))
+        } else {
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows))
+        };
+        let batch = RecordBatch::try_from_iter([("items", input)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let slice = planner.parse_expr(&format!("items[{bounds}]")).unwrap();
+        let function = planner
+            .parse_expr(&format!("array_slice(items, {arguments})"))
+            .unwrap();
+        let evaluate = |expr| {
+            let expr = planner.optimize_expr(expr).unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+        let actual = evaluate(slice);
+        assert_eq!(actual.as_ref(), evaluate(function).as_ref());
+        let expected_rows = vec![Some(expected), Some(vec![]), None];
+        let expected: ArrayRef = if large {
+            Arc::new(arrow_array::LargeListArray::from_iter_primitive::<
+                Int64Type,
+                _,
+                _,
+            >(expected_rows))
+        } else {
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                expected_rows,
+            ))
+        };
+        assert_eq!(actual.as_ref(), expected.as_ref());
+    }
+
+    #[rstest]
+    #[case::lower("items[:2]", "lower bound")]
+    #[case::upper("items[1:]", "upper bound")]
+    #[case::both("items[:]", "lower bound")]
+    fn test_array_slice_requires_bounds(#[case] sql: &str, #[case] message: &str) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+            true,
+        )]));
+        let error = Planner::new(schema).parse_expr(sql).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[test]
+    fn test_array_slice_dynamic_bounds() {
+        let values = ListArray::from_iter_primitive::<Int64Type, _, _>(
+            (0..4).map(|_| Some(vec![Some(10), Some(20), Some(30), Some(40)])),
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            ("items", Arc::new(values) as ArrayRef),
+            (
+                "lo",
+                Arc::new(Int64Array::from(vec![Some(1), Some(4), None, Some(1)])),
+            ),
+            (
+                "hi",
+                Arc::new(Int64Array::from(vec![Some(4), Some(1), Some(3), Some(4)])),
+            ),
+            (
+                "step",
+                Arc::new(Int64Array::from(vec![Some(2), Some(-2), Some(1), None])),
+            ),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_expr("items[lo:hi:step]").unwrap())
+            .unwrap();
+        let actual = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(4)
+            .unwrap();
+        let expected = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(10), Some(30)]),
+            Some(vec![Some(40), Some(20)]),
+            None,
+            None,
+        ]);
+        assert_eq!(actual.as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_array_slice_nested_fixed_size_list() {
+        let values = arrow_array::FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
+            vec![Some(vec![Some(10), Some(20), Some(30)])],
+            3,
+        );
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("items", values.data_type().clone(), true)),
+            Arc::new(values) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([("nested", Arc::new(nested) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_expr("nested.items[1:3:2][2]").unwrap())
+            .unwrap();
+        let actual = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(1)
+            .unwrap();
+        assert_eq!(actual.as_ref(), &Int64Array::from(vec![30]));
+    }
+
+    #[test]
+    fn test_array_slice_zero_stride() {
+        let values =
+            ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
+        let batch = RecordBatch::try_from_iter([("items", Arc::new(values) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_expr("items[1:2:0]").unwrap())
+            .unwrap();
+        let error = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap_err();
+        assert!(
+            matches!(error, datafusion::error::DataFusionError::Execution(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("cannot be 0"), "{error}");
     }
 
     #[test]

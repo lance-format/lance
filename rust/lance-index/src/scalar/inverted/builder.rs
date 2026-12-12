@@ -37,7 +37,7 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::limit_compute_concurrency;
 use lance_core::utils::tokio::{
     capture_compute_concurrency, get_global_num_compute_intensive_cpus,
-    get_num_compute_intensive_cpus, spawn_cpu,
+    get_num_compute_intensive_cpus, spawn, spawn_cpu,
 };
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
@@ -45,7 +45,7 @@ use lance_io::object_store::ObjectStore;
 use lance_select::RowSetOps;
 pub(super) use memory::constrained_posting_read_chunk_target_bytes;
 use memory::{
-    PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
+    FtsBuildMemoryPolicy, PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
     resolve_finalize_budget_bytes, resolve_num_workers_with_cgroup,
 };
 use object_store::path::Path;
@@ -1150,90 +1150,124 @@ impl InvertedIndexBuilder {
         );
         let can_copy = target == PartitionWriteTarget::Staged
             || !src_store.is_same_storage_binding(dest_store);
+        let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
         let covering_read_bytes = if covered.is_empty() {
             None
         } else {
-            resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params))
-                .covering_read_bytes
+            policy.covering_read_bytes
         };
-        let mut files = Vec::new();
-        // A deletion requires a full posting builder. Finish writing each
-        // partition before loading the next so only one builder stays resident.
-        for &part_id in &self.partitions {
-            let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
-            let carried = (!covered.is_empty()).then(|| RemappedColumns {
-                reader: reader.clone(),
-                fields: covered,
-                removed: &[],
-                batch_bytes: covering_read_bytes,
-            });
-            let mut docs = DocSet::load(reader, false, None).await?;
-            let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
-            if can_copy && docs.remap(&resolved).is_empty() {
-                let posting_src = posting_file_path(part_id);
-                let source_schema =
-                    Schema::from(src_store.open_index_file(&posting_src).await?.schema());
-                // Keep the copy path for partitions already in the segment's
-                // write format. Older distributed partitions can need a rewrite
-                // even when every document keeps its slot.
-                if source_schema == *posting_schema {
-                    drop(resolved);
-                    let token_src = token_file_path(part_id);
-                    let posting_dst = target.posting_path(part_id);
-                    let token_dst = target.token_path(part_id);
-                    let doc_dst = target.doc_path(part_id);
-                    let (posting_file, token_file, doc_file) = tokio::try_join!(
-                        src_store.copy_index_file_to(&posting_src, &posting_dst, dest_store),
-                        src_store.copy_index_file_to(&token_src, &token_dst, dest_store),
-                        InnerBuilder::write_docs_inner(
-                            part_id,
-                            docs.identity_column(),
-                            dest_store,
-                            &docs,
-                            &doc_dst,
-                            carried,
-                            None,
-                        ),
-                    )?;
-                    files.extend([posting_file, token_file, doc_file]);
-                    continue;
-                }
-            }
-            drop(docs);
+        let concurrency = self.remap_concurrency(&src_store, &policy).await;
+        let write_store = bounded_write_store(dest_store, &policy)?;
+        let write_store = write_store.as_ref();
+        let posting_schema = &posting_schema;
+        let (token_set_format, segment_format, segment_block_size) = (
+            self.token_set_format,
+            self.format_version,
+            self.params.block_size,
+        );
+        // Ordered, so files come out in partition order as in a sequential remap.
+        let mut partition_files = futures::stream::iter(self.partitions.iter().copied())
+            .map(|part_id| {
+                let src_store = src_store.clone();
+                async move {
+                    let mut files = Vec::new();
+                    let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
+                    let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                        reader: reader.clone(),
+                        fields: covered,
+                        removed: &[],
+                        batch_bytes: covering_read_bytes,
+                    });
+                    let mut docs = DocSet::load(reader, false, None).await?;
+                    let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
+                    if can_copy && docs.remap(&resolved).is_empty() {
+                        let posting_src = posting_file_path(part_id);
+                        let source_schema =
+                            Schema::from(src_store.open_index_file(&posting_src).await?.schema());
+                        // Keep the copy path for partitions already in the segment's
+                        // write format. Older distributed partitions can need a rewrite
+                        // even when every document keeps its slot.
+                        if source_schema == **posting_schema {
+                            drop(resolved);
+                            let token_src = token_file_path(part_id);
+                            let posting_dst = target.posting_path(part_id);
+                            let token_dst = target.token_path(part_id);
+                            let doc_dst = target.doc_path(part_id);
+                            let (posting_file, token_file, doc_file) = tokio::try_join!(
+                                src_store.copy_index_file_to(
+                                    &posting_src,
+                                    &posting_dst,
+                                    dest_store
+                                ),
+                                src_store.copy_index_file_to(&token_src, &token_dst, dest_store),
+                                InnerBuilder::write_docs_inner(
+                                    part_id,
+                                    docs.identity_column(),
+                                    dest_store,
+                                    &docs,
+                                    &doc_dst,
+                                    carried,
+                                    None,
+                                ),
+                            )?;
+                            files.extend([posting_file, token_file, doc_file]);
+                            return Result::Ok(files);
+                        }
+                    }
+                    drop(docs);
 
-            let part = InvertedPartition::load(
-                src_store.clone(),
-                part_id,
-                None,
-                &LanceCache::no_cache(),
-                self.token_set_format,
-            )
-            .await?;
-            let format_version = part.remap_format(self.format_version, self.params.block_size)?;
-            let mut builder = part.into_builder_for_format(format_version).await?;
-            let removed = builder.remap_with(resolved.as_ref().into()).await?;
-            drop(resolved);
-            let schema = inverted_list_schema_for_version_with_block_size(
-                builder.with_position,
-                builder.format_version,
-                builder.block_size,
-            );
-            let carried = carried.map(|columns| RemappedColumns {
-                removed: &removed,
-                ..columns
-            });
-            files.extend(
-                builder
-                    .write_to_with_schema_and_options(
-                        dest_store,
-                        target,
-                        schema,
-                        PartitionWriteOptions::default(),
-                        carried,
-                        None,
-                    )
-                    .await?,
-            );
+                    // Decoding is CPU-bound; its own task lets partitions decode in parallel.
+                    let mut builder = spawn(async move {
+                        let part = InvertedPartition::load(
+                            src_store,
+                            part_id,
+                            None,
+                            &LanceCache::no_cache(),
+                            token_set_format,
+                        )
+                        .await?;
+                        let format_version =
+                            part.remap_format(segment_format, segment_block_size)?;
+                        part.into_builder_for_format(format_version).await
+                    })
+                    .await??;
+                    // The doc set is remapped here because `resolved` may borrow the
+                    // caller's mapping; the posting-list rewrite needs only `removed`.
+                    let removed = builder.docs.remap(&resolved);
+                    drop(resolved);
+                    let (mut builder, removed) = spawn_cpu(move || {
+                        builder.remove_docs_from_posting_lists(&removed);
+                        Result::Ok((builder, removed))
+                    })
+                    .await?;
+                    let schema = inverted_list_schema_for_version_with_block_size(
+                        builder.with_position,
+                        builder.format_version,
+                        builder.block_size,
+                    );
+                    let carried = carried.map(|columns| RemappedColumns {
+                        removed: &removed,
+                        ..columns
+                    });
+                    files.extend(
+                        builder
+                            .write_to_with_schema_and_options(
+                                write_store,
+                                target,
+                                schema,
+                                policy.write_options,
+                                carried,
+                                None,
+                            )
+                            .await?,
+                    );
+                    Result::Ok(files)
+                }
+            })
+            .buffered(concurrency);
+        let mut files = Vec::new();
+        while let Some(part_files) = partition_files.try_next().await? {
+            files.extend(part_files);
         }
         if self.fragment_mask.is_none() {
             files.push(self.write_metadata(dest_store, &self.partitions).await?);
@@ -1244,6 +1278,48 @@ impl InvertedIndexBuilder {
             }
         }
         Ok(files)
+    }
+
+    /// Partitions to rewrite at once, within the compute limit (including a
+    /// caller's `with_compute_concurrency`). Each in-flight rewrite holds a
+    /// decoded partition with its translation map and write buffers, so the
+    /// finalize memory budget limits how many run; a policy that writes
+    /// sequentially keeps remap sequential. Sizing is best-effort: a layout it
+    /// cannot measure remaps one at a time.
+    async fn remap_concurrency(
+        &self,
+        src_store: &Arc<dyn IndexStore>,
+        policy: &FtsBuildMemoryPolicy,
+    ) -> usize {
+        if policy.write_options.sequential_writes {
+            return 1;
+        }
+        let max_partitions = get_num_compute_intensive_cpus().min(self.partitions.len());
+        if max_partitions <= 1 {
+            return 1;
+        }
+        let sizes = src_store.list_files_with_sizes().await.and_then(|files| {
+            partition_file_sizes(&self.partitions, &files, PartitionWriteTarget::Final)
+        });
+        match sizes {
+            Ok(sizes) => remap_concurrency(
+                max_partitions,
+                finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes),
+                // Merging holds two inputs where a rewrite holds one, so its
+                // measured working set bounds a rewrite conservatively.
+                estimated_merge_working_set_bytes(
+                    sizes
+                        .iter()
+                        .map(|partition| partition.stored_bytes)
+                        .max()
+                        .unwrap_or(0),
+                ),
+            ),
+            Err(error) => {
+                log::debug!("remapping one partition at a time: {error}");
+                1
+            }
+        }
     }
 
     async fn write_metadata(
@@ -1884,14 +1960,20 @@ impl InnerBuilder {
         // for the docs, we need to remove the rows that are removed from the doc set,
         // and update the row ids of the rows that are updated
         let removed = self.docs.remap(&mapping);
+        self.remove_docs_from_posting_lists(&removed);
+        Ok(removed)
+    }
 
+    /// Drop the `removed` doc ids (already removed from the doc set) from the
+    /// posting lists and tokens.
+    fn remove_docs_from_posting_lists(&mut self, removed: &[u32]) {
         // for the posting lists, we need to remap the doc ids:
         // - if the a row is removed, we need to shift the doc ids of the following rows
         // - if a row is updated (assigned a new row id), we don't need to do anything with the posting lists
         let mut token_id = 0;
         let mut removed_token_ids = Vec::new();
         self.posting_lists.retain_mut(|posting_list| {
-            posting_list.remap(&removed);
+            posting_list.remap(removed);
             let keep = !posting_list.is_empty();
             if !keep {
                 removed_token_ids.push(token_id as u32);
@@ -1902,8 +1984,6 @@ impl InnerBuilder {
 
         // for the tokens, remap the token ids if any posting list is empty
         self.tokens.remap(&removed_token_ids);
-
-        Ok(removed)
     }
 
     async fn filter_old_data(&mut self, filter: &OldIndexDataFilter) -> Result<()> {
@@ -2370,6 +2450,20 @@ async fn refresh_covering_documents(
         .into_iter()
         .collect();
     writer.finish_with_metadata(metadata).await
+}
+
+/// Partitions a remap may rewrite at once: up to `max_partitions`, while the
+/// largest one's estimated working set fits the budget. At least one, so a
+/// partition larger than the budget still makes progress.
+fn remap_concurrency(
+    max_partitions: usize,
+    budget_bytes: u64,
+    largest_working_set_bytes: u64,
+) -> usize {
+    let by_memory = budget_bytes / largest_working_set_bytes.max(1);
+    max_partitions
+        .min(usize::try_from(by_memory).unwrap_or(usize::MAX))
+        .max(1)
 }
 
 pub(super) struct RemappedColumns<'a> {
@@ -8163,6 +8257,146 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// Four positional partitions of 50 docs each, for remap tests.
+    async fn write_remap_source() -> Result<(TempDir, Arc<LanceIndexStore>)> {
+        let source_dir = TempDir::default();
+        let source = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            source_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let params = InvertedIndexParams::default().with_position(true);
+        let format = params.resolved_format_version();
+        let block_size = params.posting_block_size();
+        let partition_ids = [0, 1, 2, 3];
+        for id in partition_ids {
+            let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+                id,
+                true,
+                TokenSetFormat::Fst,
+                format,
+                block_size,
+            );
+            for token in 0..10 {
+                partition.tokens.get_or_add(&format!("t{token}"));
+                partition
+                    .posting_lists
+                    .push(PostingListBuilder::new_with_block_size(true, block_size));
+            }
+            for doc in 0..50u32 {
+                let doc_id = partition.docs.append(id * 100 + doc as u64, 2);
+                for (position, token) in [doc % 10, (doc * 7 + 1) % 10].into_iter().enumerate() {
+                    partition.posting_lists[token as usize].add(
+                        doc_id,
+                        PositionRecorder::Position(SmallVec::from_slice(&[position as u32])),
+                    );
+                }
+            }
+            partition.write(source.as_ref()).await?;
+        }
+        InvertedIndexBuilder::new(params)
+            .write_metadata(source.as_ref(), &partition_ids)
+            .await?;
+        Ok((source_dir, source))
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_remap_matches_sequential_remap() -> Result<()> {
+        let (_source_dir, source) = write_remap_source().await?;
+        let index = InvertedIndex::load(source, None, &LanceCache::no_cache()).await?;
+        let mapping = RowAddrRemap::direct(
+            (0..400u64)
+                .map(|row| (row, (!row.is_multiple_of(5)).then_some(row + 1000)))
+                .collect(),
+        );
+
+        let remap = |limit: Option<usize>| {
+            let index = index.clone();
+            let mapping = mapping.clone();
+            async move {
+                let dir = TempDir::default();
+                let dest = LanceIndexStore::new(
+                    ObjectStore::local().into(),
+                    dir.obj_path(),
+                    Arc::new(LanceCache::no_cache()),
+                );
+                let remap = index.remap(&mapping, &dest);
+                let created = match limit {
+                    Some(limit) => {
+                        with_compute_concurrency(NonZeroUsize::new(limit).unwrap(), remap).await
+                    }
+                    None => remap.await,
+                }?;
+                assert_eq!(
+                    created.files.len(),
+                    std::fs::read_dir(dir.std_path())?.count()
+                );
+                // Bytes differ even between two sequential remaps (schema metadata
+                // is a hash map), so compare each file's schema and rows, in the
+                // order the remap returned them.
+                let mut files = Vec::new();
+                for file in created.files {
+                    let reader = dest.open_index_file(&file.path).await?;
+                    let rows = reader.read_range(0..reader.num_rows(), None).await?;
+                    files.push((file.path, reader.schema().clone(), rows));
+                }
+                let remapped =
+                    InvertedIndex::load(Arc::new(dest), None, &LanceCache::no_cache()).await?;
+                let mut hits = Vec::new();
+                for (tokens, phrase) in [(&["t3"][..], false), (&["t1", "t8"][..], true)] {
+                    hits.push(consolidation_search(&remapped, tokens, Operator::Or, phrase).await);
+                }
+                Result::Ok((files, hits))
+            }
+        };
+        let (sequential_files, sequential_hits) = remap(Some(1)).await?;
+        assert!(!sequential_hits[0].is_empty() && !sequential_hits[1].is_empty());
+        for limit in [None, Some(4)] {
+            let (files, hits) = remap(limit).await?;
+            assert_eq!(files, sequential_files, "limit {limit:?}");
+            assert_eq!(hits, sequential_hits, "limit {limit:?}");
+        }
+        Ok(())
+    }
+
+    /// A caller's compute limit caps the partitions rewritten at once without
+    /// replacing the memory rules: a layout it cannot measure still remaps one
+    /// at a time.
+    #[tokio::test]
+    async fn test_remap_concurrency_stays_within_the_callers_limit() -> Result<()> {
+        let concurrency = |store: Arc<dyn IndexStore>, limit: usize| async move {
+            let params = InvertedIndexParams::default();
+            let policy = resolve_build_memory_policy(&params, resolve_num_workers(&params));
+            let mut builder = InvertedIndexBuilder::new(params);
+            builder.partitions = vec![0, 1, 2, 3];
+            with_compute_concurrency(
+                NonZeroUsize::new(limit).unwrap(),
+                builder.remap_concurrency(&store, &policy),
+            )
+            .await
+        };
+        let (_dir, source) = write_remap_source().await?;
+        let expected = get_num_compute_intensive_cpus().min(2);
+        assert_eq!(concurrency(source, 2).await, expected);
+        let empty_dir = TempDir::default();
+        let empty = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            empty_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        assert_eq!(concurrency(empty, 8).await, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_remap_concurrency_fits_memory_budget() {
+        assert_eq!(remap_concurrency(8, 1000, 100), 8);
+        assert_eq!(remap_concurrency(8, 300, 100), 3);
+        // A partition larger than the whole budget still runs, one at a time.
+        assert_eq!(remap_concurrency(8, 50, 100), 1);
+        assert_eq!(remap_concurrency(8, 1000, 0), 8);
     }
 
     #[tokio::test]

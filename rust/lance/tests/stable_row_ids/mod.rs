@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::types::{Int32Type, UInt64Type};
+use arrow_array::{
+    Array, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator, RecordBatchReader,
+    cast::AsArray, record_batch,
+};
+use arrow_schema::Field;
+use lance::dataset::cleanup::CleanupPolicy;
+use lance::dataset::optimize::{CompactionOptions, compact_files};
+use lance::dataset::scanner::ColumnOrdering;
+use lance::dataset::{MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched, WriteParams};
+use lance::index::{DatasetIndexExt, vector::VectorIndexParams};
+use lance::{Dataset, Error, Result};
+use lance_arrow::RecordBatchExt;
+use lance_core::utils::tempfile::TempStrDir;
+use lance_index::{
+    IndexType,
+    optimize::OptimizeOptions,
+    scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
+};
+use lance_linalg::distance::MetricType;
+use rstest::rstest;
+
+fn rows(batch: &RecordBatch) -> Vec<(i32, i32)> {
+    batch["key"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(
+            batch["payload"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied(),
+        )
+        .collect()
+}
+
+async fn identities(dataset: &Dataset) -> Result<BTreeMap<i32, (u64, u64)>> {
+    let batch = dataset
+        .scan()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await?;
+    let ids = batch["_rowid"].as_primitive::<UInt64Type>().values();
+    let addresses = batch["_rowaddr"].as_primitive::<UInt64Type>().values();
+    let identities: BTreeMap<_, _> = rows(&batch)
+        .into_iter()
+        .map(|(key, _)| key)
+        .zip(ids.iter().copied().zip(addresses.iter().copied()))
+        .collect();
+    assert_eq!(identities.len(), batch.num_rows());
+    Ok(identities)
+}
+
+async fn assert_removed_version(dataset: &Dataset, version: u64) {
+    let error = dataset.checkout_version(version).await.unwrap_err();
+    let expected_path = format!("_versions/{version}.manifest");
+    assert!(
+        matches!(&error, Error::DatasetNotFound { path, .. } if path.ends_with(&expected_path)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn stable_row_id_lookup_after_mutation_compaction_and_cleanup() -> Result<()> {
+    let dir = TempStrDir::default();
+    let input = record_batch!(
+        ("key", Int32, [0, 1, 2, 3, 4, 5]),
+        ("payload", Int32, [0, 10, 20, 30, 40, 50])
+    )?;
+    let reader = RecordBatchIterator::new([Ok(input.clone())], input.schema());
+    let mut dataset = Dataset::write(
+        reader,
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_group: 2,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert!(dataset.manifest().uses_stable_row_ids());
+    assert_eq!(dataset.get_fragments().len(), 3);
+    let original_version = dataset.version_id();
+    let original = identities(&dataset).await?;
+    assert_ne!(original[&4].0, original[&4].1);
+
+    dataset.delete("key = 1").await?;
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("key = 2")?
+        .set("payload", "200")?
+        .build()?
+        .execute()
+        .await?;
+    let input = record_batch!(("key", Int32, [4, 6]), ("payload", Int32, [400, 60]))?;
+    let reader = RecordBatchIterator::new([Ok(input.clone())], input.schema());
+    let (merged, _) = MergeInsertBuilder::try_new(updated.new_dataset, vec!["key".into()])?
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()?
+        .execute_reader(reader)
+        .await?;
+    let before_compaction = identities(&merged).await?;
+    assert_eq!(
+        before_compaction.keys().copied().collect::<Vec<_>>(),
+        [0, 2, 3, 4, 5, 6]
+    );
+    assert!(
+        original
+            .values()
+            .all(|(id, _)| *id != before_compaction[&6].0)
+    );
+    for key in [0, 2, 3, 4, 5] {
+        assert_eq!(before_compaction[&key].0, original[&key].0, "key={key}");
+    }
+
+    let mut dataset = (*merged).clone();
+    let metrics = compact_files(&mut dataset, CompactionOptions::default(), None).await?;
+    assert!(metrics.fragments_removed > 0, "{metrics:?}");
+    let latest_version = dataset.version_id();
+    dataset
+        .cleanup(CleanupPolicy {
+            versions: Some([original_version].into_iter().collect()),
+            ..Default::default()
+        })
+        .execute()
+        .await?;
+    let dataset = Dataset::open(dir.as_str()).await?;
+    assert_eq!(dataset.version_id(), latest_version);
+    assert_removed_version(&dataset, original_version).await;
+    let retained = dataset.checkout_version(merged.version_id()).await?;
+    assert_eq!(retained.version_id(), merged.version_id());
+    assert_eq!(retained.count_rows(None).await?, 6);
+    let after = identities(&dataset).await?;
+    assert_ne!(after[&4].1, before_compaction[&4].1);
+    assert_eq!(after.len(), before_compaction.len());
+    for (key, (id, _)) in before_compaction {
+        assert_eq!(after[&key].0, id, "key={key}");
+    }
+
+    let mut lookup = dataset.scan();
+    lookup.filter(&format!("_rowid = {} AND key = 4", original[&4].0))?;
+    assert_eq!(rows(&lookup.try_into_batch().await?), [(4, 400)]);
+
+    let mut page = dataset.scan();
+    page.filter("key > 0")?
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first("key".into())]))?
+        .limit(Some(2), Some(1))?;
+    assert_eq!(rows(&page.try_into_batch().await?), [(3, 30), (4, 400)]);
+
+    let projection = dataset.schema().clone();
+    let expected = [(0, 0), (2, 200), (3, 30), (4, 400), (5, 50), (6, 60)];
+    let survivor_ids = [
+        original[&0].0,
+        original[&2].0,
+        original[&3].0,
+        original[&4].0,
+        original[&5].0,
+        after[&6].0,
+    ];
+    let result = dataset.take_rows(&survivor_ids, projection.clone()).await?;
+    assert_eq!(rows(&result), expected);
+    let ids = [
+        after[&6].0,
+        original[&1].0,
+        after[&0].0,
+        after[&6].0,
+        u64::MAX,
+    ];
+    let result = dataset.take_rows(&ids, projection.clone()).await?;
+    assert_eq!(rows(&result), [(6, 60), (0, 0), (6, 60)]);
+    let logical_order = dataset
+        .scan()
+        .project(&["key"])?
+        .scan_in_order(true)
+        .try_into_batch()
+        .await?;
+    let keys = logical_order["key"].as_primitive::<Int32Type>();
+    let expected_by_key: BTreeMap<_, _> = expected.into_iter().collect();
+    let result = dataset.take(&[3, 0, 3], projection).await?;
+    assert_eq!(
+        rows(&result),
+        [3, 0, 3].map(|position| {
+            let key = keys.value(position);
+            (key, expected_by_key[&key])
+        })
+    );
+    Ok(())
+}
+
+fn search_rows(start: i32, end: i32) -> impl RecordBatchReader + Send {
+    let scalar = record_batch!(
+        ("key", Int32, (start..end).collect::<Vec<_>>()),
+        (
+            "payload",
+            Int32,
+            (start..end).map(|key| key * 10).collect::<Vec<_>>()
+        ),
+        (
+            "text",
+            Utf8,
+            (start..end).map(|_| "lance").collect::<Vec<_>>()
+        )
+    )
+    .unwrap();
+    let vectors = FixedSizeListArray::from_iter_primitive::<arrow_array::types::Float32Type, _, _>(
+        (start..end).map(|key| Some([Some(key as f32), Some(0.0)])),
+        2,
+    );
+    let field = Field::new("vector", vectors.data_type().clone(), false);
+    let batch = scalar.try_with_column(field, Arc::new(vectors)).unwrap();
+    let schema = batch.schema();
+    RecordBatchIterator::new(std::iter::once(Ok(batch)), schema)
+}
+
+#[rstest]
+#[case::vector(false, "ANNSubIndex:", "KNNVectorDistance:")]
+#[case::fts(true, "MatchQuery:", "FlatMatchQuery:")]
+#[tokio::test]
+async fn stable_row_ids_search_covers_indexed_and_flat_rows_after_compaction(
+    #[case] fts: bool,
+    #[case] indexed_node: &str,
+    #[case] flat_node: &str,
+) -> Result<()> {
+    let dir = TempStrDir::default();
+    let write_params = WriteParams {
+        enable_stable_row_ids: true,
+        max_rows_per_group: 4,
+        max_rows_per_file: 4,
+        ..Default::default()
+    };
+    let mut dataset =
+        Dataset::write(search_rows(0, 8), dir.as_str(), Some(write_params.clone())).await?;
+    dataset
+        .create_index_builder(&["key"], IndexType::BTree, &ScalarIndexParams::default())
+        .await?;
+    let index_name = "srid_search";
+    if fts {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some(index_name.into()),
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await?;
+    } else {
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some(index_name.into()),
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+                false,
+            )
+            .await?;
+    }
+    let indexed_version = dataset.version_id();
+    dataset
+        .append(search_rows(8, 16), Some(write_params.clone()))
+        .await?;
+    dataset.delete("key IN (3, 11)").await?;
+
+    let first = compact_files(&mut dataset, CompactionOptions::default(), None).await?;
+    assert!(first.fragments_removed > 0, "{first:?}");
+    let retained_version = dataset.version_id();
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics(index_name).await?).unwrap();
+    assert_eq!(stats["num_indexed_rows"], 7);
+    assert_eq!(stats["num_unindexed_rows"], 7);
+
+    let query = async |dataset: &Dataset, end: i32, expect_tail: bool| {
+        let mut scan = dataset.scan();
+        scan.prefilter(true)
+            .filter(&format!("key >= 2 AND key < {end}"))?;
+        scan.project(&["key", "payload"])?;
+        if fts {
+            scan.full_text_search(FullTextSearchQuery::new("lance".into()))?;
+        } else {
+            scan.nearest("vector", &Float32Array::from(vec![0.0; 2]), 20)?
+                .minimum_nprobes(1)
+                .maximum_nprobes(1);
+        }
+        scan.order_by(Some(vec![ColumnOrdering::asc_nulls_first("key".into())]))?;
+        let plan = scan.explain_plan(false).await?;
+        assert!(plan.contains("ScalarIndexQuery:"), "{plan}");
+        assert!(
+            plan.lines()
+                .any(|line| line.trim_start().starts_with(indexed_node)),
+            "{plan}"
+        );
+        if expect_tail {
+            assert!(
+                plan.lines()
+                    .any(|line| line.trim_start().starts_with(flat_node)),
+                "{plan}"
+            );
+        }
+        let expected: Vec<_> = (2..end)
+            .filter(|key| ![3, 11].contains(key))
+            .map(|key| (key, key * 10))
+            .collect();
+        assert_eq!(rows(&scan.try_into_batch().await?), expected);
+        Ok::<_, lance::Error>(())
+    };
+    query(&dataset, 14, true).await?;
+    if !fts {
+        let mut rank = dataset.scan();
+        rank.prefilter(true).filter("key >= 2 AND key < 14")?;
+        rank.project(&["key", "payload"])?;
+        rank.nearest("vector", &Float32Array::from(vec![7.25, 0.0]), 3)?
+            .minimum_nprobes(1)
+            .maximum_nprobes(1);
+        assert_eq!(
+            rows(&rank.try_into_batch().await?),
+            [(7, 70), (8, 80), (6, 60)]
+        );
+    }
+
+    dataset.optimize_indices(&OptimizeOptions::append()).await?;
+    dataset
+        .append(search_rows(16, 24), Some(write_params))
+        .await?;
+    let second = compact_files(&mut dataset, CompactionOptions::default(), None).await?;
+    assert!(second.fragments_removed > 0, "{second:?}");
+    dataset.optimize_indices(&OptimizeOptions::append()).await?;
+    let latest_version = dataset.version_id();
+    dataset
+        .cleanup(CleanupPolicy {
+            versions: Some([indexed_version].into_iter().collect()),
+            ..Default::default()
+        })
+        .execute()
+        .await?;
+
+    let dataset = Dataset::open(dir.as_str()).await?;
+    assert_eq!(dataset.version_id(), latest_version);
+    assert_removed_version(&dataset, indexed_version).await;
+    let retained = dataset.checkout_version(retained_version).await?;
+    assert_eq!(retained.version_id(), retained_version);
+    query(&retained, 14, true).await?;
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics(index_name).await?).unwrap();
+    assert_eq!(stats["num_indexed_rows"], 22);
+    assert_eq!(stats["num_unindexed_rows"], 0);
+    query(&dataset, 22, false).await?;
+    Ok(())
+}

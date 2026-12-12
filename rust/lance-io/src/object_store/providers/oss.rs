@@ -114,22 +114,23 @@ impl ObjectStoreProvider for OssStoreProvider {
         let base_options = Self::base_oss_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let inner: Arc<dyn OSObjectStore> =
+        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                Arc::new(
-                    DynamicOpenDalStore::new(
-                        format!("oss:{}", base_path),
-                        base_options,
-                        accessor,
-                        Self::normalize_oss_config,
-                        Self::build_oss_store,
-                    )
-                    .with_protected_keys(["bucket", "root"]),
+                let dynamic = DynamicOpenDalStore::new(
+                    format!("oss:{}", base_path),
+                    base_options,
+                    accessor,
+                    Self::normalize_oss_config,
+                    Self::build_oss_store,
+                )
+                .with_protected_keys(["bucket", "root"]);
+                (
+                    Arc::new(dynamic.clone()),
+                    Arc::new(dynamic.with_directory_view()),
                 )
             } else {
-                Arc::new(Self::build_oss_store(Self::normalize_oss_config(
-                    &base_options,
-                )?)?)
+                let store = Self::build_oss_store(Self::normalize_oss_config(&base_options)?)?;
+                (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
         let mut url = base_path;
@@ -140,6 +141,7 @@ impl ObjectStoreProvider for OssStoreProvider {
         Ok(ObjectStore {
             scheme: "oss".to_string(),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
+            directory_store: Some((directory_store, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
@@ -149,6 +151,7 @@ impl ObjectStoreProvider for OssStoreProvider {
             hf_revision_can_change: false,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
@@ -159,6 +162,7 @@ impl ObjectStoreProvider for OssStoreProvider {
             store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }

@@ -73,6 +73,29 @@ impl<'a> TransactionRebase<'a> {
 
     async fn finish_delete_update(mut self, dataset: &Table) -> Result<Transaction> {
         self.check_row_history(dataset).await?;
+        if dataset.manifest.uses_stable_row_ids()
+            && let Operation::Update {
+                updated_fragments,
+                update_mode,
+                ..
+            } = &mut self.transaction.operation
+            && matches!(update_mode, Some(UpdateMode::RewriteRows) | None)
+        {
+            for updated in updated_fragments {
+                let Some((read, _)) = self.initial_fragments.get(&updated.id) else {
+                    continue;
+                };
+                if update_mode.is_none() && !is_deletion_only_post_image(updated, read) {
+                    continue;
+                }
+                if let Some(current) = dataset.manifest.find_present_fragment(updated.id) {
+                    // This post-image changes deletions only. A disjoint
+                    // overlay can have stamped another row that stays here.
+                    updated.last_updated_at_version_meta =
+                        current.last_updated_at_version_meta.clone();
+                }
+            }
+        }
         if self
             .initial_fragments
             .iter()
@@ -189,10 +212,11 @@ impl<'a> TransactionRebase<'a> {
 
                     // Make sure this is available in the cache for future conflict resolution.
                     if let Some(deletion_file) = &new_deletion_file {
-                        let key = crate::caches::DeletionFileKey {
-                            fragment_id: *fragment_id,
+                        let key = crate::caches::DeletionFileKey::try_new(
+                            *fragment_id,
                             deletion_file,
-                        };
+                            &dataset.manifest.base_paths,
+                        )?;
                         dataset
                             .state
                             .metadata_cache

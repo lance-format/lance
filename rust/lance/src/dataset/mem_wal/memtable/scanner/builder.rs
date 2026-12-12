@@ -19,6 +19,7 @@ use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{FtsQuery as IndexFtsQuery, Operator};
 use lance_index::scalar::inverted::{DOC_INDEX_FIELD, DocumentGranularity};
 use lance_linalg::distance::DistanceType;
+use tokio::sync::watch;
 
 use super::exec::{
     FtsIndexExec, MemTableBruteForceVectorExec, MemTableDedupScanExec, MemTableScanExec,
@@ -1172,7 +1173,7 @@ impl MemTableScanner {
         pk_columns: &[String],
         scope: Option<&NestedBTree>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.plan_dedup_scan(pk_columns, scope, false).await
+        self.plan_dedup_scan(pk_columns, scope, false, None).await
     }
 
     /// Use the captured PK index for incremental count scans. Scalar index
@@ -1180,8 +1181,9 @@ impl MemTableScanner {
     pub(crate) async fn create_count_dedup_plan(
         &self,
         pk_columns: &[String],
+        caller: Option<&watch::Receiver<()>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.plan_dedup_scan(pk_columns, None, true).await
+        self.plan_dedup_scan(pk_columns, None, true, caller).await
     }
 
     async fn plan_dedup_scan(
@@ -1189,6 +1191,7 @@ impl MemTableScanner {
         pk_columns: &[String],
         scope: Option<&NestedBTree>,
         is_count: bool,
+        caller: Option<&watch::Receiver<()>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let pk_columns = &self.key_columns(pk_columns)?;
         validate_pk_types(&self.schema, pk_columns)?;
@@ -1239,7 +1242,7 @@ impl MemTableScanner {
         );
         if is_count {
             let scan = if self.indexes.has_pk_index() {
-                dedup_scan.with_count_pk_index(self.indexes.clone())
+                dedup_scan.with_count_pk_index(self.indexes.clone(), caller.cloned())
             } else {
                 dedup_scan
             };
@@ -4315,7 +4318,10 @@ mod tests {
         let ctx = SessionContext::new();
         for plan in [
             scanner.create_dedup_plan(&reordered).await.unwrap(),
-            scanner.create_count_dedup_plan(&reordered).await.unwrap(),
+            scanner
+                .create_count_dedup_plan(&reordered, None)
+                .await
+                .unwrap(),
         ] {
             let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
                 .await

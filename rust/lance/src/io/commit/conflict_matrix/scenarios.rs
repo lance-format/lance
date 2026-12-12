@@ -29,7 +29,7 @@ use lance_table::transaction::{UpdateMap, UpdateMapEntry};
 
 use crate::Result;
 use crate::dataset::transaction::{
-    DataReplacementGroup, Operation, RewriteGroup, Transaction, UpdateMode,
+    DataReplacementGroup, Operation, RewriteGroup, Transaction, UpdateMode, UpdatedFragmentOffsets,
 };
 use crate::dataset::{
     CommitBuilder, Dataset, DeleteBuilder, InsertBuilder, MergeInsertBuilder, NewColumnTransform,
@@ -571,9 +571,8 @@ async fn stage_update_rewrite_rows(dataset: &Arc<Dataset>, fragment: usize) -> R
     })
 }
 
-/// `RewriteColumns` has no uncommitted builder, so it is assembled from the
-/// fixture's own fragments: field `c`'s data is restated for fragment 0 while
-/// every other field keeps its existing file.
+/// Assemble `RewriteColumns` from the fixture's own fragments. The
+/// replacement file supplies a new value for every row of the chosen field.
 ///
 /// `field` is `c` or `d`, the only two with a data file to themselves. Swapping
 /// the file that `a` and `b` share for one holding just `b` would leave `a` with
@@ -585,7 +584,12 @@ async fn stage_update_rewrite_columns(
 ) -> Result<Staged> {
     let mut fragment = dataset.fragments()[fragment_index].clone();
     let field_id = dataset.schema().field(field).unwrap().id;
-    let replacement = write_value_file(dataset, "update_columns", &[field], &[7, 7, 7]).await?;
+    let values = [7, 7, 7];
+    let replacement = write_value_file(dataset, "update_columns", &[field], &values).await?;
+    let offsets = UpdatedFragmentOffsets(HashMap::from([(
+        fragment.id,
+        (0..values.len() as u32).collect(),
+    )]));
     // Replace the file carrying the field rather than appending one, so the
     // fragment keeps exactly one file per field.
     let target = fragment
@@ -606,7 +610,7 @@ async fn stage_update_rewrite_columns(
             fields_for_preserving_frag_bitmap: vec![],
             update_mode: Some(UpdateMode::RewriteColumns),
             inserted_rows_filter: None,
-            updated_fragment_offsets: None,
+            updated_fragment_offsets: Some(offsets),
         },
     )))
 }

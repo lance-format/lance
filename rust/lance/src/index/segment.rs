@@ -18,7 +18,8 @@ use lance_index::registry::{
 use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::{INDEX_FILE_NAME, IndexType};
-use lance_table::format::{IndexDetailsType, IndexFile, IndexMetadata};
+use lance_table::feature_flags::tracks_index_minor_versions;
+use lance_table::format::{IndexDetailsType, IndexFile, IndexMetadata, Manifest};
 use lance_table::system_index::is_system_index;
 use roaring::RoaringBitmap;
 
@@ -332,6 +333,141 @@ pub(crate) fn index_is_usable(index: &IndexMetadata) -> bool {
         && index_has_supported_field_dependencies(index)
 }
 
+/// The latest minor version this build writes for a segment of `segment`'s
+/// index at its `index_version`, or `None` if this build does not write that
+/// version or has no plugin for the type.
+///
+/// A scalar type answers through
+/// [`ScalarIndexPlugin::current_minor_version`](lance_index::scalar::registry::ScalarIndexPlugin::current_minor_version);
+/// vector indices are at minor version 0.
+pub fn current_minor_version(segment: &IndexMetadata) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(minor_version) = test_minor_version::get(segment) {
+        return Some(minor_version);
+    }
+    let index_version = u32::try_from(segment.index_version).unwrap_or_default();
+    match &segment.index_details {
+        Some(details) if !super::vector::details::is_vector_details_type(&details.type_url) => {
+            IndexDetails(details.clone())
+                .get_plugin()
+                .ok()
+                .and_then(|plugin| plugin.current_minor_version(index_version, details))
+        }
+        Some(details) => Some(vector_minor_version(index_version, Some(details))),
+        // BTree segments from before details were recorded.
+        None if segment_has_btree_details(segment) => {
+            let details =
+                prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
+                    .expect("an empty message encodes");
+            IndexDetails(std::sync::Arc::new(details.clone()))
+                .get_plugin()
+                .ok()
+                .and_then(|plugin| plugin.current_minor_version(index_version, &details))
+        }
+        None if segment_has_vector_details(segment) => {
+            Some(vector_minor_version(index_version, None))
+        }
+        None => Some(0),
+    }
+}
+
+/// The minor version to record on a segment this build just wrote.
+pub(crate) fn written_minor_version(segment: &IndexMetadata) -> u32 {
+    current_minor_version(segment).unwrap_or_default()
+}
+
+/// The minor version of a vector segment, by how it stores its vectors. The
+/// match has no catch-all, so a new kind does not compile until it is given
+/// one. A segment that does not record its kind is behind once any kind is.
+/// A raise applies only to the `index_version` that kind writes now.
+fn vector_minor_version(_index_version: u32, details: Option<&prost_types::Any>) -> u32 {
+    use lance_index::pb::vector_index_details::Compression;
+    const FLAT: u32 = 0;
+    const PQ: u32 = 0;
+    const SQ: u32 = 0;
+    const RQ: u32 = 0;
+    let compression = details
+        .and_then(|details| super::vector::details::decode_vector_details(details).ok())
+        .flatten()
+        .and_then(|details| details.compression);
+    match compression {
+        None => [FLAT, PQ, SQ, RQ].into_iter().max().unwrap_or(0),
+        Some(Compression::Flat(_)) => FLAT,
+        Some(Compression::Pq(_)) => PQ,
+        Some(Compression::Sq(_)) => SQ,
+        Some(Compression::Rq(_)) => RQ,
+    }
+}
+
+/// Whether the current writer would produce a newer layout for `segment` at
+/// its `index_version`. Always false on a table that does not track minor
+/// versions: there they are not recorded.
+pub fn segment_is_behind(manifest: &Manifest, segment: &IndexMetadata) -> bool {
+    tracks_index_minor_versions(manifest)
+        && !rebuild_changes_index_version(manifest, segment)
+        && current_minor_version(segment).is_some_and(|latest| segment.minor_version < latest)
+}
+
+/// Whether rebuilding `segment` here would write another `index_version`: one
+/// that stores row ids on a table with stable row ids is rebuilt in the row
+/// address domain, which older readers may not support.
+pub(crate) fn rebuild_changes_index_version(manifest: &Manifest, segment: &IndexMetadata) -> bool {
+    manifest.uses_stable_row_ids()
+        && (super::optimize::stores_legacy_row_ids(segment)
+            || (!segment.results_are_row_addrs()
+                && (segment_has_inverted_details(segment)
+                    || segment
+                        .index_details
+                        .as_deref()
+                        .is_some_and(lance_index::scalar::json::wraps_row_addr_domain_target))))
+}
+
+/// The minor version of a segment that copies the contents of `sources`: the
+/// lowest among them, and no more than this build writes for each version it
+/// writes.
+pub(crate) fn merged_minor_version<'a>(
+    sources: impl IntoIterator<Item = &'a IndexMetadata>,
+) -> u32 {
+    sources
+        .into_iter()
+        .map(|source| {
+            current_minor_version(source).map_or(source.minor_version, |latest| {
+                source.minor_version.min(latest)
+            })
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Lets a test advance the minor version its own thread writes.
+#[cfg(test)]
+pub(crate) mod test_minor_version {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MINOR_VERSION: Cell<Option<u32>> = const { Cell::new(None) };
+        static VERSIONED: Cell<Option<(i32, u32)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(minor_version: u32) {
+        MINOR_VERSION.set(Some(minor_version));
+    }
+
+    /// As [`set`], for segments of one `index_version` only.
+    pub(crate) fn set_for_version(index_version: i32, minor_version: u32) {
+        VERSIONED.set(Some((index_version, minor_version)));
+    }
+
+    pub(super) fn get(segment: &lance_table::format::IndexMetadata) -> Option<u32> {
+        match VERSIONED.get() {
+            Some((version, minor_version)) if version == segment.index_version => {
+                Some(minor_version)
+            }
+            _ => MINOR_VERSION.get(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +516,48 @@ mod tests {
                 .ok()
                 .map(|plugin| plugin.version()),
         );
+    }
+
+    #[test]
+    fn test_only_segments_this_build_writes_can_be_behind() {
+        let mut segment = lance_table::format::IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: vec![],
+            name: "idx".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: Some(std::sync::Arc::new(
+                prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
+                    .unwrap(),
+            )),
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        let mut manifest = lance_table::format::Manifest::new(
+            lance_core::datatypes::Schema::default(),
+            std::sync::Arc::new(vec![]),
+            lance_table::format::DataStorageFormat::default(),
+            Default::default(),
+        );
+        assert_eq!(current_minor_version(&segment), Some(0));
+        test_minor_version::set(2);
+        // Not tracked: never behind.
+        assert!(!segment_is_behind(&manifest, &segment));
+        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_INDEX_MINOR_VERSIONS;
+        assert!(segment_is_behind(&manifest, &segment));
+        segment.minor_version = 1;
+        assert_eq!(merged_minor_version([&segment]), 1);
+        // Written by a newer build: not behind, and a copy is no newer than
+        // what this build writes.
+        segment.minor_version = 3;
+        assert!(!segment_is_behind(&manifest, &segment));
+        assert_eq!(merged_minor_version([&segment]), 2);
     }
 }

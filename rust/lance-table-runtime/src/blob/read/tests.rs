@@ -703,7 +703,7 @@ async fn test_blob_selection_apis_preserve_v1_nulls_and_empty_values() {
     )
     .unwrap();
     let row_addrs = UInt64Array::from(vec![u64::MAX]);
-    let files = collect_blob_files_v1(&table, u32::MAX, &descriptions, &row_addrs)
+    let files = collect_blob_files_v1(table.view(), u32::MAX, &descriptions, &row_addrs)
         .await
         .unwrap();
     assert_eq!(files.len(), 1);
@@ -716,7 +716,7 @@ async fn test_blob_selection_apis_preserve_v1_nulls_and_empty_values() {
         ],
         None,
     );
-    let error = collect_blob_files_v1(&table, 0, &non_null, &row_addrs)
+    let error = collect_blob_files_v1(table.view(), 0, &non_null, &row_addrs)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");

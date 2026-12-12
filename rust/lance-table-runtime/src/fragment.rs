@@ -99,10 +99,7 @@ impl FileFragment {
 
     /// Gets the data file for a given field
     pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
-        self.metadata
-            .files
-            .iter()
-            .find(|f| f.fields.contains(&(field_id as i32)))
+        self.metadata.data_file_for_field(field_id)
     }
 
     /// Edit staged metadata before publishing a new fragment.

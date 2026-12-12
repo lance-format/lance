@@ -1549,7 +1549,7 @@ impl ManifestNamespace {
         dataset_version: u64,
         trained_index: ManifestTrainedIndex,
     ) -> Result<IndexMetadata> {
-        Ok(IndexMetadata {
+        let mut metadata = IndexMetadata {
             uuid: trained_index.uuid,
             fields: vec![lance_schema.field_id(trained_index.column_name)?],
             covering_fields: vec![],
@@ -1563,7 +1563,12 @@ impl ManifestNamespace {
             files: Some(index_files_to_table(trained_index.created_index.files)),
             clustering_id: None,
             metadata: Default::default(),
-        })
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        // Trained from the table's rows: the current layout.
+        metadata.minor_version = lance::index::current_minor_version(&metadata).unwrap_or_default();
+        Ok(metadata)
     }
 
     fn manifest_fragment_bitmap(manifest: &Manifest) -> Result<RoaringBitmap> {
