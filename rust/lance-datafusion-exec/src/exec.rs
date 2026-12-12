@@ -1140,6 +1140,165 @@ impl DisplayAs for HardCapBatchSizeExec {
     }
 }
 
+fn data_type_shares_take_buffers(dt: &arrow_schema::DataType) -> bool {
+    match dt {
+        arrow_schema::DataType::Utf8View
+        | arrow_schema::DataType::BinaryView
+        | arrow_schema::DataType::Dictionary(_, _) => true,
+        arrow_schema::DataType::List(f)
+        | arrow_schema::DataType::LargeList(f)
+        | arrow_schema::DataType::ListView(f)
+        | arrow_schema::DataType::LargeListView(f)
+        | arrow_schema::DataType::FixedSizeList(f, _)
+        | arrow_schema::DataType::Map(f, _) => data_type_shares_take_buffers(f.data_type()),
+        arrow_schema::DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_shares_take_buffers(f.data_type())),
+        arrow_schema::DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_shares_take_buffers(f.data_type())),
+        arrow_schema::DataType::RunEndEncoded(_, v) => data_type_shares_take_buffers(v.data_type()),
+        _ => false,
+    }
+}
+
+fn schema_shares_take_buffers(schema: &ArrowSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|f| data_type_shares_take_buffers(f.data_type()))
+}
+
+/// Estimate how many rows starting at `offset` (up to `max_rows`) fit in
+/// `max_bytes` after `deep_copy_batch_sliced` materializes aliased byte-view
+/// payloads.
+fn estimate_row_slice_len(
+    batch: &RecordBatch,
+    offset: usize,
+    max_rows: usize,
+    max_bytes: usize,
+) -> usize {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+
+    let end = (offset + max_rows).min(batch.num_rows());
+    let mut acc = 0usize;
+    let mut rows = 0usize;
+    for row in offset..end {
+        let mut row_bytes = 0usize;
+        for col in batch.columns() {
+            row_bytes = row_bytes.saturating_add(match col.data_type() {
+                DataType::Utf8View => {
+                    let view = col.as_string_view();
+                    let payload = if view.is_valid(row) {
+                        let len = view.value(row).len();
+                        if len > 12 { len } else { 0 }
+                    } else {
+                        0
+                    };
+                    std::mem::size_of::<u128>() + payload + 1
+                }
+                DataType::BinaryView => {
+                    let view = col.as_binary_view();
+                    let payload = if view.is_valid(row) {
+                        let len = view.value(row).len();
+                        if len > 12 { len } else { 0 }
+                    } else {
+                        0
+                    };
+                    std::mem::size_of::<u128>() + payload + 1
+                }
+                dt => dt
+                    .primitive_width()
+                    .map(|w| w + 1)
+                    .unwrap_or_else(|| col.get_array_memory_size().div_ceil(col.len().max(1))),
+            });
+        }
+        if rows > 0 && acc.saturating_add(row_bytes) > max_bytes {
+            break;
+        }
+        acc = acc.saturating_add(row_bytes);
+        rows += 1;
+    }
+    rows.max(1)
+}
+
+fn take_bounded_row_slice(
+    batch: &RecordBatch,
+    offset: usize,
+    max_rows: usize,
+    max_bytes: usize,
+) -> datafusion_common::Result<(RecordBatch, usize)> {
+    let mut len = estimate_row_slice_len(batch, offset, max_rows, max_bytes);
+    loop {
+        let slice = lance_arrow::deepcopy::deep_copy_batch_sliced(&batch.slice(offset, len))
+            .map_err(DataFusionError::from)?;
+        if len == 1 || slice.get_array_memory_size() <= max_bytes {
+            return Ok((slice, offset + len));
+        }
+        len = (len / 2).max(1);
+    }
+}
+
+/// Incrementally split any batch with `num_rows() > max_rows` into compacted
+/// slices of at most `max_rows` rows and at most `max_bytes` bytes (except
+/// single oversized rows).
+///
+/// DataFusion's `SortExec` splits each input batch into `ceil(num_rows / batch_size)`
+/// chunks via `take_record_batch` and sums `get_record_batch_memory_size` across all
+/// chunks. For `Utf8View`, `BinaryView`, and `Dictionary`, Arrow `take` shares the
+/// input backing buffer across every chunk, which multiplies the accounted memory by
+/// the chunk count unless each input batch already has `num_rows <= batch_size`.
+fn cap_batch_rows_deep_copy<S>(
+    stream: S,
+    max_rows: usize,
+    max_bytes: usize,
+) -> impl Stream<Item = datafusion_common::Result<RecordBatch>> + Send
+where
+    S: Stream<Item = datafusion_common::Result<RecordBatch>> + Send + Unpin,
+{
+    struct State<S> {
+        stream: S,
+        pending: Option<(RecordBatch, usize)>,
+        max_rows: usize,
+        max_bytes: usize,
+    }
+
+    stream::try_unfold(
+        State {
+            stream,
+            pending: None,
+            max_rows: max_rows.max(1),
+            max_bytes,
+        },
+        |mut state| async move {
+            if let Some((batch, offset)) = state.pending.take() {
+                let (slice, next_offset) =
+                    take_bounded_row_slice(&batch, offset, state.max_rows, state.max_bytes)?;
+                if next_offset < batch.num_rows() {
+                    state.pending = Some((batch, next_offset));
+                }
+                return Ok(Some((slice, state)));
+            }
+
+            let Some(batch) = state.stream.next().await.transpose()? else {
+                return Ok(None);
+            };
+            if batch.num_rows() <= state.max_rows {
+                return Ok(Some((batch, state)));
+            }
+
+            let (slice, next_offset) =
+                take_bounded_row_slice(&batch, 0, state.max_rows, state.max_bytes)?;
+            if next_offset < batch.num_rows() {
+                state.pending = Some((batch, next_offset));
+            }
+            Ok(Some((slice, state)))
+        },
+    )
+}
+
 impl ExecutionPlan for HardCapBatchSizeExec {
     fn name(&self) -> &str {
         "HardCapBatchSizeExec"
@@ -1175,6 +1334,7 @@ impl ExecutionPlan for HardCapBatchSizeExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        let session_batch_size = context.session_config().batch_size();
         let stream = self.input.execute(partition, context)?;
         let schema = stream.schema();
         let max_bytes = self.max_bytes;
@@ -1184,7 +1344,7 @@ impl ExecutionPlan for HardCapBatchSizeExec {
             0,
             max_bytes,
         );
-        let rechunked = rechunked.map(move |result| {
+        let warn_oversized = move |result: datafusion_common::Result<RecordBatch>| {
             if let Ok(batch) = &result {
                 let batch_bytes = batch.get_array_memory_size();
                 if batch.num_rows() == 1 && batch_bytes > max_bytes {
@@ -1194,8 +1354,16 @@ impl ExecutionPlan for HardCapBatchSizeExec {
                 }
             }
             result
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rechunked)))
+        };
+        if schema_shares_take_buffers(schema.as_ref()) {
+            let capped =
+                cap_batch_rows_deep_copy(Box::pin(rechunked), session_batch_size, max_bytes)
+                    .map(warn_oversized);
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, capped)))
+        } else {
+            let rechunked = rechunked.map(warn_oversized);
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rechunked)))
+        }
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -1754,5 +1922,58 @@ mod tests {
             pool.reserved(),
             num_reservations * MAX_SORT_SPILL_RESERVATION_BYTES as usize
         );
+    }
+
+    #[tokio::test]
+    async fn test_hard_cap_batch_size_aliased_utf8_view_row_split_respects_max_bytes() {
+        use arrow::buffer::{Buffer, ScalarBuffer};
+        use arrow_array::StringViewArray;
+        use arrow_schema::{DataType, Field};
+        use futures::TryStreamExt;
+
+        // 128 rows all aliasing the same 4 KiB backing buffer -> raw batch is ~6 KiB
+        // (<= max_bytes = 32 KiB), but num_rows (128) > session batch_size (64), so the
+        // row-split path deep-copies via `.gc()`. Every emitted slice must STILL obey
+        // both `num_rows <= 64` and `get_array_memory_size() <= 32 KiB`.
+        let payload = "a".repeat(4096);
+        let buf = Buffer::from(payload.as_bytes());
+        let view = arrow_array::builder::make_view(payload.as_bytes(), 0, 0);
+        let views = ScalarBuffer::from(vec![view; 128]);
+        let arr = StringViewArray::try_new(views, vec![buf], None).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap();
+        let max_bytes = 32 * 1024;
+        assert!(batch.get_array_memory_size() <= max_bytes);
+
+        let plan = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::from_batch(batch)),
+            max_bytes,
+        ));
+        let out: Vec<RecordBatch> = execute_plan(
+            plan,
+            LanceExecutionOptions {
+                batch_size: Some(64),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 128);
+        for b in &out {
+            assert!(b.num_rows() <= 64, "rows {} > 64", b.num_rows());
+            assert!(
+                b.get_array_memory_size() <= max_bytes,
+                "aliased Utf8View split exceeded max_bytes: {} > {max_bytes}",
+                b.get_array_memory_size()
+            );
+        }
     }
 }

@@ -36,7 +36,10 @@ use datafusion_physical_plan::{
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance_arrow::json::{JsonEncoding, JsonValues, json_field};
 use lance_core::deepsize::DeepSizeOf;
-use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_core::memory::cgroup_memory_limit_bytes;
+use lance_datafusion_exec::exec::{
+    HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, execute_plan,
+};
 use lance_datafusion_exec::udf::json::{
     JsonbType, json_extract_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
     json_get_string_udf,
@@ -1522,7 +1525,39 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        let input = Arc::new(OneShotExec::new(data));
+        let memory_limit = cgroup_memory_limit_bytes();
+        let has_explicit_pool =
+            std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
+        let mut options = LanceExecutionOptions {
+            use_spilling: true,
+            ..Default::default()
+        };
+        let is_constrained = memory_limit
+            .and_then(|l| lance_core::memory::constrained_cgroup_limit_bytes(Some(l)))
+            .is_some();
+        if let Some(limit) = memory_limit
+            && !has_explicit_pool
+            && options.use_spilling()
+        {
+            let pool_cap = if is_constrained {
+                (limit / 8).max(1)
+            } else {
+                (limit / 4).max(1)
+            };
+            options.mem_pool_size = Some(options.mem_pool_size().min(pool_cap));
+        }
+        let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
+            Arc::new(OneShotExec::new(data));
+        if options.use_spilling() && (memory_limit.is_some() || has_explicit_pool) {
+            let effective_pool = options.mem_pool_size();
+            let max_input_bytes =
+                usize::try_from((effective_pool / 6).clamp(1, 16 << 20)).unwrap_or(16 << 20);
+            input = Arc::new(HardCapBatchSizeExec::new(input, max_input_bytes));
+            if is_constrained {
+                options.batch_size =
+                    Some((effective_pool / (256 * 1024)).clamp(128, 8192) as usize);
+            }
+        }
         let value_idx = input.schema().index_of(VALUE_COLUMN_NAME)?;
         let sort_expr = PhysicalSortExpr {
             expr: Arc::new(Column::new(VALUE_COLUMN_NAME, value_idx)),
@@ -1532,13 +1567,7 @@ impl JsonIndexPlugin {
             },
         };
         let plan = Arc::new(SortExec::new([sort_expr].into(), input));
-        execute_plan(
-            plan,
-            LanceExecutionOptions {
-                use_spilling: true,
-                ..Default::default()
-            },
-        )
+        execute_plan(plan, options)
     }
 }
 
