@@ -174,6 +174,11 @@ impl<'a> CleanupTask<'a> {
         if manifest.base_paths.is_empty() {
             return Ok(references);
         }
+        if let Some(changes) = &self.storage_changes {
+            for base in manifest.base_paths.values() {
+                changes.verify(&registry, &base.path, Some(base.id))?;
+            }
+        }
         let data_files = || {
             manifest
                 .fragments

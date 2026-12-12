@@ -27,7 +27,9 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
 use lance::dataset::{Dataset, ReadParams, WriteDestination, WriteMode, WriteParams};
-use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use lance::io::commit::namespace_manifest::{
+    LanceNamespaceExternalManifestStore, NamespaceStorageOptions,
+};
 use lance::io::{ObjectStore, ObjectStoreParams};
 use lance::session::Session as LanceSession;
 use lance_io::object_store::ObjectStoreRegistry;
@@ -130,6 +132,7 @@ impl BlockingDataset {
         namespace: Option<Arc<dyn LanceNamespace>>,
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
+        origin: NamespaceStorageOptions,
     ) -> Result<Self> {
         // Create storage options accessor from storage_options and provider
         let accessor = match (storage_options.is_empty(), storage_options_provider) {
@@ -185,7 +188,8 @@ impl BlockingDataset {
             && let (Some(namespace_client), Some(tid)) = (namespace, table_id)
         {
             let external_store =
-                LanceNamespaceExternalManifestStore::for_table_uri(namespace_client, tid, uri)?;
+                LanceNamespaceExternalManifestStore::for_table_uri(namespace_client, tid, uri)?
+                    .with_storage_options_origin(origin);
             let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
                 external_manifest_store: Arc::new(external_store),
             });
@@ -246,6 +250,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    namespace: JObject,
+    table_id: JObject,
+    managed_versioning: jboolean,
+    namespace_override_keys: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -267,6 +275,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             allow_external_blob_outside_bases,
             blob_pack_file_size_threshold,
             file_write_options,
+            namespace,
+            table_id,
+            managed_versioning,
+            namespace_override_keys,
         )
     )
 }
@@ -290,7 +302,13 @@ fn inner_create_with_ffi_schema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    namespace: JObject,
+    table_id: JObject,
+    managed_versioning: jboolean,
+    namespace_override_keys: JObject,
 ) -> Result<JObject<'local>> {
+    let namespace_info = extract_namespace_info(env, &namespace, &table_id)?;
+    let origin = namespace_storage_options(env, &namespace_override_keys)?;
     let c_schema_ptr = arrow_schema_addr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
     let schema = Schema::try_from(&c_schema)?;
@@ -315,8 +333,9 @@ fn inner_create_with_ffi_schema<'local>(
         file_write_options,
         reader,
         false, // Schema only, no Java-produced data to narrow or reject
-        None,  // No namespace for schema-only creation
-        false, // No managed versioning for schema-only creation
+        namespace_info,
+        managed_versioning != 0,
+        origin,
     )
 }
 
@@ -448,6 +467,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     namespace_obj: JObject,                        // LanceNamespace (can be null)
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
+    namespace_override_keys: JObject,
 ) -> JObject<'local> {
     // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
     let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
@@ -472,6 +492,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             namespace_obj,
             table_id_obj,
             namespace_client_managed_versioning != 0,
+            namespace_override_keys,
         )
     });
     ok_or_throw!(env, result)
@@ -499,6 +520,7 @@ fn inner_create_with_ffi_stream<'local>(
     namespace_obj: JObject,                     // LanceNamespace (can be null)
     table_id_obj: JObject,                      // List<String> (can be null)
     namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
+    namespace_override_keys: JObject,
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -506,6 +528,7 @@ fn inner_create_with_ffi_stream<'local>(
     // Create the namespace wrapper for commit handling (if provided)
     let namespace_info = extract_namespace_info(env, &namespace_obj, &table_id_obj)?;
 
+    let origin = namespace_storage_options(env, &namespace_override_keys)?;
     create_dataset(
         env,
         path,
@@ -527,7 +550,19 @@ fn inner_create_with_ffi_stream<'local>(
         true,
         namespace_info,
         namespace_client_managed_versioning,
+        origin,
     )
+}
+
+// A null list is the Java builder's explicit credential-vending opt-out.
+fn namespace_storage_options(env: &mut JNIEnv, keys: &JObject) -> Result<NamespaceStorageOptions> {
+    if keys.is_null() {
+        Ok(NamespaceStorageOptions::Ignored)
+    } else {
+        Ok(NamespaceStorageOptions::from_override_keys(Some(
+            env.get_strings(keys)?,
+        )))
+    }
 }
 
 type BoxedReader = Box<dyn RecordBatchReader + Send>;
@@ -603,6 +638,7 @@ fn create_dataset<'local>(
     is_java_stream: bool, // Whether `reader` carries data produced by Arrow Java
     namespace_info: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
     namespace_client_managed_versioning: bool,
+    origin: NamespaceStorageOptions,
 ) -> Result<JObject<'local>> {
     let path_str = path.extract(env)?;
 
@@ -625,20 +661,24 @@ fn create_dataset<'local>(
     )?;
 
     // Set up namespace commit handler and storage options provider if namespace is provided
-    if let Some((namespace, table_id)) = namespace_info {
-        // Set up commit handler only if namespace manages versioning
-        if namespace_client_managed_versioning {
-            let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
-                namespace.clone(),
-                table_id.clone(),
-                &path_str,
-            )?;
-            let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
-                external_manifest_store: Arc::new(external_store),
-            });
-            write_params.commit_handler = Some(commit_handler);
-        }
+    let ignore_namespace_options = matches!(origin, NamespaceStorageOptions::Ignored);
+    if let Some((namespace, table_id)) = namespace_info
+        .as_ref()
+        .filter(|_| namespace_client_managed_versioning)
+    {
+        let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
+            namespace.clone(),
+            table_id.clone(),
+            &path_str,
+        )?
+        .with_storage_options_origin(origin);
+        let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: Arc::new(external_store),
+        });
+        write_params.commit_handler = Some(commit_handler);
+    }
 
+    if let Some((namespace, table_id)) = namespace_info.filter(|_| !ignore_namespace_options) {
         // Set up storage options provider for credential refresh
         let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
             LanceNamespaceStorageOptionsProvider::new(namespace, table_id),
@@ -705,6 +745,7 @@ pub extern "system" fn Java_org_lance_Dataset_openNative<'local>(
     namespace_obj: JObject,                        // LanceNamespace object, null if no namespace
     table_id_obj: JObject,                         // List<String>, null if no namespace
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
+    namespace_override_keys: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -723,6 +764,7 @@ pub extern "system" fn Java_org_lance_Dataset_openNative<'local>(
             namespace_obj,
             table_id_obj,
             namespace_client_managed_versioning != 0,
+            namespace_override_keys,
         )
     )
 }
@@ -781,6 +823,7 @@ fn inner_open_native<'local>(
     namespace_obj: JObject,                    // LanceNamespace object, null if no namespace
     table_id_obj: JObject,                     // List<String>, null if no namespace
     namespace_client_managed_versioning: bool, // Whether namespace manages versioning
+    namespace_override_keys: JObject,
 ) -> Result<JObject<'local>> {
     let path_str: String = path.extract(env)?;
     let version = env.get_u64_bits_opt(&version_obj)?;
@@ -809,6 +852,9 @@ fn inner_open_native<'local>(
             None
         };
 
+    let origin = NamespaceStorageOptions::from_override_keys(Some(
+        env.get_strings(&namespace_override_keys)?,
+    ));
     let serialized_manifest = env.get_bytes_opt(&serialized_manifest)?;
 
     // Convert session handle to Arc<LanceSession> if provided
@@ -828,6 +874,7 @@ fn inner_open_native<'local>(
         namespace,
         table_id,
         namespace_client_managed_versioning,
+        origin,
     )?;
     dataset.into_java(env)
 }

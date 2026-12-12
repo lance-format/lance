@@ -22,12 +22,13 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use super::manifest::write_manifest;
 use bytes::{Bytes, BytesMut};
@@ -62,7 +63,7 @@ use lance_io::object_store::{
 };
 use lance_io::traits::{WriteExt, Writer};
 
-use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
+use crate::format::{BasePath, IndexMetadata, Manifest, Transaction, is_detached_version};
 use lance_core::utils::tracing::{AUDIT_MODE_CREATE, AUDIT_TYPE_MANIFEST, TRACE_FILE_AUDIT};
 #[cfg(feature = "dynamodb")]
 use {
@@ -260,6 +261,109 @@ pub struct VersionTag {
     /// Catalog-selected manifest, including when stored outside the versions
     /// directory. Storage-backed detached tags have no catalog manifest.
     pub manifest: Option<ManifestLocation>,
+}
+
+/// Storage bindings of the open dataset used to verify its catalog retention roots.
+pub struct RetentionStorage<'a> {
+    /// Root table URI, including when maintenance starts on a branch.
+    pub table_uri: &'a str,
+    /// Store that serves the open snapshot.
+    pub store: &'a ObjectStore,
+    /// Registry that resolves primary and registered base providers.
+    pub registry: &'a ObjectStoreRegistry,
+    /// Parameters bound to the open store.
+    pub params: Option<&'a ObjectStoreParams>,
+    /// Registered bases in the open manifest.
+    pub bases: &'a HashMap<u32, BasePath>,
+}
+
+/// Complete tag inventory and any storage checks needed for historical base paths.
+#[derive(Debug)]
+pub struct RetentionInventory {
+    /// Snapshots protected by the tag authorities.
+    pub tags: Vec<VersionTag>,
+    /// Recheck changed catalog options against bases encountered in historical manifests.
+    pub storage_changes: Option<Arc<RetentionStorageChanges>>,
+}
+
+/// Options from the open and the latest catalog response. A base ID belongs to
+/// a manifest, so its provider must be checked using that manifest's URI.
+pub struct RetentionStorageChanges {
+    opened: HashMap<String, String>,
+    fresh: HashMap<String, String>,
+    verified_bases: Mutex<HashSet<(u32, String)>>,
+}
+
+impl Debug for RetentionStorageChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetentionStorageChanges")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RetentionStorageChanges {
+    /// Capture differing snapshots for the lifetime of one maintenance plan.
+    pub fn new(opened: HashMap<String, String>, fresh: HashMap<String, String>) -> Self {
+        Self {
+            opened,
+            fresh,
+            verified_bases: Default::default(),
+        }
+    }
+
+    /// Verify a primary or registered base against the same freshly described registration.
+    pub fn verify(
+        &self,
+        registry: &ObjectStoreRegistry,
+        uri: &str,
+        base_id: Option<u32>,
+    ) -> Result<()> {
+        use lance_io::object_store::storage_options::{
+            EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY, resolve_base_scoped_options,
+        };
+        let base = base_id.map(|id| (id, uri.to_owned()));
+        if base
+            .as_ref()
+            .is_some_and(|key| self.verified_bases.lock().unwrap().contains(key))
+        {
+            return Ok(());
+        }
+        let opened = resolve_base_scoped_options(&self.opened, base_id);
+        let fresh = resolve_base_scoped_options(&self.fresh, base_id);
+        if opened != fresh {
+            let url = lance_io::object_store::uri_to_url(uri)?;
+            let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Cannot verify namespace storage options for scheme {}",
+                    url.scheme()
+                ))
+            })?;
+            let mut changed = fresh
+                .iter()
+                .filter(|(key, value)| opened.get(*key) != Some(*value))
+                .map(|(key, value)| (key, Some(value.as_str())))
+                .chain(
+                    opened
+                        .keys()
+                        .filter(|key| !fresh.contains_key(*key))
+                        .map(|key| (key, None)),
+                );
+            if changed.any(|(key, value)| {
+                !matches!(
+                    key.as_str(),
+                    EXPIRES_AT_MILLIS_KEY | REFRESH_OFFSET_MILLIS_KEY
+                ) && !provider.storage_option_preserves_route(&url, &opened, key, value)
+            }) {
+                return Err(Error::invalid_input(
+                    "Namespace registration no longer refers to the opened location or its storage options changed; reopen the table before maintenance",
+                ));
+            }
+        }
+        if let Some(base) = base {
+            self.verified_bases.lock().unwrap().insert(base);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1001,24 +1105,26 @@ pub trait CommitHandler: Debug + Send + Sync {
     ///
     /// ```
     /// # use lance_core::Result;
-    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler, RetentionStorage};
     /// # async fn example() -> Result<()> {
     /// let store = lance_io::object_store::ObjectStore::memory();
     /// let registry = lance_io::object_store::ObjectStoreRegistry::default();
-    /// let tags = ConditionalPutCommitHandler.resolve_version_tags("memory://table", &store, &registry, None, vec![]).await?;
-    /// assert!(tags.is_empty());
+    /// let bases = Default::default();
+    /// let storage = RetentionStorage { table_uri: "memory://table", store: &store, registry: &registry, params: None, bases: &bases };
+    /// let tags = ConditionalPutCommitHandler.resolve_version_tags(&storage, vec![]).await?;
+    /// assert!(tags.tags.is_empty());
     /// # Ok(())
     /// # }
     /// ```
     async fn resolve_version_tags(
         &self,
-        _table_uri: &str,
-        _object_store: &ObjectStore,
-        _registry: &ObjectStoreRegistry,
-        _store_params: Option<&ObjectStoreParams>,
+        _storage: &RetentionStorage<'_>,
         storage_tags: Vec<VersionTag>,
-    ) -> Result<Vec<VersionTag>> {
-        Ok(storage_tags)
+    ) -> Result<RetentionInventory> {
+        Ok(RetentionInventory {
+            tags: storage_tags,
+            storage_changes: None,
+        })
     }
 
     /// A successful commit returns the generation from the final-path write.

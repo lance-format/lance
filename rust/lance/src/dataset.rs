@@ -42,7 +42,9 @@ use lance_table::io::commit::{
     migrate_scheme_to_v2,
 };
 
-use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use crate::io::commit::namespace_manifest::{
+    LanceNamespaceExternalManifestStore, NamespaceStorageOptions,
+};
 use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
@@ -947,7 +949,16 @@ impl Dataset {
                         namespace_client.clone(),
                         table_id.clone(),
                         &uri,
-                    )?;
+                    )?
+                    .with_storage_options_origin(
+                        NamespaceStorageOptions::from_open(
+                            write_params
+                                .store_params
+                                .as_ref()
+                                .and_then(ObjectStoreParams::storage_options),
+                            response.storage_options.as_ref(),
+                        ),
+                    );
                     let commit_handler: Arc<dyn CommitHandler> =
                         Arc::new(ExternalManifestCommitHandler {
                             external_manifest_store: Arc::new(external_store),
@@ -1014,7 +1025,14 @@ impl Dataset {
                             namespace_client.clone(),
                             table_id.clone(),
                             uri.as_str(),
-                        )?;
+                        )?
+                        .with_storage_options_origin(NamespaceStorageOptions::from_open(
+                            write_params
+                                .store_params
+                                .as_ref()
+                                .and_then(ObjectStoreParams::storage_options),
+                            response.storage_options.as_ref(),
+                        ));
                         Some(Arc::new(ExternalManifestCommitHandler {
                             external_manifest_store: Arc::new(external_store),
                         }))

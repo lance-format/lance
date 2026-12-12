@@ -110,7 +110,9 @@ use crate::session::Session;
 use crate::storage_options::{PyStorageOptionsAccessor, base_store_params_from_options};
 use crate::utils::PyLance;
 use crate::{LanceReader, Scanner};
-use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use lance::io::commit::namespace_manifest::{
+    LanceNamespaceExternalManifestStore, NamespaceStorageOptions,
+};
 
 use self::base_path::DatasetBasePath;
 use self::cleanup::{
@@ -723,7 +725,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[new]
-    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, serialized_branch_root=None))]
+    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, serialized_branch_root=None, namespace_override_keys=None))]
     fn new(
         py: Python,
         uri: String,
@@ -743,6 +745,7 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         serialized_branch_root: Option<(String, String)>,
+        namespace_override_keys: Option<Vec<String>>,
     ) -> PyResult<Self> {
         let mut params = ReadParams::default();
         if let Some(metadata_cache_size_bytes) = metadata_cache_size_bytes {
@@ -853,7 +856,10 @@ impl Dataset {
                     tid.clone(),
                     root_uri,
                 )
-                .infer_error()?;
+                .infer_error()?
+                .with_storage_options_origin(
+                    NamespaceStorageOptions::from_override_keys(namespace_override_keys),
+                );
                 let commit_handler: Arc<dyn CommitHandler> =
                     Arc::new(ExternalManifestCommitHandler {
                         external_manifest_store: Arc::new(external_store),
@@ -980,7 +986,12 @@ impl Dataset {
                     tid.clone(),
                     &root.uri,
                 )
-                .infer_error()?;
+                .infer_error()?
+                .with_storage_options_origin(
+                    NamespaceStorageOptions::from_override_keys(
+                        storage_options.as_ref().map(|_| Vec::new()),
+                    ),
+                );
                 config.commit_handler = Some(Arc::new(ExternalManifestCommitHandler {
                     external_manifest_store: Arc::new(external_store),
                 }));
@@ -3699,7 +3710,11 @@ impl Dataset {
                     tid,
                     &dest.table_root_uri()?,
                 )
-                .infer_error()?;
+                .infer_error()?
+                .with_storage_options_origin(match &dest {
+                    PyWriteDest::Uri(_) => NamespaceStorageOptions::from_open(None, None),
+                    PyWriteDest::Dataset(_) => NamespaceStorageOptions::Unknown,
+                });
                 Some(Arc::new(ExternalManifestCommitHandler {
                     external_manifest_store: Arc::new(external_store),
                 }) as Arc<dyn CommitHandler>)

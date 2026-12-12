@@ -337,23 +337,28 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
         Self::calculate_object_store_prefix_with_env(url, storage_options, &ENV_OPTIONS.0)
     }
 
+    fn is_credential_option(&self, key: &str) -> bool {
+        matches!(
+            key.to_ascii_lowercase().parse::<AzureConfigKey>(),
+            Ok(AzureConfigKey::AccessKey
+                | AzureConfigKey::SasKey
+                | AzureConfigKey::Token
+                | AzureConfigKey::ClientSecret)
+        )
+    }
+
     fn storage_option_preserves_route(
         &self,
         url: &Url,
         opened: &HashMap<String, String>,
         key: &str,
-        value: &str,
+        value: Option<&str>,
     ) -> bool {
         match key.to_ascii_lowercase().parse::<AzureConfigKey>() {
-            Ok(
-                AzureConfigKey::AccessKey
-                | AzureConfigKey::SasKey
-                | AzureConfigKey::Token
-                | AzureConfigKey::ClientSecret,
-            ) => true,
             Ok(kind @ (AzureConfigKey::Endpoint | AzureConfigKey::AccountName))
                 if !opened.get("use_opendal").is_some_and(|v| str_is_truthy(v)) =>
             {
+                let Some(value) = value else { return false };
                 let options = StorageOptions(opened.clone()).as_azure_options();
                 match options.get(&kind) {
                     Some(opened_value) => opened_value == value,
@@ -367,7 +372,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
                     }
                 }
             }
-            _ => false,
+            _ => self.is_credential_option(key),
         }
     }
 }

@@ -106,13 +106,7 @@ impl OssStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for OssStoreProvider {
-    fn storage_option_preserves_route(
-        &self,
-        _url: &Url,
-        _opened: &HashMap<String, String>,
-        key: &str,
-        _value: &str,
-    ) -> bool {
+    fn is_credential_option(&self, key: &str) -> bool {
         matches!(
             key,
             "access_key_id"

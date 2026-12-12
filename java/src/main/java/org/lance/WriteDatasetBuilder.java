@@ -448,6 +448,7 @@ public class WriteDatasetBuilder {
     if (mode == WriteParams.WriteMode.CREATE) {
       DeclareTableRequest declareRequest = new DeclareTableRequest();
       declareRequest.setId(tableId);
+      declareRequest.setVendCredentials(!ignoreNamespaceStorageOptions);
       if (properties != null && !properties.isEmpty()) {
         declareRequest.setProperties(properties);
       }
@@ -466,6 +467,7 @@ public class WriteDatasetBuilder {
       // For APPEND/OVERWRITE modes, call namespaceClient.describeTable()
       DescribeTableRequest request = new DescribeTableRequest();
       request.setId(tableId);
+      request.setVendCredentials(!ignoreNamespaceStorageOptions);
 
       DescribeTableResponse response = namespaceClient.describeTable(request);
 
@@ -512,13 +514,20 @@ public class WriteDatasetBuilder {
     // when namespaceClientManagedVersioning is true
     if (namespaceClientManagedVersioning) {
       return createDatasetWithStreamAndNamespaceClient(
-          tableUri, params, namespaceClient, tableId, true);
+          tableUri,
+          params,
+          namespaceClient,
+          tableId,
+          true,
+          ignoreNamespaceStorageOptions
+              ? null
+              : Dataset.namespaceOverrideKeys(storageOptions, namespaceStorageOptions));
     } else {
       // Even without managed versioning, pass namespaceClient for credential refresh
       // when namespace client vends credentials (storage options was non-null)
       if (!ignoreNamespaceStorageOptions && namespaceStorageOptions != null) {
         return createDatasetWithStreamAndNamespaceClient(
-            tableUri, params, namespaceClient, tableId, false);
+            tableUri, params, namespaceClient, tableId, false, List.of());
       }
       return createDatasetWithStream(tableUri, params);
     }
@@ -574,7 +583,8 @@ public class WriteDatasetBuilder {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      List<String> namespaceOverrideKeys) {
     // If stream is directly provided, use it
     if (stream != null) {
       return Dataset.create(
@@ -584,7 +594,8 @@ public class WriteDatasetBuilder {
           params,
           namespaceClient,
           tableId,
-          namespaceClientManagedVersioning);
+          namespaceClientManagedVersioning,
+          namespaceOverrideKeys);
     }
 
     // If reader is provided, convert to stream
@@ -598,14 +609,22 @@ public class WriteDatasetBuilder {
             params,
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            namespaceOverrideKeys);
       }
     }
 
     // If only schema is provided (empty table), use Dataset.create with schema
-    // Note: Schema-only creation doesn't support namespace client-based commit handling
     if (schema != null) {
-      return Dataset.create(allocator, path, schema, params);
+      return Dataset.create(
+          allocator,
+          path,
+          schema,
+          params,
+          namespaceClient,
+          tableId,
+          namespaceClientManagedVersioning,
+          namespaceOverrideKeys);
     }
 
     throw new IllegalStateException("No data source provided");

@@ -363,6 +363,7 @@ struct CleanupTask<'a> {
     // Shared by every manifest and cascaded branch in this run, including previews.
     managed_scan_permits: Arc<Semaphore>,
     delete_execution: Option<Arc<DeleteExecution>>,
+    storage_changes: Option<Arc<lance_table::io::commit::RetentionStorageChanges>>,
     dataset: &'a Dataset,
     policy: CleanupPolicy,
     retention_policy: Option<Vec<CleanupRule>>,
@@ -690,6 +691,7 @@ impl<'a> CleanupTask<'a> {
         Ok(Self {
             managed_scan_permits,
             delete_execution,
+            storage_changes: None,
             dataset: operation.dataset,
             policy: operation.policy.clone(),
             retention_policy: operation.retention_policy.clone(),
@@ -705,10 +707,11 @@ impl<'a> CleanupTask<'a> {
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
-        self.run_with_tags(&tags).await
+        Box::pin(self.run_with_tags(&tags)).await
     }
 
-    async fn run_with_tags(self, tags: &RetentionTags) -> Result<CleanupRunResult> {
+    async fn run_with_tags(mut self, tags: &RetentionTags) -> Result<CleanupRunResult> {
+        self.storage_changes = tags.storage_changes.clone();
         let now = utc_now();
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.

@@ -297,13 +297,7 @@ impl GcsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for GcsStoreProvider {
-    fn storage_option_preserves_route(
-        &self,
-        _url: &Url,
-        _opened: &HashMap<String, String>,
-        key: &str,
-        _value: &str,
-    ) -> bool {
+    fn is_credential_option(&self, key: &str) -> bool {
         key == "google_storage_token"
     }
 

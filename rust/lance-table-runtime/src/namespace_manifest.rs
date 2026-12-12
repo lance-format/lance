@@ -7,7 +7,6 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::storage_options::{EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY};
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, normalized_storage_location, uri_to_url,
 };
@@ -17,7 +16,10 @@ use lance_namespace::models::{
     ListTableTagsRequest, ListTableVersionsRequest, TableVersion,
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, VersionTag};
+use lance_table::io::commit::{
+    ManifestLocation, ManifestNamingScheme, RetentionInventory, RetentionStorage,
+    RetentionStorageChanges, VersionTag,
+};
 use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
@@ -50,10 +52,57 @@ fn is_version_not_found(e: &lance_core::Error) -> bool {
     false
 }
 
+/// Origin of the storage options bound to a managed handle. Only option names
+/// are needed to detect withdrawal, so this also fits in serialized handles.
+#[derive(Debug, Default)]
+pub enum NamespaceStorageOptions {
+    /// Older handles and custom constructors with no recorded option origin.
+    #[default]
+    Unknown,
+    /// Keys whose values the namespace supplied or changed at open.
+    Overrides(HashSet<String>),
+    /// The caller explicitly disabled namespace storage options for this open.
+    Ignored,
+}
+
+impl NamespaceStorageOptions {
+    /// Restore provenance recorded by a language binding at namespace resolution.
+    pub fn from_override_keys(keys: Option<Vec<String>>) -> Self {
+        keys.map_or(Self::Unknown, |keys| {
+            Self::Overrides(keys.into_iter().collect())
+        })
+    }
+
+    /// Record keys that would have a different value on an open without the
+    /// catalog override. Equal caller defaults survive a later withdrawal.
+    pub fn from_open(
+        caller: Option<&HashMap<String, String>>,
+        namespace: Option<&HashMap<String, String>>,
+    ) -> Self {
+        Self::Overrides(
+            namespace
+                .into_iter()
+                .flatten()
+                .filter(|(key, value)| caller.and_then(|options| options.get(*key)) != Some(*value))
+                .map(|(key, _)| key.clone())
+                .collect(),
+        )
+    }
+
+    fn may_be_withdrawn(&self, key: &str) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Overrides(keys) => keys.contains(key),
+            Self::Ignored => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LanceNamespaceExternalManifestStore {
     namespace_client: Arc<dyn LanceNamespace>,
     table_id: Vec<String>,
+    storage_options: NamespaceStorageOptions,
     /// Object-store path of the table root (the main branch). The base path the
     /// trait methods receive is resolved against this to derive which branch a
     /// request targets, so a single store serves every branch of the table.
@@ -70,7 +119,14 @@ impl LanceNamespaceExternalManifestStore {
             namespace_client,
             table_id,
             table_root,
+            storage_options: NamespaceStorageOptions::Unknown,
         }
+    }
+
+    /// Bind the storage option origins observed when opening this registration.
+    pub fn with_storage_options_origin(mut self, origin: NamespaceStorageOptions) -> Self {
+        self.storage_options = origin;
+        self
     }
 
     /// Build a store for the table rooted at `table_uri`, resolving the root
@@ -80,8 +136,8 @@ impl LanceNamespaceExternalManifestStore {
         table_id: Vec<String>,
         table_uri: &str,
     ) -> Result<Self> {
-        let table_root = lance_io::object_store::ObjectStore::extract_path_from_uri(
-            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        let table_root = ObjectStore::extract_path_from_uri(
+            Arc::new(ObjectStoreRegistry::default()),
             table_uri,
         )?;
         Ok(Self::new(namespace_client, table_id, table_root))
@@ -222,18 +278,19 @@ impl LanceNamespaceExternalManifestStore {
 impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
     async fn resolve_version_tags(
         &self,
-        table_uri: &str,
-        object_store: &ObjectStore,
-        registry: &ObjectStoreRegistry,
-        store_params: Option<&ObjectStoreParams>,
+        storage: &RetentionStorage<'_>,
         storage_tags: Vec<VersionTag>,
-    ) -> Result<Vec<VersionTag>> {
+    ) -> Result<RetentionInventory> {
+        let table_uri = storage.table_uri;
+        let object_store = storage.store;
+        let registry = storage.registry;
         // Reject a visible relocation before consulting the catalog for retention roots.
+        let vend_credentials = !matches!(self.storage_options, NamespaceStorageOptions::Ignored);
         let table = self
             .namespace_client
             .describe_table(DescribeTableRequest {
                 id: Some(self.table_id.clone()),
-                vend_credentials: Some(true),
+                vend_credentials: Some(vend_credentials),
                 ..Default::default()
             })
             .await?;
@@ -251,22 +308,16 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             ))
         })?;
         // Namespace options override caller options, just as they do at open.
-        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
+        let opened_options = storage.params.and_then(ObjectStoreParams::storage_options);
         let mut effective_options = opened_options.cloned().unwrap_or_default();
-        let updates = table.storage_options.unwrap_or_default();
-        // Compare each changed option before merging aliases. Even indirect
-        // configuration such as an AWS profile can select another endpoint.
-        let changed_route = updates.iter().any(|(key, value)| {
-            effective_options.get(key) != Some(value)
-                && !matches!(
-                    key.as_str(),
-                    EXPIRES_AT_MILLIS_KEY | REFRESH_OFFSET_MILLIS_KEY
-                )
-                && !provider.storage_option_preserves_route(&url, &effective_options, key, value)
-        });
+        let updates = if vend_credentials {
+            table.storage_options.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        effective_options.retain(|key, _| !self.storage_options.may_be_withdrawn(key));
         effective_options.extend(updates);
-        if changed_route
-            || provider.extract_path(&url)? != self.table_root
+        if provider.extract_path(&url)? != self.table_root
             || provider.calculate_object_store_prefix(&url, Some(&effective_options))?
                 != object_store.store_prefix
             || normalized_storage_location(&location, Some(&effective_options))?
@@ -278,6 +329,21 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             )));
         }
 
+        let storage_changes = if opened_options.map_or(!effective_options.is_empty(), |opts| {
+            opts != &effective_options
+        }) {
+            let changes = Arc::new(RetentionStorageChanges::new(
+                opened_options.cloned().unwrap_or_default(),
+                effective_options,
+            ));
+            changes.verify(registry, &location, None)?;
+            for base in storage.bases.values() {
+                changes.verify(registry, &base.path, Some(base.id))?;
+            }
+            Some(changes)
+        } else {
+            None
+        };
         let mut targets = HashMap::<_, (HashSet<String>, bool)>::new();
         for tag in storage_tags {
             let branch = tag.branch.filter(|b| b != crate::refs::MAIN_BRANCH);
@@ -354,7 +420,10 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
                 manifest: manifest.clone(),
             }));
         }
-        Ok(tags)
+        Ok(RetentionInventory {
+            tags,
+            storage_changes,
+        })
     }
 
     async fn get(&self, base_uri: &str, version: u64) -> Result<String> {
@@ -484,6 +553,8 @@ mod tests {
                 ("azure_storage_account_name", "first"),
                 ("account_key", "b2xk"),
             ],
+            &[],
+            None,
             ("account_key", "bmV3"),
             "account_name",
             [(None, true), (Some("first"), true), (Some("second"), false)],
@@ -505,6 +576,8 @@ mod tests {
                 ("azure_storage_endpoint", "https://first.example"),
                 ("use_opendal", use_opendal),
             ],
+            &[],
+            None,
             ("account_key", "bmV3"),
             "azure_storage_endpoint",
             [
@@ -544,6 +617,8 @@ mod tests {
         check_namespace_route(
             "s3://tables/history",
             &opened,
+            &[],
+            None,
             ("aws_secret_access_key", "new"),
             update_key,
             [
@@ -555,22 +630,121 @@ mod tests {
         .await;
     }
 
+    #[cfg(feature = "aws")]
+    #[rstest::rstest]
+    #[case::catalog_only(None, false)]
+    #[case::overrode_caller(Some("https://caller.example"), false)]
+    #[case::same_as_caller(Some("https://catalog.example"), true)]
+    #[tokio::test]
+    async fn retention_checks_withdrawn_namespace_endpoint(
+        #[case] caller_endpoint: Option<&str>,
+        #[case] may_withdraw: bool,
+    ) {
+        let mut caller = vec![
+            ("aws_region", "us-east-1"),
+            ("aws_access_key_id", "id"),
+            ("aws_secret_access_key", "old"),
+        ];
+        caller.extend(caller_endpoint.map(|value| ("aws_endpoint", value)));
+        check_namespace_route(
+            "s3://tables/history",
+            &caller,
+            &[("aws_endpoint", "https://catalog.example")],
+            None,
+            ("aws_secret_access_key", "new"),
+            "aws_endpoint",
+            [
+                (Some("https://catalog.example"), true),
+                (None, may_withdraw),
+                (Some("https://other.example"), false),
+            ],
+        )
+        .await;
+    }
+
+    #[cfg(feature = "azure")]
+    #[rstest::rstest]
+    #[case::credentials("base_1.account_key", [(Some("bmV3"), true), (Some("bmV4dA=="), true), (None, true)])]
+    #[case::route("base_1.azure_storage_endpoint", [(None, true), (Some("https://first.example"), true), (Some("https://second.example"), false)])]
+    #[tokio::test]
+    async fn retention_checks_registered_base_options(
+        #[case] key: &str,
+        #[case] updates: [(Option<&str>, bool); 3],
+    ) {
+        check_namespace_route(
+            "memory:///tables/history",
+            &[("base_1.azure_storage_endpoint", "https://first.example")],
+            &[("base_1.account_key", "b2xk")],
+            Some("az://tables/secondary"),
+            ("base_1.expires_at_millis", "2000000000000"),
+            key,
+            updates,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "azure")]
+    #[tokio::test]
+    async fn retention_checks_shared_aliases_on_registered_bases() {
+        check_namespace_route(
+            "az://tables/history",
+            &[
+                ("account_name", "first"),
+                ("account_key", "b2xk"),
+                ("base_1.account_name", "second"),
+            ],
+            &[],
+            Some("az://tables/secondary"),
+            ("account_key", "bmV3"),
+            "azure_storage_account_name",
+            [
+                (None, true),
+                (Some("first"), false),
+                (Some("second"), false),
+            ],
+        )
+        .await;
+    }
+
+    #[cfg(feature = "azure")]
+    #[test]
+    fn retention_checks_historical_bases_that_reuse_an_id() {
+        let changes = RetentionStorageChanges::new(
+            HashMap::from([("base_1.account_key".into(), "first".into())]),
+            HashMap::from([("base_1.account_key".into(), "second".into())]),
+        );
+        let registry = ObjectStoreRegistry::default();
+        changes
+            .verify(&registry, "az://tables/current", Some(1))
+            .unwrap();
+        assert!(
+            changes
+                .verify(&registry, "memory:///tables/historical", Some(1))
+                .is_err()
+        );
+    }
+
     #[cfg(any(feature = "aws", feature = "azure"))]
     async fn check_namespace_route(
         uri: &str,
-        opened: &[(&str, &str)],
+        caller: &[(&str, &str)],
+        namespace: &[(&str, &str)],
+        base_uri: Option<&str>,
         credential: (&str, &str),
         route_key: &str,
         updates: [(Option<&str>, bool); 3],
     ) {
         use lance_io::object_store::StorageOptionsAccessor;
+        use lance_io::object_store::storage_options::EXPIRES_AT_MILLIS_KEY;
         use lance_namespace::models::{DescribeTableResponse, ListTableTagsResponse};
+        use lance_table::format::BasePath;
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Debug)]
         struct Catalog {
             uri: String,
-            options: HashMap<String, String>,
+            options: Mutex<HashMap<String, String>>,
             lists: AtomicUsize,
         }
         #[async_trait]
@@ -585,7 +759,7 @@ mod tests {
                 assert_eq!(request.vend_credentials, Some(true));
                 Ok(DescribeTableResponse {
                     location: Some(self.uri.clone()),
-                    storage_options: Some(self.options.clone()),
+                    storage_options: Some(self.options.lock().unwrap().clone()),
                     ..Default::default()
                 })
             }
@@ -597,13 +771,20 @@ mod tests {
                 Ok(ListTableTagsResponse::new(HashMap::new()))
             }
         }
+        let to_map = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect::<HashMap<_, _>>()
+        };
+        let mut opened = to_map(caller);
+        let namespace = to_map(namespace);
+        let origin = NamespaceStorageOptions::from_open(Some(&opened), Some(&namespace));
+        opened.extend(namespace);
         let registry = Arc::new(ObjectStoreRegistry::default());
         let params = ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                opened
-                    .iter()
-                    .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-                    .collect(),
+                opened,
             ))),
             ..Default::default()
         };
@@ -611,6 +792,25 @@ mod tests {
             ObjectStore::from_uri_and_params_for_table(registry.clone(), uri, &params)
                 .await
                 .unwrap();
+        let catalog = Arc::new(Catalog {
+            uri: uri.to_owned(),
+            options: Mutex::default(),
+            lists: AtomicUsize::new(0),
+        });
+        let store =
+            LanceNamespaceExternalManifestStore::new(catalog.clone(), vec!["history".into()], root)
+                .with_storage_options_origin(origin);
+        let bases = base_uri
+            .map(|uri| (1, BasePath::new(1, uri.to_owned(), None, false)))
+            .into_iter()
+            .collect();
+        let storage = RetentionStorage {
+            table_uri: uri,
+            store: &opened_store,
+            registry: &registry,
+            params: Some(&params),
+            bases: &bases,
+        };
         for (route, can_list_tags) in updates {
             let mut options = HashMap::from([
                 (credential.0.to_owned(), credential.1.to_owned()),
@@ -619,21 +819,11 @@ mod tests {
             if let Some(route) = route {
                 options.insert(route_key.to_owned(), route.to_owned());
             }
-            let catalog = Arc::new(Catalog {
-                uri: uri.to_owned(),
-                options,
-                lists: AtomicUsize::new(0),
-            });
-            let store = LanceNamespaceExternalManifestStore::new(
-                catalog.clone(),
-                vec!["history".into()],
-                root.clone(),
-            );
-            let result = store
-                .resolve_version_tags(uri, &opened_store, &registry, Some(&params), vec![])
-                .await;
+            *catalog.options.lock().unwrap() = options;
+            catalog.lists.store(0, Ordering::Relaxed);
+            let result = store.resolve_version_tags(&storage, vec![]).await;
             if can_list_tags {
-                assert!(result.unwrap().is_empty());
+                assert!(result.unwrap().tags.is_empty());
                 assert_eq!(catalog.lists.load(Ordering::Relaxed), 1);
             } else {
                 assert!(

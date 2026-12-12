@@ -1162,6 +1162,45 @@ def managed_tag_history(tmp_path):
     return namespace, table, lance.dataset(**table)
 
 
+@pytest.mark.parametrize("open_handle", [True, False], ids=["open", "append"])
+@pytest.mark.parametrize("same_caller_route", [True, False], ids=["caller", "catalog"])
+def test_managed_storage_options_on_maintenance(
+    managed_tag_history, monkeypatch, open_handle, same_caller_route
+):
+    namespace, table, _ = managed_tag_history
+    vended = {"test_route": "catalog"}
+
+    def describe(request):
+        assert request.vend_credentials is True
+        response = namespace._inner.describe_table(request)
+        response.storage_options = vended.copy()
+        return response
+
+    monkeypatch.setattr(namespace, "describe_table", describe)
+    caller = {"test_route": "catalog" if same_caller_route else "caller"}
+    if open_handle:
+        handle = lance.dataset(**table, storage_options=caller)
+    else:
+        handle = lance.write_dataset(
+            pa.table({"id": [5]}), **table, mode="append", storage_options=caller
+        )
+
+    state = handle.__getstate__()
+    assert state[-1] == ([] if same_caller_route else ["test_route"])
+    restored = lance.LanceDataset.__deserialize__(*state)
+    legacy = lance.LanceDataset.__deserialize__(*state[:-1])
+    assert legacy.count_rows() == handle.count_rows()
+    vended.clear()
+    for ds in (handle, restored):
+        if same_caller_route:
+            ds.explain_cleanup_old_versions(versions=[1])
+        else:
+            with pytest.raises(OSError, match="reopen the table"):
+                ds.explain_cleanup_old_versions(versions=[1])
+    with pytest.raises(OSError, match="reopen the table"):
+        legacy.explain_cleanup_old_versions(versions=[1])
+
+
 @pytest.mark.parametrize("operation", ["cleanup_old_versions", "expire_versions"])
 def test_managed_tag_retention(managed_tag_history, monkeypatch, operation):
     namespace, table, dataset = managed_tag_history
@@ -2098,6 +2137,28 @@ def _open_managed_dataset(tmp_path):
     )
     ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
     return ns_client, table_id, ds
+
+
+@pytest.mark.parametrize("operation", ["write", "commit", "batch"])
+def test_pickled_write_result_keeps_managed_retention(tmp_path, operation):
+    _, table_id, source = _open_managed_dataset(tmp_path)
+    data = pa.table({"a": [3]})
+    if operation == "write":
+        result = lance.write_dataset(data, source, mode="append")
+    else:
+        fragments = lance.fragment.write_fragments(data, source)
+        txn = lance.Transaction(source.version, lance.LanceOperation.Append(fragments))
+        if operation == "commit":
+            result = lance.LanceDataset.commit(source, txn)
+        else:
+            result = lance.LanceDataset.commit_batch(source, [txn])["dataset"]
+
+    restored = pickle.loads(pickle.dumps(result))
+    assert restored._table_id == table_id
+    assert restored.count_rows() == 3
+    before = _get_ops_metric(restored._namespace_client, "list_table_tags")
+    restored.explain_cleanup_old_versions(versions=[1])
+    assert _get_ops_metric(restored._namespace_client, "list_table_tags") == before + 1
 
 
 def test_pickled_dataset_keeps_namespace_managed_versioning(tmp_path):

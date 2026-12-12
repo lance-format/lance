@@ -330,19 +330,23 @@ impl AwsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
+    fn is_credential_option(&self, key: &str) -> bool {
+        matches!(
+            key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>(),
+            Ok(AmazonS3ConfigKey::AccessKeyId
+                | AmazonS3ConfigKey::SecretAccessKey
+                | AmazonS3ConfigKey::Token)
+        ) || key == "aws_security_token"
+    }
+
     fn storage_option_preserves_route(
         &self,
         _url: &Url,
         opened: &HashMap<String, String>,
         key: &str,
-        value: &str,
+        value: Option<&str>,
     ) -> bool {
         match key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
-            Ok(
-                AmazonS3ConfigKey::AccessKeyId
-                | AmazonS3ConfigKey::SecretAccessKey
-                | AmazonS3ConfigKey::Token,
-            ) => true,
             Ok(kind @ (AmazonS3ConfigKey::S3Endpoint | AmazonS3ConfigKey::Endpoint))
                 if !opened.get("use_opendal").is_some_and(|v| str_is_truthy(v)) =>
             {
@@ -351,9 +355,9 @@ impl ObjectStoreProvider for AwsStoreProvider {
                 StorageOptions(opened.clone())
                     .as_s3_options()
                     .get(&kind)
-                    .is_some_and(|opened| opened == value)
+                    .is_some_and(|opened| Some(opened.as_str()) == value)
             }
-            _ => key == "aws_security_token",
+            _ => self.is_credential_option(key),
         }
     }
 
@@ -1484,13 +1488,13 @@ mod tests {
             &uri,
             &opened,
             "endpoint",
-            "https://generic.example"
+            Some("https://generic.example")
         ));
         assert!(!AwsStoreProvider.storage_option_preserves_route(
             &uri,
             &opened,
             "aws_endpoint_url_s3",
-            "https://generic.example"
+            Some("https://generic.example")
         ));
     }
 
@@ -1512,7 +1516,7 @@ mod tests {
             &url,
             &opened,
             "aws_profile",
-            "alternate"
+            Some("alternate")
         ));
 
         let resolved_s3_options =

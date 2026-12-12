@@ -179,6 +179,18 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, String path, Schema schema, WriteParams params) {
+    return create(allocator, path, schema, params, null, null, false, List.of());
+  }
+
+  static Dataset create(
+      BufferAllocator allocator,
+      String path,
+      Schema schema,
+      WriteParams params,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean managedVersioning,
+      List<String> namespaceOverrideKeys) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
@@ -202,7 +214,11 @@ public class Dataset implements Closeable {
               params.getTargetBases(),
               params.getAllowExternalBlobOutsideBases(),
               params.getBlobPackFileSizeThreshold(),
-              params.getFileWriteOptions());
+              params.getFileWriteOptions(),
+              namespaceClient,
+              tableId,
+              managedVersioning,
+              namespaceOverrideKeys);
       dataset.allocator = allocator;
       return dataset;
     }
@@ -233,7 +249,7 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, ArrowArrayStream stream, String path, WriteParams params) {
-    return create(allocator, stream, path, params, null, null, false);
+    return create(allocator, stream, path, params, null, null, false, List.of());
   }
 
   private static native Dataset createWithFfiSchema(
@@ -252,7 +268,11 @@ public class Dataset implements Closeable {
       Optional<List<String>> targetBases,
       Optional<Boolean> allowExternalBlobOutsideBases,
       Optional<Long> blobPackFileSizeThreshold,
-      FileWriteOptions fileWriteOptions);
+      FileWriteOptions fileWriteOptions,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean managedVersioning,
+      List<String> namespaceOverrideKeys);
 
   /**
    * Creates a dataset from an FFI arrow stream.
@@ -294,7 +314,8 @@ public class Dataset implements Closeable {
       FileWriteOptions fileWriteOptions,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning);
+      boolean namespaceClientManagedVersioning,
+      List<String> namespaceOverrideKeys);
 
   /**
    * Creates a dataset with optional namespace client support for managed versioning.
@@ -322,7 +343,8 @@ public class Dataset implements Closeable {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      List<String> namespaceOverrideKeys) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(path);
@@ -347,7 +369,8 @@ public class Dataset implements Closeable {
             params.getFileWriteOptions(),
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            namespaceOverrideKeys);
     dataset.allocator = allocator;
     return dataset;
   }
@@ -440,7 +463,8 @@ public class Dataset implements Closeable {
         session,
         null,
         null,
-        false);
+        false,
+        List.of());
   }
 
   /**
@@ -467,7 +491,8 @@ public class Dataset implements Closeable {
       Session session,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      List<String> namespaceOverrideKeys) {
     Preconditions.checkNotNull(path);
     if (!selfManagedAllocator) {
       Preconditions.checkNotNull(allocator);
@@ -496,7 +521,8 @@ public class Dataset implements Closeable {
               sessionHandle,
               namespaceClient,
               tableId,
-              namespaceClientManagedVersioning);
+              namespaceClientManagedVersioning,
+              namespaceOverrideKeys);
     }
     dataset.separateDerivedAllocators = selfManagedAllocator;
     if (selfManagedAllocator) {
@@ -512,6 +538,17 @@ public class Dataset implements Closeable {
     return dataset;
   }
 
+  static List<String> namespaceOverrideKeys(
+      Map<String, String> caller, Map<String, String> namespace) {
+    if (namespace == null) {
+      return List.of();
+    }
+    return namespace.entrySet().stream()
+        .filter(entry -> !entry.getValue().equals(caller.get(entry.getKey())))
+        .map(Map.Entry::getKey)
+        .collect(Collectors.toList());
+  }
+
   private static native Dataset openNative(
       String path,
       Optional<Long> version,
@@ -525,7 +562,8 @@ public class Dataset implements Closeable {
       long sessionHandle,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning);
+      boolean namespaceClientManagedVersioning,
+      List<String> namespaceOverrideKeys);
 
   /**
    * List manifest locations without reading or deserializing the manifest contents.

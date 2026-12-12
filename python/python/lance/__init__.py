@@ -36,6 +36,7 @@ from .dataset import (
     LanceDataset,
     Session,
     __version__,
+    _namespace_storage_options,
     batch_udf,
     write_dataset,
 )
@@ -284,6 +285,7 @@ def dataset(
 
     # Handle namespace resolution in Python
     namespace_client_managed_versioning = False
+    namespace_override_keys = None
     if namespace_client is not None:
         if table_id is None:
             raise ValueError(
@@ -294,7 +296,7 @@ def dataset(
         # applied by the lower-level dataset open path after namespace resolution.
         from .namespace import DescribeTableRequest
 
-        request = DescribeTableRequest(id=table_id, version=None)
+        request = DescribeTableRequest(id=table_id, version=None, vend_credentials=True)
         response = namespace_client.describe_table(request)
 
         uri = response.location
@@ -306,17 +308,9 @@ def dataset(
             getattr(response, "managed_versioning", None) is True
         )
 
-        namespace_storage_options = response.storage_options
-
-        # Merge namespace storage options with user-provided options
-        # Namespace options take precedence
-        if namespace_storage_options is not None:
-            if storage_options is None:
-                storage_options = namespace_storage_options
-            else:
-                merged_options = dict(storage_options)
-                merged_options.update(namespace_storage_options)
-                storage_options = merged_options
+        storage_options, namespace_override_keys = _namespace_storage_options(
+            storage_options, response.storage_options
+        )
     elif table_id is not None:
         raise ValueError(
             "Both 'namespace_client' and 'table_id' must be provided together."
@@ -337,6 +331,7 @@ def dataset(
         namespace_client=namespace_client,
         table_id=table_id,
         namespace_client_managed_versioning=namespace_client_managed_versioning,
+        _namespace_override_keys=namespace_override_keys,
         base_store_params=base_store_params,
     )
     if version is None and asof is not None:
@@ -371,6 +366,7 @@ def dataset(
                 namespace_client=namespace_client,
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
+                _namespace_override_keys=namespace_override_keys,
                 base_store_params=base_store_params,
             )
     else:

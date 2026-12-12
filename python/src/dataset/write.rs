@@ -17,7 +17,9 @@ use lance::dataset::{
     NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode, WriteParams,
     progress::WriteFragmentProgress,
 };
-use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use lance::io::commit::namespace_manifest::{
+    LanceNamespaceExternalManifestStore, NamespaceStorageOptions,
+};
 use lance_file::writer::FileWriterOptions;
 use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
@@ -415,7 +417,10 @@ pub fn get_write_params(
                 table_id.clone(),
                 table_uri,
             )
-            .infer_error()?;
+            .infer_error()?
+            .with_storage_options_origin(NamespaceStorageOptions::from_override_keys(
+                get_dict_opt(options, "namespace_override_keys")?,
+            ));
             let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
                 external_manifest_store: Arc::new(external_store),
             });

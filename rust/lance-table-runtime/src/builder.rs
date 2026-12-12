@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use super::refs::{Branches, Ref, Refs, check_valid_branch, normalize_branch, standardize_branch};
 use crate::branch_location::BranchLocation;
-use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
+use crate::namespace_manifest::{LanceNamespaceExternalManifestStore, NamespaceStorageOptions};
 use crate::{Table, TableSession};
 use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tracing::{DATASET_LOADING_EVENT, TRACE_DATASET_EVENTS};
@@ -140,16 +140,15 @@ impl TableBuilder {
         // Use namespace storage options if available
         let namespace_storage_options = response.storage_options;
 
-        builder.storage_options_override = namespace_storage_options.clone();
-
-        if let Some(initial_opts) = namespace_storage_options {
+        if namespace_storage_options.is_some() {
             let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
                 LanceNamespaceStorageOptionsProvider::new(namespace_client, table_id),
             );
             builder.options.storage_options_accessor = Some(Arc::new(
-                StorageOptionsAccessor::with_initial_and_provider(initial_opts, provider),
+                StorageOptionsAccessor::with_initial_and_provider(HashMap::new(), provider),
             ));
         }
+        builder.storage_options_override = namespace_storage_options;
 
         Ok(builder)
     }
@@ -404,6 +403,11 @@ impl TableBuilder {
     async fn resolve_object_store(
         &mut self,
     ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
+        let namespace_origin = NamespaceStorageOptions::from_open(
+            self.options.storage_options(),
+            self.storage_options_override.as_ref(),
+        );
+        self.apply_storage_options_override();
         let storage_options = self
             .options
             .storage_options()
@@ -459,11 +463,14 @@ impl TableBuilder {
                 commit_handler
             } else if let Some((namespace_client, table_id)) = self.namespace_managed.take() {
                 Arc::new(ExternalManifestCommitHandler {
-                    external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
-                        namespace_client,
-                        table_id,
-                        base_path.clone(),
-                    )),
+                    external_manifest_store: Arc::new(
+                        LanceNamespaceExternalManifestStore::new(
+                            namespace_client,
+                            table_id,
+                            base_path.clone(),
+                        )
+                        .with_storage_options_origin(namespace_origin),
+                    ),
                 })
             } else {
                 commit_handler_from_url_and_store(
@@ -484,7 +491,7 @@ impl TableBuilder {
     /// supported. Custom commit handlers and externally managed version stores are also not
     /// supported because listing physical manifest objects may omit committed versions whose
     /// authoritative locations are held outside the object store.
-    pub async fn list_manifest_locations(mut self) -> Result<Vec<ManifestLocation>> {
+    pub async fn list_manifest_locations(self) -> Result<Vec<ManifestLocation>> {
         if self.version.is_some() {
             return Err(Error::invalid_input(
                 "list_manifest_locations does not support an explicit version, branch, or tag",
@@ -499,7 +506,6 @@ impl TableBuilder {
                  object-store listing may omit committed manifest locations",
             ));
         }
-        self.apply_storage_options_override();
         let (object_store, base_path, commit_handler) = self.build_object_store().await?;
         commit_handler
             .list_manifest_locations(&base_path, object_store.as_ref(), false)
@@ -671,7 +677,6 @@ impl TableBuilder {
                 )));
             }
         }
-        self.apply_storage_options_override();
         let managed_store_active =
             self.namespace_managed.is_some() && self.commit_handler.is_none();
         let (object_store, base_path, commit_handler) = self.resolve_object_store().await?;

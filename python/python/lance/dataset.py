@@ -206,8 +206,21 @@ def _snapshot_scan_scope_defaults(
     return options
 
 
+def _namespace_storage_options(
+    caller: Optional[Dict[str, str]], namespace: Optional[Dict[str, str]]
+) -> Tuple[Optional[Dict[str, str]], List[str]]:
+    """Merge a single catalog response and record which keys it overrode."""
+    if namespace is None:
+        return caller, []
+    caller = caller or {}
+    overrides = [key for key, value in namespace.items() if caller.get(key) != value]
+    return {**caller, **namespace}, overrides
+
+
 class LanceDataset(pa.dataset.Dataset):
     """A Lance Dataset in Lance format where the data is stored at the given uri."""
+
+    _namespace_override_keys: Optional[List[str]] = None
 
     def __init__(
         self,
@@ -229,10 +242,16 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         _serialized_branch_root: Optional[Tuple[str, str]] = None,
+        _namespace_override_keys: Optional[Sequence[str]] = (),
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
         read_params = dict(read_params) if read_params is not None else None
         self._storage_options = storage_options
+        self._namespace_override_keys = (
+            list(_namespace_override_keys)
+            if _namespace_override_keys is not None
+            else None
+        )
         self._base_store_params = base_store_params
         # operator.index raises TypeError for a non-integer, as the bindings do.
         if block_size is not None:
@@ -281,6 +300,7 @@ class LanceDataset(pa.dataset.Dataset):
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
             serialized_branch_root=_serialized_branch_root,
+            namespace_override_keys=_namespace_override_keys,
         )
         self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
@@ -300,6 +320,7 @@ class LanceDataset(pa.dataset.Dataset):
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
         serialized_branch_root: Optional[Tuple[str, str]] = None,
+        namespace_override_keys: Optional[List[str]] = None,
     ):
         return cls(
             uri,
@@ -313,6 +334,7 @@ class LanceDataset(pa.dataset.Dataset):
             table_id=table_id,
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             _serialized_branch_root=serialized_branch_root,
+            _namespace_override_keys=namespace_override_keys,
         )
 
     @classmethod
@@ -382,11 +404,16 @@ class LanceDataset(pa.dataset.Dataset):
             return state
         # Preserve both the namespace binding and the caller-supplied table root
         # when reconstructing the native handle.
-        return state + (
+        state += (
             self._namespace_client,
             self._table_id,
             self._namespace_client_managed_versioning,
             branch_root,
+        )
+        return (
+            state
+            if self._namespace_client is None
+            else (*state, self._namespace_override_keys)
         )
 
     def __setstate__(self, state):
@@ -404,6 +431,7 @@ class LanceDataset(pa.dataset.Dataset):
             self._namespace_client_managed_versioning
         )
         ds._ds = copy.copy(self._ds)
+        ds._namespace_override_keys = self._namespace_override_keys
         ds._default_scan_options = self._default_scan_options
         ds._read_params = self._read_params.copy() if self._read_params else None
         return ds
@@ -513,6 +541,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._uri = new_ds.uri
         ds._storage_options = storage_options
         ds._base_store_params = self._base_store_params
+        ds._namespace_override_keys = self._namespace_override_keys
         ds._namespace_client = self._namespace_client
         ds._table_id = self._table_id
         ds._namespace_client_managed_versioning = (
@@ -5352,6 +5381,17 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.session()
 
+    def _inherit_namespace_binding(self, source: Optional[LanceDataset]) -> None:
+        # A commit to a Dataset returns a new snapshot of the same bound store.
+        if source is not None and source._namespace_client is not None:
+            self._namespace_client = source._namespace_client
+            self._table_id = source._table_id
+            self._namespace_client_managed_versioning = (
+                source._namespace_client_managed_versioning
+            )
+            self._storage_options = source._storage_options
+            self._namespace_override_keys = source._namespace_override_keys
+
     @staticmethod
     def _inherit_base_store_params(
         dataset_or_uri: Union[str, Path, LanceDataset, None],
@@ -5500,6 +5540,7 @@ class LanceDataset(pa.dataset.Dataset):
             base_uri, base_store_params
         )
 
+        source = base_uri if isinstance(base_uri, LanceDataset) else None
         if isinstance(base_uri, Path):
             base_uri = str(base_uri)
         elif isinstance(base_uri, LanceDataset):
@@ -5577,6 +5618,7 @@ class LanceDataset(pa.dataset.Dataset):
 
         ds = LanceDataset.__new__(LanceDataset)
         ds._storage_options = storage_options
+        ds._namespace_override_keys = None if source is not None else []
         ds._base_store_params = base_store_params
         ds._namespace_client = namespace_client
         ds._table_id = table_id
@@ -5585,6 +5627,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._uri = new_ds.uri
         ds._default_scan_options = None
         ds._read_params = None
+        ds._inherit_namespace_binding(source)
         return ds
 
     @staticmethod
@@ -5659,6 +5702,7 @@ class LanceDataset(pa.dataset.Dataset):
             dest, base_store_params
         )
 
+        source = dest if isinstance(dest, LanceDataset) else None
         if isinstance(dest, Path):
             dest = str(dest)
         elif isinstance(dest, LanceDataset):
@@ -5695,6 +5739,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._namespace_client_managed_versioning = False
         ds._default_scan_options = None
         ds._read_params = None
+        ds._inherit_namespace_binding(source)
         return BulkCommitResult(
             dataset=ds,
             merged=merged,
@@ -5889,6 +5934,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._ds = new_ds
         ds._uri = new_ds.uri
         ds._storage_options = storage_options
+        ds._namespace_override_keys = [] if storage_options is not None else None
         ds._base_store_params = base_store_params
         ds._namespace_client = namespace_client
         ds._table_id = table_id
@@ -6857,10 +6903,14 @@ def write_dataset(
 
         # Determine which namespace method to call based on mode
         if mode == "create":
-            declare_request = DeclareTableRequest(id=table_id, location=None)
+            declare_request = DeclareTableRequest(
+                id=table_id, location=None, vend_credentials=True
+            )
             response = namespace_client.declare_table(declare_request)
         elif mode in ("append", "overwrite"):
-            request = DescribeTableRequest(id=table_id, version=None)
+            request = DescribeTableRequest(
+                id=table_id, version=None, vend_credentials=True
+            )
             response = namespace_client.describe_table(request)
         else:
             raise ValueError(f"Invalid mode: {mode}")
@@ -6878,18 +6928,9 @@ def write_dataset(
         )
 
         # Use namespace storage options
-        namespace_storage_options = response.storage_options
-
-        # Merge namespace storage options with any existing options
-        # Namespace options take precedence (same as Rust implementation)
-        # Storage options provider will be created automatically in Rust
-        if namespace_storage_options is not None:
-            if storage_options is None:
-                storage_options = dict(namespace_storage_options)
-            else:
-                merged_options = dict(storage_options)
-                merged_options.update(namespace_storage_options)
-                storage_options = merged_options
+        storage_options, namespace_override_keys = _namespace_storage_options(
+            storage_options, response.storage_options
+        )
     elif table_id is not None:
         raise ValueError(
             "Both 'namespace_client' and 'table_id' must be provided together."
@@ -6951,12 +6992,14 @@ def write_dataset(
         params["namespace_client_managed_versioning"] = (
             namespace_client_managed_versioning
         )
+        params["namespace_override_keys"] = namespace_override_keys
 
     if commit_lock:
         if not callable(commit_lock):
             raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
         params["commit_handler"] = commit_lock
 
+    source = uri if isinstance(uri, LanceDataset) else None
     read_params = None
     if isinstance(uri, Path):
         uri = os.fspath(uri)
@@ -6975,9 +7018,11 @@ def write_dataset(
     ds._table_id = table_id
     ds._namespace_client_managed_versioning = namespace_client_managed_versioning
     ds._ds = inner_ds
+    ds._namespace_override_keys = params.get("namespace_override_keys")
     ds._uri = inner_ds.uri
     ds._default_scan_options = None
     ds._read_params = read_params
+    ds._inherit_namespace_binding(source)
     return ds
 
 

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     sync::{
         Arc, Mutex, RwLock, Weak,
@@ -14,6 +14,7 @@ use object_store::path::Path;
 use url::Url;
 
 use crate::object_store::WrappingObjectStore;
+use crate::object_store::storage_options::{EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY};
 use crate::object_store::uri_to_url;
 use crate::scheduler::SchedulerErrorMode;
 
@@ -150,17 +151,24 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
             .map(Some)
     }
 
+    /// Credentials can rotate on a bound store without changing its physical location.
+    #[doc(hidden)]
+    fn is_credential_option(&self, _key: &str) -> bool {
+        false
+    }
+
     /// Whether a changed namespace option is known to keep the opened storage location.
-    /// Maintenance must reopen the table if the provider cannot establish this.
+    /// A missing value indicates withdrawal by the namespace. Maintenance must
+    /// reopen the table if the provider cannot establish the same location.
     #[doc(hidden)]
     fn storage_option_preserves_route(
         &self,
         _url: &Url,
         _opened: &HashMap<String, String>,
-        _key: &str,
-        _value: &str,
+        key: &str,
+        _value: Option<&str>,
     ) -> bool {
-        false
+        self.is_credential_option(key)
     }
 }
 
@@ -225,7 +233,7 @@ enum StoreCacheScope {
 ///
 /// The provider identity keeps a store built by a replaced provider from
 /// serving opens that resolve to its replacement.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
     cache_path: String,
@@ -234,7 +242,18 @@ struct ObjectStoreCacheKey {
     pin_hf_revision: bool,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
+    // A refresh provider can vend a different endpoint on a subsequent open.
+    initial_config: BTreeMap<String, String>,
     scheduler_error_mode: SchedulerErrorMode,
+}
+
+impl std::fmt::Debug for ObjectStoreCacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Provider-specific options can contain credentials.
+        f.debug_struct("ObjectStoreCacheKey")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ObjectStoreCacheKey {
@@ -246,10 +265,27 @@ impl ObjectStoreCacheKey {
         scheduler_error_mode: SchedulerErrorMode,
     ) -> Self {
         let mut params = params.clone();
-        let accessor_id = params
-            .storage_options_accessor
-            .take()
-            .map(|accessor| accessor.accessor_id());
+        let mut initial_config = BTreeMap::new();
+        let accessor_id = params.storage_options_accessor.take().map(|accessor| {
+            if accessor.has_provider()
+                && let Some(options) = accessor.initial_storage_options()
+            {
+                for (key, value) in options {
+                    if !matches!(
+                        key.as_str(),
+                        EXPIRES_AT_MILLIS_KEY
+                            | REFRESH_OFFSET_MILLIS_KEY
+                            | super::OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION
+                    ) && !key
+                        .eq_ignore_ascii_case(crate::scheduler::SCHEDULER_ERROR_MODE_STORAGE_OPTION)
+                        && !provider.is_credential_option(key)
+                    {
+                        initial_config.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            accessor.accessor_id()
+        });
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
@@ -257,6 +293,7 @@ impl ObjectStoreCacheKey {
             pin_hf_revision: scope.pin_hf_revision,
             params,
             accessor_id,
+            initial_config,
             scheduler_error_mode,
         }
     }
@@ -1131,6 +1168,45 @@ mod tests {
         let store_scoped = registry.get_store(url.clone(), &with_scoped).await.unwrap();
         let store_plain = registry.get_store(url, &without_scoped).await.unwrap();
         assert!(Arc::ptr_eq(&store_scoped, &store_plain));
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn refreshable_s3_stores_share_credentials_only_on_the_same_route() {
+        let registry = ObjectStoreRegistry::default();
+        let url = Url::parse("s3://tables/history").unwrap();
+        let params = |endpoint: &str, token: &str| ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                StorageOptionsAccessor::with_initial_and_provider(
+                    [
+                        ("aws_endpoint", endpoint),
+                        ("aws_session_token", token),
+                        ("aws_region", "us-east-1"),
+                        ("aws_access_key_id", "id"),
+                        ("aws_secret_access_key", "key"),
+                    ]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+                    Arc::new(StableStorageOptionsProvider),
+                ),
+            )),
+            ..Default::default()
+        };
+        let first = registry
+            .get_store(url.clone(), &params("https://one.example", "old"))
+            .await
+            .unwrap();
+        let rotated = registry
+            .get_store(url.clone(), &params("https://one.example", "new"))
+            .await
+            .unwrap();
+        let other = registry
+            .get_store(url, &params("https://two.example", "new"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &rotated));
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 
     #[tokio::test]
