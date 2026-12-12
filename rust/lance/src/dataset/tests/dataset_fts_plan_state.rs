@@ -43,9 +43,11 @@ use rstest::rstest;
 use super::dataset_overlay_index_masking::commit_overlay;
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_failing_reads;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::{HitRelation, MetadataRequest, TotalHits, TrackTotalHits};
+use crate::dataset::transaction::Operation;
 use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
 use crate::index::frag_reuse_reader::tests::persist_fixture;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions};
@@ -1347,6 +1349,7 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         )
         .await
         .unwrap();
+    let publication_version = dataset.version_id();
     let publication_path = dataset.manifest_location().path.to_string();
     if defer_before_update {
         let metrics = compact_files(
@@ -1433,6 +1436,7 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         .unwrap();
     assert!(segment.results_are_row_addrs());
     let build_version = segment.dataset_version;
+    let segment_uuid = segment.uuid;
     assert!(segment.fragment_bitmap.as_mut().unwrap().insert(moved_to));
     persist_fixture(&mut updated, stored).await;
     if let Some(target_rows_per_fragment) = eager_target_rows {
@@ -1449,10 +1453,28 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         assert_eq!(metrics.fragments_removed, 4);
     }
     if clean_up_history {
-        updated
-            .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
+        assert_eq!(publication_version, build_version + 1);
+        let publication = updated
+            .read_transaction_by_version(publication_version)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("index publication must exist before cleanup");
+        assert_eq!(publication.read_version, build_version);
+        let Operation::CreateIndex { new_indices, .. } = publication.operation else {
+            panic!("expected CreateIndex at version {publication_version}");
+        };
+        assert!(
+            new_indices.iter().any(|index| {
+                index.uuid == segment_uuid && index.dataset_version == build_version
+            })
+        );
+
+        let policy = CleanupPolicyBuilder::default()
+            .versions(vec![publication_version])
+            .unwrap()
+            .build();
+        let removed = updated.cleanup_with_policy(policy).await.unwrap();
+        assert_eq!(removed.old_versions, 1);
     }
 
     let query = FullTextSearchQuery::new_query(
@@ -1492,12 +1514,19 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         )
     };
     if clean_up_history {
-        assert!(matches!(
-            reopened.checkout_version(build_version + 1).await,
-            Err(lance_core::Error::DatasetNotFound { .. }
-                | lance_core::Error::NotFound { .. }
-                | lance_core::Error::VersionNotFound { .. })
-        ));
+        let error = reopened
+            .read_transaction_by_version(publication_version)
+            .await
+            .expect_err("expired index publication should be missing");
+        assert!(
+            matches!(
+                error.find_root(),
+                lance_core::Error::DatasetNotFound { .. }
+                    | lance_core::Error::NotFound { .. }
+                    | lance_core::Error::VersionNotFound { .. }
+            ),
+            "reading expired index publication at version {publication_version}: {error:?}"
+        );
     }
     let full_scan = reopened
         .scan()
