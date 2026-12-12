@@ -159,20 +159,28 @@ pub extern "system" fn Java_org_lance_delta_DatasetDelta_nativeGetInsertedRows<'
     )
 }
 
+fn delta_scan_options_from_java(
+    env: &mut JNIEnv,
+    java_options: &JObject,
+) -> Result<DeltaScanOptions> {
+    let mut options = DeltaScanOptions::default();
+    if let Some(columns) =
+        env.get_optional_from_method(java_options, "getColumns", |env, list| {
+            env.get_strings(&list)
+        })?
+    {
+        options = options.with_columns(columns);
+    }
+    Ok(options)
+}
+
 fn inner_get_inserted_rows<'local>(
     env: &mut JNIEnv,
     j_delta: JObject<'local>,
     stream_addr: jlong,
     java_options: JObject<'local>,
 ) -> Result<()> {
-    let mut options = DeltaScanOptions::default();
-    if let Some(columns) =
-        env.get_optional_from_method(&java_options, "getColumns", |env, list| {
-            env.get_strings(&list)
-        })?
-    {
-        options = options.with_columns(columns);
-    }
+    let options = delta_scan_options_from_java(env, &java_options)?;
     let delta_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
