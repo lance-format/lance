@@ -287,21 +287,28 @@ impl GcsStoreProvider {
         let store_prefix =
             self.calculate_object_store_prefix(base_path, Some(&storage_options.0))?;
         let metrics_base = crate::object_store::metrics_base(&store_prefix, base_path);
-        let directory_store = builder
+        let files_store = builder
             .clone()
-            .with_http_connector(MarkerConnector::gcs_directories(cloud_http_connector(
+            .with_http_connector(MarkerConnector::files(cloud_http_connector(
                 throttle_state,
                 metrics_base.clone(),
                 transport.clone(),
             )))
             .build()?;
-        builder = builder.with_http_connector(MarkerConnector::files(cloud_http_connector(
-            throttle_state,
-            metrics_base,
-            transport,
-        )));
 
-        Ok((Arc::new(builder.build()?), Arc::new(directory_store)))
+        // Keep credential refresh on the files transport. The directory transport
+        // only accepts object DELETE requests.
+        let directory_store = builder
+            .with_credentials(files_store.credentials().clone())
+            .with_signing_credentials(files_store.signing_credentials().clone())
+            .with_http_connector(MarkerConnector::gcs_directories(cloud_http_connector(
+                throttle_state,
+                metrics_base,
+                transport,
+            )))
+            .build()?;
+
+        Ok((Arc::new(files_store), Arc::new(directory_store)))
     }
 }
 
@@ -446,13 +453,24 @@ impl StorageOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, fs, sync::Arc};
+    use std::{
+        collections::{BTreeSet, HashMap},
+        fs,
+        sync::{Arc, Mutex},
+    };
 
     use crate::object_store::test_utils::RecordingConnector;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use crate::object_writer::initial_upload_size;
-    use object_store::client::{HttpError, HttpErrorKind};
+    use http::{StatusCode, header::AUTHORIZATION};
+    use object_store::{
+        ObjectStoreExt as _,
+        client::{
+            HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
+        },
+        path::Path,
+    };
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use wiremock::{
@@ -770,6 +788,92 @@ mod tests {
                 .expect("HTTP timeout source should be preserved");
         };
         assert_eq!(http_error.kind(), HttpErrorKind::Timeout);
+    }
+
+    #[derive(Clone, Debug)]
+    struct AuthorizedUserGcsMock {
+        keys: Arc<Mutex<BTreeSet<&'static str>>>,
+    }
+
+    impl HttpConnector for AuthorizedUserGcsMock {
+        fn connect(&self, _: &ClientOptions) -> ObjectStoreResult<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl HttpService for AuthorizedUserGcsMock {
+        async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            let (status, body) = match (request.method().as_str(), request.uri().path()) {
+                ("POST", "/o/oauth2/token") => (
+                    StatusCode::OK,
+                    r#"{"access_token":"fixture-token","expires_in":3600}"#,
+                ),
+                ("DELETE", path) => {
+                    assert_eq!(request.headers()[AUTHORIZATION], "Bearer fixture-token");
+                    let key = path.strip_prefix("/bucket/").unwrap();
+                    assert!(
+                        self.keys.lock().unwrap().remove(key),
+                        "unexpected key {key}"
+                    );
+                    (StatusCode::NO_CONTENT, "")
+                }
+                (method, path) => panic!("unexpected GCS mock request: {method} {path}"),
+            };
+            let mut response = HttpResponse::new(HttpResponseBody::from(body.to_string()));
+            *response.status_mut() = status;
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_gcs_directory_removal_uses_lazy_credentials() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let adc_path = temp_dir.path().join("authorized-user.json");
+        fs::write(
+            &adc_path,
+            serde_json::to_vec(&serde_json::json!({
+                "type": "authorized_user",
+                "client_id": "fixture-client",
+                "client_secret": "fixture-secret",
+                "refresh_token": "fixture-refresh-token",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let storage_options = StorageOptions::new(HashMap::from([
+            (
+                "google_application_credentials".to_string(),
+                adc_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "google_base_url".to_string(),
+                "http://127.0.0.1".to_string(),
+            ),
+            ("client_max_retries".to_string(), "0".to_string()),
+        ]));
+        let keys = Arc::new(Mutex::new(BTreeSet::from(["dataset", "dataset/"])));
+        let connector: Arc<dyn HttpConnector> =
+            Arc::new(AuthorizedUserGcsMock { keys: keys.clone() });
+
+        // Build from explicit options so the fixture always selects the upstream ADC provider.
+        let (_, directory_store) = GcsStoreProvider
+            .build_google_cloud_store(
+                &Url::parse("gs://bucket").unwrap(),
+                &storage_options,
+                None,
+                None,
+                Transport::new(Some(&connector)),
+            )
+            .await
+            .unwrap();
+
+        // The first request uses the directory view, before any file I/O can fetch a token.
+        directory_store
+            .delete(&Path::from("dataset"))
+            .await
+            .unwrap();
+        assert_eq!(*keys.lock().unwrap(), BTreeSet::from(["dataset"]));
     }
 
     #[tokio::test]
