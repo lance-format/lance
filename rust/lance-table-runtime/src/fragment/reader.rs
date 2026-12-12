@@ -25,7 +25,7 @@ use lance_io::ReadBatchParams;
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::{
     ReadBatchFutStream, ReadBatchTask, ReadBatchTaskStream, RowIdAndDeletesConfig,
-    wrap_with_row_id_and_delete,
+    wrap_with_row_id_and_delete, wrap_with_row_id_and_delete_tasks,
 };
 use tokio::sync::OnceCell;
 
@@ -76,7 +76,7 @@ impl FileFragment {
         open_cache: &FragmentOpenCache,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<FragmentReader> {
-        self.open_impl(projection, read_config, Some(open_cache), io_stats)
+        self.open_impl(projection, read_config, Some(open_cache), io_stats, None)
             .await
     }
 
@@ -88,7 +88,18 @@ impl FileFragment {
         read_config: FragReadConfig,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<FragmentReader> {
-        self.open_impl(projection, read_config, None, io_stats)
+        self.open_impl(projection, read_config, None, io_stats, None)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn open_with_v20_codec_pool_budget(
+        &self,
+        projection: &Schema,
+        read_config: FragReadConfig,
+        v20_codec_pool_budget: Option<u64>,
+    ) -> Result<FragmentReader> {
+        self.open_impl(projection, read_config, None, None, v20_codec_pool_budget)
             .await
     }
 
@@ -98,6 +109,7 @@ impl FileFragment {
         read_config: FragReadConfig,
         open_cache: Option<&FragmentOpenCache>,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        v20_codec_pool_budget: Option<u64>,
     ) -> Result<FragmentReader> {
         if read_config.make_deletions_null
             && !read_config.with_row_id
@@ -107,7 +119,13 @@ impl FileFragment {
                 "make_deletions_null requires with_row_id or with_row_address".to_string(),
             ));
         }
-        let open_files = self.open_readers(projection, &read_config, open_cache, io_stats.clone());
+        let open_files = self.open_readers(
+            projection,
+            &read_config,
+            open_cache,
+            io_stats.clone(),
+            v20_codec_pool_budget,
+        );
         let deletion_vec_load = if read_config.ignore_deletions {
             futures::future::Either::Left(futures::future::ready(Ok(None)))
         } else {
@@ -597,6 +615,22 @@ impl FragmentReader {
     where
         F: Fn(&'a dyn GenericFileReader) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
     {
+        Ok(self
+            .new_read_tasks_impl(params, batch_size, read_fn)
+            .await?
+            .map(|task| task.task)
+            .boxed())
+    }
+
+    async fn new_read_tasks_impl<'a, F>(
+        &'a self,
+        params: ReadBatchParams,
+        batch_size: u32,
+        read_fn: F,
+    ) -> Result<ReadBatchTaskStream>
+    where
+        F: Fn(&'a dyn GenericFileReader) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
+    {
         if batch_size == 0 {
             return Err(Error::invalid_input(
                 "batch_size must be greater than zero".to_string(),
@@ -695,11 +729,13 @@ impl FragmentReader {
         };
         let output_schema = Arc::new(self.output_schema.clone());
         Ok(
-            wrap_with_row_id_and_delete(merged, self.fragment_id as u32, config)
+            wrap_with_row_id_and_delete_tasks(merged, self.fragment_id as u32, config)
                 // Finally, reorder the columns to match the order specified in the projection
-                .map(move |batch_fut| {
+                .map(move |batch_task| {
                     let output_schema = output_schema.clone();
-                    batch_fut
+                    let num_rows = batch_task.num_rows;
+                    let task = batch_task
+                        .task
                         .map(move |batch| {
                             let batch = batch?;
                             if system_columns_only
@@ -710,7 +746,8 @@ impl FragmentReader {
                                 batch.project_by_schema(&output_schema).map_err(Error::from)
                             }
                         })
-                        .boxed()
+                        .boxed();
+                    ReadBatchTask { task, num_rows }
                 })
                 .boxed(),
         )
@@ -797,6 +834,15 @@ impl FragmentReader {
     /// This is async for the same reason as [`Self::read_range`].
     pub async fn read_all(&self, batch_size: u32) -> Result<ReadBatchFutStream> {
         self.new_read_impl(ReadBatchParams::RangeFull, batch_size, move |reader| {
+            reader.read_all_tasks(batch_size, reader.projection().clone())
+        })
+        .await
+    }
+
+    /// Reads all rows from the fragment, preserving each task's pre-deletion
+    /// physical row count (`ReadBatchTask.num_rows`).
+    pub(crate) async fn read_all_tasks(&self, batch_size: u32) -> Result<ReadBatchTaskStream> {
+        self.new_read_tasks_impl(ReadBatchParams::RangeFull, batch_size, move |reader| {
             reader.read_all_tasks(batch_size, reader.projection().clone())
         })
         .await

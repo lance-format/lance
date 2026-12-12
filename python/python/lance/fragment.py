@@ -1178,7 +1178,7 @@ class LanceFragment(pa.dataset.Fragment):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
         metadata, fields_modified, matched_offsets = self._fragment.update_columns(
             reader,
             left_on,
@@ -1299,7 +1299,7 @@ class LanceFragment(pa.dataset.Fragment):
         >>> dataset.to_table()["value"].to_pylist()
         [20, 40, 60]
         """
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
         metadata, fields_modified, matched_offsets = (
             self._fragment.update_columns_from_stream(
                 reader, batch_size=batch_size, with_offsets=with_offsets

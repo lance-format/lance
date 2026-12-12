@@ -741,14 +741,98 @@ impl FileFragment {
         blob_handling: Option<BlobHandling>,
         write_version: ConcreteFileVersion,
     ) -> Result<Updater> {
-        let updater = Box::pin(self.core.updater_with_version(
+        self.updater_with_read_budget(
+            columns,
+            schemas,
+            batch_size,
+            blob_handling,
+            write_version,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn updater_with_read_budget<T: AsRef<str>>(
+        &self,
+        columns: Option<&[T]>,
+        schemas: Option<(Schema, Schema)>,
+        batch_size: Option<u32>,
+        blob_handling: Option<BlobHandling>,
+        write_version: ConcreteFileVersion,
+        lhs_read_budget_bytes: Option<u64>,
+        v1_pool_budget: Option<u64>,
+        v20_codec_pool_budget: Option<u64>,
+    ) -> Result<Updater> {
+        let mut read_config = FragReadConfig::default();
+        let active_data_files =
+            if lhs_read_budget_bytes.is_some() || v20_codec_pool_budget.is_some() {
+                if let Some(cols) = columns {
+                    let non_sys: Vec<&str> = cols
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .filter(|name| {
+                            *name != ROW_ADDR
+                                && *name != lance_core::ROW_ID
+                                && *name != lance_core::ROW_OFFSET
+                        })
+                        .collect();
+                    let field_ids: std::collections::HashSet<i32> = self
+                        .schema()
+                        .project(&non_sys)
+                        .map(|s| s.field_ids().into_iter().collect())
+                        .unwrap_or_default();
+                    if field_ids.is_empty() {
+                        self.metadata().files.len().max(1)
+                    } else {
+                        self.metadata()
+                            .files
+                            .iter()
+                            .filter(|f| f.fields.iter().any(|id| field_ids.contains(id)))
+                            .count()
+                            .max(1)
+                    }
+                } else {
+                    self.metadata().files.len().max(1)
+                }
+            } else {
+                1
+            };
+        if let Some(budget) = lhs_read_budget_bytes {
+            // Divide the LHS read budget across active data files participating in this
+            // projection so multi-file fragments (after prior column rewrites) do not
+            // multiply live merged-batch memory by the number of files.
+            let per_file_budget = (budget / active_data_files as u64).max(1);
+            // Preserve dataset/caller FileReaderOptions (e.g. validate_on_decode,
+            // read_chunk_size) rather than overwriting them with defaults.
+            let mut file_reader_options = self
+                .dataset
+                .file_reader_options()
+                .cloned()
+                .unwrap_or_default();
+            file_reader_options.batch_size_bytes = Some(
+                file_reader_options
+                    .batch_size_bytes
+                    .map_or(per_file_budget, |existing| existing.min(per_file_budget)),
+            );
+            read_config = read_config.with_file_reader_options(file_reader_options);
+        }
+        // Divide the operation's V2.0 codec pool cap across active projected data files as
+        // well, while keeping it independent of any small caller-set `batch_size_bytes`.
+        let per_file_v20_pool =
+            v20_codec_pool_budget.map(|p| (p / active_data_files as u64).max(1));
+        let updater = Box::pin(self.core.updater_with_version_and_budget(
             columns,
             schemas,
             batch_size,
             blob_handling,
             write_version,
             || super::scanner::get_default_batch_size().unwrap_or(1024),
-            FragReadConfig::default(),
+            read_config,
+            v1_pool_budget,
+            per_file_v20_pool,
         ))
         .await?;
         let hook = Arc::new(LanceWriteSeedHook::new(self.dataset.session.clone()));
@@ -756,6 +840,84 @@ impl FileFragment {
             self.clone(),
             updater.with_seed_hook(hook),
         ))
+    }
+
+    /// Fail-fast pre-decode check for legacy V1 fragments: estimates each row group's
+    /// decoded Arrow bytes for `columns` using only offset metadata (16 B per binary
+    /// column, zero payload I/O) and rejects cleanly with `NotSupported` before
+    /// spilling or decoding if any row group cannot fit in `pool_budget`.
+    pub(crate) async fn open_with_v20_codec_pool_budget(
+        &self,
+        projection: &Schema,
+        read_config: FragReadConfig,
+        v20_codec_pool_budget: Option<u64>,
+    ) -> Result<FragmentReader> {
+        self.core
+            .open_with_v20_codec_pool_budget(projection, read_config, v20_codec_pool_budget)
+            .await
+    }
+
+    pub(crate) async fn check_legacy_v1_update_budget(
+        &self,
+        columns: &[String],
+        pool_budget: u64,
+    ) -> Result<()> {
+        let source_version = self
+            .metadata()
+            .referenced_lance_files()
+            .next()
+            .map(|file| file.file_version())
+            .transpose()?
+            .unwrap_or_else(|| {
+                self.dataset
+                    .manifest
+                    .data_storage_format
+                    .lance_file_format()
+            });
+        if source_version != ConcreteFileVersion::V1 {
+            return Ok(());
+        }
+        let projection_names: Vec<&str> = columns
+            .iter()
+            .map(String::as_str)
+            .filter(|c| *c != ROW_ADDR && *c != lance_core::ROW_ID)
+            .collect();
+        if projection_names.is_empty() {
+            return Ok(());
+        }
+        let read_schema = self.schema().project(&projection_names)?;
+        let v1_reader = self
+            .core
+            .open_v1_fragment_reader(&read_schema, &FragReadConfig::default())
+            .await?;
+        let frag_id = self.id();
+        let v1_ref = &v1_reader;
+        futures::stream::iter((0..v1_reader.num_batches()).map(Result::Ok))
+            .try_for_each_concurrent(32, move |batch_id| async move {
+                let est = v1_ref
+                    .estimate_row_group_decoded_bytes(batch_id as i32)
+                    .await?;
+                if est.max_32bit_col_bytes > i32::MAX as u64 {
+                    return Err(Error::not_supported(format!(
+                        "Legacy V1 fragment {frag_id} row group {batch_id} contains a 32-bit offset \
+                         column of {} bytes (> i32::MAX); compact or migrate to Lance V2 first",
+                        est.max_32bit_col_bytes
+                    )));
+                }
+                if est.decoded_bytes.saturating_mul(2) > pool_budget {
+                    return Err(Error::not_supported(format!(
+                        "Legacy V1 fragment {frag_id} row group {batch_id} requires {} decoded bytes \
+                         (2x={} > pool budget {pool_budget} bytes) and cannot be streamed \
+                         sub-row-group; rewrite or compact to Lance V2 before updating wide \
+                         columns under tight memory",
+                        est.decoded_bytes,
+                        est.decoded_bytes.saturating_mul(2)
+                    )));
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
     }
 
     pub async fn merge_columns(

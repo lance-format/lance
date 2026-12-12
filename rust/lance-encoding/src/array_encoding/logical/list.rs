@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ops::Range,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use arrow_array::{
@@ -23,6 +23,10 @@ use log::trace;
 use crate::{
     EncodingsIo,
     array_encoding::logical::r#struct::{SimpleStructDecoder, SimpleStructScheduler},
+    array_encoding::v20_budget::{
+        LivePayloadGuard, V20AdmissionController, V20PageController, coalesce_physical_ranges,
+        fixed_width_bytes_per_row, slice_row_ranges,
+    },
     buffer::LanceBuffer,
     data::{BlockInfo, DataBlock, FixedWidthDataBlock},
     decoder::{
@@ -326,6 +330,724 @@ fn decode_offsets(
     (item_ranges, normalized_offsets, validity)
 }
 
+/// Decodes list offsets into `(per_row_phys_item_ranges, normalized_offsets, validity)`
+/// for deferred V2.0 admission so Phase 3 can lazily load only the exact physical item
+/// sub-ranges for `[skip .. skip + safe_rows)`.
+fn decode_offsets_with_physical_ranges(
+    offsets: &dyn Array,
+    list_requests: &[ListRequest],
+    null_offset_adjustment: u64,
+) -> (Vec<(u64, u64)>, Vec<u64>, BooleanBuffer) {
+    let numeric_offsets = offsets.as_primitive::<UInt64Type>();
+    let total_num_lists = list_requests.iter().map(|req| req.num_lists).sum::<u64>() as usize;
+    let mut normalized_offsets = Vec::with_capacity(total_num_lists + 1);
+    let mut phys_item_ranges = Vec::with_capacity(total_num_lists);
+    let mut validity_buffer = BooleanBufferBuilder::new(total_num_lists);
+    normalized_offsets.push(0);
+    let mut last_normalized_offset = 0u64;
+    let offsets_values = numeric_offsets.values();
+    let mut offsets_offset: usize = 0;
+
+    for req in list_requests {
+        let num_lists = req.num_lists as usize;
+        let (offsets_to_norm_start, num_offsets_to_norm, validity_start) =
+            if !req.includes_extra_offset {
+                (0usize, num_lists, 0usize)
+            } else {
+                (offsets_offset, num_lists + 1, offsets_offset + 1)
+            };
+
+        for off in offsets_values.slice(validity_start, num_lists).iter() {
+            validity_buffer.append(*off < null_offset_adjustment);
+        }
+
+        if !req.includes_extra_offset {
+            let first_item = offsets_values[0] % null_offset_adjustment;
+            phys_item_ranges.push((req.items_offset, req.items_offset + first_item));
+            normalized_offsets.push(first_item);
+            last_normalized_offset = first_item;
+        }
+
+        for w in offsets_values
+            .slice(offsets_to_norm_start, num_offsets_to_norm)
+            .windows(2)
+        {
+            let start = w[0] % null_offset_adjustment;
+            let end = w[1] % null_offset_adjustment;
+            if end < start {
+                panic!(
+                    "End is less than start in window {:?} with null_offset_adjustment={} we get start={} and end={}",
+                    w, null_offset_adjustment, start, end
+                );
+            }
+            phys_item_ranges.push((req.items_offset + start, req.items_offset + end));
+            last_normalized_offset += end - start;
+            normalized_offsets.push(last_normalized_offset);
+        }
+
+        offsets_offset += num_offsets_to_norm;
+    }
+
+    let validity = validity_buffer.finish();
+    debug_assert_eq!(phys_item_ranges.len(), total_num_lists);
+    (phys_item_ranges, normalized_offsets, validity)
+}
+
+struct DeferredListOffsetsWindow {
+    start_row: u64,
+    end_row: u64,
+    offsets: Arc<[u64]>,
+    validity: BooleanBuffer,
+    phys_item_ranges: Vec<(u64, u64)>,
+}
+
+/// Sliding parent-row window of child metadata for variable-width V2.0 list item types
+/// (e.g. `List<LargeBinary>`, `List<Utf8>`, `List<List<...>>`).
+///
+/// Bounding each window to a modest item count guarantees that parent pages referencing
+/// tens of millions of short child items never materialize hundreds of MiB of child offset
+/// and range metadata up front.
+struct ChildMetadataWindow {
+    parent_start: u64,
+    parent_end: u64,
+    item_base: u64,
+    total_window_items: u64,
+    child_admission: Option<Arc<V20AdmissionController>>,
+    child_decoder: Mutex<Option<SimpleStructDecoder>>,
+}
+
+struct LoadedListChunk {
+    start_row: u64,
+    end_row: u64,
+    offsets: Arc<DeferredListOffsetsWindow>,
+    item_decoder: Option<SimpleStructDecoder>,
+    remaining_rows: u64,
+    _guard: LivePayloadGuard,
+}
+
+struct DeferredListPageState {
+    num_rows: u64,
+    row_ranges: Vec<Range<u64>>,
+    offsets_scheduler: Arc<dyn FieldScheduler>,
+    offset_page_info: Arc<Vec<OffsetPageInfo>>,
+    items_scheduler: Arc<dyn FieldScheduler>,
+    items_type: DataType,
+    offset_type: DataType,
+    payload_io: Arc<dyn EncodingsIo>,
+    cache: Arc<LanceCache>,
+    priority: Box<dyn PriorityRange>,
+    admission: Weak<V20AdmissionController>,
+    offset_window_init: tokio::sync::Mutex<()>,
+    offsets_window: Mutex<Option<Arc<DeferredListOffsetsWindow>>>,
+    child_window_init: tokio::sync::Mutex<()>,
+    child_window: Mutex<Option<Arc<ChildMetadataWindow>>>,
+    chunks: Mutex<BTreeMap<u64, LoadedListChunk>>,
+}
+
+impl std::fmt::Debug for DeferredListPageState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredListPageState")
+            .field("num_rows", &self.num_rows)
+            .field("items_type", &self.items_type)
+            .finish()
+    }
+}
+
+impl DeferredListPageState {
+    fn get_window_covering(
+        &self,
+        start_row: u64,
+        end_row: u64,
+    ) -> Result<Arc<DeferredListOffsetsWindow>> {
+        let win = self.offsets_window.lock().unwrap().clone().ok_or_else(|| {
+            Error::internal("V2.0 deferred list page accessed before offsets were loaded")
+        })?;
+        if start_row < win.start_row || end_row > win.end_row {
+            return Err(Error::internal(format!(
+                "V2.0 deferred list page requested rows {start_row}..{end_row} outside loaded offset window {}..{}",
+                win.start_row, win.end_row
+            )));
+        }
+        Ok(win)
+    }
+
+    fn item_bytes_estimate(&self) -> u64 {
+        fixed_width_bytes_per_row(&self.items_type).unwrap_or(1024)
+    }
+
+    fn bytes_per_offset(&self) -> u64 {
+        match self.offset_type {
+            DataType::Int32 => 4,
+            DataType::Int64 => 8,
+            _ => 8,
+        }
+    }
+
+    fn min_item_arrow_bytes(&self) -> u64 {
+        if let Some(fixed) = fixed_width_bytes_per_row(&self.items_type) {
+            return fixed;
+        }
+        match &self.items_type {
+            DataType::LargeBinary | DataType::LargeUtf8 | DataType::LargeList(_) => 8,
+            DataType::Binary | DataType::Utf8 | DataType::List(_) | DataType::Map(_, _) => 4,
+            DataType::BinaryView | DataType::Utf8View => 16,
+            _ => 4,
+        }
+    }
+}
+
+impl V20PageController for DeferredListPageState {
+    fn num_rows(&self) -> u64 {
+        self.num_rows
+    }
+
+    fn ensure_offsets_loaded(&self, rows_to_skip: u64, min_rows: u64) -> BoxFuture<'_, Result<()>> {
+        async move {
+            if rows_to_skip >= self.num_rows {
+                return Ok(());
+            }
+            let min_end = rows_to_skip
+                .saturating_add(min_rows.max(1))
+                .min(self.num_rows);
+            let window_ready = self
+                .offsets_window
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|w| w.start_row <= rows_to_skip && min_end <= w.end_row);
+            if !window_ready {
+                let _init_guard = self.offset_window_init.lock().await;
+                let still_missing = self
+                    .offsets_window
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|w| !(w.start_row <= rows_to_skip && min_end <= w.end_row));
+                if still_missing {
+                    // Release any prior child & parent offset windows BEFORE reading the next window.
+                    *self.child_window.lock().unwrap() = None;
+                    *self.offsets_window.lock().unwrap() = None;
+
+                    let (default_window_rows, pool_budget) =
+                        if let Some(admission) = self.admission.upgrade() {
+                            let cfg = admission.config();
+                            let active_cols = admission.active_column_count().max(1) as u64;
+                            // Each row in `DeferredListOffsetsWindow` retains ~24 B (8 B
+                            // normalized offset + 16 B physical item range) plus ~8 B
+                            // transient raw offset (~32 B/row). Dividing `batch_budget`
+                            // across `active_cols` bounds aggregate parent list offset
+                            // metadata across all projected columns to `<= batch_budget`.
+                            let rows = (cfg.batch_budget / (32 * active_cols)).clamp(256, 32_768);
+                            (rows, cfg.pool_budget)
+                        } else {
+                            (32_768, u64::MAX)
+                        };
+
+                    let want_rows = default_window_rows.max(min_rows.max(1));
+                    let window_end = rows_to_skip.saturating_add(want_rows).min(self.num_rows);
+                    let window_rows = window_end - rows_to_skip;
+
+                    if min_rows > default_window_rows
+                        && pool_budget < u64::MAX
+                        && window_rows.saturating_mul(24) > pool_budget / 2
+                    {
+                        return Err(Error::not_supported(format!(
+                            "V2.0 list offset metadata for indivisible {window_rows} rows (~{} bytes) \
+                             exceeds memory budget {} bytes",
+                            window_rows.saturating_mul(24),
+                            pool_budget
+                        )));
+                    }
+
+                    let sub_row_ranges =
+                        slice_row_ranges(&self.row_ranges, rows_to_skip, window_rows);
+                    let mut list_requests_iter =
+                        ListRequestsIter::new(&sub_row_ranges, &self.offset_page_info);
+                    let total_offsets: u64 = list_requests_iter
+                        .offsets_requests
+                        .iter()
+                        .map(|r| r.end - r.start)
+                        .sum();
+
+                    let root_fields =
+                        Fields::from(vec![Field::new("offsets", DataType::UInt64, false)]);
+                    let offsets_root_scheduler = SimpleStructScheduler::new(
+                        vec![self.offsets_scheduler.clone()],
+                        root_fields.clone(),
+                        total_offsets,
+                    );
+                    #[allow(deprecated)]
+                    let mut offsets_batch_scheduler = DecodeBatchScheduler::from_scheduler(
+                        Arc::new(offsets_root_scheduler),
+                        root_fields,
+                        self.cache.clone(),
+                    );
+                    let messages = offsets_batch_scheduler.schedule_ranges_to_vec(
+                        &list_requests_iter.offsets_requests,
+                        &FilterExpression::no_filter(),
+                        self.payload_io.clone(),
+                        Some(self.priority.box_clone()),
+                    )?;
+
+                    let mut combined_offsets = Vec::with_capacity(window_rows as usize + 1);
+                    combined_offsets.push(0u64);
+                    let mut combined_phys = Vec::with_capacity(window_rows as usize);
+                    let mut combined_validity = BooleanBufferBuilder::new(window_rows as usize);
+                    let mut running_offset = 0u64;
+
+                    for msg in messages {
+                        for decoder in msg.decoders {
+                            let decoder = decoder.into_array();
+                            if decoder.path.is_empty() {
+                                continue;
+                            }
+                            let mut page_dec = decoder.decoder;
+                            let num_page_offsets = page_dec.num_rows();
+                            if num_page_offsets == 0 {
+                                continue;
+                            }
+                            page_dec.wait_for_loaded(num_page_offsets - 1).await?;
+                            let decode_task = page_dec.drain(num_page_offsets)?;
+                            let (arr, _) = decode_task.task.decode()?;
+                            let page_list_reqs = list_requests_iter.next(num_page_offsets);
+                            let null_offset_adjustment = page_list_reqs[0].null_offset_adjustment;
+                            debug_assert!(
+                                page_list_reqs
+                                    .iter()
+                                    .all(|req| req.null_offset_adjustment == null_offset_adjustment)
+                            );
+                            let (phys, norm, val) = decode_offsets_with_physical_ranges(
+                                arr.as_ref(),
+                                &page_list_reqs,
+                                null_offset_adjustment,
+                            );
+                            combined_phys.extend(phys);
+                            for &off in &norm[1..] {
+                                combined_offsets.push(running_offset + off);
+                            }
+                            running_offset += *norm.last().unwrap_or(&0);
+                            combined_validity.append_buffer(&val);
+                        }
+                    }
+
+                    debug_assert_eq!(combined_phys.len(), window_rows as usize);
+                    debug_assert_eq!(combined_offsets.len(), window_rows as usize + 1);
+                    *self.offsets_window.lock().unwrap() = Some(Arc::new(
+                        DeferredListOffsetsWindow {
+                            start_row: rows_to_skip,
+                            end_row: window_end,
+                            offsets: combined_offsets.into(),
+                            validity: combined_validity.finish(),
+                            phys_item_ranges: combined_phys,
+                        },
+                    ));
+                }
+            }
+
+            // For variable-width child item types (e.g. List<LargeBinary>, List<Utf8>,
+            // List<List<...>>), maintain a bounded sliding child-metadata window covering
+            // `[rows_to_skip .. parent_end)` within the current parent offsets window rather
+            // than scheduling every child item in the entire parent page up front.
+            // Always cover at least `min_end` (`rows_to_skip + min_rows.max(1)`) so nested
+            // `List<List<...>>` single-row admission sums exact leaf lengths across every
+            // inner list belonging to an indivisible outer row before any payload I/O.
+            if fixed_width_bytes_per_row(&self.items_type).is_none() && rows_to_skip < self.num_rows
+            {
+                let offsets = self.get_window_covering(rows_to_skip, min_end)?;
+                let required_parent_end = min_end.min(offsets.end_row);
+                let existing = self.child_window.lock().unwrap().clone();
+                if let Some(w) = existing
+                    && w.parent_start <= rows_to_skip
+                    && required_parent_end <= w.parent_end
+                    && w.parent_end <= offsets.end_row
+                {
+                    if let Some(child_admission) = &w.child_admission {
+                        let rel_start =
+                            offsets.offsets[(rows_to_skip - offsets.start_row) as usize]
+                                - w.item_base;
+                        let rel_end =
+                            offsets.offsets[(w.parent_end - offsets.start_row) as usize]
+                                - w.item_base;
+                        child_admission
+                            .ensure_offsets_loaded_for_range(
+                                rel_start,
+                                rel_end.saturating_sub(rel_start),
+                            )
+                            .await?;
+                    }
+                    return Ok(());
+                }
+
+                let _init_guard = self.child_window_init.lock().await;
+                let existing = self.child_window.lock().unwrap().clone();
+                if let Some(w) = existing
+                    && w.parent_start <= rows_to_skip
+                    && required_parent_end <= w.parent_end
+                    && w.parent_end <= offsets.end_row
+                {
+                    if let Some(child_admission) = &w.child_admission {
+                        let rel_start =
+                            offsets.offsets[(rows_to_skip - offsets.start_row) as usize]
+                                - w.item_base;
+                        let rel_end =
+                            offsets.offsets[(w.parent_end - offsets.start_row) as usize]
+                                - w.item_base;
+                        child_admission
+                            .ensure_offsets_loaded_for_range(
+                                rel_start,
+                                rel_end.saturating_sub(rel_start),
+                            )
+                            .await?;
+                    }
+                    return Ok(());
+                }
+
+                // Release any previous window's child metadata and cached LZ4 buffers BEFORE
+                // scheduling the next window.
+                if let Some(prev) = self.child_window.lock().unwrap().take()
+                    && let Some(prev_admission) = &prev.child_admission
+                {
+                    prev_admission.clear();
+                }
+
+                if let Some(parent_admission) = self.admission.upgrade() {
+                    let parent_cfg = parent_admission.config();
+                    let active_cols = parent_admission.active_column_count().max(1) as u64;
+                    // Each child binary item retains ~24 B of range+offset metadata; cap
+                    // child metadata per window across active columns while always covering
+                    // at least `[rows_to_skip .. required_parent_end)`. Use a smaller window
+                    // when items are themselves nested lists since each inner list can fan out.
+                    let is_nested_list =
+                        matches!(self.items_type, DataType::List(_) | DataType::LargeList(_));
+                    let max_window_items = if is_nested_list {
+                        (parent_cfg.batch_budget / (24 * 64 * active_cols)).clamp(16, 1024)
+                    } else {
+                        (parent_cfg.batch_budget / (24 * 8 * active_cols)).clamp(1024, 65_536)
+                    };
+                    let parent_start = rows_to_skip;
+                    let rel_parent_start = (parent_start - offsets.start_row) as usize;
+                    let rel_required_end = (required_parent_end - offsets.start_row) as usize;
+                    let item_base = offsets.offsets[rel_parent_start];
+                    let required_items = offsets.offsets[rel_required_end] - item_base;
+                    // Reject an indivisible required list span whose minimum Arrow
+                    // representation or metadata alone exceeds the explicit memory pool BEFORE
+                    // scheduling or allocating any child metadata.
+                    if parent_cfg.pool_budget < u64::MAX {
+                        let min_arrow_bytes =
+                            required_items.saturating_mul(self.min_item_arrow_bytes());
+                        if min_arrow_bytes > parent_cfg.pool_budget {
+                            return Err(Error::not_supported(format!(
+                                "V2.0 list rows {parent_start}..{required_parent_end} require \
+                                 {required_items} items (minimum Arrow size {min_arrow_bytes} \
+                                 bytes > memory budget {} bytes)",
+                                parent_cfg.pool_budget
+                            )));
+                        }
+                        if required_items > max_window_items
+                            && required_items.saturating_mul(24) > parent_cfg.pool_budget / 2
+                        {
+                            return Err(Error::not_supported(format!(
+                                "V2.0 list rows {parent_start}..{required_parent_end} require \
+                                 {required_items} child items (~{} bytes of metadata > half of \
+                                 memory budget {} bytes)",
+                                required_items.saturating_mul(24),
+                                parent_cfg.pool_budget
+                            )));
+                        }
+                    }
+                    let mut parent_end = required_parent_end;
+                    while parent_end < offsets.end_row {
+                        let rel_next = (parent_end + 1 - offsets.start_row) as usize;
+                        let next_items = offsets.offsets[rel_next] - item_base;
+                        if next_items > max_window_items {
+                            break;
+                        }
+                        parent_end += 1;
+                    }
+                    let rel_parent_end = (parent_end - offsets.start_row) as usize;
+
+                    let window_item_ranges = coalesce_physical_ranges(
+                        &offsets.phys_item_ranges[rel_parent_start..rel_parent_end],
+                    );
+                    let total_window_items: u64 =
+                        window_item_ranges.iter().map(|r| r.end - r.start).sum();
+
+                    let (child_admission, child_decoder) = if total_window_items == 0 {
+                        (None, None)
+                    } else {
+                        let child_admission = V20AdmissionController::new_with_shared_pool(
+                            parent_cfg,
+                            parent_admission.live_payload_counter(),
+                            parent_admission.codec_pool(),
+                        );
+                        let root_fields =
+                            Fields::from(vec![Field::new("item", self.items_type.clone(), true)]);
+                        let indirect_root_scheduler = SimpleStructScheduler::new(
+                            vec![self.items_scheduler.clone()],
+                            root_fields.clone(),
+                            total_window_items,
+                        );
+                        #[allow(deprecated)]
+                        let mut indirect_scheduler = DecodeBatchScheduler::from_scheduler(
+                            Arc::new(indirect_root_scheduler),
+                            root_fields.clone(),
+                            self.cache.clone(),
+                        )
+                        .with_v20_admission(Some(child_admission.clone()));
+                        let mut root_decoder =
+                            SimpleStructDecoder::new(root_fields, total_window_items);
+                        let local_offsets: Arc<[u64]> = offsets.offsets
+                            [rel_parent_start..=rel_parent_end]
+                            .iter()
+                            .map(|&off| off - item_base)
+                            .collect();
+                        let list_priority = Box::new(ListPriorityRange::new(
+                            self.priority.box_clone(),
+                            local_offsets,
+                        ));
+                        let indirect_messages = indirect_scheduler.schedule_ranges_to_vec(
+                            &window_item_ranges,
+                            &FilterExpression::no_filter(),
+                            self.payload_io.clone(),
+                            Some(list_priority),
+                        )?;
+                        for message in indirect_messages {
+                            for decoder in message.decoders {
+                                let decoder = decoder.into_array();
+                                if !decoder.path.is_empty() {
+                                    root_decoder.accept_child(decoder)?;
+                                }
+                            }
+                        }
+                        child_admission
+                            .ensure_offsets_loaded_for_range(0, total_window_items)
+                            .await?;
+                        (Some(child_admission), Some(root_decoder))
+                    };
+
+                    *self.child_window.lock().unwrap() = Some(Arc::new(ChildMetadataWindow {
+                        parent_start,
+                        parent_end,
+                        item_base,
+                        total_window_items,
+                        child_admission,
+                        child_decoder: Mutex::new(child_decoder),
+                    }));
+                }
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn loaded_chunk_rows_from(&self, rows_to_skip: u64) -> Option<u64> {
+        let chunk_rem = {
+            let chunks = self.chunks.lock().unwrap();
+            chunks
+                .range(..=rows_to_skip)
+                .next_back()
+                .and_then(|(_, chunk)| {
+                    (rows_to_skip >= chunk.start_row && rows_to_skip < chunk.end_row)
+                        .then_some(chunk.end_row - rows_to_skip)
+                })
+        };
+        let offsets_rem = {
+            let win = self.offsets_window.lock().unwrap();
+            win.as_ref().and_then(|w| {
+                (rows_to_skip >= w.start_row && rows_to_skip < w.end_row)
+                    .then_some(w.end_row - rows_to_skip)
+            })
+        };
+        let child_rem = {
+            let window = self.child_window.lock().unwrap();
+            window.as_ref().and_then(|w| {
+                (rows_to_skip >= w.parent_start && rows_to_skip < w.parent_end)
+                    .then_some(w.parent_end - rows_to_skip)
+            })
+        };
+        [chunk_rem, offsets_rem, child_rem]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let end_row = rows_to_skip + num_rows;
+        let offsets = self.get_window_covering(rows_to_skip, end_row)?;
+        let rel_start = (rows_to_skip - offsets.start_row) as usize;
+        let rel_end = (end_row - offsets.start_row) as usize;
+        let item_start = offsets.offsets[rel_start];
+        let item_end = offsets.offsets[rel_end];
+        let num_items = item_end.saturating_sub(item_start);
+        let payload = if fixed_width_bytes_per_row(&self.items_type).is_none() {
+            let window = self.child_window.lock().unwrap().clone();
+            if let Some(w) = window
+                && rows_to_skip >= w.parent_start
+                && end_row <= w.parent_end
+            {
+                if let Some(child_admission) = &w.child_admission {
+                    let rel_item_start = item_start - w.item_base;
+                    child_admission.prefix_decoded_bytes_for_range(rel_item_start, num_items)?
+                } else {
+                    0
+                }
+            } else {
+                return Err(Error::internal(format!(
+                    "V2.0 deferred variable-width list requested bytes for rows \
+                     {rows_to_skip}..{end_row} outside loaded child metadata window"
+                )));
+            }
+        } else {
+            num_items.saturating_mul(self.item_bytes_estimate())
+        };
+        let overhead = (num_rows + 1)
+            .saturating_mul(self.bytes_per_offset())
+            .saturating_add(num_rows.div_ceil(8));
+        Ok(payload.saturating_add(overhead))
+    }
+
+    fn load_payload_prefix(&self, rows_to_skip: u64, num_rows: u64) -> BoxFuture<'_, Result<()>> {
+        async move {
+            if num_rows == 0 {
+                return Ok(());
+            }
+            let end_row = rows_to_skip + num_rows;
+            {
+                let chunks = self.chunks.lock().unwrap();
+                if let Some((_, existing)) = chunks.range(..=rows_to_skip).next_back()
+                    && existing.start_row <= rows_to_skip
+                    && end_row <= existing.end_row
+                {
+                    return Ok(());
+                }
+            }
+            let offsets = self.get_window_covering(rows_to_skip, end_row)?;
+            let rel_start = (rows_to_skip - offsets.start_row) as usize;
+            let rel_end = (end_row - offsets.start_row) as usize;
+            let maybe_window = self.child_window.lock().unwrap().clone();
+            if fixed_width_bytes_per_row(&self.items_type).is_none() {
+                let Some(window) = maybe_window
+                    .filter(|w| rows_to_skip >= w.parent_start && end_row <= w.parent_end)
+                else {
+                    return Err(Error::internal(format!(
+                        "V2.0 deferred variable-width list requested payload for rows \
+                         {rows_to_skip}..{end_row} outside loaded child metadata window"
+                    )));
+                };
+                let item_start = offsets.offsets[rel_start];
+                let item_end = offsets.offsets[rel_end];
+                let num_items = item_end.saturating_sub(item_start);
+                if num_items > 0
+                    && let Some(child_admission) = &window.child_admission
+                {
+                    let rel_item_start = item_start - window.item_base;
+                    let rel_item_end = item_end - window.item_base;
+                    child_admission
+                        .load_payload_for_range(rel_item_start, num_items)
+                        .await?;
+                    // Wait on any non-deferred child decoders (instant for deferred children).
+                    let maybe_decoder = window.child_decoder.lock().unwrap().take();
+                    if let Some(mut dec) = maybe_decoder {
+                        let res = dec.wait_for_loaded(rel_item_end - 1).await;
+                        *window.child_decoder.lock().unwrap() = Some(dec);
+                        res?;
+                    }
+                }
+                // Child controllers already account for their own `LivePayloadGuard` against
+                // the shared `live_payload_bytes` counter.
+                let guard = LivePayloadGuard::new(&self.admission, 0);
+                self.chunks.lock().unwrap().insert(
+                    rows_to_skip,
+                    LoadedListChunk {
+                        start_row: rows_to_skip,
+                        end_row,
+                        offsets,
+                        item_decoder: None,
+                        remaining_rows: num_rows,
+                        _guard: guard,
+                    },
+                );
+                return Ok(());
+            }
+
+            let sub_item_ranges =
+                coalesce_physical_ranges(&offsets.phys_item_ranges[rel_start..rel_end]);
+            let num_items: u64 = sub_item_ranges.iter().map(|r| r.end - r.start).sum();
+
+            let item_decoder = if num_items == 0 {
+                None
+            } else {
+                let root_fields =
+                    Fields::from(vec![Field::new("item", self.items_type.clone(), true)]);
+                let indirect_root_scheduler = SimpleStructScheduler::new(
+                    vec![self.items_scheduler.clone()],
+                    root_fields.clone(),
+                    num_items,
+                );
+                #[allow(deprecated)]
+                let mut indirect_scheduler = DecodeBatchScheduler::from_scheduler(
+                    Arc::new(indirect_root_scheduler),
+                    root_fields.clone(),
+                    self.cache.clone(),
+                );
+                let mut root_decoder = SimpleStructDecoder::new(root_fields, num_items);
+                let base_offset = offsets.offsets[rel_start];
+                let local_offsets: Arc<[u64]> = offsets.offsets[rel_start..=rel_end]
+                    .iter()
+                    .map(|&off| off - base_offset)
+                    .collect();
+                let list_priority = Box::new(ListPriorityRange::new(
+                    self.priority.box_clone(),
+                    local_offsets,
+                ));
+                let indirect_messages = indirect_scheduler.schedule_ranges_to_vec(
+                    &sub_item_ranges,
+                    &FilterExpression::no_filter(),
+                    self.payload_io.clone(),
+                    Some(list_priority),
+                )?;
+                for message in indirect_messages {
+                    for decoder in message.decoders {
+                        let decoder = decoder.into_array();
+                        if !decoder.path.is_empty() {
+                            root_decoder.accept_child(decoder)?;
+                        }
+                    }
+                }
+                root_decoder.wait_for_loaded(num_items - 1).await?;
+                Some(root_decoder)
+            };
+
+            let estimated_bytes = num_items.saturating_mul(self.item_bytes_estimate());
+            let guard = LivePayloadGuard::new(&self.admission, estimated_bytes);
+            self.chunks.lock().unwrap().insert(
+                rows_to_skip,
+                LoadedListChunk {
+                    start_row: rows_to_skip,
+                    end_row,
+                    offsets,
+                    item_decoder,
+                    remaining_rows: num_rows,
+                    _guard: guard,
+                },
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn release_page_caches(&self) {
+        if let Some(prev) = self.child_window.lock().unwrap().take()
+            && let Some(prev_admission) = &prev.child_admission
+        {
+            prev_admission.clear();
+        }
+    }
+}
+
 /// After scheduling the offsets we immediately launch this task as a new tokio task
 /// This task waits for the offsets to arrive, decodes them, and then schedules the I/O
 /// for the items.
@@ -424,6 +1146,8 @@ struct ListFieldSchedulingJob<'a> {
     scheduler: &'a ListFieldScheduler,
     offsets: Box<dyn SchedulingJob + 'a>,
     num_rows: u64,
+    row_ranges: Vec<Range<u64>>,
+    deferred_scheduled: bool,
     list_requests_iter: ListRequestsIter,
 }
 
@@ -443,6 +1167,8 @@ impl<'a> ListFieldSchedulingJob<'a> {
             offsets,
             list_requests_iter,
             num_rows,
+            row_ranges: ranges.to_vec(),
+            deferred_scheduled: false,
         })
     }
 }
@@ -453,6 +1179,65 @@ impl SchedulingJob for ListFieldSchedulingJob<'_> {
         context: &mut SchedulerContext,
         priority: &dyn PriorityRange,
     ) -> Result<ScheduledScanLine> {
+        // Under V2.0 admission, defer BOTH parent offsets I/O and child item I/O to
+        // bounded sliding windows so multi-column million-row short-list scans never
+        // retain whole-page offset/range arrays up front.
+        if let Some(admission) = context.take_v20_admission() {
+            context.restore_v20_admission(Some(admission.clone()));
+            if self.deferred_scheduled {
+                return Ok(ScheduledScanLine {
+                    decoders: Vec::new(),
+                    rows_scheduled: 0,
+                });
+            }
+            self.deferred_scheduled = true;
+            let path: Vec<u32> = context.current_path().into_iter().collect();
+            let payload_io = context.raw_io();
+            let cache = context.cache().clone();
+            let priority_box = priority.box_clone();
+            let num_rows = self.num_rows;
+            let state = Arc::new(DeferredListPageState {
+                num_rows,
+                row_ranges: self.row_ranges.clone(),
+                offsets_scheduler: self.scheduler.offsets_scheduler.clone(),
+                offset_page_info: self.scheduler.offset_page_info.clone(),
+                items_scheduler: self.scheduler.items_scheduler.clone(),
+                items_type: self.scheduler.items_field.data_type().clone(),
+                offset_type: self.scheduler.offset_type.clone(),
+                payload_io,
+                cache,
+                priority: priority_box,
+                admission: Arc::downgrade(&admission),
+                offset_window_init: tokio::sync::Mutex::new(()),
+                offsets_window: Mutex::new(None),
+                child_window_init: tokio::sync::Mutex::new(()),
+                child_window: Mutex::new(None),
+                chunks: Mutex::new(BTreeMap::new()),
+            });
+            admission.register_page(path, state.clone());
+
+            let decoder = Box::new(ListPageDecoder {
+                offsets: Arc::new([]),
+                validity: BooleanBuffer::new(Buffer::from_vec(Vec::<u8>::default()), 0, 0),
+                item_decoder: None,
+                deferred: Some(state),
+                rows_drained: 0,
+                rows_loaded: 0,
+                items_field: self.scheduler.items_field.clone(),
+                num_rows,
+                unloaded: None,
+                _decoder_interest: Arc::new(()),
+                offset_type: self.scheduler.offset_type.clone(),
+                data_type: self.scheduler.list_type.clone(),
+            });
+            #[allow(deprecated)]
+            let decoder = context.locate_decoder(decoder);
+            return Ok(ScheduledScanLine {
+                decoders: vec![MessageType::DecoderReady(decoder)],
+                rows_scheduled: num_rows,
+            });
+        }
+
         let next_offsets = self.offsets.schedule_next(context, priority)?;
         let offsets_scheduled = next_offsets.rows_scheduled;
         let list_reqs = self.list_requests_iter.next(offsets_scheduled);
@@ -480,6 +1265,7 @@ impl SchedulingJob for ListFieldSchedulingJob<'_> {
 
         let items_scheduler = self.scheduler.items_scheduler.clone();
         let items_type = self.scheduler.items_field.data_type().clone();
+
         let base_io = context.io().clone();
         let io = if bypass_indirect_io_backpressure() {
             base_io.with_bypass_backpressure().unwrap_or(base_io)
@@ -511,6 +1297,7 @@ impl SchedulingJob for ListFieldSchedulingJob<'_> {
             offsets: Arc::new([]),
             validity: BooleanBuffer::new(Buffer::from_vec(Vec::<u8>::default()), 0, 0),
             item_decoder: None,
+            deferred: None,
             rows_drained: 0,
             rows_loaded: 0,
             items_field: self.scheduler.items_field.clone(),
@@ -554,7 +1341,7 @@ pub struct ListFieldScheduler {
     items_field: Arc<Field>,
     offset_type: DataType,
     list_type: DataType,
-    offset_page_info: Vec<OffsetPageInfo>,
+    offset_page_info: Arc<Vec<OffsetPageInfo>>,
 }
 
 /// The offsets are stored in a uint64 encoded column.  For each page we
@@ -587,7 +1374,7 @@ impl ListFieldScheduler {
             items_scheduler,
             items_field,
             offset_type,
-            offset_page_info,
+            offset_page_info: Arc::new(offset_page_info),
             list_type,
         }
     }
@@ -637,6 +1424,7 @@ struct ListPageDecoder {
     offsets: Arc<[u64]>,
     validity: BooleanBuffer,
     item_decoder: Option<SimpleStructDecoder>,
+    deferred: Option<Arc<DeferredListPageState>>,
     num_rows: u64,
     rows_drained: u64,
     rows_loaded: u64,
@@ -652,6 +1440,7 @@ struct ListDecodeTask {
     items: Option<Box<dyn DecodeArrayTask>>,
     items_field: Arc<Field>,
     offset_type: DataType,
+    _live_guard: Option<LivePayloadGuard>,
 }
 
 fn oversized_batch_error(
@@ -779,6 +1568,10 @@ fn binary_search_to_end(to_search: &[u64], target: u64) -> u64 {
 impl LogicalPageDecoder for ListPageDecoder {
     fn wait_for_loaded(&mut self, loaded_need: u64) -> BoxFuture<'_, Result<()>> {
         async move {
+            if self.deferred.is_some() {
+                self.rows_loaded = self.rows_loaded.max((loaded_need + 1).min(self.num_rows));
+                return Ok(());
+            }
             // wait for the indirect I/O to finish, run the scheduler for the indirect
             // I/O and then wait for enough items to arrive
             if self.unloaded.is_some() {
@@ -829,6 +1622,96 @@ impl LogicalPageDecoder for ListPageDecoder {
     }
 
     fn drain(&mut self, num_rows: u64) -> Result<NextDecodeTask> {
+        if let Some(deferred) = &self.deferred {
+            let rows_to_skip = self.rows_drained;
+            let end_row = rows_to_skip + num_rows;
+            let mut chunks = deferred.chunks.lock().unwrap();
+            let chunk_key = chunks
+                .range(..=rows_to_skip)
+                .next_back()
+                .and_then(|(&k, c)| {
+                    (c.start_row <= rows_to_skip && end_row <= c.end_row).then_some(k)
+                })
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "V2.0 deferred list page missing loaded chunk for rows {rows_to_skip}..{end_row}"
+                    ))
+                })?;
+            let chunk = chunks.get_mut(&chunk_key).unwrap();
+            let win = &chunk.offsets;
+            let rel_start = (rows_to_skip - win.start_row) as usize;
+            let mut actual_num_rows = num_rows;
+            let item_start = win.offsets[rel_start];
+            if self.offset_type != DataType::Int64 {
+                while actual_num_rows > 0 {
+                    let num_items = win.offsets[rel_start + actual_num_rows as usize] - item_start;
+                    if num_items <= i32::MAX as u64 {
+                        break;
+                    }
+                    actual_num_rows -= 1;
+                }
+            }
+            if actual_num_rows < num_rows {
+                let requested_range = rows_to_skip..end_row;
+                let num_items = win.offsets[rel_start + num_rows as usize] - item_start;
+                return Err(oversized_batch_error(
+                    self.items_field.as_ref(),
+                    requested_range,
+                    rows_to_skip + actual_num_rows,
+                    num_items,
+                ));
+            }
+            let offsets = win.offsets[rel_start..=rel_start + actual_num_rows as usize].to_vec();
+            let validity = win.validity.slice(rel_start, actual_num_rows as usize);
+            let start = offsets[0];
+            let end = offsets[offsets.len() - 1];
+            let num_items_to_drain = end - start;
+
+            let item_decode = if num_items_to_drain == 0 {
+                None
+            } else if let Some(item_decoder) = chunk.item_decoder.as_mut() {
+                Some(item_decoder.drain(num_items_to_drain)?.task)
+            } else {
+                let window = deferred.child_window.lock().unwrap().clone().ok_or_else(|| {
+                    Error::internal(format!(
+                        "V2.0 deferred list page missing child window for rows {rows_to_skip}..{end_row}"
+                    ))
+                })?;
+                let mut child_guard = window.child_decoder.lock().unwrap();
+                let item_task = child_guard
+                    .as_mut()
+                    .map(|dec| Result::Ok(dec.drain(num_items_to_drain)?.task))
+                    .transpose()?;
+                let rel_end = end.saturating_sub(window.item_base);
+                if let Some(child_admission) = &window.child_admission {
+                    if end_row >= window.parent_end || rel_end >= window.total_window_items {
+                        child_admission.clear();
+                    } else {
+                        child_admission.evict_drained_pages(rel_end);
+                    }
+                }
+                item_task
+            };
+            chunk.remaining_rows = chunk.remaining_rows.saturating_sub(actual_num_rows);
+            let live_guard = if chunk.remaining_rows == 0 {
+                chunks.remove(&chunk_key).map(|c| c._guard)
+            } else {
+                None
+            };
+            self.rows_drained += num_rows;
+            return Ok(NextDecodeTask {
+                num_rows,
+                task: Box::new(ListDecodeTask {
+                    offsets,
+                    validity,
+                    items_field: self.items_field.clone(),
+                    items: item_decode,
+                    offset_type: self.offset_type.clone(),
+                    _live_guard: live_guard,
+                }) as Box<dyn DecodeArrayTask>,
+            });
+        }
+
         // We already have the offsets but need to drain the item pages
         let mut actual_num_rows = num_rows;
         let item_start = self.offsets[self.rows_drained as usize];
@@ -866,13 +1749,15 @@ impl LogicalPageDecoder for ListPageDecoder {
         let end = offsets[offsets.len() - 1];
         let num_items_to_drain = end - start;
 
-        let item_decode = if num_items_to_drain == 0 {
-            None
+        let (item_decode, live_guard) = if num_items_to_drain == 0 {
+            (None, None)
         } else {
-            self.item_decoder
+            let task = self
+                .item_decoder
                 .as_mut()
                 .map(|item_decoder| Result::Ok(item_decoder.drain(num_items_to_drain)?.task))
-                .transpose()?
+                .transpose()?;
+            (task, None)
         };
 
         self.rows_drained += num_rows;
@@ -884,6 +1769,7 @@ impl LogicalPageDecoder for ListPageDecoder {
                 items_field: self.items_field.clone(),
                 items: item_decode,
                 offset_type: self.offset_type.clone(),
+                _live_guard: live_guard,
             }) as Box<dyn DecodeArrayTask>,
         })
     }
@@ -896,16 +1782,28 @@ impl LogicalPageDecoder for ListPageDecoder {
                 dictionary_rows: None,
             });
         }
-        let start_index = self.rows_drained as usize;
+        let deferred_win = self
+            .deferred
+            .as_ref()
+            .map(|d| d.get_window_covering(self.rows_drained, self.rows_drained + num_rows))
+            .transpose()?;
+        let (offsets_slice, start_index): (&[u64], usize) = if let Some(win) = &deferred_win {
+            (
+                win.offsets.as_ref(),
+                (self.rows_drained - win.start_row) as usize,
+            )
+        } else {
+            (self.offsets.as_ref(), self.rows_drained as usize)
+        };
         let end_index = start_index + num_rows as usize;
-        let start_offset = self.offsets[start_index];
+        let start_offset = offsets_slice[start_index];
         // The list's own offsets buffer counts items; when it is i32, the cumulative
         // item count of one output array must stay within the budget.  Offsets are
         // rebased per output batch, so only the delta from `start_offset` counts.
         let mut safe_rows = num_rows;
         if self.offset_type != DataType::Int64 {
             let max_offset = start_offset.saturating_add(byte_budget);
-            safe_rows = self.offsets[start_index + 1..=end_index]
+            safe_rows = offsets_slice[start_index + 1..=end_index]
                 .partition_point(|offset| *offset <= max_offset) as u64;
         }
 
@@ -914,26 +1812,47 @@ impl LogicalPageDecoder for ListPageDecoder {
         let mut item_bytes = 0u64;
         let mut dictionary_rows = None;
         let mut safe_end_index = start_index + safe_rows as usize;
-        let requested_items = self.offsets[safe_end_index] - start_offset;
-        if requested_items > 0
-            && let Some(item_decoder) = &self.item_decoder
-        {
-            let item_limit = item_decoder.max_rows_to_drain(requested_items, byte_budget)?;
-            item_bytes = item_limit.bytes;
-            dictionary_rows = item_limit.dictionary_rows.map(|item_rows| {
-                let max_item_offset = start_offset + item_rows;
-                self.offsets[start_index + 1..=end_index]
-                    .partition_point(|offset| *offset <= max_item_offset) as u64
-            });
-            if item_limit.rows < requested_items {
-                let max_item_offset = start_offset + item_limit.rows;
-                safe_rows = self.offsets[start_index + 1..=safe_end_index]
-                    .partition_point(|offset| *offset <= max_item_offset)
-                    as u64;
-                safe_end_index = start_index + safe_rows as usize;
+        let requested_items = offsets_slice[safe_end_index] - start_offset;
+        if requested_items > 0 {
+            let item_limit_opt = if let Some(item_decoder) = &self.item_decoder {
+                Some(item_decoder.max_rows_to_drain(requested_items, byte_budget)?)
+            } else if let Some(deferred) = &self.deferred {
+                let rows_to_skip = self.rows_drained;
+                let end_row = rows_to_skip + safe_rows;
+                let chunks = deferred.chunks.lock().unwrap();
+                chunks
+                    .range(..=rows_to_skip)
+                    .next_back()
+                    .and_then(|(_, c)| {
+                        (c.start_row <= rows_to_skip && end_row <= c.end_row)
+                            .then_some(c.item_decoder.as_ref())
+                            .flatten()
+                    })
+                    .map(|item_decoder| {
+                        item_decoder.max_rows_to_drain(requested_items, byte_budget)
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            if let Some(item_limit) = item_limit_opt {
+                item_bytes = item_limit.bytes;
+                dictionary_rows = item_limit.dictionary_rows.map(|item_rows| {
+                    let max_item_offset = start_offset + item_rows;
+                    offsets_slice[start_index + 1..=end_index]
+                        .partition_point(|offset| *offset <= max_item_offset)
+                        as u64
+                });
+                if item_limit.rows < requested_items {
+                    let max_item_offset = start_offset + item_limit.rows;
+                    safe_rows = offsets_slice[start_index + 1..=safe_end_index]
+                        .partition_point(|offset| *offset <= max_item_offset)
+                        as u64;
+                    safe_end_index = start_index + safe_rows as usize;
+                }
             }
         }
-        let items_consumed = self.offsets[safe_end_index] - start_offset;
+        let items_consumed = offsets_slice[safe_end_index] - start_offset;
         let bytes = if self.offset_type != DataType::Int64 {
             // One shared budget covers both nesting levels conservatively: charge
             // whichever level consumes more.
@@ -1471,6 +2390,7 @@ mod tests {
             offsets: Arc::<[u64]>::from(vec![0_u64, 1, 2, 3, 3 + i32::MAX as u64 + 1]),
             validity: BooleanBuffer::from_iter([true, true, true, true]),
             item_decoder: None,
+            deferred: None,
             num_rows: 4,
             rows_drained: 2,
             rows_loaded: 4,
@@ -1498,6 +2418,7 @@ mod tests {
             num_rows: offsets.len() as u64 - 1,
             offsets: offsets.into(),
             item_decoder: None,
+            deferred: None,
             rows_drained: 0,
             rows_loaded: 0,
             data_type: DataType::List(items_field.clone()),

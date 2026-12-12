@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::panic;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
 
 use arrow_array::ArrayRef;
 use arrow_array::cast::AsArray;
@@ -13,6 +14,10 @@ use futures::TryFutureExt;
 use futures::{FutureExt, future::BoxFuture};
 
 use crate::array_encoding::logical::primitive::PrimitiveFieldDecoder;
+use crate::array_encoding::v20_budget::{
+    LivePayloadGuard, Lz4CacheHandle, V20AdmissionController, V20PageController, clear_lz4_caches,
+    coalesce_physical_ranges,
+};
 use crate::buffer::LanceBuffer;
 use crate::data::{
     BlockInfo, DataBlock, FixedWidthDataBlock, NullableDataBlock, VariableWidthBlock,
@@ -117,6 +122,7 @@ pub struct BinaryPageScheduler {
     bytes_scheduler: Arc<dyn PageScheduler>,
     offsets_type: DataType,
     null_adjustment: u64,
+    lz4_caches: Vec<Lz4CacheHandle>,
 }
 
 impl BinaryPageScheduler {
@@ -131,7 +137,13 @@ impl BinaryPageScheduler {
             bytes_scheduler,
             offsets_type,
             null_adjustment,
+            lz4_caches: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_lz4_caches(mut self, lz4_caches: Vec<Lz4CacheHandle>) -> Self {
+        self.lz4_caches = lz4_caches;
+        self
     }
 
     fn decode_indices(decoder: Arc<dyn PrimitivePageDecoder>, num_rows: u64) -> Result<ArrayRef> {
@@ -140,6 +152,462 @@ impl BinaryPageScheduler {
         let drained_task = primitive_wrapper.drain(num_rows)?;
         let indices_decode_task = drained_task.task;
         indices_decode_task.decode().map(|(arr, _)| arr)
+    }
+
+    /// Deferred V2.0 scheduling path used when `batch_size_bytes` admission is active.
+    ///
+    /// Lazily loads a bounded sliding window of row offsets, validity, and physical byte
+    /// ranges (preserving nonzero start and disjoint sparse selections) in Phase 1 — never
+    /// spawning eager whole-page offset tasks up front across all projected columns/pages —
+    /// and Phase 3 lazily schedules only the coalesced physical byte ranges for the admitted
+    /// `[skip .. skip + safe_rows)` prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn schedule_ranges_deferred(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+        offsets_io: &Arc<dyn EncodingsIo>,
+        payload_io: Arc<dyn EncodingsIo>,
+        top_level_row: u64,
+        path: Vec<u32>,
+        admission: Arc<V20AdmissionController>,
+        expansion_factor: u64,
+    ) -> Box<dyn PrimitivePageDecoder> {
+        let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+        let state = Arc::new(DeferredBinaryPageState {
+            num_rows,
+            ranges: ranges.to_vec(),
+            indices_scheduler: self.indices_scheduler.clone(),
+            offsets_io: offsets_io.clone(),
+            null_adjustment: self.null_adjustment,
+            offsets_type: self.offsets_type.clone(),
+            bytes_scheduler: self.bytes_scheduler.clone(),
+            payload_io,
+            top_level_row,
+            admission: Arc::downgrade(&admission),
+            expansion_factor: expansion_factor.max(1),
+            offset_window_init: tokio::sync::Mutex::new(()),
+            offset_window: Mutex::new(None),
+            chunks: Mutex::new(BTreeMap::new()),
+            lz4_caches: self.lz4_caches.clone(),
+        });
+        admission.register_page(path, state.clone());
+        Box::new(DeferredBinaryPageDecoder { state })
+    }
+}
+
+/// Slices logical row interval `[start_row .. end_row)` out of physical `ranges`.
+fn slice_logical_ranges(
+    ranges: &[std::ops::Range<u64>],
+    start_row: u64,
+    end_row: u64,
+) -> Vec<std::ops::Range<u64>> {
+    if start_row >= end_row {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut logical_pos = 0u64;
+    for r in ranges {
+        let len = r.end - r.start;
+        let r_logical_end = logical_pos + len;
+        if r_logical_end > start_row && logical_pos < end_row {
+            let ov_start = start_row.max(logical_pos);
+            let ov_end = end_row.min(r_logical_end);
+            let phys_start = r.start + (ov_start - logical_pos);
+            let phys_end = r.start + (ov_end - logical_pos);
+            out.push(phys_start..phys_end);
+        }
+        logical_pos = r_logical_end;
+        if logical_pos >= end_row {
+            break;
+        }
+    }
+    out
+}
+
+struct DeferredBinaryOffsetsWindow {
+    start_row: u64,
+    end_row: u64,
+    decoded_indices: UInt64Array,
+    validity: BooleanBuffer,
+    phys_ranges: Vec<(u64, u64)>,
+}
+
+struct LoadedBinaryChunk {
+    start_row: u64,
+    end_row: u64,
+    base_byte_offset: u64,
+    offsets: Arc<DeferredBinaryOffsetsWindow>,
+    bytes_decoder: Option<Arc<dyn PrimitivePageDecoder>>,
+    remaining_rows: u64,
+    _guard: LivePayloadGuard,
+}
+
+struct DeferredBinaryPageState {
+    num_rows: u64,
+    ranges: Vec<std::ops::Range<u64>>,
+    indices_scheduler: Arc<dyn PageScheduler>,
+    offsets_io: Arc<dyn EncodingsIo>,
+    null_adjustment: u64,
+    offsets_type: DataType,
+    bytes_scheduler: Arc<dyn PageScheduler>,
+    payload_io: Arc<dyn EncodingsIo>,
+    top_level_row: u64,
+    admission: Weak<V20AdmissionController>,
+    expansion_factor: u64,
+    offset_window_init: tokio::sync::Mutex<()>,
+    offset_window: Mutex<Option<Arc<DeferredBinaryOffsetsWindow>>>,
+    chunks: Mutex<BTreeMap<u64, LoadedBinaryChunk>>,
+    lz4_caches: Vec<Lz4CacheHandle>,
+}
+
+impl Drop for DeferredBinaryPageState {
+    fn drop(&mut self) {
+        clear_lz4_caches(&self.lz4_caches);
+    }
+}
+
+impl std::fmt::Debug for DeferredBinaryPageState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredBinaryPageState")
+            .field("num_rows", &self.num_rows)
+            .field("offsets_type", &self.offsets_type)
+            .field("expansion_factor", &self.expansion_factor)
+            .finish()
+    }
+}
+
+impl DeferredBinaryPageState {
+    fn bytes_per_offset(&self) -> u64 {
+        match self.offsets_type {
+            DataType::Int32 => 4,
+            DataType::Int64 => 8,
+            _ => 8,
+        }
+    }
+
+    fn get_window_covering(
+        &self,
+        start_row: u64,
+        end_row: u64,
+    ) -> Result<Arc<DeferredBinaryOffsetsWindow>> {
+        let win = self.offset_window.lock().unwrap().clone().ok_or_else(|| {
+            Error::internal("V2.0 deferred binary page accessed before offsets were loaded")
+        })?;
+        if start_row < win.start_row || end_row > win.end_row {
+            return Err(Error::internal(format!(
+                "V2.0 deferred binary page requested rows {start_row}..{end_row} outside loaded offset window {}..{}",
+                win.start_row, win.end_row
+            )));
+        }
+        Ok(win)
+    }
+}
+
+impl V20PageController for DeferredBinaryPageState {
+    fn num_rows(&self) -> u64 {
+        self.num_rows
+    }
+
+    fn ensure_offsets_loaded(&self, rows_to_skip: u64, min_rows: u64) -> BoxFuture<'_, Result<()>> {
+        async move {
+            if rows_to_skip >= self.num_rows {
+                return Ok(());
+            }
+            let min_end = rows_to_skip
+                .saturating_add(min_rows.max(1))
+                .min(self.num_rows);
+            if let Some(win) = self.offset_window.lock().unwrap().as_ref()
+                && win.start_row <= rows_to_skip
+                && min_end <= win.end_row
+            {
+                return Ok(());
+            }
+
+            let _init_guard = self.offset_window_init.lock().await;
+            if let Some(win) = self.offset_window.lock().unwrap().as_ref()
+                && win.start_row <= rows_to_skip
+                && min_end <= win.end_row
+            {
+                return Ok(());
+            }
+
+            // Free any previous window's offset/range arrays BEFORE loading the next window.
+            *self.offset_window.lock().unwrap() = None;
+
+            let (default_window_rows, pool_budget) =
+                if let Some(admission) = self.admission.upgrade() {
+                    let cfg = admission.config();
+                    let active_cols = admission.active_column_count().max(1) as u64;
+                    // Each row in `DeferredBinaryOffsetsWindow` holds ~24 B (8 B normalized
+                    // offset + 16 B physical range) plus ~8 B transient raw index during
+                    // decode (~32 B/row). Dividing `batch_budget` across `active_cols` bounds
+                    // aggregate offset metadata across all projected columns to `<= batch_budget`.
+                    let rows = (cfg.batch_budget / (32 * active_cols)).clamp(256, 32_768);
+                    (rows, cfg.pool_budget)
+                } else {
+                    (32_768, u64::MAX)
+                };
+
+            let want_rows = default_window_rows.max(min_rows.max(1));
+            let window_end = rows_to_skip.saturating_add(want_rows).min(self.num_rows);
+            let window_rows = window_end - rows_to_skip;
+
+            // If an indivisible single nested list row demands more child items than fit in
+            // half the explicit memory pool as metadata alone, reject cleanly before reading.
+            if min_rows > default_window_rows
+                && pool_budget < u64::MAX
+                && window_rows.saturating_mul(24) > pool_budget / 2
+            {
+                return Err(Error::not_supported(format!(
+                    "V2.0 binary offset metadata for indivisible {window_rows} items (~{} bytes) \
+                     exceeds memory budget {} bytes",
+                    window_rows.saturating_mul(24),
+                    pool_budget
+                )));
+            }
+
+            let sub_ranges = slice_logical_ranges(&self.ranges, rows_to_skip, window_end);
+            let indices_ranges: Vec<std::ops::Range<u64>> = sub_ranges
+                .iter()
+                .map(|range| {
+                    if range.start != 0 {
+                        (range.start - 1)..range.end
+                    } else {
+                        0..range.end
+                    }
+                })
+                .collect();
+            let indices_num_rows: u64 = indices_ranges.iter().map(|r| r.end - r.start).sum();
+
+            let indices_decoder = Arc::from(
+                self.indices_scheduler
+                    .schedule_ranges(&indices_ranges, &self.offsets_io, self.top_level_row)
+                    .await?,
+            );
+            let indices = BinaryPageScheduler::decode_indices(indices_decoder, indices_num_rows)?;
+            let decoded_indices = indices.as_primitive::<UInt64Type>();
+
+            let mut indices_builder = IndicesNormalizer::new(window_rows, self.null_adjustment);
+            let mut phys_ranges = Vec::with_capacity(window_rows as usize);
+            let mut curr_offset_index = 0usize;
+
+            for curr_row_range in &sub_ranges {
+                let row_start = curr_row_range.start;
+                let curr_range_len = (curr_row_range.end - row_start) as usize;
+
+                let curr_indices = if row_start == 0 {
+                    let slice = decoded_indices.slice(0, curr_range_len);
+                    curr_offset_index = curr_range_len;
+                    slice
+                } else {
+                    let slice = decoded_indices.slice(curr_offset_index, curr_range_len + 1);
+                    curr_offset_index += curr_range_len + 1;
+                    slice
+                };
+
+                let values = curr_indices.values();
+                if row_start == 0 {
+                    let first_end = indices_builder.normalize(values[0]).1;
+                    phys_ranges.push((0, first_end));
+                    let mut prev = first_end;
+                    for &raw in &values[1..] {
+                        let end = indices_builder.normalize(raw).1;
+                        if end < prev {
+                            return Err(Error::invalid_input(format!(
+                                "corrupt binary page: normalized offset {end} is less than previous offset {prev}"
+                            )));
+                        }
+                        phys_ranges.push((prev, end));
+                        prev = end;
+                    }
+                } else {
+                    let mut prev = indices_builder.normalize(values[0]).1;
+                    for &raw in &values[1..] {
+                        let end = indices_builder.normalize(raw).1;
+                        if end < prev {
+                            return Err(Error::invalid_input(format!(
+                                "corrupt binary page: normalized offset {end} is less than previous offset {prev}"
+                            )));
+                        }
+                        phys_ranges.push((prev, end));
+                        prev = end;
+                    }
+                }
+
+                indices_builder.extend(&curr_indices, row_start == 0)?;
+            }
+
+            let (indices, validity) = indices_builder.into_parts();
+            let decoded_indices = UInt64Array::from(indices);
+            debug_assert_eq!(phys_ranges.len(), window_rows as usize);
+            *self.offset_window.lock().unwrap() = Some(Arc::new(DeferredBinaryOffsetsWindow {
+                start_row: rows_to_skip,
+                end_row: window_end,
+                decoded_indices,
+                validity,
+                phys_ranges,
+            }));
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn loaded_chunk_rows_from(&self, rows_to_skip: u64) -> Option<u64> {
+        let chunk_rem = {
+            let chunks = self.chunks.lock().unwrap();
+            chunks
+                .range(..=rows_to_skip)
+                .next_back()
+                .and_then(|(_, chunk)| {
+                    (rows_to_skip >= chunk.start_row && rows_to_skip < chunk.end_row)
+                        .then_some(chunk.end_row - rows_to_skip)
+                })
+        };
+        let window_rem = {
+            let win = self.offset_window.lock().unwrap();
+            win.as_ref().and_then(|w| {
+                (rows_to_skip >= w.start_row && rows_to_skip < w.end_row)
+                    .then_some(w.end_row - rows_to_skip)
+            })
+        };
+        match (chunk_rem, window_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let end_row = rows_to_skip + num_rows;
+        let win = self.get_window_covering(rows_to_skip, end_row)?;
+        let rel_start = (rows_to_skip - win.start_row) as usize;
+        let rel_end = (end_row - win.start_row) as usize;
+        let start = win.decoded_indices.value(rel_start);
+        let end = win.decoded_indices.value(rel_end);
+        let raw_payload = end.saturating_sub(start);
+        let payload = raw_payload.saturating_mul(self.expansion_factor);
+        let overhead = (num_rows + 1)
+            .saturating_mul(self.bytes_per_offset())
+            .saturating_add(num_rows.div_ceil(8));
+        Ok(payload.saturating_add(overhead))
+    }
+
+    fn load_payload_prefix(&self, rows_to_skip: u64, num_rows: u64) -> BoxFuture<'_, Result<()>> {
+        async move {
+            if num_rows == 0 {
+                return Ok(());
+            }
+            let end_row = rows_to_skip + num_rows;
+            {
+                let chunks = self.chunks.lock().unwrap();
+                if let Some((_, existing)) = chunks.range(..=rows_to_skip).next_back()
+                    && existing.start_row <= rows_to_skip
+                    && end_row <= existing.end_row
+                {
+                    return Ok(());
+                }
+            }
+            let win = self.get_window_covering(rows_to_skip, end_row)?;
+            let rel_start = (rows_to_skip - win.start_row) as usize;
+            let rel_end = (end_row - win.start_row) as usize;
+            let base_byte_offset = win.decoded_indices.value(rel_start);
+            let end_byte_offset = win.decoded_indices.value(rel_end);
+            let payload_bytes = end_byte_offset.saturating_sub(base_byte_offset);
+            let coalesced = coalesce_physical_ranges(&win.phys_ranges[rel_start..rel_end]);
+
+            let bytes_decoder = if coalesced.is_empty() {
+                None
+            } else {
+                let decoder = self
+                    .bytes_scheduler
+                    .schedule_ranges(&coalesced, &self.payload_io, self.top_level_row)
+                    .await?;
+                Some(Arc::from(decoder))
+            };
+
+            let guard = LivePayloadGuard::new(&self.admission, payload_bytes);
+            self.chunks.lock().unwrap().insert(
+                rows_to_skip,
+                LoadedBinaryChunk {
+                    start_row: rows_to_skip,
+                    end_row,
+                    base_byte_offset,
+                    offsets: win,
+                    bytes_decoder,
+                    remaining_rows: num_rows,
+                    _guard: guard,
+                },
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn release_page_caches(&self) {
+        clear_lz4_caches(&self.lz4_caches);
+    }
+}
+
+struct DeferredBinaryPageDecoder {
+    state: Arc<DeferredBinaryPageState>,
+}
+
+impl PrimitivePageDecoder for DeferredBinaryPageDecoder {
+    fn variable_width_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<Option<u64>> {
+        if num_rows == 0 {
+            return Ok(Some(0));
+        }
+        let end_row = rows_to_skip + num_rows;
+        let win = self.state.get_window_covering(rows_to_skip, end_row)?;
+        let rel_start = (rows_to_skip - win.start_row) as usize;
+        let rel_end = (end_row - win.start_row) as usize;
+        let value_bytes = win.decoded_indices.value(rel_end) - win.decoded_indices.value(rel_start);
+        Ok(Some(value_bytes))
+    }
+
+    fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
+        let end_row = rows_to_skip + num_rows;
+
+        let (base_byte_offset, offsets, bytes_decoder, _released_guard) = {
+            let mut chunks = self.state.chunks.lock().unwrap();
+            let chunk_key = chunks
+                .range(..=rows_to_skip)
+                .next_back()
+                .and_then(|(&k, c)| {
+                    (c.start_row <= rows_to_skip && end_row <= c.end_row).then_some(k)
+                })
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "V2.0 deferred binary page missing loaded chunk for rows {rows_to_skip}..{end_row}"
+                    ))
+                })?;
+            let chunk = chunks.get_mut(&chunk_key).unwrap();
+            let base = chunk.base_byte_offset;
+            let offsets = chunk.offsets.clone();
+            let decoder = chunk.bytes_decoder.clone();
+            chunk.remaining_rows = chunk.remaining_rows.saturating_sub(num_rows);
+            let removed = if chunk.remaining_rows == 0 {
+                chunks.remove(&chunk_key).map(|c| c._guard)
+            } else {
+                None
+            };
+            (base, offsets, decoder, removed)
+        };
+
+        let rel_skip = rows_to_skip - offsets.start_row;
+        decode_binary_block(
+            &offsets.decoded_indices,
+            &self.state.offsets_type,
+            &offsets.validity,
+            bytes_decoder.as_deref(),
+            base_byte_offset,
+            rel_skip,
+            num_rows,
+        )
     }
 }
 
@@ -310,91 +778,105 @@ impl PrimitivePageDecoder for BinaryPageDecoder {
     // These need to be normalized in order to build the string later
     // So return [0, 5]
     fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
-        // STEP 1: validity buffer
-        let target_validity = self
-            .validity
-            .slice(rows_to_skip as usize, num_rows as usize);
-        let has_nulls = target_validity.count_set_bits() < target_validity.len();
+        decode_binary_block(
+            &self.decoded_indices,
+            &self.offsets_type,
+            &self.validity,
+            Some(self.bytes_decoder.as_ref()),
+            0,
+            rows_to_skip,
+            num_rows,
+        )
+    }
+}
 
-        let validity_buffer = if has_nulls {
-            let num_validity_bits = arrow_buffer::bit_util::ceil(num_rows as usize, 8);
-            let mut validity_buffer = Vec::with_capacity(num_validity_bits);
+fn decode_binary_block(
+    decoded_indices: &UInt64Array,
+    offsets_type: &DataType,
+    validity: &BooleanBuffer,
+    bytes_decoder: Option<&dyn PrimitivePageDecoder>,
+    base_byte_offset: u64,
+    rows_to_skip: u64,
+    num_rows: u64,
+) -> Result<DataBlock> {
+    // STEP 1: validity buffer
+    let target_validity = validity.slice(rows_to_skip as usize, num_rows as usize);
+    let has_nulls = target_validity.count_set_bits() < target_validity.len();
 
-            if rows_to_skip == 0 {
-                validity_buffer.extend_from_slice(target_validity.inner().as_slice());
-            } else {
-                // Need to copy the buffer because there may be a bit offset in first byte
-                let target_validity = BooleanBuffer::from_iter(target_validity.iter());
-                validity_buffer.extend_from_slice(target_validity.inner().as_slice());
-            }
-            Some(validity_buffer)
+    let validity_buffer = if has_nulls {
+        let num_validity_bits = arrow_buffer::bit_util::ceil(num_rows as usize, 8);
+        let mut validity_buffer = Vec::with_capacity(num_validity_bits);
+
+        if rows_to_skip == 0 {
+            validity_buffer.extend_from_slice(target_validity.inner().as_slice());
         } else {
-            None
-        };
+            // Need to copy the buffer because there may be a bit offset in first byte
+            let target_validity = BooleanBuffer::from_iter(target_validity.iter());
+            validity_buffer.extend_from_slice(target_validity.inner().as_slice());
+        }
+        Some(validity_buffer)
+    } else {
+        None
+    };
 
-        // STEP 2: offsets buffer
-        // Currently we always do a copy here, we need to cast to the appropriate type
-        // and we go ahead and normalize so the starting offset is 0 (though we could skip
-        // this)
-        let bytes_per_offset = match self.offsets_type {
-            DataType::Int32 => 4,
-            DataType::Int64 => 8,
-            _ => panic!("Unsupported offsets type"),
-        };
+    // STEP 2: offsets buffer
+    let bytes_per_offset = match offsets_type {
+        DataType::Int32 => 4,
+        DataType::Int64 => 8,
+        _ => panic!("Unsupported offsets type"),
+    };
 
-        let target_offsets = self
-            .decoded_indices
-            .slice(rows_to_skip as usize, (num_rows + 1) as usize);
-
-        // Normalize and cast (TODO: could fuse these into one pass for micro-optimization)
-        let target_vec = target_offsets.values();
-        let start = target_vec[0];
-        let end = *target_vec.last().unwrap();
-        let num_bytes = end - start;
-        let offsets_buffer = match bytes_per_offset {
-            4 => {
-                if num_bytes > i32::MAX as u64 {
-                    return Err(oversized_binary_batch_error(num_rows, num_bytes));
-                }
-                ScalarBuffer::from_iter(target_vec.iter().map(|&offset| (offset - start) as i32))
-                    .into_inner()
+    let target_offsets = decoded_indices.slice(rows_to_skip as usize, (num_rows + 1) as usize);
+    let target_vec = target_offsets.values();
+    let start = target_vec[0];
+    let end = *target_vec.last().unwrap();
+    let num_bytes = end - start;
+    let offsets_buffer = match bytes_per_offset {
+        4 => {
+            if num_bytes > i32::MAX as u64 {
+                return Err(oversized_binary_batch_error(num_rows, num_bytes));
             }
-            8 => {
-                if num_bytes > i64::MAX as u64 {
-                    return Err(oversized_large_binary_batch_error(num_rows, num_bytes));
-                }
-                ScalarBuffer::from_iter(target_vec.iter().map(|&offset| (offset - start) as i64))
-                    .into_inner()
+            ScalarBuffer::from_iter(target_vec.iter().map(|&offset| (offset - start) as i32))
+                .into_inner()
+        }
+        8 => {
+            if num_bytes > i64::MAX as u64 {
+                return Err(oversized_large_binary_batch_error(num_rows, num_bytes));
             }
-            _ => panic!("Unsupported offsets type"),
-        };
+            ScalarBuffer::from_iter(target_vec.iter().map(|&offset| (offset - start) as i64))
+                .into_inner()
+        }
+        _ => panic!("Unsupported offsets type"),
+    };
 
-        let bytes_to_skip = self.decoded_indices.value(rows_to_skip as usize);
-        let num_bytes = self
-            .decoded_indices
-            .value((rows_to_skip + num_rows) as usize)
-            - bytes_to_skip;
-
-        let bytes = self.bytes_decoder.decode(bytes_to_skip, num_bytes)?;
+    let data = if num_bytes == 0 {
+        LanceBuffer::empty()
+    } else {
+        let local_bytes_to_skip = start - base_byte_offset;
+        let decoder = bytes_decoder.ok_or_else(|| {
+            Error::internal("Missing bytes decoder for non-empty binary batch".to_string())
+        })?;
+        let bytes = decoder.decode(local_bytes_to_skip, num_bytes)?;
         let bytes = bytes.as_fixed_width().unwrap();
         debug_assert_eq!(bytes.bits_per_value, 8);
+        bytes.data
+    };
 
-        let string_data = DataBlock::VariableWidth(VariableWidthBlock {
-            bits_per_offset: bytes_per_offset * 8,
-            data: bytes.data,
-            num_values: num_rows,
-            offsets: LanceBuffer::from(offsets_buffer),
+    let string_data = DataBlock::VariableWidth(VariableWidthBlock {
+        bits_per_offset: bytes_per_offset * 8,
+        data,
+        num_values: num_rows,
+        offsets: LanceBuffer::from(offsets_buffer),
+        block_info: BlockInfo::new(),
+    });
+    if let Some(validity) = validity_buffer {
+        Ok(DataBlock::Nullable(NullableDataBlock {
+            data: Box::new(string_data),
+            nulls: LanceBuffer::from(validity),
             block_info: BlockInfo::new(),
-        });
-        if let Some(validity) = validity_buffer {
-            Ok(DataBlock::Nullable(NullableDataBlock {
-                data: Box::new(string_data),
-                nulls: LanceBuffer::from(validity),
-                block_info: BlockInfo::new(),
-            }))
-        } else {
-            Ok(string_data)
-        }
+        }))
+    } else {
+        Ok(string_data)
     }
 }
 

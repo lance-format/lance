@@ -25,7 +25,7 @@ use lance_encoding::{
     decoder::{
         ColumnInfo, DecoderConfig, DecoderPlugins, ListReadMode, PageEncoding, PageInfo,
         ReadBatchTask, RequestedRows, ReusableStructuralScheduler, SchedulerDecoderConfig,
-        StructuralPageSchedulerPool, schedule_and_decode, schedule_and_decode_blocking,
+        StructuralPageSchedulerPool, schedule_and_decode_blocking,
     },
     encoder::EncodedBatch,
 };
@@ -58,6 +58,7 @@ use crate::{
 
 mod binary_slices;
 pub(crate) mod chunked_read;
+mod decode_dispatch;
 mod observed_tail;
 mod read_estimate;
 pub(crate) mod single_get;
@@ -588,6 +589,8 @@ pub(crate) struct DecodeEngine {
     /// Bounded cache of non-base projection plans keyed by structural
     /// `ReaderProjection` equality.
     projection_plans: Arc<RwLock<Vec<Arc<CachedProjectionPlan>>>>,
+    /// Optional explicit V2.0 codec memory pool cap (independent of `options.batch_size_bytes`).
+    v20_codec_pool_budget: Option<u64>,
 }
 
 /// A projection-scoped reader for a current-format Lance file.
@@ -1683,145 +1686,6 @@ impl FileReader {
         Ok(self.metadata.column_infos.clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn do_read_range(
-        column_infos: Vec<Arc<ColumnInfo>>,
-        io: Arc<dyn EncodingsIo>,
-        cache: Arc<LanceCache>,
-        num_rows: u64,
-        decoder_plugins: Arc<DecoderPlugins>,
-        range: Range<u64>,
-        batch_size: u32,
-        projection: ReaderProjection,
-        filter: FilterExpression,
-        decoder_config: DecoderConfig,
-        batch_size_bytes: Option<u64>,
-    ) -> Result<BoxStream<'static, ReadBatchTask>> {
-        debug!(
-            "Reading range {:?} with batch_size {} from file with {} rows and {} columns into schema with {} columns",
-            range,
-            batch_size,
-            num_rows,
-            column_infos.len(),
-            projection.schema.fields.len(),
-        );
-
-        let config = SchedulerDecoderConfig {
-            batch_size,
-            cache,
-            decoder_plugins,
-            io,
-            decoder_config,
-            batch_size_bytes,
-        };
-
-        let requested_rows = RequestedRows::Ranges(vec![range]);
-
-        schedule_and_decode(
-            column_infos,
-            requested_rows,
-            filter,
-            projection.column_indices,
-            projection.schema,
-            config,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn do_take_rows(
-        column_infos: Vec<Arc<ColumnInfo>>,
-        io: Arc<dyn EncodingsIo>,
-        cache: Arc<LanceCache>,
-        decoder_plugins: Arc<DecoderPlugins>,
-        indices: Vec<u64>,
-        batch_size: u32,
-        projection: ReaderProjection,
-        filter: FilterExpression,
-        decoder_config: DecoderConfig,
-        batch_size_bytes: Option<u64>,
-    ) -> Result<BoxStream<'static, ReadBatchTask>> {
-        debug!(
-            "Taking {} rows with span {:?}, batch_size {} and columns {:?}",
-            indices.len(),
-            indices
-                .first()
-                .zip(indices.last())
-                .map(|(&start, &end)| start..=end),
-            batch_size,
-            column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
-        );
-
-        let config = SchedulerDecoderConfig {
-            batch_size,
-            cache,
-            decoder_plugins,
-            io,
-            decoder_config,
-            batch_size_bytes,
-        };
-
-        let requested_rows = RequestedRows::Indices(indices);
-
-        schedule_and_decode(
-            column_infos,
-            requested_rows,
-            filter,
-            projection.column_indices,
-            projection.schema,
-            config,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn do_read_ranges(
-        column_infos: Vec<Arc<ColumnInfo>>,
-        io: Arc<dyn EncodingsIo>,
-        cache: Arc<LanceCache>,
-        decoder_plugins: Arc<DecoderPlugins>,
-        ranges: Vec<Range<u64>>,
-        batch_size: u32,
-        projection: ReaderProjection,
-        filter: FilterExpression,
-        decoder_config: DecoderConfig,
-        batch_size_bytes: Option<u64>,
-    ) -> Result<BoxStream<'static, ReadBatchTask>> {
-        let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-        debug!(
-            "Taking {} ranges ({} rows) with span {:?}, batch_size {} and columns {:?}",
-            ranges.len(),
-            num_rows,
-            ranges
-                .first()
-                .zip(ranges.last())
-                .map(|(first, last)| first.start..last.end),
-            batch_size,
-            column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
-        );
-
-        let config = SchedulerDecoderConfig {
-            batch_size,
-            cache,
-            decoder_plugins,
-            io,
-            decoder_config,
-            batch_size_bytes,
-        };
-
-        let requested_rows = RequestedRows::Ranges(ranges);
-
-        schedule_and_decode(
-            column_infos,
-            requested_rows,
-            filter,
-            projection.column_indices,
-            projection.schema,
-            config,
-        )
-        .await
-    }
-
     fn take_rows_blocking(
         &self,
         indices: Vec<u64>,
@@ -2395,6 +2259,7 @@ impl DecodeEngine {
             page_pool,
             base_plan: Arc::new(OnceLock::new()),
             projection_plans: Arc::new(RwLock::new(Vec::new())),
+            v20_codec_pool_budget: None,
         })
     }
 
@@ -2410,6 +2275,7 @@ impl DecodeEngine {
             page_pool: self.page_pool.clone(),
             base_plan: self.base_plan.clone(),
             projection_plans: self.projection_plans.clone(),
+            v20_codec_pool_budget: self.v20_codec_pool_budget,
         }
     }
 
@@ -2736,6 +2602,7 @@ impl DecodeEngine {
             filter,
             self.options.decoder_config.clone(),
             self.options.batch_size_bytes,
+            self.v20_codec_pool_budget,
         )
         .await
     }
@@ -2757,6 +2624,7 @@ impl DecodeEngine {
             FilterExpression::no_filter(),
             self.options.decoder_config.clone(),
             self.options.batch_size_bytes,
+            self.v20_codec_pool_budget,
         )
         .await
     }
@@ -2779,6 +2647,7 @@ impl DecodeEngine {
             filter,
             self.options.decoder_config.clone(),
             self.options.batch_size_bytes,
+            self.v20_codec_pool_budget,
         )
         .await
     }

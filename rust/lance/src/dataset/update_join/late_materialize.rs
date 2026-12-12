@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Field, FieldRef, Schema as ArrowSchema, SchemaRef};
+#[cfg(test)]
+use arrow_schema::Field;
+use arrow_schema::{DataType, FieldRef, Schema as ArrowSchema, SchemaRef};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -30,6 +32,7 @@ pub(in crate::dataset) fn unique_column_name(schema: &SchemaRef, base: &str) -> 
     unreachable!("a schema with N fields cannot contain more than N distinct candidate names")
 }
 
+#[cfg(test)]
 pub(super) fn enumerate_stream(
     input: SendableRecordBatchStream,
     row_id_name: String,
@@ -73,6 +76,7 @@ pub(super) fn enumerate_stream(
     Box::pin(RecordBatchStreamAdapter::new(schema, output))
 }
 
+#[cfg(test)]
 pub(super) fn project_stream(
     input: SendableRecordBatchStream,
     indices: Vec<usize>,
@@ -82,6 +86,7 @@ pub(super) fn project_stream(
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
 }
 
+#[cfg(test)]
 pub(in crate::dataset) fn materialize_payloads(
     mappings: SendableRecordBatchStream,
     payloads: SendableRecordBatchStream,
@@ -193,6 +198,7 @@ fn validate_uint64_field(
     Ok(())
 }
 
+#[cfg(test)]
 struct EnumerateState {
     input: SendableRecordBatchStream,
     schema: SchemaRef,

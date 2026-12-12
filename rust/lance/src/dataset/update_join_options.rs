@@ -44,14 +44,26 @@ pub enum UpdateJoinStrategy {
 /// assert_eq!(options.strategy(), UpdateJoinStrategy::Auto);
 /// assert!(options.skip_null());
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct UpdateJoinOptions {
     strategy: UpdateJoinStrategy,
     max_hash_rows: usize,
     max_hash_bytes: usize,
+    has_explicit_hash_thresholds: bool,
     external_memory_pool_bytes: Option<u64>,
     max_temp_directory_bytes: Option<u64>,
     skip_null: bool,
+}
+
+impl PartialEq for UpdateJoinOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.strategy == other.strategy
+            && self.max_hash_rows == other.max_hash_rows
+            && self.max_hash_bytes == other.max_hash_bytes
+            && self.external_memory_pool_bytes == other.external_memory_pool_bytes
+            && self.max_temp_directory_bytes == other.max_temp_directory_bytes
+            && self.skip_null == other.skip_null
+    }
 }
 
 impl Default for UpdateJoinOptions {
@@ -60,6 +72,7 @@ impl Default for UpdateJoinOptions {
             strategy: UpdateJoinStrategy::Auto,
             max_hash_rows: DEFAULT_MAX_HASH_ROWS,
             max_hash_bytes: DEFAULT_MAX_HASH_BYTES,
+            has_explicit_hash_thresholds: false,
             external_memory_pool_bytes: None,
             max_temp_directory_bytes: None,
             skip_null: false,
@@ -82,6 +95,7 @@ impl UpdateJoinOptions {
     pub fn with_hash_thresholds(mut self, max_rows: usize, max_bytes: usize) -> Self {
         self.max_hash_rows = max_rows;
         self.max_hash_bytes = max_bytes;
+        self.has_explicit_hash_thresholds = true;
         self
     }
 
@@ -141,6 +155,10 @@ impl UpdateJoinOptions {
     /// Returns whether nulls in the update stream keep the existing values.
     pub fn skip_null(&self) -> bool {
         self.skip_null
+    }
+
+    pub(crate) fn has_explicit_hash_thresholds(&self) -> bool {
+        self.has_explicit_hash_thresholds
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

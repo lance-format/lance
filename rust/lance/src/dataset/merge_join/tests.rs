@@ -2614,6 +2614,7 @@ async fn test_shared_buffer_keys_sliced_ree_keys_and_stage2_dict_key_chunking() 
         session.runtime_env(),
         1024 * 1024, // 1 MiB input_batch_cap -> 2,000 x 4 KiB (~8 MiB) must split into >= 8 chunks
         64 * 1024 * 1024,
+        false,
     )
     .await
     .unwrap();

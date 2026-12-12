@@ -248,6 +248,9 @@ use crate::array_encoding::logical::{
     binary::BinaryFieldScheduler, blob::BlobFieldScheduler, list::ListFieldScheduler,
     primitive::PrimitiveFieldScheduler,
 };
+use crate::array_encoding::v20_budget::{
+    V20AdmissionController, V20BudgetConfig, V20CodecMemoryPool,
+};
 use crate::compression::{
     DecompressionStrategy, DefaultDecompressionStrategy, VariableWidthOffsets,
 };
@@ -646,6 +649,7 @@ pub struct DecodeBatchScheduler {
     /// and for list items whose reads bypass backpressure; those runs collect their
     /// reads in a batch of their own.
     outer_batch: Option<Arc<RequestBatch>>,
+    v20_admission: Option<Arc<V20AdmissionController>>,
 }
 
 pub struct ColumnInfoIter<'a> {
@@ -828,6 +832,7 @@ impl CoreFieldDecoderStrategy {
         field: &Field,
         column: &ColumnInfo,
         buffers: FileBuffers,
+        v20_ctx: Option<(V20BudgetConfig, &Arc<V20CodecMemoryPool>)>,
     ) -> Result<Box<dyn FieldScheduler>> {
         Self::ensure_values_encoded(column, &field.name)?;
         // Primitive fields map to a single column
@@ -835,12 +840,14 @@ impl CoreFieldDecoderStrategy {
             file_buffers: buffers,
             positions_and_sizes: &column.buffer_offsets_and_sizes,
         };
-        Ok(Box::new(PrimitiveFieldScheduler::new(
+        Ok(Box::new(PrimitiveFieldScheduler::new_with_budget(
             column.index,
             field.data_type(),
             column.page_infos.clone(),
             column_buffers,
             self.validate_data,
+            v20_ctx.map(|(b, _)| b),
+            v20_ctx.map(|(_, p)| p),
         )))
     }
 
@@ -871,6 +878,7 @@ impl CoreFieldDecoderStrategy {
         column_infos: &mut ColumnInfoIter,
         buffers: FileBuffers,
         offsets_column: &ColumnInfo,
+        v20_ctx: Option<(V20BudgetConfig, &Arc<V20CodecMemoryPool>)>,
     ) -> Result<Box<dyn FieldScheduler>> {
         Self::ensure_values_encoded(offsets_column, &list_field.name)?;
         let offsets_column_buffers = ColumnBuffers {
@@ -879,7 +887,7 @@ impl CoreFieldDecoderStrategy {
         };
         let items_field = &list_field.children[0];
         let items_scheduler = self
-            .create_array_field_scheduler(items_field, column_infos, buffers)
+            .create_array_field_scheduler(items_field, column_infos, buffers, v20_ctx)
             .map_err(|source| wrap_scheduler_error(items_field, source))?;
 
         let mut inner_infos = Vec::with_capacity(offsets_column.page_infos.len());
@@ -917,12 +925,14 @@ impl CoreFieldDecoderStrategy {
                 num_items_referenced_by_page: list_encoding.num_items,
             });
         }
-        let inner = Arc::new(PrimitiveFieldScheduler::new(
+        let inner = Arc::new(PrimitiveFieldScheduler::new_with_budget(
             offsets_column.index,
             DataType::UInt64,
             Arc::from(inner_infos.into_boxed_slice()),
             offsets_column_buffers,
             self.validate_data,
+            v20_ctx.map(|(b, _)| b),
+            v20_ctx.map(|(_, p)| p),
         )) as Arc<dyn FieldScheduler>;
         let items_field = match list_field.data_type() {
             DataType::List(inner) => inner,
@@ -1282,19 +1292,25 @@ impl CoreFieldDecoderStrategy {
         field: &Field,
         column_infos: &mut ColumnInfoIter,
         buffers: FileBuffers,
+        v20_ctx: Option<(V20BudgetConfig, &Arc<V20CodecMemoryPool>)>,
     ) -> Result<Box<dyn FieldScheduler>> {
         let data_type = field.data_type();
         validate_fixed_size_list_dimensions(&field.name, &data_type)?;
         if Self::is_array_primitive(&data_type) {
             let column_info = column_infos.expect_next()?;
-            let scheduler = self.create_primitive_scheduler(field, column_info, buffers)?;
+            let scheduler =
+                self.create_primitive_scheduler(field, column_info, buffers, v20_ctx)?;
             return Ok(scheduler);
         } else if data_type.is_binary_like() {
             let column_info = column_infos.expect_next()?.clone();
             // Column is blob and user is asking for binary data
             if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref()) {
-                let desc_scheduler =
-                    self.create_primitive_scheduler(&BLOB_DESC_LANCE_FIELD, &blob_col, buffers)?;
+                let desc_scheduler = self.create_primitive_scheduler(
+                    &BLOB_DESC_LANCE_FIELD,
+                    &blob_col,
+                    buffers,
+                    v20_ctx,
+                )?;
                 let blob_scheduler = Box::new(BlobFieldScheduler::new(desc_scheduler.into()));
                 return Ok(blob_scheduler);
             }
@@ -1325,6 +1341,7 @@ impl CoreFieldDecoderStrategy {
                         column_infos,
                         buffers,
                         &column_info,
+                        v20_ctx,
                     )?;
                     let binary_scheduler = Box::new(BinaryFieldScheduler::new(
                         list_scheduler.into(),
@@ -1333,11 +1350,11 @@ impl CoreFieldDecoderStrategy {
                     return Ok(binary_scheduler);
                 } else {
                     let scheduler =
-                        self.create_primitive_scheduler(field, &column_info, buffers)?;
+                        self.create_primitive_scheduler(field, &column_info, buffers, v20_ctx)?;
                     return Ok(scheduler);
                 }
             } else {
-                return self.create_primitive_scheduler(field, &column_info, buffers);
+                return self.create_primitive_scheduler(field, &column_info, buffers, v20_ctx);
             }
         }
         match &data_type {
@@ -1347,7 +1364,7 @@ impl CoreFieldDecoderStrategy {
                 if Self::is_array_primitive(inner.data_type()) {
                     let primitive_col = column_infos.expect_next()?;
                     let scheduler =
-                        self.create_primitive_scheduler(field, primitive_col, buffers)?;
+                        self.create_primitive_scheduler(field, primitive_col, buffers, v20_ctx)?;
                     Ok(scheduler)
                 } else {
                     todo!()
@@ -1357,7 +1374,7 @@ impl CoreFieldDecoderStrategy {
                 if Self::is_array_primitive(value_type) || value_type.is_binary_like() {
                     let primitive_col = column_infos.expect_next()?;
                     let scheduler =
-                        self.create_primitive_scheduler(field, primitive_col, buffers)?;
+                        self.create_primitive_scheduler(field, primitive_col, buffers, v20_ctx)?;
                     Ok(scheduler)
                 } else {
                     Err(Error::not_supported_source(
@@ -1372,7 +1389,7 @@ impl CoreFieldDecoderStrategy {
             DataType::List(_) | DataType::LargeList(_) => {
                 let offsets_column = column_infos.expect_next()?.clone();
                 column_infos.next_top_level();
-                self.create_list_scheduler(field, column_infos, buffers, &offsets_column)
+                self.create_list_scheduler(field, column_infos, buffers, &offsets_column, v20_ctx)
             }
             DataType::Struct(fields) => {
                 let column_info = column_infos.expect_next()?;
@@ -1380,12 +1397,12 @@ impl CoreFieldDecoderStrategy {
                 // Column is blob and user is asking for descriptions
                 if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref()) {
                     // Can use primitive scheduler here since descriptions are always packed struct
-                    return self.create_primitive_scheduler(field, &blob_col, buffers);
+                    return self.create_primitive_scheduler(field, &blob_col, buffers, v20_ctx);
                 }
 
                 if Self::check_packed_struct(column_info) {
                     // use packed struct encoding
-                    self.create_primitive_scheduler(field, column_info, buffers)
+                    self.create_primitive_scheduler(field, column_info, buffers, v20_ctx)
                 } else {
                     // use default struct encoding
                     Self::check_simple_struct(column_info, &field.name).unwrap();
@@ -1398,7 +1415,12 @@ impl CoreFieldDecoderStrategy {
                     for child_field in &field.children {
                         column_infos.next_top_level();
                         let field_scheduler = self
-                            .create_array_field_scheduler(child_field, column_infos, buffers)
+                            .create_array_field_scheduler(
+                                child_field,
+                                column_infos,
+                                buffers,
+                                v20_ctx,
+                            )
                             .map_err(|source| wrap_scheduler_error(child_field, source))?;
                         child_schedulers.push(Arc::from(field_scheduler));
                     }
@@ -1508,6 +1530,37 @@ impl DecodeBatchScheduler {
         column_infos: &[Arc<ColumnInfo>],
         file_buffer_positions_and_sizes: &'a Vec<(u64, u64)>,
         num_rows: u64,
+        decoder_plugins: Arc<DecoderPlugins>,
+        io: Arc<dyn EncodingsIo>,
+        cache: Arc<LanceCache>,
+        requested_ranges: Option<&[Range<u64>]>,
+        filter: &FilterExpression,
+        decoder_config: &DecoderConfig,
+    ) -> Result<Self> {
+        Self::try_new_with_ranges_and_v20_admission(
+            schema,
+            column_indices,
+            column_infos,
+            file_buffer_positions_and_sizes,
+            num_rows,
+            decoder_plugins,
+            io,
+            cache,
+            requested_ranges,
+            filter,
+            decoder_config,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_new_with_ranges_and_v20_admission<'a>(
+        schema: &'a Schema,
+        column_indices: &[u32],
+        column_infos: &[Arc<ColumnInfo>],
+        file_buffer_positions_and_sizes: &'a Vec<(u64, u64)>,
+        num_rows: u64,
         _decoder_plugins: Arc<DecoderPlugins>,
         io: Arc<dyn EncodingsIo>,
         cache: Arc<LanceCache>,
@@ -1517,6 +1570,7 @@ impl DecodeBatchScheduler {
         requested_ranges: Option<&[Range<u64>]>,
         filter: &FilterExpression,
         decoder_config: &DecoderConfig,
+        v20_admission: Option<Arc<V20AdmissionController>>,
     ) -> Result<Self> {
         assert!(num_rows > 0);
         let buffers = FileBuffers {
@@ -1557,6 +1611,7 @@ impl DecodeBatchScheduler {
                 root_fields,
                 cache,
                 outer_batch: None,
+                v20_admission: None,
             })
         } else {
             // The old encoding style expected a header column for structs and so we
@@ -1571,8 +1626,17 @@ impl DecodeBatchScheduler {
                 .collect::<Vec<_>>();
             let mut column_iter = ColumnInfoIter::new(columns, &adjusted_column_indices);
             let strategy = CoreFieldDecoderStrategy::from_decoder_config(decoder_config);
-            let root_scheduler =
-                strategy.create_array_field_scheduler(&root_field, &mut column_iter, buffers)?;
+            let v20_pool = v20_admission.as_ref().map(|a| a.codec_pool());
+            let v20_ctx = v20_admission
+                .as_ref()
+                .zip(v20_pool.as_ref())
+                .map(|(a, p)| (a.config(), p));
+            let root_scheduler = strategy.create_array_field_scheduler(
+                &root_field,
+                &mut column_iter,
+                buffers,
+                v20_ctx,
+            )?;
 
             let context = SchedulerContext::new(io, cache.clone());
             root_scheduler.initialize(filter, &context).await?;
@@ -1582,6 +1646,7 @@ impl DecodeBatchScheduler {
                 root_fields,
                 cache,
                 outer_batch: None,
+                v20_admission,
             })
         }
     }
@@ -1597,7 +1662,17 @@ impl DecodeBatchScheduler {
             root_fields,
             cache,
             outer_batch: None,
+            v20_admission: None,
         }
+    }
+
+    /// Attaches a V2.0 admission controller to an indirect scheduler (e.g. list items).
+    pub(crate) fn with_v20_admission(
+        mut self,
+        v20_admission: Option<Arc<V20AdmissionController>>,
+    ) -> Self {
+        self.v20_admission = v20_admission;
+        self
     }
 
     /// Nests this run's batch in the batch `guard` was taken on, so the late
@@ -1682,6 +1757,7 @@ impl DecodeBatchScheduler {
             None => RequestBatch::new(io),
         };
         let mut context = SchedulerContext::from_batch(batch, self.cache.clone());
+        context.restore_v20_admission(self.v20_admission.clone());
         let maybe_root_job = root_scheduler.schedule_ranges(ranges, filter);
         if let Err(schedule_ranges_err) = maybe_root_job {
             schedule_action(Err(schedule_ranges_err));
@@ -2006,6 +2082,15 @@ pub struct BatchDecodeStream {
     scheduler_exhausted: bool,
     emitted_batch_size_warning: Arc<Once>,
     limit_i32_offset_batch_size: bool,
+    v20_admission: Option<Arc<V20AdmissionController>>,
+}
+
+impl Drop for BatchDecodeStream {
+    fn drop(&mut self) {
+        if let Some(admission) = &self.v20_admission {
+            admission.clear();
+        }
+    }
 }
 
 impl BatchDecodeStream {
@@ -2024,15 +2109,23 @@ impl BatchDecodeStream {
         num_rows: u64,
         root_decoder: SimpleStructDecoder,
     ) -> Self {
-        Self::new_with_i32_offset_limit(scheduled, rows_per_batch, num_rows, root_decoder, true)
+        Self::new_with_options(
+            scheduled,
+            rows_per_batch,
+            num_rows,
+            root_decoder,
+            true,
+            None,
+        )
     }
 
-    fn new_with_i32_offset_limit(
+    fn new_with_options(
         scheduled: mpsc::UnboundedReceiver<Result<DecoderMessage>>,
         rows_per_batch: u32,
         num_rows: u64,
         root_decoder: SimpleStructDecoder,
         limit_i32_offset_batch_size: bool,
+        v20_admission: Option<Arc<V20AdmissionController>>,
     ) -> Self {
         Self {
             context: DecoderContext::new(scheduled),
@@ -2044,6 +2137,7 @@ impl BatchDecodeStream {
             scheduler_exhausted: false,
             emitted_batch_size_warning: Arc::new(Once::new()),
             limit_i32_offset_batch_size,
+            v20_admission,
         }
     }
 
@@ -2090,6 +2184,9 @@ impl BatchDecodeStream {
             self.rows_remaining, self.rows_drained, self.rows_scheduled,
         );
         if self.rows_remaining == 0 {
+            if let Some(admission) = &self.v20_admission {
+                admission.clear();
+            }
             return Ok(None);
         }
 
@@ -2117,6 +2214,15 @@ impl BatchDecodeStream {
             return Ok(None);
         }
 
+        if let Some(admission) = &self.v20_admission {
+            to_take = admission
+                .admit_and_load_batch(self.rows_drained, to_take)
+                .await?;
+            if to_take == 0 {
+                return Ok(None);
+            }
+        }
+
         // wait_for_loaded waits for *>* loaded_need (not >=) so we do a -1 here
         let loaded_need = self.rows_drained + to_take - 1;
         trace!(
@@ -2137,6 +2243,13 @@ impl BatchDecodeStream {
 
         let next_task = self.root_decoder.drain(to_take)?;
         self.rows_drained += to_take;
+        if let Some(admission) = &self.v20_admission {
+            if self.rows_remaining == 0 {
+                admission.clear();
+            } else {
+                admission.evict_drained_pages(self.rows_drained);
+            }
+        }
         Ok(Some(next_task))
     }
 
@@ -2147,6 +2260,9 @@ impl BatchDecodeStream {
                 Ok(None) => return None,
                 Err(err) => {
                     slf.rows_remaining = 0;
+                    if let Some(admission) = &slf.v20_admission {
+                        admission.clear();
+                    }
                     return Some((
                         ReadBatchTask {
                             task: async move { Err(err) }.boxed(),
@@ -2576,6 +2692,10 @@ impl StructuralBatchDecodeStream {
         }
         let mut pages = Vec::new();
         let mut scheduling_error = None;
+        let stop_on_byte_target = self
+            .has_variable_width
+            .then_some(self.batch_size_bytes)
+            .flatten();
         while self.rows_scheduled < scheduled_need {
             let next_message = self.context.recv().await;
             match next_message {
@@ -2587,6 +2707,23 @@ impl StructuralBatchDecodeStream {
                             .into_iter()
                             .map(MessageType::into_structural),
                     );
+                    if let Some(byte_target) = stop_on_byte_target
+                        && self.rows_scheduled > self.rows_drained
+                    {
+                        // Accept the pages for this scan line before polling further
+                        // scan lines so wide variable-width transitions stop loading
+                        // extra pages once the byte budget is already satisfied.
+                        for page in pages.drain(..) {
+                            self.root_decoder.accept_page(page.0.await?)?;
+                        }
+                        let avail = self.rows_scheduled - self.rows_drained;
+                        match self.root_decoder.decoded_bytes(avail) {
+                            Ok(bytes) if bytes >= byte_target => break,
+                            Err(Error::NotSupported { .. }) => break,
+                            Ok(_) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
                 }
                 Some(Err(error)) => {
                     scheduling_error = Some(error);
@@ -2719,6 +2856,45 @@ impl StructuralBatchDecodeStream {
             && let Some(byte_target) = self.batch_size_bytes
         {
             to_take = self.initial_utf8_batch_rows(to_take, byte_target);
+        }
+        if let Some(byte_target) = self.batch_size_bytes
+            && to_take > 1
+        {
+            match self.root_decoder.decoded_bytes(to_take) {
+                Ok(bytes) if bytes <= byte_target => {}
+                Ok(_) => {
+                    // Narrow-to-wide transition or clustered widths: binary-search the
+                    // largest prefix that fits `byte_target` before allocating output
+                    // arrays (always keeping at least 1 row for forward progress).
+                    let first_row_bytes = self.root_decoder.decoded_bytes(1).unwrap_or(u64::MAX);
+                    if first_row_bytes > byte_target {
+                        to_take = 1;
+                    } else {
+                        let mut lo = 1u64;
+                        let mut hi = to_take;
+                        while lo + 1 < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            match self.root_decoder.decoded_bytes(mid) {
+                                Ok(mid_bytes) if mid_bytes <= byte_target => lo = mid,
+                                Ok(_) => hi = mid,
+                                Err(Error::NotSupported { .. }) => {
+                                    lo = 1;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        to_take = lo;
+                    }
+                }
+                Err(Error::NotSupported { .. }) if self.has_variable_width => {
+                    // Unknown-width variable chunk (e.g., raw multi-frame Zstd stream):
+                    // fall back conservatively to a single row so decode stays bounded.
+                    to_take = 1;
+                }
+                Err(Error::NotSupported { .. }) => {}
+                Err(err) => return Err(err),
+            }
         }
         let limit = StructuralFieldDecoder::max_rows_to_drain(
             &self.root_decoder,
@@ -3075,6 +3251,7 @@ pub fn create_decode_stream(
         batch_size_bytes,
         true,
         false,
+        None,
     )
 }
 
@@ -3090,7 +3267,7 @@ fn root_column_contexts(schema: &Schema) -> Vec<ColumnContext> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_decode_stream_with_options(
+pub(crate) fn create_decode_stream_with_options(
     schema: &Schema,
     num_rows: u64,
     batch_size: u32,
@@ -3101,6 +3278,7 @@ fn create_decode_stream_with_options(
     batch_size_bytes: Option<u64>,
     limit_i32_offset_batch_size: bool,
     probe_width: bool,
+    v20_admission: Option<Arc<V20AdmissionController>>,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
     if is_structural {
         let arrow_schema = ArrowSchema::from(schema);
@@ -3121,20 +3299,18 @@ fn create_decode_stream_with_options(
         )
         .into_stream_with_probe(probe_width))
     } else {
-        if batch_size_bytes.is_some() {
-            warn!("batch_size_bytes is not supported for v2.0 files and will be ignored");
-        }
         let arrow_schema = ArrowSchema::from(schema);
         let root_fields = arrow_schema.fields;
 
         let simple_struct_decoder = SimpleStructDecoder::new(root_fields, num_rows)
             .with_column_contexts(root_column_contexts(schema));
-        Ok(BatchDecodeStream::new_with_i32_offset_limit(
+        Ok(BatchDecodeStream::new_with_options(
             rx,
             batch_size,
             num_rows,
             simple_struct_decoder,
             limit_i32_offset_batch_size,
+            v20_admission,
         )
         .into_stream())
     }
@@ -3566,6 +3742,7 @@ async fn create_scheduler_decoder(
     column_indices: Vec<u32>,
     target_schema: Arc<Schema>,
     config: SchedulerDecoderConfig,
+    v20_codec_pool_budget: Option<u64>,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
     let num_rows = requested_rows.num_rows();
     let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
@@ -3584,7 +3761,17 @@ async fn create_scheduler_decoder(
     // multiple files.  We pass the rows we are about to schedule so that the
     // structural path only initializes the pages those rows touch.
     let requested_ranges = requested_rows.into_ranges()?;
-    let mut decode_scheduler = DecodeBatchScheduler::try_new_with_ranges(
+    let v20_admission = if !is_structural {
+        config.batch_size_bytes.map(|target| {
+            V20AdmissionController::new(V20BudgetConfig::from_batch_and_pool(
+                target,
+                v20_codec_pool_budget,
+            ))
+        })
+    } else {
+        None
+    };
+    let mut decode_scheduler = DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
         target_schema.as_ref(),
         &column_indices,
         &column_infos,
@@ -3596,6 +3783,7 @@ async fn create_scheduler_decoder(
         Some(&requested_ranges),
         &filter,
         &config.decoder_config,
+        v20_admission.clone(),
     )
     .await?;
 
@@ -3654,6 +3842,7 @@ async fn create_scheduler_decoder(
         config.batch_size_bytes,
         true,
         is_range_request && filter.is_noop(),
+        v20_admission,
     )?;
 
     if inline_scheduling {
@@ -3693,6 +3882,31 @@ pub async fn schedule_and_decode(
     target_schema: Arc<Schema>,
     config: SchedulerDecoderConfig,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
+    schedule_and_decode_with_v20_pool_budget(
+        column_infos,
+        requested_rows,
+        filter,
+        column_indices,
+        target_schema,
+        config,
+        None,
+    )
+    .await
+}
+
+/// Internal variant of [`schedule_and_decode`] that allows callers with an explicit
+/// operation memory pool (e.g. `update_columns`) to cap V2.0 codec decompression memory
+/// independently of `SchedulerDecoderConfig::batch_size_bytes`.
+#[doc(hidden)]
+pub async fn schedule_and_decode_with_v20_pool_budget(
+    column_infos: Vec<Arc<ColumnInfo>>,
+    requested_rows: RequestedRows,
+    filter: FilterExpression,
+    column_indices: Vec<u32>,
+    target_schema: Arc<Schema>,
+    config: SchedulerDecoderConfig,
+    v20_codec_pool_budget: Option<u64>,
+) -> Result<BoxStream<'static, ReadBatchTask>> {
     if requested_rows.num_rows() == 0 {
         return Ok(stream::empty().boxed());
     }
@@ -3710,6 +3924,7 @@ pub async fn schedule_and_decode(
         column_indices,
         target_schema,
         config,
+        v20_codec_pool_budget,
     )
     .await?;
 
@@ -4398,6 +4613,7 @@ pub struct SchedulerContext {
     name: String,
     path: Vec<u32>,
     path_names: Vec<String>,
+    v20_admission: Option<Arc<V20AdmissionController>>,
 }
 
 pub struct ScopedSchedulerContext<'a> {
@@ -4426,7 +4642,24 @@ impl SchedulerContext {
             name: "".to_string(),
             path: Vec::new(),
             path_names: Vec::new(),
+            v20_admission: None,
         }
+    }
+
+    pub(crate) fn v20_admission(&self) -> Option<Arc<V20AdmissionController>> {
+        self.v20_admission.clone()
+    }
+
+    pub(crate) fn take_v20_admission(&mut self) -> Option<Arc<V20AdmissionController>> {
+        self.v20_admission.take()
+    }
+
+    pub(crate) fn restore_v20_admission(&mut self, admission: Option<Arc<V20AdmissionController>>) {
+        self.v20_admission = admission;
+    }
+
+    pub(crate) fn raw_io(&self) -> Arc<dyn EncodingsIo> {
+        self.batch.shared.inner.clone()
     }
 
     pub fn io(&self) -> &Arc<dyn EncodingsIo> {
@@ -5093,6 +5326,7 @@ pub async fn decode_batch(
         None,
         false,
         false,
+        None,
     )?;
     decode_stream.next().await.unwrap().task.await
 }
@@ -5784,6 +6018,7 @@ mod tests {
                 FileBuffers {
                     positions_and_sizes: &[],
                 },
+                None,
             )
             .unwrap_err();
         assert!(
@@ -5828,6 +6063,7 @@ mod tests {
                 FileBuffers {
                     positions_and_sizes: &[],
                 },
+                None,
             )
             .unwrap_err();
 

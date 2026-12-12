@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::Arc;
+
 use arrow_schema::DataType;
 use lance_arrow::DataTypeExt;
 
 use crate::{
-    array_encoding::physical::{
-        basic::BasicPageScheduler, binary::BinaryPageScheduler, bitmap::DenseBitmapScheduler,
-        dictionary::DictionaryPageScheduler, fixed_size_list::FixedListScheduler,
-        fsst::FsstPageScheduler, packed_struct::PackedStructPageScheduler,
-        value::ValuePageScheduler,
+    array_encoding::{
+        physical::{
+            basic::BasicPageScheduler, binary::BinaryPageScheduler, bitmap::DenseBitmapScheduler,
+            dictionary::DictionaryPageScheduler, fixed_size_list::FixedListScheduler,
+            fsst::FsstPageScheduler, packed_struct::PackedStructPageScheduler,
+            value::ValuePageScheduler,
+        },
+        v20_budget::{Lz4CacheHandle, V20BudgetConfig, V20CodecMemoryPool},
     },
     buffer::LanceBuffer,
     decoder::{PageBuffers, PageScheduler},
-    encodings::physical::block::{CompressionConfig, CompressionScheme},
+    encodings::physical::{
+        block::{CompressionConfig, CompressionScheme},
+        fsst::{ParsedFsstDecompressor, parse_fsst_symbol_table},
+    },
     format::pb::{self, PackedStruct},
 };
 
@@ -45,7 +53,19 @@ fn get_buffer(buffer_desc: &pb::Buffer, buffers: &PageBuffers) -> (u64, u64) {
 }
 
 /// Convert a protobuf buffer encoding into a physical page scheduler
+#[cfg(test)]
 fn get_buffer_decoder(encoding: &pb::Flat, buffers: &PageBuffers) -> Box<dyn PageScheduler> {
+    let mut ignored = Vec::new();
+    get_buffer_decoder_with_budget(encoding, buffers, None, None, &mut ignored)
+}
+
+fn get_buffer_decoder_with_budget(
+    encoding: &pb::Flat,
+    buffers: &PageBuffers,
+    v20_budget: Option<V20BudgetConfig>,
+    codec_pool: Option<&Arc<V20CodecMemoryPool>>,
+    lz4_caches: &mut Vec<Lz4CacheHandle>,
+) -> Box<dyn PageScheduler> {
     let (buffer_offset, buffer_size) = get_buffer(encoding.buffer.as_ref().unwrap(), buffers);
     let compression_config: CompressionConfig = match encoding.compression.as_ref() {
         None => CompressionConfig::new(CompressionScheme::None, None),
@@ -63,12 +83,17 @@ fn get_buffer_decoder(encoding: &pb::Flat, buffers: &PageBuffers) -> Box<dyn Pag
                     bits_per_value
                 );
             }
-            Box::new(ValuePageScheduler::new(
+            let scheduler = ValuePageScheduler::new(
                 bits_per_value / 8,
                 buffer_offset,
                 buffer_size,
                 compression_config,
-            ))
+            )
+            .with_v20_budget(v20_budget, codec_pool.cloned());
+            if let Some(handle) = scheduler.lz4_cache_handle() {
+                lz4_caches.push(handle);
+            }
+            Box::new(scheduler)
         }
     }
 }
@@ -106,6 +131,9 @@ fn decoder_from_packed_struct(
     packed_struct: &PackedStruct,
     buffers: &PageBuffers,
     data_type: &DataType,
+    v20_budget: Option<V20BudgetConfig>,
+    codec_pool: Option<&Arc<V20CodecMemoryPool>>,
+    lz4_caches: &mut Vec<Lz4CacheHandle>,
 ) -> Box<dyn PageScheduler> {
     let inner_encodings = &packed_struct.inner;
     let fields = match data_type {
@@ -123,7 +151,14 @@ fn decoder_from_packed_struct(
     for i in 0..fields.len() {
         let inner_encoding = &inner_encodings[i];
         let inner_datatype = inner_datatypes[i];
-        let inner_scheduler = decoder_from_array_encoding(inner_encoding, buffers, inner_datatype);
+        let inner_scheduler = decoder_from_array_encoding_boxed_with_caches(
+            inner_encoding,
+            buffers,
+            inner_datatype,
+            v20_budget,
+            codec_pool,
+            lz4_caches,
+        );
         inner_schedulers.push(inner_scheduler);
     }
 
@@ -137,33 +172,210 @@ fn decoder_from_packed_struct(
     ))
 }
 
+/// Crate-private scheduler handle preserving concrete `BinaryPageScheduler` (and FSST
+/// wrapping `BinaryPageScheduler`) so V2.0 admission can defer payload reads without
+/// modifying the public `PageScheduler` trait.
+#[derive(Debug)]
+pub enum V20PhysicalScheduler {
+    Binary(Arc<BinaryPageScheduler>),
+    FsstBinary {
+        binary: Arc<BinaryPageScheduler>,
+        decompressor: Arc<ParsedFsstDecompressor>,
+    },
+    Other {
+        scheduler: Arc<dyn PageScheduler>,
+        lz4_caches: Vec<Lz4CacheHandle>,
+    },
+}
+
+impl V20PhysicalScheduler {
+    pub(crate) fn schedule_ranges(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+        scheduler: &Arc<dyn crate::EncodingsIo>,
+        top_level_row: u64,
+    ) -> futures::future::BoxFuture<
+        'static,
+        lance_core::Result<Box<dyn crate::decoder::PrimitivePageDecoder>>,
+    > {
+        use futures::FutureExt;
+        match self {
+            Self::Binary(b) => b.schedule_ranges(ranges, scheduler, top_level_row),
+            Self::FsstBinary {
+                binary,
+                decompressor,
+            } => {
+                let inner_fut = binary.schedule_ranges(ranges, scheduler, top_level_row);
+                let decompressor = decompressor.clone();
+                async move {
+                    let inner = inner_fut.await?;
+                    Ok(
+                        Box::new(crate::array_encoding::physical::fsst::FsstPageDecoder::new(
+                            inner,
+                            decompressor,
+                        )) as Box<dyn crate::decoder::PrimitivePageDecoder>,
+                    )
+                }
+                .boxed()
+            }
+            Self::Other { scheduler: o, .. } => o.schedule_ranges(ranges, scheduler, top_level_row),
+        }
+    }
+}
+
+/// Convert a protobuf array encoding into a crate-private V2.0 physical scheduler handle,
+/// propagating `v20_budget` and `codec_pool` to compressed `ValuePageScheduler`s.
+pub fn decoder_from_array_encoding_with_budget(
+    encoding: &pb::ArrayEncoding,
+    buffers: &PageBuffers,
+    data_type: &DataType,
+    v20_budget: Option<V20BudgetConfig>,
+    codec_pool: Option<&Arc<V20CodecMemoryPool>>,
+) -> V20PhysicalScheduler {
+    match encoding.array_encoding.as_ref().unwrap() {
+        pb::array_encoding::ArrayEncoding::Binary(binary) => {
+            let indices_encoding = binary.indices.as_ref().unwrap();
+            let bytes_encoding = binary.bytes.as_ref().unwrap();
+            let mut lz4_caches = Vec::new();
+
+            let indices_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                indices_encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                &mut lz4_caches,
+            );
+            let bytes_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                bytes_encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                &mut lz4_caches,
+            );
+
+            let offset_type = match data_type {
+                DataType::LargeBinary | DataType::LargeUtf8 => DataType::Int64,
+                _ => DataType::Int32,
+            };
+
+            V20PhysicalScheduler::Binary(Arc::new(
+                BinaryPageScheduler::new(
+                    indices_scheduler.into(),
+                    bytes_scheduler.into(),
+                    offset_type,
+                    binary.null_adjustment,
+                )
+                .with_lz4_caches(lz4_caches),
+            ))
+        }
+        pb::array_encoding::ArrayEncoding::Fsst(fsst) => {
+            let inner = decoder_from_array_encoding_with_budget(
+                fsst.binary.as_ref().unwrap(),
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+            );
+            match inner {
+                V20PhysicalScheduler::Binary(binary) => V20PhysicalScheduler::FsstBinary {
+                    binary,
+                    decompressor: Arc::new(parse_fsst_symbol_table(fsst.symbol_table.as_ref())),
+                },
+                _ => {
+                    let mut lz4_caches = Vec::new();
+                    let scheduler = Arc::from(decoder_from_array_encoding_boxed_with_caches(
+                        encoding,
+                        buffers,
+                        data_type,
+                        v20_budget,
+                        codec_pool,
+                        &mut lz4_caches,
+                    ));
+                    V20PhysicalScheduler::Other {
+                        scheduler,
+                        lz4_caches,
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut lz4_caches = Vec::new();
+            let scheduler = Arc::from(decoder_from_array_encoding_boxed_with_caches(
+                encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                &mut lz4_caches,
+            ));
+            V20PhysicalScheduler::Other {
+                scheduler,
+                lz4_caches,
+            }
+        }
+    }
+}
+
 /// Convert a protobuf array encoding into a physical page scheduler
+#[allow(dead_code)]
 pub fn decoder_from_array_encoding(
     encoding: &pb::ArrayEncoding,
     buffers: &PageBuffers,
     data_type: &DataType,
 ) -> Box<dyn PageScheduler> {
+    let mut ignored = Vec::new();
+    decoder_from_array_encoding_boxed_with_caches(
+        encoding,
+        buffers,
+        data_type,
+        None,
+        None,
+        &mut ignored,
+    )
+}
+
+fn decoder_from_array_encoding_boxed_with_caches(
+    encoding: &pb::ArrayEncoding,
+    buffers: &PageBuffers,
+    data_type: &DataType,
+    v20_budget: Option<V20BudgetConfig>,
+    codec_pool: Option<&Arc<V20CodecMemoryPool>>,
+    lz4_caches: &mut Vec<Lz4CacheHandle>,
+) -> Box<dyn PageScheduler> {
     match encoding.array_encoding.as_ref().unwrap() {
         pb::array_encoding::ArrayEncoding::Nullable(basic) => {
             match basic.nullability.as_ref().unwrap() {
-                pb::nullable::Nullability::NoNulls(no_nulls) => Box::new(
-                    BasicPageScheduler::new_non_nullable(decoder_from_array_encoding(
-                        no_nulls.values.as_ref().unwrap(),
-                        buffers,
-                        data_type,
-                    )),
-                ),
+                pb::nullable::Nullability::NoNulls(no_nulls) => {
+                    Box::new(BasicPageScheduler::new_non_nullable(
+                        decoder_from_array_encoding_boxed_with_caches(
+                            no_nulls.values.as_ref().unwrap(),
+                            buffers,
+                            data_type,
+                            v20_budget,
+                            codec_pool,
+                            lz4_caches,
+                        ),
+                    ))
+                }
                 pb::nullable::Nullability::SomeNulls(some_nulls) => {
                     Box::new(BasicPageScheduler::new_nullable(
-                        decoder_from_array_encoding(
+                        decoder_from_array_encoding_boxed_with_caches(
                             some_nulls.validity.as_ref().unwrap(),
                             buffers,
                             data_type,
+                            v20_budget,
+                            codec_pool,
+                            lz4_caches,
                         ),
-                        decoder_from_array_encoding(
+                        decoder_from_array_encoding_boxed_with_caches(
                             some_nulls.values.as_ref().unwrap(),
                             buffers,
                             data_type,
+                            v20_budget,
+                            codec_pool,
+                            lz4_caches,
                         ),
                     ))
                 }
@@ -180,10 +392,19 @@ pub fn decoder_from_array_encoding(
         pb::array_encoding::ArrayEncoding::Bitpacked(_) => {
             panic!("Runtime built without bitpacking support")
         }
-        pb::array_encoding::ArrayEncoding::Flat(flat) => get_buffer_decoder(flat, buffers),
+        pb::array_encoding::ArrayEncoding::Flat(flat) => {
+            get_buffer_decoder_with_budget(flat, buffers, v20_budget, codec_pool, lz4_caches)
+        }
         pb::array_encoding::ArrayEncoding::FixedSizeList(fixed_size_list) => {
             let item_encoding = fixed_size_list.items.as_ref().unwrap();
-            let item_scheduler = decoder_from_array_encoding(item_encoding, buffers, data_type);
+            let item_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                item_encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            );
             Box::new(FixedListScheduler::new(
                 item_scheduler,
                 fixed_size_list.dimension,
@@ -193,15 +414,35 @@ pub fn decoder_from_array_encoding(
         // since we know it is a list based on the schema.  In the future there may be different ways
         // of storing the list offsets.
         pb::array_encoding::ArrayEncoding::List(list) => {
-            decoder_from_array_encoding(list.offsets.as_ref().unwrap(), buffers, data_type)
+            decoder_from_array_encoding_boxed_with_caches(
+                list.offsets.as_ref().unwrap(),
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            )
         }
         pb::array_encoding::ArrayEncoding::Binary(binary) => {
             let indices_encoding = binary.indices.as_ref().unwrap();
             let bytes_encoding = binary.bytes.as_ref().unwrap();
 
-            let indices_scheduler =
-                decoder_from_array_encoding(indices_encoding, buffers, data_type);
-            let bytes_scheduler = decoder_from_array_encoding(bytes_encoding, buffers, data_type);
+            let indices_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                indices_encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            );
+            let bytes_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                bytes_encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            );
 
             let offset_type = match data_type {
                 DataType::LargeBinary | DataType::LargeUtf8 => DataType::Int64,
@@ -216,8 +457,14 @@ pub fn decoder_from_array_encoding(
             ))
         }
         pb::array_encoding::ArrayEncoding::Fsst(fsst) => {
-            let inner =
-                decoder_from_array_encoding(fsst.binary.as_ref().unwrap(), buffers, data_type);
+            let inner = decoder_from_array_encoding_boxed_with_caches(
+                fsst.binary.as_ref().unwrap(),
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            );
 
             Box::new(FsstPageScheduler::new(
                 inner,
@@ -229,22 +476,29 @@ pub fn decoder_from_array_encoding(
             let items_encoding = dictionary.items.as_ref().unwrap();
             let num_dictionary_items = dictionary.num_dictionary_items;
 
-            // We can get here in 2 ways.  The data is dictionary encoded and the user wants a dictionary or
-            // the data is dictionary encoded, as an optimization, and the user wants the value type.  Figure
-            // out the value type.
             let value_type = if let DataType::Dictionary(_, value_type) = data_type {
                 value_type
             } else {
                 data_type
             };
 
-            // Note: we don't actually know the indices type here, passing down `data_type` works ok because
-            // the dictionary indices are always integers and we don't need the data_type to figure out how
-            // to decode integers.
-            let indices_scheduler =
-                decoder_from_array_encoding(indices_encoding, buffers, data_type);
+            let indices_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                indices_encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            );
 
-            let items_scheduler = decoder_from_array_encoding(items_encoding, buffers, value_type);
+            let items_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                items_encoding,
+                buffers,
+                value_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            );
 
             let should_decode_dict = !data_type.is_dictionary();
 
@@ -257,7 +511,14 @@ pub fn decoder_from_array_encoding(
         }
         pb::array_encoding::ArrayEncoding::FixedSizeBinary(fixed_size_binary) => {
             let bytes_encoding = fixed_size_binary.bytes.as_ref().unwrap();
-            let bytes_scheduler = decoder_from_array_encoding(bytes_encoding, buffers, data_type);
+            let bytes_scheduler = decoder_from_array_encoding_boxed_with_caches(
+                bytes_encoding,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            );
             let bytes_per_offset = match data_type {
                 DataType::LargeBinary | DataType::LargeUtf8 => 8,
                 DataType::Binary | DataType::Utf8 => 4,
@@ -271,7 +532,14 @@ pub fn decoder_from_array_encoding(
             ))
         }
         pb::array_encoding::ArrayEncoding::PackedStruct(packed_struct) => {
-            decoder_from_packed_struct(packed_struct, buffers, data_type)
+            decoder_from_packed_struct(
+                packed_struct,
+                buffers,
+                data_type,
+                v20_budget,
+                codec_pool,
+                lz4_caches,
+            )
         }
         #[cfg(feature = "bitpacking")]
         pb::array_encoding::ArrayEncoding::BitpackedForNonNeg(bitpacked) => {
@@ -281,10 +549,6 @@ pub fn decoder_from_array_encoding(
         pb::array_encoding::ArrayEncoding::BitpackedForNonNeg(_) => {
             panic!("Runtime built without bitpacking support")
         }
-        // Currently there is no way to encode struct nullability and structs are encoded with a "header" column
-        // (that has no data).  We never actually decode that column and so this branch is never actually encountered.
-        //
-        // This will change in the future when we add support for struct nullability.
         pb::array_encoding::ArrayEncoding::Struct(_) => unreachable!(),
         // 2.1 only
         _ => unreachable!("Unsupported array encoding: {:?}", encoding),

@@ -8,6 +8,10 @@ use log::trace;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use crate::array_encoding::v20_budget::{
+    Lz4CacheHandle, Lz4DecodedCache, V20BudgetConfig, V20CodecMemoryPool, ZstdStreamCursor,
+    decompress_lz4_ranges_with_cache, decompress_zstd_ranges_with_cursor,
+};
 use crate::buffer::LanceBuffer;
 use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
 use crate::encodings::physical::block::{
@@ -24,7 +28,7 @@ use crate::{
 use lance_core::{Error, Result};
 
 /// Scheduler for a simple encoding where buffers of fixed-size items are stored as-is on disk
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct ValuePageScheduler {
     // TODO: do we really support values greater than 2^32 bytes per value?
     // I think we want to, in theory, but will need to test this case.
@@ -32,6 +36,24 @@ pub struct ValuePageScheduler {
     buffer_offset: u64,
     buffer_size: u64,
     compression_config: CompressionConfig,
+    v20_budget: Option<V20BudgetConfig>,
+    codec_pool: Option<Arc<V20CodecMemoryPool>>,
+    zstd_cursor: Option<Arc<tokio::sync::Mutex<Option<ZstdStreamCursor>>>>,
+    lz4_cache: Option<Arc<tokio::sync::Mutex<Option<Lz4DecodedCache>>>>,
+}
+
+impl std::fmt::Debug for ValuePageScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ValuePageScheduler");
+        s.field("bytes_per_value", &self.bytes_per_value)
+            .field("buffer_offset", &self.buffer_offset)
+            .field("buffer_size", &self.buffer_size)
+            .field("compression_config", &self.compression_config);
+        if let Some(budget) = &self.v20_budget {
+            s.field("v20_budget", budget);
+        }
+        s.finish()
+    }
 }
 
 impl ValuePageScheduler {
@@ -46,7 +68,37 @@ impl ValuePageScheduler {
             buffer_offset,
             buffer_size,
             compression_config,
+            v20_budget: None,
+            codec_pool: None,
+            zstd_cursor: None,
+            lz4_cache: None,
         }
+    }
+
+    pub(crate) fn with_v20_budget(
+        mut self,
+        v20_budget: Option<V20BudgetConfig>,
+        codec_pool: Option<Arc<V20CodecMemoryPool>>,
+    ) -> Self {
+        self.zstd_cursor =
+            if v20_budget.is_some() && self.compression_config.scheme == CompressionScheme::Zstd {
+                Some(Arc::new(tokio::sync::Mutex::new(None)))
+            } else {
+                None
+            };
+        self.lz4_cache =
+            if v20_budget.is_some() && self.compression_config.scheme == CompressionScheme::Lz4 {
+                Some(Arc::new(tokio::sync::Mutex::new(None)))
+            } else {
+                None
+            };
+        self.v20_budget = v20_budget;
+        self.codec_pool = codec_pool;
+        self
+    }
+
+    pub(crate) fn lz4_cache_handle(&self) -> Option<Lz4CacheHandle> {
+        self.lz4_cache.as_ref().map(Arc::downgrade)
     }
 }
 
@@ -57,6 +109,108 @@ impl PageScheduler for ValuePageScheduler {
         scheduler: &Arc<dyn EncodingsIo>,
         top_level_row: u64,
     ) -> BoxFuture<'static, Result<Box<dyn PrimitivePageDecoder>>> {
+        let bytes_per_value = self.bytes_per_value;
+        let compression_config = self.compression_config;
+
+        if let Some(budget) = self.v20_budget
+            && matches!(
+                compression_config.scheme,
+                CompressionScheme::Zstd | CompressionScheme::Lz4
+            )
+        {
+            let range_offsets: Vec<Range<usize>> = ranges
+                .iter()
+                .map(|range| {
+                    let start = (range.start * bytes_per_value) as usize;
+                    let end = (range.end * bytes_per_value) as usize;
+                    start..end
+                })
+                .collect();
+            let buffer_offset = self.buffer_offset;
+            let buffer_size = self.buffer_size;
+            let io = scheduler.clone();
+            let zstd_cursor = self.zstd_cursor.clone();
+            let lz4_cache = self.lz4_cache.clone();
+            let codec_pool = self.codec_pool.clone();
+            return async move {
+                let data = match compression_config.scheme {
+                    CompressionScheme::Zstd => {
+                        if let Some(cursor_mutex) = zstd_cursor {
+                            let cursor_weak = Arc::downgrade(&cursor_mutex);
+                            let mut guard = cursor_mutex.lock().await;
+                            decompress_zstd_ranges_with_cursor(
+                                &mut guard,
+                                buffer_offset,
+                                buffer_size,
+                                &range_offsets,
+                                &io,
+                                top_level_row,
+                                budget,
+                                codec_pool.as_ref(),
+                                Some(cursor_weak),
+                            )
+                            .await?
+                        } else {
+                            let mut one_shot = None;
+                            decompress_zstd_ranges_with_cursor(
+                                &mut one_shot,
+                                buffer_offset,
+                                buffer_size,
+                                &range_offsets,
+                                &io,
+                                top_level_row,
+                                budget,
+                                codec_pool.as_ref(),
+                                None,
+                            )
+                            .await?
+                        }
+                    }
+                    CompressionScheme::Lz4 => {
+                        if let Some(cache_mutex) = lz4_cache {
+                            let cache_weak = Arc::downgrade(&cache_mutex);
+                            let mut guard = cache_mutex.lock().await;
+                            decompress_lz4_ranges_with_cache(
+                                Some(&mut *guard),
+                                Some(cache_weak),
+                                buffer_offset,
+                                buffer_size,
+                                &range_offsets,
+                                &io,
+                                top_level_row,
+                                budget,
+                                codec_pool.as_ref(),
+                            )
+                            .await?
+                        } else {
+                            decompress_lz4_ranges_with_cache(
+                                None,
+                                None,
+                                buffer_offset,
+                                buffer_size,
+                                &range_offsets,
+                                &io,
+                                top_level_row,
+                                budget,
+                                codec_pool.as_ref(),
+                            )
+                            .await?
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(Box::new(ValuePageDecoder {
+                    bytes_per_value,
+                    data,
+                    uncompressed_data: Arc::new(Mutex::new(None)),
+                    // Already decompressed and sliced to the exact requested ranges.
+                    uncompressed_range_offsets: Vec::new(),
+                    compression_config,
+                }) as Box<dyn PrimitivePageDecoder>)
+            }
+            .boxed();
+        }
+
         let (mut min, mut max) = (u64::MAX, 0);
         let byte_ranges = if self.compression_config.scheme == CompressionScheme::None {
             ranges
@@ -87,7 +241,6 @@ impl PageScheduler for ValuePageScheduler {
             max
         );
         let bytes = scheduler.submit_request(byte_ranges, top_level_row);
-        let bytes_per_value = self.bytes_per_value;
 
         let range_offsets = if self.compression_config.scheme != CompressionScheme::None {
             ranges
@@ -102,7 +255,6 @@ impl PageScheduler for ValuePageScheduler {
             vec![]
         };
 
-        let compression_config = self.compression_config;
         async move {
             let bytes = bytes.await?;
 
