@@ -143,6 +143,33 @@ public class DeltaTest {
             Assertions.assertEquals(1, total);
             Assertions.assertTrue(foundRow, "Inserted row (id=3, val=c) not found in delta");
           }
+
+          List<String> system =
+              List.of("_rowid", "_row_created_at_version", "_row_last_updated_at_version");
+          try (ArrowReader projected = delta.getInsertedRows(List.of("id"))) {
+            Assertions.assertTrue(projected.loadNextBatch());
+            VectorSchemaRoot batch = projected.getVectorSchemaRoot();
+            List<String> names =
+                batch.getSchema().getFields().stream()
+                    .map(Field::getName)
+                    .collect(Collectors.toList());
+            Assertions.assertEquals("id", names.get(0));
+            Assertions.assertEquals(system, names.subList(1, names.size()));
+            Assertions.assertEquals(3, ((IntVector) batch.getVector("id")).get(0));
+            Assertions.assertFalse(projected.loadNextBatch());
+          }
+          try (ArrowReader metadata = delta.getInsertedRows(List.of())) {
+            Assertions.assertTrue(metadata.loadNextBatch());
+            Assertions.assertEquals(
+                system,
+                metadata.getVectorSchemaRoot().getSchema().getFields().stream()
+                    .map(Field::getName)
+                    .collect(Collectors.toList()));
+          }
+          IllegalArgumentException error =
+              Assertions.assertThrows(
+                  IllegalArgumentException.class, () -> delta.getInsertedRows(List.of("missing")));
+          Assertions.assertTrue(error.getMessage().contains("missing"));
         }
       }
     }

@@ -27,6 +27,7 @@ import org.apache.arrow.vector.ipc.ArrowReader;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * A view of differences between two versions of a dataset.
@@ -63,19 +64,38 @@ public class DatasetDelta implements Closeable {
 
   private native List<Transaction> nativeListTransactions();
 
-  /** Return a streaming ArrowReader for inserted rows. */
+  /** Stream inserted rows with all user columns. See {@link #getInsertedRows(List)}. */
   public ArrowReader getInsertedRows() throws IOException {
+    return getInsertedRows(null);
+  }
+
+  /**
+   * Stream rows inserted in the range and still present at the end version.
+   *
+   * <p>For example, {@code delta.getInsertedRows(List.of("id"))} reads only {@code id} and the
+   * three system columns {@code _rowid}, {@code _row_created_at_version}, and {@code
+   * _row_last_updated_at_version}. Values come from the end snapshot.
+   *
+   * @param columns user columns to read, or {@code null} for all user columns. An empty list
+   *     returns only the system columns.
+   * @return a reader that the caller must close
+   * @throws IllegalArgumentException if a column is unknown or either nonzero endpoint lacks stable
+   *     row IDs
+   * @throws IOException if the stream cannot be opened
+   */
+  public ArrowReader getInsertedRows(List<String> columns) throws IOException {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDeltaHandle != 0, "DatasetDelta is closed");
       BufferAllocator allocator = dataset.allocator();
       try (ArrowArrayStream s = ArrowArrayStream.allocateNew(allocator)) {
-        nativeGetInsertedRows(s.memoryAddress());
+        nativeGetInsertedRows(s.memoryAddress(), Optional.ofNullable(columns));
         return Data.importArrayStream(allocator, s);
       }
     }
   }
 
-  private native void nativeGetInsertedRows(long streamAddress) throws IOException;
+  private native void nativeGetInsertedRows(long streamAddress, Optional<List<String>> columns)
+      throws IOException;
 
   /** Return a streaming ArrowReader for updated rows. */
   public ArrowReader getUpdatedRows() throws IOException {

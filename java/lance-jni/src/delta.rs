@@ -151,19 +151,28 @@ pub extern "system" fn Java_org_lance_delta_DatasetDelta_nativeGetInsertedRows<'
     mut env: JNIEnv<'local>,
     j_delta: JObject<'local>,
     stream_addr: jlong,
+    columns: JObject<'local>,
 ) {
-    ok_or_throw_without_return!(env, inner_get_inserted_rows(&mut env, j_delta, stream_addr))
+    ok_or_throw_without_return!(
+        env,
+        inner_get_inserted_rows(&mut env, j_delta, stream_addr, columns)
+    )
 }
 
 fn inner_get_inserted_rows<'local>(
     env: &mut JNIEnv,
     j_delta: JObject<'local>,
     stream_addr: jlong,
+    columns: JObject<'local>,
 ) -> Result<()> {
+    let columns = env.get_strings_opt(&columns)?;
     let delta_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
-    let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_inserted_rows())?;
+    let stream = match columns {
+        Some(columns) => block_on(delta_guard.inner.get_inserted_rows_with_columns(&columns))?,
+        None => block_on(delta_guard.inner.get_inserted_rows())?,
+    };
     let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }

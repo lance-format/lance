@@ -568,7 +568,27 @@ impl DatasetDelta {
     /// # }
     /// ```
     pub async fn get_inserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(RowChange::Inserted).await
+        self.scan_rows(RowChange::Inserted, None).await
+    }
+
+    /// Like [`Self::get_inserted_rows`], but read only the requested user columns
+    /// from the end snapshot. An empty slice returns just `_rowid`,
+    /// `_row_created_at_version`, and `_row_last_updated_at_version`.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, previous_version: u64) -> Result<()> {
+    /// let delta = dataset.delta().compared_against_version(previous_version).build()?;
+    /// let rows = delta.get_inserted_rows_with_columns(&["id"]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_inserted_rows_with_columns(
+        &self,
+        columns: &[impl AsRef<str>],
+    ) -> Result<DatasetRecordBatchStream> {
+        let columns = columns.iter().map(AsRef::as_ref).collect();
+        self.scan_rows(RowChange::Inserted, Some(columns)).await
     }
 
     /// Get updated rows between the two versions.
@@ -608,7 +628,7 @@ impl DatasetDelta {
     /// # }
     /// ```
     pub async fn get_updated_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(RowChange::Updated).await
+        self.scan_rows(RowChange::Updated, None).await
     }
 
     /// Get upserted rows between the two versions.
@@ -653,10 +673,14 @@ impl DatasetDelta {
     /// # }
     /// ```
     pub async fn get_upserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(RowChange::Upserted).await
+        self.scan_rows(RowChange::Upserted, None).await
     }
 
-    async fn scan_rows(&self, change: RowChange) -> Result<DatasetRecordBatchStream> {
+    async fn scan_rows(
+        &self,
+        change: RowChange,
+        columns: Option<Vec<&str>>,
+    ) -> Result<DatasetRecordBatchStream> {
         let (begin_version, end_version) = self.resolve_range().await?;
         // Version 0 is the empty snapshot and has no manifest to check out.
         let dataset = if end_version == 0 || end_version == self.base_dataset.version().version {
@@ -731,12 +755,21 @@ impl DatasetDelta {
         if let Some(fragments) = fragments {
             scanner.with_fragments(fragments);
         }
-        scanner.project(&[
-            WILDCARD,
-            ROW_ID,
-            ROW_CREATED_AT_VERSION,
-            ROW_LAST_UPDATED_AT_VERSION,
-        ])?;
+        let mut projection = match columns {
+            Some(columns) => {
+                for column in &columns {
+                    if dataset.schema().field(column).is_none() {
+                        return Err(Error::invalid_input(format!(
+                            "Column '{column}' not found in dataset version {end_version}"
+                        )));
+                    }
+                }
+                columns
+            }
+            None => vec![WILDCARD],
+        };
+        projection.extend([ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION]);
+        scanner.project(&projection)?;
 
         // Fragment pruning is conservative; the row filter determines the exact result.
         scanner.filter(&filter)?;
@@ -1467,6 +1500,20 @@ mod tests {
         };
         assert_eq!(read_files, expected_files);
         assert!(read_files.len() < full_scan_files.len());
+
+        if matches!(change, RowChange::Inserted) {
+            dataset.session().file_metadata_cache().clear().await;
+            let delta = dataset.delta().compared_against_version(1).build().unwrap();
+            let projected = delta
+                .get_inserted_rows_with_columns(&["key"])
+                .await
+                .unwrap();
+            assert_eq!(
+                collect_stream(projected).await,
+                expected.project(&[0, 2, 3, 4]).unwrap()
+            );
+            assert_eq!(take_read_data_files(&dataset), expected_files);
+        }
 
         for column in [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION] {
             let mut unknown_dataset = dataset.clone();
@@ -2641,7 +2688,7 @@ mod tests {
             delta.list_transactions().await.unwrap().len() as u64,
             2 - begin_version
         );
-        let err = delta.scan_rows(change).await.err().unwrap();
+        let err = delta.scan_rows(change, None).await.err().unwrap();
         assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
         let unsupported_version = if begin_version == 0 { 2 } else { begin_version };
         assert!(

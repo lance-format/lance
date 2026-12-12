@@ -32,11 +32,21 @@ impl DatasetDelta {
     }
 
     /// Get inserted rows between begin_version (exclusive) and end_version (inclusive) as a stream reader.
-    fn get_inserted_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (columns=None))]
+    fn get_inserted_rows<'py>(
+        &self,
+        py: Python<'py>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         use arrow::pyarrow::IntoPyArrow;
         use arrow_array::RecordBatchReader;
         let stream = rt()
-            .block_on(None, self.inner.get_inserted_rows())?
+            .block_on(None, async {
+                match columns {
+                    Some(columns) => self.inner.get_inserted_rows_with_columns(&columns).await,
+                    None => self.inner.get_inserted_rows().await,
+                }
+            })?
             .infer_error()?;
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
         reader.into_pyarrow(py)
