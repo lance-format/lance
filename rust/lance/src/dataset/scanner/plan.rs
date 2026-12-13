@@ -1219,8 +1219,10 @@ impl Scanner {
             .map(|query| self.fts_document_granularity(&query.query))
             .transpose()?;
 
-        // Scalar indices are only used when prefiltering
-        let use_scalar_index = self.use_scalar_index && (self.prefilter || self.nearest.is_none());
+        // Scalar indexes may omit rows that were already deleted when they were built.
+        let use_scalar_index = self.use_scalar_index
+            && !self.include_deleted_rows
+            && (self.prefilter || self.nearest.is_none());
         let mut filter_plan = self
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
