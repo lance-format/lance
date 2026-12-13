@@ -7830,6 +7830,7 @@ async fn clone_branch_tree(source: &Dataset, branch: &str) {
                 .unwrap_or_default(),
         )
         .with_object_store(source.table_state.object_store.clone())
+        .with_source_store(source.table_state.object_store.clone())
         .with_commit_handler(source.table_state.commit_handler.clone())
         .with_exact_storage_format(source.manifest.data_storage_format.lance_file_format())
         .execute(Transaction::new(version, clone, None))
