@@ -598,10 +598,9 @@ impl<'a> CommitBuilder<'a> {
             .await
     }
 
-    /// Copy Managed Blob payloads through the bound source of a Dataset deep clone.
-    /// `source` is the snapshot named by the clone transaction and used to copy its files.
+    /// Publish a clone using the opened source snapshot named by the transaction.
     #[doc(hidden)]
-    pub async fn execute_with_managed_blob_source(
+    pub async fn execute_with_clone_source(
         self,
         transaction: Transaction,
         lifecycle: &dyn CommitLifecycleHook,
@@ -626,7 +625,7 @@ impl<'a> CommitBuilder<'a> {
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
         mut publication: Option<&mut ManifestPublication>,
-        managed_blob_source: Option<&Table>,
+        source_snapshot: Option<&Table>,
     ) -> Result<Table> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
@@ -663,7 +662,7 @@ impl<'a> CommitBuilder<'a> {
             transaction,
             lifecycle,
             publication.as_deref_mut(),
-            managed_blob_source,
+            source_snapshot,
         ));
         match timeout {
             Some(t) => match tokio::time::timeout(t, fut).await {
@@ -691,7 +690,7 @@ impl<'a> CommitBuilder<'a> {
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: Option<&mut ManifestPublication>,
-        managed_blob_source: Option<&Table>,
+        source_snapshot: Option<&Table>,
     ) -> Result<Table> {
         ensure_prepared_on_published(&transaction)?;
         let hooks = CommitHooks {
@@ -992,7 +991,7 @@ impl<'a> CommitBuilder<'a> {
                 self.inherited_field_ids,
                 hooks,
                 publication,
-                managed_blob_source,
+                source_snapshot,
             )
             .await?
         };

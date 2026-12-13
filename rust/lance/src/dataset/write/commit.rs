@@ -463,15 +463,14 @@ impl<'a> CommitBuilder<'a> {
         self,
         transaction: Transaction,
         lock: Option<InitialHistoryLock>,
-        managed_blob_source: Option<&Table>,
+        source_snapshot: Option<&Table>,
     ) -> Result<Dataset> {
         if let Some(dataset) = &self.dataset {
             dataset.ensure_published()?;
         }
         let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
-        let table = if let Some(source) = managed_blob_source {
-            Box::pin(inner.execute_with_managed_blob_source(transaction, hook.as_ref(), source))
-                .await?
+        let table = if let Some(source) = source_snapshot {
+            Box::pin(inner.execute_with_clone_source(transaction, hook.as_ref(), source)).await?
         } else {
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?
         };

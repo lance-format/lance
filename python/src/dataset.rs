@@ -3580,7 +3580,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3596,6 +3596,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3624,13 +3625,14 @@ impl Dataset {
             namespace_client_managed_versioning,
             commit_timeout,
             None,
+            base_store_params,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3645,7 +3647,10 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
         append_idempotency_property: Option<String>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Self> {
+        let base_store_params =
+            crate::storage_options::base_store_params_from_options(base_store_params);
         let mut rust_transaction = transaction.extract::<PyLance<Transaction>>()?.0;
         let operation = transaction.getattr("operation")?;
         let input_schema = match &rust_transaction.operation {
@@ -3706,15 +3711,18 @@ impl Dataset {
                 let dataset = match &dest {
                     PyWriteDest::Dataset(dataset) => Some(dataset.ds.clone()),
                     PyWriteDest::Uri(uri) => {
-                        match DatasetBuilder::from_uri(&**uri)
-                            .with_read_params(ReadParams {
+                        let mut builder =
+                            DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
                                 store_options: object_store_params.clone(),
                                 commit_handler: commit_handler.clone(),
                                 ..Default::default()
-                            })
-                            .load()
-                            .await
-                        {
+                            });
+                        if let Some(params) = &base_store_params {
+                            for (path, options) in params {
+                                builder = builder.with_base_store_params(path, options.clone());
+                            }
+                        }
+                        match builder.load().await {
                             Ok(dataset) => Some(Arc::new(dataset)),
                             Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
                             Err(error) => return Err(error),
@@ -3751,7 +3759,8 @@ impl Dataset {
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
-            .with_timeout(commit_timeout);
+            .with_timeout(commit_timeout)
+            .with_base_store_params(base_store_params);
 
         if let Some(property) = append_idempotency_property {
             builder = builder.with_append_idempotency_property(property);
@@ -3801,7 +3810,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transactions, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_timeout = None))]
+    #[pyo3(signature = (dest, transactions, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_timeout = None, base_store_params = None))]
     fn commit_batch(
         dest: PyWriteDest,
         transactions: Vec<PyLance<Transaction>>,
@@ -3811,6 +3820,7 @@ impl Dataset {
         detached: Option<bool>,
         max_retries: Option<u32>,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<(Self, PyLance<Transaction>)> {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
@@ -3836,7 +3846,10 @@ impl Dataset {
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
-            .with_timeout(commit_timeout);
+            .with_timeout(commit_timeout)
+            .with_base_store_params(crate::storage_options::base_store_params_from_options(
+                base_store_params,
+            ));
 
         if let Some(store_params) = object_store_params {
             builder = builder.with_store_params(store_params);

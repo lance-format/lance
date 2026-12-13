@@ -3500,6 +3500,7 @@ impl Dataset {
     /// 'store_params': the object store params to use for the new dataset.
     /// The source cannot be a detached version: it is not part of the dataset's history.
     /// Restore it first to clone or branch from it.
+    /// A stale handle cannot clone a replacement of its own branch.
     ///
     /// The returned handle retains the source's store parameters for shared files.
     /// When reopening a clone across stores, supply the source parameters with
@@ -3510,6 +3511,10 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        let source = self.checkout_version(version).await?;
+        let version_number = source.manifest.version;
+        refs::ensure_clone_source_attached(version_number)?;
+
         let store_params = match store_params {
             Some(params) => params,
             None => {
@@ -3552,43 +3557,42 @@ impl Dataset {
         )
         .await?;
 
-        let (ref_name, version_number) = self.resolve_reference(version.into()).await?;
-        refs::ensure_clone_source_attached(version_number)?;
-        let source_location = self.branch_location().find_branch(ref_name.as_deref())?;
         let clone_op = Operation::Clone {
             is_shallow: true,
-            ref_name,
+            ref_name: source.manifest.branch.clone(),
             ref_version: version_number,
-            ref_path: source_location.uri.clone(),
+            ref_path: source.uri().to_string(),
             branch_name: None,
         };
         let transaction = Transaction::new(version_number, clone_op, None);
+        let source_table = source.table_view().to_table();
 
         let builder = CommitBuilder::new(WriteDestination::Uri(target_path))
             .with_store_params(store_params)
             .with_object_store(target_store)
-            .with_source_store(self.table_state.object_store.clone())
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format());
-        let mut cloned = builder.execute(transaction).await?;
+        let mut cloned = builder
+            .execute_with_initial_history_lock(transaction, None, Some(&source_table))
+            .await?;
         cloned.table_state.base_store_params = Some(Arc::new(
             cloned
                 .manifest
                 .base_paths
                 .values()
                 .map(|base| {
-                    let params = if base.path == source_location.uri {
-                        self.store_params_for_base(None)
+                    let params = if base.path == source.uri() {
+                        source.store_params_for_base(None)
                     } else {
-                        self.store_params_for_base(Some(base))
+                        source.store_params_for_base(Some(base))
                     };
                     (base.path.clone(), params)
                 })
                 .collect(),
         ));
         cloned.table_state.allow_external_blob_outside_bases =
-            self.table_state.allow_external_blob_outside_bases;
+            source.table_state.allow_external_blob_outside_bases;
         Ok(cloned)
     }
 
@@ -3757,10 +3761,6 @@ impl Dataset {
         new_ds.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;
         Ok(new_ds)
-    }
-
-    async fn resolve_reference(&self, reference: refs::Ref) -> Result<(Option<String>, u64)> {
-        self.table_view().resolve_reference(reference).await
     }
 
     /// Collect the destination-relative key, source key and source base ID.

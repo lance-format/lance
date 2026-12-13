@@ -101,7 +101,7 @@ pub(super) async fn commit_new_dataset_with_publication(
     inherited_field_ids: bool,
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
-    managed_blob_source: Option<&Table>,
+    source_snapshot: Option<&Table>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_handler.check_can_commit()?;
     super::transaction::ensure_prepared_on_published(transaction)?;
@@ -134,16 +134,29 @@ pub(super) async fn commit_new_dataset_with_publication(
         ..
     } = &transaction.operation
     {
-        // An implicit source uses its URI's provider and commit handler defaults.
         let registry = session.store_registry();
         let (source_store, source_base_path, source_commit_handler) =
-            if let Some(store) = source_store {
+            if let Some(source) = source_snapshot {
+                if source.state.uri != *ref_path || source.manifest.version != *ref_version {
+                    return Err(Error::invalid_input(format!(
+                        "clone references '{}' version {}, supplied source is '{}' version {}",
+                        ref_path, ref_version, source.state.uri, source.manifest.version
+                    )));
+                }
+                source.view().ensure_branch_exists().await?;
+                (
+                    source.state.object_store.clone(),
+                    source.state.base.clone(),
+                    source.state.commit_handler.clone(),
+                )
+            } else if let Some(store) = source_store {
                 (
                     Arc::new(store.clone()),
                     ObjectStore::extract_path_from_uri(registry, ref_path)?,
                     commit_handler.clone(),
                 )
             } else {
+                // An implicit source uses its URI's provider and commit handler defaults.
                 let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
                     registry,
                     ref_path,
@@ -155,9 +168,13 @@ pub(super) async fn commit_new_dataset_with_publication(
                     Box::pin(commit_handler_from_url_and_store(ref_path, &None, &store)).await?;
                 (store, path, handler)
             };
-        let source_manifest_location = source_commit_handler
-            .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
-            .await?;
+        let source_manifest_location = if let Some(source) = source_snapshot {
+            source.state.manifest_location.clone()
+        } else {
+            source_commit_handler
+                .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
+                .await?
+        };
         let source_manifest = Table::load_manifest(
             &source_store,
             &source_manifest_location,
@@ -182,6 +199,10 @@ pub(super) async fn commit_new_dataset_with_publication(
         } else {
             vec![]
         };
+        if let Some(source) = source_snapshot {
+            // The on-disk index section can share its key with a replacement branch.
+            source.view().ensure_branch_exists().await?;
+        }
         let new_base_id =
             lance_table::format::BasePath::unused_id(source_manifest.base_paths.keys().copied())?;
         let mut updated_indices = Vec::with_capacity(indices.len());
@@ -307,7 +328,7 @@ pub(super) async fn commit_new_dataset_with_publication(
             new_manifest.fragments = Arc::new(new_frags);
 
             if source_manifest.has_managed_blobs() {
-                let source = if let Some(source) = managed_blob_source {
+                let source = if let Some(source) = source_snapshot {
                     source.clone()
                 } else {
                     Table::checkout_manifest(

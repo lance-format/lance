@@ -5610,6 +5610,7 @@ class LanceDataset(pa.dataset.Dataset):
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
                 append_idempotency_property=append_idempotency_property,
+                base_store_params=base_store_params,
             )
         elif isinstance(operation, LanceOperation.BaseOperation):
             if append_idempotency_property is not None:
@@ -5632,6 +5633,7 @@ class LanceDataset(pa.dataset.Dataset):
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
+                base_store_params=base_store_params,
             )
         else:
             raise TypeError(
@@ -5747,6 +5749,7 @@ class LanceDataset(pa.dataset.Dataset):
             detached=detached,
             max_retries=max_retries,
             commit_timeout=commit_timeout,
+            base_store_params=base_store_params,
         )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds

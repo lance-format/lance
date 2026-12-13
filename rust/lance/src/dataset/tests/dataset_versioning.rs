@@ -2591,6 +2591,18 @@ async fn test_deleted_branch_rejects_stale_writes(
     assert!(error.to_string().contains("branch exp"), "{error}");
     assert_eq!(root.count_rows(None).await.unwrap(), 4);
     if recreate {
+        let clone_target = TempStrDir::default();
+        let error = stale
+            .shallow_clone(&clone_target, stale.version_id(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+        assert_contains!(error.to_string(), "branch exp was deleted and recreated");
+        assert!(matches!(
+            Dataset::open(&clone_target).await,
+            Err(Error::NotFound { .. } | Error::DatasetNotFound { .. })
+        ));
+
         let mut current = root.checkout_branch("exp").await.unwrap();
         assert_eq!(current.version().version, 1);
         assert_eq!(current.count_rows(None).await.unwrap(), 4);

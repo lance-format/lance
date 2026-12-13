@@ -18,6 +18,51 @@ from lance import DatasetBasePath
 from lance.fragment import write_fragments
 
 
+@pytest.mark.parametrize("commit_kind", ["operation", "transaction", "batch"])
+def test_commit_uri_preserves_independent_base_params(commit_kind):
+    name = uuid.uuid4().hex
+    uri = f"shared-memory://commit-{name}/table"
+    base_uri = f"shared-memory://base-{name}/data"
+    base_store_params = {base_uri: {}}
+    initial = pa.table({"id": [0], "value": [10]})
+    dataset = lance.write_dataset(
+        initial,
+        uri,
+        initial_bases=[DatasetBasePath(base_uri, name="archive")],
+        target_bases=["archive"],
+        base_store_params=base_store_params,
+    )
+
+    if commit_kind == "operation":
+        # Arrow schemas open the URI early to resolve field IDs for the operation.
+        result = lance.LanceDataset.commit(
+            uri,
+            lance.LanceOperation.Project(initial.schema.remove(1)),
+            read_version=dataset.version,
+            base_store_params=base_store_params,
+        )
+        expected = {"id": [0]}
+    else:
+        fragments = write_fragments(
+            pa.table({"id": [1], "value": [11]}), dataset, mode="append"
+        )
+        transaction = lance.Transaction(
+            dataset.version, lance.LanceOperation.Append(fragments)
+        )
+        if commit_kind == "batch":
+            result = lance.LanceDataset.commit_batch(
+                uri, [transaction], base_store_params=base_store_params
+            )["dataset"]
+        else:
+            result = lance.LanceDataset.commit(
+                uri, transaction, base_store_params=base_store_params
+            )
+        expected = {"id": [0, 1], "value": [10, 11]}
+
+    assert result.version == dataset.version + 1
+    assert result.to_table().sort_by("id").to_pydict() == expected
+
+
 class TestMultiBase:
     """Test multi-base dataset functionality with local file system."""
 

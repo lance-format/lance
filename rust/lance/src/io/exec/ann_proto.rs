@@ -228,6 +228,24 @@ pub fn query_from_proto(proto: pb::VectorQueryProto) -> Result<Query> {
     Ok(query)
 }
 
+async fn resolve_ann_dataset(
+    dataset: Option<Arc<Dataset>>,
+    table: Option<&pb::TableIdentifier>,
+) -> Result<Arc<Dataset>> {
+    if let (Some(dataset), Some(table)) = (&dataset, table)
+        && (dataset.uri() != table.uri || dataset.version_id() != table.version)
+    {
+        return Err(Error::invalid_input(format!(
+            "ANN plan requires dataset '{}' version {}, supplied '{}' version {}",
+            table.uri,
+            table.version,
+            dataset.uri(),
+            dataset.version_id()
+        )));
+    }
+    resolve_dataset(dataset, table).await
+}
+
 // =============================================================================
 // ANNIvfPartitionExec <-> Proto
 // =============================================================================
@@ -247,11 +265,13 @@ pub async fn ann_ivf_partition_exec_to_proto(
 }
 
 /// Reconstruct an [`ANNIvfPartitionExec`] from proto.
+///
+/// A supplied dataset must match the encoded URI and version.
 pub async fn ann_ivf_partition_exec_from_proto(
     proto: pb::AnnIvfPartitionExecProto,
     dataset: Option<Arc<Dataset>>,
 ) -> Result<ANNIvfPartitionExec> {
-    let dataset = resolve_dataset(dataset, proto.table.as_ref()).await?;
+    let dataset = resolve_ann_dataset(dataset, proto.table.as_ref()).await?;
 
     let query_proto = proto.query.ok_or_else(|| {
         Error::invalid_input_source("Missing VectorQueryProto in ANNIvfPartitionExecProto".into())
@@ -325,14 +345,15 @@ pub async fn ann_ivf_sub_index_exec_to_proto(
 ///
 /// The caller (codec) is responsible for providing deserialized child inputs.
 /// The `prefilter_type` field from the proto determines which `PreFilterSource`
-/// variant wraps the optional second child input.
+/// variant wraps the optional second child input. A supplied dataset must match
+/// the encoded URI and version.
 pub async fn ann_ivf_sub_index_exec_from_proto(
     proto: pb::AnnIvfSubIndexExecProto,
     dataset: Option<Arc<Dataset>>,
     input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     prefilter_input: Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
 ) -> Result<ANNIvfSubIndexExec> {
-    let dataset = resolve_dataset(dataset, proto.table.as_ref()).await?;
+    let dataset = resolve_ann_dataset(dataset, proto.table.as_ref()).await?;
 
     let query_proto = proto.query.ok_or_else(|| {
         Error::invalid_input_source("Missing VectorQueryProto in ANNIvfSubIndexExecProto".into())
@@ -653,6 +674,16 @@ mod tests {
         let proto = ann_ivf_partition_exec_to_proto(&exec).await.unwrap();
         assert_eq!(proto.index_uuids.len(), indices.len());
 
+        let mut other_table = proto.clone();
+        other_table.table.as_mut().unwrap().uri.push_str("-other");
+        let Err(error) =
+            ann_ivf_partition_exec_from_proto(other_table, Some(dataset.clone())).await
+        else {
+            panic!("decoding must reject a dataset from another URI");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("ANN plan requires dataset"));
+
         let back = ann_ivf_partition_exec_from_proto(proto, Some(dataset.clone()))
             .await
             .unwrap();
@@ -716,7 +747,21 @@ mod tests {
         let proto = ann_ivf_sub_index_exec_to_proto(&exec).await.unwrap();
         assert_eq!(proto.indices.len(), indices.len());
 
-        // Decode
+        let mut newer = dataset.as_ref().clone();
+        newer.delete("id = 0").await.unwrap();
+        let Err(error) = ann_ivf_sub_index_exec_from_proto(
+            proto.clone(),
+            Some(Arc::new(newer)),
+            input.clone(),
+            None,
+        )
+        .await
+        else {
+            panic!("decoding must reject a newer snapshot of the same dataset");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("ANN plan requires dataset"));
+
         let back = ann_ivf_sub_index_exec_from_proto(proto, Some(dataset.clone()), input, None)
             .await
             .unwrap();
