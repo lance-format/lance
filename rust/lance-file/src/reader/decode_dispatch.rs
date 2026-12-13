@@ -42,6 +42,7 @@ impl FileReader {
         v20_codec_pool_budget: Option<u64>,
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
         debug!(
+            target: "lance_file::reader",
             "Reading range {:?} with batch_size {} from file with {} rows and {} columns into schema with {} columns",
             range,
             batch_size,
@@ -88,6 +89,7 @@ impl FileReader {
         v20_codec_pool_budget: Option<u64>,
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
         debug!(
+            target: "lance_file::reader",
             "Taking {} rows with span {:?}, batch_size {} and columns {:?}",
             indices.len(),
             indices
@@ -137,6 +139,7 @@ impl FileReader {
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
         debug!(
+            target: "lance_file::reader",
             "Taking {} ranges ({} rows) with span {:?}, batch_size {} and columns {:?}",
             ranges.len(),
             num_rows,
