@@ -334,9 +334,18 @@ impl V20PageController for DeferredBinaryPageState {
                     let active_cols = admission.active_column_count().max(1) as u64;
                     // Each row in `DeferredBinaryOffsetsWindow` holds ~24 B (8 B normalized
                     // offset + 16 B physical range) plus ~8 B transient raw index during
-                    // decode (~32 B/row). Dividing `batch_budget` across `active_cols` bounds
-                    // aggregate offset metadata across all projected columns to `<= batch_budget`.
-                    let rows = (cfg.batch_budget / (32 * active_cols)).clamp(256, 32_768);
+                    // decode (~32 B/row). Use a bounded metadata budget (at least 256 KiB
+                    // total across all active columns when memory permits) so tiny
+                    // `batch_size_bytes` hints don't fragment remote offset reads into
+                    // dozens of tiny sequential GETs, while bounding aggregate metadata.
+                    let meta_budget = if cfg.pool_budget < u64::MAX {
+                        cfg.batch_budget
+                            .max(256 * 1024)
+                            .min(cfg.pool_budget / 16)
+                    } else {
+                        cfg.batch_budget.max(256 * 1024)
+                    };
+                    let rows = (meta_budget / (32 * active_cols)).clamp(256, 32_768);
                     (rows, cfg.pool_budget)
                 } else {
                     (32_768, u64::MAX)

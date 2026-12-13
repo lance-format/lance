@@ -4523,13 +4523,13 @@ mod tests {
     #[tokio::test]
     async fn test_v20_list_sliding_window_preserves_same_physical_lz4_page_reuse() {
         // Exact Gate 2 Step 2A Round-8 Finding 1 regression:
-        // `List<LargeBinary>` containing 8,192 single-item rows of 1 KiB inside ONE single
-        // 8 MiB uncompressed LZ4 child page, scanned with `batch_size_bytes = 4096`.
-        // Parent list offset windows hold 256 rows -> 32 sliding child windows across the
+        // `List<LargeBinary>` containing 49,152 single-item rows of 168 B inside ONE single
+        // ~8 MiB uncompressed LZ4 child page, scanned with `batch_size_bytes = 4096`.
+        // Parent list offset windows hold 8,192 rows -> 6 sliding child windows across the
         // SAME physical LZ4 page. `clear_except` MUST keep that physical page's LZ4 cache
-        // warm across all 32 windows (`full_lz4_reads == 1`, NOT 32!), and release it at EOF.
-        let num_rows = 8_192usize;
-        let val_len = 1024usize;
+        // warm across all 6 windows (`full_lz4_reads == 1`, NOT 6!), and release it at EOF.
+        let num_rows = 49_152usize;
+        let val_len = 168usize;
         let vals: Vec<Vec<u8>> = (0..num_rows)
             .map(|r| {
                 let mut v = vec![((r % 251) as u8).wrapping_add(1); val_len];

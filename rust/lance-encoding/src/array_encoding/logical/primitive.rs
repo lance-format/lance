@@ -263,8 +263,14 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                     const EAGER_FIXED_PAGE_THRESHOLD_BYTES: u64 = 64 * 1024;
                     let fixed_bpr = fixed_width_bytes_per_row(&self.scheduler.data_type);
                     if let Some(bpr) = fixed_bpr {
-                        let defer_threshold =
-                            EAGER_FIXED_PAGE_THRESHOLD_BYTES.min(admission.config().batch_budget);
+                        let cfg = admission.config();
+                        let active_cols = admission.active_column_count().max(1) as u64;
+                        let defer_threshold = if cfg.pool_budget < u64::MAX {
+                            EAGER_FIXED_PAGE_THRESHOLD_BYTES
+                                .min(cfg.pool_budget / (32 * active_cols))
+                        } else {
+                            EAGER_FIXED_PAGE_THRESHOLD_BYTES
+                        };
                         if bpr.saturating_mul(num_rows_in_next) > defer_threshold {
                             let state = Arc::new(DeferredFixedWidthPageState {
                                 num_rows: num_rows_in_next,
@@ -710,7 +716,25 @@ impl V20PageController for DeferredFixedWidthPageState {
                     return Ok(());
                 }
             }
-            let sub_ranges = slice_row_ranges(&self.ranges_in_page, rows_to_skip, num_rows);
+            let fetch_rows = if let Some(adm) = self.admission.upgrade()
+                && self.bytes_per_row > 0
+                && self.bytes_per_row <= 256
+            {
+                let cfg = adm.config();
+                let active_cols = adm.active_column_count().max(1) as u64;
+                let readahead_bytes = if cfg.pool_budget < u64::MAX {
+                    (cfg.pool_budget / (32 * active_cols)).min(256 * 1024)
+                } else {
+                    cfg.batch_budget.clamp(64 * 1024, 256 * 1024)
+                };
+                (readahead_bytes / self.bytes_per_row)
+                    .max(num_rows)
+                    .min(self.num_rows.saturating_sub(rows_to_skip))
+            } else {
+                num_rows
+            };
+            let fetch_end = rows_to_skip + fetch_rows;
+            let sub_ranges = slice_row_ranges(&self.ranges_in_page, rows_to_skip, fetch_rows);
             let decoder = self
                 .scheduler
                 .schedule_ranges(&sub_ranges, &self.payload_io, self.top_level_row)
@@ -719,18 +743,18 @@ impl V20PageController for DeferredFixedWidthPageState {
                 .admission
                 .upgrade()
                 .is_some_and(|a| a.is_child_window());
-            if !is_child_window && end_row >= self.num_rows {
+            if !is_child_window && fetch_end >= self.num_rows {
                 self.release_page_caches();
             }
-            let bytes = num_rows.saturating_mul(self.bytes_per_row);
+            let bytes = fetch_rows.saturating_mul(self.bytes_per_row);
             let guard = LivePayloadGuard::new(&self.admission, bytes);
             self.chunks.lock().unwrap().insert(
                 rows_to_skip,
                 LoadedFixedChunk {
                     start_row: rows_to_skip,
-                    end_row,
+                    end_row: fetch_end,
                     decoder: Arc::from(decoder),
-                    remaining_rows: num_rows,
+                    remaining_rows: fetch_rows,
                     _guard: guard,
                 },
             );

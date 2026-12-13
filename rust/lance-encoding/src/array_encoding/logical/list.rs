@@ -537,10 +537,18 @@ impl V20PageController for DeferredListPageState {
                             let active_cols = admission.active_column_count().max(1) as u64;
                             // Each row in `DeferredListOffsetsWindow` retains ~24 B (8 B
                             // normalized offset + 16 B physical item range) plus ~8 B
-                            // transient raw offset (~32 B/row). Dividing `batch_budget`
-                            // across `active_cols` bounds aggregate parent list offset
-                            // metadata across all projected columns to `<= batch_budget`.
-                            let rows = (cfg.batch_budget / (32 * active_cols)).clamp(256, 32_768);
+                            // transient raw offset (~32 B/row). Use a bounded metadata budget
+                            // (at least 256 KiB total across all active columns when memory
+                            // permits) so tiny `batch_size_bytes` hints don't fragment remote
+                            // offset reads into dozens of tiny sequential GETs.
+                            let meta_budget = if cfg.pool_budget < u64::MAX {
+                                cfg.batch_budget
+                                    .max(256 * 1024)
+                                    .min(cfg.pool_budget / 16)
+                            } else {
+                                cfg.batch_budget.max(256 * 1024)
+                            };
+                            let rows = (meta_budget / (32 * active_cols)).clamp(256, 32_768);
                             (rows, cfg.pool_budget)
                         } else {
                             (32_768, u64::MAX)
@@ -754,10 +762,18 @@ impl V20PageController for DeferredListPageState {
                     // when items are themselves nested lists since each inner list can fan out.
                     let is_nested_list =
                         matches!(self.items_type, DataType::List(_) | DataType::LargeList(_));
-                    let max_window_items = if is_nested_list {
-                        (parent_cfg.batch_budget / (24 * 64 * active_cols)).clamp(16, 1024)
+                    let meta_budget = if parent_cfg.pool_budget < u64::MAX {
+                        parent_cfg
+                            .batch_budget
+                            .max(256 * 1024)
+                            .min(parent_cfg.pool_budget / 16)
                     } else {
-                        (parent_cfg.batch_budget / (24 * 8 * active_cols)).clamp(1024, 65_536)
+                        parent_cfg.batch_budget.max(256 * 1024)
+                    };
+                    let max_window_items = if is_nested_list {
+                        (meta_budget / (24 * 64 * active_cols)).clamp(16, 1024)
+                    } else {
+                        (meta_budget / (24 * active_cols)).clamp(1024, 32_768)
                     };
                     let parent_start = rows_to_skip;
                     let rel_parent_start = (parent_start - offsets.start_row) as usize;
