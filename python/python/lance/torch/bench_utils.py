@@ -13,7 +13,7 @@ from lance.dependencies import numpy as np
 from .. import LanceDataset
 from . import _to_device, preferred_device
 from .data import LanceDataset as PytorchLanceDataset
-from .data import _to_tensor
+from .data import _from_numpy, _to_tensor
 from .distance import pairwise_cosine, pairwise_l2
 
 __all__ = ["ground_truth"]
@@ -82,7 +82,7 @@ def ground_truth(
     device = preferred_device(device=device)
 
     if _check_for_numpy(query) and isinstance(query, np.ndarray):
-        query = torch.from_numpy(query)
+        query = _from_numpy(query)
     query = _to_device(query, device)
     metric_type = metric_type.lower()
     if metric_type not in ("l2", "cosine"):
