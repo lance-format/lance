@@ -12,16 +12,153 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::{
-    History, Snapshot, fresh_fragments_in_history, has_overlay_newer_than,
-    read_staged_coverage_record, same_physical_segment, validate_staged_coverage_record,
+    Freshness, History, Snapshot, StagedCoverageRecord, fragments_with_freshness, fresh_fragments,
+    fresh_fragments_in_history, has_overlay_newer_than, read_staged_coverage_record,
+    same_physical_segment, validate_staged_coverage_record,
 };
 use crate::index::frag_reuse_remapping::{
     inverted_supports_batch_remapping, vector_supports_batch_remapping,
 };
 use crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse;
 use crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
-use crate::index::segment::index_is_usable;
+use crate::index::segment::{
+    index_is_usable, segment_has_btree_details, segment_has_zonemap_details,
+};
 use crate::{Dataset, Error, Result};
+
+pub(super) async fn fresh_fragments_with_build_receipts(
+    dataset: &Dataset,
+    reuse: &CompactFragReuseIndex,
+    segments: &[IndexMetadata],
+) -> Result<RoaringBitmap> {
+    if !dataset.manifest.uses_stable_row_ids() {
+        return fresh_fragments(dataset, reuse, segments).await;
+    }
+    let mut history = History::new(dataset).await?;
+    let mut sources = Vec::with_capacity(segments.len());
+    let mut unverified = RoaringBitmap::new();
+    for segment in segments.iter().cloned() {
+        let build =
+            if uses_build_receipt(&segment) && segment.dataset_version < dataset.version_id() {
+                validate_build(
+                    dataset,
+                    &segment,
+                    read_staged_coverage_record(dataset, &segment).await?,
+                )
+                .await?
+            } else {
+                None
+            };
+        add_build_sources(&mut history, segment, build, &mut sources, &mut unverified);
+    }
+    fragments_with_freshness(
+        &mut history,
+        reuse,
+        &sources,
+        unverified,
+        Freshness::Verified,
+    )
+    .await
+}
+
+pub(super) struct ValidatedBuild {
+    snapshot: Arc<Snapshot<Dataset>>,
+    pub(super) physical: RoaringBitmap,
+}
+
+pub(super) fn uses_build_receipt(segment: &IndexMetadata) -> bool {
+    segment_has_btree_details(segment) || segment_has_zonemap_details(segment)
+}
+
+pub(super) async fn validate_build(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    receipt: Option<(StagedCoverageRecord, Option<Arc<Dataset>>)>,
+) -> Result<Option<ValidatedBuild>> {
+    let Some((record, snapshot)) = receipt else {
+        return Ok(None);
+    };
+    if record.snapshot_version < segment.dataset_version {
+        return Ok(None);
+    }
+    let Some(built) =
+        validate_staged_coverage_record(dataset, segment, &record, snapshot, None).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ValidatedBuild {
+        snapshot: Arc::new(Snapshot::new(built)),
+        physical: record.fragments.into_iter().collect(),
+    }))
+}
+
+impl ValidatedBuild {
+    fn fresh_at_build(&self, segment: &IndexMetadata, physical: &RoaringBitmap) -> RoaringBitmap {
+        let fields: Vec<_> = segment
+            .fields
+            .iter()
+            .chain(&segment.covering_fields)
+            .copied()
+            .collect();
+        // A merge can copy entries behind an overlay that was masked at
+        // query time. Compact can fold that overlay into the base data.
+        physical
+            .iter()
+            .filter(|id| {
+                self.snapshot.fragment(*id).is_some_and(|fragment| {
+                    !has_overlay_newer_than(
+                        fragment,
+                        segment.dataset_version,
+                        &fields,
+                        &self.snapshot.manifest().schema,
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+/// Anchor only the physical coverage named by the receipt. Replay unproven
+/// contributions alongside verified ones so a shared destination stays stale.
+pub(super) fn add_build_sources(
+    history: &mut History<'_, Dataset>,
+    mut segment: IndexMetadata,
+    build: Option<ValidatedBuild>,
+    sources: &mut Vec<IndexMetadata>,
+    unverified: &mut RoaringBitmap,
+) {
+    let (Some(build), Some(coverage)) = (build, segment.fragment_bitmap.as_ref()) else {
+        sources.push(segment);
+        return;
+    };
+    let physical = coverage & &build.physical;
+    let anchored = build.fresh_at_build(&segment, &physical);
+    *unverified |= &physical - &anchored;
+    let legacy = coverage - &physical;
+    if !legacy.is_empty() {
+        let mut legacy_source = segment.clone();
+        legacy_source.fragment_bitmap = Some(legacy);
+        sources.push(legacy_source);
+    }
+    let version = build.snapshot.manifest().version;
+    history.snapshots.insert(version, build.snapshot);
+    segment.dataset_version = version;
+    segment.fragment_bitmap = Some(anchored);
+    sources.push(segment);
+}
+
+pub(super) fn destinations_since(
+    reuse: &CompactFragReuseIndex,
+    version: u64,
+) -> impl Iterator<Item = u32> + '_ {
+    reuse
+        .details
+        .versions
+        .iter()
+        .filter(move |entry| entry.dataset_version >= version)
+        .flat_map(|entry| &entry.groups)
+        .flat_map(|group| group.new_frags.iter().map(|fragment| fragment.id as u32))
+}
 
 /// Keep pre-compaction fragment IDs for finalized staged files that can still
 /// serve their translated rows. The live bitmap used to plan publication is
@@ -47,44 +184,17 @@ pub(in crate::index) async fn restore_staged_v0_sources(
             // source IDs. Do not extend those using a separate proof.
             continue;
         }
-        let Some((record, snapshot)) = read_staged_coverage_record(dataset, segment).await? else {
-            continue;
-        };
-        let Some(built) =
-            validate_staged_coverage_record(dataset, segment, &record, snapshot, None).await?
+        let Some(build) = validate_build(
+            dataset,
+            segment,
+            read_staged_coverage_record(dataset, segment).await?,
+        )
+        .await?
         else {
             continue;
         };
-        let build_version = built.version_id();
-        if build_version < segment.dataset_version {
-            continue;
-        }
-        let built = Arc::new(Snapshot::new(built));
-        let fields: Vec<_> = segment
-            .fields
-            .iter()
-            .chain(&segment.covering_fields)
-            .copied()
-            .collect();
-        // A merge can copy entries that query-time masking kept behind a newer
-        // overlay. Its receipt identifies the files but does not show that
-        // they incorporated that overlay. A rewrite can fold the overlay into
-        // base data and remove the mask, so leave those source groups to scan.
-        let sources: RoaringBitmap = record
-            .fragments
-            .into_iter()
-            .filter(|id| {
-                retired.contains(*id)
-                    && built.fragment(*id).is_some_and(|fragment| {
-                        !has_overlay_newer_than(
-                            fragment,
-                            segment.dataset_version,
-                            &fields,
-                            &built.manifest().schema,
-                        )
-                    })
-            })
-            .collect();
+        let build_version = build.snapshot.manifest().version;
+        let sources = build.fresh_at_build(segment, &(retired & &build.physical));
         if sources.is_empty() {
             continue;
         }
@@ -98,7 +208,7 @@ pub(in crate::index) async fn restore_staged_v0_sources(
             Some(history) => history,
             slot => slot.insert(History::new(dataset).await?),
         };
-        history.snapshots.insert(build_version, built);
+        history.snapshots.insert(build_version, build.snapshot);
         let fresh = fresh_fragments_in_history(history, reuse, &[proof]).await?;
         let sources = sources_with_fresh_destinations(
             &reuse.details.versions,
@@ -138,12 +248,7 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
         return Ok(None);
     };
     let versions = &reuse.details.versions;
-    let mut projected: RoaringBitmap = versions
-        .iter()
-        .filter(|version| version.dataset_version >= source.dataset_version)
-        .flat_map(|version| &version.groups)
-        .flat_map(|group| group.new_frags.iter().map(|fragment| fragment.id as u32))
-        .collect();
+    let mut projected: RoaringBitmap = destinations_since(reuse, source.dataset_version).collect();
     if claimed.is_disjoint(&projected) {
         return Ok(None);
     }
@@ -172,6 +277,19 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
             .is_some()
     {
         projected -= record.fragments.into_iter().collect::<RoaringBitmap>();
+    }
+    if let Some(physical) = physical
+        && source.local_fragment_aliases.is_empty()
+        && segment_has_zonemap_details(source)
+    {
+        // A legacy registered bitmap can contain projection bits. Only
+        // direct file verification can recover them without a receipt.
+        let ambiguous = claimed & &projected & physical & dataset.fragment_bitmap().as_ref();
+        if !ambiguous.is_empty() {
+            projected -=
+                crate::index::scalar::zonemap::verify_staged_coverage(dataset, source, &ambiguous)
+                    .await?;
+        }
     }
     if claimed.is_disjoint(&projected) {
         return Ok(None);

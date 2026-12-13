@@ -162,14 +162,16 @@ pub(super) async fn remap_merged_segment_coverage(
         return Ok(None);
     };
 
+    let fresh =
+        staged_v0::fresh_fragments_with_build_receipts(dataset, &frag_reuse_index, segments)
+            .await?;
     let merged_coverage = carry_coverage(
         dataset,
         index_name,
         &frag_reuse_index,
-        segments,
         &staged_coverage,
-    )
-    .await?;
+        &fresh,
+    )?;
 
     // Fragments the remap added: compaction created them after the segments were built.
     let introduced = &merged_coverage - &staged_coverage;
@@ -199,14 +201,13 @@ pub(super) async fn remap_merged_segment_coverage(
 /// `staged_coverage` moved through `frag_reuse_index` onto `dataset`'s
 /// fragments. Coverage is kept, through compactions or not, only on fragments
 /// whose indexed data is shown unchanged since the segments were built.
-async fn carry_coverage<T: TableVersion>(
+fn carry_coverage<T: TableVersion>(
     dataset: &T,
     index_name: &str,
     frag_reuse_index: &CompactFragReuseIndex,
-    segments: &[IndexMetadata],
     staged_coverage: &RoaringBitmap,
+    fresh: &RoaringBitmap,
 ) -> Result<RoaringBitmap> {
-    let fresh = fresh_fragments(dataset, frag_reuse_index, segments).await?;
     let live = dataset
         .manifest()
         .fragments
@@ -234,7 +235,7 @@ async fn carry_coverage<T: TableVersion>(
 
     merged_coverage &= &live;
 
-    let unverified = &merged_coverage - &fresh;
+    let unverified = &merged_coverage - fresh;
     if !unverified.is_empty() {
         merged_coverage -= &unverified;
         tracing::warn!(
@@ -1053,9 +1054,35 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
     }
     let live = &claimed & dataset.fragment_bitmap().as_ref();
     let retired_sources = &claimed - &live;
+    let build = if !retired_sources.is_empty() && staged_v0::uses_build_receipt(segment) {
+        staged_v0::validate_build(dataset, segment, record.clone()).await?
+    } else {
+        None
+    };
+    if segment_has_btree_details(segment)
+        && !retired_sources.is_empty()
+        && !build
+            .as_ref()
+            .is_some_and(|build| retired_sources.is_subset(&build.physical))
+        && (published_v0.is_some()
+            || dataset
+                .open_frag_reuse_index(&NoOpMetricsCollector)
+                .await?
+                .is_some())
+    {
+        // The oldest input's version can match the restored data even when
+        // the files contain values from an intervening write.
+        return Err(Error::invalid_input(format!(
+            "Cannot use index segment {}: retired source coverage {retired_sources:?} has no verified build snapshot. Rebuild it from version {version}",
+            segment.uuid
+        )));
+    }
     if segment_has_zonemap_details(segment) {
-        verify_srid_fri_zonemap_source(dataset, segment, live, retired_sources.clone(), record)
-            .await?;
+        let unproven = build.as_ref().map_or_else(
+            || retired_sources.clone(),
+            |build| &retired_sources - &build.physical,
+        );
+        verify_srid_fri_zonemap_source(dataset, segment, live, unproven, record).await?;
     }
     if let Some(entry) = published_v0
         && !retired_sources.is_empty()
@@ -1070,9 +1097,17 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
         let mut source = segment.clone();
         source.fragment_bitmap = Some(retired_sources);
         let mut history = History::new(dataset).await?;
-        let stale =
-            fragments_with_freshness(&mut history, &reuse, &[source], Freshness::Unverified)
-                .await?;
+        let mut builds = Vec::with_capacity(2);
+        let mut unverified = RoaringBitmap::new();
+        staged_v0::add_build_sources(&mut history, source, build, &mut builds, &mut unverified);
+        let stale = fragments_with_freshness(
+            &mut history,
+            &reuse,
+            &builds,
+            unverified,
+            Freshness::Unverified,
+        )
+        .await?;
         let unverified = projected & stale;
         if !unverified.is_empty() {
             return Err(Error::invalid_input(format!(
@@ -1093,37 +1128,23 @@ async fn verify_srid_fri_zonemap_source(
     record: Option<(StagedCoverageRecord, Option<Arc<Dataset>>)>,
 ) -> Result<()> {
     let version = dataset.version_id();
-    if let Some(record) = record {
+    if !live.is_empty()
+        && let Some(record) = record
+    {
         let indexed =
             indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
-        if !retired.is_empty() && record.0.snapshot_version == segment.dataset_version {
-            // This proves the physical source. FRI separately checks whether
-            // the source can still be translated to the current snapshot.
-            retired -= check_staged_coverage_record(
-                dataset,
-                segment,
-                &retired,
-                &indexed,
-                record.clone(),
-                None,
-                CoverageComparison::Rebased,
-            )
-            .await?;
-        }
-        if !live.is_empty() {
-            live -= check_staged_coverage_record(
-                dataset,
-                segment,
-                &live,
-                &indexed,
-                record,
-                None,
-                CoverageComparison::Endpoints {
-                    overlay_watermark: None,
-                },
-            )
-            .await?;
-        }
+        live -= check_staged_coverage_record(
+            dataset,
+            segment,
+            &live,
+            &indexed,
+            record,
+            None,
+            CoverageComparison::Endpoints {
+                overlay_watermark: None,
+            },
+        )
+        .await?;
     }
     if !live.is_empty() {
         live -= super::scalar::zonemap::verify_staged_coverage(dataset, segment, &live).await?;
@@ -1627,7 +1648,6 @@ pub(super) async fn record_built_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
-    let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
     let snapshot_etag = dataset.manifest_location().e_tag.clone();
     if segment.base_id.is_some() {
         return Ok(());
@@ -1639,6 +1659,21 @@ pub(super) async fn record_built_coverage(
     if covered.is_empty() {
         return Ok(());
     }
+    // A later merge needs to distinguish these physical zones from a
+    // projection through v0 after optimize's task-local evidence is gone.
+    let scoped = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
+    let needs_persisted_proof = if scoped
+        && dataset.manifest.uses_stable_row_ids()
+        && segment_has_zonemap_details(segment)
+        && segment.dataset_version < dataset.version_id()
+        && let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+    {
+        staged_v0::destinations_since(&reuse, segment.dataset_version)
+            .any(|fragment| covered.contains(fragment))
+    } else {
+        false
+    };
+    let local_only = scoped && !needs_persisted_proof;
     let store = dataset.object_store_for_index(segment).await?;
     let directory = dataset
         .indice_files_dir(segment)?
@@ -1653,7 +1688,7 @@ pub(super) async fn record_built_coverage(
         return Ok(());
     }
     let fragments = covered.into_iter().collect::<Vec<_>>();
-    let snapshot_digest = if is_local {
+    let snapshot_digest = if local_only {
         None
     } else {
         staged_snapshot_digest(dataset, &fragments)?
@@ -1671,7 +1706,15 @@ pub(super) async fn record_built_coverage(
         files,
         fragments,
     };
-    if is_local {
+    if !local_only {
+        let payload = serde_json::to_vec(&record).map_err(|error| {
+            Error::internal(format!("Could not encode staged index coverage: {error}"))
+        })?;
+        store
+            .put(&directory.join(STAGED_COVERAGE_FILE), &payload)
+            .await?;
+    }
+    if scoped {
         LOCAL_OPTIMIZE_COVERAGE.with(|records| {
             records.borrow_mut().insert(
                 record.uuid,
@@ -1681,14 +1724,7 @@ pub(super) async fn record_built_coverage(
                 },
             );
         });
-        return Ok(());
     }
-    let payload = serde_json::to_vec(&record).map_err(|error| {
-        Error::internal(format!("Could not encode staged index coverage: {error}"))
-    })?;
-    store
-        .put(&directory.join(STAGED_COVERAGE_FILE), &payload)
-        .await?;
     Ok(())
 }
 
@@ -1960,7 +1996,12 @@ async fn find_registered_v0_sources(
         if destinations.is_empty() || !destinations.is_subset(unverified) {
             continue;
         }
-        let fresh = fresh_fragments(dataset, reuse, std::slice::from_ref(original)).await?;
+        let fresh = staged_v0::fresh_fragments_with_build_receipts(
+            dataset,
+            reuse,
+            std::slice::from_ref(original),
+        )
+        .await?;
         if destinations.is_subset(&fresh) {
             return Ok(Some((sources, destinations)));
         }
@@ -2219,7 +2260,14 @@ async fn fresh_fragments_in_history<T: TableVersion>(
     frag_reuse_index: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
-    fragments_with_freshness(history, frag_reuse_index, segments, Freshness::Verified).await
+    fragments_with_freshness(
+        history,
+        frag_reuse_index,
+        segments,
+        RoaringBitmap::new(),
+        Freshness::Verified,
+    )
+    .await
 }
 
 #[derive(PartialEq, Eq)]
@@ -2234,6 +2282,7 @@ async fn fragments_with_freshness<T: TableVersion>(
     history: &mut History<'_, T>,
     frag_reuse_index: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
+    unverified_sources: RoaringBitmap,
     required: Freshness,
 ) -> Result<RoaringBitmap> {
     let pinned_snapshots: HashSet<u64> = history.snapshots.keys().copied().collect();
@@ -2290,6 +2339,10 @@ async fn fragments_with_freshness<T: TableVersion>(
     // prevents it from being shown fresh.
     let (mut following, mut auxiliary_sources) =
         build_provenance(history, frag_reuse_index, &row_id_moves, segments).await?;
+    for source in unverified_sources {
+        auxiliary_sources.remove(&source);
+        following.entry(source).or_default().push(None);
+    }
     let mut version_refs: HashMap<u64, usize> = HashMap::new();
     for version in following.values().flatten().flatten() {
         *version_refs.entry(*version).or_insert(0) += 1;

@@ -1077,14 +1077,16 @@ async fn carry_under_workload(seed: u64) -> u64 {
         history: Arc::new(table.history),
         version,
     };
+    let fresh = fresh_fragments(&latest, &frag_reuse_index, &segments)
+        .await
+        .unwrap();
     let carried = carry_coverage(
         &latest,
         "val_idx",
         &frag_reuse_index,
-        &segments,
         &staged_coverage,
+        &fresh,
     )
-    .await
     .unwrap();
 
     for fragment in fragments
