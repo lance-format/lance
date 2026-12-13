@@ -104,6 +104,15 @@ struct PageLayout {
     num_items: Option<usize>,
 }
 
+// Every page except the root has one entry in its parent.
+fn packed_pages(items: usize, rows: usize) -> u64 {
+    if items == 0 {
+        0
+    } else {
+        (rows - items) as u64 + 1
+    }
+}
+
 fn packed_rows(mut items: usize, page_size: usize) -> Option<usize> {
     if page_size == 0 || (page_size == 1 && items > 1) {
         return None;
@@ -246,10 +255,7 @@ pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScan
         .flatten();
     Ok(RTreeScanSummary {
         num_items: layout.num_items.map(|n| n as u64),
-        // Every page except the root has one entry in its parent.
-        num_pages: layout
-            .num_items
-            .map(|n| if n == 0 { 0 } else { (rows - n) as u64 + 1 }),
+        num_pages: layout.num_items.map(|n| packed_pages(n, rows)),
         page_size: layout.page_size.map(u64::from),
         bounds,
     })
@@ -341,7 +347,7 @@ impl Stream for IndexReaderStream {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RTreeMetadata {
-    pub(crate) page_size: u32,
+    pub(crate) page_size: Option<u32>,
     pub(crate) num_pages: u64,
     pub(crate) num_items: usize,
     pub(crate) bbox: BoundingBox,
@@ -355,7 +361,7 @@ impl RTreeMetadata {
             debug_assert_eq!(page_offsets.len(), num_pages as usize);
         }
         Self {
-            page_size,
+            page_size: Some(page_size),
             num_pages,
             num_items,
             bbox,
@@ -386,12 +392,15 @@ impl RTreeMetadata {
     }
 
     fn into_map(self) -> HashMap<String, String> {
-        HashMap::from_iter(vec![
-            ("page_size".to_owned(), self.page_size.to_string()),
+        let mut metadata = HashMap::from([
             ("num_pages".to_owned(), self.num_pages.to_string()),
             ("num_items".to_owned(), self.num_items.to_string()),
             ("bbox".to_owned(), serde_json::json!(self.bbox).to_string()),
-        ])
+        ]);
+        if let Some(size) = self.page_size {
+            metadata.insert("page_size".to_owned(), size.to_string());
+        }
+        metadata
     }
 }
 
@@ -412,10 +421,20 @@ impl From<&HashMap<String, String>> for RTreeMetadata {
 impl RTreeMetadata {
     fn from_layout(metadata: &HashMap<String, String>, page_size: u32, num_items: usize) -> Self {
         let page_offsets = Self::calculate_page_offsets(num_items, page_size);
+        Self {
+            page_size: Some(page_size),
+            num_pages: page_offsets.len() as u64,
+            num_items,
+            bbox: Self::stored_bbox(metadata),
+            page_offsets,
+        }
+    }
+
+    fn stored_bbox(metadata: &HashMap<String, String>) -> BoundingBox {
         // Search uses the total bbox only to skip the tree. serde_json writes an
         // infinite bound as null, which does not parse back, so a bbox that
         // cannot be read must cover every query instead of none.
-        let bbox = metadata
+        metadata
             .get("bbox")
             .and_then(|bs| serde_json::from_str(bs).ok())
             .unwrap_or_else(|| {
@@ -429,14 +448,7 @@ impl RTreeMetadata {
                         y: f64::INFINITY,
                     },
                 ])
-            });
-        Self {
-            page_size,
-            num_pages: page_offsets.len() as u64,
-            num_items,
-            bbox,
-            page_offsets,
-        }
+            })
     }
 }
 
@@ -545,23 +557,28 @@ impl RTreeIndex {
         let rows = pages_reader.num_rows();
         let stored = &pages_reader.schema().metadata;
         let layout = page_layout(stored, rows)?;
-        let (page_size, num_items) = match (layout.page_size, layout.num_items) {
-            (Some(size), Some(items)) => (size, items),
-            (None, Some(items)) if items == rows && rows <= u32::MAX as usize => {
-                (DEFAULT_RTREE_PAGE_SIZE.max(rows as u32), items)
-            }
-            _ => {
-                return Err(Error::not_supported(format!(
-                    "cannot determine RTree page boundaries without page_size for {rows} rows and num_items {:?}",
-                    layout.num_items
-                )));
-            }
+        let num_items = layout.num_items.ok_or_else(|| {
+            Error::not_supported(format!(
+                "cannot identify RTree leaves without num_items and page_size for {rows} rows"
+            ))
+        })?;
+        let metadata = match layout.page_size {
+            Some(size) => RTreeMetadata::from_layout(stored, size, num_items),
+            // Leaves always occupy the prefix. Read it in bounded chunks instead
+            // of using an assumed fanout to interpret branch pointers.
+            None => RTreeMetadata {
+                page_size: None,
+                num_pages: packed_pages(num_items, rows),
+                num_items,
+                bbox: RTreeMetadata::stored_bbox(stored),
+                page_offsets: Vec::new(),
+            },
         };
-        let metadata = RTreeMetadata::from_layout(stored, page_size, num_items);
         let mut index_cache = WeakLanceCache::from(index_cache);
-        if page_size == 1
-            || (page_size != DEFAULT_RTREE_PAGE_SIZE && !stored.contains_key("page_size"))
-        {
+        if layout.page_size.is_none() {
+            index_cache =
+                index_cache.with_key_prefix(&format!("leaf-scan-{DEFAULT_RTREE_PAGE_SIZE}"));
+        } else if layout.page_size == Some(1) || !stored.contains_key("page_size") {
             // Older readers cached different page ranges for these layouts.
             index_cache = index_cache.with_key_prefix("recovered-layout");
         }
@@ -579,7 +596,22 @@ impl RTreeIndex {
         }))
     }
 
+    fn read_page_count(&self) -> u64 {
+        if self.metadata.page_size.is_none() {
+            self.metadata
+                .num_items
+                .div_ceil(DEFAULT_RTREE_PAGE_SIZE as usize) as u64
+        } else {
+            self.metadata.num_pages
+        }
+    }
+
     async fn page_range(&self, page_idx: u64) -> Result<Range<usize>> {
+        if self.metadata.page_size.is_none() {
+            let size = DEFAULT_RTREE_PAGE_SIZE as usize;
+            let start = page_idx as usize * size;
+            return Ok(start..start.saturating_add(size).min(self.metadata.num_items));
+        }
         let start = match self.metadata.page_offsets.get(page_idx as usize) {
             None => self.pages_reader.num_rows(),
             Some(start) => *start,
@@ -612,9 +644,20 @@ impl RTreeIndex {
         let io_parallelism = self.store.io_parallelism().max(1);
         let mut deferred_pages: Vec<u64> = Vec::new();
         let mut pending_pages = stream::FuturesUnordered::new();
-        pending_pages.push(self.fetch_page(self.metadata.num_pages - 1, metrics));
+        let pages = self.read_page_count();
+        let mut roots = if self.metadata.page_size.is_some() {
+            pages - 1..pages
+        } else {
+            0..pages
+        };
 
         loop {
+            while pending_pages.len() < io_parallelism {
+                let Some(page_id) = deferred_pages.pop().or_else(|| roots.next()) else {
+                    break;
+                };
+                pending_pages.push(self.fetch_page(page_id, metrics));
+            }
             let Some(result) = pending_pages.next().await else {
                 break;
             };
@@ -628,13 +671,6 @@ impl RTreeIndex {
                 page.scan_intersects(&bbox, |page_id| {
                     deferred_pages.push(page_id);
                 });
-            }
-
-            while pending_pages.len() < io_parallelism {
-                let Some(child_page) = deferred_pages.pop() else {
-                    break;
-                };
-                pending_pages.push(self.fetch_page(child_page, metrics));
             }
         }
 
@@ -767,7 +803,10 @@ impl RTreeIndex {
         }
 
         // Page size controls only the output layout, not the meaning of a leaf entry.
-        let page_size = source_indices[0].metadata.page_size;
+        let page_size = source_indices[0]
+            .metadata
+            .page_size
+            .unwrap_or(DEFAULT_RTREE_PAGE_SIZE);
         validate_page_size(page_size)?;
         // This function is public, so a direct caller -- not just the one
         // in-repo wrapper, which already enforces this via `shared_segment_domain`
@@ -869,7 +908,7 @@ impl RTreeIndex {
         let reader = self.store.open_index_file(RTREE_PAGES_NAME).await?;
         let reader_stream = IndexReaderStream::new_with_limit(
             reader,
-            self.metadata.page_size as u64,
+            self.metadata.page_size.unwrap_or(DEFAULT_RTREE_PAGE_SIZE) as u64,
             self.metadata.num_items as u64,
         )
         .await;
@@ -908,7 +947,11 @@ impl RTreeIndex {
         // while it holds at most one item. Such a tree is a single page at any
         // page size, so repack it with the smallest one the writer accepts
         // rather than failing the compaction that remaps it.
-        let page_size = self.metadata.page_size.max(2);
+        let page_size = self
+            .metadata
+            .page_size
+            .unwrap_or(DEFAULT_RTREE_PAGE_SIZE)
+            .max(2);
         let null_map =
             remap_null_map(&self.search_null(&NoOpMetricsCollector).await?, mapping).await?;
 
@@ -1129,7 +1172,7 @@ impl Index for RTreeIndex {
         // IO parallelism so the round trips overlap. Each future reads exactly
         // its page's range, because uniform page_size batches would straddle
         // level boundaries.
-        let mut page_reads = stream::iter(0..self.metadata.num_pages)
+        let mut page_reads = stream::iter(0..self.read_page_count())
             .map(|page_id| async move {
                 let range = self.page_range(page_id).await?;
                 let batch = self.pages_reader.read_range(range, None).await?;
@@ -1262,7 +1305,7 @@ impl ScalarIndex for RTreeIndex {
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let params = serde_json::to_value(RTreeParameters {
-            page_size: Some(self.metadata.page_size),
+            page_size: self.metadata.page_size,
         })?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::RTree).with_params(&params))
     }
@@ -2593,7 +2636,7 @@ mod tests {
         let remapped = RTreeIndex::load(remapped_store, None, &LanceCache::no_cache())
             .await
             .unwrap();
-        assert_eq!(remapped.metadata.page_size, 4);
+        assert_eq!(remapped.metadata.page_size, Some(4));
 
         let everything = BoundingBox::new_with_rect(&Rect::new(
             coord! { x: -100.0, y: -100.0 },
@@ -2637,6 +2680,59 @@ mod tests {
                 .unwrap(),
             RowAddrTreeMap::from_iter([addr(7, 3), addr(7, 4), addr(7, 6)])
         );
+    }
+
+    #[rstest::rstest]
+    #[case::default(4096)]
+    #[case::even_split(2500)]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_rtree_ambiguous_page_size(#[case] page_size: u32) {
+        let mut points = PointBuilder::new(PointType::new(Dimension::XY, Default::default()));
+        for i in 0..5000 {
+            points.push_point(Some(&geo_types::point!(x: i as f64, y: i as f64)));
+        }
+        let (original, store, _dir) = train_index(&points.finish(), Some(page_size)).await;
+        let pages = original
+            .pages_reader
+            .read_range(0..5002, None)
+            .await
+            .unwrap();
+        let mut writer = store
+            .new_index_file(RTREE_PAGES_NAME, RTREE_PAGE_SCHEMA.clone())
+            .await
+            .unwrap();
+        writer.write_record_batch(pages).await.unwrap();
+        writer
+            .finish_with_metadata(HashMap::from([("num_items".to_owned(), "5000".to_owned())]))
+            .await
+            .unwrap();
+
+        let cache = LanceCache::with_capacity(1 << 20);
+        let index = RTreeIndex::load(store, None, &cache).await.unwrap();
+        let stats = index.statistics().unwrap();
+        assert_eq!(stats["num_pages"], 3);
+        assert!(stats["page_size"].is_null());
+        let metrics = lance_index::metrics::LocalMetricsCollector::default();
+        let query = BoundingBox::new_with_coords(&[Coord { x: 3000., y: 3000. }]);
+        assert_eq!(
+            index.search_bbox(query, &metrics).await.unwrap(),
+            RowAddrTreeMap::from_iter([3000])
+        );
+        assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 2);
+        cache.clear().await;
+        index.prewarm().await.unwrap();
+        assert_eq!(
+            index
+                .search_bbox(original.metadata.bbox, &metrics)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter(0..5000)
+        );
+        assert_eq!(metrics.index_cache_hits(), 2);
+        // The two branch pointers must never be decoded as row addresses.
+        let (_, last) = index.fetch_page(1, &metrics).await.unwrap();
+        assert_eq!(last.as_page().unwrap().len(), 904);
     }
 
     #[tokio::test]
