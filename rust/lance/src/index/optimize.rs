@@ -1665,7 +1665,7 @@ impl OptimizeIndexTask {
             .collect();
         let mut segment = results.into_metadata(&self.reference);
         super::fts_covering::record_population(&mut segment, &dataset);
-        super::provenance::record_written_coverage(&dataset, &segment).await?;
+        super::provenance::record_built_coverage(&dataset, &segment).await?;
         Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,
             read_version: self.read_version,

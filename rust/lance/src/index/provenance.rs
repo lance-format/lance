@@ -1332,7 +1332,7 @@ async fn unverified_coverage(
     if segment.dataset_version >= dataset.manifest.version
         && record
             .as_ref()
-            .is_none_or(|(record, _)| record.snapshot_version == segment.dataset_version)
+            .is_none_or(|(record, _)| record.snapshot_version <= dataset.manifest.version)
     {
         return Ok(RoaringBitmap::new());
     }
@@ -1716,7 +1716,7 @@ pub(crate) async fn record_written_coverage(
 
 /// Also record directly built staged segments, whose publication may be
 /// delayed until cleanup has made their history incomplete.
-pub(super) async fn record_built_coverage(
+pub(crate) async fn record_built_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {

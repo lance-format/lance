@@ -104,20 +104,20 @@ pub(super) async fn build_index_metadata_from_segments(
     // `merge_existing_index_segments`.
     let expected = &segments[0];
     for segment in &segments {
+        if segment.dataset_version() > dataset.manifest.version {
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: segment {} was built at future dataset version {} (current version {})",
+                segment.uuid(),
+                segment.dataset_version(),
+                dataset.manifest.version
+            )));
+        }
         if is_detached_version(segment.dataset_version())
             && segment.dataset_version() != dataset.manifest.version
         {
             return Err(Error::invalid_input(format!(
                 "CreateIndex: cannot use index segment {} from a different detached snapshot. Rebuild it from version {}",
                 segment.uuid(),
-                dataset.manifest.version
-            )));
-        }
-        if segment.dataset_version() > dataset.manifest.version {
-            return Err(Error::invalid_input(format!(
-                "CreateIndex: segment {} was built at future dataset version {} (current version {})",
-                segment.uuid(),
-                segment.dataset_version(),
                 dataset.manifest.version
             )));
         }
@@ -357,15 +357,6 @@ impl Dataset {
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<(IndexMetadata, bool)> {
         validate_segment_metadata("uncommitted", &source_segments)?;
-        if let Some(segment) = source_segments.iter().find(|segment| {
-            is_detached_version(segment.dataset_version)
-                && segment.dataset_version != self.manifest.version
-        }) {
-            return Err(Error::invalid_input(format!(
-                "merge_existing_index_segments: cannot use index segment {} from a different detached snapshot. Rebuild it from version {}",
-                segment.uuid, self.manifest.version
-            )));
-        }
         if let Some(segment) = source_segments
             .iter()
             .find(|segment| segment.dataset_version > self.manifest.version)
@@ -373,6 +364,15 @@ impl Dataset {
             return Err(Error::invalid_input(format!(
                 "merge_existing_index_segments: segment {} was built at future dataset version {} (current version {})",
                 segment.uuid, segment.dataset_version, self.manifest.version
+            )));
+        }
+        if let Some(segment) = source_segments.iter().find(|segment| {
+            is_detached_version(segment.dataset_version)
+                && segment.dataset_version != self.manifest.version
+        }) {
+            return Err(Error::invalid_input(format!(
+                "merge_existing_index_segments: cannot use index segment {} from a different detached snapshot. Rebuild it from version {}",
+                segment.uuid, self.manifest.version
             )));
         }
         let all_btree = source_segments.iter().all(segment_has_btree_details);
