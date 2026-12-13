@@ -1145,6 +1145,7 @@ pub struct ScanScheduler {
     tail_observer: Option<Arc<FileTailObserver>>,
     object_store: Arc<ObjectStore>,
     io_queue: IoQueueType,
+    io_capacity: usize,
     stats: IoStats,
     error_mode: SchedulerErrorMode,
     io_buffer_size: u64,
@@ -1358,6 +1359,7 @@ impl ScanScheduler {
             tail_observer,
             object_store,
             io_queue,
+            io_capacity,
             stats,
             error_mode,
             io_buffer_size: config.io_buffer_size_bytes,
@@ -1421,6 +1423,7 @@ impl ScanScheduler {
         Ok(FileScheduler {
             reader: reader.into(),
             block_size,
+            has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
             base_priority,
             max_iop_size,
@@ -1429,6 +1432,7 @@ impl ScanScheduler {
             metadata_read_size: None,
             request_planner: None,
             disable_prefetch: false,
+            allow_cloud_burst_coalescing: false,
         })
     }
 
@@ -1476,6 +1480,7 @@ impl ScanScheduler {
         FileScheduler {
             reader,
             block_size: self.object_store.block_size() as u64,
+            has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
             base_priority: 0,
             max_iop_size: self.object_store.max_iop_size(),
@@ -1484,6 +1489,7 @@ impl ScanScheduler {
             metadata_read_size: None,
             request_planner: None,
             disable_prefetch: false,
+            allow_cloud_burst_coalescing: false,
         }
     }
 
@@ -1781,6 +1787,7 @@ pub struct FileScheduler {
     reader: Arc<dyn Reader>,
     root: Arc<ScanScheduler>,
     block_size: u64,
+    has_explicit_block_size: bool,
     base_priority: u64,
     max_iop_size: u64,
     bypass_backpressure: bool,
@@ -1793,6 +1800,11 @@ pub struct FileScheduler {
     /// instead of by merging ranges at most `block_size` apart.
     request_planner: Option<Arc<RequestPlanner>>,
     disable_prefetch: bool,
+    /// Opt-in flag enabling guarded cloud burst coalescing for decoded tabular
+    /// page-data reads that immediately consume and drop raw buffers, leaving
+    /// direct `FileScheduler` callers, cached page initialization, and raw
+    /// slice APIs untouched.
+    allow_cloud_burst_coalescing: bool,
 }
 
 fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) -> bool {
@@ -1804,6 +1816,55 @@ fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) 
 fn is_overlapping(range1: &Range<u64>, range2: &Range<u64>) -> bool {
     range1.start < range2.end && range2.start < range1.end
 }
+
+/// Maximum inter-range gap (256 KiB) bridged when a single cloud request
+/// saturates the scheduler's I/O concurrency (`> CLOUD_BURST_MIN_WAVES * io_capacity`
+/// ranges after baseline `block_size` coalescing).
+///
+/// On high-latency cloud object stores (e.g. S3 ~25 ms RTT, 64 concurrent
+/// connections), once a request queues multiple waves behind `io_capacity`,
+/// eliminating one GET saves ~`RTT / io_capacity` (~0.39 ms) of wall latency
+/// plus per-request CPU and billing overhead. Up to 256 KiB (~0.32 ms at
+/// ~800 MB/s aggregate download rate), bridging the smallest gaps first cuts
+/// multi-wave latency while keeping wire amplification bounded.
+const CLOUD_BURST_COALESCE_MAX_GAP: u64 = 256 * 1024;
+
+/// Maximum span (1 MiB) of a range produced by cloud burst coalescing.
+///
+/// Caps per-GET download time so coalescing never creates multi-megabyte
+/// tail-latency stragglers on a single connection.
+const CLOUD_BURST_COALESCE_MAX_SPAN: u64 = 1024 * 1024;
+
+/// Maximum read-amplification factor (`4x`) relative to the baseline bytes of
+/// coalesce-eligible ranges (`len <= max_span`).
+///
+/// Caps total bridged gap bytes to at most `3x` the eligible baseline payload so
+/// sparse tiny-range reads (such as `512 × 1 KiB` slices spaced `256 KiB` apart
+/// via `BlobFile::read_ranges` or sparse tabular takes) cannot trigger extreme
+/// wire amplification.
+const CLOUD_BURST_MAX_READ_AMPLIFICATION: u64 = 4;
+
+/// Minimum fraction of post-split physical reads (`15%`) that cloud burst
+/// coalescing must eliminate to commit its merges.
+///
+/// Sparse bursts where fewer than 15% of gaps fall within `256 KiB` (such as
+/// page-metadata initialization headers separated by multi-megabyte data pages
+/// during a full scan) save at most ~1 wave while turning tiny metadata GETs
+/// into larger reads. Skipping those low-yield merges preserves exact baseline
+/// scan performance.
+const CLOUD_BURST_MIN_REDUCTION_NUM: u64 = 3;
+const CLOUD_BURST_MIN_REDUCTION_DEN: u64 = 20;
+
+/// Minimum wave depth (`4 * io_capacity`) required before cloud burst
+/// coalescing engages, and the floor below which it stops merging.
+///
+/// Below 4 waves (`<= 256` GETs at default `io_capacity = 64`), reads already
+/// complete in a handful of round trips where a single slower coalesced GET
+/// can offset the wave reduction. Above 4 waves, wall latency is dominated by
+/// sequential RTT queueing behind `io_capacity`. This keeps small/medium takes,
+/// multimodal blob reads, and sequential scans completely untouched while
+/// ensuring coalescing never starves the store's parallel connection pool.
+const CLOUD_BURST_MIN_WAVES: usize = 4;
 
 /// Merges sorted ranges that are at most `block_size` apart into one read.
 fn coalesce_requests(request: &[Range<u64>], block_size: u64) -> Vec<Range<u64>> {
@@ -1821,6 +1882,133 @@ fn coalesce_requests(request: &[Range<u64>], block_size: u64) -> Vec<Range<u64>>
         merged_requests.push(curr_interval);
     }
     merged_requests
+}
+
+/// Secondary smallest-gap-first coalescing for cloud requests that exceed
+/// `min_requests` physical reads after baseline `block_size` coalescing.
+///
+/// Bridges adjacent non-empty ranges whose gap is at most `max_gap` in
+/// ascending gap order while enforcing five invariants:
+/// - remaining non-empty request count never drops below `min_requests`;
+/// - no merged range exceeds `max_span.min(max_iop)`;
+/// - bridged gap bytes never exceed `(CLOUD_BURST_MAX_READ_AMPLIFICATION - 1)`
+///   times the baseline bytes of coalesce-eligible (`len <= max_span`) ranges;
+/// - when `byte_budget > 0`, total planned bytes never exceed `byte_budget`;
+/// - merges are committed only when post-split physical reads drop by at least
+///   `15%`.
+fn coalesce_cloud_burst_requests(
+    merged: Vec<Range<u64>>,
+    max_gap: u64,
+    max_span: u64,
+    max_iop: u64,
+    min_requests: usize,
+    byte_budget: u64,
+) -> Vec<Range<u64>> {
+    let max_span = max_span.min(max_iop);
+    if max_span == 0 {
+        return merged;
+    }
+
+    let mut non_empty_count = 0usize;
+    let mut total_physical_iops = 0u64;
+    let mut total_bytes = 0u64;
+    let mut eligible_bytes = 0u64;
+    for range in &merged {
+        if range.is_empty() {
+            continue;
+        }
+        let len = range.end - range.start;
+        non_empty_count += 1;
+        total_physical_iops = total_physical_iops.saturating_add(len.div_ceil(max_iop));
+        total_bytes = total_bytes.saturating_add(len);
+        if len <= max_span {
+            eligible_bytes = eligible_bytes.saturating_add(len);
+        }
+    }
+    if non_empty_count <= min_requests {
+        return merged;
+    }
+    if byte_budget > 0 && total_bytes >= byte_budget {
+        return merged;
+    }
+    let max_gap_bytes = eligible_bytes.saturating_mul(CLOUD_BURST_MAX_READ_AMPLIFICATION - 1);
+
+    let n = merged.len();
+    let mut candidate_gaps = Vec::with_capacity(n.saturating_sub(1));
+    for i in 0..n - 1 {
+        let left = &merged[i];
+        let right = &merged[i + 1];
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        let gap = right.start.saturating_sub(left.end);
+        let combined_span = right.end.saturating_sub(left.start);
+        if gap <= max_gap && combined_span <= max_span {
+            candidate_gaps.push((gap, i));
+        }
+    }
+    if candidate_gaps.is_empty() {
+        return merged;
+    }
+    candidate_gaps.sort_unstable();
+
+    let starts: Vec<u64> = merged.iter().map(|r| r.start).collect();
+    let mut ends: Vec<u64> = merged.iter().map(|r| r.end).collect();
+    let mut next: Vec<Option<usize>> = (0..n).map(|i| (i + 1 < n).then_some(i + 1)).collect();
+    let mut root_left: Vec<usize> = (0..n).collect();
+
+    fn find_left(parent: &mut [usize], mut idx: usize) -> usize {
+        while parent[idx] != idx {
+            parent[idx] = parent[parent[idx]];
+            idx = parent[idx];
+        }
+        idx
+    }
+
+    let mut added_gap_bytes = 0u64;
+    let mut remaining_non_empty = non_empty_count;
+    for (gap, i) in candidate_gaps {
+        if remaining_non_empty <= min_requests {
+            break;
+        }
+        if added_gap_bytes.saturating_add(gap) > max_gap_bytes {
+            // Candidate gaps are sorted ascending, so no later gap can fit.
+            break;
+        }
+        if byte_budget > 0 && total_bytes.saturating_add(gap) > byte_budget {
+            // Candidate gaps are sorted ascending, so no later gap can fit.
+            break;
+        }
+        let left = find_left(&mut root_left, i);
+        let Some(right) = next[left] else {
+            continue;
+        };
+        let combined_span = ends[right].saturating_sub(starts[left]);
+        if combined_span > max_span {
+            continue;
+        }
+        ends[left] = ends[right];
+        next[left] = next[right];
+        root_left[right] = left;
+        added_gap_bytes = added_gap_bytes.saturating_add(gap);
+        total_bytes = total_bytes.saturating_add(gap);
+        remaining_non_empty -= 1;
+    }
+
+    let saved = non_empty_count - remaining_non_empty;
+    if (saved as u64).saturating_mul(CLOUD_BURST_MIN_REDUCTION_DEN)
+        < total_physical_iops.saturating_mul(CLOUD_BURST_MIN_REDUCTION_NUM)
+    {
+        return merged;
+    }
+
+    let mut result = Vec::with_capacity(n - saved);
+    let mut cur = Some(0);
+    while let Some(idx) = cur {
+        result.push(starts[idx]..ends[idx]);
+        cur = next[idx];
+    }
+    result
 }
 
 /// The reads `planner` plans for sorted ranges. Overlapping ranges share bytes
@@ -1994,13 +2182,35 @@ impl FileScheduler {
     }
 
     fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
+        let max_iop = self.max_iop_size.min(isize::MAX as u64);
         let merged_requests = match &self.request_planner {
             Some(planner) => planned_requests(planner, request, self.block_size),
-            None => coalesce_requests(request, self.block_size),
+            None => {
+                let merged = coalesce_requests(request, self.block_size);
+                if self.allow_cloud_burst_coalescing
+                    && matches!(self.root.io_queue, IoQueueType::Standard(_))
+                    && self.root.object_store.is_cloud()
+                    && self.root.object_store.scheme() != "file-object-store"
+                    && !self.has_explicit_block_size
+                    && !self.disable_prefetch
+                    && self.block_size < CLOUD_BURST_COALESCE_MAX_GAP
+                {
+                    let min_requests = self.root.io_capacity.saturating_mul(CLOUD_BURST_MIN_WAVES);
+                    coalesce_cloud_burst_requests(
+                        merged,
+                        CLOUD_BURST_COALESCE_MAX_GAP,
+                        CLOUD_BURST_COALESCE_MAX_SPAN,
+                        max_iop,
+                        min_requests,
+                        self.root.io_buffer_size,
+                    )
+                } else {
+                    merged
+                }
+            }
         };
 
         let mut updated_requests = Vec::with_capacity(merged_requests.len());
-        let max_iop = self.max_iop_size.min(isize::MAX as u64);
         for req in merged_requests {
             if req.is_empty() {
                 updated_requests.push(req);
@@ -2139,6 +2349,17 @@ impl FileScheduler {
         self
     }
 
+    /// Opt in to guarded secondary coalescing for multi-wave cloud bursts.
+    ///
+    /// Intended only for decoded tabular page-data reads that consume and drop
+    /// returned buffers immediately rather than caching or returning long-lived
+    /// `Bytes::slice` handles to callers.
+    #[doc(hidden)]
+    pub fn with_cloud_burst_coalescing(mut self) -> Self {
+        self.allow_cloud_burst_coalescing = true;
+        self
+    }
+
     /// Maximum speculative range size that fits in one physical I/O and
     /// within the scan scheduler's read-ahead budget, if permitted.
     #[doc(hidden)]
@@ -2222,6 +2443,7 @@ impl FileScheduler {
     pub fn with_block_size(&self, block_size: u64) -> Self {
         Self {
             block_size,
+            has_explicit_block_size: true,
             ..self.clone()
         }
     }
@@ -6167,5 +6389,350 @@ mod tests {
         assert_eq!(stats_after_miss_calls.load(Ordering::Acquire), 1);
         assert_eq!(stats_calls.load(Ordering::Acquire), 0);
         assert_eq!(scheduler.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn test_coalesce_cloud_burst_requests_invariants() {
+        let max_iop = 16 * 1024 * 1024;
+
+        // Below min_requests: exact no-op.
+        let small = vec![0..32_000, 132_000..164_000, 264_000..296_000];
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                small.clone(),
+                256 * 1024,
+                2 * 1024 * 1024,
+                max_iop,
+                3,
+                0
+            ),
+            small
+        );
+
+        // Smallest-gap-first ordering and parallelism floor:
+        // Gaps are [150K, 80K, 200K, 90K] between 32K ranges. With min_requests = 3,
+        // only the two smallest gaps (80K and 90K) are merged.
+        let ranges = vec![
+            0..32_000,
+            182_000..214_000,
+            294_000..326_000,
+            526_000..558_000,
+            648_000..680_000,
+        ];
+        let merged =
+            coalesce_cloud_burst_requests(ranges, 256 * 1024, 2 * 1024 * 1024, max_iop, 3, 0);
+        assert_eq!(merged, vec![0..32_000, 182_000..326_000, 526_000..680_000]);
+
+        // Chained multi-way merge in non-monotonic gap order:
+        // Gaps are [80K, 120K, 70K, 300K] between 32K ranges. 70K merges [2,3],
+        // 80K merges [0,1], then 120K merges [0..=1] with [2..=3] into [0..=3];
+        // 300K > 256K stays split.
+        let chained = vec![
+            0..32_000,
+            112_000..144_000,
+            264_000..296_000,
+            366_000..398_000,
+            698_000..730_000,
+        ];
+        let merged =
+            coalesce_cloud_burst_requests(chained, 256 * 1024, 2 * 1024 * 1024, max_iop, 1, 0);
+        assert_eq!(merged, vec![0..398_000, 698_000..730_000]);
+
+        // Span cap prevents creating oversized merged GETs while allowing other merges.
+        let span_test = vec![
+            0..600_000,
+            700_000..1_300_000,   // span would be 1.3M > 1M cap
+            1_400_000..1_500_000, // gap 100K, combined with [1] is 800K <= 1M
+        ];
+        let merged = coalesce_cloud_burst_requests(span_test, 256 * 1024, 1_000_000, max_iop, 1, 0);
+        assert_eq!(merged, vec![0..600_000, 700_000..1_500_000]);
+
+        // Byte budget stops merging before exceeding io_buffer_size.
+        let budget_test = vec![
+            0..40_000,
+            140_000..180_000, // gap 100K
+            300_000..340_000, // gap 120K
+            480_000..520_000, // gap 140K
+        ];
+        // Initial bytes = 160K. Budget = 270K allows only the 100K gap (total 260K).
+        let merged = coalesce_cloud_burst_requests(
+            budget_test,
+            256 * 1024,
+            2 * 1024 * 1024,
+            max_iop,
+            1,
+            270_000,
+        );
+        assert_eq!(merged, vec![0..180_000, 300_000..340_000, 480_000..520_000]);
+
+        // Empty ranges are never bridged across (avoiding out-of-bounds reads past EOF).
+        let with_empty = vec![
+            0..40_000,
+            140_000..140_000,
+            140_100..180_100,
+            280_100..320_100,
+        ];
+        let merged =
+            coalesce_cloud_burst_requests(with_empty, 256 * 1024, 2 * 1024 * 1024, max_iop, 1, 0);
+        assert_eq!(merged, vec![0..40_000, 140_000..140_000, 140_100..320_100]);
+
+        // Sparse burst where fewer than 15% of reads can be eliminated (1 of 10 = 10%)
+        // returns the original ranges unchanged.
+        let mut sparse = vec![0..40_000, 140_000..180_000];
+        for i in 2..10u64 {
+            let start = i * 1_000_000;
+            sparse.push(start..start + 40_000);
+        }
+        assert_eq!(
+            coalesce_cloud_burst_requests(sparse.clone(), 256 * 1024, 1024 * 1024, max_iop, 1, 0),
+            sparse
+        );
+
+        // Read amplification cap actively bounds merges (4x cap = 3x gap budget)
+        // even when the 15% reduction floor is satisfied.
+        // 10 ranges of 20 KiB = 200 KiB eligible => max 600 KiB gaps => exactly 4
+        // of the 9 150 KiB gaps fit (4/10 = 40% >= 15%), yielding 6 ranges / 800 KiB.
+        let amp_bounded: Vec<Range<u64>> = (0..10u64)
+            .map(|i| {
+                let start = i * 170_000;
+                start..start + 20_000
+            })
+            .collect();
+        let merged =
+            coalesce_cloud_burst_requests(amp_bounded, 256 * 1024, 1024 * 1024, max_iop, 1, 0);
+        assert_eq!(merged.len(), 6);
+        let merged_bytes: u64 = merged.iter().map(|r| r.end - r.start).sum();
+        assert_eq!(merged_bytes, 800_000);
+
+        // Read amplification cap prevents sparse tiny-range reads (e.g. 512 x 1 KiB
+        // slices spaced 256 KiB apart) from inflating wire bytes.
+        let sparse_tiny: Vec<Range<u64>> = (0..512u64)
+            .map(|i| {
+                let start = i * (257 * 1024);
+                start..start + 1024
+            })
+            .collect();
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                sparse_tiny.clone(),
+                256 * 1024,
+                1024 * 1024,
+                max_iop,
+                256,
+                256 * 1024 * 1024,
+            ),
+            sparse_tiny
+        );
+
+        // An oversized (> max_span) range cannot subsidize gap amplification for tiny ranges.
+        let mut mixed_tiny = vec![0..10 * 1024 * 1024];
+        for i in 0..512u64 {
+            let start = 20 * 1024 * 1024 + i * (257 * 1024);
+            mixed_tiny.push(start..start + 1024);
+        }
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                mixed_tiny.clone(),
+                256 * 1024,
+                1024 * 1024,
+                max_iop,
+                256,
+                256 * 1024 * 1024,
+            ),
+            mixed_tiny
+        );
+
+        // 15% reduction check is computed against post-split physical IOPs:
+        // one 160 MiB range splits into 10 IOPs + 4 small ranges = 14 total IOPs.
+        // Saving 2 GETs is 50% of small ranges (40% of pre-split count) but only
+        // 2/14 = 14.3% < 15% of post-split physical IOPs, so merges are skipped.
+        let split_heavy = vec![
+            0..160 * 1024 * 1024,
+            170 * 1024 * 1024..170 * 1024 * 1024 + 40_000,
+            170 * 1024 * 1024 + 140_000..170 * 1024 * 1024 + 180_000,
+            170 * 1024 * 1024 + 280_000..170 * 1024 * 1024 + 320_000,
+            170 * 1024 * 1024 + 420_000..170 * 1024 * 1024 + 460_000,
+        ];
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                split_heavy.clone(),
+                256 * 1024,
+                1024 * 1024,
+                max_iop,
+                3,
+                0,
+            ),
+            split_heavy
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cloud_burst_coalescing_triggers_only_on_default_cloud_bursts() {
+        let num_ranges = 24usize;
+        let range_len = 32 * 1024u64;
+        let gap = 96 * 1024u64; // > 64 KiB default cloud block_size, < 256 KiB burst max gap
+        let stride = range_len + gap;
+        let file_len = (num_ranges as u64) * stride;
+        let payload: Vec<u8> = (0..file_len).map(|i| (i % 251) as u8).collect();
+        let ranges: Vec<Range<u64>> = (0..num_ranges as u64)
+            .map(|i| i * stride..i * stride + range_len)
+            .collect();
+        let baseline_bytes = (num_ranges as u64) * range_len;
+        let path = Path::from("burst_test.bin");
+
+        // Build a cloud-scheme ObjectStore (s3://) backed by InMemory.
+        // Fix io_parallelism explicitly so LANCE_IO_THREADS cannot perturb the test.
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        object_store::ObjectStoreExt::put(mem.as_ref(), &path, payload.clone().into())
+            .await
+            .unwrap();
+        let cloud_store = Arc::new(
+            ObjectStore::new(
+                mem.clone(),
+                url::Url::parse("s3://test-bucket/").unwrap(),
+                None,
+                None,
+                false,
+                true,
+                4, // io_parallelism = 4 => min_requests = 16
+                1,
+                None,
+            )
+            .with_io_parallelism(4)
+            .unwrap(),
+        );
+        assert!(cloud_store.is_cloud());
+        assert!(!cloud_store.has_explicit_block_size());
+
+        let standard_config = SchedulerConfig {
+            io_buffer_size_bytes: 256 << 20,
+            use_lite_scheduler: Some(false),
+        };
+
+        // 0. Default FileScheduler without opt-in (e.g. BlobFile::read_ranges) never
+        //    triggers burst coalescing, even on mixed 1 MiB + sparse 1 KiB pairs.
+        let scheduler = ScanScheduler::new(cloud_store.clone(), standard_config);
+        let raw_file = scheduler
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap();
+        let raw_stats_before = scheduler.stats();
+        let raw_out = raw_file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(raw_out.len(), ranges.len());
+        let raw_stats_after = scheduler.stats();
+        assert_eq!(
+            raw_stats_after.iops - raw_stats_before.iops,
+            num_ranges as u64
+        );
+        assert_eq!(
+            raw_stats_after.bytes_read - raw_stats_before.bytes_read,
+            baseline_bytes
+        );
+
+        // 1. Opt-in cloud burst coalescing with burst (24 > 4*4 = 16): coalesces down
+        //    to 16 IOPs and returns exact requested slices.
+        let file = raw_file.with_cloud_burst_coalescing();
+        let iops_before = scheduler.stats().iops;
+        let out = file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(out.len(), ranges.len());
+        for (r, b) in ranges.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
+        }
+        assert_eq!(scheduler.stats().iops - iops_before, 16);
+
+        // 2. Cloud store below the 4-wave threshold (12 <= 16): untouched (12 IOPs).
+        let iops_before = scheduler.stats().iops;
+        let small_out = file.submit_request(ranges[..12].to_vec(), 0).await.unwrap();
+        assert_eq!(small_out.len(), 12);
+        assert_eq!(scheduler.stats().iops - iops_before, 12);
+
+        // 3. FileScheduler::without_prefetch disables burst coalescing so budgeted
+        //    reads do not fetch uncharged gap bytes.
+        let stats_before = scheduler.stats();
+        let no_prefetch_file = file.clone().without_prefetch();
+        no_prefetch_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        let stats_after = scheduler.stats();
+        assert_eq!(stats_after.iops - stats_before.iops, num_ranges as u64);
+        assert_eq!(
+            stats_after.bytes_read - stats_before.bytes_read,
+            baseline_bytes
+        );
+
+        // 4. Explicit FileScheduler::with_block_size disables burst coalescing (24 IOPs).
+        let iops_before = scheduler.stats().iops;
+        let explicit_file = file.with_block_size(64 * 1024);
+        explicit_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(scheduler.stats().iops - iops_before, num_ranges as u64);
+
+        // 5. Explicit ObjectStore::with_block_size disables burst coalescing (24 IOPs).
+        let explicit_store = Arc::new(cloud_store.with_block_size(64 * 1024));
+        let explicit_sched = ScanScheduler::new(explicit_store, standard_config);
+        let explicit_store_file = explicit_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        explicit_store_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(explicit_sched.stats().iops, num_ranges as u64);
+
+        // 6. Lite scheduler (no IOP concurrency cap) disables burst coalescing (24 IOPs).
+        let lite_sched =
+            ScanScheduler::new(cloud_store.clone(), standard_config.with_lite_scheduler());
+        let lite_file = lite_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        lite_file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(lite_sched.stats().iops, num_ranges as u64);
+
+        // 7. Local file-object-store:// scheme never triggers burst coalescing (24 IOPs).
+        let file_obj_store = Arc::new(
+            ObjectStore::new(
+                mem.clone(),
+                url::Url::parse("file-object-store:///tmp/").unwrap(),
+                None,
+                None,
+                false,
+                true,
+                4,
+                1,
+                None,
+            )
+            .with_io_parallelism(4)
+            .unwrap(),
+        );
+        let file_obj_sched = ScanScheduler::new(file_obj_store, standard_config);
+        let file_obj_file = file_obj_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        file_obj_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(file_obj_sched.stats().iops, num_ranges as u64);
+
+        // 8. Non-cloud (memory://) store never triggers burst coalescing (24 IOPs).
+        let local_store = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        local_store.put(&path, &payload).await.unwrap();
+        let local_sched = ScanScheduler::new(local_store, standard_config);
+        let local_file = local_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        local_file.submit_request(ranges, 0).await.unwrap();
+        assert_eq!(local_sched.stats().iops, num_ranges as u64);
     }
 }

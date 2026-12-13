@@ -24,8 +24,9 @@ The ID identifies the whole definition, including its provider and version.
 lineage, or 0 before the first allocation. A new definition gets
 `max_clustering_id + 1`, starting at 1, and updates the value in the same commit.
 Allocate against the latest manifest on each commit attempt. Removing definitions
-or restoring an older snapshot must not lower the value or make IDs reusable.
-Every definition's ID must be at most this value; `2^32 - 1` exhausts the ID space.
+must not lower the value or make IDs reusable (see [Restore](#restore) for
+restoring an older snapshot). Every definition's ID must be at most this value;
+`2^32 - 1` exhausts the ID space.
 
 Providers may store extra information in `Manifest.table_metadata`, using keys
 such as `<provider>.<clustering_id>.<key>`. Each provider defines its keys and values.
@@ -39,6 +40,17 @@ Providers can store extra per-object information in the generic metadata maps. S
 [Fragment Metadata](index.md#fragment-metadata) and
 [Index Segment Metadata](../index/index.md#index-segment-metadata) for their
 definitions and maintenance rules.
+
+## Restore
+
+A restored manifest must use the target snapshot's `Manifest.clustering` list
+unchanged. Definitions created in later snapshots must not be merged into it, so
+restored fragments and index segments keep the definitions they reference.
+
+Restore must not lower `Manifest.max_clustering_id` or make IDs reusable. The
+restored manifest's value must be the greater of the target snapshot's value and
+the latest manifest's value. The restored list may therefore end below this
+value; the next new definition is still allocated at `max_clustering_id + 1`.
 
 ## Reader and Writer Compatibility
 

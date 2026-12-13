@@ -1692,6 +1692,14 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.update_metadata(values, replace=replace)
 
+    def start_tracking_index_minor_versions(self) -> None:
+        """Record the minor version of the layout each new index segment is
+        written in, so ``optimize.optimize_indices(max_rows_to_upgrade=...)``
+        can rebuild segments that are behind. This refuses writers that do not
+        record minor versions, and cannot be undone.
+        """
+        self._ds.start_tracking_index_minor_versions()
+
     def update_config(
         self, values: Dict[str, Optional[str]], *, replace: bool = False
     ) -> Dict[str, str]:

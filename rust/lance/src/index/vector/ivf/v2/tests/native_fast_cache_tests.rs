@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
@@ -12,17 +13,20 @@ use arrow::array::AsArray;
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
-use lance_core::cache::{QuickCacheBackend, QuickCacheShardPolicy};
+use lance_core::cache::{CacheTier, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
 use lance_index::INDEX_AUXILIARY_FILE_NAME;
-use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
+use lance_index::metrics::{IndexTiming, MetricsCollector, NoOpMetricsCollector};
 use lance_index::prefilter::{NoFilter, PreFilter};
 use lance_index::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN};
 use lance_index::vector::storage::{IndexFileKey, OriginLatencyClass, VectorStore};
 use lance_index::vector::{ApproxMode, PartitionSearchControl, Query};
 use lance_io::object_store::ObjectStoreParams;
+use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
+use lance_io::scheduler::IoStats;
 use lance_io::utils::tracking_store::IoRequestRecord;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
@@ -33,10 +37,11 @@ use uuid::Uuid;
 
 use super::super::partition_search::test_observation::SearchTrace;
 use super::super::rabit_scan::{
-    RabitCacheLayout, RabitIndex, RabitScan, RabitScanContext, RabitScanFactory,
+    RabitCacheLayout, RabitIndex, RabitScan, RabitScanContext, RabitScanFactory, RabitScanScope,
 };
+use super::native_scan_tests::NativeScanFactory;
 use super::native_storage_tests::{lazy_test_query, native_fixture, result_bits};
-use super::{PartitionCoverageTestFilter, row_ids_matching};
+use super::{BudgetedMetrics, PartitionCoverageTestFilter, row_ids_matching};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
@@ -614,4 +619,331 @@ async fn filtered_planes_keep_eager_scheduling_charge_on_cold_and_warm_coverage(
         }
     }
     assert_eq!(filter.coverage_checks.load(Ordering::Relaxed), 4);
+}
+
+#[derive(Debug, Default)]
+struct PlaneBudgetSamples {
+    before_reads: Vec<u64>,
+    at_scoring_end: Option<u64>,
+}
+
+#[derive(Debug)]
+struct PlaneBudgetRecorder {
+    budget: Arc<ReadMemoryBudget>,
+    samples: Mutex<PlaneBudgetSamples>,
+}
+
+impl IoStatsRecorder for PlaneBudgetRecorder {
+    fn record_request(&self, _: &[Range<u64>]) {}
+
+    fn records_read_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn record_read_started(&self, _: Duration) {
+        let reserved = self.budget.reserved_bytes();
+        self.samples.lock().unwrap().before_reads.push(reserved);
+    }
+}
+
+struct PlaneBudgetMetrics {
+    budgeted: BudgetedMetrics,
+    recorder: Arc<PlaneBudgetRecorder>,
+    io: IoStats,
+}
+
+impl MetricsCollector for PlaneBudgetMetrics {
+    fn record_parts_loaded(&self, _: usize) {}
+    fn record_index_loads(&self, _: usize) {}
+    fn record_comparisons(&self, _: usize) {}
+
+    fn record_timing(&self, stage: IndexTiming, _: Duration) {
+        if matches!(stage, IndexTiming::Search) {
+            // The scorer still owns the partition buffers when this timer ends.
+            let reserved = self.recorder.budget.reserved_bytes();
+            self.recorder.samples.lock().unwrap().at_scoring_end = Some(reserved);
+        }
+    }
+
+    fn io_stats(&self) -> Option<IoStats> {
+        Some(self.io.clone())
+    }
+
+    fn read_budget(&self) -> Option<BudgetReader> {
+        self.budgeted.read_budget()
+    }
+}
+
+#[tokio::test]
+async fn factory_plane_reads_hold_session_budget() {
+    let dir = TempStrDir::default();
+    let (dataset, batch) = native_fixture(dir.as_str()).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    // The asynchronous reader calls record_read_started before storage I/O.
+    let uri = format!("file-object-store://{}", dir.as_str());
+    let layout = RabitCacheLayout::Planes;
+    let whole = NativeScanFactory::Whole(layout);
+    let mut observations = Vec::new();
+    let mut at_scoring_end = std::collections::HashMap::new();
+    for (case, mode, factory, controlled) in [
+        ("eager fallback control", ApproxMode::Normal, None, false),
+        ("declined Fast", ApproxMode::Fast, None, false),
+        ("factory Fast", ApproxMode::Fast, Some(whole), false),
+        ("factory Full", ApproxMode::Normal, Some(whole), false),
+        (
+            "controlled factory Fast",
+            ApproxMode::Fast,
+            Some(whole),
+            true,
+        ),
+    ] {
+        let factory_owns_search = factory.is_some();
+        let decline = Arc::new(DeclineScan::new(layout));
+        let factory: Arc<dyn RabitScanFactory> = match factory {
+            Some(factory) => Arc::new(factory),
+            None => decline.clone(),
+        };
+        let control = controlled.then(|| Arc::new(NeverStop) as Arc<dyn PartitionSearchControl>);
+        let (dataset, index) = open(
+            &uri,
+            uuid,
+            session()
+                .with_rabit_scan_factory(factory)
+                .with_read_memory_limit(1 << 20),
+        )
+        .await;
+        let native = rabit_index(&index);
+        assert!(native.uses_rabit_plane_cache());
+        dataset.session.set_index_cache_capacity(0).unwrap();
+        let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 1);
+        query.approx_mode = mode;
+        let (partitions, distances) = index.find_partitions(&query).unwrap();
+        let partition = partitions.value(0) as usize;
+        let probes = Probes {
+            partitions: Arc::new(partitions.slice(0, 1)),
+            distances: Arc::new(distances.slice(0, 1)),
+        };
+        let budget = dataset.session.read_budget().unwrap();
+        assert_eq!(budget.reserved_bytes(), 0);
+        budget.reset_peak();
+        let recorder = Arc::new(PlaneBudgetRecorder {
+            budget: budget.clone(),
+            samples: Mutex::default(),
+        });
+        let io = IoStats::with_recorder(recorder.clone());
+        let metrics = Arc::new(PlaneBudgetMetrics {
+            budgeted: BudgetedMetrics(budget.reader(QueryId::unique())),
+            recorder: recorder.clone(),
+            io: io.clone(),
+        });
+        let store = &dataset.table_state.object_store;
+        store.io_stats_incremental();
+        // Scope the native prepare trace without a finite task-pool reservation.
+        let trace = Arc::new(SearchTrace::default());
+        let result = timeout(
+            DEADLINE,
+            trace.scope(async {
+                let mut stream = probes
+                    .search(&index, &query, Arc::new(NoFilter), control, metrics)
+                    .await;
+                let result = stream.try_next().await.unwrap().unwrap();
+                assert!(stream.try_next().await.unwrap().is_none(), "{case}");
+                result
+            }),
+        )
+        .await
+        .expect(case);
+        assert_eq!(result.num_rows(), query.k, "{case}");
+        assert_eq!(
+            trace.prepared.lock().unwrap().len(),
+            usize::from(!factory_owns_search),
+            "{case}"
+        );
+        assert_eq!(
+            decline.shared_calls.load(Ordering::Relaxed),
+            usize::from(!factory_owns_search),
+            "{case}"
+        );
+        let requests = store.io_stats_incremental().requests;
+        let sign = code_reads(native, &requests, RABIT_CODE_COLUMN);
+        let ex = code_reads(native, &requests, RABIT_BLOCKED_EX_CODE_COLUMN);
+        assert!(!sign.is_empty(), "{case} must read sign codes");
+        assert_eq!(
+            !ex.is_empty(),
+            mode != ApproxMode::Fast,
+            "{case} ex code reads"
+        );
+        for plane in [0, 1] {
+            let key = native.storage.plane_key(partition, plane);
+            assert_eq!(
+                native.raw_cache.peek_tier_with_key(&key).await,
+                CacheTier::Absent,
+                "{case} plane {plane}"
+            );
+        }
+        assert_eq!(native.prepared_partitions.in_flight(), 0, "{case}");
+        let remaining = budget.reserved_bytes();
+        assert_eq!(
+            remaining, 0,
+            "{case} after releasing the prepared partition"
+        );
+        let samples = recorder.samples.lock().unwrap();
+        let io_bytes = io.snapshot().bytes_read;
+        assert!(io_bytes > 0 && !samples.before_reads.is_empty(), "{case}");
+        let scoring = samples.at_scoring_end.expect(case);
+        let peak = budget.stats().peak_reserved_bytes;
+        observations.push(format!(
+            "{case} sign ranges={}, ex ranges={}, I/O bytes={io_bytes}, before reads={:?}, at scoring end={scoring}, peak={peak}, remaining={remaining}",
+            sign.len(), ex.len(), samples.before_reads,
+        ));
+        assert!(
+            samples.before_reads.iter().all(|&bytes| bytes > 0),
+            "{case} read before reserving\n{}",
+            observations.join("\n")
+        );
+        at_scoring_end.insert(case, scoring);
+    }
+    // A factory reads the planes its built-in counterpart reads, so it holds
+    // the same charge until scoring ends.
+    let full = at_scoring_end["eager fallback control"];
+    let signs = at_scoring_end["declined Fast"];
+    let observations = observations.join("\n");
+    assert!(signs > 0 && full > signs, "{observations}");
+    assert_eq!(at_scoring_end["factory Full"], full, "{observations}");
+    assert_eq!(at_scoring_end["factory Fast"], signs, "{observations}");
+    assert_eq!(
+        at_scoring_end["controlled factory Fast"], signs,
+        "{observations}"
+    );
+}
+
+struct NeverStop;
+
+impl PartitionSearchControl for NeverStop {
+    fn should_stop(&self) -> bool {
+        false
+    }
+}
+
+/// Keeps the context of the search it is given and answers it with no rows.
+#[derive(Clone, Default)]
+struct CaptureContext(Arc<Mutex<Option<Arc<RabitScanContext>>>>);
+
+impl std::fmt::Debug for CaptureContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaptureContext")
+    }
+}
+
+impl RabitScanFactory for CaptureContext {
+    fn create(&self, _: &IndexFileKey, _: OriginLatencyClass) -> Result<Arc<dyn RabitScan>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl RabitScan for CaptureContext {
+    fn cache_layout(&self) -> RabitCacheLayout {
+        RabitCacheLayout::Planes
+    }
+
+    async fn search(&self, context: Arc<RabitScanContext>) -> Result<Option<RecordBatch>> {
+        *self.0.lock().unwrap() = Some(context);
+        Ok(Some(RecordBatch::new_empty(
+            lance_index::vector::VECTOR_RESULT_SCHEMA.clone(),
+        )))
+    }
+}
+
+/// Holds sign-stage CPU work, which records comparisons for a partition
+/// scope, until the gate opens.
+struct GatedSignMetrics {
+    budgeted: BudgetedMetrics,
+    entered: std::sync::atomic::AtomicBool,
+    open: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl MetricsCollector for GatedSignMetrics {
+    fn record_parts_loaded(&self, _: usize) {}
+    fn record_index_loads(&self, _: usize) {}
+    fn record_comparisons(&self, _: usize) {
+        self.entered.store(true, Ordering::SeqCst);
+        let (open, opened) = &self.open;
+        let _ = opened
+            .wait_timeout_while(open.lock().unwrap(), DEADLINE, |open| !*open)
+            .unwrap();
+    }
+    fn read_budget(&self) -> Option<BudgetReader> {
+        self.budgeted.read_budget()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_sign_preparation_keeps_its_charge_until_cpu_work_ends() {
+    let dir = TempStrDir::default();
+    let (dataset, batch) = native_fixture(dir.as_str()).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let capture = CaptureContext::default();
+    let (dataset, index) = open(
+        dir.as_str(),
+        uuid,
+        session()
+            .with_rabit_scan_factory(Arc::new(capture.clone()))
+            .with_read_memory_limit(1 << 20),
+    )
+    .await;
+    dataset.session.set_index_cache_capacity(0).unwrap();
+    let query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 1);
+    let (partitions, distances) = index.find_partitions(&query).unwrap();
+    let probes = Probes {
+        partitions: Arc::new(partitions.slice(0, 1)),
+        distances: Arc::new(distances.slice(0, 1)),
+    };
+    let budget = dataset.session.read_budget().unwrap().clone();
+    let metrics = Arc::new(GatedSignMetrics {
+        budgeted: BudgetedMetrics(budget.reader(QueryId::unique())),
+        entered: false.into(),
+        open: Default::default(),
+    });
+    let mut stream = probes
+        .search(&index, &query, Arc::new(NoFilter), None, metrics.clone())
+        .await;
+    assert!(stream.try_next().await.unwrap().is_some());
+    drop(stream);
+    let context = capture.0.lock().unwrap().take().unwrap();
+    let partition_id = context.partitions.value(0) as usize;
+    let distance = context.centroid_distances.value(0);
+    let preparing = tokio::spawn(async move {
+        context
+            .prepare_sign_partition_with_scope(partition_id, distance, RabitScanScope::Partition)
+            .await
+    });
+    timeout(DEADLINE, async {
+        while !metrics.entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    preparing.abort();
+    let Err(error) = preparing.await else {
+        panic!("the preparation must be cancelled");
+    };
+    assert!(error.is_cancelled());
+    assert!(
+        budget.reserved_bytes() > 0,
+        "the cancelled preparation's CPU work still holds its sign plane"
+    );
+
+    let (open, opened) = &metrics.open;
+    *open.lock().unwrap() = true;
+    opened.notify_all();
+    // The CPU work releases the charge when it drops the partition.
+    timeout(DEADLINE, async {
+        while budget.reserved_bytes() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

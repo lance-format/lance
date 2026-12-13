@@ -824,7 +824,7 @@ impl<C> AimdHttpConnector<C> {
 
 /// The caller's connector from [`ObjectStoreParams::http_connector`], or object_store's default.
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Transport(Arc<dyn HttpConnector>);
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -2539,7 +2539,7 @@ mod tests {
             self.requests.fetch_add(1, Ordering::SeqCst);
             if self
                 .failures_remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()

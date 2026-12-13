@@ -423,7 +423,7 @@ pub(super) struct DictProbePermit(&'static AtomicUsize);
 impl DictProbePermit {
     fn acquire(counter: &'static AtomicUsize) -> Option<Self> {
         counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                 (active < MAX_ACTIVE_DICT_PROBES).then_some(active + 1)
             })
             .ok()?;

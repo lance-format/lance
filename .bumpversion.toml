@@ -1,5 +1,5 @@
 [tool.bumpversion]
-current_version = "16.0.0-beta.14"
+current_version = "16.0.0-beta.15"
 parse = "(?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)(-(?P<prerelease>(beta|rc))\\.(?P<prerelease_num>\\d+))?"
 serialize = [
     "{major}.{minor}.{patch}-{prerelease}.{prerelease_num}",
@@ -99,6 +99,11 @@ replace = 'lance-index-utils = {{ version = "={new_version}"'
 filename = "Cargo.toml"
 search = 'lance-io = {{ version = "={current_version}"'
 replace = 'lance-io = {{ version = "={new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "Cargo.toml"
+search = 'lance-io-ffi = {{ version = "={current_version}"'
+replace = 'lance-io-ffi = {{ version = "={new_version}"'
 
 [[tool.bumpversion.files]]
 filename = "Cargo.toml"

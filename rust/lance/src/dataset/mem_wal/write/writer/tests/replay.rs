@@ -9,6 +9,7 @@ use crate::Dataset;
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::failing_memory_store;
+use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
 use crate::dataset::mem_wal::write::test_support::*;
 use crate::index::DatasetIndexExt;
 use arrow_array::cast::AsArray;
@@ -1467,6 +1468,43 @@ async fn test_memtable_replay_fenced_aborts_open() {
     assert!(
         msg.contains("WAL replay aborted") && msg.contains("fenced"),
         "unexpected error: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn prefetched_replay_cursor_rejects_claim_after_final_fence_check() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let writer = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+    let successor = ShardManifestStore::new(store, &base_path, "", shard_id, 2);
+    let (epoch, manifest) = writer.claim_epoch(0).await.unwrap();
+
+    writer.check_fenced(epoch).await.unwrap();
+    let cursor_path = shard_manifest_path(&base_path, "", &shard_id)
+        .join(manifest_filename(manifest.next_version()));
+    let (entered, release) = controls.hold_next_put(cursor_path);
+    let publish = ShardWriter::publish_replay_cursor(&writer, &manifest, epoch, 4, true);
+    tokio::pin!(publish);
+    tokio::select! {
+        result = &mut publish => panic!("cursor CAS was not held: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    let (next_epoch, _) = successor.claim_epoch(0).await.unwrap();
+    assert!(next_epoch > epoch);
+    release.send(()).unwrap();
+
+    // The old writer still holds its local manifest. Publishing the cursor
+    // loses the CAS and must surface the successor's epoch to the open path.
+    let error = publish.await.unwrap_err();
+    assert_eq!(error.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
+    assert_eq!(
+        successor
+            .latest()
+            .await
+            .unwrap()
+            .unwrap()
+            .wal_entry_position_last_seen,
+        manifest.wal_entry_position_last_seen
     );
 }
 

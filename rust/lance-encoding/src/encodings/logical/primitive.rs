@@ -36,6 +36,7 @@ use crate::{
 use crate::format::EncodingUtils;
 
 pub mod blob;
+pub(crate) mod bounded_count;
 mod chunk_index;
 pub mod constant;
 pub mod dict;

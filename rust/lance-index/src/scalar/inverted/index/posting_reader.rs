@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::metrics::{get_cached, get_or_load};
 
 pub(super) fn stored_posting_lengths(batch: &RecordBatch) -> Result<&UInt32Array> {
     batch
@@ -735,24 +736,7 @@ impl PostingListReader {
             self.posting_batch_legacy(token_id, with_position).await
         } else {
             let token_id = token_id as usize;
-            let mut columns = if with_position {
-                match self.positions_layout {
-                    PositionsLayout::SharedStream(_) => {
-                        vec![
-                            POSTING_COL,
-                            COMPRESSED_POSITION_COL,
-                            POSITION_BLOCK_OFFSET_COL,
-                        ]
-                    }
-                    PositionsLayout::LegacyPerDoc => vec![POSTING_COL, POSITION_COL],
-                    PositionsLayout::None => vec![POSTING_COL],
-                }
-            } else {
-                vec![POSTING_COL]
-            };
-            if self.has_impacts {
-                columns.push(IMPACT_COL);
-            }
+            let columns = self.posting_columns(with_position);
             let batch = self
                 .reader
                 .for_query(Some(metrics))
@@ -840,10 +824,22 @@ impl PostingListReader {
             // Fallback for layouts that cannot use row-based groups: one cache
             // entry per token.
             None => {
-                let result = self
-                    .index_cache
-                    .get_or_insert_with_key_hit(
-                        posting_list_cache_key(token_id, self.has_impacts),
+                let result = get_or_load(
+                    &self.index_cache,
+                    posting_list_cache_key(token_id, self.has_impacts),
+                    metrics,
+                    // Legacy layouts read through a reader that cannot estimate.
+                    || async {
+                        if self.is_legacy_layout() {
+                            return Ok(0);
+                        }
+                        let token = token_id as usize;
+                        self.reader
+                            .get()
+                            .await?
+                            .estimate_read(&[token..token + 1], Some(&self.posting_columns(false)))
+                            .await
+                    },
                         || async move {
                             metrics.record_part_load();
                             info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=token_id);
@@ -857,13 +853,16 @@ impl PostingListReader {
                             )?;
                             self.posting_list_from_batch(&batch, max_score, length)
                         },
-                    )
-                    .await;
+                )
+                .await;
                 match &result {
                     Ok((_, true)) => metrics.record_index_cache_hit(),
                     _ => metrics.record_index_cache_miss(),
                 }
-                result?.0.as_ref().clone()
+                let (posting, charge) = result?.0.into_parts();
+                let mut posting = posting.as_ref().clone();
+                posting.hold_read(charge);
+                posting
             }
         };
 
@@ -874,8 +873,9 @@ impl PostingListReader {
 
         if is_phrase_query && !posting.has_position() {
             // hit the cache and when the cache was populated, the positions column was not loaded
-            let positions = self.read_positions(token_id, metrics).await?;
+            let (positions, charge) = self.read_positions(token_id, metrics).await?.into_parts();
             posting.set_cached_positions(&positions);
+            posting.hold_read(charge);
         }
 
         Ok(posting)
@@ -898,14 +898,14 @@ impl PostingListReader {
         }
 
         let exact_key = posting_list_group_cache_key(token_id, exact_end, self.has_impacts);
-        if let Some(group) = self.index_cache.get_with_key(&exact_key).await {
+        if let Some(group) = get_cached(&self.index_cache, &exact_key, metrics).await {
             return self
                 .posting_from_group(token_id, token_id, exact_end, group.as_ref(), metrics)
                 .await
                 .map(Some);
         }
 
-        let Some(group) = self.index_cache.get_with_key(&group_key).await else {
+        let Some(group) = get_cached(&self.index_cache, &group_key, metrics).await else {
             return Ok(None);
         };
         // A persistent group can avoid a remote source read. Retain a compact
@@ -945,24 +945,39 @@ impl PostingListReader {
         end: u32,
         metrics: &dyn MetricsCollector,
     ) -> Result<PostingList> {
-        let result = self
-            .index_cache
-            .get_or_insert_with_key_hit(
-                posting_list_group_cache_key(start, end, self.has_impacts),
-                || async move {
-                    metrics.record_part_load();
-                    info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
-                    self.load_posting_list_group(start, end, metrics).await
-                },
-            )
-            .await;
+        let result = get_or_load(
+            &self.index_cache,
+            posting_list_group_cache_key(start, end, self.has_impacts),
+            metrics,
+            || async {
+                self.reader
+                    .get()
+                    .await?
+                    .estimate_read(
+                        &[start as usize..end as usize],
+                        Some(&self.posting_group_columns(start, end).await),
+                    )
+                    .await
+            },
+            || async move {
+                metrics.record_part_load();
+                info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
+                self.load_posting_list_group(start, end, metrics).await
+            },
+        )
+        .await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
         let (group, _) = result?;
-        self.posting_from_group(token_id, start, end, group.as_ref(), metrics)
-            .await
+        let (group, charge) = group.into_parts();
+        // The query's slice keeps the whole group's buffers.
+        let mut posting = self
+            .posting_from_group(token_id, start, end, group.as_ref(), metrics)
+            .await?;
+        posting.hold_read(charge);
+        Ok(posting)
     }
 
     async fn posting_from_group(
@@ -1078,15 +1093,9 @@ impl PostingListReader {
         self.grouping.range_for_token(token_id, self.len())
     }
 
-    /// Read rows `[start, end)` into one compact Arrow-backed cache value.
-    /// Positions are excluded; phrase queries load them on demand via
-    /// [`Self::read_positions`].
-    async fn load_posting_list_group(
-        &self,
-        start: u32,
-        end: u32,
-        metrics: &dyn MetricsCollector,
-    ) -> Result<PostingListGroup> {
+    /// The columns a posting group of rows `[start, end)` reads: a single
+    /// token whose metadata is already loaded skips the metadata columns.
+    async fn posting_group_columns(&self, start: u32, end: u32) -> Vec<&'static str> {
         let skip_metadata_cols = if start + 1 == end {
             match &self.metadata {
                 PostingMetadata::LegacyV1 { .. } => true,
@@ -1110,6 +1119,19 @@ impl PostingListReader {
         if self.has_impacts {
             columns.push(IMPACT_COL);
         }
+        columns
+    }
+
+    /// Read rows `[start, end)` into one compact Arrow-backed cache value.
+    /// Positions are excluded; phrase queries load them on demand via
+    /// [`Self::read_positions`].
+    async fn load_posting_list_group(
+        &self,
+        start: u32,
+        end: u32,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PostingListGroup> {
+        let columns = self.posting_group_columns(start, end).await;
         let batch = self
             .reader
             .for_query(Some(metrics))
