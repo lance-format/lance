@@ -635,7 +635,8 @@ async fn collect_manifest_statistics(
     let mut stale = HashMap::new();
     let check_plain_fts = dataset.manifest().uses_stable_row_ids();
     let fts_withdrawals = if check_plain_fts
-        && (options.include_segment_stats || reuse_coverage.is_some())
+        && (options.include_segment_stats
+            || (options.include_coverage_gaps && reuse_coverage.is_some()))
         && segments
             .iter()
             .any(|segment| plain_fts_coverage_requires_verification(segment))

@@ -2236,8 +2236,7 @@ async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() 
     }
 }
 
-#[tokio::test]
-async fn tagged_fts_withdrawals_keep_both_query_plans_warm() {
+async fn tagged_fts_with_false_coverage(uri: &str, external: bool) -> (Dataset, IndexMetadata) {
     let batch = arrow_array::record_batch!(
         ("i", Int32, [0, 1, 2, 3]),
         ("text", Utf8, ["old", "old", "new", "new"])
@@ -2246,7 +2245,7 @@ async fn tagged_fts_withdrawals_keep_both_query_plans_warm() {
     let rows = |start| RecordBatchIterator::new([Ok(batch.slice(start, 2))], batch.schema());
     let mut dataset = Dataset::write(
         rows(0),
-        "memory://",
+        uri,
         Some(WriteParams {
             enable_stable_row_ids: true,
             ..Default::default()
@@ -2298,7 +2297,70 @@ async fn tagged_fts_withdrawals_keep_both_query_plans_warm() {
         transitions: vec![transition],
     }
     .encode_to_vec();
-    let fri = install(&mut dataset, content, live, false).await;
+    let fri = install(&mut dataset, content, live, external).await;
+    (dataset, fri)
+}
+
+#[tokio::test]
+async fn default_fts_statistics_skip_external_reuse_ledger() {
+    use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_budgeted_failing_reads;
+    use crate::index::IndexScanStatisticsOptions;
+    use std::sync::atomic::Ordering;
+
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let (mut dataset, fri) = tagged_fts_with_false_coverage(dir.as_str(), true).await;
+    let stored = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap();
+    persist_fixture(&mut dataset, stored.as_ref().clone()).await;
+    let (dataset, remaining) = open_with_budgeted_failing_reads(
+        dir.as_str(),
+        format!("{}/details.binpb", fri.uuid),
+        usize::MAX,
+    )
+    .await;
+    let stats = dataset
+        .index_scan_statistics("text_idx", IndexScanStatisticsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(remaining.load(Ordering::SeqCst), usize::MAX);
+    assert!(stats.coverage.is_none());
+    assert!(stats.segments[0].covered_fragment_ids.is_none());
+
+    let detailed = IndexScanStatisticsOptions::default().with_segment_stats(true);
+    dataset
+        .index_scan_statistics("text_idx", detailed)
+        .await
+        .unwrap_err();
+    assert!(remaining.load(Ordering::SeqCst) < usize::MAX);
+    remaining.store(0, Ordering::SeqCst);
+
+    // The two new rows are absent from the postings despite the stored claim.
+    let hits = dataset
+        .scan()
+        .with_fts_index_name("text_idx")
+        .unwrap()
+        .full_text_search(lance_index::scalar::FullTextSearchQuery::new("new".into()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = hits["i"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3]);
+    let stats = dataset
+        .index_scan_statistics("text_idx", detailed)
+        .await
+        .unwrap();
+    assert_eq!(
+        stats.coverage.unwrap().uncovered_fragment_ids,
+        RoaringBitmap::from_iter([10])
+    );
+}
+
+#[tokio::test]
+async fn tagged_fts_withdrawals_keep_both_query_plans_warm() {
+    let (dataset, fri) = tagged_fts_with_false_coverage("memory://", false).await;
     let listing = dataset.load_indices().await.unwrap();
     let claimed = listing.iter().find(|idx| idx.name == "text_idx").unwrap();
     assert_eq!(
