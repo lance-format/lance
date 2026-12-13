@@ -205,6 +205,14 @@ impl V20PageController for DeferredBlobDescriptions {
         .boxed()
     }
 
+    fn loaded_metadata_rows_from(&self, rows_to_skip: u64) -> u64 {
+        if self.ready.lock().unwrap().is_some() {
+            self.num_rows.saturating_sub(rows_to_skip)
+        } else {
+            0
+        }
+    }
+
     fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64> {
         if num_rows == 0 {
             return Ok(0);

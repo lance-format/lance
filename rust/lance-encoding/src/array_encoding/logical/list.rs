@@ -455,6 +455,14 @@ impl std::fmt::Debug for DeferredListPageState {
 }
 
 impl DeferredListPageState {
+    fn use_child_window(&self) -> bool {
+        fixed_width_bytes_per_row(&self.items_type).is_none()
+            || self
+                .admission
+                .upgrade()
+                .is_some_and(|a| a.is_child_window())
+    }
+
     fn get_window_covering(
         &self,
         start_row: u64,
@@ -693,14 +701,14 @@ impl V20PageController for DeferredListPageState {
             }
 
             // For variable-width child item types (e.g. List<LargeBinary>, List<Utf8>,
-            // List<List<...>>), maintain a bounded sliding child-metadata window covering
-            // `[rows_to_skip .. parent_end)` within the current parent offsets window rather
-            // than scheduling every child item in the entire parent page up front.
+            // List<List<...>>) — and for nested inner lists with fixed-width leaves
+            // (e.g. List<List<UInt8>>) so outer window slides discover and hand off leaf
+            // decompression caches — maintain a bounded sliding child-metadata window covering
+            // `[rows_to_skip .. parent_end)` within the current parent offsets window.
             // Always cover at least `min_end` (`rows_to_skip + min_rows.max(1)`) so nested
             // `List<List<...>>` single-row admission sums exact leaf lengths across every
             // inner list belonging to an indivisible outer row before any payload I/O.
-            if fixed_width_bytes_per_row(&self.items_type).is_none() && rows_to_skip < self.num_rows
-            {
+            if self.use_child_window() && rows_to_skip < self.num_rows {
                 let offsets = self.get_window_covering(rows_to_skip, min_end)?;
                 let required_parent_end = min_end.min(offsets.end_row);
                 let existing = self.child_window.lock().unwrap().clone();
@@ -793,6 +801,7 @@ impl V20PageController for DeferredListPageState {
                     // when items are themselves nested lists since each inner list can fan out.
                     let is_nested_list =
                         matches!(self.items_type, DataType::List(_) | DataType::LargeList(_));
+                    let is_fixed_child = fixed_width_bytes_per_row(&self.items_type).is_some();
                     let meta_floor = if active_cols <= 4 {
                         1024 * 1024
                     } else {
@@ -835,7 +844,8 @@ impl V20PageController for DeferredListPageState {
                                 parent_cfg.pool_budget
                             )));
                         }
-                        if required_items > max_window_items
+                        if !is_fixed_child
+                            && required_items > max_window_items
                             && required_items.saturating_mul(24) > parent_cfg.pool_budget / 2
                         {
                             if let Some(prev) = prev_window
@@ -852,20 +862,29 @@ impl V20PageController for DeferredListPageState {
                             )));
                         }
                     }
-                    let max_lookahead_items = if parent_cfg.pool_budget < u64::MAX {
-                        max_window_items.min((parent_cfg.pool_budget / 2) / 24)
+                    let mut parent_end = if is_fixed_child {
+                        // Fixed-width child pages retain O(1) range metadata (no per-item
+                        // offset arrays), so the child window can cover the full inner
+                        // parent offsets window while still loading payloads lazily per batch.
+                        offsets.end_row
                     } else {
-                        max_window_items
-                    };
-                    let mut parent_end = required_parent_end;
-                    while parent_end < offsets.end_row {
-                        let rel_next = (parent_end + 1 - offsets.start_row) as usize;
-                        let next_items = offsets.offsets[rel_next] - item_base;
-                        if next_items > max_lookahead_items {
-                            break;
+                        let max_lookahead_items = if parent_cfg.pool_budget < u64::MAX {
+                            max_window_items.min((parent_cfg.pool_budget / 2) / 24)
+                        } else {
+                            max_window_items
+                        };
+                        let mut end = required_parent_end;
+                        while end < offsets.end_row {
+                            let rel_next = (end + 1 - offsets.start_row) as usize;
+                            let next_items = offsets.offsets[rel_next] - item_base;
+                            if next_items > max_lookahead_items {
+                                break;
+                            }
+                            end += 1;
                         }
-                        parent_end += 1;
-                    }
+                        end
+                    };
+                    parent_end = parent_end.max(required_parent_end);
                     let rel_parent_end = (parent_end - offsets.start_row) as usize;
 
                     let window_item_ranges = coalesce_physical_ranges(
@@ -1008,7 +1027,7 @@ impl V20PageController for DeferredListPageState {
             }
             w.clone()
         };
-        if fixed_width_bytes_per_row(&self.items_type).is_some() {
+        if !self.use_child_window() {
             return offsets.end_row - rows_to_skip;
         }
         let window = {
@@ -1026,19 +1045,16 @@ impl V20PageController for DeferredListPageState {
             return max_parent_end - rows_to_skip;
         };
         let rel_start = (rows_to_skip - offsets.start_row) as usize;
+        let rel_max_end = (max_parent_end - offsets.start_row) as usize;
         let item_start = offsets.offsets[rel_start];
         let rel_item_start = item_start - window.item_base;
         let child_loaded = child_admission.loaded_metadata_rows_from(rel_item_start);
         let max_item_end = item_start.saturating_add(child_loaded);
-        let mut p = rows_to_skip;
-        while p < max_parent_end {
-            let next_item_end = offsets.offsets[(p + 1 - offsets.start_row) as usize];
-            if next_item_end > max_item_end {
-                break;
-            }
-            p += 1;
+        if offsets.offsets[rel_max_end] <= max_item_end {
+            return max_parent_end - rows_to_skip;
         }
-        p - rows_to_skip
+        let slice = &offsets.offsets[rel_start + 1..=rel_max_end];
+        slice.partition_point(|&end_off| end_off <= max_item_end) as u64
     }
 
     fn loaded_chunk_rows_from(&self, rows_to_skip: u64) -> Option<u64> {
@@ -1083,7 +1099,7 @@ impl V20PageController for DeferredListPageState {
         let item_start = offsets.offsets[rel_start];
         let item_end = offsets.offsets[rel_end];
         let num_items = item_end.saturating_sub(item_start);
-        let payload = if fixed_width_bytes_per_row(&self.items_type).is_none() {
+        let payload = if self.use_child_window() {
             let window = self.child_window.lock().unwrap().clone();
             if let Some(w) = window
                 && rows_to_skip >= w.parent_start
@@ -1129,7 +1145,7 @@ impl V20PageController for DeferredListPageState {
             let rel_start = (rows_to_skip - offsets.start_row) as usize;
             let rel_end = (end_row - offsets.start_row) as usize;
             let maybe_window = self.child_window.lock().unwrap().clone();
-            if fixed_width_bytes_per_row(&self.items_type).is_none() {
+            if self.use_child_window() {
                 let Some(window) = maybe_window
                     .filter(|w| rows_to_skip >= w.parent_start && end_row <= w.parent_end)
                 else {

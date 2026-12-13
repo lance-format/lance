@@ -268,15 +268,20 @@ const MAX_CONCURRENT_V20_PAGE_LOADS: usize = 4;
 /// Bounded sliding-window concurrency for uncapped plain scans (`pool_budget == u64::MAX`)
 /// so multi-page remote scans overlap object-store RTTs while releasing each finished
 /// page's decompression cache immediately on completion.
-const MAX_CONCURRENT_V20_PLAIN_SCAN_PAGE_LOADS: usize = 16;
+const MAX_CONCURRENT_V20_PLAIN_SCAN_PAGE_LOADS: usize = 24;
 
 /// Bounded concurrency for Phase-1 child offset metadata reads across sparse pages.
-const MAX_CONCURRENT_V20_OFFSET_LOADS: usize = 32;
+const MAX_CONCURRENT_V20_OFFSET_LOADS: usize = 64;
 
 /// Bounded decoded output prefetch budget for plain scans with tiny `batch_size_bytes`
 /// (e.g. `4 KiB` on remote object storage) so sparse multi-page scans overlap S3 RTTs
 /// across multiple rows while still emitting exact `batch_size_bytes`-bounded output batches.
-const PLAIN_SCAN_PREFETCH_BYTES: u64 = 4 * 1024 * 1024;
+const PLAIN_SCAN_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Hard upper bound on speculative rows prefetched beyond `safe_rows` on uncapped plain scans,
+/// independent of the caller's requested `batch_size`, so early stream cancellation never
+/// triggers unbounded speculative page reads.
+const PLAIN_SCAN_MAX_PREFETCH_ROWS: u64 = 256;
 
 /// Cached decompressed LZ4 page buffer retained for multi-batch reuse when memory permits.
 ///
@@ -1231,7 +1236,7 @@ impl V20AdmissionController {
                 .iter()
                 .any(|(start_row, _, c)| c.has_loaded_chunk_at(rows_drained - *start_row))
         {
-            let mut max_prefetch = max_rows.max(256);
+            let mut max_prefetch = safe_rows.max(PLAIN_SCAN_MAX_PREFETCH_ROWS);
             for (start_row, end_row, controller) in &active {
                 let skip = rows_drained - *start_row;
                 let page_rem = *end_row - rows_drained;
@@ -5150,6 +5155,353 @@ mod tests {
             admission.codec_pool().retained_lz4_bytes(),
             0,
             "sparse compressed List<UInt8> leaked retained LZ4 cache at EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_budgeted_blob_descriptions_loads_metadata_before_sizing() {
+        // Exact Gate 2 Step 2A Round-10 Finding 1 regression:
+        // A nonempty V2.0 blob column read with `batch_size_bytes` MUST report
+        // `loaded_metadata_rows_from == 0` until `DeferredBlobDescriptions::ensure_offsets_loaded`
+        // finishes, so Phase 1 initializes descriptions before Phase 2 calls `prefix_decoded_bytes`.
+        let num_rows = 4usize;
+        let blob_len = 4096usize;
+        let blobs: Vec<Vec<u8>> = (0..num_rows)
+            .map(|r| {
+                let mut v = vec![((r * 29 + 7) & 0xFF) as u8; blob_len];
+                v[0..8].copy_from_slice(&(r as u64).to_le_bytes());
+                v
+            })
+            .collect();
+
+        let mut file_buf = Vec::<u8>::new();
+        let mut packed_desc = Vec::<u8>::with_capacity(num_rows * 16);
+        for b in &blobs {
+            let pos = file_buf.len() as u64;
+            file_buf.extend_from_slice(b);
+            packed_desc.extend_from_slice(&pos.to_le_bytes());
+            packed_desc.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        }
+        let desc_pos = file_buf.len() as u64;
+        file_buf.extend_from_slice(&packed_desc);
+        let desc_size = packed_desc.len() as u64;
+
+        let inner_u64 = ProtobufUtils::flat_encoding(64, 0, None);
+        let packed_enc = crate::format::pb::ArrayEncoding {
+            array_encoding: Some(
+                crate::format::pb::array_encoding::ArrayEncoding::PackedStruct(
+                    crate::format::pb::PackedStruct {
+                        inner: vec![inner_u64.clone(), inner_u64],
+                        buffer: Some(crate::format::pb::Buffer {
+                            buffer_index: 0,
+                            buffer_type: crate::format::pb::buffer::BufferType::Page as i32,
+                        }),
+                    },
+                ),
+            ),
+        };
+        let desc_page = PageInfo {
+            num_rows: num_rows as u64,
+            priority: 0,
+            encoding: PageEncoding::Legacy(packed_enc),
+            buffer_offsets_and_sizes: Arc::from([(desc_pos, desc_size)]),
+        };
+        let blob_col_enc = crate::format::pb::ColumnEncoding {
+            column_encoding: Some(crate::format::pb::column_encoding::ColumnEncoding::Blob(
+                Box::new(crate::format::pb::Blob {
+                    inner: Some(Box::new(crate::format::pb::ColumnEncoding {
+                        column_encoding: Some(
+                            crate::format::pb::column_encoding::ColumnEncoding::Values(()),
+                        ),
+                    })),
+                }),
+            )),
+        };
+        let col = Arc::new(crate::decoder::ColumnInfo::new(
+            0,
+            Arc::from([desc_page]),
+            vec![],
+            blob_col_enc,
+        ));
+
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("lance-encoding:blob".to_string(), "true".to_string());
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("blob", DataType::LargeBinary, true).with_metadata(meta),
+        ]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+
+        let io = TrackingMemIo::new(file_buf);
+        let admission = V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(4096));
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &[0u32],
+                &[col],
+                &vec![],
+                num_rows as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                None,
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            num_rows as u64,
+            num_rows as u32,
+            false,
+            false,
+            false,
+            rx,
+            Some(4096),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_range(
+            0..num_rows as u64,
+            &FilterExpression::no_filter(),
+            tx,
+            io.clone(),
+        );
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let mut seen = 0usize;
+        let mut batches = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            batches += 1;
+            let arr = b.column(0).as_binary::<i64>();
+            for r in 0..b.num_rows() {
+                assert_eq!(arr.value(r), blobs[seen].as_slice());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, num_rows);
+        assert!(
+            batches >= num_rows,
+            "expected 4 KiB budgeted blob scan to split 4 x 4 KiB blobs into >= 4 batches, got {batches}"
+        );
+    }
+
+    #[cfg(feature = "lz4")]
+    #[tokio::test]
+    async fn test_v20_nested_fixed_width_list_sliding_window_preserves_lz4_reuse() {
+        // Exact Gate 2 Step 2A Round-10 Finding 2 regression:
+        // `List<List<UInt8>>` with 8,192 rows x 1 inner list x 1 KiB sharing ONE 8 MiB
+        // LZ4 leaf page (`batch_size_bytes = 4096`). Outer windows cross 13+ slides; inner
+        // list MUST discover and hand off the shared leaf LZ4 cache (`full_lz4_reads == 1`,
+        // final `retained_lz4_bytes == 0`).
+        let num_rows = 8_192usize;
+        let inner_len = 1024usize;
+        let total_bytes = num_rows * inner_len;
+        let mut raw = vec![0u8; total_bytes];
+        for r in 0..num_rows {
+            let start = r * inner_len;
+            raw[start..start + inner_len].fill(((r % 251) as u8).wrapping_add(1));
+            raw[start..start + 8].copy_from_slice(&(r as u64).to_le_bytes());
+        }
+        let lz4_cfg = CompressionConfig::new(CompressionScheme::Lz4, None);
+        let compressor = GeneralBufferCompressor::get_compressor(lz4_cfg).unwrap();
+        let mut comp = Vec::new();
+        compressor.compress(&raw, &mut comp).unwrap();
+
+        let mut file_buf = Vec::<u8>::new();
+        let outer_lens = vec![Some(1u64); num_rows];
+        let inner_lens = vec![Some(inner_len as u64); num_rows];
+        let outer_page = append_v20_list_offsets_page(&mut file_buf, &outer_lens);
+        let inner_page = append_v20_list_offsets_page(&mut file_buf, &inner_lens);
+        let leaf_pos = file_buf.len() as u64;
+        file_buf.extend_from_slice(&comp);
+        let lz4_buf_size = comp.len() as u64;
+        let leaf_page = PageInfo {
+            num_rows: total_bytes as u64,
+            priority: 0,
+            encoding: PageEncoding::Legacy(ProtobufUtils::flat_encoding(8, 0, Some(lz4_cfg))),
+            buffer_offsets_and_sizes: Arc::from([(leaf_pos, lz4_buf_size)]),
+        };
+
+        let leaf_field = Arc::new(ArrowField::new("item", DataType::UInt8, false));
+        let inner_field = Arc::new(ArrowField::new("item", DataType::List(leaf_field), true));
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "nested_u8",
+            DataType::List(inner_field),
+            true,
+        )]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+        let columns = vec![
+            make_v20_column(0, vec![outer_page]),
+            make_v20_column(1, vec![inner_page]),
+            make_v20_column(2, vec![leaf_page]),
+        ];
+
+        let io = TrackingMemIo::new(file_buf);
+        let admission = V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(4096));
+        let col_indices = vec![0u32, 1u32, 2u32];
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &col_indices,
+                &columns,
+                &vec![],
+                num_rows as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                None,
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            num_rows as u64,
+            num_rows as u32,
+            false,
+            false,
+            false,
+            rx,
+            Some(4096),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_range(
+            0..num_rows as u64,
+            &FilterExpression::no_filter(),
+            tx,
+            io.clone(),
+        );
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let mut row_cursor = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            let outer = b.column(0).as_list::<i32>();
+            for r in 0..b.num_rows() {
+                let inner_arr = outer.value(r);
+                let inner = inner_arr.as_list::<i32>();
+                assert_eq!(inner.len(), 1);
+                let leaf_arr = inner.value(0);
+                let vals = leaf_arr
+                    .as_primitive::<arrow_array::types::UInt8Type>()
+                    .values();
+                let start = row_cursor * inner_len;
+                assert_eq!(vals.as_ref(), &raw[start..start + inner_len]);
+                row_cursor += 1;
+            }
+        }
+        assert_eq!(row_cursor, num_rows);
+
+        let full_lz4_reads = io
+            .read_sizes()
+            .into_iter()
+            .filter(|&sz| sz == lz4_buf_size)
+            .count();
+        assert_eq!(
+            full_lz4_reads, 1,
+            "nested List<List<UInt8>> across 13+ outer windows of one 8 MiB LZ4 leaf page must read the leaf page ONCE, got {full_lz4_reads}"
+        );
+        assert_eq!(
+            admission.codec_pool().retained_lz4_bytes(),
+            0,
+            "nested fixed-width list scan leaked retained LZ4 cache at EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_plain_scan_prefetch_bounded_to_256_rows_regardless_of_batch_size() {
+        // Exact Gate 2 Step 2A Round-10 Finding 3 regression:
+        // With 1,024 rows of 1 KiB `List<UInt8>`, `batch_size = 1024`, and
+        // `batch_size_bytes = 4096`, pulling ONLY the first batch (3 rows) and cancelling
+        // MUST NOT prefetch 1,023 rows (<= 256 rows = 256 KiB of payload read).
+        let num_rows = 1024usize;
+        let row_len = 1024usize;
+        let mut raw = vec![0u8; num_rows * row_len];
+        for r in 0..num_rows {
+            let start = r * row_len;
+            raw[start..start + row_len].fill((r & 0xFF) as u8);
+            raw[start..start + 8].copy_from_slice(&(r as u64).to_le_bytes());
+        }
+        let mut file_buf = Vec::<u8>::new();
+        let parent_lens = vec![Some(row_len as u64); num_rows];
+        let parent_page = append_v20_list_offsets_page(&mut file_buf, &parent_lens);
+        let child_page = append_v20_u8_page(&mut file_buf, &raw);
+
+        let item_field = Arc::new(ArrowField::new("item", DataType::UInt8, false));
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "bytes",
+            DataType::List(item_field),
+            true,
+        )]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+        let columns = vec![
+            make_v20_column(0, vec![parent_page]),
+            make_v20_column(1, vec![child_page]),
+        ];
+
+        let io = TrackingMemIo::new(file_buf);
+        let admission = V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(4096));
+        let col_indices = vec![0u32, 1u32];
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &col_indices,
+                &columns,
+                &vec![],
+                num_rows as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                None,
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            num_rows as u64,
+            num_rows as u32,
+            false,
+            false,
+            false,
+            rx,
+            Some(4096),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_range(
+            0..num_rows as u64,
+            &FilterExpression::no_filter(),
+            tx,
+            io.clone(),
+        );
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), 3);
+        drop(stream);
+
+        // Parent offsets are 1,024 * 8 B = 8 KiB; speculative payload prefetch MUST stay
+        // <= 256 rows (256 KiB), never reading the full 1,024 KiB payload on batch 1.
+        let total_read_bytes: u64 = io.read_sizes().into_iter().sum();
+        assert!(
+            total_read_bytes <= 256 * 1024 + 16 * 1024,
+            "first-batch speculative prefetch read {total_read_bytes} B (> 256 rows + 16 KiB offsets)"
         );
     }
 }
