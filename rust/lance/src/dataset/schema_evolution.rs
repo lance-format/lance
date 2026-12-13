@@ -32,6 +32,7 @@ use lance_arrow::{
 use lance_core::datatypes::{
     Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
+    format_field_path_minimal,
 };
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::constants::{
@@ -538,7 +539,14 @@ pub(super) async fn add_columns_to_fragments(
             };
             let mapper = Box::new(mapper);
 
-            let read_columns = Some(read_schema.field_names().into_iter().cloned().collect());
+            // The updater takes field paths, so quote names that contain a backtick.
+            let read_columns = Some(
+                read_schema
+                    .field_names()
+                    .into_iter()
+                    .map(|name| format_field_path_minimal(&[name]))
+                    .collect(),
+            );
             let result =
                 add_columns_impl(fragments, read_columns, mapper, batch_size, None, None).await?;
             Ok((output_schema, result.fragments, result.fragments_to_cleanup))
@@ -2522,6 +2530,43 @@ mod test {
             "{err}"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_add_columns_sql_reads_literal_column_names() -> Result<()> {
+        let batch = arrow_array::record_batch!(
+            ("a`b", Int64, [1, 2, 3, 4]),
+            ("`c`", Int64, [10, 20, 30, 40])
+        )?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "total".into(),
+                    "`a``b` + ```c```".into(),
+                )]),
+                None,
+                None,
+            )
+            .await?;
+
+        let actual = dataset.scan().try_into_batch().await?;
+        let expected = arrow_array::record_batch!(
+            ("a`b", Int64, [1, 2, 3, 4]),
+            ("`c`", Int64, [10, 20, 30, 40]),
+            ("total", Int64, [11, 22, 33, 44])
+        )?;
+        assert_eq!(actual, expected);
         Ok(())
     }
 
