@@ -357,7 +357,7 @@ impl Dataset {
             )));
         }
         let all_btree = source_segments.iter().all(segment_has_btree_details);
-        let (has_srid_fri, prove_btree_coverage) = if self.manifest.uses_stable_row_ids() {
+        let (has_srid_fri, unproven_btree_coverage) = if self.manifest.uses_stable_row_ids() {
             let registered = self.table_view().to_table().load_index_metadata().await?;
             let has_srid_fri = has_frag_reuse_with_stable_row_ids(&self.manifest, &registered);
             let fri_entry = registered
@@ -366,18 +366,21 @@ impl Dataset {
             // The first v0 compaction can retire the output of a merge made
             // before FRI exists. Validate its inputs before certifying it.
             let prove_btree_coverage = all_btree && !uses_tagged_fri(&self.manifest, fri_entry);
-            if has_srid_fri || prove_btree_coverage {
-                validate_srid_merge_sources(
+            let unproven = if has_srid_fri || prove_btree_coverage {
+                let unproven = validate_srid_merge_sources(
                     self,
                     &mut source_segments,
                     &registered,
                     prove_btree_coverage,
                 )
                 .await?;
-            }
-            (has_srid_fri, prove_btree_coverage)
+                prove_btree_coverage.then_some(unproven)
+            } else {
+                None
+            };
+            (has_srid_fri, unproven)
         } else {
-            (false, false)
+            (false, None)
         };
         let source_ids: HashSet<_> = source_segments.iter().map(|segment| segment.uuid).collect();
         // On a tagged table the staged segments are validated against this
@@ -657,10 +660,16 @@ impl Dataset {
         }
         if !source_ids.contains(&merged_segment.uuid) {
             super::fts_covering::record_population(&mut merged_segment, self);
-            if prove_btree_coverage || (has_srid_fri && all_zonemap) {
-                // Merged zones can retain earlier boundaries. A merged BTree
-                // needs its own build proof if a later compaction retires its
-                // sources, even when both inputs use the same snapshot.
+            if let Some(unproven) = unproven_btree_coverage {
+                // A later v0 compaction may retire these sources. Certify a
+                // same-snapshot merge only if its output kept proven coverage.
+                if let Some(coverage) = &merged_segment.fragment_bitmap
+                    && coverage.is_disjoint(&unproven)
+                {
+                    record_built_coverage(self, &merged_segment).await?;
+                }
+            } else if has_srid_fri && all_zonemap {
+                // Merged zones can retain earlier boundaries.
                 record_built_coverage(self, &merged_segment).await?;
             } else {
                 record_written_coverage(self, &merged_segment).await?;

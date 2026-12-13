@@ -3983,6 +3983,60 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_srid_btree_merge_keeps_coverage_for_caller_uuid_without_fri() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_srid_dataset(dir.as_str(), 100).await;
+        let index_type = IndexType::BTree;
+        let uuid = Uuid::new_v4();
+        let source = CreateIndexBuilder::new(
+            &mut dataset,
+            &["value"],
+            index_type,
+            &srid_test_index_params(index_type),
+        )
+        .name(SCALAR_INDEX.into())
+        .index_uuid(uuid)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        assert_eq!(source.uuid, uuid);
+        let live = dataset.fragment_bitmap().as_ref();
+        assert_eq!(source.fragment_bitmap.as_ref(), Some(live));
+        let merged = dataset
+            .merge_existing_index_segments(vec![source])
+            .await
+            .unwrap();
+        assert_eq!(merged.fragment_bitmap.as_ref(), Some(live));
+        let receipt = dataset
+            .indice_files_dir(&merged)
+            .unwrap()
+            .join(merged.uuid.to_string())
+            .join(STAGED_COVERAGE_FILE);
+        assert!(
+            !dataset
+                .object_store_for_index(&merged)
+                .await
+                .unwrap()
+                .exists(&receipt)
+                .await
+                .unwrap()
+        );
+        let published = CommitBuilder::new(Arc::new(dataset.clone()))
+            .execute(Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(coverage(&segments(&published, SCALAR_INDEX).await), *live);
+        assert_srid_index_ids(&published, index_type, "value = 53", &[53]).await;
+    }
+
     #[rstest::rstest]
     #[case::attached_restore(false, false, false)]
     #[case::attached_restore_with_receipt(false, true, false)]
@@ -3994,6 +4048,10 @@ mod tests {
         #[case] with_receipt: bool,
         #[case] intermediate_merge: bool,
     ) {
+        use datafusion::scalar::ScalarValue;
+        use lance_core::utils::address::RowAddress;
+        use lance_index::scalar::{SargableQuery, SearchResult};
+
         let dir = TempStrDir::default();
         let mut restored = write_srid_dataset(dir.as_str(), 200).await;
         let index_type = IndexType::BTree;
@@ -4024,8 +4082,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stale.dataset_version, restored.version_id());
-        let stale_sources = RoaringBitmap::from_iter([0, 1]);
-        assert_eq!(stale.fragment_bitmap.as_ref(), Some(&stale_sources));
+        let kept_live = RoaringBitmap::from_iter([0, 1]);
+        let actual_coverage = if detached {
+            // The attached history cannot prove fragment 0 on the detached
+            // target. Fragment 1 still holds the detached value rewrite.
+            RoaringBitmap::from_iter([1])
+        } else {
+            kept_live.clone()
+        };
+        assert_eq!(stale.fragment_bitmap.as_ref(), Some(&actual_coverage));
+        let index = crate::index::scalar::open_scalar_index_with_plan(
+            &updated,
+            "value",
+            &stale,
+            None,
+            crate::index::frag_reuse::OpenPurpose::Maintenance,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let SearchResult::Exact(matches) = index
+            .search(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(555))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected an exact BTree match");
+        };
+        assert_eq!(
+            matches.true_rows().row_addrs().unwrap().collect::<Vec<_>>(),
+            [RowAddress::new_from_parts(1, 3)]
+        );
         if !with_receipt {
             remove_staged_coverage_receipt(&updated, &stale).await;
         }
@@ -4047,9 +4136,9 @@ mod tests {
         .await
         .unwrap();
         let live = restored.fragment_bitmap().as_ref();
-        let compacted = live - &stale_sources;
+        let compacted = live - &kept_live;
         assert_eq!(compacted.len(), 1);
-        assert!(stale_sources.is_subset(live));
+        assert!(kept_live.is_subset(live));
         assert!(live.is_disjoint(fresh.fragment_bitmap.as_ref().unwrap()));
         let stale = if intermediate_merge {
             let merged = restored

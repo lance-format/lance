@@ -1179,7 +1179,7 @@ pub(super) async fn validate_srid_merge_sources(
     sources: &mut [IndexMetadata],
     registered: &[IndexMetadata],
     prove_btree_coverage: bool,
-) -> Result<()> {
+) -> Result<RoaringBitmap> {
     let v0 = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let mut history = None;
     let mut historical_sources = Vec::with_capacity(sources.len());
@@ -1211,16 +1211,16 @@ pub(super) async fn validate_srid_merge_sources(
         // but resolve to overlapping physical rows.
         super::segment::validate_segment_metadata("uncommitted", sources)?;
     }
+    let mut without_build_proof = RoaringBitmap::new();
     if !prove_btree_coverage {
-        return Ok(());
+        return Ok(without_build_proof);
     }
     let remaps_sources = v0
         .as_ref()
         .is_some_and(|reuse| append::fragment_reuse_affects_segments(reuse, sources.iter()));
     for (source, historical) in sources.iter_mut().zip(historical_sources) {
-        // Even a merge with no remapping writes a new receipt. Attached
-        // history cannot prove the origin of copied postings from an earlier
-        // receiptless merge, which may have built them on a detached snapshot.
+        // Attached history cannot prove the origin of copied postings from
+        // an earlier receiptless merge built on a detached snapshot.
         let Some(coverage) = &source.fragment_bitmap else {
             continue;
         };
@@ -1248,7 +1248,13 @@ pub(super) async fn validate_srid_merge_sources(
         {
             unproven -= &build.physical;
         }
-        withdraw_unverified_coverage(source, &unproven);
+        if v0.is_none() {
+            // Receiptless builds are usable on tables without FRI. Preserve
+            // their coverage without certifying it for a later v0 rewrite.
+            without_build_proof |= &unproven;
+        } else {
+            withdraw_unverified_coverage(source, &unproven);
+        }
         // The non-remapping path already normalizes live coverage. Check it
         // here when a sibling's v0 rewrite can advance the output watermark.
         if remaps_sources {
@@ -1256,7 +1262,7 @@ pub(super) async fn validate_srid_merge_sources(
             withdraw_unverified_coverage(source, &unverified);
         }
     }
-    Ok(())
+    Ok(without_build_proof)
 }
 
 async fn unverified_coverage(
