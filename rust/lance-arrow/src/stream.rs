@@ -799,4 +799,39 @@ mod tests {
         assert_eq!(vrows, 128);
         assert!(vslices >= 16);
     }
+
+    #[test]
+    fn test_rechunk_sliced_dictionary_utf8_view_drops_unused_buffer() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+        use arrow_array::{ArrayRef, DictionaryArray, Int32Array, StringViewArray};
+        use futures::TryStreamExt;
+        use futures::executor::block_on;
+
+        let big = "x".repeat(4 * 1024 * 1024);
+        let values = StringViewArray::from(vec![big.as_str(), "short"]).slice(1, 1);
+        let dict =
+            DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0; 8]), Arc::new(values))
+                .unwrap();
+        let batch = RecordBatch::try_from_iter([("d", Arc::new(dict) as ArrayRef)]).unwrap();
+        let schema = batch.schema();
+        let cap = 64 * 1024;
+        let input = stream::iter([Ok::<_, ArrowError>(batch)]);
+        let chunks: Vec<RecordBatch> =
+            block_on(rechunk_stream_by_size_deep_copy(input, schema, 0, cap).try_collect())
+                .unwrap();
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].num_rows(), 8);
+        assert!(
+            chunks[0].get_array_memory_size() <= cap,
+            "compacted dictionary Utf8View batch must release unused 4 MiB buffer, got {}",
+            chunks[0].get_array_memory_size()
+        );
+        let out = chunks[0].column(0).as_dictionary::<Int32Type>();
+        let out_vals = out.values().as_string_view();
+        for i in 0..out.len() {
+            assert_eq!(out_vals.value(out.keys().value(i) as usize), "short");
+        }
+    }
 }

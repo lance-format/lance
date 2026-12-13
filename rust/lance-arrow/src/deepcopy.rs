@@ -276,14 +276,15 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
 
     let nulls = copy_sliced_nulls(keys.nulls());
     if keep_indices.len() == array.values().len() {
-        // Every dictionary value is still referenced by this slice; copy only the
-        // sliced keys buffer and keep sharing the dictionary values so batch
-        // splitters do not multiply shared dictionary memory across pieces.
+        // Every dictionary value is still referenced by this slice; skip key
+        // remapping / `take`, but still deep-copy/compact `values` so sliced
+        // `Utf8View`/`BinaryView`/byte arrays release unused parent buffers.
         let copied_keys =
             PrimitiveArray::<K>::new(ScalarBuffer::from(keys.values().to_vec()), nulls);
+        let copied_values = deep_copy_array_sliced_compact_dictionaries(array.values().as_ref());
         return Arc::new(
-            DictionaryArray::<K>::try_new(copied_keys, Arc::clone(array.values()))
-                .expect("copied dictionary keys match shared values"),
+            DictionaryArray::<K>::try_new(copied_keys, copied_values)
+                .expect("copied dictionary keys match copied values"),
         );
     }
 
