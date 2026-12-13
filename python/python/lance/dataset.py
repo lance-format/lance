@@ -1692,6 +1692,14 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.update_metadata(values, replace=replace)
 
+    def start_tracking_index_minor_versions(self) -> None:
+        """Record the minor version of the layout each new index segment is
+        written in, so ``optimize.optimize_indices(max_rows_to_upgrade=...)``
+        can rebuild segments that are behind. This refuses writers that do not
+        record minor versions, and cannot be undone.
+        """
+        self._ds.start_tracking_index_minor_versions()
+
     def update_config(
         self, values: Dict[str, Optional[str]], *, replace: bool = False
     ) -> Dict[str, str]:
@@ -3436,6 +3444,14 @@ class LanceDataset(pa.dataset.Dataset):
         Once this cleanup task has run you will not be able to checkout or restore
         these older versions.
 
+        Open a table with managed versioning through its namespace to protect
+        both storage tags and catalog tags. Cleanup stops before deleting files
+        if the catalog cannot list all tags or confirm the storage location.
+        For manual and automatic cleanup, have the namespace return the same
+        storage options (including custom endpoints) in `describe_table`, then
+        reopen the table. Vended credentials can rotate.
+        Opening a storage URI directly gives cleanup access only to storage tags.
+
         Parameters
         ----------
 
@@ -3566,6 +3582,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         The newest version, tags on the current branch, and versions a branch is rooted
         at are never removed.
+
+        When a table with managed versioning is opened through its namespace,
+        expiry requires the same storage location and complete catalog tag list
+        as :meth:`cleanup_old_versions` before removing manifests.
 
         Parameters
         ----------
@@ -5415,7 +5435,7 @@ class LanceDataset(pa.dataset.Dataset):
             This is not needed for overwrite or restore operations.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
-            atomic commits.  See the user guide for more details.
+            atomic commits. Omit this for a namespace-managed destination.
         storage_options : optional, dict
             Extra options that make sense for a particular storage connection. This is
             used to store connection parameters like credentials, endpoint, etc.
@@ -5497,11 +5517,7 @@ class LanceDataset(pa.dataset.Dataset):
                 f"base_uri must be str, Path, or LanceDataset, got {type(base_uri)}"
             )
 
-        if commit_lock:
-            if not callable(commit_lock):
-                raise TypeError(
-                    f"commit_lock must be a function, got {type(commit_lock)}"
-                )
+        _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
 
         if (
             isinstance(operation, LanceOperation.BaseOperation)
@@ -6596,6 +6612,17 @@ class LanceDataset(pa.dataset.Dataset):
 # LanceOperation is a namespace for operations that can be applied to a dataset.
 
 
+def _validate_commit_lock(
+    commit_lock: Optional[CommitLock], managed_versioning: bool
+) -> None:
+    if commit_lock is None:
+        return
+    if not callable(commit_lock):
+        raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
+    if managed_versioning:
+        raise ValueError("Omit commit_lock for a namespace-managed table")
+
+
 def write_dataset(
     data_obj: ReaderLike,
     uri: Optional[Union[str, Path, LanceDataset]] = None,
@@ -6677,8 +6704,9 @@ def write_dataset(
         Best-effort maximum page size in bytes. If not set, the current file
         writer uses its configured default. Ignored for legacy V1 files.
     commit_lock : CommitLock, optional
-        A custom commit lock.  Only needed if your object store does not support
-        atomic commits.  See the user guide for more details.
+        A custom commit lock for stores without atomic commits. A managed
+        namespace coordinates creation itself. Omit the lock when appending
+        to or overwriting a managed table.
     progress: FragmentWriteProgress, optional
         *Experimental API*. Progress tracking for writing the fragment. Pass
         a custom class that defines hooks to be called when each fragment is
@@ -6885,6 +6913,12 @@ def write_dataset(
     else:
         namespace_client_managed_versioning = False
 
+    # A managed declaration already reserved the name. As in Rust, let the
+    # namespace publish the initial version instead of abandoning the reservation.
+    if namespace_client_managed_versioning and mode == "create":
+        commit_lock = None
+    _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
+
     if use_legacy_format is not None:
         warnings.warn(
             "use_legacy_format is deprecated, use data_storage_version instead",
@@ -6941,8 +6975,6 @@ def write_dataset(
         )
 
     if commit_lock:
-        if not callable(commit_lock):
-            raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
         params["commit_handler"] = commit_lock
 
     read_params = None

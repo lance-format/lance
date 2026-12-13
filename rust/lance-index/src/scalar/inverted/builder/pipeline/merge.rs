@@ -781,7 +781,7 @@ impl FinalMerge {
         let docs = Arc::new(DocSet::from_num_tokens_only(&UInt32Array::from(lengths)));
         let id = self
             .ids
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Error::invalid_input("FTS partition id allocator overflow"))?
             | self.fragment_mask;
         let mut writer = self

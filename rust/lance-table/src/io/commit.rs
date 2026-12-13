@@ -22,6 +22,7 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io;
 use std::num::NonZeroUsize;
@@ -57,7 +58,9 @@ mod local_initial;
 pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
+use lance_io::object_store::{
+    CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
+};
 use lance_io::traits::{WriteExt, Writer};
 
 use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
@@ -245,6 +248,10 @@ pub fn write_manifest_file_to_path<'a>(
         Ok(res)
     })
 }
+
+/// Tag names grouped by branch and version. The same name can protect
+/// different snapshots in storage and in the catalog.
+pub type VersionTags = HashMap<String, HashMap<u64, HashSet<String>>>;
 
 #[derive(Debug, Clone)]
 pub struct ManifestLocation {
@@ -969,6 +976,24 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Catalog responsible for protecting a table's tagged snapshots.
+#[lance_derive::async_trait]
+pub trait VersionTagResolver: Send + Sync {
+    /// Namespace identity, table identifier and storage root used for commits.
+    fn table_identity(&self) -> (String, &[String], &Path);
+
+    /// Merge catalog tags into the storage inventory and resolve each pinned
+    /// snapshot once. An incomplete inventory must fail maintenance.
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        tags: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>>;
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -980,6 +1005,17 @@ pub enum InitialManifestPublication {
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// Catalog that manages tagged versions, if any. Commit decorators must
+    /// forward this method so a write cannot bypass the table's catalog.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.version_tag_resolver().is_none());
+    /// ```
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        None
+    }
+
     /// A successful commit returns the generation from the final-path write.
     #[doc(hidden)]
     fn returns_written_manifest_etag(&self) -> bool {

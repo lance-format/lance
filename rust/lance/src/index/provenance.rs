@@ -18,7 +18,7 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
-use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseVersion};
+use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails, FragReuseVersion};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::inverted::builder::is_staged_path;
 use lance_table::format::overlay::DataOverlayFile;
@@ -43,6 +43,15 @@ use crate::index::segment::{
 };
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
+
+mod row_id_moves;
+mod staged_v0;
+
+use row_id_moves::{
+    CachedRowIdMoves, RowIdFragmentMove, collect_row_id_moves_by_version,
+    operation_can_produce_row_id_moves,
+};
+pub(super) use staged_v0::restore_staged_v0_sources;
 
 /// Move a caller-defined segment group's coverage into the current fragment space.
 ///
@@ -358,6 +367,14 @@ pub(crate) trait TableVersion: Clone {
         fragment: &Fragment,
         deletion_file: &DeletionFile,
     ) -> Result<Arc<DeletionVector>>;
+
+    /// Committed `Operation` at `version` when it can produce row-id-domain
+    /// fragment moves (`Rewrite` or `Update` in `RewriteRows` mode), or `None`
+    /// when the commit cannot produce such moves or its transaction file is
+    /// unavailable.
+    async fn row_id_move_operation(&self, _version: u64) -> Result<Option<Operation>> {
+        Ok(None)
+    }
 }
 
 impl TableVersion for Dataset {
@@ -401,6 +418,25 @@ impl TableVersion for Dataset {
     ) -> Result<Arc<DeletionVector>> {
         read_dataset_deletion_file(self, fragment.id, deletion_file).await
     }
+
+    async fn row_id_move_operation(&self, version: u64) -> Result<Option<Operation>> {
+        let transaction = match self.read_transaction_by_version(version).await {
+            Ok(Some(tx)) => tx,
+            Ok(None) => return Ok(None),
+            Err(error)
+                if error.is_not_found()
+                    || matches!(
+                        error,
+                        Error::DatasetNotFound { .. } | Error::VersionNotFound { .. }
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(operation_can_produce_row_id_moves(&transaction.operation)
+            .then_some(transaction.operation))
+    }
 }
 
 /// A table version with its fragments indexed by id.
@@ -441,6 +477,10 @@ struct History<'a, T> {
     /// Every version the table still lists, ascending.
     retained: Vec<u64>,
     snapshots: HashMap<u64, Arc<Snapshot<T>>>,
+    /// Unfiltered row-id-domain fragment moves extracted per commit version.
+    row_id_moves: HashMap<u64, Option<CachedRowIdMoves>>,
+    #[cfg(test)]
+    peak_snapshots: usize,
 }
 
 impl<'a, T: TableVersion> History<'a, T> {
@@ -455,7 +495,10 @@ impl<'a, T: TableVersion> History<'a, T> {
         Ok(Self {
             table,
             retained,
+            #[cfg(test)]
+            peak_snapshots: snapshots.len(),
             snapshots,
+            row_id_moves: HashMap::new(),
         })
     }
 
@@ -479,6 +522,10 @@ impl<'a, T: TableVersion> History<'a, T> {
         })?;
         let snapshot = Arc::new(Snapshot::new(table));
         self.snapshots.insert(version, snapshot.clone());
+        #[cfg(test)]
+        {
+            self.peak_snapshots = self.peak_snapshots.max(self.snapshots.len());
+        }
         Ok(Some(snapshot))
     }
 
@@ -1522,9 +1569,44 @@ async fn check_staged_coverage_record(
     read_dataset: Option<&Dataset>,
     comparison: CoverageComparison,
 ) -> Result<RoaringBitmap> {
-    let empty = RoaringBitmap::new();
+    let Some(built) =
+        validate_staged_coverage_record(dataset, segment, &record, snapshot, read_dataset).await?
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
+        // The recorded snapshot really supplied these files. Rebase already
+        // dealt with changes after it and cannot enlarge that proven bitmap.
+        return Ok(record
+            .fragments
+            .into_iter()
+            .filter(|id| ambiguous.contains(*id))
+            .collect());
+    };
+    let built = Snapshot::new(built);
+    let current = Snapshot::new(dataset.clone());
+    let mut verified = RoaringBitmap::new();
+    for id in record.fragments {
+        if ambiguous.contains(id)
+            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
+        {
+            verified.insert(id);
+        }
+    }
+    Ok(verified)
+}
+
+/// Verify that this receipt's data snapshot and file identities belong to the
+/// exact segment that will be published.
+async fn validate_staged_coverage_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    record: &StagedCoverageRecord,
+    snapshot: Option<Arc<Dataset>>,
+    read_dataset: Option<&Dataset>,
+) -> Result<Option<Dataset>> {
     if !record.matches_segment(segment) || record.snapshot_version > dataset.manifest.version {
-        return Ok(empty);
+        return Ok(None);
     }
     let store = dataset.object_store_for_index(segment).await?;
     let directory = dataset
@@ -1532,7 +1614,7 @@ async fn check_staged_coverage_record(
         .join(segment.uuid.to_string());
     let built = match snapshot {
         Some(snapshot) if snapshot.uri() == dataset.uri() => Arc::unwrap_or_clone(snapshot),
-        Some(_) => return Ok(empty),
+        Some(_) => return Ok(None),
         None => {
             let built = match read_dataset.filter(|read| {
                 read.version_id() == record.snapshot_version && read.uri() == dataset.uri()
@@ -1541,7 +1623,7 @@ async fn check_staged_coverage_record(
                 None => match dataset.checkout_version(record.snapshot_version).await {
                     Ok(built) => built,
                     Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
-                        return Ok(empty);
+                        return Ok(None);
                     }
                     Err(error) => return Err(error),
                 },
@@ -1555,13 +1637,13 @@ async fn check_staged_coverage_record(
                 }
             };
             if !same_snapshot {
-                return Ok(empty);
+                return Ok(None);
             }
             built
         }
     };
     if built.manifest_location().path.as_ref() != record.snapshot_path {
-        return Ok(empty);
+        return Ok(None);
     }
     let actual_files = staged_index_file_identities(
         &store,
@@ -1583,34 +1665,15 @@ async fn check_staged_coverage_record(
                 "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
             )));
         }
-        return Ok(empty);
+        return Ok(None);
     }
     if actual_files
         .iter()
         .any(|file| file.etag().is_none() && file.version().is_none())
     {
-        return Ok(empty);
+        return Ok(None);
     }
-    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
-        // The recorded snapshot really supplied these files. Rebase already
-        // dealt with changes after it and cannot enlarge that proven bitmap.
-        return Ok(record
-            .fragments
-            .into_iter()
-            .filter(|id| ambiguous.contains(*id))
-            .collect());
-    };
-    let built = Snapshot::new(built);
-    let current = Snapshot::new(dataset.clone());
-    let mut verified = RoaringBitmap::new();
-    for id in record.fragments {
-        if ambiguous.contains(id)
-            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
-        {
-            verified.insert(id);
-        }
-    }
-    Ok(verified)
+    Ok(Some(built))
 }
 
 pub(crate) async fn normalize_staged_coverage(
@@ -1768,22 +1831,84 @@ fn sources_at_build(
     Some(sources)
 }
 
+/// Like [`sources_at_build`], also following committed row-id-domain fragment
+/// moves (`Rewrite` and pure `RewriteRows` `Update`) when `row_id_moves` is
+/// supplied for a row-id-domain segment on a stable-row-id table.
+fn sources_at_build_with_moves(
+    versions: &[FragReuseVersion],
+    row_id_moves: Option<&BTreeMap<u64, Vec<RowIdFragmentMove>>>,
+    version: u64,
+    fragment: u32,
+    is_built: impl Fn(u32) -> bool,
+) -> Option<Vec<u32>> {
+    let mut sources = Vec::new();
+    let mut visited = RoaringBitmap::new();
+    let mut pending = vec![fragment];
+    while let Some(fragment) = pending.pop() {
+        if !visited.insert(fragment) {
+            continue;
+        }
+        if is_built(fragment) {
+            sources.push(fragment);
+            continue;
+        }
+        if let Some(group) = versions
+            .iter()
+            .filter(|reuse| reuse.dataset_version >= version)
+            .flat_map(|reuse| reuse.groups.iter())
+            .find(|group| {
+                group
+                    .new_frags
+                    .iter()
+                    .any(|produced| produced.id as u32 == fragment)
+            })
+        {
+            pending.extend(group.old_frags.iter().map(|source| source.id as u32));
+            continue;
+        }
+        let mv = row_id_moves?
+            .range((version + 1)..)
+            .flat_map(|(_, moves)| moves.iter())
+            .find(|mv| mv.new_frags.contains(&fragment))?;
+        pending.extend(mv.old_frags.iter().copied());
+    }
+    Some(sources)
+}
+
 /// The versions each covered fragment's index entries describe: its segments'
-/// versions, or for a fragment compactions produced after the build, the
-/// fragments of the segment's version that they rewrote into it, through every
-/// recorded rewrite in between ([`sources_at_build`]). Every contributing build
-/// must be checked, since they may have indexed different data. `None` records
-/// a contribution whose build version has been cleaned up, or whose chain of
-/// rewrites is not fully recorded.
+/// versions, or for a fragment compactions or row-id-domain moves produced
+/// after the build, the fragments of the segment's version that supplied its
+/// rows through every recorded move in between. Every contributing build must
+/// be checked, since they may have indexed different data. `None` records a
+/// contribution whose build version has been cleaned up, or whose chain of
+/// moves is not fully recorded.
+///
+/// Also returns `auxiliary_sources`: fragments pulled into provenance solely
+/// as inputs to a traced move (not directly listed in any segment's bitmap),
+/// so a surviving source of an `Update` move never leaks into the caller's
+/// `fresh` set if the segment did not cover it directly.
 async fn build_provenance<T: TableVersion>(
     history: &mut History<'_, T>,
     frag_reuse_index: &CompactFragReuseIndex,
+    row_id_moves: &BTreeMap<u64, Vec<RowIdFragmentMove>>,
     segments: &[IndexMetadata],
-) -> Result<HashMap<u32, Vec<Option<u64>>>> {
+) -> Result<(HashMap<u32, Vec<Option<u64>>>, HashSet<u32>)> {
+    let uses_stable_row_ids = history.table.manifest().uses_stable_row_ids();
+    let mut direct_fragments = RoaringBitmap::new();
+    for segment in segments {
+        if let Some(bitmap) = &segment.fragment_bitmap {
+            direct_fragments |= bitmap;
+        }
+    }
     let mut provenance = HashMap::new();
+    let mut auxiliary_sources = HashSet::new();
     for segment in segments {
         let version = segment.dataset_version;
         let built_at = history.at(version).await?;
+        let segment_moves = (uses_stable_row_ids
+            && segment.can_follow_stable_row_ids()
+            && !row_id_moves.is_empty())
+        .then_some(row_id_moves);
         for fragment in segment.fragment_bitmap.iter().flatten() {
             let Some(built_at) = &built_at else {
                 provenance
@@ -1792,8 +1917,9 @@ async fn build_provenance<T: TableVersion>(
                     .push(None);
                 continue;
             };
-            let sources = sources_at_build(
+            let sources = sources_at_build_with_moves(
                 &frag_reuse_index.details.versions,
+                segment_moves,
                 version,
                 fragment,
                 |id| built_at.fragment(id).is_some(),
@@ -1801,6 +1927,9 @@ async fn build_provenance<T: TableVersion>(
             match sources {
                 Some(sources) => {
                     for source in sources {
+                        if !direct_fragments.contains(source) {
+                            auxiliary_sources.insert(source);
+                        }
                         provenance
                             .entry(source)
                             .or_insert_with(|| Vec::with_capacity(1))
@@ -1820,125 +1949,322 @@ async fn build_provenance<T: TableVersion>(
         versions.sort_unstable();
         versions.dedup();
     }
-    Ok(provenance)
+    Ok((provenance, auxiliary_sources))
 }
 
 /// The current fragments holding rows the segments indexed whose indexed data
 /// is shown unchanged since, following each covered fragment through the
-/// compactions that rewrote it. A compaction's inputs and the final fragments
-/// must each match the version their entries describe
-/// ([`indexed_data_differs`]). A changed input, or a manifest the comparison
-/// needs that was cleaned up, leaves out every fragment its group produced.
+/// compactions (and, for row-id-domain segments on stable-row-id tables,
+/// non-deferred rewrites and pure `RewriteRows` updates) that moved its rows.
+/// Every move's inputs and the final fragments must each match the version
+/// their entries describe ([`indexed_data_differs`]). A changed input, or a
+/// manifest the comparison needs that was cleaned up, leaves out every
+/// fragment its move produced.
 pub(crate) async fn fresh_fragments<T: TableVersion>(
     dataset: &T,
     frag_reuse_index: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
+    let mut history = History::new(dataset).await?;
+    fresh_fragments_in_history(&mut history, frag_reuse_index, segments).await
+}
+
+fn remove_followed(
+    following: &mut HashMap<u32, Vec<Option<u64>>>,
+    version_refs: &mut HashMap<u64, usize>,
+    fragment: u32,
+) -> Option<Vec<Option<u64>>> {
+    let recorded_versions = following.remove(&fragment)?;
+    for version in recorded_versions.iter().flatten() {
+        if let Some(count) = version_refs.get_mut(version) {
+            *count -= 1;
+            if *count == 0 {
+                version_refs.remove(version);
+            }
+        }
+    }
+    Some(recorded_versions)
+}
+
+fn record_followed(
+    following: &mut HashMap<u32, Vec<Option<u64>>>,
+    version_refs: &mut HashMap<u64, usize>,
+    fragment: u32,
+    recorded: Option<u64>,
+) {
+    let recorded_versions = following
+        .entry(fragment)
+        .or_insert_with(|| Vec::with_capacity(1));
+    if !recorded_versions.contains(&recorded) {
+        recorded_versions.push(recorded);
+        if let Some(version) = recorded {
+            *version_refs.entry(version).or_insert(0) += 1;
+        }
+    }
+}
+
+async fn fresh_fragments_in_history<T: TableVersion>(
+    history: &mut History<'_, T>,
+    frag_reuse_index: &CompactFragReuseIndex,
+    segments: &[IndexMetadata],
+) -> Result<RoaringBitmap> {
+    let pinned_snapshots: HashSet<u64> = history.snapshots.keys().copied().collect();
     let mut indexed = HashSet::new();
     for segment in segments {
         indexed.extend(indexed_field_ids(
-            &dataset.manifest().schema,
+            &history.table.manifest().schema,
             &segment.fields,
             &segment.covering_fields,
         )?);
     }
-    let mut history = History::new(dataset).await?;
+    let indexed_vec: Vec<i32> = indexed.iter().copied().collect();
+
+    // Only walk committed transactions for row-id-domain moves when a
+    // row-id-domain segment on a stable-row-id table has a fragment absent
+    // from its build snapshot and not already traced by `frag_reuse_index`.
+    let current_version = history.table.manifest().version;
+    let uses_stable_row_ids = history.table.manifest().uses_stable_row_ids();
+    let mut min_row_id_build_version: Option<u64> = None;
+    if uses_stable_row_ids {
+        for segment in segments {
+            if !segment.can_follow_stable_row_ids() || segment.dataset_version >= current_version {
+                continue;
+            }
+            let Some(built_at) = history.at(segment.dataset_version).await? else {
+                continue;
+            };
+            let has_untraced_fragment = segment.fragment_bitmap.iter().flatten().any(|fragment| {
+                sources_at_build(
+                    &frag_reuse_index.details.versions,
+                    segment.dataset_version,
+                    fragment,
+                    |id| built_at.fragment(id).is_some(),
+                )
+                .is_none()
+            });
+            if has_untraced_fragment {
+                min_row_id_build_version = Some(
+                    min_row_id_build_version.map_or(segment.dataset_version, |min| {
+                        min.min(segment.dataset_version)
+                    }),
+                );
+            }
+        }
+    }
+    let row_id_moves = match min_row_id_build_version {
+        Some(min_version) => {
+            collect_row_id_moves_by_version(history, min_version, &indexed_vec).await?
+        }
+        None => BTreeMap::new(),
+    };
+
     // Every followed fragment's contributing versions; a `None` contribution
     // prevents it from being shown fresh.
-    let mut following = build_provenance(&mut history, frag_reuse_index, segments).await?;
+    let (mut following, mut auxiliary_sources) =
+        build_provenance(history, frag_reuse_index, &row_id_moves, segments).await?;
+    let mut version_refs: HashMap<u64, usize> = HashMap::new();
+    for version in following.values().flatten().flatten() {
+        *version_refs.entry(*version).or_insert(0) += 1;
+    }
 
-    let mut versions = frag_reuse_index.details.versions.iter().collect::<Vec<_>>();
-    versions.sort_by_key(|version| version.dataset_version);
+    let mut fri_by_commit: BTreeMap<u64, Vec<&FragReuseVersion>> = BTreeMap::new();
+    for version in &frag_reuse_index.details.versions {
+        fri_by_commit
+            .entry(version.dataset_version.saturating_add(1))
+            .or_default()
+            .push(version);
+    }
 
-    for version in versions {
-        let ours = version
-            .groups
-            .iter()
-            .filter(|group| {
-                group
-                    .old_frags
+    let mut all_commit_versions: Vec<u64> = fri_by_commit
+        .keys()
+        .chain(row_id_moves.keys())
+        .copied()
+        .collect();
+    all_commit_versions.sort_unstable();
+    all_commit_versions.dedup();
+
+    for commit_version in all_commit_versions {
+        let mut fri_produced: HashSet<u32> = HashSet::new();
+        if let Some(fri_versions) = fri_by_commit.get(&commit_version) {
+            for version in fri_versions {
+                let ours = version
+                    .groups
                     .iter()
-                    .any(|fragment| following.contains_key(&(fragment.id as u32)))
-            })
-            .collect::<Vec<_>>();
-        if ours.is_empty() {
-            continue;
-        }
-        let before_commit = history.at(version.dataset_version).await?;
-        let produced = ours
-            .iter()
-            .flat_map(|group| group.new_frags.iter())
-            .map(|fragment| fragment.id as u32);
-        let committed = match before_commit {
-            Some(_) => {
-                history
-                    .rewrite_commit(version.dataset_version, produced)
-                    .await?
-            }
-            None => None,
-        };
-        for group in ours {
-            let mut stale = committed.is_none();
-            for old in &group.old_frags {
-                let old = old.id as u32;
-                let (Some(recorded_versions), Some(before_commit)) =
-                    (following.remove(&old), &before_commit)
-                else {
+                    .filter(|group| {
+                        group
+                            .old_frags
+                            .iter()
+                            .any(|fragment| following.contains_key(&(fragment.id as u32)))
+                    })
+                    .collect::<Vec<_>>();
+                if ours.is_empty() {
                     continue;
-                };
-                for recorded in recorded_versions {
-                    stale |= match recorded {
-                        None => true,
-                        Some(recorded) => match history.at(recorded).await? {
-                            None => true,
-                            Some(against) => {
-                                indexed_data_differs(&against, before_commit, old, &indexed, None)
-                                    .await?
-                            }
-                        },
-                    };
                 }
-            }
-            for new in &group.new_frags {
-                let new = new.id as u32;
-                // The merge can retain both directly indexed entries and entries
-                // remapped from older inputs. Neither contribution can vouch for
-                // the other's freshness, including when either is undated.
-                let recorded = committed.filter(|_| !stale);
-                let recorded_versions = following
-                    .entry(new)
-                    .or_insert_with(|| Vec::with_capacity(1));
-                if !recorded_versions.contains(&recorded) {
-                    recorded_versions.push(recorded);
+                let before_commit = history.at(version.dataset_version).await?;
+                let produced = ours
+                    .iter()
+                    .flat_map(|group| group.new_frags.iter())
+                    .map(|fragment| fragment.id as u32);
+                let committed = match before_commit {
+                    Some(_) => {
+                        history
+                            .rewrite_commit(version.dataset_version, produced)
+                            .await?
+                    }
+                    None => None,
+                };
+                for group in ours {
+                    let mut stale = committed.is_none();
+                    for old in &group.old_frags {
+                        let old = old.id as u32;
+                        let (Some(recorded_versions), Some(before_commit)) = (
+                            remove_followed(&mut following, &mut version_refs, old),
+                            &before_commit,
+                        ) else {
+                            continue;
+                        };
+                        for recorded in recorded_versions {
+                            stale |= match recorded {
+                                None => true,
+                                Some(recorded) => match history.at(recorded).await? {
+                                    None => true,
+                                    Some(against) => {
+                                        indexed_data_differs(
+                                            &against,
+                                            before_commit,
+                                            old,
+                                            &indexed,
+                                            None,
+                                        )
+                                        .await?
+                                    }
+                                },
+                            };
+                        }
+                    }
+                    for new in &group.new_frags {
+                        let new = new.id as u32;
+                        fri_produced.insert(new);
+                        auxiliary_sources.remove(&new);
+                        // The merge can retain both directly indexed entries and entries
+                        // remapped from older inputs. Neither contribution can vouch for
+                        // the other's freshness, including when either is undated.
+                        let recorded = committed.filter(|_| !stale);
+                        record_followed(&mut following, &mut version_refs, new, recorded);
+                    }
                 }
             }
         }
+
+        if let Some(moves) = row_id_moves.get(&commit_version) {
+            for mv in moves {
+                if mv.retires_old_frags && mv.new_frags.iter().all(|id| fri_produced.contains(id)) {
+                    continue;
+                }
+                if !mv.old_frags.iter().all(|old| following.contains_key(old)) {
+                    continue;
+                }
+                let after_retained = history.retained.binary_search(&commit_version).is_ok();
+                let before_commit = history.at(commit_version - 1).await?;
+                let mut stale = before_commit.is_none() || !after_retained;
+                for &old in &mv.old_frags {
+                    let recorded_versions = if mv.retires_old_frags {
+                        remove_followed(&mut following, &mut version_refs, old)
+                    } else {
+                        following.get(&old).cloned()
+                    };
+                    let (Some(recorded_versions), Some(before_commit)) =
+                        (recorded_versions, &before_commit)
+                    else {
+                        stale = true;
+                        continue;
+                    };
+                    for recorded in recorded_versions {
+                        stale |= match recorded {
+                            None => true,
+                            Some(recorded) => match history.at(recorded).await? {
+                                None => true,
+                                Some(against) => {
+                                    indexed_data_differs(
+                                        &against,
+                                        before_commit,
+                                        old,
+                                        &indexed,
+                                        None,
+                                    )
+                                    .await?
+                                }
+                            },
+                        };
+                    }
+                }
+                for &new in &mv.new_frags {
+                    auxiliary_sources.remove(&new);
+                    let recorded = (!stale).then_some(commit_version);
+                    record_followed(&mut following, &mut version_refs, new, recorded);
+                }
+            }
+        }
+
+        // Release snapshots opened during replay once no future hop or
+        // remaining entry in `following` can reference them.
+        history.snapshots.retain(|&version, _| {
+            version >= commit_version
+                || pinned_snapshots.contains(&version)
+                || version_refs.contains_key(&version)
+        });
     }
 
     let current = history.current();
-    let mut fresh = RoaringBitmap::new();
+    let mut candidates = RoaringBitmap::new();
+    let mut by_version: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for (fragment, recorded_versions) in following {
-        // A fragment no longer in the manifest is dropped from coverage anyway.
-        if current.fragment(fragment).is_none() {
+        // A fragment no longer in the manifest is dropped from coverage anyway,
+        // and a surviving source pulled in only to validate an Update move must
+        // not be emitted as fresh unless the segment actually covered it.
+        if current.fragment(fragment).is_none() || auxiliary_sources.contains(&fragment) {
             continue;
         }
-        let mut differs = false;
-        for recorded in recorded_versions {
-            differs |= match recorded {
-                None => true,
-                Some(recorded) => match history.at(recorded).await? {
-                    None => true,
-                    Some(against) => {
-                        indexed_data_differs(&against, &current, fragment, &indexed, None).await?
-                    }
-                },
-            };
+        if recorded_versions.iter().any(Option::is_none) {
+            continue;
         }
-        if !differs {
-            fresh.insert(fragment);
+        candidates.insert(fragment);
+        for recorded in recorded_versions.into_iter().flatten() {
+            by_version.entry(recorded).or_default().push(fragment);
         }
     }
-    Ok(fresh)
+
+    // Release replay snapshots not referenced by final validation before
+    // opening each surviving output version's snapshot one at a time.
+    history.snapshots.retain(|version, _| {
+        pinned_snapshots.contains(version) || by_version.contains_key(version)
+    });
+
+    for (recorded, fragments) in by_version {
+        let against = history.at(recorded).await?;
+        for fragment in fragments {
+            if !candidates.contains(fragment) {
+                continue;
+            }
+            let differs = match &against {
+                None => true,
+                Some(against) => {
+                    indexed_data_differs(against, &current, fragment, &indexed, None).await?
+                }
+            };
+            if differs {
+                candidates.remove(fragment);
+            }
+        }
+        drop(against);
+        if !pinned_snapshots.contains(&recorded) {
+            history.snapshots.remove(&recorded);
+        }
+    }
+    history
+        .snapshots
+        .retain(|version, _| pinned_snapshots.contains(version));
+    Ok(candidates)
 }
 
 /// Resolve the field ids a segment's staleness check must consider: the subtree of
@@ -1998,6 +2324,9 @@ pub(crate) async fn prune_stale_segment_coverage(
         .filter(|version| *version < dataset.manifest.version)
         .collect::<HashSet<_>>();
 
+    let mut shared_reuse: Option<Arc<CompactFragReuseIndex>> = None;
+    let mut shared_history: Option<History<'_, Dataset>> = None;
+
     for version in historical_versions {
         let historical = match dataset.checkout_version(version).await {
             Ok(historical) => historical,
@@ -2029,6 +2358,53 @@ pub(crate) async fn prune_stale_segment_coverage(
             .iter_mut()
             .filter(|segment| segment.dataset_version() == version)
         {
+            let row_id_fresh = if prune_historically_missing
+                && dataset.manifest.uses_stable_row_ids()
+            {
+                let segment_meta = segment.clone().into_metadata("");
+                let has_live_missing = segment_meta.can_follow_stable_row_ids()
+                    && segment.fragment_bitmap().iter().any(|fragment_id| {
+                        !historical_fragments.contains_key(&fragment_id)
+                            && !historically_missing_exempt.contains(fragment_id)
+                            && current_fragments.contains_key(&fragment_id)
+                    });
+                if has_live_missing {
+                    let reuse = match &shared_reuse {
+                        Some(reuse) => reuse,
+                        None => {
+                            let loaded =
+                                match dataset.open_frag_reuse_index(&NoOpMetricsCollector).await? {
+                                    Some(reuse) => reuse,
+                                    None => Arc::new(CompactFragReuseIndex::try_new(
+                                        Uuid::nil(),
+                                        FragReuseIndexDetails { versions: vec![] },
+                                    )?),
+                                };
+                            shared_reuse.insert(loaded)
+                        }
+                    };
+                    let history = match &mut shared_history {
+                        Some(history) => history,
+                        None => shared_history.insert(History::new(dataset).await?),
+                    };
+                    history
+                        .snapshots
+                        .entry(version)
+                        .or_insert_with(|| Arc::new(Snapshot::new(historical.clone())));
+                    Some(
+                        fresh_fragments_in_history(
+                            history,
+                            reuse.as_ref(),
+                            std::slice::from_ref(&segment_meta),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let indexed_field_ids = indexed_field_ids(
                 dataset.schema(),
                 segment.fields(),
@@ -2042,7 +2418,11 @@ pub(crate) async fn prune_stale_segment_coverage(
                 if historical_fragment.is_none()
                     && !historically_missing_exempt.contains(fragment_id)
                 {
-                    if prune_historically_missing {
+                    if prune_historically_missing
+                        && !row_id_fresh
+                            .as_ref()
+                            .is_some_and(|fresh| fresh.contains(fragment_id))
+                    {
                         stale_fragments.push(fragment_id);
                     }
                     continue;
@@ -2088,6 +2468,11 @@ pub(crate) async fn prune_stale_segment_coverage(
             for fragment_id in stale_fragments {
                 segment.fragment_bitmap_mut().remove(fragment_id);
             }
+        }
+        if let Some(history) = &mut shared_history
+            && version != dataset.manifest.version
+        {
+            history.snapshots.remove(&version);
         }
     }
     Ok(())

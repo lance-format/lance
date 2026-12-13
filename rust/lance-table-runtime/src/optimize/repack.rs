@@ -16,8 +16,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow_schema::Schema as ArrowSchema;
 use lance_core::datatypes::{Field as LanceField, Schema, format_field_path};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
+use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::{DataFile, Fragment};
@@ -26,15 +28,20 @@ use serde::{Deserialize, Serialize};
 use lance_core::{Error, Result};
 use lance_table::transaction::{DataReplacementGroup, Operation, TransactionBuilder};
 
+use super::budget::{
+    ConstrainedCompactionPolicy, acquire_compaction_permit, estimate_metadata_batch_size,
+};
 use super::column_layout::is_dead_user_slot;
 use super::commit::{CompactionPhaseOutcome, publish_compaction};
 use super::execution::compaction_snapshot;
-use super::reader::with_io_schedulers;
+use super::reader::{schema_contains_dictionary, with_io_schedulers};
 use super::{
     CompactionHooks, CompactionMetrics, CompactionOptions, RepackedFiles, RewriteResult, TaskData,
 };
-use crate::blob::BlobPayloadInventory;
-use crate::fragment::read_defaults::{get_default_batch_size, io_buffer_size};
+use crate::blob::{BlobPayloadInventory, split_batch_by_bytes};
+use crate::fragment::read_defaults::{
+    get_default_batch_size, get_default_io_buffer_size_override, io_buffer_size,
+};
 use crate::fragment::validate_write_version;
 use crate::write::{PRIMARY_BASE_ID, TargetBaseInfo, cleanup_data_fragments};
 use crate::{FileFragment, FragReadConfig, Table, WriteSeedHook};
@@ -700,11 +707,38 @@ async fn execute_repack_with_targets(
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
 ) -> Result<RewriteResult> {
+    execute_repack_with_targets_and_policy(
+        dataset,
+        fragment,
+        files,
+        target_bases,
+        options,
+        hooks,
+        ConstrainedCompactionPolicy::current(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_repack_with_targets_and_policy(
+    dataset: &Table,
+    fragment: &Fragment,
+    files: &[RepackFileSpec],
+    target_bases: &HashMap<u32, TargetBaseInfo>,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
+) -> Result<RewriteResult> {
     let write_version = options.write_version(dataset);
     validate_write_version(
         dataset.manifest.data_storage_format.lance_file_format(),
         write_version,
     )?;
+
+    let _compaction_permit = match constrained_policy {
+        Some(policy) => Some(acquire_compaction_permit(policy.max_concurrent_tasks).await),
+        None => None,
+    };
 
     // Copy the base values of every physical row, deleted ones included,
     // as `data_change: false` requires. The overlays and the deletion file
@@ -715,8 +749,14 @@ async fn execute_repack_with_targets(
     let source = FileFragment::new(Arc::new(dataset.clone()), base);
     let schema = dataset.schema();
     let batch_size = options.batch_size.map(|size| size as u32);
-    let file_writer_options = options.file_writer_options();
-    let read_config = task_read_config(dataset, options);
+    let mut file_writer_options = options.file_writer_options();
+    if file_writer_options.data_cache_bytes.is_none()
+        && let Some(policy) = constrained_policy
+    {
+        file_writer_options.data_cache_bytes = Some(policy.writer_data_cache_bytes);
+    }
+    let read_config = task_read_config(dataset, options, constrained_policy);
+    let dataset_file_reader_options = dataset.file_reader_options();
 
     let cleanup_bases: Vec<_> = target_bases.values().cloned().collect();
     let cleanup_ref = (!cleanup_bases.is_empty()).then_some(cleanup_bases.as_slice());
@@ -746,8 +786,10 @@ async fn execute_repack_with_targets(
             write_version,
             &file_writer_options,
             &read_config,
+            dataset_file_reader_options,
             hooks.write_seeds.clone(),
             target_base,
+            constrained_policy,
         )
         .await;
         match file {
@@ -809,12 +851,75 @@ async fn discard(
 /// dataset's own files and one per base for files in other bases, such as the
 /// source of a shallow clone. Repack reads are not admitted by a read memory
 /// limit, so they keep their I/O buffer.
-fn task_read_config(table: &Table, options: &CompactionOptions) -> FragReadConfig {
-    with_io_schedulers(
+fn task_read_config(
+    table: &Table,
+    options: &CompactionOptions,
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
+) -> FragReadConfig {
+    let io_buffer = io_buffer_size(options.io_buffer_size, false).or_else(|| {
+        get_default_io_buffer_size_override()
+            .or_else(|| constrained_policy.map(|policy| policy.io_buffer_bytes))
+    });
+    let mut config = with_io_schedulers(
         FragReadConfig::default(),
         &table.state.object_store,
-        io_buffer_size(options.io_buffer_size, false),
-    )
+        io_buffer,
+    );
+    if let Some(file_options) = table.file_reader_options() {
+        config = config.with_file_reader_options(file_options.clone());
+    }
+    config
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RepackSplitStats {
+    pub decoded_batches: usize,
+    pub split_batches: usize,
+    pub split_pieces: usize,
+    pub max_decoded_batch_bytes: usize,
+    pub max_coexisting_split_bytes: usize,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_REPACK_SPLIT_STATS: Arc<std::sync::Mutex<RepackSplitStats>>;
+}
+
+#[cfg(test)]
+pub async fn with_repack_split_stats<F, T>(fut: F) -> (T, RepackSplitStats)
+where
+    F: std::future::Future<Output = T>,
+{
+    let stats = Arc::new(std::sync::Mutex::new(RepackSplitStats::default()));
+    let out = TEST_REPACK_SPLIT_STATS.scope(stats.clone(), fut).await;
+    let snapshot = *stats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (out, snapshot)
+}
+
+#[cfg(test)]
+fn record_test_repack_decoded_batch() {
+    let _ = TEST_REPACK_SPLIT_STATS.try_with(|stats| {
+        let mut guard = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.decoded_batches += 1;
+    });
+}
+
+#[cfg(test)]
+fn record_test_repack_split(pieces: usize, decoded_bytes: usize, coexisting_bytes: usize) {
+    let _ = TEST_REPACK_SPLIT_STATS.try_with(|stats| {
+        let mut guard = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.split_batches += 1;
+        guard.split_pieces += pieces;
+        guard.max_decoded_batch_bytes = guard.max_decoded_batch_bytes.max(decoded_bytes);
+        guard.max_coexisting_split_bytes = guard.max_coexisting_split_bytes.max(coexisting_bytes);
+    });
 }
 
 /// Write `columns` of `source` to one new data file.
@@ -827,19 +932,56 @@ async fn write_one_file(
     write_version: ConcreteFileVersion,
     file_writer_options: &FileWriterOptions,
     read_config: &FragReadConfig,
+    dataset_file_reader_options: Option<&FileReaderOptions>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
     target_base: Option<TargetBaseInfo>,
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
 ) -> Result<DataFile> {
     let write_schema = schema.project(columns)?;
+    let has_dictionary = schema_contains_dictionary(&ArrowSchema::from(&write_schema));
+    let mut file_read_config = read_config.clone();
+    if !has_dictionary && let Some(policy) = constrained_policy {
+        // Shared dictionary buffers are charged per batch by decoder feedback,
+        // so skip byte-bounded decoder rechunking when this repack projection
+        // carries a dictionary (matching rewrite reader & scanner behavior).
+        match dataset_file_reader_options {
+            Some(file_options) if file_options.batch_size_bytes.is_some() => {}
+            Some(file_options) => {
+                let mut opts = file_options.clone();
+                opts.batch_size_bytes = Some(policy.batch_size_bytes);
+                file_read_config = file_read_config.with_file_reader_options(opts);
+            }
+            None => {
+                file_read_config = file_read_config.with_file_reader_options(FileReaderOptions {
+                    batch_size_bytes: Some(policy.batch_size_bytes),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let effective_batch_size = batch_size.or_else(|| {
+        if get_default_batch_size().is_some() || has_dictionary {
+            return None;
+        }
+        constrained_policy.map(|policy| {
+            let rows = estimate_metadata_batch_size(
+                std::slice::from_ref(source.metadata()),
+                &write_schema,
+                1024,
+                policy.batch_size_bytes,
+            );
+            u32::try_from(rows).unwrap_or(u32::MAX)
+        })
+    });
     let mut updater = source
         .updater_with_version(
             Some(columns),
             Some((write_schema, schema.clone())),
-            batch_size,
+            effective_batch_size,
             None,
             write_version,
             || get_default_batch_size().unwrap_or(1024),
-            read_config.clone(),
+            file_read_config,
         )
         .await?;
     if let Some(hook) = seed_hook {
@@ -851,6 +993,40 @@ async fn write_one_file(
     updater.set_file_writer_options(file_writer_options.clone());
     let finished: Result<Fragment> = async {
         while let Some(batch) = updater.next().await?.cloned() {
+            #[cfg(test)]
+            record_test_repack_decoded_batch();
+            if let Some(policy) = constrained_policy {
+                let max_bytes = usize::try_from(policy.batch_size_bytes.saturating_mul(2))
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+                let decoded_bytes = batch.get_array_memory_size();
+                if decoded_bytes > max_bytes {
+                    let pieces = split_batch_by_bytes(batch, max_bytes)?;
+                    if pieces.len() > 1 {
+                        #[cfg(test)]
+                        {
+                            let pieces_bytes: usize = pieces
+                                .iter()
+                                .map(arrow_array::RecordBatch::get_array_memory_size)
+                                .sum();
+                            record_test_repack_split(
+                                pieces.len(),
+                                decoded_bytes,
+                                decoded_bytes.saturating_add(pieces_bytes),
+                            );
+                        }
+                        for piece in pieces {
+                            updater.write_batch_chunk_bounded(piece, max_bytes).await?;
+                        }
+                        updater.finish_batch_chunks(max_bytes).await?;
+                        continue;
+                    } else if let Some(single) = pieces.into_iter().next() {
+                        updater.update(single).await?;
+                        continue;
+                    }
+                    continue;
+                }
+            }
             updater.update(batch).await?;
         }
         updater.finish().await

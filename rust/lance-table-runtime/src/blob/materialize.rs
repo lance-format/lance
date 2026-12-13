@@ -10,6 +10,7 @@ use arrow_array::{
     builder::LargeBinaryBuilder,
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_data::ArrayData;
 use arrow_schema::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef,
 };
@@ -413,31 +414,140 @@ pub async fn materialize_blob_v2_binary_batch(
     )
 }
 
-/// Split `batch` into row-aligned chunks whose total array memory size is at
-/// most `max_bytes`.
+fn collect_array_data_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize)>) {
+    for buf in data.buffers() {
+        // Deduplicate by backing allocation pointer and count full retained capacity
+        // (matching `lance_arrow::memory::MemoryAccumulator`) so sliced arrays
+        // retain accounting for their parent allocation while shared buffers are
+        // counted once.
+        let cap = buf.capacity();
+        if cap > 0 {
+            seen.insert((buf.data_ptr().as_ptr() as usize, cap));
+        }
+    }
+    if let Some(nulls) = data.nulls() {
+        let buf = nulls.inner().inner();
+        let cap = buf.capacity();
+        if cap > 0 {
+            seen.insert((buf.data_ptr().as_ptr() as usize, cap));
+        }
+    }
+    for child in data.child_data() {
+        collect_array_data_buffers(child, seen);
+    }
+}
+
+/// Collect the unique non-empty backing Arrow allocation `(data_ptr, capacity)`
+/// identities referenced by `batch`.
+///
+/// Deduplicating by backing allocation pointer ensures buffers shared across
+/// columns or sliced batches (such as `DictionaryArray` values buffers or
+/// multi-file slice alignment) are counted once at their retained capacity.
+pub fn collect_batch_buffers(batch: &RecordBatch) -> HashSet<(usize, usize)> {
+    let mut seen = HashSet::new();
+    for column in batch.columns() {
+        collect_array_data_buffers(&column.to_data(), &mut seen);
+    }
+    seen
+}
+
+/// Sum the retained allocation capacities of unique Arrow buffers referenced by
+/// `batch`.
+pub fn unique_batch_memory_size(batch: &RecordBatch) -> usize {
+    collect_batch_buffers(batch)
+        .into_iter()
+        .map(|(_, cap)| cap)
+        .sum()
+}
+
+fn collect_dictionary_value_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize)>) {
+    if matches!(data.data_type(), ArrowDataType::Dictionary(_, _)) {
+        for child in data.child_data() {
+            collect_array_data_buffers(child, seen);
+        }
+    } else {
+        for child in data.child_data() {
+            collect_dictionary_value_buffers(child, seen);
+        }
+    }
+}
+
+/// Split `batch`'s memory footprint into `(row_proportional_bytes, dictionary_values_bytes)`.
+///
+/// Shared dictionary values buffers do not scale linearly with row count when
+/// `batch` is a partial slice of a fragment, so callers extrapolating fragment
+/// decoded memory or deciding whether to split by rows must exclude them from
+/// row-proportional scaling.
+pub fn split_and_dictionary_memory_size(batch: &RecordBatch) -> (usize, usize) {
+    let mut dict_bufs = HashSet::new();
+    for column in batch.columns() {
+        collect_dictionary_value_buffers(&column.to_data(), &mut dict_bufs);
+    }
+    let dict_bytes: usize = dict_bufs.into_iter().map(|(_, cap)| cap).sum();
+    if dict_bytes == 0 {
+        return (batch.get_array_memory_size(), 0);
+    }
+    // Arrow's `DictionaryArray::get_array_memory_size` can double-count dictionary
+    // value buffers, so compute row-proportional bytes from deduplicated allocations.
+    let unique_total = unique_batch_memory_size(batch);
+    (unique_total.saturating_sub(dict_bytes), dict_bytes)
+}
+
+/// Memory attributable to rows that can be reduced by row-slicing `batch`.
+///
+/// Shared dictionary values buffers remain attached to every sliced piece after
+/// `deep_copy_batch_sliced`, so excluding them prevents row-splitting from
+/// degenerating into single-row batches when dictionary values exceed `max_bytes`.
+fn splittable_batch_memory_size(batch: &RecordBatch) -> usize {
+    split_and_dictionary_memory_size(batch).0
+}
+
+/// Split `batch` into row-aligned chunks whose splittable array memory size is
+/// at most `max_bytes`.
 ///
 /// The split estimates chunk boundaries from average bytes per row and then
 /// recursively re-checks each deep-copied slice. Because `RecordBatch::slice`
 /// shares backing buffers, each slice is deep-copied so that
-/// `get_array_memory_size` reflects the true chunk size. Splitting stops when
-/// a chunk is within budget or contains a single indivisible row.
+/// `get_array_memory_size` reflects the true chunk size. Shared dictionary
+/// values buffers cannot be shrunk by row-splitting and are excluded from the
+/// split threshold so dictionary-encoded batches do not degenerate into
+/// single-row chunks. Splitting stops when a chunk is within budget or
+/// contains a single indivisible row.
 pub fn split_batch_by_bytes(batch: RecordBatch, max_bytes: usize) -> Result<Vec<RecordBatch>> {
-    split_batch_by_bytes_recursive(batch, max_bytes)
+    split_batch_by_bytes_with_observer(batch, max_bytes, &mut |_| {})
 }
 
-fn split_batch_by_bytes_recursive(
+/// Like [`split_batch_by_bytes`], invoking `on_copied` immediately after each
+/// deep-copied slice is allocated while the source batch and prior slices are
+/// still alive in memory.
+pub fn split_batch_by_bytes_with_observer<F>(
     batch: RecordBatch,
     max_bytes: usize,
-) -> Result<Vec<RecordBatch>> {
+    on_copied: &mut F,
+) -> Result<Vec<RecordBatch>>
+where
+    F: FnMut(&RecordBatch),
+{
+    split_batch_by_bytes_recursive(batch, max_bytes, on_copied)
+}
+
+fn split_batch_by_bytes_recursive<F>(
+    batch: RecordBatch,
+    max_bytes: usize,
+    on_copied: &mut F,
+) -> Result<Vec<RecordBatch>>
+where
+    F: FnMut(&RecordBatch),
+{
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
-    let total_bytes = batch.get_array_memory_size();
+    let splittable_bytes = splittable_batch_memory_size(&batch);
     let num_rows = batch.num_rows();
-    if total_bytes <= max_bytes || num_rows == 1 {
+    if splittable_bytes <= max_bytes || num_rows == 1 {
         return Ok(vec![batch]);
     }
-    let bytes_per_row = total_bytes / num_rows;
+    let bytes_per_row = splittable_bytes / num_rows;
     let rows_per_chunk = (max_bytes / bytes_per_row.max(1)).max(1);
     // Make sure we make progress: never take all rows in one slice.
     let rows_per_chunk = rows_per_chunk.min(num_rows - 1).max(1);
@@ -451,7 +561,15 @@ fn split_batch_by_bytes_recursive(
         // size rather than the parent buffer's size, allowing recursion to
         // catch skewed rows that still exceed the budget.
         let copied = lance_arrow::deepcopy::deep_copy_batch_sliced(&sliced)?;
-        chunks.extend(split_batch_by_bytes_recursive(copied, max_bytes)?);
+        on_copied(&copied);
+        let copied_splittable = splittable_batch_memory_size(&copied);
+        if copied_splittable <= max_bytes || copied.num_rows() <= 1 {
+            chunks.push(copied);
+        } else {
+            chunks.extend(split_batch_by_bytes_recursive(
+                copied, max_bytes, on_copied,
+            )?);
+        }
         offset += rows;
     }
     Ok(chunks)
@@ -1152,5 +1270,51 @@ mod tests {
             0,
             "reservation should be released after chunks drop"
         );
+    }
+
+    #[test]
+    fn test_split_batch_by_bytes_skewed_mixed_dictionary_splits_all_oversized_multi_row_chunks() {
+        use arrow_array::{
+            BinaryArray, DictionaryArray, Int32Array, StringArray, types::Int32Type,
+        };
+
+        // Two 512 KiB rows at the front plus 98 empty rows alongside a shared 4 MiB
+        // dictionary: the first half-slice retains both 512 KiB rows (~1 MiB, matching
+        // or exceeding the parent splittable capacity after alignment) and must keep
+        // recursing so no multi-row chunk exceeds max_bytes = 600 KiB.
+        let dict_values = Arc::new(StringArray::from_iter_values(
+            (0..4).map(|i| format!("{i:02}{}", "d".repeat((1 << 20) - 2))),
+        ));
+        let dict_keys: Int32Array = (0..100).map(|row| row % 4).collect();
+        let dict = DictionaryArray::<Int32Type>::try_new(dict_keys, dict_values).unwrap();
+        let heavy = vec![0xABu8; 512 * 1024];
+        let empty = Vec::<u8>::new();
+        let payloads: Vec<&[u8]> = (0..2)
+            .map(|_| heavy.as_slice())
+            .chain((0..98).map(|_| empty.as_slice()))
+            .collect();
+        let batch = RecordBatch::try_from_iter([
+            ("tag", Arc::new(dict) as ArrayRef),
+            ("payload", Arc::new(BinaryArray::from(payloads)) as ArrayRef),
+        ])
+        .unwrap();
+
+        let max_bytes = 600 * 1024;
+        let chunks = split_batch_by_bytes(batch, max_bytes).unwrap();
+        let total_rows: usize = chunks.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 100);
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks {
+            if chunk.num_rows() > 1 {
+                let splittable = splittable_batch_memory_size(chunk);
+                assert!(
+                    splittable <= max_bytes,
+                    "multi-row chunk ({} rows) exceeded max_bytes ({}): splittable={}",
+                    chunk.num_rows(),
+                    max_bytes,
+                    splittable
+                );
+            }
+        }
     }
 }

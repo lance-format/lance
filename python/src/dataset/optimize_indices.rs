@@ -54,6 +54,9 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
             "max_rows_to_consolidate" => {
                 options.max_rows_to_consolidate = value.extract()?;
             }
+            "max_rows_to_upgrade" => {
+                options.max_rows_to_upgrade = value.extract()?;
+            }
             "segments_to_consolidate" => {
                 options.segments_to_consolidate = parse_segments_to_consolidate(&value)?;
             }

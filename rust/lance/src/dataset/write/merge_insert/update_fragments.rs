@@ -39,7 +39,7 @@ use lance_arrow::{RecordBatchExt, SchemaExt, interleave_batches};
 use lance_core::utils::address::RowAddress;
 use lance_core::{
     Error, ROW_ADDR, ROW_ID, Result,
-    datatypes::{OnMissing, OnTypeMismatch},
+    datatypes::{OnMissing, OnTypeMismatch, format_field_path_minimal},
 };
 use lance_datafusion::{
     chunker::chunk_stream,
@@ -475,7 +475,12 @@ impl MergeInsertJob {
                 } else {
                     // TODO: we could skip scanning row addresses we don't need.
                     let update_schema = batches[0].schema();
-                    let read_columns = update_schema.field_names();
+                    // The updater takes field paths, so quote names that contain a backtick.
+                    let read_columns = update_schema
+                        .field_names()
+                        .into_iter()
+                        .map(|name| format_field_path_minimal(&[name]))
+                        .collect::<Vec<_>>();
                     let mut updater = fragment
                         .updater_with_version(
                             Some(&read_columns),

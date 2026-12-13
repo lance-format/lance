@@ -417,7 +417,7 @@ pub struct DatasetRuntimeConfig {
     pub block_size: Option<usize>,
     /// Replacement session. Wins over the cache sizes above.
     pub session: Option<Arc<Session>>,
-    /// Replacement commit handler.
+    /// Replacement commit handler. Must preserve a managed table's catalog.
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
     /// Replacement storage-options accessor for the primary store. The primary
     /// store is rebuilt through the session registry so subsequent primary I/O
@@ -494,30 +494,32 @@ impl ProjectionRequest {
     }
 
     pub fn into_projection_plan(self, dataset: Arc<Dataset>) -> Result<ProjectionPlan> {
+        self.into_projection_plan_for(dataset)
+    }
+
+    pub(crate) fn into_projection_plan_for(
+        self,
+        base: Arc<dyn Projectable>,
+    ) -> Result<ProjectionPlan> {
         match self {
             Self::Schema(schema) => {
-                // The schema might contain system columns (_rowid, _rowaddr) which are not
-                // in the dataset schema. We handle these specially in ProjectionPlan::from_schema.
                 let system_columns_present = schema
                     .fields
                     .iter()
                     .any(|f| lance_core::is_system_column(&f.name));
 
                 if system_columns_present {
-                    // If system columns are present, we can't use project_by_schema directly
-                    // Just pass the schema to ProjectionPlan::from_schema which handles it
-                    ProjectionPlan::from_schema(dataset, schema.as_ref())
+                    ProjectionPlan::from_schema(base, schema.as_ref())
                 } else {
-                    // No system columns, use normal path with validation
-                    let projection = dataset.schema().project_by_schema(
+                    let projection = base.schema().project_by_schema(
                         schema.as_ref(),
                         OnMissing::Error,
                         OnTypeMismatch::Error,
                     )?;
-                    ProjectionPlan::from_schema(dataset, &projection)
+                    ProjectionPlan::from_schema(base, &projection)
                 }
             }
-            Self::Sql(columns) => ProjectionPlan::from_expressions(dataset, &columns),
+            Self::Sql(columns) => ProjectionPlan::from_expressions(base, &columns),
         }
     }
 }
@@ -1002,10 +1004,7 @@ impl Dataset {
                     )))
                 })?;
 
-                // Set up commit handler when managed_versioning is enabled.
-                // It must ride on the dataset opened below: InsertBuilder
-                // commits through the destination dataset's handler and does
-                // not consult write params for Dataset destinations.
+                // Bind the catalog to the destination before checking any write override.
                 let commit_handler: Option<Arc<dyn CommitHandler>> =
                     if response.managed_versioning == Some(true) {
                         // The store derives the branch a request targets from the
@@ -1103,7 +1102,8 @@ impl Dataset {
     /// The commit handler this dataset commits through. Lets a caller wrap it
     /// for one commit via [`CommitBuilder::with_commit_handler`], for example
     /// to fence that commit to an exact version, without reopening the
-    /// dataset or knowing how the handler was chosen.
+    /// dataset or knowing how the handler was chosen. A wrapper must forward
+    /// [`CommitHandler::version_tag_resolver`] for a namespace-managed table.
     pub fn commit_handler(&self) -> Arc<dyn CommitHandler> {
         self.table_state.commit_handler.clone()
     }
@@ -1805,10 +1805,7 @@ impl Dataset {
         row_ids: &[u64],
         projection: impl Into<ProjectionRequest>,
     ) -> Result<RecordBatch> {
-        Arc::new(self.clone())
-            .take_builder(row_ids, projection)?
-            .execute()
-            .await
+        take::take_rows(self, row_ids, projection.into()).await
     }
 
     pub fn take_builder(
@@ -2262,8 +2259,10 @@ impl Dataset {
         }
 
         let commit_handler_replaced = config.commit_handler.is_some();
-        if let Some(commit_handler) = config.commit_handler {
-            ds.table_state.commit_handler = commit_handler;
+        if commit_handler_replaced {
+            ds.table_state.commit_handler = ds
+                .table_state
+                .resolve_commit_handler(config.commit_handler.as_ref())?;
             ds.table_state.clear_loaded_index_metadata();
         }
         if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
@@ -4085,6 +4084,18 @@ impl Dataset {
         values: impl IntoIterator<Item = impl Into<UpdateMapEntry>>,
     ) -> metadata::UpdateMetadataBuilder<'_> {
         metadata::UpdateMetadataBuilder::new(self, values, metadata::MetadataType::Config)
+    }
+
+    /// Start recording index minor versions, so that optimize can find and
+    /// upgrade index segments written in an older layout.
+    ///
+    /// This sets writer flag `FLAG_INDEX_MINOR_VERSIONS`, which is never cleared:
+    /// writers from before minor versions existed can no longer commit to the
+    /// table. Call it once every writer of the table is new enough.
+    pub async fn start_tracking_index_minor_versions(&mut self) -> Result<()> {
+        self.update_config([(lance_table::feature_flags::INDEX_MINOR_VERSIONS_KEY, "true")])
+            .await?;
+        Ok(())
     }
 
     /// Update schema metadata.

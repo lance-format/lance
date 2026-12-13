@@ -1467,6 +1467,389 @@ async fn test_optimize_skips_an_index_without_fragment_reuse_translation(
     );
 }
 
+/// Under a tagged history a stored bitmap is not coverage, so an upgrade
+/// rebuilds each segment over the coverage the tagged reader derives for it.
+///
+/// FM is left out: any optimize of one over rewritten fragments yields a
+/// segment the tagged reader excludes.
+#[rstest]
+#[case::btree("i", IndexType::BTree)]
+#[case::inverted("text", IndexType::Inverted)]
+#[case::vector("vec", IndexType::Vector)]
+#[tokio::test]
+async fn test_upgrade_rebuilds_an_index_under_tagged_history(
+    #[case] column: &str,
+    #[case] index_type: IndexType,
+) {
+    let mut dataset = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .col("vec", array::rand_vec::<Float32Type>(Dimension::from(4)))
+        .into_ram_dataset(FragmentCount(4), FragmentRowCount(4))
+        .await
+        .unwrap();
+    let params: Box<dyn lance_index::IndexParams> = match index_type {
+        IndexType::Vector => Box::new(VectorIndexParams::ivf_flat(1, MetricType::L2)),
+        IndexType::Inverted => Box::new(InvertedIndexParams::default()),
+        _ => Box::new(ScalarIndexParams::default()),
+    };
+    // Two segments, of two fragments each.
+    let mut segments = Vec::new();
+    for fragments in [vec![0, 1], vec![2, 3]] {
+        segments.push(
+            dataset
+                .create_index_builder(&[column], index_type, params.as_ref())
+                .name("idx".into())
+                .fragments(fragments)
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("idx", column, segments)
+        .await
+        .unwrap();
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::ReserveFragments { num_fragments: 2 },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    // Rewrite two of the four fragments on a tagged history.
+    let old_fragments = dataset.fragments()[..2].to_vec();
+    let (transition, new_fragments) = prepare_partition(&dataset, &[0, 1], 4).await;
+    let frag_reuse_index = Some(
+        frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap(),
+    );
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::Rewrite {
+                    groups: vec![RewriteGroup {
+                        old_fragments,
+                        new_fragments,
+                    }],
+                    rewritten_indices: vec![],
+                    frag_reuse_index,
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let before = load_all_indices_by_name(&dataset, "idx").await.unwrap();
+    assert!(before.iter().all(|segment| segment.minor_version == 0));
+
+    dataset.start_tracking_index_minor_versions().await.unwrap();
+    crate::index::segment::test_minor_version::set(1);
+    // The budget admits one eight-row segment a pass.
+    for behind in [1, 0] {
+        dataset
+            .optimize_indices(&OptimizeOptions::upgrade(8))
+            .await
+            .unwrap();
+        let statistics: serde_json::Value =
+            serde_json::from_str(&dataset.index_statistics("idx").await.unwrap()).unwrap();
+        assert_eq!(statistics["num_segments_behind"], behind);
+    }
+    let after = load_all_indices_by_name(&dataset, "idx").await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .map(|segment| segment.minor_version)
+            .collect::<Vec<_>>(),
+        [1, 1]
+    );
+    assert!(before.iter().all(|old| !after.contains(old)));
+    let statistics: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics("idx").await.unwrap()).unwrap();
+    assert_eq!(statistics["num_segments_behind"], 0);
+    assert_eq!(statistics["num_unindexed_rows"], 0);
+    assert_eq!(statistics["num_indexed_rows"], 16);
+
+    // Converged: a further pass commits nothing.
+    let version = dataset.manifest.version;
+    dataset
+        .optimize_indices(&OptimizeOptions::upgrade(u64::MAX))
+        .await
+        .unwrap();
+    assert_eq!(dataset.manifest.version, version);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Obstacle {
+    PendingRemap,
+    UnknownCoverage,
+    OverlappingCoverage,
+}
+
+/// An upgrade keeps the segments of an index apart whatever state their
+/// coverage is in. Only segments that claim the same fragment share an output.
+#[rstest]
+#[tokio::test]
+async fn test_upgrade_keeps_segments_whose_coverage_needs_deriving(
+    #[values(
+        ("i", IndexType::BTree),
+        ("text", IndexType::Inverted),
+        ("vec", IndexType::Vector)
+    )]
+    index: (&str, IndexType),
+    #[values(
+        Obstacle::PendingRemap,
+        Obstacle::UnknownCoverage,
+        Obstacle::OverlappingCoverage
+    )]
+    obstacle: Obstacle,
+) {
+    let (column, index_type) = index;
+    let mut dataset = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .col("vec", array::rand_vec::<Float32Type>(Dimension::from(4)))
+        .into_ram_dataset(FragmentCount(4), FragmentRowCount(4))
+        .await
+        .unwrap();
+    let params: Box<dyn lance_index::IndexParams> = match index_type {
+        IndexType::Vector => Box::new(VectorIndexParams::ivf_flat(1, MetricType::L2)),
+        IndexType::Inverted => Box::new(InvertedIndexParams::default()),
+        _ => Box::new(ScalarIndexParams::default()),
+    };
+    dataset
+        .create_index(
+            &[column],
+            index_type,
+            Some("idx".into()),
+            params.as_ref(),
+            false,
+        )
+        .await
+        .unwrap();
+    // A segment the current writer adds beside the old one.
+    dataset.start_tracking_index_minor_versions().await.unwrap();
+    crate::index::segment::test_minor_version::set(1);
+    let batch = dataset
+        .scan()
+        .limit(Some(4), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let mut before = load_all_indices_by_name(&dataset, "idx").await.unwrap();
+    assert_eq!(
+        before
+            .iter()
+            .map(|segment| segment.minor_version)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+
+    if let Obstacle::PendingRemap = obstacle {
+        crate::dataset::optimize::compact_files(
+            &mut dataset,
+            crate::dataset::optimize::CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    } else {
+        let mut indices = crate::index::loading::load_all_indices(&dataset)
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let newer = before[1].fragment_bitmap.clone().unwrap();
+        let behind = indices
+            .iter_mut()
+            .find(|segment| segment.uuid == before[0].uuid)
+            .unwrap();
+        behind.fragment_bitmap = match obstacle {
+            Obstacle::UnknownCoverage => None,
+            _ => Some(behind.fragment_bitmap.clone().unwrap() | newer),
+        };
+        persist_fixture(&mut dataset, indices).await;
+    }
+    before = load_all_indices_by_name(&dataset, "idx").await.unwrap();
+    assert_eq!(before.len(), 2);
+
+    let options = OptimizeOptions::upgrade(u64::MAX).index_names(vec!["idx".to_string()]);
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    // The segment already current is left alone unless it shares a fragment.
+    let shared = match obstacle {
+        Obstacle::UnknownCoverage => false,
+        Obstacle::OverlappingCoverage => true,
+        Obstacle::PendingRemap => before[0].fragment_bitmap.as_ref().is_some_and(|coverage| {
+            !coverage.is_disjoint(before[1].fragment_bitmap.as_ref().unwrap())
+        }),
+    };
+    assert_eq!(plan.tasks[0].old_segments, before[..1 + shared as usize]);
+    dataset.optimize_indices(&options).await.unwrap();
+    let after = load_all_indices_by_name(&dataset, "idx").await.unwrap();
+    assert_eq!(after.len(), 2 - shared as usize);
+    assert!(shared || after.contains(&before[1]));
+    assert!(after.iter().all(|segment| segment.minor_version == 1));
+    let statistics: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics("idx").await.unwrap()).unwrap();
+    assert_eq!(statistics["num_segments_behind"], 0);
+    assert_eq!(statistics["num_unindexed_rows"], 0);
+    assert_eq!(statistics["num_indexed_rows"], 20);
+
+    // Converged: a further pass commits nothing.
+    let version = dataset.manifest.version;
+    dataset.optimize_indices(&options).await.unwrap();
+    assert_eq!(dataset.manifest.version, version);
+}
+
+/// A segment rebuilt alone is checked as a consolidation whether the unit
+/// beside it that needs the single-process optimize waits for the budget or
+/// runs in the same commit.
+#[rstest]
+#[tokio::test]
+async fn test_upgrade_validates_a_segment_rebuilt_alone(
+    #[values(8, u64::MAX)] budget: u64,
+    #[values(false, true)] tampered: bool,
+) {
+    let mut dataset = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .into_ram_dataset(FragmentCount(4), FragmentRowCount(4))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let batch = dataset
+        .scan()
+        .limit(Some(4), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    dataset.start_tracking_index_minor_versions().await.unwrap();
+    crate::index::segment::test_minor_version::set(1);
+    // The 16-row segment loses its coverage record, so it needs the
+    // single-process optimize; the 4-row one can be rebuilt alone.
+    let mut indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    let base = load_all_indices_by_name(&dataset, "idx").await.unwrap()[0].uuid;
+    indices
+        .iter_mut()
+        .find(|segment| segment.uuid == base)
+        .unwrap()
+        .fragment_bitmap = None;
+    persist_fixture(&mut dataset, indices).await;
+    let before = load_all_indices_by_name(&dataset, "idx").await.unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|segment| segment.uuid == base && segment.fragment_bitmap.is_none())
+    );
+
+    let deferred = budget == 8;
+    let options = OptimizeOptions::upgrade(budget);
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .any(|task| task.old_segments.iter().any(|old| old.uuid == base)),
+        !deferred
+    );
+    let mut built = Vec::new();
+    for task in &plan.tasks {
+        built.extend(task.execute(&dataset).await.unwrap());
+    }
+    let mut merged = Vec::new();
+    for merge in &plan.merges {
+        merged.extend(merge.execute(&dataset, &built).await.unwrap());
+    }
+    let alone = merged
+        .iter_mut()
+        .find(|result| !result.replaces.contains(&base))
+        .unwrap();
+    if tampered {
+        alone.segment.fragment_bitmap = Some(RoaringBitmap::new());
+    }
+    let committed =
+        crate::index::optimize::commit_optimize_indices(&mut dataset, merged, &options).await;
+    let after = load_all_indices_by_name(&dataset, "idx").await.unwrap();
+    if tampered {
+        let error = committed.unwrap_err().to_string();
+        assert!(
+            error.contains("cover every surviving source fragment"),
+            "{error}"
+        );
+        assert_eq!(after, before);
+    } else {
+        committed.unwrap();
+        assert_eq!(after.iter().any(|segment| segment.uuid == base), deferred);
+        let mut minor_versions = after
+            .iter()
+            .map(|segment| segment.minor_version)
+            .collect::<Vec<_>>();
+        minor_versions.sort_unstable();
+        assert_eq!(
+            minor_versions,
+            if deferred { vec![0, 1] } else { vec![1, 1] }
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_optimize_trains_vector_definition_under_tagged_history() {
     let mut dataset = gen_batch()

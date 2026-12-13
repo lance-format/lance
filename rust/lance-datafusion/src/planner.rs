@@ -1361,8 +1361,7 @@ impl Planner {
         Ok(coerce_filter_type_to_boolean(resolved))
     }
 
-    /// Rewrite each `array_any_match(list, x -> predicate)` in a parsed filter
-    /// to `any_element(list, 'predicate')`, and reject any other lambda.
+    /// Rewrite supported list predicate lambdas in a filter to scalar calls.
     pub(crate) fn rewrite_filter_lambdas(&self, filter: &mut SQLExpr) -> Result<()> {
         crate::udf::rewrite_element_lambdas(filter, |list| {
             let expr = self.parse_sql_expr(list)?;

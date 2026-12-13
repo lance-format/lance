@@ -552,7 +552,13 @@ async fn cleanup_keeps_nested_root_added_on_child(
         blob[0].as_ref().unwrap().read().await.unwrap().as_ref(),
         b"receipt"
     );
+    child
+        .tags()
+        .create("receipt", child.version_id())
+        .await
+        .unwrap();
     parent.update_config([("revision", "2")]).await.unwrap();
+    let unrelated_version = parent.version_id();
     parent.update_config([("revision", "3")]).await.unwrap();
     let mut parent = DatasetBuilder::from_uri(uri.as_str())
         .with_session(session.clone())
@@ -560,6 +566,28 @@ async fn cleanup_keeps_nested_root_added_on_child(
         .load()
         .await
         .unwrap();
+    let operation = parent.cleanup(CleanupPolicy {
+        versions: Some(HashSet::from([unrelated_version])),
+        delete_unverified: true,
+        ..Default::default()
+    });
+    let plan = operation.explain().await.unwrap();
+    assert!(!plan.candidate_files_truncated);
+    assert!(
+        !plan
+            .candidate_files
+            .iter()
+            .any(|file| file.path.ends_with("receipt.blob"))
+    );
+    let stats = operation.execute().await.unwrap();
+    assert_eq!(stats.old_versions, 1);
+    let pinned = Arc::new(parent.checkout_version("receipt").await.unwrap());
+    let blob = pinned.take_blobs_by_indices(&[0], "blob").await.unwrap();
+    assert_eq!(
+        blob[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"receipt"
+    );
+    parent.tags().delete("receipt").await.unwrap();
     clean_every_old_version_in(&parent).await;
     let receipt = parent
         .table_state

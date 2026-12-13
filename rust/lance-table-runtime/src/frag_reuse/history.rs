@@ -1069,6 +1069,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let groups = [RewriteGroup {
             old_fragments: vec![Fragment::new(6), Fragment::new(7)],
@@ -1173,6 +1175,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
