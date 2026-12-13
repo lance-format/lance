@@ -143,8 +143,8 @@ mini-block to read one value, so smaller blocks reduce the cost of random access
 that records buffer lengths, and each buffer is padded to an 8-byte boundary.
 
 `MiniBlockLayout.has_large_chunk` determines the width of each value-buffer length in the header and each
-mini-block metadata word. Lance 2.1 leaves the flag false and stores both as little-endian `u16`, as shown
-below. A padded mini-block can occupy up to 32 KiB in 2.1. Lance 2.2 sets the flag to true and stores both
+mini-block metadata word. Lance 2.1 leaves the flag false and stores both as little-endian `u16`.
+A padded mini-block can occupy up to 32 KiB in 2.1. Lance 2.2 sets the flag to true and stores both
 as little-endian `u32`, even for small blocks. Repetition and definition buffer lengths use `u16` in both
 versions. In memory, `MiniBlockChunk.buffer_sizes` holds `u32` lengths. The reader widens the 2.1 lengths
 to `u32` when it decodes the header.
@@ -155,45 +155,32 @@ one after the other (repetition, definition, values, ...).
 
 #### Buffer 1 (Mini Blocks)
 
-| Bytes | Meaning                             |
-| ----- | ----------------------------------- |
-| 1     | Number of buffers in the mini-block |
-| 2     | Size of buffer 0                    |
-| 2     | Size of buffer 1                    |
-| ...   | ...                                 |
-| 2     | Size of buffer N                    |
-| 0-7   | Padding to ensure 8 byte alignment  |
-| \*    | Buffer 0                            |
-| 0-7   | Padding to ensure 8 byte alignment  |
-| \*    | Buffer 1                            |
-| ...   | ...                                 |
-| 0-7   | Padding to ensure 8 byte alignment  |
-| \*    | Buffer N                            |
-| 0-7   | Padding to ensure 8 byte alignment  |
+Each mini-block starts with the following little-endian header fields, in order.
+The page's `MiniBlockLayout` specifies which level buffers are present and how many value buffers follow.
 
-Note: It is natural to explain this buffer first but it is actually the second buffer in the page.
+| Header field             | Bytes in 2.1 | Bytes in 2.2 | Meaning                                                       |
+| ------------------------ | ------------ | ------------ | ------------------------------------------------------------- |
+| Level count              | 2            | 2            | Level entries in this block, or zero without level buffers    |
+| Repetition buffer length | 2            | 2            | Byte length, present only when `rep_compression` is set       |
+| Definition buffer length | 2            | 2            | Byte length, present only when `def_compression` is set       |
+| Value-buffer length      | 2            | 4            | Byte length of one value buffer, repeated `num_buffers` times |
+
+Pad the header to an 8-byte boundary. Write the repetition and definition buffers, when present, followed
+by the value buffers in header order. Pad each buffer to an 8-byte boundary. Its length excludes this trailing padding.
 
 #### Buffer 0 (Mini Block Metadata)
 
-![Mini Block Layout](../../images/miniblock_meta.png)
+Buffer 0 contains one little-endian metadata word per mini-block, in the same order as Buffer 1.
+Readers load this lookup into the search cache at initialization.
 
-To enable random access we have a small metadata lookup which contains two bytes per mini-block. This lookup
-tells us how many bytes are in each mini block and how many items are in the mini block. This metadata lookup
-must be loaded at initialization time and placed in the search cache.
+| Bits in 2.1 | Bits in 2.2 | Meaning                                               |
+| ----------- | ----------- | ----------------------------------------------------- |
+| Upper 12    | Upper 28    | Number of 8-byte words in the padded block, minus one |
+| Lower 4     | Lower 4     | `log2(num_values)`, or zero for the final block       |
 
-| Bits (not bytes) | Meaning                             |
-| ---------------- | ----------------------------------- |
-| 12               | Number of 8-byte words in block 0   |
-| 4                | Log2 of number of values in block 0 |
-| 12               | Number of 8-byte words in block 1   |
-| 4                | Log2 of number of values in block 1 |
-| ...              | ...                                 |
-| 12               | Number of 8-byte words in block N   |
-| 4                | Log2 of number of values in block N |
-
-For all chunks except the last, the lower 4 bits store `log2(num_values)` and `num_values` must be a power of two.
-For the last chunk, these bits are set to `0`. The protobuf stores the total number of values in the page, so readers
-can derive the final chunk size by subtracting the values from earlier chunks.
+The padded block size in bytes is `((word >> 4) + 1) * 8`. A zero size field therefore means 8 bytes,
+including for the final block. Add this size to the block's start offset to locate the next block.
+The final block's value count is the page's total item count minus the counts of all preceding blocks.
 
 #### Buffer 2 (Dictionary, optional)
 
