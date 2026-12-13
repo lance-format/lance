@@ -12,7 +12,7 @@ use futures::stream::{self, Stream, StreamExt};
 use std::collections::HashSet;
 use std::pin::Pin;
 
-use crate::deepcopy::deep_copy_batch_sliced;
+use crate::deepcopy::deep_copy_batch_sliced_compact_dictionaries;
 
 /// Rechunks a stream of [`RecordBatch`] so that each output batch has
 /// approximately `max_bytes` of array data.
@@ -170,7 +170,7 @@ fn take_next_slice(
             batch.slice(offset, remaining)
         };
         let out = if deep_copy {
-            deep_copy_batch_sliced(&slice)?
+            deep_copy_batch_sliced_compact_dictionaries(&slice)?
         } else {
             slice
         };
@@ -187,7 +187,7 @@ fn take_next_slice(
 
     let mut len = estimate_deep_copy_rows_for_budget(batch, offset, max_bytes).min(remaining);
     loop {
-        let copied = deep_copy_batch_sliced(&batch.slice(offset, len))?;
+        let copied = deep_copy_batch_sliced_compact_dictionaries(&batch.slice(offset, len))?;
         if len == 1 || copied.get_array_memory_size() <= max_bytes {
             return Ok((copied, offset + len));
         }

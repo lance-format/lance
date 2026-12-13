@@ -203,12 +203,34 @@ pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
             let compacted = array.as_binary_view().gc();
             return make_array(deep_copy_array_data_sliced(&compacted.to_data()));
         }
-        DataType::Dictionary(_, _) => return deep_copy_dictionary_sliced(array),
         _ => {}
     }
     let data = array.to_data();
     let data = deep_copy_array_data_sliced(&data);
     make_array(data)
+}
+
+/// Like [`deep_copy_array_sliced`], but also compacts `Dictionary` arrays so
+/// sliced batches drop unreferenced dictionary values. Used by
+/// `rechunk_stream_by_size_deep_copy` where hard per-batch memory caps must not
+/// retain unreferenced dictionary entries, while [`deep_copy_array_sliced`]
+/// keeps dictionary values shared for callers like `split_accounted_batch`.
+pub(crate) fn deep_copy_array_sliced_compact_dictionaries(array: &dyn Array) -> Arc<dyn Array> {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        return deep_copy_dictionary_sliced(array);
+    }
+    deep_copy_array_sliced(array)
+}
+
+pub(crate) fn deep_copy_batch_sliced_compact_dictionaries(
+    batch: &RecordBatch,
+) -> crate::Result<RecordBatch> {
+    let arrays = batch
+        .columns()
+        .iter()
+        .map(|array| deep_copy_array_sliced_compact_dictionaries(array.as_ref()))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(batch.schema(), arrays)
 }
 
 fn copy_sliced_nulls(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
@@ -253,6 +275,18 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
     }
 
     let nulls = copy_sliced_nulls(keys.nulls());
+    if keep_indices.len() == array.values().len() {
+        // Every dictionary value is still referenced by this slice; copy only the
+        // sliced keys buffer and keep sharing the dictionary values so batch
+        // splitters do not multiply shared dictionary memory across pieces.
+        let copied_keys =
+            PrimitiveArray::<K>::new(ScalarBuffer::from(keys.values().to_vec()), nulls);
+        return Arc::new(
+            DictionaryArray::<K>::try_new(copied_keys, Arc::clone(array.values()))
+                .expect("copied dictionary keys match shared values"),
+        );
+    }
+
     let new_keys = PrimitiveArray::<K>::new(ScalarBuffer::from(new_keys), nulls);
     let compacted_values = if keep_indices.is_empty() {
         new_empty_array(array.values().data_type())
@@ -760,7 +794,7 @@ mod tests {
 
         // Slice rows 1..5: [Some("tiny"), null key, valid key->null value, Some("tiny")]
         let sliced = dict.slice(1, 4);
-        let copied = super::deep_copy_array_sliced(&sliced);
+        let copied = super::deep_copy_array_sliced_compact_dictionaries(&sliced);
         assert!(
             copied.get_array_memory_size() < whole / 100,
             "compacted dictionary slice should drop unreferenced 1.6 MiB backing, got {} vs {whole}",
@@ -783,5 +817,30 @@ mod tests {
             out_vals.value(out.keys().value(3) as usize),
             "tiny_referenced_value"
         );
+    }
+
+    #[test]
+    fn test_deep_copy_array_sliced_shares_dictionary_values_buffers() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, StringArray};
+
+        let values = Arc::new(StringArray::from_iter_values(
+            (0..8).map(|i| format!("{i:02}_{}", "d".repeat(64 * 1024))),
+        ));
+        let keys: Int32Array = (0..32).map(|i| i % 8).collect();
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, values).unwrap();
+
+        // Even a 4-row remainder slice touching only 4 of 8 keys must keep sharing
+        // the dictionary values buffer under `deep_copy_array_sliced`.
+        let copied = super::deep_copy_array_sliced(&dict.slice(28, 4));
+        let out = copied.as_dictionary::<Int32Type>();
+        assert_eq!(out.len(), 4);
+        assert_eq!(
+            out.values().to_data().buffers()[1].as_ptr(),
+            dict.values().to_data().buffers()[1].as_ptr(),
+            "deep_copy_array_sliced must preserve shared dictionary values buffer"
+        );
+        assert_eq!(out.keys().values().as_ref(), &[4, 5, 6, 7]);
     }
 }
