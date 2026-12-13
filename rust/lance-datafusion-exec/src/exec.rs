@@ -981,12 +981,15 @@ fn prepare_plan_for_execution(
     options: &LanceExecutionOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = into_single_partition(plan);
+    let pool_bytes = options.mem_pool_size();
     if options.use_spilling()
-        && options.mem_pool_size() < crate::byte_bounded_sort::CONSTRAINED_SORT_POOL_THRESHOLD_BYTES
+        && (crate::byte_bounded_sort::MIN_CONSTRAINED_SORT_POOL_BYTES
+            ..crate::byte_bounded_sort::CONSTRAINED_SORT_POOL_THRESHOLD_BYTES)
+            .contains(&pool_bytes)
     {
         Ok(crate::byte_bounded_sort::rewrite_constrained_sorts(
             plan,
-            options.mem_pool_size() as usize,
+            pool_bytes as usize,
         )?)
     } else {
         Ok(plan)

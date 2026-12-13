@@ -51,7 +51,15 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use crate::exec::HardCapBatchSizeExec;
 
-/// Pools strictly below this threshold activate [`ByteBoundedSortExec`] for
+/// Minimum memory pool required to activate [`ByteBoundedSortExec`].
+///
+/// A 2-way merge reserves `2 * SPILL_READER_OVERHEAD_BYTES` (1 MiB) before run
+/// batches and output scratch, so pools below 4 MiB (e.g. tiny synthetic unit
+/// test pools like 512 KiB) stay on DataFusion's native `SortExec`.
+pub const MIN_CONSTRAINED_SORT_POOL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Pools strictly below this threshold (and at least
+/// [`MIN_CONSTRAINED_SORT_POOL_BYTES`]) activate [`ByteBoundedSortExec`] for
 /// `SortExec(HardCapBatchSizeExec)` plans, keeping ample-memory (`4 GiB / 2 CPU`
 /// `300 MiB` and uncapped) runs on DataFusion's native `SortExec`.
 pub const CONSTRAINED_SORT_POOL_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
@@ -85,6 +93,9 @@ pub fn rewrite_constrained_sorts(
     plan: Arc<dyn ExecutionPlan>,
     pool_bytes: usize,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
+    if (pool_bytes as u64) < MIN_CONSTRAINED_SORT_POOL_BYTES {
+        return Ok(plan);
+    }
     plan.transform_up(|node| {
         if let Some(sort) = node.downcast_ref::<SortExec>()
             && sort.fetch().is_none()
@@ -2710,5 +2721,33 @@ mod tests {
             peak <= pool_bytes as usize,
             "null-parent Struct{{Binary}} peak reservation {peak} exceeded pool {pool_bytes}"
         );
+    }
+
+    #[test]
+    fn test_rewrite_constrained_sorts_skips_tiny_pools_below_minimum() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::UInt64, false)]));
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::empty(),
+        ));
+        let capped = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::new(stream)),
+            64 * 1024,
+        ));
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("k", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        };
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+
+        let tiny = rewrite_constrained_sorts(Arc::clone(&sort), 512 * 1024).unwrap();
+        assert_eq!(tiny.name(), "SortExec");
+
+        let min =
+            rewrite_constrained_sorts(sort, MIN_CONSTRAINED_SORT_POOL_BYTES as usize).unwrap();
+        assert_eq!(min.name(), "ByteBoundedSortExec");
     }
 }
