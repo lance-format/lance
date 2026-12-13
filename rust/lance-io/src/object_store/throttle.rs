@@ -87,9 +87,6 @@ pub fn is_throttle_error(err: &object_store::Error) -> bool {
             || lowercase.contains("http 429")
             || lowercase.contains("status code: 429")
             || lowercase.contains("429 too many requests")
-            || lowercase.contains("http 503")
-            || lowercase.contains("status code: 503")
-            || lowercase.contains("503 service unavailable")
             || lowercase.contains("too many requests")
             || lowercase.contains("slowdown")
             || lowercase.contains("please reduce your request rate")
@@ -2114,7 +2111,7 @@ mod tests {
         }
     }
 
-    const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id";
+    const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: ServerBusy: x-ms-request-id: azure-request-id";
 
     fn make_generic_error(msg: &str) -> object_store::Error {
         object_store::Error::Generic {
@@ -2214,9 +2211,12 @@ mod tests {
         "Error performing GET s3://bucket/key in 3.2s, after 10 retries, max_retries: 10, retry_timeout: 180s  - Server returned non-2xx status code: 429 Too Many Requests: ",
         true
     )]
+    // A bare 503 in the message is an outage, not a throttle: namespace callers
+    // map it to ServiceUnavailable. Real object_store 503s are still caught
+    // through the RetryError cause chain.
     #[case::service_unavailable_message_only(
-        "Server returned non-2xx status code: 503: busy",
-        true
+        "Error performing list request: 503 Service Unavailable",
+        false
     )]
     #[case::not_found("Object not found", false)]
     #[case::permission_denied("Access denied", false)]
