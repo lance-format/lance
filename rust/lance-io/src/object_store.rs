@@ -1187,6 +1187,22 @@ pub(crate) fn resolve_hf_revision(
     }
 }
 
+fn hf_storage_authority(
+    parsed: &ParsedHfUrl,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<String> {
+    if parsed.repo_type == "bucket" {
+        return Ok(format!("bucket/{}", parsed.repo_id));
+    }
+    let revision = resolve_hf_revision(parsed.revision.as_deref(), storage_options)?;
+    Ok(format!(
+        "{}/{}@{}",
+        parsed.repo_type,
+        parsed.repo_id,
+        revision.as_deref().unwrap_or(HF_DEFAULT_REVISION)
+    ))
+}
+
 /// Returns true if `uri` targets local filesystem storage.
 #[doc(hidden)]
 pub fn is_local_storage_uri(uri: &str) -> Result<bool> {
@@ -1240,13 +1256,7 @@ fn storage_location_from_url(
         }
         "hf" => {
             let parsed = parse_hf_url(url)?;
-            let authority = if parsed.repo_type == "bucket" {
-                format!("bucket/{}", parsed.repo_id)
-            } else {
-                let revision = resolve_hf_revision(parsed.revision.as_deref(), storage_options)?
-                    .unwrap_or_else(|| HF_DEFAULT_REVISION.to_string());
-                format!("{}/{}@{}", parsed.repo_type, parsed.repo_id, revision)
-            };
+            let authority = hf_storage_authority(&parsed, storage_options)?;
             let path = Path::from_url_path(&parsed.relative_path).map_err(|_| {
                 Error::invalid_input(format!("Invalid path in Huggingface URL: {}", url.path()))
             })?;

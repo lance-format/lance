@@ -200,13 +200,11 @@ fn build_hf_store_inner(
     Ok(finish_huggingface_store(operator, max_retries))
 }
 
-/// Repository identity used by the store prefix.
+/// Repository label used by the legacy store prefix.
 ///
-/// Before HF URL parsing was centralized, only the plural repository type
-/// prefixes used `owner/repo` in the prefix. Every other authority used the
-/// authority and the first path segment. Keep that identity so existing base
-/// URIs and their caches, including bucket and singular type URLs, are not
-/// reinterpreted.
+/// The plural dataset, model, and space prefixes use `owner/repo`. The
+/// singular and bucket prefixes use the URL authority and first path segment.
+/// Keep the prefix stable for existing metrics and base matching.
 fn hf_prefix_repo_id(url: &Url, parsed: &ParsedHfUrl) -> String {
     if matches!(url.authority(), "datasets" | "models" | "spaces") {
         parsed.repo_id.clone()
@@ -1408,6 +1406,41 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
         assert!(err.to_string().contains("hf_revision"));
+    }
+
+    #[rstest]
+    #[case::dataset("dataset")]
+    #[case::model("model")]
+    #[case::space("space")]
+    #[case::bucket("bucket")]
+    #[case::buckets("buckets")]
+    #[tokio::test]
+    async fn registry_separates_repositories_with_the_same_prefix(#[case] alias: &str) {
+        let registry = crate::object_store::ObjectStoreRegistry::default();
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([("hf_token".to_string(), TEST_TOKEN.to_string())]),
+            ))),
+            ..Default::default()
+        };
+        let open = |repo, table| {
+            registry.get_store_for_authorized_read(
+                Url::parse(&format!("hf://{alias}/offline-fixture/{repo}/{table}")).unwrap(),
+                &params,
+            )
+        };
+        let first = open("first", "table").await.unwrap();
+        let second = open("second", "table").await.unwrap();
+        let sibling = open("first", "sibling").await.unwrap();
+
+        assert_eq!(first.store_prefix, second.store_prefix);
+        assert!(!Arc::ptr_eq(&first, &second));
+        #[cfg(feature = "metrics")]
+        let dataset_metrics = crate::object_store::metrics::base_label_mode()
+            == crate::object_store::metrics::BaseLabelMode::Dataset;
+        #[cfg(not(feature = "metrics"))]
+        let dataset_metrics = false;
+        assert_eq!(Arc::ptr_eq(&first, &sibling), !dataset_metrics);
     }
 
     #[tokio::test]

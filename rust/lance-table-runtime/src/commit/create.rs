@@ -12,6 +12,7 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
+    commit_handler_from_url_and_store,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
 use object_store::path::Path;
@@ -27,6 +28,16 @@ use super::publish::{
     CommitOutcome, cleanup_spilled_clone_files, cleanup_transaction_file, verify_commit_outcome,
     write_manifest_file_for_transaction, write_transaction_file,
 };
+
+struct CloneSource {
+    store: Arc<ObjectStore>,
+    base_path: Path,
+    commit_handler: Arc<dyn CommitHandler>,
+    manifest: Manifest,
+    manifest_location: ManifestLocation,
+    new_base_id: u32,
+    updated_indices: Vec<IndexMetadata>,
+}
 
 /// Give a new table its field IDs. `inherited` IDs are an existing table's,
 /// such as a MemWAL generation's, and may exceed the new-table limit.
@@ -123,17 +134,32 @@ pub(super) async fn commit_new_dataset_with_publication(
         ..
     } = &transaction.operation
     {
-        // The source manifest must be read through the source store, which may differ
-        // from the destination store when cloning across object stores/accounts. Falls
-        // back to the destination store for same-store clones.
-        let source_store = source_store.unwrap_or(object_store);
-        let source_base_path =
-            ObjectStore::extract_path_from_uri(session.store_registry(), ref_path.as_str())?;
-        let source_manifest_location = commit_handler
+        // An implicit source uses its URI's provider and commit handler defaults.
+        let registry = session.store_registry();
+        let (source_store, source_base_path, source_commit_handler) =
+            if let Some(store) = source_store {
+                (
+                    Arc::new(store.clone()),
+                    ObjectStore::extract_path_from_uri(registry, ref_path)?,
+                    commit_handler.clone(),
+                )
+            } else {
+                let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
+                    registry,
+                    ref_path,
+                    &Default::default(),
+                )
+                .await?;
+                // DynamoDB handler initialization can make the enclosing future large.
+                let handler =
+                    Box::pin(commit_handler_from_url_and_store(ref_path, &None, &store)).await?;
+                (store, path, handler)
+            };
+        let source_manifest_location = source_commit_handler
             .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
             .await?;
         let source_manifest = Table::load_manifest(
-            source_store,
+            &source_store,
             &source_manifest_location,
             ref_path.as_str(),
             &session,
@@ -172,7 +198,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                     crate::frag_reuse::CloneBaseRemap::Deep
                 };
                 let (relocated, spilled) = crate::frag_reuse::relocate_tagged_entry_for_clone(
-                    source_store,
+                    &source_store,
                     &source_base_path,
                     &source_manifest,
                     session.store_registry(),
@@ -197,12 +223,15 @@ pub(super) async fn commit_new_dataset_with_publication(
             }
             updated_indices.push(index);
         }
-        Some((
-            source_manifest,
-            source_manifest_location,
+        Some(CloneSource {
+            store: source_store,
+            base_path: source_base_path,
+            commit_handler: source_commit_handler,
+            manifest: source_manifest,
+            manifest_location: source_manifest_location,
             new_base_id,
             updated_indices,
-        ))
+        })
     } else {
         None
     };
@@ -227,7 +256,15 @@ pub(super) async fn commit_new_dataset_with_publication(
             branch_name,
             ..
         },
-        Some((source_manifest, source_manifest_location, new_base_id, updated_indices)),
+        Some(CloneSource {
+            store: source_store,
+            base_path: source_base_path,
+            commit_handler: source_commit_handler,
+            manifest: source_manifest,
+            manifest_location: source_manifest_location,
+            new_base_id,
+            updated_indices,
+        }),
     ) = (&transaction.operation, clone_source)
     {
         if *is_shallow {
@@ -273,15 +310,14 @@ pub(super) async fn commit_new_dataset_with_publication(
                 let source = if let Some(source) = managed_blob_source {
                     source.clone()
                 } else {
-                    let source_store = source_store.unwrap_or(object_store);
                     Table::checkout_manifest(
-                        Arc::new(source_store.clone()),
-                        ObjectStore::extract_path_from_uri(session.store_registry(), ref_path)?,
+                        source_store,
+                        source_base_path,
                         ref_path.clone(),
-                        Arc::new(source_manifest.clone()),
-                        source_manifest_location.clone(),
+                        Arc::new(source_manifest),
+                        source_manifest_location,
                         session.clone(),
-                        commit_handler.clone(),
+                        source_commit_handler,
                         None,
                         None,
                         None,

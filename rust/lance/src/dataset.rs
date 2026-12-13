@@ -806,6 +806,7 @@ impl Dataset {
             )
             .with_base_store_params(self.table_state.base_store_params.as_deref().cloned())
             .with_object_store(self.table_state.object_store.clone())
+            .with_source_store(self.table_state.object_store.clone())
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())

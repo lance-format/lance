@@ -203,7 +203,9 @@ impl std::hash::Hash for ProviderIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
-    cache_path: String,
+    metrics_base: String,
+    #[cfg(feature = "huggingface")]
+    hf_authority: Option<String>,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
     scheduler_error_mode: SchedulerErrorMode,
@@ -213,7 +215,8 @@ struct ObjectStoreCacheKey {
 impl ObjectStoreCacheKey {
     fn new(
         provider: &Arc<dyn ObjectStoreProvider>,
-        cache_path: String,
+        metrics_base: String,
+        #[cfg(feature = "huggingface")] hf_authority: Option<String>,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
         pin_default_revision: bool,
@@ -225,7 +228,9 @@ impl ObjectStoreCacheKey {
             .map(|accessor| accessor.accessor_id());
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
-            cache_path,
+            metrics_base,
+            #[cfg(feature = "huggingface")]
+            hf_authority,
             params,
             accessor_id,
             scheduler_error_mode,
@@ -602,12 +607,21 @@ impl ObjectStoreRegistry {
             self.set_min_prune_threshold(threshold);
         }
 
-        // Keyed by the metrics identity rather than the bare prefix: in
-        // `dataset` label mode that is the dataset URI, so datasets sharing a
-        // bucket get separate stores and their metrics stay attributed.
+        // Dataset metrics labels require separate metered stores per dataset.
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
-        let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
+        let metrics_base = crate::object_store::metrics_base(&store_prefix, &base_path);
+        // Legacy HF prefixes can be shared by distinct repositories. Include
+        // the full authority independently of the label attached to the store.
+        #[cfg(feature = "huggingface")]
+        let hf_authority = if scheme == "hf" {
+            Some(super::hf_storage_authority(
+                &super::parse_hf_url(&base_path)?,
+                params.storage_options(),
+            )?)
+        } else {
+            None
+        };
         #[cfg(feature = "huggingface")]
         let pin_default_revision =
             authorized_read && huggingface::needs_default_revision_pin(&base_path, params)?;
@@ -615,7 +629,9 @@ impl ObjectStoreRegistry {
         let pin_default_revision = false;
         let cache_key = ObjectStoreCacheKey::new(
             &provider,
-            cache_path.clone(),
+            metrics_base.clone(),
+            #[cfg(feature = "huggingface")]
+            hf_authority,
             params,
             scheduler_error_mode,
             pin_default_revision,
@@ -687,7 +703,7 @@ impl ObjectStoreRegistry {
                 provider,
                 base_path,
                 params,
-                &cache_path,
+                &metrics_base,
                 scheduler_error_mode,
                 authorized_read,
             )

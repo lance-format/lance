@@ -7,11 +7,12 @@ use crate::dataset::blob::test_util::{
     nested_blob_v2_batch_with_field,
 };
 use crate::dataset::blob::{BlobFile, BlobRangeRequest, BlobReadRange};
+use crate::utils::test::AmbiguousCommitHandler;
 use crate::{
     Dataset,
     blob::{
-        BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange, PackedBlobWriter,
-        blob_field,
+        BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, BlobFieldOptions, BlobRange,
+        PackedBlobWriter, blob_field, blob_field_with_options,
     },
     dataset::{
         CommitBuilder, ExternalBlobMode, WriteMode, WriteParams,
@@ -1350,6 +1351,90 @@ async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
     assert_eq!(external_blob.kind(), BlobKind::External);
     assert_eq!(external_blob.base_id(), Some(base_id));
     assert_eq!(external_blob.read().await.unwrap().as_ref(), external);
+}
+
+#[rstest]
+#[case::shallow("shared-memory://raw-clone-defaults/shallow", true)]
+#[case::deep("shared-memory://raw-clone-defaults/deep", false)]
+#[tokio::test]
+async fn test_raw_clone_uses_source_provider_defaults(
+    #[case] source_uri: &str,
+    #[case] is_shallow: bool,
+) -> Result<()> {
+    let payload = b"test managed payload";
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(payload)?;
+    let field = blob_field_with_options(
+        "blob",
+        false,
+        BlobFieldOptions::default().with_inline_size_threshold(8),
+    );
+    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish()?])?;
+    let source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        source_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert!(source.manifest.has_managed_blobs());
+
+    let destination = "memory://";
+    let session = source.session();
+    let destination_handler = Arc::new(AmbiguousCommitHandler::default());
+    // The destination handler can publish, but cannot resolve a source version.
+    destination_handler
+        .fail_resolve
+        .store(true, Ordering::SeqCst);
+    let mut builder = CommitBuilder::new(destination)
+        .with_session(session.clone())
+        .with_commit_handler(destination_handler);
+    if is_shallow {
+        builder = builder.with_base_store_params(Some(HashMap::from([(
+            source_uri.to_owned(),
+            ObjectStoreParams::default(),
+        )])));
+    } else {
+        let (store, base) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            destination,
+            &Default::default(),
+        )
+        .await?;
+        for (relative, path, base_id) in source.collect_paths(&store).await? {
+            let mut target_path = base.clone();
+            target_path.extend(relative.parts());
+            source
+                .object_store(base_id)
+                .await?
+                .copy_via_stream(&path, &store, &target_path)
+                .await?;
+        }
+        builder = builder
+            .with_object_store(store)
+            .with_deep_clone_files_copied();
+    }
+    let version = source.version_id();
+    let transaction = Transaction::new(
+        version,
+        Operation::Clone {
+            is_shallow,
+            ref_name: None,
+            ref_version: version,
+            ref_path: source_uri.to_owned(),
+            branch_name: None,
+        },
+        None,
+    );
+    let clone = Arc::new(builder.execute(transaction).await?);
+    let values = clone.take_blobs_by_indices(&[0], "blob").await?;
+    let blob = values[0].as_ref().unwrap();
+    assert_eq!(blob.kind(), BlobKind::Managed);
+    assert_eq!(blob.read().await?.as_ref(), payload);
+    Ok(())
 }
 
 async fn stable_row_id_blob_dataset_with_deleted_row() -> (TempStrDir, Arc<Dataset>, Vec<u64>) {
@@ -5776,7 +5861,6 @@ async fn read_blob_bytes(
 /// object sits under a registered base.
 #[tokio::test]
 async fn scan_blobs_as_logical_writes_another_dataset() {
-    use crate::blob::{BlobFieldOptions, blob_field_with_options};
     use arrow_buffer::OffsetBuffer;
     use std::num::NonZeroUsize;
 
