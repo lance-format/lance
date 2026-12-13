@@ -101,9 +101,20 @@ async fn read_ordered_id_payloads(table: &Table) -> Vec<(i64, Vec<u8>)> {
         let batches: Vec<RecordBatch> = stream.buffered(1).try_collect().await.unwrap();
         for batch in batches {
             let ids = batch["id"].as_primitive::<Int64Type>();
-            let payloads = batch["payload"].as_binary::<i32>();
-            for i in 0..batch.num_rows() {
-                rows.push((ids.value(i), payloads.value(i).to_vec()));
+            match batch["payload"].data_type() {
+                DataType::Binary => {
+                    let payloads = batch["payload"].as_binary::<i32>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), payloads.value(i).to_vec()));
+                    }
+                }
+                DataType::LargeBinary => {
+                    let payloads = batch["payload"].as_binary::<i64>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), payloads.value(i).to_vec()));
+                    }
+                }
+                other => panic!("unexpected payload data type: {other:?}"),
             }
         }
     }
@@ -915,9 +926,12 @@ async fn test_v1_constrained_compaction_clamps_row_groups_and_preserves_caller_l
 }
 
 fn make_skewed_compressible_v2_0_batch(start_id: i64, rows: usize) -> RecordBatch {
+    // Use LargeBinary (no pre-decode i32-offset prefix bound in V2.0 BatchDecodeStream)
+    // so a skewed first batch still overshoots the 64 KiB cap and exercises the
+    // post-decode repack and rewrite splitters.
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int64, false),
-        ArrowField::new("payload", DataType::Binary, false),
+        ArrowField::new("payload", DataType::LargeBinary, false),
     ]));
     let ids: Vec<i64> = (start_id..start_id + rows as i64).collect();
     // Mix 15 tiny rows and 1 skewed 80 KiB repetitive row so metadata-derived
@@ -939,7 +953,7 @@ fn make_skewed_compressible_v2_0_batch(start_id: i64, rows: usize) -> RecordBatc
         schema,
         vec![
             Arc::new(Int64Array::from(ids)),
-            Arc::new(BinaryArray::from(refs)),
+            Arc::new(arrow_array::LargeBinaryArray::from(refs)),
         ],
     )
     .unwrap()
