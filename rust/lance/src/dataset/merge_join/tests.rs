@@ -1353,10 +1353,11 @@ async fn test_pre_commit_cleanup_first_file_mid_fragment_and_finish_failure(
         "first-fragment unfinished writer must be cleaned up on FileFragment::merge_columns error"
     );
 
-    // Case 3: `Updater::finish()` itself returns an error while still holding `self.writer`
+    // Case 3: Post-write fragment finalization returns an error while still holding `self.writer`
     // (injected via a corrupt deletion vector referencing row 4 on a 4-row fragment so both
-    // `Hash` and `SortMerge` scan valid live rows [0, 1, 2], open & write the new data file,
-    // and then fail inside `Updater::finish()` on `restored (5) != physical_rows (4)`).
+    // `Hash` and `SortMerge` scan valid live rows [0, 1, 2], open & write the new data file
+    // for physical rows 0..4, and then fail at EOF when out-of-bounds row 4 remains
+    // unaccounted for, verifying pre-commit cleanup of the unfinished writer).
     let mut bad_meta = ds.get_fragment(0).unwrap().metadata().clone();
     let bitmap = roaring::RoaringBitmap::from_iter([3u32, 4u32]);
     let mut encoded = Vec::with_capacity(bitmap.serialized_size());
@@ -1389,8 +1390,9 @@ async fn test_pre_commit_cleanup_first_file_mid_fragment_and_finish_failure(
     .await
     .unwrap_err();
     assert!(
-        err.to_string().contains("has 4 physical rows"),
-        "expected Updater::finish physical_rows failure, got {err}"
+        err.to_string()
+            .contains("deleted rows were still unaccounted for"),
+        "expected unaccounted deletion failure before commit, got {err}"
     );
     assert_eq!(
         count_lance_data_files(dir.as_ref()),
