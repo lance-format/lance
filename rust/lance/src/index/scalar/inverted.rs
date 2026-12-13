@@ -1630,7 +1630,7 @@ async fn read_fts_segment_metadata(
     }
 }
 
-/// Shared by all retrospective coverage checks in a snapshot listing. Limit
+/// Shared by all segments of one logical index on a snapshot. Limit
 /// both the stored file footprint and projected rows because address columns
 /// can compress to a small fraction of their decoded size.
 pub(in crate::index) struct FtsDocumentProofBudget {

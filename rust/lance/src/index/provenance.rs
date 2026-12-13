@@ -45,12 +45,13 @@ use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
 mod fts;
+pub(crate) use fts::FtsCoverageCache;
 mod row_id_moves;
 mod staged_v0;
 
 pub(super) use fts::{
-    plain_fts_coverage_requires_verification, plain_fts_merge_source_coverage,
-    plain_fts_rewrite_candidates, unverified_plain_fts_coverage,
+    is_plain_address_fts, plain_fts_coverage_requires_verification,
+    plain_fts_merge_source_coverage, plain_fts_rewrite_candidates,
 };
 
 use row_id_moves::{

@@ -268,12 +268,11 @@ pub struct Dataset {
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
     /// Pin successful FTS coverage verification across planning and execution.
     /// A build's historical transaction may disappear while a query is running.
-    pub(crate) fts_coverage_withdrawals:
-        Arc<tokio::sync::OnceCell<Arc<HashMap<Uuid, RoaringBitmap>>>>,
+    pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
-    pub(crate) staged_indices: Option<Arc<Vec<IndexMetadata>>>,
+    pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
 }
 
 impl std::fmt::Debug for Dataset {

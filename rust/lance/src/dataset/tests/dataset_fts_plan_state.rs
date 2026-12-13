@@ -10,7 +10,8 @@ use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type, UInt32Type, UInt64Type};
 use arrow_array::{
-    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray, record_batch,
+    ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+    StringArray, StructArray, record_batch,
 };
 use arrow_schema::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -23,7 +24,6 @@ use lance_datafusion::exec::execute_plan;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
-use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery,
@@ -33,6 +33,8 @@ use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DocumentGranularity, InvertedIndex, InvertedIndexParams, MemBM25Scorer,
     PreparedBm25Query, prepare_bm25_query,
 };
+use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
+use lance_linalg::distance::MetricType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
@@ -45,7 +47,7 @@ use super::dataset_overlay_index_masking::commit_overlay;
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::cleanup::CleanupPolicyBuilder;
-use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_failing_reads;
+use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_budgeted_failing_reads;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::{HitRelation, MetadataRequest, TotalHits, TrackTotalHits};
 use crate::dataset::transaction::Operation;
@@ -53,6 +55,7 @@ use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
 use crate::index::frag_reuse_reader::tests::persist_fixture;
 use crate::index::loading::load_all_indices;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
+use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::fts::{
@@ -1330,6 +1333,23 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         ("other", Int32, [0, 1, 2, 3])
     )
     .unwrap();
+    let check_retry = !defer_before_update && eager_target_rows.is_none() && !clean_up_history;
+    let batch = if check_retry {
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..4).map(|id| Some([Some(id as f32), Some(1.0)])),
+            2,
+        );
+        RecordBatch::try_from_iter([
+            ("text", batch["text"].clone()),
+            ("business_id", batch["business_id"].clone()),
+            ("other", batch["other"].clone()),
+            ("vector", Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap()
+    } else {
+        batch
+    };
+    let appended = batch.slice(1, 1);
     let schema = batch.schema();
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
@@ -1342,12 +1362,19 @@ async fn fts_recovers_coverage_after_legacy_row_update(
     )
     .await
     .unwrap();
+    let params = if check_retry {
+        InvertedIndexParams::default()
+            .max_token_length(None)
+            .stem(false)
+    } else {
+        InvertedIndexParams::default()
+    };
     dataset
         .create_index(
             &["text"],
             IndexType::Inverted,
             Some("text_idx".into()),
-            &InvertedIndexParams::default(),
+            &params,
             true,
         )
         .await
@@ -1487,10 +1514,47 @@ async fn fts_recovers_coverage_after_legacy_row_update(
             .with_fuzziness(Some(0))
             .into(),
     );
-    let check_retry = !defer_before_update && eager_target_rows.is_none() && !clean_up_history;
     let (reopened, failing) = if check_retry {
-        let (dataset, failing) = open_with_failing_reads(dir.as_str(), publication_path).await;
-        failing.store(true, Ordering::SeqCst);
+        updated
+            .create_index(
+                &["business_id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+        updated
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                None,
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+                false,
+            )
+            .await
+            .unwrap();
+        let (dataset, failing) =
+            open_with_budgeted_failing_reads(dir.as_str(), publication_path, usize::MAX).await;
+        let mut btree = dataset.scan();
+        btree.filter("business_id = 1").unwrap().with_row_id();
+        let plan = btree.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let filtered = btree.try_into_batch().await.unwrap();
+        assert_eq!(filtered[ROW_ID].as_primitive::<UInt64Type>().values(), &[1]);
+        assert_eq!(filtered["other"].as_primitive::<Int32Type>().values(), &[8]);
+        let nearest = dataset
+            .scan()
+            .nearest("vector", &Float32Array::from(vec![3.0, 1.0]), 1)
+            .unwrap()
+            .fast_search()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(nearest[ROW_ID].as_primitive::<UInt64Type>().values(), &[3]);
+        assert_eq!(failing.load(Ordering::SeqCst), usize::MAX);
         let error = dataset
             .scan()
             .full_text_search(query.clone())
@@ -1508,7 +1572,8 @@ async fn fts_recovers_coverage_after_legacy_row_update(
                 .contains("injected transient read failure"),
             "{error}"
         );
-        failing.store(false, Ordering::SeqCst);
+        assert!(failing.load(Ordering::SeqCst) < usize::MAX);
+        failing.store(0, Ordering::SeqCst);
         (dataset, Some(failing))
     } else {
         (
@@ -1573,6 +1638,46 @@ async fn fts_recovers_coverage_after_legacy_row_update(
             .collect::<Vec<_>>(),
         [(0, 0), (1, 8), (3, 3)]
     );
+    if check_retry {
+        // Start cold so a committed query cannot seed the transaction's proof.
+        let base = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+        let mut tx = base.begin_experimental_transaction().await.unwrap();
+        for mut scanner in [tx.scan().unwrap(), base.scan()] {
+            let hits = scanner
+                .with_row_id()
+                .with_row_address()
+                .full_text_search(query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(matches(&hits), expected);
+        }
+        let tokens = base
+            .scan()
+            .with_row_id()
+            .filter("contains_tokens(text, 'needle')")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(tokens[ROW_ID].as_primitive::<UInt64Type>().values(), &[1]);
+        tx.append(vec![appended]).await.unwrap();
+        let hits = tx
+            .scan()
+            .unwrap()
+            .with_row_id()
+            .with_row_address()
+            .full_text_search(query.clone())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let rows = matches(&hits);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(&rows[..3], expected.as_slice());
+        assert_eq!((rows[3].0, rows[3].2), (base.manifest().next_row_id, 1));
+    }
     let dirty = expected[1].1.fragment_id();
     if eager_target_rows.is_some() {
         assert_eq!(expected[2].1.fragment_id(), dirty);
@@ -1603,7 +1708,7 @@ async fn fts_recovers_coverage_after_legacy_row_update(
     if let Some(failing) = failing {
         // The successful proof remains pinned, even when a later query
         // cannot fetch the same historical transaction again.
-        failing.store(true, Ordering::SeqCst);
+        failing.store(usize::MAX, Ordering::SeqCst);
     }
     let stats = reopened
         .index_scan_statistics(

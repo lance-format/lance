@@ -123,7 +123,6 @@ pub(super) async fn load_indices(
         indices: Arc::new(result.into_iter().flatten().collect()),
         unverifiable,
         empty_segments,
-        fts_withdrawals: None,
     })
 }
 

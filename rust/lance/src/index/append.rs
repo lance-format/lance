@@ -275,7 +275,7 @@ pub async fn tagged_segment_coverage(
     // not a verdict about the segment. The listing carries that certainty per
     // logical index, and these coverage decisions are decided within one
     // logical index's sibling group, so only that group's uncertainty refuses.
-    let listing = dataset.derived_index_listing().await?;
+    let listing = dataset.derive_index_listing(stored.clone()).await?;
     if let Some(unverified) = segments
         .iter()
         .find(|segment| listing.unverifiable.contains(&segment.name))
@@ -316,12 +316,15 @@ pub async fn tagged_segment_coverage(
         // A registered segment the tagged reader excludes (no coverage it can
         // honor) has no old data reachable here; leave it empty rather than
         // fail, the loader reports the precise reason if it is actually opened.
-        let bitmap = derived
-            .iter()
-            .find(|entry| entry.uuid == segment.uuid)
-            .and_then(|entry| entry.fragment_bitmap.clone())
-            .unwrap_or_default();
-        coverage.insert(segment.uuid, bitmap);
+        let Some(entry) = derived.iter().find(|entry| entry.uuid == segment.uuid) else {
+            coverage.insert(segment.uuid, RoaringBitmap::new());
+            continue;
+        };
+        let mut entry = entry.clone();
+        dataset
+            .verify_fts_coverage(std::slice::from_mut(&mut entry))
+            .await?;
+        coverage.insert(segment.uuid, entry.fragment_bitmap.unwrap_or_default());
     }
     Ok(Some(coverage))
 }

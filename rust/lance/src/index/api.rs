@@ -451,6 +451,9 @@ pub trait DatasetIndexExt {
     /// manifest should say must not use this
     /// list - it would drop what it omits.
     ///
+    /// Discovery does not verify historical plain FTS coverage. Use
+    /// [`Self::load_indices_by_name`] for the selected index's query coverage.
+    ///
     /// The indices are lazy loaded and cached in memory within the `Dataset` instance.
     /// The cache is invalidated when the dataset version (Manifest) is changed.
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>>;

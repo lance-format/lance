@@ -2421,7 +2421,6 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
             Arc::new(QueryIndexListing {
                 indices: Arc::new(vec![fri.clone()]),
                 retry_derivation: false,
-                fts_withdrawals: None,
             }),
         )
         .await;

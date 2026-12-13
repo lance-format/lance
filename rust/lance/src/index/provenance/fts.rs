@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use arrow_schema::DataType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -11,6 +12,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
 use lance_table::format::{Fragment, IndexMetadata, RowDatasetVersionMeta};
 use roaring::RoaringBitmap;
+use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 use crate::dataset::transaction::{Operation, UpdateMode};
@@ -23,7 +25,7 @@ use crate::{Dataset, Result};
 
 use super::{read_index_publication, same_optimize_source_metadata, same_physical_segment};
 
-fn is_plain_address_fts(index: &IndexMetadata) -> bool {
+pub(in crate::index) fn is_plain_address_fts(index: &IndexMetadata) -> bool {
     index.covering_fields.is_empty()
         && index.results_are_row_addrs()
         && segment_has_inverted_details(index)
@@ -86,6 +88,7 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
     {
         return Ok(None);
     }
+    let withdrawals = dataset.fts_withdrawals(&reference.name).await?;
     let listing = dataset.derive_index_listing(stored).await?;
     let has_overlays = dataset
         .fragments()
@@ -102,6 +105,9 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
         else {
             return Ok(None);
         };
+        if let Some(removed) = withdrawals.get(&source.uuid) {
+            coverage -= removed;
+        }
         if has_overlays && !coverage.is_empty() {
             // Address remapping does not incorporate overlays. Use the source
             // watermark, treating every committed overlay as newer when the
@@ -285,6 +291,61 @@ async fn prove_older_fts_merge(
     prove_fts_document_coverage(dataset, index, fragments, budget).await
 }
 
+type Withdrawals = HashMap<Uuid, RoaringBitmap>;
+type GroupProof = Arc<OnceCell<Arc<Withdrawals>>>;
+
+/// Tagged siblings must agree about destinations, but unrelated indices must
+/// never depend on one another's publication reads.
+#[derive(Default)]
+pub(crate) struct FtsCoverageCache {
+    groups: Mutex<HashMap<String, GroupProof>>,
+}
+
+impl Dataset {
+    pub(in crate::index) async fn fts_withdrawals(&self, name: &str) -> Result<Arc<Withdrawals>> {
+        let base = self
+            .staged_indices
+            .as_ref()
+            .map_or(self, |staged| staged.base.as_ref());
+        let proof = {
+            let mut groups = base.fts_coverage_withdrawals.groups.lock().await;
+            if let Some(proof) = groups.get(name) {
+                proof.clone()
+            } else {
+                groups.entry(name.to_owned()).or_default().clone()
+            }
+        };
+        proof
+            .get_or_try_init(|| async {
+                let stored = load_all_indices(base).await?;
+                Box::pin(unverified_plain_fts_coverage(base, &stored, name))
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .cloned()
+    }
+
+    /// Apply the proof to query metadata only. Keep the definition and its
+    /// tokenizer even when all fragments move to the residual scan.
+    pub(crate) async fn verify_fts_coverage(&self, segments: &mut [IndexMetadata]) -> Result<()> {
+        if self.manifest.uses_stable_row_ids() {
+            for segment in segments {
+                if plain_fts_coverage_requires_verification(segment)
+                    && let Some(removed) = self
+                        .fts_withdrawals(&segment.name)
+                        .await?
+                        .get(&segment.uuid)
+                    && let Some(coverage) = &mut segment.fragment_bitmap
+                {
+                    *coverage -= removed;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Find live fragments that must be scanned despite a plain FTS segment's claim.
 /// Old writers granted coverage to the outputs of stable-ID row updates. An
 /// eager compaction can then merge those rows with indexed rows, carrying the
@@ -296,10 +357,11 @@ async fn prove_older_fts_merge(
 /// the same physical segment. A bounded document-address check can also prove
 /// coverage for an older merged segment with a different UUID. Otherwise the
 /// fragment stays on the residual scan path.
-pub(in crate::index) async fn unverified_plain_fts_coverage(
+async fn unverified_plain_fts_coverage(
     dataset: &Dataset,
     indices: &[IndexMetadata],
-) -> Result<HashMap<Uuid, RoaringBitmap>> {
+    name: &str,
+) -> Result<Withdrawals> {
     let fri = indices
         .iter()
         .find(|index| index.name == FRAG_REUSE_INDEX_NAME);
@@ -307,10 +369,10 @@ pub(in crate::index) async fn unverified_plain_fts_coverage(
         Some(fri) => Some(FragmentReuseIndex::open(dataset, fri).await?),
         None => None,
     };
-    let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    let mut group = Vec::new();
     for index in indices
         .iter()
-        .filter(|index| plain_fts_coverage_requires_verification(index))
+        .filter(|index| index.name == name && plain_fts_coverage_requires_verification(index))
     {
         let Some(claimed) = &index.fragment_bitmap else {
             continue;
@@ -329,17 +391,10 @@ pub(in crate::index) async fn unverified_plain_fts_coverage(
             None => rewrite_candidates(dataset, index, claimed),
         };
         if tagged.is_some() || !candidates.is_empty() {
-            groups
-                .entry(&index.name)
-                .or_default()
-                .push((index, candidates));
+            group.push((index, candidates));
         }
     }
-    if !groups
-        .values()
-        .flatten()
-        .any(|(_, candidates)| !candidates.is_empty())
-    {
+    if group.iter().all(|(_, candidates)| candidates.is_empty()) {
         return Ok(HashMap::new());
     }
     let legacy = if fri.is_some_and(|index| index.index_version == 0) {
@@ -351,80 +406,76 @@ pub(in crate::index) async fn unverified_plain_fts_coverage(
     let mut rewrite_outputs = HashMap::new();
     let mut doc_budget = FtsDocumentProofBudget::default();
     let mut unverified = HashMap::new();
-    for group in groups.into_values() {
-        if group.iter().all(|(_, candidates)| candidates.is_empty()) {
-            continue;
-        }
-        let mut proven_coverage = Vec::with_capacity(group.len());
-        for (index, candidates) in &group {
-            let mut proven = RoaringBitmap::new();
-            if let Some(version) = local_build_version(dataset, index)
-                .filter(|&version| version < dataset.manifest.version)
-            {
-                let published = match publications.entry(version) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        entry.insert(read_index_publication(dataset, version).await?)
-                    }
-                };
-                if let Some(published) = published.as_ref() {
-                    let built = published.iter().find(|built| {
-                        same_physical_segment(built, index)
-                            && built.local_fragment_aliases == index.local_fragment_aliases
-                    });
-                    if let Some(built) = built {
-                        if let Some(bitmap) = &built.fragment_bitmap {
-                            proven = bitmap.clone();
-                            if let Some(legacy) = &legacy {
-                                legacy.remap_fragment_bitmap(&mut proven)?;
-                            } else if tagged.is_some()
-                                && let Some(claimed) = &index.fragment_bitmap
-                            {
-                                // Retain withdrawals before translating source provenance.
-                                proven &= claimed;
-                            }
+
+    let mut proven_coverage = Vec::with_capacity(group.len());
+    for (index, candidates) in &group {
+        let mut proven = RoaringBitmap::new();
+        if let Some(version) = local_build_version(dataset, index)
+            .filter(|&version| version < dataset.manifest.version)
+        {
+            let published = match publications.entry(version) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(read_index_publication(dataset, version).await?)
+                }
+            };
+            if let Some(published) = published.as_ref() {
+                let built = published.iter().find(|built| {
+                    same_physical_segment(built, index)
+                        && built.local_fragment_aliases == index.local_fragment_aliases
+                });
+                if let Some(built) = built {
+                    if let Some(bitmap) = &built.fragment_bitmap {
+                        proven = bitmap.clone();
+                        if let Some(legacy) = &legacy {
+                            legacy.remap_fragment_bitmap(&mut proven)?;
+                        } else if tagged.is_some()
+                            && let Some(claimed) = &index.fragment_bitmap
+                        {
+                            // Retain withdrawals before translating source provenance.
+                            proven &= claimed;
                         }
-                    } else if fri.is_none()
-                        && published.iter().any(|built| {
-                            built.name == index.name
-                                && built.fields == index.fields
-                                && is_plain_address_fts(built)
-                        })
-                    {
-                        proven = prove_older_fts_merge(
-                            dataset,
-                            index,
-                            version,
-                            candidates,
-                            &mut rewrite_outputs,
-                            &mut doc_budget,
-                        )
-                        .await?;
                     }
+                } else if fri.is_none()
+                    && published.iter().any(|built| {
+                        built.name == index.name
+                            && built.fields == index.fields
+                            && is_plain_address_fts(built)
+                    })
+                {
+                    proven = prove_older_fts_merge(
+                        dataset,
+                        index,
+                        version,
+                        candidates,
+                        &mut rewrite_outputs,
+                        &mut doc_budget,
+                    )
+                    .await?;
                 }
             }
-            proven_coverage.push(proven);
         }
-        if let Some(tagged) = &tagged {
-            let proven = tagged.segment_coverage(&proven_coverage);
-            let mut incomplete = RoaringBitmap::new();
-            for ((_, candidates), proven) in group.iter().zip(proven) {
-                incomplete |= candidates - &proven;
+        proven_coverage.push(proven);
+    }
+    if let Some(tagged) = &tagged {
+        let proven = tagged.segment_coverage(&proven_coverage);
+        let mut incomplete = RoaringBitmap::new();
+        for ((_, candidates), proven) in group.iter().zip(proven) {
+            incomplete |= candidates - &proven;
+        }
+        // A tagged destination can need postings from several siblings.
+        // Withdrawing any contribution makes the fragment residual for the
+        // entire logical index, including siblings that hold other rows.
+        if !incomplete.is_empty() {
+            for (index, _) in group {
+                unverified.insert(index.uuid, incomplete.clone());
             }
-            // A tagged destination can need postings from several siblings.
-            // Withdrawing any contribution makes the fragment residual for the
-            // entire logical index, including siblings that hold other rows.
-            if !incomplete.is_empty() {
-                for (index, _) in group {
-                    unverified.insert(index.uuid, incomplete.clone());
-                }
-            }
-        } else {
-            for ((index, mut candidates), proven) in group.into_iter().zip(proven_coverage) {
-                candidates -= &proven;
-                if !candidates.is_empty() {
-                    unverified.insert(index.uuid, candidates);
-                }
+        }
+    } else {
+        for ((index, mut candidates), proven) in group.into_iter().zip(proven_coverage) {
+            candidates -= &proven;
+            if !candidates.is_empty() {
+                unverified.insert(index.uuid, candidates);
             }
         }
     }

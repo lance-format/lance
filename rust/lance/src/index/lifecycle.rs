@@ -56,7 +56,7 @@ use crate::index::provenance::{
     normalize_staged_coverage, normalize_staged_publication,
     plain_fts_coverage_requires_verification, prune_stale_segment_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, unverified_plain_fts_coverage, with_local_optimize_coverage,
+    restore_staged_v0_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -653,21 +653,25 @@ impl Dataset {
         Ok(catchup_of(&speculative)? != catchup_of(indices)?)
     }
 
-    /// The tagged reader's derived index listing for this snapshot, with the
-    /// flag telling whether a segment is absent from it only because its
-    /// format marker could not be read.
-    ///
-    /// [`DatasetIndexExt::load_indices`] drops the flag once it has decided
-    /// whether to cache; a caller that caches a SECOND derivation of its own
-    /// (the FRI query plan) needs the same flag for the same reason, so the
-    /// decision is made from one source here instead of re-derived from the
-    /// plan's contents.
+    /// Maintenance across all indices needs verified FTS coverage as well as
+    /// the tagged reader's visibility and format-marker decisions.
     pub(crate) async fn derived_index_listing(&self) -> Result<DerivedIndexListing> {
         let indices = load_all_indices(self).await?;
-        self.derive_index_listing(indices).await
+        let mut listing = self.derive_index_listing(indices).await?;
+        if self.manifest.uses_stable_row_ids()
+            && listing
+                .indices
+                .iter()
+                .any(plain_fts_coverage_requires_verification)
+        {
+            self.verify_fts_coverage(Arc::make_mut(&mut listing.indices).as_mut_slice())
+                .await?;
+        }
+        Ok(listing)
     }
 
-    /// [`Self::derived_index_listing`] for a commit listing the caller already loaded.
+    /// Shared discovery and fragment reuse must not read historical FTS
+    /// publications. Verify coverage after selecting the logical index.
     pub(super) async fn derive_index_listing(
         &self,
         indices: Arc<Vec<IndexMetadata>>,
@@ -686,73 +690,24 @@ impl Dataset {
         } else {
             indices
         };
-        let mut listing = match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
+        match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
+            // Legacy FRI coverage was already remapped by load_all_indices.
             None
             | Some(IndexMetadata {
                 index_version: 0, ..
-            }) => DerivedIndexListing {
-                indices: filter_unusable(indices.clone()),
+            }) => Ok(DerivedIndexListing {
+                indices: filter_unusable(indices),
                 unverifiable: BTreeSet::new(),
                 empty_segments: HashSet::new(),
-                fts_withdrawals: None,
-            },
+            }),
             Some(fri) if fri.index_version == 1 => {
-                frag_reuse_reader::load_indices(self, fri, &indices).await?
+                frag_reuse_reader::load_indices(self, fri, &indices).await
             }
-            Some(fri) => {
-                return Err(Error::not_supported(format!(
-                    "FRI index_version {} is unsupported. Please upgrade to a newer version",
-                    fri.index_version,
-                )));
-            }
-        };
-        if self.manifest.uses_stable_row_ids()
-            && self.staged_indices.is_none()
-            && listing
-                .indices
-                .iter()
-                .any(plain_fts_coverage_requires_verification)
-        {
-            let withdrawals = self
-                .fts_coverage_withdrawals
-                .get_or_try_init(|| async {
-                    // Fragment reuse planning shares this listing. Keep the
-                    // FTS proof's state out of the remapping future.
-                    Box::pin(unverified_plain_fts_coverage(self, &indices))
-                        .await
-                        .map(Arc::new)
-                })
-                .await?;
-            if !withdrawals.is_empty() {
-                for segment in Arc::make_mut(&mut listing.indices) {
-                    if let Some(removed) = withdrawals.get(&segment.uuid)
-                        && let Some(coverage) = &mut segment.fragment_bitmap
-                    {
-                        // Keep the index definition even when its only live
-                        // rows return to the scan, which uses its tokenizer.
-                        *coverage -= removed;
-                    }
-                }
-            }
-            listing.fts_withdrawals = Some(withdrawals.clone());
+            Some(fri) => Err(Error::not_supported(format!(
+                "FRI index_version {} is unsupported. Please upgrade to a newer version",
+                fri.index_version,
+            ))),
         }
-        Ok(listing)
-    }
-
-    /// A session cache hit may come from another handle for this snapshot.
-    /// Pin its coverage proof here as well, or derive from the proof already
-    /// pinned here if this handle obtained a different result after cleanup.
-    pub(super) async fn accept_cached_fts_coverage(
-        &self,
-        cached: Option<&Arc<HashMap<Uuid, RoaringBitmap>>>,
-    ) -> bool {
-        let Some(cached) = cached else {
-            return true;
-        };
-        self.fts_coverage_withdrawals
-            .get_or_init(|| std::future::ready(cached.clone()))
-            .await
-            == cached
     }
 
     /// A stable-ID wrapper that may have inherited stale coverage from an
@@ -870,8 +825,6 @@ pub struct DerivedIndexListing {
     /// Logical indices with at least one segment whose coverage could not be
     /// verified. Those indices' listings hold for this call alone.
     pub unverifiable: BTreeSet<String>,
-    /// Unproven FTS claims withdrawn in the live fragment space.
-    pub(super) fts_withdrawals: Option<Arc<HashMap<Uuid, RoaringBitmap>>>,
 }
 
 /// Drop the segments no reader can open, keeping the input allocation when
@@ -1960,7 +1913,8 @@ impl DatasetIndexExt for Dataset {
             .collect();
 
         let mut results = Vec::with_capacity(grouped.len());
-        for segments in grouped {
+        for mut segments in grouped {
+            self.verify_fts_coverage(&mut segments).await?;
             let desc = IndexDescriptionImpl::try_new(segments, self).await?;
             results.push(Arc::new(desc) as Arc<dyn IndexDescription>);
         }
@@ -1974,6 +1928,18 @@ impl DatasetIndexExt for Dataset {
     async fn load_index(&self, uuid: &Uuid) -> Result<Option<IndexMetadata>> {
         self.load_index_with_purpose(uuid, frag_reuse::OpenPurpose::Query)
             .await
+    }
+
+    async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
+        let mut segments: Vec<_> = self
+            .load_indices()
+            .await?
+            .iter()
+            .filter(|idx| idx.name == name)
+            .cloned()
+            .collect();
+        self.verify_fts_coverage(&mut segments).await?;
+        Ok(segments)
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
@@ -1993,7 +1959,6 @@ impl DatasetIndexExt for Dataset {
             Ok(QueryIndexListing {
                 indices: listing.indices,
                 retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
-                fts_withdrawals: listing.fts_withdrawals,
             })
         };
         // The key's e-tag is its generation token. Without one, a dataset
@@ -2018,13 +1983,6 @@ impl DatasetIndexExt for Dataset {
         let (listing, was_cached) = cache
             .get_or_insert_with_key_hit(derived_key, derive)
             .await?;
-        if was_cached
-            && !self
-                .accept_cached_fts_coverage(listing.fts_withdrawals.as_ref())
-                .await
-        {
-            return Ok(derive().await?.indices);
-        }
         if was_cached && listing.retry_derivation {
             let refreshed = Arc::new(derive().await?);
             cache.insert_with_key(&derived_key, refreshed.clone()).await;
@@ -2160,12 +2118,13 @@ impl DatasetIndexExt for Dataset {
         // TODO: At some point we should just fail if the index details are missing and ask the user to
         // retrain the index.
         indices.sort_by_key(|idx| idx.fields[0]);
-        let indice_by_field = indices.into_iter().chunk_by(|idx| idx.fields[0]);
-        for (field_id, indices) in &indice_by_field {
-            let indices = indices.collect::<Vec<_>>();
-            let has_multiple = indices.len() > 1;
-            for idx in indices {
-                let field = self.schema().field_by_id(field_id);
+        for group in indices
+            .as_slice()
+            .chunk_by(|a, b| a.fields[0] == b.fields[0])
+        {
+            let has_multiple = group.len() > 1;
+            for &idx in group {
+                let field = self.schema().field_by_id(idx.fields[0]);
                 if let Some(field) = field
                     && index_matches_criteria(
                         idx,
@@ -2188,7 +2147,10 @@ impl DatasetIndexExt for Dataset {
                     // bitmap appropriately and fall back to scanning unindexed data.
                     // Other index types can be skipped if empty since they're optional optimizations.
                     if non_empty || is_fts_index {
-                        return Ok(Some(idx.clone()));
+                        let mut selected = idx.clone();
+                        self.verify_fts_coverage(std::slice::from_mut(&mut selected))
+                            .await?;
+                        return Ok(Some(selected));
                     }
                 }
             }
