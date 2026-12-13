@@ -98,16 +98,38 @@ pub struct RTreeScanSummary {
     pub bounds: Option<([f64; 2], [f64; 2])>,
 }
 
-/// Inspect stored RTree structure without reading nodes or leaf items.
-pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScanSummary> {
-    let reader = store.open_index_file(RTREE_PAGES_NAME).await?;
-    let metadata = &reader.schema().metadata;
+#[derive(Debug)]
+struct PageLayout {
+    page_size: Option<u32>,
+    num_items: Option<usize>,
+}
+
+fn packed_rows(mut items: usize, page_size: usize) -> Option<usize> {
+    if page_size == 0 || (page_size == 1 && items > 1) {
+        return None;
+    }
+    let mut rows = items;
+    while items > page_size {
+        items = items.div_ceil(page_size);
+        rows = rows.checked_add(items)?;
+    }
+    Some(rows)
+}
+
+fn lower_bound(mut low: usize, mut high: usize, reached: impl Fn(usize) -> bool) -> usize {
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if reached(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
+}
+
+fn page_layout(metadata: &HashMap<String, String>, rows: usize) -> Result<PageLayout> {
     let corrupt = |message| Error::corrupt_file_named(RTREE_PAGES_NAME, message);
-    let expected = lance_core::datatypes::Schema::try_from(RTREE_PAGE_SCHEMA.as_ref())?;
-    reader
-        .schema()
-        .check_compatible(&expected, &Default::default())
-        .map_err(|error| corrupt(format!("invalid RTree page schema: {error}")))?;
     let parse = |key| -> Result<Option<u64>> {
         metadata
             .get(key)
@@ -118,47 +140,72 @@ pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScan
             })
             .transpose()
     };
-    let rows = reader.num_rows() as u64;
-    let num_items = parse("num_items")?.or((rows == 0).then_some(0));
     let page_size = parse("page_size")?;
+    let num_items = parse("num_items")?;
     if page_size.is_some_and(|size| size == 0 || size > u64::from(u32::MAX))
-        || num_items.is_some_and(|items| items > rows || (items == 0 && rows != 0))
+        || num_items.is_some_and(|items| items > rows as u64 || (items == 0 && rows != 0))
     {
         return Err(corrupt(format!(
             "invalid RTree item count {num_items:?} or page size {page_size:?} for {rows} rows"
         )));
     }
-    let num_pages = if num_items == Some(0) {
-        Some(0)
-    } else if let (Some(mut items), Some(size)) = (num_items, page_size) {
-        if size == 1 && items > 1 {
-            return Err(corrupt(format!(
-                "RTree page size 1 cannot represent {items} items"
-            )));
+    let num_items = num_items.map(|n| n as usize);
+    // Older writers could overcount num_pages. Use the actual packed length instead.
+    let (items, size) = match (num_items, page_size.map(|p| p as usize)) {
+        (Some(items), Some(size)) => (items, size),
+        (None, Some(size)) => {
+            // Each additional leaf item strictly increases the packed row count.
+            let items = lower_bound(rows.min(size), rows, |n| {
+                packed_rows(n, size).is_none_or(|total| total >= rows)
+            });
+            (items, size)
         }
-        let mut pages = 0u64;
-        let mut total_rows = 0u64;
-        loop {
-            total_rows = total_rows
-                .checked_add(items)
-                .filter(|&total| total <= rows)
-                .ok_or_else(|| corrupt(format!("RTree levels exceed {rows} stored rows")))?;
-            let level_pages = items.div_ceil(size);
-            pages += level_pages;
-            if level_pages == 1 {
-                break;
+        (Some(items), None) if items < rows => {
+            // Larger pages never increase the row count. Two adjacent matches
+            // mean the file length alone cannot determine page boundaries.
+            let max_size = items.min(u32::MAX as usize);
+            let size = lower_bound(2, max_size, |p| {
+                packed_rows(items, p).is_some_and(|total| total <= rows)
+            });
+            if size < max_size && packed_rows(items, size + 1) == Some(rows) {
+                return Ok(PageLayout {
+                    page_size: None,
+                    num_items,
+                });
             }
-            items = level_pages;
+            (items, size)
         }
-        if total_rows != rows {
-            return Err(corrupt(format!(
-                "RTree levels account for {total_rows} of {rows} stored rows"
-            )));
+        (_, None) => {
+            // The smallest tree with a branch has three leaf entries and two child pointers.
+            return Ok(PageLayout {
+                page_size: None,
+                num_items: num_items.or((rows < 5).then_some(rows)),
+            });
         }
-        Some(pages)
-    } else {
-        None
     };
+    if packed_rows(items, size) != Some(rows) {
+        return Err(corrupt(format!(
+            "invalid packed RTree with {rows} rows, page_size {page_size:?} and num_items {num_items:?}"
+        )));
+    }
+    Ok(PageLayout {
+        page_size: Some(size as u32),
+        num_items: Some(items),
+    })
+}
+
+/// Inspect stored RTree structure without reading nodes or leaf items.
+pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScanSummary> {
+    let reader = store.open_index_file(RTREE_PAGES_NAME).await?;
+    let metadata = &reader.schema().metadata;
+    let corrupt = |message| Error::corrupt_file_named(RTREE_PAGES_NAME, message);
+    let expected = lance_core::datatypes::Schema::try_from(RTREE_PAGE_SCHEMA.as_ref())?;
+    reader
+        .schema()
+        .check_compatible(&expected, &Default::default())
+        .map_err(|error| corrupt(format!("invalid RTree page schema: {error}")))?;
+    let rows = reader.num_rows();
+    let layout = page_layout(metadata, rows)?;
     let bounds = metadata
         .get("bbox")
         .filter(|_| rows != 0)
@@ -198,9 +245,12 @@ pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScan
         .transpose()?
         .flatten();
     Ok(RTreeScanSummary {
-        num_items,
-        num_pages,
-        page_size,
+        num_items: layout.num_items.map(|n| n as u64),
+        // Every page except the root has one entry in its parent.
+        num_pages: layout
+            .num_items
+            .map(|n| if n == 0 { 0 } else { (rows - n) as u64 + 1 }),
+        page_size: layout.page_size.map(u64::from),
         bounds,
     })
 }
@@ -211,15 +261,6 @@ fn validate_page_size(page_size: u32) -> Result<()> {
         return Err(Error::invalid_input(
             "RTree page_size must be at least 2".to_string(),
         ));
-    }
-    Ok(())
-}
-
-fn validate_stored_page_size(page_size: u32, num_items: usize) -> Result<()> {
-    if page_size == 0 || (page_size == 1 && num_items > 1) {
-        return Err(Error::invalid_input(format!(
-            "stored RTree page_size {page_size} cannot represent {num_items} items"
-        )));
     }
     Ok(())
 }
@@ -323,7 +364,7 @@ impl RTreeMetadata {
     }
 
     fn calculate_page_offsets(num_items: usize, page_size: u32) -> Vec<usize> {
-        if page_size < 2 {
+        if page_size == 0 || (page_size == 1 && num_items > 1) {
             return Vec::new();
         }
         let mut page_offsets = vec![];
@@ -364,19 +405,13 @@ impl From<&HashMap<String, String>> for RTreeMetadata {
             .get("num_items")
             .map(|bs| bs.parse().unwrap_or(0))
             .unwrap_or(0);
-        // The page walk starts at `num_pages - 1`, so the count has to agree with
-        // the layout derived from `num_items` and `page_size`. The format leaves
-        // the key optional, and older writers stored one page per sorter batch
-        // for a tree that fits in a single page. A legacy `page_size` 1 index
-        // has no derived layout and keeps its stored count.
-        let num_pages = if page_size >= 2 {
-            Self::calculate_page_offsets(num_items, page_size).len() as u64
-        } else {
-            metadata
-                .get("num_pages")
-                .map(|bs| bs.parse().unwrap_or(0))
-                .unwrap_or(0)
-        };
+        Self::from_layout(metadata, page_size, num_items)
+    }
+}
+
+impl RTreeMetadata {
+    fn from_layout(metadata: &HashMap<String, String>, page_size: u32, num_items: usize) -> Self {
+        let page_offsets = Self::calculate_page_offsets(num_items, page_size);
         // Search uses the total bbox only to skip the tree. serde_json writes an
         // infinite bound as null, which does not parse back, so a bbox that
         // cannot be read must cover every query instead of none.
@@ -395,7 +430,13 @@ impl From<&HashMap<String, String>> for RTreeMetadata {
                     },
                 ])
             });
-        Self::new(page_size, num_pages, num_items, bbox)
+        Self {
+            page_size,
+            num_pages: page_offsets.len() as u64,
+            num_items,
+            bbox,
+            page_offsets,
+        }
     }
 }
 
@@ -501,8 +542,29 @@ impl RTreeIndex {
             "RTree legacy and batch remappers are mutually exclusive"
         );
         let pages_reader = store.open_index_file(RTREE_PAGES_NAME).await?;
-        let metadata = RTreeMetadata::from(&pages_reader.schema().metadata);
-        validate_stored_page_size(metadata.page_size, metadata.num_items)?;
+        let rows = pages_reader.num_rows();
+        let stored = &pages_reader.schema().metadata;
+        let layout = page_layout(stored, rows)?;
+        let (page_size, num_items) = match (layout.page_size, layout.num_items) {
+            (Some(size), Some(items)) => (size, items),
+            (None, Some(items)) if items == rows && rows <= u32::MAX as usize => {
+                (DEFAULT_RTREE_PAGE_SIZE.max(rows as u32), items)
+            }
+            _ => {
+                return Err(Error::not_supported(format!(
+                    "cannot determine RTree page boundaries without page_size for {rows} rows and num_items {:?}",
+                    layout.num_items
+                )));
+            }
+        };
+        let metadata = RTreeMetadata::from_layout(stored, page_size, num_items);
+        let mut index_cache = WeakLanceCache::from(index_cache);
+        if page_size == 1
+            || (page_size != DEFAULT_RTREE_PAGE_SIZE && !stored.contains_key("page_size"))
+        {
+            // Older readers cached different page ranges for these layouts.
+            index_cache = index_cache.with_key_prefix("recovered-layout");
+        }
         let nulls_reader = store.open_index_file(RTREE_NULLS_NAME).await?;
 
         Ok(Arc::new(Self {
@@ -510,7 +572,7 @@ impl RTreeIndex {
             store,
             frag_reuse_index,
             batch_remapper,
-            index_cache: WeakLanceCache::from(index_cache),
+            index_cache,
             pages_reader,
             nulls_reader,
             results_are_row_addresses,
@@ -1781,18 +1843,61 @@ mod tests {
         assert!(error.to_string().contains("page_size must be at least 2"));
     }
 
+    #[rstest::rstest]
+    #[case::non_reducing(1, 2, None)]
+    #[case::zero_size(0, 0, None)]
+    #[case::impossible_total(2, 3, None)]
+    #[case::zero_count(2, 5, Some("0"))]
+    #[case::malformed(2, 5, Some("unknown"))]
+    #[case::wrong_count(2, 5, Some("4"))]
+    fn test_invalid_rtree_layout(
+        #[case] size: usize,
+        #[case] rows: usize,
+        #[case] items: Option<&str>,
+    ) {
+        let mut metadata = HashMap::from([("page_size".to_owned(), size.to_string())]);
+        if let Some(items) = items {
+            metadata.insert("num_items".to_owned(), items.to_owned());
+        }
+        let error = page_layout(&metadata, rows).unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }));
+        let message = error.to_string();
+        if items == Some("unknown") {
+            assert!(message.contains("invalid num_items"));
+        } else {
+            assert!(message.contains(&format!("{rows} rows")));
+        }
+    }
+
     #[test]
-    fn test_stored_page_size_preserves_single_item_compatibility() {
-        assert!(validate_stored_page_size(1, 1).is_ok());
-        assert!(validate_stored_page_size(1, 0).is_ok());
-        assert!(validate_stored_page_size(1, 2).is_err());
-        assert!(validate_stored_page_size(0, 0).is_err());
+    fn test_rtree_without_page_size() {
+        let metadata = HashMap::new();
+        assert_eq!(page_layout(&metadata, 0).unwrap().num_items, Some(0));
+        assert_eq!(page_layout(&metadata, 4).unwrap().num_items, Some(4));
+        // Five rows may be a single leaf or three items plus two child pointers.
+        assert_eq!(page_layout(&metadata, 5).unwrap().num_items, None);
+        let legacy = HashMap::from([("page_size".to_owned(), "1".to_owned())]);
+        assert_eq!(page_layout(&legacy, 0).unwrap().num_items, Some(0));
+    }
+
+    #[rstest::rstest]
+    #[case::unique(3, 5, Some(2))]
+    #[case::default(16_773_121, 16_777_217, Some(DEFAULT_RTREE_PAGE_SIZE))]
+    #[case::ambiguous(5, 7, None)]
+    fn test_rtree_derive_page_size(
+        #[case] items: usize,
+        #[case] rows: usize,
+        #[case] expected: Option<u32>,
+    ) {
+        let metadata = HashMap::from([("num_items".to_owned(), items.to_string())]);
+        let layout = page_layout(&metadata, rows).unwrap();
+        assert_eq!(layout.page_size, expected);
+        assert_eq!(layout.num_items, Some(items));
     }
 
     /// Loading follows the layout derived from `num_items` and `page_size`, so an
     /// absent key and the page per sorter batch older writers stored both load as
-    /// one page. A legacy `page_size` 1 index has no derived layout and keeps its
-    /// stored count, or the page walk would start below page 0.
+    /// one page, including legacy single-item trees.
     #[rstest::rstest]
     #[case::absent(10_000, 9000, None)]
     #[case::one_page_per_sorter_batch(10_000, 9000, Some("2"))]
@@ -2541,10 +2646,28 @@ mod tests {
         let mut points = PointBuilder::new(point_type);
         points.push_point(Some(&geo_types::point!(x: 1.0, y: 1.0)));
         points.push_null();
-        let (index, _store, _tmpdir) = train_index(&points.finish(), Some(2)).await;
+        let (index, store, _tmpdir) = train_index(&points.finish(), Some(2)).await;
         // Older writers accepted a page size of 1 for a single item.
-        let mut legacy = index.as_ref().clone();
-        Arc::make_mut(&mut legacy.metadata).page_size = 1;
+        let page = index.pages_reader.read_range(0..1, None).await.unwrap();
+        let mut writer = store
+            .new_index_file(RTREE_PAGES_NAME, RTREE_PAGE_SCHEMA.clone())
+            .await
+            .unwrap();
+        writer.write_record_batch(page).await.unwrap();
+        writer
+            .finish_with_metadata(HashMap::from([("page_size".to_owned(), "1".to_owned())]))
+            .await
+            .unwrap();
+        let legacy = RTreeIndex::load(store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy
+                .search_bbox(index.metadata.bbox, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([0])
+        );
 
         let moved = u64::from(RowAddress::new_from_parts(3, 0));
         let moved_null = u64::from(RowAddress::new_from_parts(3, 1));
