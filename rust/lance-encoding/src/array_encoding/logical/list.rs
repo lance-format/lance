@@ -24,8 +24,8 @@ use crate::{
     EncodingsIo,
     array_encoding::logical::r#struct::{SimpleStructDecoder, SimpleStructScheduler},
     array_encoding::v20_budget::{
-        LivePayloadGuard, V20AdmissionController, V20PageController, coalesce_physical_ranges,
-        fixed_width_bytes_per_row, slice_row_ranges,
+        LivePayloadGuard, V20AdmissionController, V20PageCacheHandles, V20PageController,
+        coalesce_physical_ranges, fixed_width_bytes_per_row, slice_row_ranges,
     },
     buffer::LanceBuffer,
     data::{BlockInfo, DataBlock, FixedWidthDataBlock},
@@ -411,7 +411,6 @@ struct ChildMetadataWindow {
     parent_start: u64,
     parent_end: u64,
     item_base: u64,
-    total_window_items: u64,
     child_admission: Option<Arc<V20AdmissionController>>,
     child_decoder: Mutex<Option<SimpleStructDecoder>>,
 }
@@ -439,8 +438,10 @@ struct DeferredListPageState {
     admission: Weak<V20AdmissionController>,
     offset_window_init: tokio::sync::Mutex<()>,
     offsets_window: Mutex<Option<Arc<DeferredListOffsetsWindow>>>,
+    prev_offsets_admission: Mutex<Option<Arc<V20AdmissionController>>>,
     child_window_init: tokio::sync::Mutex<()>,
     child_window: Mutex<Option<Arc<ChildMetadataWindow>>>,
+    prev_fixed_item_admission: Mutex<Option<Arc<V20AdmissionController>>>,
     chunks: Mutex<BTreeMap<u64, LoadedListChunk>>,
 }
 
@@ -524,8 +525,10 @@ impl V20PageController for DeferredListPageState {
                     .as_ref()
                     .is_none_or(|w| !(w.start_row <= rows_to_skip && min_end <= w.end_row));
                 if still_missing {
-                    // Release any prior child & parent offset windows BEFORE reading the next window.
-                    *self.child_window.lock().unwrap() = None;
+                    // Release the prior parent offsets window BEFORE reading the next window.
+                    // Keep `self.child_window` until the new child window is scheduled below
+                    // so `prev_adm.clear_except(&keep)` preserves warm LZ4/Zstd caches when
+                    // the next window continues the same physical child page.
                     *self.offsets_window.lock().unwrap() = None;
 
                     let (default_window_rows, pool_budget) =
@@ -569,6 +572,13 @@ impl V20PageController for DeferredListPageState {
                         .map(|r| r.end - r.start)
                         .sum();
 
+                    let offsets_admission = self.admission.upgrade().map(|parent_adm| {
+                        V20AdmissionController::new_with_shared_pool(
+                            parent_adm.config(),
+                            parent_adm.live_payload_counter(),
+                            parent_adm.codec_pool(),
+                        )
+                    });
                     let root_fields =
                         Fields::from(vec![Field::new("offsets", DataType::UInt64, false)]);
                     let offsets_root_scheduler = SimpleStructScheduler::new(
@@ -581,13 +591,26 @@ impl V20PageController for DeferredListPageState {
                         Arc::new(offsets_root_scheduler),
                         root_fields,
                         self.cache.clone(),
-                    );
+                    )
+                    .with_v20_admission(offsets_admission.clone());
                     let messages = offsets_batch_scheduler.schedule_ranges_to_vec(
                         &list_requests_iter.offsets_requests,
                         &FilterExpression::no_filter(),
                         self.payload_io.clone(),
                         Some(self.priority.box_clone()),
                     )?;
+                    if let Some(offsets_adm) = &offsets_admission {
+                        if let Some(prev) = self.prev_offsets_admission.lock().unwrap().take() {
+                            let keep = offsets_adm.collect_all_cache_handles();
+                            prev.clear_except(&keep);
+                        }
+                        offsets_adm
+                            .ensure_offsets_loaded_for_range(0, total_offsets)
+                            .await?;
+                        offsets_adm
+                            .load_payload_for_range(0, total_offsets)
+                            .await?;
+                    }
 
                     let mut combined_offsets = Vec::with_capacity(window_rows as usize + 1);
                     combined_offsets.push(0u64);
@@ -632,6 +655,18 @@ impl V20PageController for DeferredListPageState {
 
                     debug_assert_eq!(combined_phys.len(), window_rows as usize);
                     debug_assert_eq!(combined_offsets.len(), window_rows as usize + 1);
+                    if let Some(offsets_adm) = offsets_admission {
+                        let parent_is_child_window = self
+                            .admission
+                            .upgrade()
+                            .is_some_and(|a| a.is_child_window());
+                        if window_end >= self.num_rows && !parent_is_child_window {
+                            offsets_adm.clear();
+                        } else {
+                            offsets_adm.evict_drained_pages(total_offsets);
+                            *self.prev_offsets_admission.lock().unwrap() = Some(offsets_adm);
+                        }
+                    }
                     *self.offsets_window.lock().unwrap() = Some(Arc::new(
                         DeferredListOffsetsWindow {
                             start_row: rows_to_skip,
@@ -705,13 +740,10 @@ impl V20PageController for DeferredListPageState {
                     return Ok(());
                 }
 
-                // Release any previous window's child metadata and cached LZ4 buffers BEFORE
-                // scheduling the next window.
-                if let Some(prev) = self.child_window.lock().unwrap().take()
-                    && let Some(prev_admission) = &prev.child_admission
-                {
-                    prev_admission.clear();
-                }
+                // Take the previous child window; we will release every finished page's
+                // cache (while preserving any physical page continued by the next window)
+                // BEFORE issuing any new offsets I/O.
+                let prev_window = self.child_window.lock().unwrap().take();
 
                 if let Some(parent_admission) = self.admission.upgrade() {
                     let parent_cfg = parent_admission.config();
@@ -739,6 +771,11 @@ impl V20PageController for DeferredListPageState {
                         let min_arrow_bytes =
                             required_items.saturating_mul(self.min_item_arrow_bytes());
                         if min_arrow_bytes > parent_cfg.pool_budget {
+                            if let Some(prev) = prev_window
+                                && let Some(prev_adm) = &prev.child_admission
+                            {
+                                prev_adm.clear();
+                            }
                             return Err(Error::not_supported(format!(
                                 "V2.0 list rows {parent_start}..{required_parent_end} require \
                                  {required_items} items (minimum Arrow size {min_arrow_bytes} \
@@ -749,6 +786,11 @@ impl V20PageController for DeferredListPageState {
                         if required_items > max_window_items
                             && required_items.saturating_mul(24) > parent_cfg.pool_budget / 2
                         {
+                            if let Some(prev) = prev_window
+                                && let Some(prev_adm) = &prev.child_admission
+                            {
+                                prev_adm.clear();
+                            }
                             return Err(Error::not_supported(format!(
                                 "V2.0 list rows {parent_start}..{required_parent_end} require \
                                  {required_items} child items (~{} bytes of metadata > half of \
@@ -781,6 +823,11 @@ impl V20PageController for DeferredListPageState {
                         window_item_ranges.iter().map(|r| r.end - r.start).sum();
 
                     let (child_admission, child_decoder) = if total_window_items == 0 {
+                        if let Some(prev) = prev_window
+                            && let Some(prev_adm) = &prev.child_admission
+                        {
+                            prev_adm.clear();
+                        }
                         (None, None)
                     } else {
                         let child_admission = V20AdmissionController::new_with_shared_pool(
@@ -827,6 +874,15 @@ impl V20PageController for DeferredListPageState {
                                 }
                             }
                         }
+                        // Release every finished page from the previous window BEFORE loading
+                        // any offsets for the new window, while preserving any physical page's
+                        // warm LZ4 cache / Zstd cursor if the new window continues that page.
+                        if let Some(prev) = prev_window
+                            && let Some(prev_adm) = &prev.child_admission
+                        {
+                            let keep = child_admission.collect_all_cache_handles();
+                            prev_adm.clear_except(&keep);
+                        }
                         // Pass ONLY the mandatory item span (`required_items`), never the
                         // optional lookahead `total_window_items`, so nested lists load only
                         // what is affordable and `loaded_metadata_rows_from` advertises the
@@ -841,10 +897,13 @@ impl V20PageController for DeferredListPageState {
                         parent_start,
                         parent_end,
                         item_base,
-                        total_window_items,
                         child_admission,
                         child_decoder: Mutex::new(child_decoder),
                     }));
+                } else if let Some(prev) = prev_window
+                    && let Some(prev_adm) = &prev.child_admission
+                {
+                    prev_adm.clear();
                 }
             }
             Ok(())
@@ -1026,6 +1085,13 @@ impl V20PageController for DeferredListPageState {
             let item_decoder = if num_items == 0 {
                 None
             } else {
+                let item_admission = self.admission.upgrade().map(|parent_adm| {
+                    V20AdmissionController::new_with_shared_pool(
+                        parent_adm.config(),
+                        parent_adm.live_payload_counter(),
+                        parent_adm.codec_pool(),
+                    )
+                });
                 let root_fields =
                     Fields::from(vec![Field::new("item", self.items_type.clone(), true)]);
                 let indirect_root_scheduler = SimpleStructScheduler::new(
@@ -1038,7 +1104,8 @@ impl V20PageController for DeferredListPageState {
                     Arc::new(indirect_root_scheduler),
                     root_fields.clone(),
                     self.cache.clone(),
-                );
+                )
+                .with_v20_admission(item_admission.clone());
                 let mut root_decoder = SimpleStructDecoder::new(root_fields, num_items);
                 let base_offset = offsets.offsets[rel_start];
                 let local_offsets: Arc<[u64]> = offsets.offsets[rel_start..=rel_end]
@@ -1063,7 +1130,29 @@ impl V20PageController for DeferredListPageState {
                         }
                     }
                 }
+                if let Some(item_adm) = &item_admission {
+                    if let Some(prev) = self.prev_fixed_item_admission.lock().unwrap().take() {
+                        let keep = item_adm.collect_all_cache_handles();
+                        prev.clear_except(&keep);
+                    }
+                    item_adm
+                        .ensure_offsets_loaded_for_range(0, num_items)
+                        .await?;
+                    item_adm.load_payload_for_range(0, num_items).await?;
+                }
                 root_decoder.wait_for_loaded(num_items - 1).await?;
+                if let Some(item_adm) = item_admission {
+                    let parent_is_child_window = self
+                        .admission
+                        .upgrade()
+                        .is_some_and(|a| a.is_child_window());
+                    if end_row >= self.num_rows && !parent_is_child_window {
+                        item_adm.clear();
+                    } else {
+                        item_adm.evict_drained_pages(num_items);
+                        *self.prev_fixed_item_admission.lock().unwrap() = Some(item_adm);
+                    }
+                }
                 Some(root_decoder)
             };
 
@@ -1085,11 +1174,47 @@ impl V20PageController for DeferredListPageState {
         .boxed()
     }
 
+    fn page_cache_handles(&self) -> V20PageCacheHandles {
+        let mut handles = V20PageCacheHandles::default();
+        if let Some(offsets_adm) = self.prev_offsets_admission.lock().unwrap().as_ref() {
+            handles.extend(&offsets_adm.collect_all_cache_handles());
+        }
+        if let Some(w) = self.child_window.lock().unwrap().as_ref()
+            && let Some(child_adm) = &w.child_admission
+        {
+            handles.extend(&child_adm.collect_all_cache_handles());
+        }
+        if let Some(fixed_adm) = self.prev_fixed_item_admission.lock().unwrap().as_ref() {
+            handles.extend(&fixed_adm.collect_all_cache_handles());
+        }
+        handles
+    }
+
     fn release_page_caches(&self) {
+        if let Some(offsets_adm) = self.prev_offsets_admission.lock().unwrap().take() {
+            offsets_adm.clear();
+        }
         if let Some(prev) = self.child_window.lock().unwrap().take()
             && let Some(prev_admission) = &prev.child_admission
         {
             prev_admission.clear();
+        }
+        if let Some(fixed_adm) = self.prev_fixed_item_admission.lock().unwrap().take() {
+            fixed_adm.clear();
+        }
+    }
+
+    fn release_page_caches_except(&self, keep: &V20PageCacheHandles) {
+        if let Some(offsets_adm) = self.prev_offsets_admission.lock().unwrap().take() {
+            offsets_adm.clear_except(keep);
+        }
+        if let Some(prev) = self.child_window.lock().unwrap().take()
+            && let Some(prev_admission) = &prev.child_admission
+        {
+            prev_admission.clear_except(keep);
+        }
+        if let Some(fixed_adm) = self.prev_fixed_item_admission.lock().unwrap().take() {
+            fixed_adm.clear_except(keep);
         }
     }
 }
@@ -1256,8 +1381,10 @@ impl SchedulingJob for ListFieldSchedulingJob<'_> {
                 admission: Arc::downgrade(&admission),
                 offset_window_init: tokio::sync::Mutex::new(()),
                 offsets_window: Mutex::new(None),
+                prev_offsets_admission: Mutex::new(None),
                 child_window_init: tokio::sync::Mutex::new(()),
                 child_window: Mutex::new(None),
+                prev_fixed_item_admission: Mutex::new(None),
                 chunks: Mutex::new(BTreeMap::new()),
             });
             admission.register_page(path, state.clone());
@@ -1730,7 +1857,11 @@ impl LogicalPageDecoder for ListPageDecoder {
                     .transpose()?;
                 let rel_end = end.saturating_sub(window.item_base);
                 if let Some(child_admission) = &window.child_admission {
-                    if end_row >= window.parent_end || rel_end >= window.total_window_items {
+                    let parent_is_child_window = deferred
+                        .admission
+                        .upgrade()
+                        .is_some_and(|a| a.is_child_window());
+                    if end_row >= deferred.num_rows && !parent_is_child_window {
                         child_admission.clear();
                     } else {
                         child_admission.evict_drained_pages(rel_end);

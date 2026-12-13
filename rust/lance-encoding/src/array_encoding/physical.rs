@@ -14,7 +14,7 @@ use crate::{
             fsst::FsstPageScheduler, packed_struct::PackedStructPageScheduler,
             value::ValuePageScheduler,
         },
-        v20_budget::{Lz4CacheHandle, V20BudgetConfig, V20CodecMemoryPool},
+        v20_budget::{V20BudgetConfig, V20CodecMemoryPool, V20PageCacheHandles},
     },
     buffer::LanceBuffer,
     decoder::{PageBuffers, PageScheduler},
@@ -55,7 +55,7 @@ fn get_buffer(buffer_desc: &pb::Buffer, buffers: &PageBuffers) -> (u64, u64) {
 /// Convert a protobuf buffer encoding into a physical page scheduler
 #[cfg(test)]
 fn get_buffer_decoder(encoding: &pb::Flat, buffers: &PageBuffers) -> Box<dyn PageScheduler> {
-    let mut ignored = Vec::new();
+    let mut ignored = V20PageCacheHandles::default();
     get_buffer_decoder_with_budget(encoding, buffers, None, None, &mut ignored)
 }
 
@@ -64,7 +64,7 @@ fn get_buffer_decoder_with_budget(
     buffers: &PageBuffers,
     v20_budget: Option<V20BudgetConfig>,
     codec_pool: Option<&Arc<V20CodecMemoryPool>>,
-    lz4_caches: &mut Vec<Lz4CacheHandle>,
+    page_caches: &mut V20PageCacheHandles,
 ) -> Box<dyn PageScheduler> {
     let (buffer_offset, buffer_size) = get_buffer(encoding.buffer.as_ref().unwrap(), buffers);
     let compression_config: CompressionConfig = match encoding.compression.as_ref() {
@@ -91,7 +91,10 @@ fn get_buffer_decoder_with_budget(
             )
             .with_v20_budget(v20_budget, codec_pool.cloned());
             if let Some(handle) = scheduler.lz4_cache_handle() {
-                lz4_caches.push(handle);
+                page_caches.lz4.push(handle);
+            }
+            if let Some(handle) = scheduler.zstd_cursor_handle() {
+                page_caches.zstd.push(handle);
             }
             Box::new(scheduler)
         }
@@ -133,7 +136,7 @@ fn decoder_from_packed_struct(
     data_type: &DataType,
     v20_budget: Option<V20BudgetConfig>,
     codec_pool: Option<&Arc<V20CodecMemoryPool>>,
-    lz4_caches: &mut Vec<Lz4CacheHandle>,
+    page_caches: &mut V20PageCacheHandles,
 ) -> Box<dyn PageScheduler> {
     let inner_encodings = &packed_struct.inner;
     let fields = match data_type {
@@ -157,7 +160,7 @@ fn decoder_from_packed_struct(
             inner_datatype,
             v20_budget,
             codec_pool,
-            lz4_caches,
+            page_caches,
         );
         inner_schedulers.push(inner_scheduler);
     }
@@ -184,7 +187,7 @@ pub enum V20PhysicalScheduler {
     },
     Other {
         scheduler: Arc<dyn PageScheduler>,
-        lz4_caches: Vec<Lz4CacheHandle>,
+        page_caches: V20PageCacheHandles,
     },
 }
 
@@ -236,7 +239,7 @@ pub fn decoder_from_array_encoding_with_budget(
         pb::array_encoding::ArrayEncoding::Binary(binary) => {
             let indices_encoding = binary.indices.as_ref().unwrap();
             let bytes_encoding = binary.bytes.as_ref().unwrap();
-            let mut lz4_caches = Vec::new();
+            let mut page_caches = V20PageCacheHandles::default();
 
             let indices_scheduler = decoder_from_array_encoding_boxed_with_caches(
                 indices_encoding,
@@ -244,7 +247,7 @@ pub fn decoder_from_array_encoding_with_budget(
                 data_type,
                 v20_budget,
                 codec_pool,
-                &mut lz4_caches,
+                &mut page_caches,
             );
             let bytes_scheduler = decoder_from_array_encoding_boxed_with_caches(
                 bytes_encoding,
@@ -252,7 +255,7 @@ pub fn decoder_from_array_encoding_with_budget(
                 data_type,
                 v20_budget,
                 codec_pool,
-                &mut lz4_caches,
+                &mut page_caches,
             );
 
             let offset_type = match data_type {
@@ -267,7 +270,7 @@ pub fn decoder_from_array_encoding_with_budget(
                     offset_type,
                     binary.null_adjustment,
                 )
-                .with_lz4_caches(lz4_caches),
+                .with_page_caches(page_caches),
             ))
         }
         pb::array_encoding::ArrayEncoding::Fsst(fsst) => {
@@ -284,35 +287,35 @@ pub fn decoder_from_array_encoding_with_budget(
                     decompressor: Arc::new(parse_fsst_symbol_table(fsst.symbol_table.as_ref())),
                 },
                 _ => {
-                    let mut lz4_caches = Vec::new();
+                    let mut page_caches = V20PageCacheHandles::default();
                     let scheduler = Arc::from(decoder_from_array_encoding_boxed_with_caches(
                         encoding,
                         buffers,
                         data_type,
                         v20_budget,
                         codec_pool,
-                        &mut lz4_caches,
+                        &mut page_caches,
                     ));
                     V20PhysicalScheduler::Other {
                         scheduler,
-                        lz4_caches,
+                        page_caches,
                     }
                 }
             }
         }
         _ => {
-            let mut lz4_caches = Vec::new();
+            let mut page_caches = V20PageCacheHandles::default();
             let scheduler = Arc::from(decoder_from_array_encoding_boxed_with_caches(
                 encoding,
                 buffers,
                 data_type,
                 v20_budget,
                 codec_pool,
-                &mut lz4_caches,
+                &mut page_caches,
             ));
             V20PhysicalScheduler::Other {
                 scheduler,
-                lz4_caches,
+                page_caches,
             }
         }
     }
@@ -325,7 +328,7 @@ pub fn decoder_from_array_encoding(
     buffers: &PageBuffers,
     data_type: &DataType,
 ) -> Box<dyn PageScheduler> {
-    let mut ignored = Vec::new();
+    let mut ignored = V20PageCacheHandles::default();
     decoder_from_array_encoding_boxed_with_caches(
         encoding,
         buffers,
@@ -342,7 +345,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
     data_type: &DataType,
     v20_budget: Option<V20BudgetConfig>,
     codec_pool: Option<&Arc<V20CodecMemoryPool>>,
-    lz4_caches: &mut Vec<Lz4CacheHandle>,
+    page_caches: &mut V20PageCacheHandles,
 ) -> Box<dyn PageScheduler> {
     match encoding.array_encoding.as_ref().unwrap() {
         pb::array_encoding::ArrayEncoding::Nullable(basic) => {
@@ -355,7 +358,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                             data_type,
                             v20_budget,
                             codec_pool,
-                            lz4_caches,
+                            page_caches,
                         ),
                     ))
                 }
@@ -367,7 +370,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                             data_type,
                             v20_budget,
                             codec_pool,
-                            lz4_caches,
+                            page_caches,
                         ),
                         decoder_from_array_encoding_boxed_with_caches(
                             some_nulls.values.as_ref().unwrap(),
@@ -375,7 +378,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                             data_type,
                             v20_budget,
                             codec_pool,
-                            lz4_caches,
+                            page_caches,
                         ),
                     ))
                 }
@@ -393,7 +396,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
             panic!("Runtime built without bitpacking support")
         }
         pb::array_encoding::ArrayEncoding::Flat(flat) => {
-            get_buffer_decoder_with_budget(flat, buffers, v20_budget, codec_pool, lz4_caches)
+            get_buffer_decoder_with_budget(flat, buffers, v20_budget, codec_pool, page_caches)
         }
         pb::array_encoding::ArrayEncoding::FixedSizeList(fixed_size_list) => {
             let item_encoding = fixed_size_list.items.as_ref().unwrap();
@@ -403,7 +406,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             );
             Box::new(FixedListScheduler::new(
                 item_scheduler,
@@ -420,7 +423,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             )
         }
         pb::array_encoding::ArrayEncoding::Binary(binary) => {
@@ -433,7 +436,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             );
             let bytes_scheduler = decoder_from_array_encoding_boxed_with_caches(
                 bytes_encoding,
@@ -441,7 +444,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             );
 
             let offset_type = match data_type {
@@ -463,7 +466,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             );
 
             Box::new(FsstPageScheduler::new(
@@ -488,7 +491,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             );
 
             let items_scheduler = decoder_from_array_encoding_boxed_with_caches(
@@ -497,7 +500,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 value_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             );
 
             let should_decode_dict = !data_type.is_dictionary();
@@ -517,7 +520,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             );
             let bytes_per_offset = match data_type {
                 DataType::LargeBinary | DataType::LargeUtf8 => 8,
@@ -538,7 +541,7 @@ fn decoder_from_array_encoding_boxed_with_caches(
                 data_type,
                 v20_budget,
                 codec_pool,
-                lz4_caches,
+                page_caches,
             )
         }
         #[cfg(feature = "bitpacking")]

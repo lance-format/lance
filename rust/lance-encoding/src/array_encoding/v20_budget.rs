@@ -135,6 +135,10 @@ impl Drop for LivePayloadGuard {
 /// immediately release their cached decompressed buffer without disturbing sibling pages.
 pub type Lz4CacheHandle = Weak<tokio::sync::Mutex<Option<Lz4DecodedCache>>>;
 
+/// Weak handle to a page's optional [`ZstdStreamCursor`] slot so completed/evicted pages
+/// immediately release their retained Zstd decoder window & input chunk.
+pub type ZstdCursorHandle = Weak<tokio::sync::Mutex<Option<ZstdStreamCursor>>>;
+
 /// Clears every reachable [`Lz4DecodedCache`] in `handles` without blocking.
 pub fn clear_lz4_caches(handles: &[Lz4CacheHandle]) {
     for weak in handles {
@@ -142,6 +146,107 @@ pub fn clear_lz4_caches(handles: &[Lz4CacheHandle]) {
             && let Ok(mut guard) = arc.try_lock()
         {
             *guard = None;
+        }
+    }
+}
+
+/// Clears every reachable [`ZstdStreamCursor`] in `handles` without blocking.
+pub fn clear_zstd_cursors(handles: &[ZstdCursorHandle]) {
+    for weak in handles {
+        if let Some(arc) = weak.upgrade()
+            && let Ok(mut guard) = arc.try_lock()
+        {
+            *guard = None;
+        }
+    }
+}
+
+/// Collection of weak handles to per-page decompression caches (LZ4 buffers & Zstd cursors).
+#[derive(Clone, Default, Debug)]
+pub struct V20PageCacheHandles {
+    pub lz4: Vec<Lz4CacheHandle>,
+    pub zstd: Vec<ZstdCursorHandle>,
+}
+
+impl V20PageCacheHandles {
+    pub fn extend(&mut self, other: &Self) {
+        self.lz4.extend(other.lz4.iter().cloned());
+        self.zstd.extend(other.zstd.iter().cloned());
+    }
+
+    pub fn clear_all(&self) {
+        clear_lz4_caches(&self.lz4);
+        clear_zstd_cursors(&self.zstd);
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.lz4
+            .iter()
+            .any(|w| other.lz4.iter().any(|k| Weak::ptr_eq(w, k)))
+            || self
+                .zstd
+                .iter()
+                .any(|w| other.zstd.iter().any(|k| Weak::ptr_eq(w, k)))
+    }
+
+    pub fn clear_except(&self, keep: &Self) {
+        for weak in &self.lz4 {
+            if !keep.lz4.iter().any(|k| Weak::ptr_eq(k, weak))
+                && let Some(arc) = weak.upgrade()
+                && let Ok(mut guard) = arc.try_lock()
+            {
+                *guard = None;
+            }
+        }
+        for weak in &self.zstd {
+            if !keep.zstd.iter().any(|k| Weak::ptr_eq(k, weak))
+                && let Some(arc) = weak.upgrade()
+                && let Ok(mut guard) = arc.try_lock()
+            {
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// RAII guard owning a page controller's [`V20PageCacheHandles`].
+///
+/// Releases all caches on drop/cancellation unless [`Self::release_except`] transferred
+/// ownership of a shared physical page's cache to a successor sliding child window.
+#[derive(Default, Debug)]
+pub struct V20PageCacheGuard {
+    handles: V20PageCacheHandles,
+    suppress_drop: std::sync::atomic::AtomicBool,
+}
+
+impl V20PageCacheGuard {
+    pub fn new(handles: V20PageCacheHandles) -> Self {
+        Self {
+            handles,
+            suppress_drop: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn handles(&self) -> V20PageCacheHandles {
+        self.handles.clone()
+    }
+
+    pub fn release_all(&self) {
+        self.handles.clear_all();
+    }
+
+    pub fn release_except(&self, keep: &V20PageCacheHandles) {
+        self.handles.clear_except(keep);
+        if self.handles.overlaps(keep) {
+            self.suppress_drop.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for V20PageCacheGuard {
+    fn drop(&mut self) {
+        if !self.suppress_drop.load(Ordering::Acquire) {
+            self.handles.clear_all();
         }
     }
 }
@@ -556,9 +661,22 @@ pub trait V20PageController: Send + Sync + std::fmt::Debug {
     /// `[rows_to_skip .. rows_to_skip + num_rows)`.
     fn load_payload_prefix(&self, rows_to_skip: u64, num_rows: u64) -> BoxFuture<'_, Result<()>>;
 
-    /// Releases any per-page transient decompression caches (e.g. cached LZ4 page buffers)
+    /// Returns weak handles to any per-page decompression caches (LZ4 buffers & Zstd cursors).
+    fn page_cache_handles(&self) -> V20PageCacheHandles {
+        V20PageCacheHandles::default()
+    }
+
+    /// Releases any per-page transient decompression caches (LZ4 page buffers & Zstd cursors)
     /// once this page has been fully drained or evicted.
-    fn release_page_caches(&self) {}
+    fn release_page_caches(&self) {
+        self.page_cache_handles().clear_all();
+    }
+
+    /// Releases per-page decompression caches EXCEPT those still referenced by `keep`
+    /// (used when a sliding `List` child window continues on the same physical page).
+    fn release_page_caches_except(&self, keep: &V20PageCacheHandles) {
+        self.page_cache_handles().clear_except(keep);
+    }
 }
 
 #[derive(Debug)]
@@ -579,6 +697,7 @@ struct ColumnQueue {
 #[derive(Debug)]
 pub struct V20AdmissionController {
     config: V20BudgetConfig,
+    is_child_window: bool,
     columns: Mutex<BTreeMap<Vec<u32>, ColumnQueue>>,
     live_payload_bytes: Arc<AtomicU64>,
     peak_live_payload_bytes: AtomicU64,
@@ -591,6 +710,7 @@ impl V20AdmissionController {
         let codec_pool = V20CodecMemoryPool::new(config.pool_budget, live_payload_bytes.clone());
         Arc::new(Self {
             config,
+            is_child_window: false,
             columns: Mutex::new(BTreeMap::new()),
             live_payload_bytes,
             peak_live_payload_bytes: AtomicU64::new(0),
@@ -605,11 +725,16 @@ impl V20AdmissionController {
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
+            is_child_window: true,
             columns: Mutex::new(BTreeMap::new()),
             live_payload_bytes,
             peak_live_payload_bytes: AtomicU64::new(0),
             codec_pool,
         })
+    }
+
+    pub(crate) fn is_child_window(&self) -> bool {
+        self.is_child_window
     }
 
     pub(crate) fn config(&self) -> V20BudgetConfig {
@@ -637,13 +762,19 @@ impl V20AdmissionController {
 
     /// Removes all queued pages whose `end_row <= rows_drained` and releases their
     /// per-page decompression caches immediately.
+    ///
+    /// For sliding `List` child windows (`self.is_child_window`), the single trailing page
+    /// (`front.end_row == queue.next_row`) is preserved so `clear_except` can hand off its
+    /// warm LZ4/Zstd state if the next sliding window continues on the same physical page.
     pub(crate) fn evict_drained_pages(&self, rows_drained: u64) {
         let mut evicted = Vec::new();
         {
             let mut columns = self.columns.lock().unwrap();
             for queue in columns.values_mut() {
                 while let Some(front) = queue.pages.front() {
-                    if front.end_row <= rows_drained {
+                    if front.end_row <= rows_drained
+                        && (!self.is_child_window || front.end_row < queue.next_row)
+                    {
                         if let Some(page) = queue.pages.pop_front() {
                             evicted.push(page.controller);
                         }
@@ -658,8 +789,20 @@ impl V20AdmissionController {
         }
     }
 
+    /// Collects all per-page decompression cache handles across all queued pages.
+    pub(crate) fn collect_all_cache_handles(&self) -> V20PageCacheHandles {
+        let mut out = V20PageCacheHandles::default();
+        let columns = self.columns.lock().unwrap();
+        for queue in columns.values() {
+            for page in &queue.pages {
+                out.extend(&page.controller.page_cache_handles());
+            }
+        }
+        out
+    }
+
     /// Drops all queued page controllers and releases their per-page decompression caches
-    /// immediately (called on EOF, child window drain, and stream drop).
+    /// immediately (called on EOF and stream drop).
     pub(crate) fn clear(&self) {
         let evicted: Vec<Arc<dyn V20PageController>> = {
             let mut columns = self.columns.lock().unwrap();
@@ -673,6 +816,25 @@ impl V20AdmissionController {
         };
         for controller in evicted {
             controller.release_page_caches();
+        }
+    }
+
+    /// Drops all queued page controllers and releases every per-page decompression cache
+    /// NOT still referenced by `keep` (preserving warm LZ4/Zstd state when a sliding
+    /// `List` child window continues on the same physical page).
+    pub(crate) fn clear_except(&self, keep: &V20PageCacheHandles) {
+        let evicted: Vec<Arc<dyn V20PageController>> = {
+            let mut columns = self.columns.lock().unwrap();
+            let mut out = Vec::new();
+            for (_, mut queue) in std::mem::take(&mut *columns) {
+                for page in queue.pages.drain(..) {
+                    out.push(page.controller);
+                }
+            }
+            out
+        };
+        for controller in evicted {
+            controller.release_page_caches_except(keep);
         }
     }
 
@@ -797,8 +959,10 @@ impl V20AdmissionController {
         if num_rows == 0 {
             return Ok(());
         }
+        // Release any earlier pages whose rows precede `start_row` immediately.
+        self.evict_drained_pages(start_row);
         let end_row = start_row + num_rows;
-        let entries: Vec<(u64, u64, Arc<dyn V20PageController>)> = {
+        let entries: Vec<(u64, u64, bool, Arc<dyn V20PageController>)> = {
             let columns = self.columns.lock().unwrap();
             let mut out = Vec::new();
             for queue in columns.values() {
@@ -808,9 +972,16 @@ impl V20AdmissionController {
                     }
                     let ov_start = start_row.max(page.start_row);
                     let ov_end = end_row.min(page.end_row);
+                    // Release immediately once a page's last selected row is fetched, EXCEPT
+                    // for the single trailing page of a sliding `List` child window
+                    // (`page.end_row == queue.next_row`), which may be continued by the next
+                    // child window and is handled by `clear_except` on window slide.
+                    let release_after = ov_end == page.end_row
+                        && (!self.is_child_window || page.end_row < queue.next_row);
                     out.push((
                         ov_start - page.start_row,
                         ov_end - ov_start,
+                        release_after,
                         page.controller.clone(),
                     ));
                 }
@@ -819,10 +990,15 @@ impl V20AdmissionController {
         };
         for chunk in entries.chunks(MAX_CONCURRENT_V20_PAGE_LOADS) {
             let mut futs = Vec::with_capacity(chunk.len());
-            for (skip, len, controller) in chunk {
+            for (skip, len, _, controller) in chunk {
                 futs.push(controller.load_payload_prefix(*skip, *len));
             }
             futures::future::try_join_all(futs).await?;
+            for (_, _, release_after, controller) in chunk {
+                if *release_after {
+                    controller.release_page_caches();
+                }
+            }
         }
         Ok(())
     }
@@ -1012,22 +1188,16 @@ impl V20AdmissionController {
 pub struct EagerFixedPageController {
     num_rows: u64,
     bytes_per_row: u64,
-    lz4_caches: Vec<Lz4CacheHandle>,
+    page_caches: V20PageCacheGuard,
 }
 
 impl EagerFixedPageController {
-    pub(crate) fn new(num_rows: u64, bytes_per_row: u64, lz4_caches: Vec<Lz4CacheHandle>) -> Self {
+    pub(crate) fn new(num_rows: u64, bytes_per_row: u64, page_caches: V20PageCacheHandles) -> Self {
         Self {
             num_rows,
             bytes_per_row,
-            lz4_caches,
+            page_caches: V20PageCacheGuard::new(page_caches),
         }
-    }
-}
-
-impl Drop for EagerFixedPageController {
-    fn drop(&mut self) {
-        clear_lz4_caches(&self.lz4_caches);
     }
 }
 
@@ -1054,8 +1224,16 @@ impl V20PageController for EagerFixedPageController {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    fn page_cache_handles(&self) -> V20PageCacheHandles {
+        self.page_caches.handles()
+    }
+
     fn release_page_caches(&self) {
-        clear_lz4_caches(&self.lz4_caches);
+        self.page_caches.release_all();
+    }
+
+    fn release_page_caches_except(&self, keep: &V20PageCacheHandles) {
+        self.page_caches.release_except(keep);
     }
 }
 
@@ -4338,6 +4516,262 @@ mod tests {
             admission.codec_pool().retained_lz4_bytes(),
             0,
             "multi-column LZ4 plain scan must release all cached pages at EOF"
+        );
+    }
+
+    #[cfg(feature = "lz4")]
+    #[tokio::test]
+    async fn test_v20_list_sliding_window_preserves_same_physical_lz4_page_reuse() {
+        // Exact Gate 2 Step 2A Round-8 Finding 1 regression:
+        // `List<LargeBinary>` containing 8,192 single-item rows of 1 KiB inside ONE single
+        // 8 MiB uncompressed LZ4 child page, scanned with `batch_size_bytes = 4096`.
+        // Parent list offset windows hold 256 rows -> 32 sliding child windows across the
+        // SAME physical LZ4 page. `clear_except` MUST keep that physical page's LZ4 cache
+        // warm across all 32 windows (`full_lz4_reads == 1`, NOT 32!), and release it at EOF.
+        let num_rows = 8_192usize;
+        let val_len = 1024usize;
+        let vals: Vec<Vec<u8>> = (0..num_rows)
+            .map(|r| {
+                let mut v = vec![((r % 251) as u8).wrapping_add(1); val_len];
+                v[0..8].copy_from_slice(&(r as u64).to_le_bytes());
+                v
+            })
+            .collect();
+        let refs: Vec<Option<&[u8]>> = vals.iter().map(|v| Some(v.as_slice())).collect();
+
+        let mut file_buf = Vec::<u8>::new();
+        let parent_lens = vec![Some(1u64); num_rows];
+        let parent_page = append_v20_list_offsets_page(&mut file_buf, &parent_lens);
+        let child_page = append_v20_binary_page(
+            &mut file_buf,
+            &refs,
+            CompressionConfig::new(CompressionScheme::Lz4, None),
+        );
+        let lz4_buf_size = child_page.buffer_offsets_and_sizes[1].1;
+
+        let item_field = Arc::new(ArrowField::new("item", DataType::LargeBinary, true));
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "blobs",
+            DataType::List(item_field),
+            true,
+        )]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+        let columns = vec![
+            make_v20_column(0, vec![parent_page]),
+            make_v20_column(1, vec![child_page]),
+        ];
+
+        let io = TrackingMemIo::new(file_buf);
+        let admission = V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(4096));
+        let col_indices = vec![0u32, 1u32];
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &col_indices,
+                &columns,
+                &vec![],
+                num_rows as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                None,
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            num_rows as u64,
+            num_rows as u32,
+            false,
+            false,
+            false,
+            rx,
+            Some(4096),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_range(
+            0..num_rows as u64,
+            &FilterExpression::no_filter(),
+            tx,
+            io.clone(),
+        );
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let mut row_cursor = 0usize;
+        let mut batch_count = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            batch_count += 1;
+            let lists = b.column(0).as_list::<i32>();
+            for r in 0..b.num_rows() {
+                let child = lists.value(r);
+                let bins = child.as_binary::<i64>();
+                assert_eq!(bins.len(), 1);
+                assert_eq!(bins.value(0), vals[row_cursor].as_slice());
+                row_cursor += 1;
+            }
+        }
+        assert_eq!(row_cursor, num_rows);
+        assert!(
+            batch_count >= 2000,
+            "expected >= 2,000 small batches across 32 sliding windows, got {batch_count}"
+        );
+
+        let full_lz4_reads = io
+            .read_sizes()
+            .into_iter()
+            .filter(|&sz| sz == lz4_buf_size)
+            .count();
+        assert_eq!(
+            full_lz4_reads, 1,
+            "8,192-row list scan across 32 sliding windows of one 8 MiB LZ4 page must read the page ONCE, got {full_lz4_reads}"
+        );
+        assert_eq!(
+            admission.codec_pool().retained_lz4_bytes(),
+            0,
+            "LZ4 cache leaked at EOF after sliding-window list scan"
+        );
+    }
+
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn test_v20_sparse_zstd_list_across_many_pages_releases_cursors() {
+        // Exact Gate 2 Step 2A Round-8 Finding 2 regression:
+        // Sparse plain `List<LargeBinary>` scan selecting ONLY the first 4 KiB value from
+        // each of 64 distinct incompressible Zstd child pages (each 256 KiB uncompressed,
+        // so NO page ever reaches Zstd EOF). Retained Zstd cursors MUST be released as each
+        // sparse page finishes (not accumulated across all 64 pages in `items_scheduler`).
+        let num_pages = 64usize;
+        let items_per_page = 64usize;
+        let val_len = 4096usize;
+        let total_items = num_pages * items_per_page;
+
+        let mut file_buf = Vec::<u8>::new();
+        let mut child_pages = Vec::with_capacity(num_pages);
+        let mut expected_vals = Vec::with_capacity(num_pages);
+
+        for p in 0..num_pages {
+            let page_vals: Vec<Vec<u8>> = (0..items_per_page)
+                .map(|i| {
+                    let mut v = vec![0u8; val_len];
+                    let mut x = ((p as u64) << 16)
+                        .wrapping_add(i as u64)
+                        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    for chunk in v.as_chunks_mut::<8>().0 {
+                        x ^= x >> 12;
+                        x ^= x << 25;
+                        x ^= x >> 27;
+                        *chunk = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+                    }
+                    v[0..8].copy_from_slice(&(p as u64).to_le_bytes());
+                    v
+                })
+                .collect();
+            expected_vals.push(page_vals[0].clone());
+            let refs: Vec<Option<&[u8]>> = page_vals.iter().map(|v| Some(v.as_slice())).collect();
+            child_pages.push(append_v20_binary_page(
+                &mut file_buf,
+                &refs,
+                CompressionConfig::new(CompressionScheme::Zstd, Some(1)),
+            ));
+        }
+
+        let parent_lens = vec![Some(1u64); total_items];
+        let parent_page = append_v20_list_offsets_page(&mut file_buf, &parent_lens);
+
+        let item_field = Arc::new(ArrowField::new("item", DataType::LargeBinary, true));
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "blobs",
+            DataType::List(item_field),
+            true,
+        )]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+        let columns = vec![
+            make_v20_column(0, vec![parent_page]),
+            make_v20_column(1, child_pages),
+        ];
+
+        let sparse_ranges: Vec<Range<u64>> = (0..num_pages)
+            .map(|p| {
+                let idx = (p * items_per_page) as u64;
+                idx..idx + 1
+            })
+            .collect();
+        let io = TrackingMemIo::new(file_buf);
+        let admission =
+            V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(64 * 1024));
+        let col_indices = vec![0u32, 1u32];
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &col_indices,
+                &columns,
+                &vec![],
+                total_items as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                Some(&sparse_ranges),
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            num_pages as u64,
+            num_pages as u32,
+            false,
+            false,
+            false,
+            rx,
+            Some(64 * 1024),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_ranges(
+            &sparse_ranges,
+            &FilterExpression::no_filter(),
+            tx,
+            io.clone(),
+        );
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let mut seen = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            let lists = b.column(0).as_list::<i32>();
+            for r in 0..b.num_rows() {
+                let child = lists.value(r);
+                let bins = child.as_binary::<i64>();
+                assert_eq!(bins.len(), 1);
+                assert_eq!(bins.value(0), expected_vals[seen].as_slice());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, num_pages);
+
+        // If all 64 Zstd cursors were retained (each >= 256 KiB window + 64 KiB chunk = 320 KiB),
+        // `peak_total_bytes` would exceed 20 MiB. Releasing each finished sparse page immediately
+        // keeps peak codec+payload bytes strictly bounded (<= 4 MiB) and final used_codec_bytes == 0.
+        assert!(
+            admission.codec_pool().peak_total_bytes() <= 4 * 1024 * 1024,
+            "sparse multi-page Zstd list scan accumulated {} B (> 4 MiB) in retained cursors",
+            admission.codec_pool().peak_total_bytes()
+        );
+        assert_eq!(
+            admission.codec_pool().used_codec_bytes(),
+            0,
+            "sparse multi-page Zstd list scan leaked retained Zstd cursors at EOF"
         );
     }
 }

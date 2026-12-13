@@ -15,8 +15,8 @@ use futures::{FutureExt, future::BoxFuture};
 
 use crate::array_encoding::logical::primitive::PrimitiveFieldDecoder;
 use crate::array_encoding::v20_budget::{
-    LivePayloadGuard, Lz4CacheHandle, V20AdmissionController, V20PageController, clear_lz4_caches,
-    coalesce_physical_ranges,
+    LivePayloadGuard, V20AdmissionController, V20PageCacheGuard, V20PageCacheHandles,
+    V20PageController, coalesce_physical_ranges,
 };
 use crate::buffer::LanceBuffer;
 use crate::data::{
@@ -122,7 +122,7 @@ pub struct BinaryPageScheduler {
     bytes_scheduler: Arc<dyn PageScheduler>,
     offsets_type: DataType,
     null_adjustment: u64,
-    lz4_caches: Vec<Lz4CacheHandle>,
+    page_caches: V20PageCacheHandles,
 }
 
 impl BinaryPageScheduler {
@@ -137,12 +137,12 @@ impl BinaryPageScheduler {
             bytes_scheduler,
             offsets_type,
             null_adjustment,
-            lz4_caches: Vec::new(),
+            page_caches: V20PageCacheHandles::default(),
         }
     }
 
-    pub(crate) fn with_lz4_caches(mut self, lz4_caches: Vec<Lz4CacheHandle>) -> Self {
-        self.lz4_caches = lz4_caches;
+    pub(crate) fn with_page_caches(mut self, page_caches: V20PageCacheHandles) -> Self {
+        self.page_caches = page_caches;
         self
     }
 
@@ -188,7 +188,7 @@ impl BinaryPageScheduler {
             offset_window_init: tokio::sync::Mutex::new(()),
             offset_window: Mutex::new(None),
             chunks: Mutex::new(BTreeMap::new()),
-            lz4_caches: self.lz4_caches.clone(),
+            page_caches: V20PageCacheGuard::new(self.page_caches.clone()),
         });
         admission.register_page(path, state.clone());
         Box::new(DeferredBinaryPageDecoder { state })
@@ -257,13 +257,7 @@ struct DeferredBinaryPageState {
     offset_window_init: tokio::sync::Mutex<()>,
     offset_window: Mutex<Option<Arc<DeferredBinaryOffsetsWindow>>>,
     chunks: Mutex<BTreeMap<u64, LoadedBinaryChunk>>,
-    lz4_caches: Vec<Lz4CacheHandle>,
-}
-
-impl Drop for DeferredBinaryPageState {
-    fn drop(&mut self) {
-        clear_lz4_caches(&self.lz4_caches);
-    }
+    page_caches: V20PageCacheGuard,
 }
 
 impl std::fmt::Debug for DeferredBinaryPageState {
@@ -538,11 +532,16 @@ impl V20PageController for DeferredBinaryPageState {
                     .await?;
                 Some(Arc::from(decoder))
             };
-            // Once the final selected row in this page has been fetched, no subsequent
-            // batch can reuse its decompression cache (e.g. sparse 1-row-per-page LZ4
-            // reads or final sequential batch). Release the cache immediately while
-            // keeping active multi-column pages (`end_row < self.num_rows`) cached.
-            if end_row >= self.num_rows {
+            // For top-level pages (`!is_child_window`), once the final selected row in
+            // this page has been fetched, no subsequent batch can reuse its decompression
+            // cache (LZ4 buffer or Zstd cursor). Child-window pages are released in
+            // `load_payload_for_range` / `clear_except` so a physical page spanning
+            // multiple sliding `List` child windows stays warm across window boundaries.
+            let is_child_window = self
+                .admission
+                .upgrade()
+                .is_some_and(|a| a.is_child_window());
+            if !is_child_window && end_row >= self.num_rows {
                 self.release_page_caches();
             }
 
@@ -564,8 +563,16 @@ impl V20PageController for DeferredBinaryPageState {
         .boxed()
     }
 
+    fn page_cache_handles(&self) -> V20PageCacheHandles {
+        self.page_caches.handles()
+    }
+
     fn release_page_caches(&self) {
-        clear_lz4_caches(&self.lz4_caches);
+        self.page_caches.release_all();
+    }
+
+    fn release_page_caches_except(&self, keep: &V20PageCacheHandles) {
+        self.page_caches.release_except(keep);
     }
 }
 

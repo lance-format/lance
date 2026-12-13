@@ -19,8 +19,8 @@ use crate::array_encoding::physical::{
     V20PhysicalScheduler, decoder_from_array_encoding_with_budget, fsst::FsstPageDecoder,
 };
 use crate::array_encoding::v20_budget::{
-    EagerFixedPageController, LivePayloadGuard, Lz4CacheHandle, V20AdmissionController,
-    V20BudgetConfig, V20CodecMemoryPool, V20PageController, clear_lz4_caches,
+    EagerFixedPageController, LivePayloadGuard, V20AdmissionController, V20BudgetConfig,
+    V20CodecMemoryPool, V20PageCacheGuard, V20PageCacheHandles, V20PageController,
     fixed_width_bytes_per_row, slice_row_ranges,
 };
 use crate::data::{DataBlock, dictionary_batch_limit};
@@ -258,7 +258,7 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                 }
                 V20PhysicalScheduler::Other {
                     scheduler: other,
-                    lz4_caches,
+                    page_caches,
                 } => {
                     const EAGER_FIXED_PAGE_THRESHOLD_BYTES: u64 = 64 * 1024;
                     let fixed_bpr = fixed_width_bytes_per_row(&self.scheduler.data_type);
@@ -275,7 +275,7 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                                 top_level_row: priority.current_priority(),
                                 admission: Arc::downgrade(&admission),
                                 chunks: Mutex::new(BTreeMap::new()),
-                                lz4_caches: lz4_caches.clone(),
+                                page_caches: V20PageCacheGuard::new(page_caches.clone()),
                             });
                             admission.register_page(path, state.clone());
                             let deferred: Box<dyn PrimitivePageDecoder> =
@@ -287,7 +287,7 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                                 Arc::new(EagerFixedPageController::new(
                                     num_rows_in_next,
                                     bpr,
-                                    lz4_caches.clone(),
+                                    page_caches.clone(),
                                 )),
                             );
                             let page_io: Arc<dyn EncodingsIo> = Arc::new(context.late_read_guard());
@@ -312,7 +312,7 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                             num_rows: num_rows_in_next,
                             decoder_fut: tokio::sync::Mutex::new(Some(decoder_fut)),
                             decoder_ready: Mutex::new(None),
-                            lz4_caches: lz4_caches.clone(),
+                            page_caches: V20PageCacheGuard::new(page_caches.clone()),
                         });
                         admission.register_page(path, state.clone());
                         let deferred: Box<dyn PrimitivePageDecoder> =
@@ -653,13 +653,7 @@ struct DeferredFixedWidthPageState {
     top_level_row: u64,
     admission: Weak<V20AdmissionController>,
     chunks: Mutex<BTreeMap<u64, LoadedFixedChunk>>,
-    lz4_caches: Vec<Lz4CacheHandle>,
-}
-
-impl Drop for DeferredFixedWidthPageState {
-    fn drop(&mut self) {
-        clear_lz4_caches(&self.lz4_caches);
-    }
+    page_caches: V20PageCacheGuard,
 }
 
 impl std::fmt::Debug for DeferredFixedWidthPageState {
@@ -721,7 +715,11 @@ impl V20PageController for DeferredFixedWidthPageState {
                 .scheduler
                 .schedule_ranges(&sub_ranges, &self.payload_io, self.top_level_row)
                 .await?;
-            if end_row >= self.num_rows {
+            let is_child_window = self
+                .admission
+                .upgrade()
+                .is_some_and(|a| a.is_child_window());
+            if !is_child_window && end_row >= self.num_rows {
                 self.release_page_caches();
             }
             let bytes = num_rows.saturating_mul(self.bytes_per_row);
@@ -741,8 +739,16 @@ impl V20PageController for DeferredFixedWidthPageState {
         .boxed()
     }
 
+    fn page_cache_handles(&self) -> V20PageCacheHandles {
+        self.page_caches.handles()
+    }
+
     fn release_page_caches(&self) {
-        clear_lz4_caches(&self.lz4_caches);
+        self.page_caches.release_all();
+    }
+
+    fn release_page_caches_except(&self, keep: &V20PageCacheHandles) {
+        self.page_caches.release_except(keep);
     }
 }
 
@@ -756,13 +762,7 @@ struct DeferredVariableOtherPageState {
     num_rows: u64,
     decoder_fut: tokio::sync::Mutex<Option<DeferredPrimitiveDecoderFut>>,
     decoder_ready: Mutex<Option<Arc<dyn PrimitivePageDecoder>>>,
-    lz4_caches: Vec<Lz4CacheHandle>,
-}
-
-impl Drop for DeferredVariableOtherPageState {
-    fn drop(&mut self) {
-        clear_lz4_caches(&self.lz4_caches);
-    }
+    page_caches: V20PageCacheGuard,
 }
 
 impl std::fmt::Debug for DeferredVariableOtherPageState {
@@ -838,8 +838,16 @@ impl V20PageController for DeferredVariableOtherPageState {
         }
     }
 
+    fn page_cache_handles(&self) -> V20PageCacheHandles {
+        self.page_caches.handles()
+    }
+
     fn release_page_caches(&self) {
-        clear_lz4_caches(&self.lz4_caches);
+        self.page_caches.release_all();
+    }
+
+    fn release_page_caches_except(&self, keep: &V20PageCacheHandles) {
+        self.page_caches.release_except(keep);
     }
 }
 

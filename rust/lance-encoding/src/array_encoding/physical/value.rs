@@ -9,8 +9,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use crate::array_encoding::v20_budget::{
-    Lz4CacheHandle, Lz4DecodedCache, V20BudgetConfig, V20CodecMemoryPool, ZstdStreamCursor,
-    decompress_lz4_ranges_with_cache, decompress_zstd_ranges_with_cursor,
+    Lz4CacheHandle, Lz4DecodedCache, V20BudgetConfig, V20CodecMemoryPool, ZstdCursorHandle,
+    ZstdStreamCursor, decompress_lz4_ranges_with_cache, decompress_zstd_ranges_with_cursor,
 };
 use crate::buffer::LanceBuffer;
 use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
@@ -99,6 +99,10 @@ impl ValuePageScheduler {
 
     pub(crate) fn lz4_cache_handle(&self) -> Option<Lz4CacheHandle> {
         self.lz4_cache.as_ref().map(Arc::downgrade)
+    }
+
+    pub(crate) fn zstd_cursor_handle(&self) -> Option<ZstdCursorHandle> {
+        self.zstd_cursor.as_ref().map(Arc::downgrade)
     }
 }
 
