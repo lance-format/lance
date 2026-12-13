@@ -206,7 +206,11 @@ impl MergeInsertJob {
         let (lance_schema, target_schema) =
             blob_write_comparison_schemas(&lance_schema, target_schema, version)?;
         for source_field in &lance_schema.fields {
-            if let Some(target_field) = target_schema.field(&source_field.name) {
+            if let Some(target_field) = target_schema
+                .fields
+                .iter()
+                .find(|field| field.name == source_field.name)
+            {
                 check_complete_list_fields(
                     source_field,
                     target_field,
@@ -1553,6 +1557,14 @@ impl MergeInsertJob {
         let is_full_schema =
             check_source_schema(&lance_schema, full_schema, &options, version).is_ok();
 
+        // `Schema::field` parses a field path, so match top-level names literally.
+        fn top_level<'a>(
+            schema: &'a lance_core::datatypes::Schema,
+            name: &str,
+        ) -> Option<&'a lance_core::datatypes::Field> {
+            schema.fields.iter().find(|field| field.name == name)
+        }
+
         // Partial-schema upsert: every source field must exist in the target
         // and have a compatible data type (legacy blob input matches Blob v2,
         // as in `check_source_schema`). Missing target columns will be
@@ -1564,7 +1576,7 @@ impl MergeInsertJob {
                 .fields
                 .iter()
                 .filter(|source| {
-                    full_schema.field(&source.name).is_none_or(|target| {
+                    top_level(full_schema, &source.name).is_none_or(|target| {
                         target.data_type() != source.data_type()
                             && !(target.is_blob_v2() && source.is_blob() && !source.is_blob_v2())
                     })
@@ -1579,9 +1591,12 @@ impl MergeInsertJob {
                     blob_write_comparison_schemas(&lance_schema, full_schema, version)?;
                 mismatches.into_iter().all(|field| {
                     let (source, target) = if subtree_has_blob(field) {
-                        (source.field(&field.name), target.field(&field.name))
+                        (
+                            top_level(&source, &field.name),
+                            top_level(&target, &field.name),
+                        )
                     } else {
-                        (Some(field), full_schema.field(&field.name))
+                        (Some(field), top_level(full_schema, &field.name))
                     };
                     source.zip(target).is_some_and(|(source, target)| {
                         source.compare_with_options(target, &options)
@@ -1600,7 +1615,7 @@ impl MergeInsertJob {
             let non_nullable_missing: Vec<&str> = full_schema
                 .fields
                 .iter()
-                .filter(|tf| lance_schema.field(&tf.name).is_none() && !tf.nullable)
+                .filter(|tf| top_level(&lance_schema, &tf.name).is_none() && !tf.nullable)
                 .map(|tf| tf.name.as_str())
                 .collect();
             if !non_nullable_missing.is_empty() {

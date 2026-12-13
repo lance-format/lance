@@ -32,7 +32,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_arrow::json::convert_lance_json_to_arrow;
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, Schema, format_field_path_minimal};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -303,12 +303,13 @@ where
         .into_iter()
         .map(|field| field.name.as_str())
         .collect();
+    // `Schema::project` takes field paths, so quote names that contain a backtick.
     let omitted = table.project(
         &table
             .fields
             .iter()
             .filter(|field| !supplied.contains(field.name.as_str()))
-            .map(|field| field.name.as_str())
+            .map(|field| format_field_path_minimal(&[&field.name]))
             .collect::<Vec<_>>(),
     )?;
     // Gathered columns change type when Lance JSON is converted back to Arrow

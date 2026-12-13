@@ -624,7 +624,9 @@ pub(super) async fn update_columns_with_options(
     options: UpdateColumnsOptions,
 ) -> Result<FragmentUpdateColumnsResult> {
     options.validate()?;
-    if fragment.schema().field(left_on).is_none() && left_on != ROW_ID && left_on != ROW_ADDR {
+    // Join keys are column names, matched literally like `right_on` below.
+    let left_exists = fragment.schema().fields.iter().any(|f| f.name == left_on);
+    if !left_exists && left_on != ROW_ID && left_on != ROW_ADDR {
         return Err(Error::invalid_input(format!(
             "Column {} does not exist in the left side fragment",
             left_on
@@ -755,7 +757,9 @@ fn validate_key_types(
         ROW_ID | ROW_ADDR => DataType::UInt64,
         _ => fragment
             .schema()
-            .field(left_on)
+            .fields
+            .iter()
+            .find(|f| f.name == left_on)
             .ok_or_else(|| Error::invalid_input(format!("Column {} does not exist", left_on)))?
             .data_type(),
     };
@@ -794,8 +798,9 @@ async fn run_hash_update(
         .iter()
         .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
-    if !read_columns.iter().any(|name| name == left_on) {
-        read_columns.push(left_on.to_string());
+    let left_path = format_field_path_minimal(&[left_on]);
+    if !read_columns.contains(&left_path) {
+        read_columns.push(left_path);
     }
     if !read_columns.iter().any(|name| name == ROW_ADDR) {
         read_columns.push(ROW_ADDR.to_string());
@@ -923,12 +928,14 @@ async fn run_external_update(
     let narrow_right_schema = narrow_right.schema();
 
     let mut scanner = fragment.scan();
-    let mut left_projection = vec![left_on];
+    // Keep the literal key as the output name; `project` would read a name
+    // such as `` `c` `` as the path `c`.
+    let mut left_projection = vec![(left_on.to_string(), format_field_path_minimal(&[left_on]))];
     if left_on != ROW_ADDR {
-        left_projection.push(ROW_ADDR);
+        left_projection.push((ROW_ADDR.to_string(), ROW_ADDR.to_string()));
     }
     scanner
-        .project(&left_projection)?
+        .project_with_transform(&left_projection)?
         .batch_size(execution_batch_size)
         .batch_size_bytes(u64::try_from(input_batch_cap).unwrap_or(u64::MAX));
     let left_stream = scanner.try_into_dfstream(execution_options.clone()).await?;

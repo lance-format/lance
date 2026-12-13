@@ -2755,3 +2755,124 @@ async fn test_merge_insert_literal_column_names(
         .unwrap();
     assert_eq!(actual, expected);
 }
+
+#[tokio::test]
+async fn test_merge_insert_literal_column_names_delete_not_matched_by_source() {
+    let data = record_batch!(
+        ("id", Int64, [1, 2, 3, 4]),
+        ("a`b", Int64, [10, 20, 30, 40]),
+        ("note", Utf8, ["w", "x", "y", "z"])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let source = record_batch!(("id", Int64, [2, 3]), ("a`b", Int64, [200, 300])).unwrap();
+    let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+
+    let actual = dataset
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = record_batch!(
+        ("id", Int64, [2, 3]),
+        ("a`b", Int64, [200, 300]),
+        ("note", Utf8, ["x", "y"])
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+}
+
+/// A sparse update of an indexed table moves the matched rows rather than
+/// patching the column, which reads the columns the source omits.
+#[tokio::test]
+async fn test_merge_insert_literal_column_names_move_rows() {
+    let ids = Int64Array::from_iter_values(0..1000);
+    let data = RecordBatch::try_from_iter([
+        ("id", Arc::new(ids.clone()) as ArrayRef),
+        (
+            "a`b",
+            Arc::new(Int64Array::from_iter_values((0..1000).map(|id| id * 10))) as ArrayRef,
+        ),
+        ("value", Arc::new(ids.clone()) as ArrayRef),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let source = record_batch!(("id", Int64, [5]), ("value", Int64, [-5])).unwrap();
+    let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+
+    let actual = dataset
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut values = ids.values().to_vec();
+    values[5] = -5;
+    let expected = RecordBatch::try_new(
+        data.schema(),
+        vec![
+            data["id"].clone(),
+            data["a`b"].clone(),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+}

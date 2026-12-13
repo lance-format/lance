@@ -3588,13 +3588,48 @@ pub(crate) mod tests {
     }
 
     #[rstest]
-    #[case::hash(UpdateJoinStrategy::Hash)]
-    #[case::sort_merge(UpdateJoinStrategy::SortMerge)]
+    #[case::plain_key(
+        "id",
+        arrow_array::record_batch!(("id", Int64, [2]), ("a`b", Int64, [200])).unwrap(),
+        arrow_array::record_batch!(
+            ("id", Int64, [1, 2]),
+            ("a`b", Int64, [10, 200]),
+            ("`c`", Int64, [100, 200])
+        )
+        .unwrap()
+    )]
+    #[case::backtick_key(
+        "a`b",
+        arrow_array::record_batch!(("a`b", Int64, [20]), ("`c`", Int64, [999])).unwrap(),
+        arrow_array::record_batch!(
+            ("id", Int64, [1, 2]),
+            ("a`b", Int64, [10, 20]),
+            ("`c`", Int64, [100, 999])
+        )
+        .unwrap()
+    )]
+    #[case::quoted_key(
+        "`c`",
+        arrow_array::record_batch!(("`c`", Int64, [200]), ("id", Int64, [22])).unwrap(),
+        arrow_array::record_batch!(
+            ("id", Int64, [1, 22]),
+            ("a`b", Int64, [10, 20]),
+            ("`c`", Int64, [100, 200])
+        )
+        .unwrap()
+    )]
     #[tokio::test]
-    async fn test_update_columns_literal_column_names(#[case] strategy: UpdateJoinStrategy) {
+    async fn test_update_columns_literal_column_names(
+        #[case] key: &str,
+        #[case] right: RecordBatch,
+        #[case] expected: RecordBatch,
+        #[values(UpdateJoinStrategy::Hash, UpdateJoinStrategy::SortMerge)]
+        strategy: UpdateJoinStrategy,
+    ) {
         let data = arrow_array::record_batch!(
             ("id", Int64, [1, 2, 3, 4]),
-            ("a`b", Int64, [10, 20, 30, 40])
+            ("a`b", Int64, [10, 20, 30, 40]),
+            ("`c`", Int64, [100, 200, 300, 400])
         )
         .unwrap();
         let dataset = Arc::new(
@@ -3610,13 +3645,12 @@ pub(crate) mod tests {
             .unwrap(),
         );
 
-        let right = arrow_array::record_batch!(("id", Int64, [2]), ("a`b", Int64, [200])).unwrap();
         let mut fragment = dataset.get_fragments().remove(0);
         let updated = fragment
             .update_columns_with_options(
                 RecordBatchIterator::new([Ok(right.clone())], right.schema()),
-                "id",
-                "id",
+                key,
+                key,
                 UpdateJoinOptions::default().with_strategy(strategy),
             )
             .await
@@ -3628,8 +3662,6 @@ pub(crate) mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let expected =
-            arrow_array::record_batch!(("id", Int64, [1, 2]), ("a`b", Int64, [10, 200])).unwrap();
         assert_eq!(actual, expected);
     }
 
