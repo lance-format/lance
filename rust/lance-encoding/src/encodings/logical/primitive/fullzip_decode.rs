@@ -1423,6 +1423,78 @@ impl FixedFullZipDecoder {
 }
 
 impl StructuralPageDecoder for FixedFullZipDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 || self.total_bytes_per_value == 0 {
+            return Ok(0);
+        }
+        let num_items = if self.details.ctrl_word_parser.has_rep() {
+            let bytes_per_word = self.details.bytes_per_word();
+            let mut rows_started = 0_u64;
+            let mut items = 0_u64;
+            let mut offset = self.offset_in_current;
+            for buf in &self.data {
+                while offset < buf.len() {
+                    let bytes_avail = buf.len() - offset;
+                    if bytes_per_word > bytes_avail {
+                        return Err(Error::corrupt_file_named(
+                            "fixed_full_zip",
+                            "truncated control word in decoded_bytes",
+                        ));
+                    }
+                    let control = self.details.ctrl_word_parser.parse_desc(
+                        &buf[offset..],
+                        self.details.max_rep,
+                        self.details.max_visible_def,
+                    );
+                    if control.is_new_row {
+                        if rows_started == num_rows {
+                            break;
+                        }
+                        rows_started += 1;
+                    }
+                    let bytes_in_item = if control.is_visible {
+                        items += 1;
+                        self.total_bytes_per_value
+                    } else {
+                        bytes_per_word
+                    };
+                    if bytes_in_item > bytes_avail {
+                        return Err(Error::corrupt_file_named(
+                            "fixed_full_zip",
+                            "truncated item in decoded_bytes",
+                        ));
+                    }
+                    offset += bytes_in_item;
+                }
+                if rows_started == num_rows {
+                    break;
+                }
+                offset = 0;
+            }
+            if rows_started < num_rows {
+                return Err(Error::invalid_input(format!(
+                    "decoded_bytes requested {num_rows} rows, only {rows_started} available"
+                )));
+            }
+            items
+        } else {
+            num_rows
+        };
+        let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
+            return Err(Error::internal(
+                "FixedFullZipDecoder requires a fixed-width decompressor",
+            ));
+        };
+        decompressor
+            .decoded_size_bytes(num_items)
+            .or_else(|| {
+                num_items
+                    .checked_mul(decompressor.bits_per_value())
+                    .map(|bits| bits.div_ceil(8))
+            })
+            .ok_or_else(|| Error::not_supported("decoded_bytes: fixed full-zip overflowed u64"))
+    }
+
     fn decoded_repeated_bytes(
         &self,
         num_rows: u64,
