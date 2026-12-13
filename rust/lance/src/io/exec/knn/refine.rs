@@ -53,9 +53,8 @@ use super::{
 /// time. A single vector wider than the budget is still read on its own.
 const VECTOR_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
-/// Group small ANN outputs before deduplicating row IDs. At 768 float32
-/// dimensions, 512 distinct candidates fetch 1.5 MiB of vector payload.
-/// Larger windows can merge sparse reads across increasingly large gaps.
+/// Balance amortizing vector take overhead against read amplification
+/// from coalescing sparse reads. Vector memory is bounded separately.
 const CANDIDATE_BATCH_ROWS: usize = 512;
 
 #[derive(Clone)]
