@@ -721,6 +721,9 @@ impl V20PageController for DeferredFixedWidthPageState {
                 .scheduler
                 .schedule_ranges(&sub_ranges, &self.payload_io, self.top_level_row)
                 .await?;
+            if end_row >= self.num_rows {
+                self.release_page_caches();
+            }
             let bytes = num_rows.saturating_mul(self.bytes_per_row);
             let guard = LivePayloadGuard::new(&self.admission, bytes);
             self.chunks.lock().unwrap().insert(

@@ -538,6 +538,13 @@ impl V20PageController for DeferredBinaryPageState {
                     .await?;
                 Some(Arc::from(decoder))
             };
+            // Once the final selected row in this page has been fetched, no subsequent
+            // batch can reuse its decompression cache (e.g. sparse 1-row-per-page LZ4
+            // reads or final sequential batch). Release the cache immediately while
+            // keeping active multi-column pages (`end_row < self.num_rows`) cached.
+            if end_row >= self.num_rows {
+                self.release_page_caches();
+            }
 
             let guard = LivePayloadGuard::new(&self.admission, payload_bytes);
             self.chunks.lock().unwrap().insert(
