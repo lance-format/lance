@@ -4218,7 +4218,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         let has_test_observation = partition_search::test_observation::current().is_some();
         #[cfg(not(test))]
         let has_test_observation = false;
+        // Direct RaBitQ loads bypass per-partition admission.
         if !has_test_observation
+            && search_memory().is_none()
             && self.rabit_scan.is_none()
             && !self.preloads_partitions()
             && self.caches_partition_codes()

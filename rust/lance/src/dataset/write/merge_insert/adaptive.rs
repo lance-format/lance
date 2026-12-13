@@ -17,7 +17,7 @@
 //! Each matched fragment is priced both ways from its stored column sizes, and
 //! the merge moves only if that is cheaper in total. A tie patches.
 
-use super::{MergeInsertJob, PatchedFragments};
+use super::PatchedFragments;
 use crate::Dataset;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::transaction::UpdatedFragmentOffsets;
@@ -36,6 +36,7 @@ use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_file::version::ConcreteFileVersion;
+use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -377,8 +378,11 @@ where
     .await?;
 
     let moved = std::mem::take(&mut *moved.lock().unwrap());
-    match MergeInsertJob::apply_deletions(dataset, &moved).await {
-        Ok((updated_fragments, removed_fragment_ids)) => Ok(PatchedFragments {
+    match apply_deletions(dataset.table_view(), &moved).await {
+        Ok(AppliedDeletions {
+            updated_fragments,
+            removed_fragment_ids,
+        }) => Ok(PatchedFragments {
             updated_fragments,
             new_fragments,
             fields_modified: Vec::new(),

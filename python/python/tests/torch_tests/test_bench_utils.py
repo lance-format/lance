@@ -66,6 +66,21 @@ def test_ground_truth(tmp_path: Path):
     np.testing.assert_array_equal(np.stack(expected), gt.cpu().numpy())
 
 
+@pytest.mark.parametrize("metric", ["L2", "cosine"])
+@pytest.mark.parametrize("all_null", [False, True])
+def test_ground_truth_excludes_null_vectors(tmp_path, metric, all_null):
+    values = [None] * 4 if all_null else [[1, 0], None, [1, 1], [0, 1]]
+    vec = pa.array(values, type=pa.list_(pa.float32(), 2))
+    ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path, max_rows_per_file=2)
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist()
+
+    ids = ground_truth(ds, "vec", torch.eye(2), metric, k=4, batch_size=2, device="cpu")
+
+    expected = [] if all_null else [row_ids[0], row_ids[2], row_ids[3]]
+    assert ids.dtype == torch.int64
+    assert ids.tolist() == [expected, expected[::-1]]
+
+
 def test_ground_truth_scans_all_fragments_on_distributed_rank(tmp_path, monkeypatch):
     data = np.eye(4, dtype=np.float32)
     vec = pa.FixedSizeListArray.from_arrays(data.ravel(), 4)

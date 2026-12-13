@@ -4,6 +4,7 @@
 //! Physical table writers, streaming inserts, and host callbacks.
 
 mod bases;
+mod deletions;
 #[doc(hidden)]
 pub mod dictionary_budget;
 mod file;
@@ -22,6 +23,8 @@ pub use bases::{
     PRIMARY_BASE_ID, TargetBaseInfo, validate_and_resolve_target_bases,
     validate_and_resolve_target_bases_with_primary,
 };
+pub use deletions::{AppliedDeletions, apply_deletions};
+pub(crate) use deletions::{FragmentDeletion, merge_fragment_deletions, write_fragment_deletions};
 #[doc(hidden)]
 pub use file::{
     GenericWriter, open_update_writer, open_update_writer_with_options, writes_blob_v2,

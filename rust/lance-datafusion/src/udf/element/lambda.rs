@@ -35,12 +35,18 @@ use datafusion::sql::sqlparser::ast::{
 };
 use lance_core::{Error, Result};
 
-use super::{ANY_ELEMENT, FILTER_ELEMENTS, element_schema, filtered_list_type};
+use super::{ALL_ELEMENTS, ANY_ELEMENT, FILTER_ELEMENTS, element_schema, filtered_list_type};
 
 /// Higher-order functions whose lambda form is rewritten to a scalar UDF.
-const LAMBDA_FUNCTIONS: [&str; 3] = ["array_any_match", "any_match", "array_filter"];
+const LAMBDA_FUNCTIONS: [&str; 4] = [
+    "array_any_match",
+    "any_match",
+    "array_all_match",
+    "array_filter",
+];
 
 const SUPPORTED_FORM: &str = "array_any_match(<list<struct> column>, x -> <predicate on the fields of x>) \
+     or array_all_match(<list<struct> column>, x -> <predicate on the fields of x>) \
      or array_filter(<list<struct> column>, x -> <predicate on the fields of x>)";
 
 /// Rewrite supported list predicate lambdas in an expression to scalar UDFs,
@@ -310,10 +316,10 @@ impl LambdaRewriter<'_> {
             return Ok(None);
         };
         let param = lambda_parameter(&name, lambda)?;
-        let scalar_function = if name == "array_filter" {
-            FILTER_ELEMENTS
-        } else {
-            ANY_ELEMENT
+        let scalar_function = match name.as_str() {
+            "array_filter" => FILTER_ELEMENTS,
+            "array_all_match" => ALL_ELEMENTS,
+            _ => ANY_ELEMENT,
         };
         let mut list = list.clone();
         // An input can itself be a filtered list. Rewrite that input before

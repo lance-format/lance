@@ -479,6 +479,8 @@ struct History<'a, T> {
     snapshots: HashMap<u64, Arc<Snapshot<T>>>,
     /// Unfiltered row-id-domain fragment moves extracted per commit version.
     row_id_moves: HashMap<u64, Option<CachedRowIdMoves>>,
+    #[cfg(test)]
+    peak_snapshots: usize,
 }
 
 impl<'a, T: TableVersion> History<'a, T> {
@@ -493,6 +495,8 @@ impl<'a, T: TableVersion> History<'a, T> {
         Ok(Self {
             table,
             retained,
+            #[cfg(test)]
+            peak_snapshots: snapshots.len(),
             snapshots,
             row_id_moves: HashMap::new(),
         })
@@ -518,6 +522,10 @@ impl<'a, T: TableVersion> History<'a, T> {
         })?;
         let snapshot = Arc::new(Snapshot::new(table));
         self.snapshots.insert(version, snapshot.clone());
+        #[cfg(test)]
+        {
+            self.peak_snapshots = self.peak_snapshots.max(self.snapshots.len());
+        }
         Ok(Some(snapshot))
     }
 
@@ -1961,6 +1969,40 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
     fresh_fragments_in_history(&mut history, frag_reuse_index, segments).await
 }
 
+fn remove_followed(
+    following: &mut HashMap<u32, Vec<Option<u64>>>,
+    version_refs: &mut HashMap<u64, usize>,
+    fragment: u32,
+) -> Option<Vec<Option<u64>>> {
+    let recorded_versions = following.remove(&fragment)?;
+    for version in recorded_versions.iter().flatten() {
+        if let Some(count) = version_refs.get_mut(version) {
+            *count -= 1;
+            if *count == 0 {
+                version_refs.remove(version);
+            }
+        }
+    }
+    Some(recorded_versions)
+}
+
+fn record_followed(
+    following: &mut HashMap<u32, Vec<Option<u64>>>,
+    version_refs: &mut HashMap<u64, usize>,
+    fragment: u32,
+    recorded: Option<u64>,
+) {
+    let recorded_versions = following
+        .entry(fragment)
+        .or_insert_with(|| Vec::with_capacity(1));
+    if !recorded_versions.contains(&recorded) {
+        recorded_versions.push(recorded);
+        if let Some(version) = recorded {
+            *version_refs.entry(version).or_insert(0) += 1;
+        }
+    }
+}
+
 async fn fresh_fragments_in_history<T: TableVersion>(
     history: &mut History<'_, T>,
     frag_reuse_index: &CompactFragReuseIndex,
@@ -2020,6 +2062,10 @@ async fn fresh_fragments_in_history<T: TableVersion>(
     // prevents it from being shown fresh.
     let (mut following, mut auxiliary_sources) =
         build_provenance(history, frag_reuse_index, &row_id_moves, segments).await?;
+    let mut version_refs: HashMap<u64, usize> = HashMap::new();
+    for version in following.values().flatten().flatten() {
+        *version_refs.entry(*version).or_insert(0) += 1;
+    }
 
     let mut fri_by_commit: BTreeMap<u64, Vec<&FragReuseVersion>> = BTreeMap::new();
     for version in &frag_reuse_index.details.versions {
@@ -2071,9 +2117,10 @@ async fn fresh_fragments_in_history<T: TableVersion>(
                     let mut stale = committed.is_none();
                     for old in &group.old_frags {
                         let old = old.id as u32;
-                        let (Some(recorded_versions), Some(before_commit)) =
-                            (following.remove(&old), &before_commit)
-                        else {
+                        let (Some(recorded_versions), Some(before_commit)) = (
+                            remove_followed(&mut following, &mut version_refs, old),
+                            &before_commit,
+                        ) else {
                             continue;
                         };
                         for recorded in recorded_versions {
@@ -2103,12 +2150,7 @@ async fn fresh_fragments_in_history<T: TableVersion>(
                         // remapped from older inputs. Neither contribution can vouch for
                         // the other's freshness, including when either is undated.
                         let recorded = committed.filter(|_| !stale);
-                        let recorded_versions = following
-                            .entry(new)
-                            .or_insert_with(|| Vec::with_capacity(1));
-                        if !recorded_versions.contains(&recorded) {
-                            recorded_versions.push(recorded);
-                        }
+                        record_followed(&mut following, &mut version_refs, new, recorded);
                     }
                 }
             }
@@ -2127,7 +2169,7 @@ async fn fresh_fragments_in_history<T: TableVersion>(
                 let mut stale = before_commit.is_none() || !after_retained;
                 for &old in &mv.old_frags {
                     let recorded_versions = if mv.retires_old_frags {
-                        following.remove(&old)
+                        remove_followed(&mut following, &mut version_refs, old)
                     } else {
                         following.get(&old).cloned()
                     };
@@ -2159,12 +2201,7 @@ async fn fresh_fragments_in_history<T: TableVersion>(
                 for &new in &mv.new_frags {
                     auxiliary_sources.remove(&new);
                     let recorded = (!stale).then_some(commit_version);
-                    let recorded_versions = following
-                        .entry(new)
-                        .or_insert_with(|| Vec::with_capacity(1));
-                    if !recorded_versions.contains(&recorded) {
-                        recorded_versions.push(recorded);
-                    }
+                    record_followed(&mut following, &mut version_refs, new, recorded);
                 }
             }
         }
@@ -2174,14 +2211,13 @@ async fn fresh_fragments_in_history<T: TableVersion>(
         history.snapshots.retain(|&version, _| {
             version >= commit_version
                 || pinned_snapshots.contains(&version)
-                || following
-                    .values()
-                    .any(|versions| versions.contains(&Some(version)))
+                || version_refs.contains_key(&version)
         });
     }
 
     let current = history.current();
-    let mut fresh = RoaringBitmap::new();
+    let mut candidates = RoaringBitmap::new();
+    let mut by_version: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for (fragment, recorded_versions) in following {
         // A fragment no longer in the manifest is dropped from coverage anyway,
         // and a surviving source pulled in only to validate an Update move must
@@ -2189,26 +2225,46 @@ async fn fresh_fragments_in_history<T: TableVersion>(
         if current.fragment(fragment).is_none() || auxiliary_sources.contains(&fragment) {
             continue;
         }
-        let mut differs = false;
-        for recorded in recorded_versions {
-            differs |= match recorded {
-                None => true,
-                Some(recorded) => match history.at(recorded).await? {
-                    None => true,
-                    Some(against) => {
-                        indexed_data_differs(&against, &current, fragment, &indexed, None).await?
-                    }
-                },
-            };
+        if recorded_versions.iter().any(Option::is_none) {
+            continue;
         }
-        if !differs {
-            fresh.insert(fragment);
+        candidates.insert(fragment);
+        for recorded in recorded_versions.into_iter().flatten() {
+            by_version.entry(recorded).or_default().push(fragment);
+        }
+    }
+
+    // Release replay snapshots not referenced by final validation before
+    // opening each surviving output version's snapshot one at a time.
+    history.snapshots.retain(|version, _| {
+        pinned_snapshots.contains(version) || by_version.contains_key(version)
+    });
+
+    for (recorded, fragments) in by_version {
+        let against = history.at(recorded).await?;
+        for fragment in fragments {
+            if !candidates.contains(fragment) {
+                continue;
+            }
+            let differs = match &against {
+                None => true,
+                Some(against) => {
+                    indexed_data_differs(against, &current, fragment, &indexed, None).await?
+                }
+            };
+            if differs {
+                candidates.remove(fragment);
+            }
+        }
+        drop(against);
+        if !pinned_snapshots.contains(&recorded) {
+            history.snapshots.remove(&recorded);
         }
     }
     history
         .snapshots
         .retain(|version, _| pinned_snapshots.contains(version));
-    Ok(fresh)
+    Ok(candidates)
 }
 
 /// Resolve the field ids a segment's staleness check must consider: the subtree of

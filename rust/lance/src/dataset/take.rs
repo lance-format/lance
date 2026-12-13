@@ -1855,7 +1855,7 @@ mod test {
             ..Default::default()
         };
         let batches = RecordBatchIterator::new([Ok(data.clone())], data.schema());
-        let dataset = Dataset::write(batches, "memory://", Some(write_params))
+        let mut dataset = Dataset::write(batches, "memory://", Some(write_params))
             .await
             .unwrap();
 
@@ -1885,8 +1885,22 @@ mod test {
             values
         );
 
-        let values2 = dataset.take_rows(&[10, 50, 100], projection).await.unwrap();
+        let values2 = dataset
+            .take_rows(&[10, 50, 100], projection.clone())
+            .await
+            .unwrap();
         assert_eq!(values, values2);
+
+        let empty = RecordBatch::new_empty(values.schema());
+        assert_eq!(dataset.take(&[], projection.clone()).await.unwrap(), empty);
+        assert_eq!(
+            dataset.take_rows(&[], projection.clone()).await.unwrap(),
+            empty
+        );
+        if enable_stable_row_ids {
+            dataset.delete("i = 10").await.unwrap();
+            assert_eq!(dataset.take_rows(&[10], projection).await.unwrap(), empty);
+        }
     }
 
     #[tokio::test]

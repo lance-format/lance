@@ -679,7 +679,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             if with_row_id and "_rowid" not in columns:
                 columns = {**columns, "_rowid": "_rowid"}
         elif with_row_id:
-            columns = list(columns or dataset.schema.names)
+            columns = list(dataset.schema.names if columns is None else columns)
             if "_rowid" not in columns:
                 columns.append("_rowid")
 
