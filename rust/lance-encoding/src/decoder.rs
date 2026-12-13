@@ -3026,6 +3026,12 @@ impl StructuralBatchDecodeStream {
                         to_take = lo;
                     }
                 }
+                Err(Error::NotSupported { .. }) if self.has_variable_width => {
+                    // Unknown-width variable chunk (e.g., raw multi-frame Zstd stream or
+                    // decoder without pre-decode byte bounds): fall back conservatively to
+                    // a single row so decode stays bounded before feedback arrives.
+                    to_take = 1;
+                }
                 Err(Error::NotSupported { .. }) => {}
                 Err(err) => return Err(err),
             }
@@ -5567,6 +5573,10 @@ mod tests {
         fn num_rows(&self) -> u64 {
             self.num_rows
         }
+
+        fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+            Ok(num_rows.saturating_mul(16))
+        }
     }
 
     #[derive(Debug)]
@@ -6717,6 +6727,126 @@ mod tests {
                 Some(&"injected decode panic")
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn test_structural_unknown_width_and_fullzip_list_bounded_admission() {
+        use arrow_array::Array as _;
+        // 1) A genuinely unknown-width variable page (`decoded_bytes` -> NotSupported)
+        // MUST fall back conservatively to 1 row instead of admitting 128 speculative rows.
+        #[derive(Debug)]
+        struct UnknownWidthPageDecoder(u64);
+
+        impl StructuralPageDecoder for UnknownWidthPageDecoder {
+            fn drain(&mut self, _num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
+                Ok(Box::new(StaticStructuralDecodeTask::Empty))
+            }
+
+            fn num_rows(&self) -> u64 {
+                self.0
+            }
+        }
+
+        let fields = Fields::from(vec![ArrowField::new("text", DataType::LargeUtf8, false)]);
+        let root = StructuralStructDecoder::new(fields, false, true, false).unwrap();
+        let (tx, rx) = unbounded_channel();
+        let page = LoadedPageShard {
+            decoder: Box::new(UnknownWidthPageDecoder(512)),
+            path: VecDeque::from([0]),
+        };
+        tx.send(Ok(DecoderMessage {
+            scheduled_so_far: 512,
+            decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(
+                async move { Ok(page) }.boxed(),
+            ))],
+        }))
+        .unwrap();
+        drop(tx);
+        let mut tasks =
+            StructuralBatchDecodeStream::new(rx, 8192, 512, root, false, Some(16 << 20))
+                .into_stream_with_probe(true);
+        let first = tasks.next().await.unwrap();
+        assert_eq!(
+            first.num_rows, 1,
+            "unknown-width variable page must admit 1 row conservatively, not 128"
+        );
+        drop(first);
+        let second = tasks.next().await.unwrap();
+        assert_eq!(
+            second.num_rows, 1,
+            "unknown-width variable page must stay bounded to 1 row without decoded_bytes"
+        );
+
+        // 2) FullZip `List<LargeBinary>` (wide repeated values, forced full-zip layout)
+        // MUST bound each decoded batch via `VariableFullZipDecoder::decoded_repeated_bytes`
+        // rather than materializing 128 wide rows in batch 1.
+        let num_rows = 128usize;
+        let val_len = 64 * 1024usize;
+        let mut list_builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::LargeBinaryBuilder::new());
+        for i in 0..num_rows {
+            let mut payload = vec![(i & 0xFF) as u8; val_len];
+            payload[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            list_builder.values().append_value(&payload);
+            list_builder.append(true);
+        }
+        let list_arr = Arc::new(list_builder.finish()) as ArrayRef;
+        let input = RecordBatch::try_from_iter([("blobs", list_arr)]).unwrap();
+        let encoded = encode_structural_batch(&input).await;
+        let mut stream = schedule_and_decode(
+            encoded.page_table,
+            RequestedRows::Ranges(std::iter::once(0..encoded.num_rows).collect()),
+            FilterExpression::no_filter(),
+            encoded.top_level_columns,
+            encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 8192,
+                io: Arc::new(BufferScheduler::new(encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig::default(),
+                batch_size_bytes: Some(256 * 1024),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut total_rows = 0usize;
+        let mut batch_count = 0usize;
+        while let Some(task) = stream.next().await {
+            assert!(
+                task.num_rows <= 4,
+                "FullZip List<LargeBinary> batch admitted {} rows (> 256 KiB budget for 64 KiB rows)",
+                task.num_rows
+            );
+            let batch = task.task.await.unwrap();
+            let lists = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::ListArray>()
+                .unwrap();
+            for r in 0..lists.len() {
+                let item = lists.value(r);
+                let bins = item
+                    .as_any()
+                    .downcast_ref::<arrow_array::LargeBinaryArray>()
+                    .unwrap();
+                assert_eq!(bins.len(), 1);
+                let v = bins.value(0);
+                assert_eq!(v.len(), val_len);
+                assert_eq!(
+                    u64::from_le_bytes(v[0..8].try_into().unwrap()),
+                    (total_rows + r) as u64
+                );
+            }
+            total_rows += batch.num_rows();
+            batch_count += 1;
+        }
+        assert_eq!(total_rows, num_rows);
+        assert!(
+            batch_count >= 32,
+            "expected >= 32 bounded batches, got {batch_count}"
+        );
     }
 
     #[rstest::rstest]

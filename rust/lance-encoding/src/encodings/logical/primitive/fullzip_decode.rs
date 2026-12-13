@@ -2430,6 +2430,60 @@ impl StructuralPageDecoder for VariableFullZipDecoder {
         })
     }
 
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        if bits_per_value.is_some() {
+            return Err(Error::not_supported(
+                "VariableFullZipDecoder only plans variable-width repeated values",
+            ));
+        }
+        if num_rows == 0 {
+            return Ok(crate::decoder::RepeatedSizeEstimate::default());
+        }
+        let bytes = self.decoded_bytes(num_rows)?;
+        let start = self.current_idx;
+        let end = start
+            .checked_add(usize::try_from(num_rows).map_err(|_| {
+                Error::corrupt_file_named(
+                    "variable_full_zip",
+                    "repeated byte planning row range overflowed usize",
+                )
+            })?)
+            .ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "variable_full_zip",
+                    "repeated byte planning row range overflowed usize",
+                )
+            })?;
+        let max_items = match &self.row_index {
+            VariableFullZipRowIndex::Flat => num_rows,
+            VariableFullZipRowIndex::Indexed {
+                repdef_starts,
+                visible_item_counts,
+                ..
+            } => {
+                if end >= repdef_starts.len() || end >= visible_item_counts.len() {
+                    return Err(Error::corrupt_file_named(
+                        "variable_full_zip",
+                        format!(
+                            "repeated byte planning requested rows {start}..{end}, but index has {} entries",
+                            repdef_starts.len()
+                        ),
+                    ));
+                }
+                let repdef_len =
+                    u64::try_from(repdef_starts[end].saturating_sub(repdef_starts[start]))
+                        .unwrap_or(u64::MAX);
+                let visible = visible_item_counts[end].saturating_sub(visible_item_counts[start]);
+                repdef_len.max(visible).max(num_rows)
+            }
+        };
+        Ok(crate::decoder::RepeatedSizeEstimate { bytes, max_items })
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let start = self.current_idx;
         let end = start + num_rows as usize;
