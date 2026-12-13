@@ -313,3 +313,47 @@ async fn version_only_cleanup_does_not_read_branch_source_manifests() {
         .unwrap_err();
     assert_contains!(error.to_string(), "branch source manifest read");
 }
+
+#[tokio::test]
+async fn cascading_version_only_cleanup_still_reads_branch_source() {
+    MockClock::set_system_time(std::time::Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let mut parent = fixture.open().await.unwrap();
+    let source_manifest = parent.table_state.manifest_location.path.clone();
+    fixture
+        .create_branch_and_load(&mut parent, "child", (None, None))
+        .await
+        .unwrap();
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+    fixture.overwrite_some_data().await.unwrap();
+
+    let dataset = fixture.open().await.unwrap();
+    let cascade = CleanupPolicy {
+        before_version: Some(2),
+        clean_referenced_branches: true,
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+    let task = CleanupTask::new(&dataset.cleanup(cascade), CleanupAction::Execute).unwrap();
+    let referenced_branches = task.find_referenced_branches().await.unwrap();
+
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "fail_branch_source",
+        Arc::new(move |operation, path| {
+            if operation == "get_opts" && path == &source_manifest {
+                return Err(Error::internal("branch source manifest read"));
+            }
+            Ok(())
+        }),
+    );
+
+    // A cascade deletes descendant history before the main sweep reads this
+    // manifest, so a version-only policy keeps the read and the error aborts
+    // cleanup before anything is removed.
+    let error = task
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "branch source manifest read");
+}
