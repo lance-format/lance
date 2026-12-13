@@ -450,3 +450,145 @@ async fn dont_cleanup_recent_unverified_files() {
         );
     }
 }
+
+#[tokio::test]
+async fn slow_auto_cleanup_does_not_block_the_triggering_write() {
+    // The commit path gives automatic cleanup a short budget (see
+    // `AUTO_CLEANUP_INLINE_BUDGET` in `io::commit::hooks`) before letting it
+    // keep running in the background instead of blocking the write that
+    // triggered it. Without that budget, a write against a slow or throttled
+    // object store could hang for as long as cleanup takes to finish listing
+    // old versions, even when nothing ends up removed -- exactly what a long
+    // manifest history on a slow or throttled S3-compatible store costs.
+    //
+    // A plain write's own commit also lists the store a few times (resolving
+    // the next version, etc.), so the fix is verified by comparing against an
+    // identical write with `skip_auto_cleanup: true` rather than against the
+    // injected latency directly: that isolates cleanup's own contribution
+    // from the write's unrelated, pre-existing listing cost.
+    //
+    // `wait_list_per_call` is used instead of delete latency because a
+    // `delete_stream` call is also on the ordinary (non-cleanup) write path:
+    // every fragment promotes a staged file by deleting it, so throttling
+    // deletes would also slow down the write that has nothing to do with
+    // cleanup and defeat the comparison.
+    let list_latency = Duration::from_millis(300);
+    let store_params_for = || ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(ThrottledStoreWrapper {
+            config: ThrottleConfig {
+                wait_list_per_call: list_latency,
+                ..Default::default()
+            },
+        })),
+        ..Default::default()
+    };
+
+    // interval=1 triggers cleanup on every commit; older_than=0 makes any
+    // version older than the commit that triggered cleanup immediately
+    // eligible. The hook runs with the pre-commit snapshot as its read
+    // version, so cleanup only ever removes versions strictly older than
+    // that: version 1 becomes eligible once version 3 commits, not version 2.
+    //
+    // Two identical datasets are built so the two version-3 writes below --
+    // one with cleanup enabled, one with it skipped -- see the same history
+    // and the same injected latency, and differ only in that flag.
+    async fn write_through_version_2(store_params: ObjectStoreParams) -> String {
+        let uri = format!("shared-memory://{}/my_db", Uuid::new_v4());
+        Dataset::write(
+            some_batch(),
+            &uri,
+            Some(WriteParams {
+                store_params: Some(store_params.clone()),
+                commit_handler: Some(Arc::new(RenameCommitHandler)),
+                mode: WriteMode::Create,
+                auto_cleanup: Some(AutoCleanupParams {
+                    interval: 1,
+                    older_than: TimeDelta::zero(),
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        MockClock::set_system_time(TimeDelta::try_seconds(1).unwrap().to_std().unwrap());
+        Dataset::write(
+            some_batch(),
+            &uri,
+            Some(WriteParams {
+                store_params: Some(store_params),
+                commit_handler: Some(Arc::new(RenameCommitHandler)),
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        uri
+    }
+
+    MockClock::set_system_time(std::time::Duration::from_secs(0));
+    let uri = write_through_version_2(store_params_for()).await;
+    MockClock::set_system_time(std::time::Duration::from_secs(0));
+    let baseline_uri = write_through_version_2(store_params_for()).await;
+
+    MockClock::set_system_time(TimeDelta::try_seconds(2).unwrap().to_std().unwrap());
+    let baseline_store_params = store_params_for();
+    let start = std::time::Instant::now();
+    Dataset::write(
+        some_batch(),
+        &baseline_uri,
+        Some(WriteParams {
+            store_params: Some(baseline_store_params.clone()),
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            mode: WriteMode::Overwrite,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let baseline_elapsed = start.elapsed();
+
+    let store_params = store_params_for();
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let count_manifests = async || {
+        let (os, path) = ObjectStore::from_uri_and_params(registry.clone(), &uri, &store_params)
+            .await
+            .unwrap();
+        os.read_dir_all(&path, None)
+            .try_filter(|meta| future::ready(meta.location.extension() == Some("manifest")))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count_manifests().await, 2);
+
+    let start = std::time::Instant::now();
+    Dataset::write(
+        some_batch(),
+        &uri,
+        Some(WriteParams {
+            store_params: Some(store_params.clone()),
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let elapsed = start.elapsed();
+    let budget_margin = AUTO_CLEANUP_INLINE_BUDGET + Duration::from_millis(100);
+    assert!(
+        elapsed < baseline_elapsed + budget_margin,
+        "write with cleanup enabled took {elapsed:?}, versus a {baseline_elapsed:?} baseline \
+         with cleanup skipped -- more than the {budget_margin:?} budget-plus-slack cleanup is \
+         allowed to add; it appears to have blocked the triggering write instead of \
+         backgrounding once it ran long"
+    );
+
+    // Cleanup kept running in the background; give it time to finish and
+    // confirm it actually removed version 1.
+    tokio::time::sleep(list_latency * 4).await;
+    assert_eq!(count_manifests().await, 2, "version 1 was not cleaned up");
+}

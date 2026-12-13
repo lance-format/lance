@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -27,6 +28,22 @@ use crate::index::vector::details::{infer_missing_vector_details, needs_vector_d
 use crate::index::vector::ivf::validate_committed_vector_segments;
 use crate::utils::temporal::timestamp_to_nanos;
 use crate::{Dataset, session::Session};
+
+/// Caps how long [`LanceCommitHook::after_commit`] blocks the triggering
+/// write on automatic cleanup. A fast cleanup pass (the common case) still
+/// finishes and logs inline within this budget. A slow one -- e.g. listing a
+/// long manifest history on a throttled or high-latency object store -- is
+/// left running in the background instead of holding the caller's `add`/
+/// `delete` call for as long as the cleanup takes.
+///
+/// Shortened under `#[cfg(test)]` so tests can exercise the background path
+/// with an injected delay of tens of milliseconds instead of real seconds.
+#[cfg(not(test))]
+#[allow(clippy::redundant_pub_crate)] // re-exported crate-wide in `io::commit` for tests
+pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_secs(5);
+#[cfg(test)]
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_millis(200);
 
 pub struct LanceCommitHook {
     session: Arc<Session>,
@@ -219,10 +236,22 @@ impl CommitLifecycleHook for LanceCommitHook {
     }
 
     async fn after_commit(&self, table: &Table, manifest: &Manifest) {
-        match auto_cleanup_hook(&self.dataset(table), manifest).await {
-            Ok(Some(stats)) => log::info!("Auto cleanup triggered: {:?}", stats),
-            Err(e) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
-            _ => {}
+        let dataset = self.dataset(table);
+        let manifest = manifest.clone();
+        let cleanup = tokio::spawn(async move { auto_cleanup_hook(&dataset, &manifest).await });
+        match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, cleanup).await {
+            Ok(Ok(Ok(Some(stats)))) => log::info!("Auto cleanup triggered: {:?}", stats),
+            Ok(Ok(Ok(None))) => {}
+            Ok(Ok(Err(e))) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
+            Ok(Err(join_err)) => log::warn!(
+                "Auto cleanup task panicked after a successful commit: {}",
+                join_err
+            ),
+            Err(_) => log::warn!(
+                "Auto cleanup did not finish within {:?} of a successful commit; \
+                 it is continuing in the background instead of blocking the write",
+                AUTO_CLEANUP_INLINE_BUDGET
+            ),
         }
     }
 
