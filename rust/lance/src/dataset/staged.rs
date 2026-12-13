@@ -162,7 +162,7 @@ struct StagedState {
     requires_original_version: bool,
 }
 
-pub(crate) struct StagedIndices {
+pub struct StagedIndices {
     pub(crate) metadata: Arc<Vec<IndexMetadata>>,
     // Appends preserve existing fragments. Verify their index claims against
     // the committed history, never against the synthetic STAGED_VERSION.
