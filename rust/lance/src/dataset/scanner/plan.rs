@@ -50,6 +50,7 @@ use lance_datafusion::exec::{
     LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
 };
 use lance_datafusion::projection::inlinable_derived_columns;
+use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::expression::create_filter_plan;
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity, SCORE_COL,
@@ -529,8 +530,11 @@ impl Scanner {
         let refine = filter_projection(filter_plan.refine_expr.as_ref())?;
 
         let mut late_ids = HashSet::new();
-        for field in self.dataset.schema().fields.iter() {
-            self.collect_late_field_ids(field, false, &mut late_ids);
+        // Deleted rows have null identities and cannot be fetched by a later take.
+        if !self.include_deleted_rows {
+            for field in self.dataset.schema().fields.iter() {
+                self.collect_late_field_ids(field, false, &mut late_ids);
+            }
         }
 
         let filter_projection = requested_filter.union_projection(&refine);
@@ -1219,9 +1223,17 @@ impl Scanner {
             .map(|query| self.fts_document_granularity(&query.query))
             .transpose()?;
 
-        // Scalar indexes may omit rows that were already deleted when they were built.
+        // V2 can scan deleted rows that may be missing from a scalar index. Keep the
+        // legacy indexed-scan error because its filter pushdown skips deleted rows.
+        let scan_deleted_storage_rows = self.include_deleted_rows
+            && self
+                .dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                != ConcreteFileVersion::V1;
         let use_scalar_index = self.use_scalar_index
-            && !self.include_deleted_rows
+            && !scan_deleted_storage_rows
             && (self.prefilter || self.nearest.is_none());
         let mut filter_plan = self
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
