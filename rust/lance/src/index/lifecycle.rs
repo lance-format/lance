@@ -653,19 +653,26 @@ impl Dataset {
         Ok(catchup_of(&speculative)? != catchup_of(indices)?)
     }
 
-    /// Maintenance across all indices needs verified FTS coverage as well as
-    /// the tagged reader's visibility and format-marker decisions.
-    pub(crate) async fn derived_index_listing(&self) -> Result<DerivedIndexListing> {
+    /// Pruning compares coverage across the table. Remapping publishes only
+    /// one segment, so verify only its logical index (including all siblings).
+    pub(crate) async fn derived_index_listing(
+        &self,
+        name: Option<&str>,
+    ) -> Result<DerivedIndexListing> {
         let indices = load_all_indices(self).await?;
         let mut listing = self.derive_index_listing(indices).await?;
-        if self.manifest.uses_stable_row_ids()
-            && listing
-                .indices
-                .iter()
-                .any(plain_fts_coverage_requires_verification)
-        {
-            self.verify_fts_coverage(Arc::make_mut(&mut listing.indices).as_mut_slice())
-                .await?;
+        let needs_proof = |segment: &IndexMetadata| {
+            name.is_none_or(|name| segment.name == name)
+                && plain_fts_coverage_requires_verification(segment)
+        };
+        if self.manifest.uses_stable_row_ids() && listing.indices.iter().any(needs_proof) {
+            for segment in Arc::make_mut(&mut listing.indices)
+                .iter_mut()
+                .filter(|s| needs_proof(s))
+            {
+                self.verify_fts_coverage(std::slice::from_mut(segment))
+                    .await?;
+            }
         }
         Ok(listing)
     }

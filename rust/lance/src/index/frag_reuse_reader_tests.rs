@@ -8,6 +8,7 @@ use super::tests::{
 use super::*;
 use crate::dataset::WriteParams;
 use crate::index::create::CreateIndexBuilder;
+use crate::index::frag_reuse::{FriQueryPlanKey, resolve_query_segment_coverages};
 use crate::index::frag_reuse_remapping::vector_supports_batch_remapping;
 use crate::index::vector::dedup::{DuplicatePairsOptions, find_duplicate_pairs_with_options};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
@@ -2162,8 +2163,6 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
 
 #[tokio::test]
 async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() {
-    use crate::index::frag_reuse::resolve_query_segment_coverages;
-
     let dir = lance_core::utils::tempfile::TempStrDir::default();
     let mut root = lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
@@ -2238,10 +2237,104 @@ async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() 
 }
 
 #[tokio::test]
+async fn tagged_fts_withdrawals_keep_both_query_plans_warm() {
+    let batch = arrow_array::record_batch!(
+        ("i", Int32, [0, 1, 2, 3]),
+        ("text", Utf8, ["old", "old", "new", "new"])
+    )
+    .unwrap();
+    let rows = |start| RecordBatchIterator::new([Ok(batch.slice(start, 2))], batch.schema());
+    let mut dataset = Dataset::write(
+        rows(0),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &lance_index::scalar::InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.append(rows(2), None).await.unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Only the BTree publication covers F1. Give FTS the same claim and
+    // carry it through a tagged rewrite whose output lacks row lineage.
+    let mut stored = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    let text = stored
+        .iter_mut()
+        .find(|idx| idx.name == "text_idx")
+        .unwrap();
+    assert!(text.fragment_bitmap.as_mut().unwrap().insert(1));
+    persist_fixture(&mut dataset, stored).await;
+    let (transition, mut dest) = compact_fragment(&dataset, 1, 10).await;
+    dest.row_id_meta = dataset.fragments()[1].row_id_meta.clone();
+    dest.last_updated_at_version_meta = None;
+    let live = vec![dataset.fragments()[0].clone(), dest];
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    let fri = install(&mut dataset, content, live, false).await;
+    let listing = dataset.load_indices().await.unwrap();
+    let claimed = listing.iter().find(|idx| idx.name == "text_idx").unwrap();
+    assert_eq!(
+        claimed.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 10]))
+    );
+    let cache = dataset
+        .index_cache
+        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
+    let mut plans = HashMap::new();
+    for _ in 0..2 {
+        for (name, expected) in [
+            ("i_idx", RoaringBitmap::from_iter([0, 10])),
+            ("text_idx", RoaringBitmap::from_iter([0])),
+        ] {
+            let segment = dataset.load_index_by_name(name).await.unwrap().unwrap();
+            assert_eq!(segment.fragment_bitmap.as_ref(), Some(&expected));
+            let resolved = resolve_query_segment_coverages(&dataset, &[&segment])
+                .await
+                .unwrap();
+            assert_eq!(resolved, [expected]);
+            let key = FriQueryPlanKey {
+                fri_uuid: &fri.uuid,
+                withdrawn_segment: (name == "text_idx").then_some(segment.uuid),
+            };
+            let plan = cache.get_with_key(&key).await.unwrap();
+            let first_plan = plans.entry(name).or_insert_with(|| plan.clone());
+            assert!(Arc::ptr_eq(first_plan, &plan), "rebuilt the {name} plan");
+        }
+    }
+}
+
+#[tokio::test]
 async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     use crate::index::frag_reuse::{
-        FriQueryPlanKey, OpenPurpose, ResolvedRemapping, open_row_id_remapping,
-        open_row_id_remapping_with_plan, resolve_query_segment_coverages,
+        OpenPurpose, ResolvedRemapping, open_row_id_remapping, open_row_id_remapping_with_plan,
     };
 
     let mut dataset = fixture().await;
@@ -2293,6 +2386,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
         .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
+        withdrawn_segment: None,
     };
     assert!(
         plan_cache.get_with_key(&key).await.is_none(),
@@ -2436,7 +2530,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
 #[tokio::test]
 async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
     use crate::index::frag_reuse::{
-        FriQueryPlanKey, SegmentRemappingPlan, open_row_id_remapping, plan_staged_segments,
+        SegmentRemappingPlan, open_row_id_remapping, plan_staged_segments,
     };
 
     let mut dataset = fixture().await;
@@ -2524,6 +2618,7 @@ async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
         .with_key_prefix(dataset.table_state.manifest_location.path.as_ref())
         .get_with_key(&FriQueryPlanKey {
             fri_uuid: &fri.uuid,
+            withdrawn_segment: None,
         })
         .await
         .unwrap();

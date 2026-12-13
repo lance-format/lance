@@ -311,13 +311,17 @@ impl DeepSizeOf for FriQueryPlan {
 #[derive(Clone)]
 pub(crate) struct FriQueryPlanKey<'a> {
     pub(crate) fri_uuid: &'a Uuid,
+    pub(crate) withdrawn_segment: Option<Uuid>,
 }
 
 impl CacheKey for FriQueryPlanKey<'_> {
     type ValueType = FriQueryPlan;
 
     fn key(&self) -> std::borrow::Cow<'_, str> {
-        self.fri_uuid.to_string().into()
+        match self.withdrawn_segment {
+            Some(segment) => format!("{}/{}", self.fri_uuid, segment).into(),
+            None => self.fri_uuid.to_string().into(),
+        }
     }
 
     fn type_name() -> &'static str {
@@ -325,11 +329,17 @@ impl CacheKey for FriQueryPlanKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.index.fri-query-plan", 1)
+        CacheKeySchema::new("lance.index.fri-query-plan", 2)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_fixed_bytes(self.fri_uuid.as_bytes());
+        if let Some(segment) = self.withdrawn_segment {
+            builder.write_some();
+            builder.write_fixed_bytes(segment.as_bytes());
+        } else {
+            builder.write_none();
+        }
     }
 }
 
@@ -367,8 +377,12 @@ async fn fri_query_plan(
         .table_state
         .index_listing_cache(&dataset.manifest, &dataset.index_cache)
         .map(|cache| cache.with_key_prefix(dataset.table_state.manifest_location.path.as_ref()));
+    // Keep ordinary opens warm alongside each affected logical index. A
+    // representative UUID bounds the number of variants by the segment count
+    // even for mixed selections. The full comparison below rejects collisions.
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
+        withdrawn_segment: fts_withdrawals.keys().min().copied(),
     };
     if let Some(cache) = &cache
         && let Some(cached) = cache.get_with_key(&key).await
