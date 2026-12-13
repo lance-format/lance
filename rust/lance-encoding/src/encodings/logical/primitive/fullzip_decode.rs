@@ -38,8 +38,9 @@ use crate::utils::bytepack::ByteUnpacker;
 
 use super::structure::{StructuralMetadataIo, StructuralProjection};
 use super::{
-    CachedPageData, NoCachedPageData, PageInitialization, PageInitializationBuffers, PageLoadTask,
-    StructuralPageScheduler,
+    CachedPageData, LARGE_PAGE_LOAD_BYTES, NoCachedPageData, PageInitialization,
+    PageInitializationBuffers, PageLoadTask, StructuralPageScheduler,
+    cached_cgroup_memory_limit_bytes, simple_page_load_policy,
 };
 
 mod structure;
@@ -70,45 +71,6 @@ impl ZippedCachePolicy {
 
     pub(super) fn caches_value_tiles(self) -> bool {
         matches!(self, Self::IndexAndValueTiles)
-    }
-}
-
-/// Bytes of a page loaded per task when the page is larger.
-const LARGE_PAGE_LOAD_BYTES: u64 = 32 * 1024 * 1024;
-/// Minimum simple full-zip shard size under tight process cgroup limits.
-const MIN_SIMPLE_PAGE_LOAD_BYTES: u64 = 1024 * 1024;
-const CGROUP_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-
-fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
-    type CachedCgroupLimit = Option<(std::time::Instant, Option<u64>)>;
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<CachedCgroupLimit>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
-    let mut guard = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = std::time::Instant::now();
-    if let Some((sampled_at, limit)) = *guard
-        && now.duration_since(sampled_at) < CGROUP_SAMPLE_INTERVAL
-    {
-        return limit;
-    }
-    let limit = lance_core::memory::cgroup_memory_limit_bytes();
-    *guard = Some((now, limit));
-    limit
-}
-
-/// Returns `(load_bytes, split_threshold_bytes)` for simple fixed-width full-zip pages.
-///
-/// Under cgroup limits below 2 GiB, shards stay well below `DEFAULT_MAX_IOP_SIZE`
-/// (16 MiB) so `FileScheduler` does not split and coalesce whole pages. Larger
-/// workers keep single-task reads up to 64 MiB and shard larger pages at 32 MiB.
-fn simple_page_load_policy(memory_limit: Option<u64>) -> (u64, u64) {
-    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
-        Some(limit) => {
-            let load_bytes = (limit / 64).clamp(MIN_SIMPLE_PAGE_LOAD_BYTES, LARGE_PAGE_LOAD_BYTES);
-            (load_bytes, load_bytes)
-        }
-        None => (LARGE_PAGE_LOAD_BYTES, 2 * LARGE_PAGE_LOAD_BYTES),
     }
 }
 
@@ -3594,7 +3556,8 @@ pub(super) mod tests {
 
     #[test]
     fn test_simple_page_load_policy() {
-        use super::{LARGE_PAGE_LOAD_BYTES, MIN_SIMPLE_PAGE_LOAD_BYTES, simple_page_load_policy};
+        use super::super::MIN_SIMPLE_PAGE_LOAD_BYTES;
+        use super::{LARGE_PAGE_LOAD_BYTES, simple_page_load_policy};
 
         assert_eq!(
             simple_page_load_policy(Some(256 * 1024 * 1024)),
