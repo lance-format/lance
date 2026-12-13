@@ -92,6 +92,7 @@ impl Scanner {
             pagination: None,
             ordering: None,
             use_sort_key_views: true,
+            sort_input_batch_bytes: None,
             nearest: None,
             nearest_refine: None,
             probe_params: ProbeParams::default(),
@@ -1509,6 +1510,11 @@ impl Scanner {
         // pool. Keep the original plan so the external sorter can spill.
         self.use_sort_key_views = false;
         Ok(self)
+    }
+
+    pub(crate) fn sort_input_batch_bytes(&mut self, max_bytes: usize) -> &mut Self {
+        self.sort_input_batch_bytes = Some(max_bytes);
+        self
     }
 
     /// Set whether to use the index if available

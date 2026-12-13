@@ -4905,6 +4905,7 @@ version = "16.0.0-beta.15"
 dependencies = [
  "arrow",
  "arrow-array",
+ "arrow-ord",
  "arrow-schema",
  "arrow-select",
  "async-trait",

@@ -352,11 +352,39 @@ impl UploadState {
     }
 }
 
+fn effective_upload_parallelism(
+    configured: usize,
+    explicit_env: bool,
+    memory_limit: Option<u64>,
+    part_bytes: usize,
+) -> usize {
+    if explicit_env || configured == 0 {
+        return configured;
+    }
+    let Some(limit) = lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) else {
+        return configured;
+    };
+    // Under constrained Linux cgroups (< 2 GiB), keep a single writer's
+    // staging + in-flight multipart buffers within ~1/16 of the container
+    // limit (2 in-flight parts = 15 MiB total at 256 MiB with 5 MiB parts,
+    // down from 10 in-flight = 55 MiB). >= 2 GiB pods and uncapped hosts
+    // keep full upload parallelism.
+    let total_parts = (limit / 16) / (part_bytes.max(1) as u64);
+    let in_flight = total_parts.saturating_sub(1).max(1) as usize;
+    configured.min(in_flight)
+}
+
 impl ObjectWriter {
     /// Creates a writer, rejecting `LANCE_UPLOAD_CONCURRENCY=0` before allocating
     /// an upload buffer or issuing any requests.
     pub async fn new(object_store: &LanceObjectStore, path: &Path) -> Result<Self> {
-        Self::with_upload_parallelism(object_store, path, max_upload_parallelism())
+        let parallelism = effective_upload_parallelism(
+            max_upload_parallelism(),
+            std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
+            lance_core::memory::cgroup_memory_limit_bytes(),
+            initial_upload_size(),
+        );
+        Self::with_upload_parallelism(object_store, path, parallelism)
     }
 
     fn with_upload_parallelism(
@@ -2249,5 +2277,43 @@ mod tests {
         let on_disk = std::fs::read(&file_path).unwrap();
         assert_eq!(on_disk.len(), expected.len());
         assert_eq!(on_disk, expected);
+    }
+
+    #[test]
+    fn test_effective_upload_parallelism_respects_cgroup_and_env_override() {
+        let mib = 1024 * 1024;
+        let part = 5 * mib as usize;
+        // Constrained cgroups (< 2 GiB) bound in-flight multipart upload buffers.
+        assert_eq!(
+            effective_upload_parallelism(10, false, Some(256 * mib), part),
+            2
+        );
+        assert_eq!(
+            effective_upload_parallelism(10, false, Some(512 * mib), part),
+            5
+        );
+        assert_eq!(
+            effective_upload_parallelism(10, false, Some(64 * mib), part),
+            1
+        );
+        // >= 2 GiB production pods and uncapped hosts keep full parallelism.
+        assert_eq!(
+            effective_upload_parallelism(10, false, Some(2048 * mib), part),
+            10
+        );
+        assert_eq!(
+            effective_upload_parallelism(10, false, Some(4096 * mib), part),
+            10
+        );
+        assert_eq!(effective_upload_parallelism(10, false, None, part), 10);
+        // Explicit LANCE_UPLOAD_CONCURRENCY override and zero-validation stay untouched.
+        assert_eq!(
+            effective_upload_parallelism(10, true, Some(256 * mib), part),
+            10
+        );
+        assert_eq!(
+            effective_upload_parallelism(0, false, Some(256 * mib), part),
+            0
+        );
     }
 }
