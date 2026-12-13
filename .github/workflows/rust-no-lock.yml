@@ -64,8 +64,8 @@ jobs:
           tool: protoc
       - name: Build all
         env:
-          # Leave memory headroom for concurrent rustc and linker processes.
-          CARGO_BUILD_JOBS: "2"
+          # Serialize Cargo jobs to leave memory headroom for compilation and linking.
+          CARGO_BUILD_JOBS: "1"
         run: |
           printf 'Checkout: %s (tree %s)\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
           printf 'Runner logical CPUs: %s\n' "$(nproc)"
