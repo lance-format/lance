@@ -15,7 +15,7 @@ use lance_core::cache::LanceCache;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_table::format::{
-    Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+    Fragment, InlineRowIds, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowDatasetVersionSequence,
     RowIdMeta,
 };
@@ -23,7 +23,7 @@ use lance_table::rowids::version::{LoadedRowLineage, SpilledRowLineage};
 use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex, RowIdSequence, read_row_ids};
 
 use crate::Table;
-use crate::caches::{RowIdIndexKey, RowIdSequenceKey, RowVersionSequenceKey};
+use crate::caches::{DSMetadataCache, RowIdIndexKey, RowIdSequenceKey, RowVersionSequenceKey};
 use crate::io::deletion::read_table_deletion_file;
 
 #[doc(hidden)]
@@ -54,15 +54,34 @@ pub async fn load_row_id_sequence(
     let Some(row_id_meta) = &fragment.row_id_meta else {
         return Err(Error::internal("Missing row id meta"));
     };
+    let lineage_file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
+    if let RowIdMeta::Inline(ids) = row_id_meta {
+        return load_inline_row_ids(&table.state.metadata_cache, fragment.id, ids).await;
+    }
     let key = RowIdSequenceKey {
         fragment_id: fragment.id,
         row_id_meta,
-        lineage_file: fragment.row_lineage_file(ROW_ID_FIELD_ID)?,
+        lineage_file,
     };
     table
         .state
         .metadata_cache
         .get_or_insert_with_key(key, || read_row_id_sequence(table, fragment))
+        .await
+}
+
+pub(crate) async fn load_inline_row_ids(
+    cache: &DSMetadataCache,
+    fragment_id: u64,
+    ids: &InlineRowIds,
+) -> Result<Arc<RowIdSequence>> {
+    let key = RowIdSequenceKey {
+        fragment_id,
+        row_id_meta: &RowIdMeta::Inline(ids.clone()),
+        lineage_file: None,
+    };
+    cache
+        .get_or_insert_with_key(key, || async { read_row_ids(ids) })
         .await
 }
 
@@ -158,10 +177,9 @@ pub async fn load_row_version_sequence(
 /// Read ahead every lineage sequence of `fragments` that lives outside the
 /// manifest, for a commit that will need to consult them.
 ///
-/// Building a manifest is synchronous and cannot read a data file, so the
-/// commit path calls this first, over the whole manifest, and hands the result
-/// over in `ManifestBuildConfig::spilled_row_lineage`. Only spilled sequences
-/// are loaded; when none is, this returns an empty map without IO.
+/// Building a manifest is synchronous and cannot read a data file. Callers
+/// hand the result over in `ManifestBuildConfig::spilled_row_lineage`.
+/// Only spilled sequences are loaded.
 #[doc(hidden)]
 pub async fn load_spilled_row_lineage<'a>(
     table: &Table,

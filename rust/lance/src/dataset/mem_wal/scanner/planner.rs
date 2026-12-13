@@ -16,6 +16,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_datafusion::planner::Planner;
+use tokio::sync::watch;
 use tracing::instrument;
 
 use crate::dataset::mem_wal::TOMBSTONE;
@@ -90,7 +91,7 @@ pub(super) fn sort_top_k(
 /// Combine the user filter (if any) with `NOT _tombstone` so tombstone rows are
 /// dropped from a WAL-arm scan. Used only for sources whose schema carries the
 /// column (active / SSTables written since deletes existed).
-fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
+pub(super) fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
     let live = !col(TOMBSTONE);
     match filter {
         Some(expr) => expr.clone().and(live),
@@ -121,6 +122,7 @@ pub struct LsmScanPlanner {
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
     is_prefix_count: bool,
+    count_caller: Option<watch::Receiver<()>>,
     nested_btree: Option<NestedBTree>,
 }
 
@@ -149,6 +151,7 @@ impl LsmScanPlanner {
             warmer: None,
             memtable_filter_indexes: false,
             is_prefix_count: false,
+            count_caller: None,
             nested_btree: None,
         }
     }
@@ -167,6 +170,11 @@ impl LsmScanPlanner {
     pub(super) fn with_prefix_count(mut self, is_prefix_count: bool) -> Self {
         self.is_prefix_count = is_prefix_count;
         self
+    }
+
+    pub(super) fn with_count_caller(mut self, caller: watch::Receiver<()>) -> Self {
+        self.count_caller = Some(caller);
+        self.with_prefix_count(true)
     }
 
     /// Set the session used to open SSTables.
@@ -476,8 +484,19 @@ impl LsmScanPlanner {
         Ok(Arc::new(Schema::new(fields)))
     }
 
+    pub(super) fn memtable_generation(
+        &self,
+        schema: &Schema,
+        columns: Vec<String>,
+    ) -> Option<GenerationRead> {
+        // Only memtables created before a schema change need reconciliation.
+        (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
+            GenerationRead::for_memtable(schema, &self.identity_schema, &self.pk_columns, columns)
+        })
+    }
+
     /// Build scan plan for a single data source.
-    async fn build_source_scan(
+    pub(super) async fn build_source_scan(
         &self,
         source: &LsmDataSource,
         projection: Option<&[String]>,
@@ -660,17 +679,7 @@ impl LsmScanPlanner {
                 let cols =
                     build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
 
-                // `Some` only for a memtable created before a schema change;
-                // it resolves like a flushed generation.
-                let mut generation =
-                    (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
-                        GenerationRead::for_memtable(
-                            schema,
-                            &self.identity_schema,
-                            &self.pk_columns,
-                            cols.clone(),
-                        )
-                    });
+                let mut generation = self.memtable_generation(schema, cols.clone());
                 let (stored_filter, above) = match &mut generation {
                     Some(generation) => generation.split_filter(filter),
                     None => (filter.cloned(), None),
@@ -712,7 +721,10 @@ impl LsmScanPlanner {
                     None
                 };
                 let deduped = if self.is_prefix_count {
-                    Box::pin(scanner.create_count_dedup_plan(&pk_columns)).await?
+                    Box::pin(
+                        scanner.create_count_dedup_plan(&pk_columns, self.count_caller.as_ref()),
+                    )
+                    .await?
                 } else {
                     Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref())).await?
                 };

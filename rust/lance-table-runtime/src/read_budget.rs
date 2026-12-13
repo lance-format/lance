@@ -443,7 +443,7 @@ impl DecodedRatio {
 /// Moves the ratio in `cell` toward `observed`: at once when it is larger,
 /// since under-reserving can overrun the limit, and slowly when smaller.
 fn rise_at_once_fall_slowly(cell: &AtomicU64, observed: f64) {
-    let _ = cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+    let _ = cell.try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
         let current = f64::from_bits(bits);
         let next = if current.is_nan() || observed >= current {
             observed
@@ -823,8 +823,9 @@ impl UnitReservation {
         if batch.num_rows() == 0 || self.estimate.bytes == 0 {
             return;
         }
+        let (row_bytes, dict_bytes) = crate::blob::split_and_dictionary_memory_size(batch);
         let decoded =
-            batch.get_array_memory_size() as f64 * self.rows as f64 / batch.num_rows() as f64;
+            row_bytes as f64 * self.rows as f64 / batch.num_rows() as f64 + dict_bytes as f64;
         let mut loaded = self.loaded.lock().unwrap();
         let first = !std::mem::replace(&mut loaded.measured, true);
         if first {
@@ -847,7 +848,7 @@ impl UnitReservation {
                 self.estimate.unknown_bytes
             };
             let unknown = (decoded - self.estimate.known_decoded_bytes() as f64).max(0.0);
-            let per_row = batch.get_array_memory_size() as f64 / batch.num_rows() as f64;
+            let per_row = row_bytes as f64 / batch.num_rows() as f64;
             self.scan
                 .decoded
                 .learn(unknown / unknown_read as f64, per_row);

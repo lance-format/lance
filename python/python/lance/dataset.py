@@ -1692,6 +1692,14 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.update_metadata(values, replace=replace)
 
+    def start_tracking_index_minor_versions(self) -> None:
+        """Record the minor version of the layout each new index segment is
+        written in, so ``optimize.optimize_indices(max_rows_to_upgrade=...)``
+        can rebuild segments that are behind. This refuses writers that do not
+        record minor versions, and cannot be undone.
+        """
+        self._ds.start_tracking_index_minor_versions()
+
     def update_config(
         self, values: Dict[str, Optional[str]], *, replace: bool = False
     ) -> Dict[str, str]:
@@ -3436,6 +3444,14 @@ class LanceDataset(pa.dataset.Dataset):
         Once this cleanup task has run you will not be able to checkout or restore
         these older versions.
 
+        Open a table with managed versioning through its namespace to protect
+        both storage tags and catalog tags. Cleanup stops before deleting files
+        if the catalog cannot list all tags or confirm the storage location.
+        For manual and automatic cleanup, have the namespace return the same
+        storage options (including custom endpoints) in `describe_table`, then
+        reopen the table. Vended credentials can rotate.
+        Opening a storage URI directly gives cleanup access only to storage tags.
+
         Parameters
         ----------
 
@@ -3566,6 +3582,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         The newest version, tags on the current branch, and versions a branch is rooted
         at are never removed.
+
+        When a table with managed versioning is opened through its namespace,
+        expiry requires the same storage location and complete catalog tag list
+        as :meth:`cleanup_old_versions` before removing manifests.
 
         Parameters
         ----------
@@ -5380,6 +5400,7 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         commit_timeout: Optional[timedelta] = _DEFAULT_COMMIT_TIMEOUT,
+        append_idempotency_property: Optional[str] = None,
     ) -> LanceDataset:
         """Create a new version of dataset
 
@@ -5407,15 +5428,16 @@ class LanceDataset(pa.dataset.Dataset):
             The base uri of the dataset, or the dataset object itself. Using
             the dataset object can be more efficient because it can re-use the
             file metadata cache.
-        operation: BaseOperation
-            The operation to apply to the dataset.  This describes what changes
-            have been made. See available operations under :class:`LanceOperation`.
+        operation: BaseOperation or Transaction
+            The operation to apply (see :class:`LanceOperation`) or a transaction
+            that includes the operation and its read version.
         read_version: int, optional
-            The version of the dataset that was used as the base for the changes.
-            This is not needed for overwrite or restore operations.
+            The base version for a bare operation. Optional for overwrite and
+            restore. For a Transaction, omit this argument or supply the same
+            value as ``Transaction.read_version``. A mismatch raises ``ValueError``.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
-            atomic commits.  See the user guide for more details.
+            atomic commits. Omit this for a namespace-managed destination.
         storage_options : optional, dict
             Extra options that make sense for a particular storage connection. This is
             used to store connection parameters like credentials, endpoint, etc.
@@ -5458,6 +5480,36 @@ class LanceDataset(pa.dataset.Dataset):
             conflict) to complete. Defaults to 30 minutes. Pass ``None`` to
             disable the timeout entirely. Must be a positive duration.
 
+        append_idempotency_property : str, optional
+            Name of a transaction property whose nonempty value identifies a
+            logical append, for example ``"job_id"``. Requires an Append Transaction
+            on an existing dataset and a non-detached commit. Use a distinct
+            value for each append. Only versions after ``Transaction.read_version``
+            are checked. Preserve that version and the same property name and
+            value on retries. Retain the intervening history.
+            The first matching append on this branch wins even if files differ.
+            All writers of the logical append must use this option.
+
+            .. code-block:: python
+
+                txn = lance.Transaction(
+                    base.version,
+                    lance.LanceOperation.Append(fragments),
+                    transaction_properties={"job_id": "batch-42"},
+                )
+                try:
+                    version = lance.LanceDataset.commit(
+                        base, txn, append_idempotency_property="job_id"
+                    ).version
+                except lance.AppendAlreadyCommittedError as exc:
+                    version = exc.committed_version
+
+        Raises
+        ------
+        lance.AppendAlreadyCommittedError
+            The append already committed. Its original version is available
+            as ``committed_version``. No new version is published.
+
         Returns
         -------
         LanceDataset
@@ -5497,11 +5549,7 @@ class LanceDataset(pa.dataset.Dataset):
                 f"base_uri must be str, Path, or LanceDataset, got {type(base_uri)}"
             )
 
-        if commit_lock:
-            if not callable(commit_lock):
-                raise TypeError(
-                    f"commit_lock must be a function, got {type(commit_lock)}"
-                )
+        _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
 
         if (
             isinstance(operation, LanceOperation.BaseOperation)
@@ -5518,6 +5566,11 @@ class LanceDataset(pa.dataset.Dataset):
         # Storage options provider is automatically created in Rust when
         # namespace_client and table_id are provided
         if isinstance(operation, Transaction):
+            if read_version is not None and read_version != operation.read_version:
+                raise ValueError(
+                    f"read_version ({read_version}) does not match "
+                    f"Transaction.read_version ({operation.read_version})"
+                )
             if commit_message is not None:
                 raise ValueError(
                     "commit_message is not supported when calling commit with "
@@ -5538,8 +5591,14 @@ class LanceDataset(pa.dataset.Dataset):
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
                 base_store_params=base_store_params,
+                append_idempotency_property=append_idempotency_property,
             )
         elif isinstance(operation, LanceOperation.BaseOperation):
+            if append_idempotency_property is not None:
+                raise ValueError(
+                    "append_idempotency_property requires a Transaction with "
+                    "transaction_properties"
+                )
             new_ds = _Dataset.commit(
                 base_uri,
                 operation,
@@ -6596,6 +6655,17 @@ class LanceDataset(pa.dataset.Dataset):
 # LanceOperation is a namespace for operations that can be applied to a dataset.
 
 
+def _validate_commit_lock(
+    commit_lock: Optional[CommitLock], managed_versioning: bool
+) -> None:
+    if commit_lock is None:
+        return
+    if not callable(commit_lock):
+        raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
+    if managed_versioning:
+        raise ValueError("Omit commit_lock for a namespace-managed table")
+
+
 def write_dataset(
     data_obj: ReaderLike,
     uri: Optional[Union[str, Path, LanceDataset]] = None,
@@ -6677,8 +6747,9 @@ def write_dataset(
         Best-effort maximum page size in bytes. If not set, the current file
         writer uses its configured default. Ignored for legacy V1 files.
     commit_lock : CommitLock, optional
-        A custom commit lock.  Only needed if your object store does not support
-        atomic commits.  See the user guide for more details.
+        A custom commit lock for stores without atomic commits. A managed
+        namespace coordinates creation itself. Omit the lock when appending
+        to or overwriting a managed table.
     progress: FragmentWriteProgress, optional
         *Experimental API*. Progress tracking for writing the fragment. Pass
         a custom class that defines hooks to be called when each fragment is
@@ -6885,6 +6956,12 @@ def write_dataset(
     else:
         namespace_client_managed_versioning = False
 
+    # A managed declaration already reserved the name. As in Rust, let the
+    # namespace publish the initial version instead of abandoning the reservation.
+    if namespace_client_managed_versioning and mode == "create":
+        commit_lock = None
+    _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
+
     if use_legacy_format is not None:
         warnings.warn(
             "use_legacy_format is deprecated, use data_storage_version instead",
@@ -6941,8 +7018,6 @@ def write_dataset(
         )
 
     if commit_lock:
-        if not callable(commit_lock):
-            raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
         params["commit_handler"] = commit_lock
 
     read_params = None

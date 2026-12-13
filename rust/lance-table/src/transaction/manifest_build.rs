@@ -13,12 +13,14 @@
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
     FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_STABLE_ROW_IDS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
-    apply_feature_flags, apply_index_object_metadata_flag, apply_row_addr_index_feature_flag,
-    apply_zone_write_seeds_version_config, ensure_can_read_manifest, ensure_can_write_manifest,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
+    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
+    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
+    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
+    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -149,21 +151,20 @@ fn changes_auto_cleanup_config(operation: &Operation) -> bool {
 }
 
 fn writes_zone_write_seeds_version_config(operation: &Operation) -> bool {
+    writes_config_key(operation, ZONE_WRITE_SEEDS_VERSION_KEY)
+}
+
+/// Whether `operation` itself writes or deletes config `key`.
+fn writes_config_key(operation: &Operation, key: &str) -> bool {
     match operation {
         Operation::Overwrite {
             config_upsert_values: Some(values),
             ..
-        } => values.contains_key(ZONE_WRITE_SEEDS_VERSION_KEY),
+        } => values.contains_key(key),
         Operation::UpdateConfig {
             config_updates: Some(update),
             ..
-        } => {
-            update.replace
-                || update
-                    .update_entries
-                    .iter()
-                    .any(|entry| entry.key == ZONE_WRITE_SEEDS_VERSION_KEY)
-        }
+        } => update.replace || update.update_entries.iter().any(|entry| entry.key == key),
         _ => false,
     }
 }
@@ -217,19 +218,40 @@ pub(super) fn apply_range_segments(
 }
 
 impl Transaction {
+    fn set_fragment_id(fragment: &mut Fragment, new_id: u64) -> Result<()> {
+        if new_id != fragment.id
+            && let Some(deletion_file) = &fragment.deletion_file
+            && deletion_file.uses_derived_path()
+        {
+            return Err(Error::invalid_input(format!(
+                "Cannot assign fragment id {new_id} to fragment {} with derived deletion file {}; \
+                 set DeletionFile.path or inline the deletion vector",
+                fragment.id,
+                crate::io::deletion::relative_deletion_file_path(fragment.id, deletion_file),
+            )));
+        }
+        fragment.id = new_id;
+        Ok(())
+    }
+
+    fn assign_fragment_id(fragment: &mut Fragment, next_fragment_id: &mut u64) -> Result<()> {
+        if fragment.id == 0 {
+            Self::set_fragment_id(fragment, *next_fragment_id)?;
+            *next_fragment_id += 1;
+        }
+        Ok(())
+    }
+
     pub(super) fn fragments_with_ids<'a, T>(
         new_fragments: T,
         fragment_id: &'a mut u64,
-    ) -> impl Iterator<Item = Fragment> + 'a
+    ) -> impl Iterator<Item = Result<Fragment>> + 'a
     where
         T: IntoIterator<Item = Fragment> + 'a,
     {
         new_fragments.into_iter().map(move |mut f| {
-            if f.id == 0 {
-                f.id = *fragment_id;
-                *fragment_id += 1;
-            }
-            f
+            Self::assign_fragment_id(&mut f, fragment_id)?;
+            Ok(f)
         })
     }
 
@@ -1093,7 +1115,7 @@ impl Transaction {
                 final_fragments.extend(maybe_existing_fragments?.clone());
                 let mut new_fragments =
                     Self::fragments_with_ids(fragments.clone(), &mut fragment_id)
-                        .collect::<Vec<_>>();
+                        .collect::<Result<Vec<_>>>()?;
                 if let Some(next_row_id) = &mut next_row_id {
                     Self::assign_row_ids(next_row_id, new_fragments.as_mut_slice())?;
                     // Add version metadata for all new fragments
@@ -1199,14 +1221,6 @@ impl Transaction {
                     })
                     .collect();
 
-                // Update version metadata for updated fragments if stable row IDs are enabled
-                // Note: We don't update version metadata for fragments with deletion vectors
-                // because the version sequences are indexed by physical row position, not logical position.
-                // Version metadata for deleted rows will be filtered out during scan using the deletion vector.
-                if next_row_id.is_some() {
-                    // Version metadata will be properly set during compaction when deletions are materialized
-                }
-
                 final_fragments.extend(updated_frags);
 
                 if next_row_id.is_some()
@@ -1229,17 +1243,23 @@ impl Transaction {
                         if bitmap.is_empty() {
                             continue;
                         }
+                        let current = existing_fragments.iter().find(|f| f.id == fragment.id);
+                        // A concurrent overlay can have stamped other rows on
+                        // this fragment since the writer staged its post-image.
+                        // An older fragment can lack a stamp while its writer
+                        // has already prepared one; keep that fallback.
+                        if let Some(current) =
+                            current.and_then(|f| f.last_updated_at_version_meta.as_ref())
+                        {
+                            fragment.last_updated_at_version_meta = Some(current.clone());
+                        }
                         // Skip fragments with no existing version metadata: the helper
                         // would fill unmatched rows with prev_version, fabricating a
                         // last_updated stamp for rows that never had one.
                         if fragment.last_updated_at_version_meta.is_none() {
                             continue;
                         }
-                        let max_allowed = existing_fragments
-                            .iter()
-                            .find(|f| f.id == fragment.id)
-                            .and_then(|f| f.physical_rows)
-                            .unwrap_or(1 << 24);
+                        let max_allowed = current.and_then(|f| f.physical_rows).unwrap_or(1 << 24);
                         if bitmap.len() as usize > max_allowed {
                             return Err(Error::invalid_input(format!(
                                 "updatedFragmentOffsets cardinality {} exceeds fragment {} limit {}",
@@ -1272,7 +1292,7 @@ impl Transaction {
 
                 let mut new_fragments =
                     Self::fragments_with_ids(new_fragments.clone(), &mut fragment_id)
-                        .collect::<Vec<_>>();
+                        .collect::<Result<Vec<_>>>()?;
                 // New fragments were staged against the same pre-Project schema.
                 for fragment in &mut new_fragments {
                     let spilled = fragment.spilled_row_lineage_field_ids();
@@ -1283,18 +1303,13 @@ impl Transaction {
                     });
                 }
 
-                // Assign row IDs to any fragments that don't have them yet
-                // (e.g., inserted rows from merge_insert operations)
                 if let Some(next_row_id) = &mut next_row_id {
-                    Self::assign_row_ids(next_row_id, new_fragments.as_mut_slice())?;
-                }
-
-                if next_row_id.is_some() {
                     resolve_update_version_metadata(
                         existing_fragments,
                         new_fragments.as_mut_slice(),
                         new_version,
                         config.spilled_row_lineage(),
+                        next_row_id,
                     )?;
                 }
 
@@ -1377,7 +1392,7 @@ impl Transaction {
                 // id safe here.
                 let mut new_fragments = fragments.clone();
                 for fragment in new_fragments.iter_mut() {
-                    fragment.id = fragment_id;
+                    Self::set_fragment_id(fragment, fragment_id)?;
                     fragment_id += 1;
                 }
                 if let Some(next_row_id) = &mut next_row_id {
@@ -1643,10 +1658,7 @@ impl Transaction {
                             fragment.id
                         )));
                     }
-                    if fragment.id == 0 {
-                        fragment.id = fragment_id;
-                        fragment_id += 1;
-                    }
+                    Self::assign_fragment_id(fragment, &mut fragment_id)?;
                 }
 
                 if let Some(next_row_id) = &mut next_row_id {
@@ -2256,6 +2268,11 @@ impl Transaction {
         )?;
 
         apply_index_object_metadata_flag(&mut manifest, &final_indices);
+        apply_index_minor_versions(
+            &mut manifest,
+            &mut final_indices,
+            writes_config_key(&self.operation, INDEX_MINOR_VERSIONS_KEY),
+        );
         #[cfg(test)]
         LAST_CLUSTERING_VISITS.with(|cell| cell.set(changed_clustering_references.visits()));
         validate_clustering_of(&manifest, &changed_clustering_references)?;
@@ -2536,7 +2553,12 @@ impl Transaction {
             manifest.reader_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
             manifest.writer_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
         }
+        let uses_stable_row_ids = manifest.uses_stable_row_ids();
+        for index in indices {
+            index.validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)?;
+        }
         apply_row_addr_index_feature_flag(&mut manifest, indices);
+        apply_local_fragment_alias_flag(&mut manifest, indices);
 
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
 
@@ -2953,6 +2975,41 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("nested_idx"));
         assert!(error.to_string().contains("unknown fragment coverage"));
+    }
+
+    /// Only an operation that writes the opt-in key activates minor-version
+    /// tracking: a key an older client left behind is not an opt-in.
+    #[rstest]
+    #[case::inherited(None, 0)]
+    #[case::written(Some("true"), crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS)]
+    fn index_minor_versions_activate_only_when_written(
+        #[case] written: Option<&str>,
+        #[case] expected: u64,
+    ) {
+        use crate::feature_flags::{FLAG_INDEX_MINOR_VERSIONS, INDEX_MINOR_VERSIONS_KEY};
+        let mut manifest = sample_manifest();
+        manifest
+            .config
+            .insert(INDEX_MINOR_VERSIONS_KEY.to_string(), "true".to_string());
+        let operation = match written {
+            None => Operation::ReserveFragments { num_fragments: 1 },
+            Some(value) => Operation::UpdateConfig {
+                config_updates: Some(crate::transaction::UpdateMap {
+                    update_entries: vec![(INDEX_MINOR_VERSIONS_KEY, Some(value)).into()],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+        };
+        let (next, _) = Transaction::new(manifest.version, operation, None)
+            .build_manifest(Some(&manifest), Vec::new(), "txn", &default_build_config())
+            .unwrap();
+        assert_eq!(
+            next.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS,
+            expected
+        );
     }
 
     #[rstest]
@@ -4219,6 +4276,106 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_assign_fragment_id_deletion_path() {
+        use crate::feature_flags::FLAG_DELETION_FILE_PATHS;
+
+        let explicit = DeletionFile {
+            read_version: 1,
+            id: 10,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.arrow".to_string()),
+            inline: None,
+        };
+        let build = |deletion_file: &DeletionFile, existing: std::ops::Range<u64>| {
+            let mut fragment = Fragment::new(0).with_physical_rows(10);
+            fragment.deletion_file = Some(deletion_file.clone());
+            Transaction::new(
+                1,
+                Operation::Append {
+                    fragments: vec![fragment],
+                },
+                None,
+            )
+            .build_manifest(
+                Some(&sample_manifest_with_fragments(existing)),
+                vec![],
+                "txn",
+                &default_build_config(),
+            )
+        };
+
+        let mut assigned_ids = Vec::new();
+        for existing in [0..42, 0..43] {
+            let (new_manifest, _) = build(&explicit, existing).unwrap();
+            let fragment = new_manifest.fragments.last().unwrap();
+            assigned_ids.push(fragment.id);
+            assert_eq!(fragment.deletion_file.as_ref(), Some(&explicit));
+            assert_ne!(
+                new_manifest.reader_feature_flags & FLAG_DELETION_FILE_PATHS,
+                0
+            );
+            assert_ne!(
+                new_manifest.writer_feature_flags & FLAG_DELETION_FILE_PATHS,
+                0
+            );
+        }
+        assert_eq!(assigned_ids, vec![42, 43]);
+
+        let inline = DeletionFile {
+            file_type: DeletionFileType::Bitmap,
+            path: None,
+            inline: Some(bytes::Bytes::from_static(&[1, 2, 3])),
+            ..explicit
+        };
+        let (new_manifest, _) = build(&inline, 0..42).unwrap();
+        let fragment = new_manifest.fragments.last().unwrap();
+        assert_eq!(fragment.id, 42);
+        assert_eq!(fragment.deletion_file.as_ref(), Some(&inline));
+
+        let build_merge = |deletion_file: &DeletionFile, existing: std::ops::Range<u64>| {
+            let current = sample_manifest_with_fragments(existing.clone());
+            let mut fragments: Vec<Fragment> = existing.map(Fragment::new).collect();
+            let mut fragment = Fragment::new(0).with_physical_rows(10);
+            fragment.deletion_file = Some(deletion_file.clone());
+            fragments.push(fragment);
+            Transaction::new(
+                current.version,
+                Operation::Merge {
+                    fragments,
+                    schema: current.schema.clone(),
+                    preserves_nullability: false,
+                },
+                None,
+            )
+            .build_manifest(Some(&current), vec![], "txn", &default_build_config())
+        };
+
+        let derived = DeletionFile {
+            path: None,
+            ..explicit.clone()
+        };
+        let err = build(&derived, 0..42).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("fragment id 42"), "{err}");
+
+        let err = build_merge(&derived, 0..42).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("fragment id 42"), "{err}");
+
+        let (merged_manifest, _) = build_merge(&explicit, 0..42).unwrap();
+        let fragment = merged_manifest.fragments.last().unwrap();
+        assert_eq!(fragment.id, 42);
+        assert_eq!(fragment.deletion_file.as_ref(), Some(&explicit));
+
+        let (new_manifest, _) = build(&derived, 0..0).unwrap();
+        let fragment = new_manifest.fragments.last().unwrap();
+        assert_eq!(fragment.id, 0);
+        assert_eq!(fragment.deletion_file.as_ref(), Some(&derived));
+    }
+
     #[rstest]
     #[case::btree("BTreeIndexDetails", 1, true, true)]
     #[case::newer_btree("BTreeIndexDetails", 2, true, true)]
@@ -5189,11 +5346,10 @@ mod tests {
         );
     }
 
-    /// When a fragment has no existing last_updated_at_version_meta (None), a
-    /// partial RewriteColumns refresh must leave it as None rather than fabricating
-    /// prev_version for unmatched rows.
-    #[test]
-    fn test_partial_rewrite_skips_fragment_with_no_version_meta() {
+    #[rstest]
+    #[case::no_staged_stamp(false)]
+    #[case::writer_prepared_stamp(true)]
+    fn test_partial_rewrite_missing_current_version_meta(#[case] has_staged_stamp: bool) {
         let row_ids = RowIdSequence::from([10u64, 11, 12, 13, 14].as_slice());
         let row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
 
@@ -5206,7 +5362,7 @@ mod tests {
             None,
         );
 
-        let fragment = Fragment {
+        let mut fragment = Fragment {
             id: 1,
             files: vec![data_file],
             overlays: vec![],
@@ -5220,6 +5376,14 @@ mod tests {
         };
 
         let manifest = make_stable_row_id_manifest(vec![fragment.clone()]);
+        if has_staged_stamp {
+            fragment.last_updated_at_version_meta = Some(
+                RowDatasetVersionMeta::from_sequence(&RowDatasetVersionSequence::from_versions(
+                    &[1; 5],
+                ))
+                .unwrap(),
+            );
+        }
 
         // Simulate a RewriteColumns update that matched offsets 1 and 3
         let off_map = HashMap::from([(1u64, RoaringBitmap::from_iter([1u32, 3]))]);
@@ -5244,10 +5408,19 @@ mod tests {
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
 
-        assert!(
-            out.fragments[0].last_updated_at_version_meta.is_none(),
-            "fragment with no prior version metadata must not have fabricated prev_version stamped on unmatched rows"
-        );
+        let stamps = out.fragments[0].last_updated_at_version_meta.as_ref();
+        if has_staged_stamp {
+            let stamps = stamps.unwrap().load_sequence().unwrap();
+            assert_eq!(
+                stamps.versions().collect::<Vec<_>>(),
+                [1, out.version, 1, out.version, 1],
+            );
+        } else {
+            assert!(
+                stamps.is_none(),
+                "must not invent versions for unmatched rows"
+            );
+        }
     }
 
     #[test]
@@ -7129,6 +7302,8 @@ mod tests {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
+                minor_version: 0,
             }
         }
 

@@ -17,6 +17,12 @@ pub struct ReadEstimate {
 }
 
 impl ReadEstimate {
+    /// The bytes the read brings into memory: what it loads plus what it
+    /// decodes, as admission charges them.
+    pub fn total_bytes(&self) -> u64 {
+        self.bytes + self.decoded_bytes
+    }
+
     /// The decoded bytes already sized, excluding the unknown bytes' placeholder.
     pub fn known_decoded_bytes(&self) -> u64 {
         self.decoded_bytes.saturating_sub(self.unknown_bytes)
@@ -103,5 +109,20 @@ impl ReadEstimates {
             baseline,
             with_widths,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadEstimate;
+
+    #[test]
+    fn total_bytes_counts_the_read_and_its_decoded_copy() {
+        let estimate = ReadEstimate {
+            bytes: 3,
+            decoded_bytes: 5,
+            unknown_bytes: 1,
+        };
+        assert_eq!(estimate.total_bytes(), 8);
     }
 }

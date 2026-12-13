@@ -8,6 +8,7 @@ use arrow_array::types::{Int32Type, UInt64Type};
 use arrow_array::{RecordBatch, cast::AsArray, record_batch};
 use arrow_select::concat::concat_batches;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
 use lance_core::{
@@ -27,9 +28,9 @@ use object_store::path::Path;
 use rstest::rstest;
 
 use super::{FragReadConfig, resolve_actual_row_ids};
-use crate::Table;
 use crate::rowids::{get_row_id_index, validate_stable_row_ids};
-use crate::test_util::{publish_manifest, write_file};
+use crate::test_util::{publish_manifest, test_commit_table, write_file};
+use crate::{Table, TableBuilder, TableSession};
 
 #[test]
 fn test_resolve_actual_row_ids() {
@@ -88,6 +89,32 @@ async fn combine(stream: ReadBatchFutStream) -> Result<RecordBatch> {
 
 fn ids_in(batch: &RecordBatch) -> Vec<Option<i32>> {
     batch["id"].as_primitive::<Int32Type>().iter().collect()
+}
+
+#[tokio::test]
+async fn reader_without_deferred_reads_releases_the_table() {
+    let table = test_commit_table(4, 2).await;
+    let fragment = table.get_fragment(1).unwrap();
+    let owner = Arc::downgrade(&fragment.table);
+    let mut reader = fragment
+        .open(table.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    drop(fragment);
+    drop(table);
+    assert!(owner.upgrade().is_none());
+
+    reader.with_row_id();
+    let batch = combine(reader.read_all(2).await.unwrap()).await.unwrap();
+    let expected = [
+        RowAddress::new_from_parts(1, 0),
+        RowAddress::new_from_parts(1, 1),
+    ]
+    .map(u64::from);
+    assert_eq!(
+        batch[ROW_ID].as_primitive::<UInt64Type>().values().as_ref(),
+        &expected
+    );
 }
 
 #[rstest]
@@ -411,6 +438,22 @@ async fn reads_fragments_with_deletions_overlays_and_spilled_lineage() {
         [Some(70), Some(60)]
     );
 
+    let eager = fragment
+        .open(schema, FragReadConfig::default().with_row_id(true))
+        .await
+        .unwrap();
+    let owner = Arc::downgrade(&fragment.table);
+    drop(fragment);
+    assert!(owner.upgrade().is_none());
+    let eager_batch = combine(eager.read_all(2).await.unwrap()).await.unwrap();
+    assert_eq!(
+        eager_batch[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[105, 106]
+    );
+
     let index = get_row_id_index(&table).await.unwrap().unwrap();
     assert_eq!(index.get(101).unwrap(), None);
     assert_eq!(
@@ -421,6 +464,43 @@ async fn reads_fragments_with_deletions_overlays_and_spilled_lineage() {
         index.get(105).unwrap(),
         Some(RowAddress::new_from_parts(1, 0))
     );
+
+    let cold = TableBuilder::from_uri(uri)
+        .with_session(Arc::new(TableSession::with_caches(
+            LanceCache::no_cache(),
+            LanceCache::no_cache(),
+            Arc::default(),
+        )))
+        .load()
+        .await
+        .unwrap();
+    let inline_fragment = cold.get_fragment(1).unwrap();
+    let inline_owner = Arc::downgrade(&inline_fragment.table);
+    let mut inline = inline_fragment
+        .open(cold.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    drop(inline_fragment);
+    assert!(inline_owner.upgrade().is_none());
+    let deferred = cold
+        .get_fragment(0)
+        .unwrap()
+        .open(cold.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    drop(cold);
+    inline.with_row_id();
+    let inline_batch = combine(inline.read_all(2).await.unwrap()).await.unwrap();
+    assert_eq!(inline_batch, eager_batch);
+
+    let mut cloned_reader = deferred.clone();
+    drop(deferred);
+    cloned_reader.with_row_id();
+    let batch = combine(cloned_reader.read_all(2).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ids_in(&batch), [Some(10), Some(333), None]);
+    assert_eq!(batch[ROW_ID].as_ref(), all[ROW_ID].as_ref());
 }
 
 #[tokio::test]

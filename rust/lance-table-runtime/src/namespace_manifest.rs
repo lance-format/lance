@@ -1,22 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lance_core::Result;
+use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::{Error, Result};
 use lance_derive::async_trait;
+use lance_io::object_store::{
+    EXPIRES_AT_MILLIS_KEY, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
+    parse_base_scoped_key, uri_to_url,
+};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
-    CreateTableVersionRequest, DescribeTableVersionRequest, ListTableVersionsRequest, TableVersion,
+    CreateTableVersionRequest, DescribeTableRequest, DescribeTableVersionRequest,
+    ListTableTagsRequest, ListTableVersionsRequest, TableVersion,
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
-use object_store::ObjectStore as OSObjectStore;
+use lance_table::io::commit::{
+    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags,
+};
+use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
+use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
+use url::{Position, Url};
 
 use lance_namespace::error::NamespaceError;
 
 use crate::branch_location::BranchLocation;
+use crate::refs::MAIN_BRANCH;
 
 /// Whether `e` says the requested chain (table or branch) does not exist, as
 /// opposed to a failure talking to the namespace.
@@ -147,10 +159,267 @@ impl LanceNamespaceExternalManifestStore {
         }
         Ok(location)
     }
+
+    async fn tagged_manifest(
+        &self,
+        root: &BranchLocation,
+        branch: Option<&str>,
+        version: i64,
+        catalog_tag: bool,
+        store: &ObjectStore,
+    ) -> Result<Option<ManifestLocation>> {
+        if matches!(version, -1 | 0) {
+            return Err(Error::invalid_input(format!(
+                "Namespace tag has an invalid zero or negative version {version}"
+            )));
+        }
+        if let Some(branch) = branch {
+            crate::refs::check_valid_branch(branch)?;
+        }
+        let base = root.find_branch(branch)?;
+        let record = match self
+            .describe_version(base.path.as_ref(), version as u64)
+            .await
+        {
+            Ok(record) => record,
+            // A storage tag can predate onboarding. A detached ID corroborated
+            // by storage can likewise exist only in the native version directory.
+            Err(Error::NotFound { .. }) if !catalog_tag || version < -1 => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if record.version != version {
+            return Err(Error::invalid_input(format!(
+                "Namespace returned version {} for tagged version {version}",
+                record.version
+            )));
+        }
+        let mut location = Self::manifest_location(version as u64, record)?;
+        let meta = store.inner.head(&location.path).await?;
+        if let Some(size) = location.size
+            && size != meta.size
+        {
+            return Err(Error::invalid_input(format!(
+                "Catalog manifest {} has size {size}, storage reports {}",
+                location.path, meta.size
+            )));
+        }
+        location.size = Some(meta.size);
+        location.last_modified = Some(meta.last_modified);
+        // Noncanonical files are not identified by the storage layout. Check the
+        // selected snapshot before any branch can start deleting files.
+        if location.path != ManifestNamingScheme::V1.manifest_path(&base.path, location.version)
+            && location.path != ManifestNamingScheme::V2.manifest_path(&base.path, location.version)
+        {
+            let manifest = read_manifest(store, &location.path, location.size).await?;
+            if manifest.version != location.version || manifest.branch != base.branch {
+                return Err(Error::invalid_input(format!(
+                    "Catalog tag expected {:?} version {version} at {}, found {:?} version {}",
+                    base.branch, location.path, manifest.branch, manifest.version
+                )));
+            }
+        }
+        Ok(Some(location))
+    }
+}
+
+// Branch paths may lose a trailing slash. Preserve the escaped path otherwise:
+// OpenDAL can use it verbatim as the root, so decoding can conflate two stores.
+fn retention_location(url: &Url) -> (&str, &str, &str) {
+    (
+        &url[..Position::BeforePath],
+        url.path().strip_suffix('/').unwrap_or(url.path()),
+        &url[Position::AfterPath..],
+    )
+}
+
+// The URI and store prefix omit provider-specific routing options. Before
+// deletion, require an exact match for the primary store except for credentials
+// that the namespace can rotate. Merging options would hide withdrawals.
+fn retention_options_match(
+    scheme: &str,
+    opened: &HashMap<String, String>,
+    current: &HashMap<String, String>,
+) -> bool {
+    let credentials: &[&str] = match scheme {
+        "s3" | "s3+ddb" => &[
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+        ],
+        "az" | "abfss" => &[
+            "azure_storage_sas_token",
+            "azure_storage_account_key",
+            "account_key",
+        ],
+        "gs" => &["google_storage_token"],
+        "hf" => &["hf_token"],
+        "oss" => &[
+            "oss_access_key_id",
+            "oss_secret_access_key",
+            "oss_security_token",
+        ],
+        "cos" | "cosn" => &["cos_secret_id", "cos_secret_key", "cos_security_token"],
+        "tos" => &[
+            "tos_access_key_id",
+            "tos_secret_access_key",
+            "tos_security_token",
+        ],
+        _ => &[],
+    };
+    opened.keys().chain(current.keys()).all(|key| {
+        opened.get(key) == current.get(key)
+            || parse_base_scoped_key(key).is_some()
+            || key == EXPIRES_AT_MILLIS_KEY
+            || credentials.contains(&key.as_str())
+    })
+}
+
+#[async_trait]
+impl VersionTagResolver for LanceNamespaceExternalManifestStore {
+    fn table_identity(&self) -> (String, &[String], &Path) {
+        (
+            self.namespace_client.namespace_id(),
+            &self.table_id,
+            &self.table_root,
+        )
+    }
+
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        tags: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>> {
+        // Reject a visible relocation before consulting the catalog for retention roots.
+        let table = self
+            .namespace_client
+            .describe_table(DescribeTableRequest {
+                id: Some(self.table_id.clone()),
+                vend_credentials: Some(true),
+                ..Default::default()
+            })
+            .await?;
+        let location = table.location.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Namespace returned no location for table {:?}",
+                self.table_id
+            ))
+        })?;
+        let url = uri_to_url(&location)?;
+        let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Cannot verify namespace table location for scheme {}",
+                url.scheme()
+            ))
+        })?;
+        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
+        let current = table.storage_options.as_ref();
+        let empty = HashMap::new();
+        if retention_location(&url) != retention_location(&uri_to_url(table_uri)?)
+            || provider.extract_path(&url)? != self.table_root
+            || !retention_options_match(
+                url.scheme(),
+                opened_options.unwrap_or(&empty),
+                current.unwrap_or(&empty),
+            )
+            || provider.calculate_object_store_prefix(&url, current)? != object_store.store_prefix
+        {
+            return Err(Error::invalid_input(format!(
+                "Cannot resolve retention tags: table {:?} no longer refers to the opened location",
+                self.table_id
+            )));
+        }
+
+        // A storage tag may predate catalog registration. Only a catalog pin
+        // requires a corresponding version record.
+        let mut targets = HashMap::new();
+        for (branch, versions) in tags.iter() {
+            targets.extend(versions.keys().map(|&v| ((branch.clone(), v), false)));
+        }
+        let mut page_token = None;
+        let mut seen = HashSet::new();
+        loop {
+            let page = self
+                .namespace_client
+                .list_table_tags(ListTableTagsRequest {
+                    id: Some(self.table_id.clone()),
+                    page_token,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| {
+                    let context = || {
+                        format!(
+                            "list_table_tags (listTableTags in Java) failed for table {:?}: {err}",
+                            self.table_id
+                        )
+                    };
+                    match err {
+                        Error::NotSupported { .. } => Error::not_supported(context()),
+                        Error::IO { .. } => Error::io(context()),
+                        // Keep typed namespace errors available for downcasting.
+                        other => other,
+                    }
+                })?;
+            for (name, tag) in page.tags {
+                let branch = tag.branch.unwrap_or_else(|| MAIN_BRANCH.into());
+                let version = tag.version as u64;
+                let names = tags
+                    .entry(branch.clone())
+                    .or_default()
+                    .entry(version)
+                    .or_default();
+                if tag.version < -1 && !names.contains(&name) {
+                    return Err(Error::invalid_input(format!(
+                        "Namespace tag {name:?} has an unverified negative version {}",
+                        tag.version
+                    )));
+                }
+                names.insert(name);
+                targets.insert((branch, version), true);
+            }
+            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+                break;
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Error::invalid_input(format!(
+                    "Namespace repeated a page token while listing retention tags for table {:?}",
+                    self.table_id
+                )));
+            }
+            page_token = Some(next);
+        }
+        let root = BranchLocation {
+            path: self.table_root.clone(),
+            uri: table_uri.into(),
+            branch: None,
+        };
+        stream::iter(targets)
+            .map(|((branch, version), in_catalog)| {
+                let root = &root;
+                async move {
+                    let name = (branch != MAIN_BRANCH).then_some(branch.as_str());
+                    let manifest = self
+                        .tagged_manifest(root, name, version as i64, in_catalog, object_store)
+                        .await?;
+                    Ok(manifest.map(|location| (branch, location)))
+                }
+            })
+            .buffer_unordered(object_store.io_parallelism())
+            .try_filter_map(|manifest| std::future::ready(Ok(manifest)))
+            .try_collect()
+            .await
+    }
 }
 
 #[async_trait]
 impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        Some(self)
+    }
+
     async fn get(&self, base_uri: &str, version: u64) -> Result<String> {
         Ok(self
             .describe_version(base_uri, version)
@@ -268,6 +537,58 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
 mod tests {
     use super::*;
     use lance_namespace::models::{DescribeTableVersionResponse, ListTableVersionsResponse};
+
+    #[rstest::rstest]
+    #[case::s3("s3", "root", "aws_session_token")]
+    #[case::s3_endpoint("s3", "aws_endpoint", "aws_secret_access_key")]
+    #[case::s3_service("s3", "aws_endpoint_url_s3", "aws_access_key_id")]
+    #[case::s3_profile("s3", "aws_profile", "aws_session_token")]
+    #[case::s3_adapter("s3", "use_opendal", "aws_session_token")]
+    #[case::s3_addressing("s3", "virtual_hosted_style_request", "aws_session_token")]
+    #[case::azure("az", "root", "azure_storage_sas_token")]
+    #[case::azure_account("az", "account_name", "account_key")]
+    #[case::azure_endpoint("az", "endpoint", "azure_storage_account_key")]
+    #[case::azure_emulator("az", "use_emulator", "account_key")]
+    #[case::azure_fabric("az", "use_fabric_endpoint", "account_key")]
+    #[case::oss("oss", "oss_endpoint", "oss_security_token")]
+    #[case::cos("cos", "cos_endpoint", "cos_security_token")]
+    #[case::tos("tos", "tos_endpoint", "tos_security_token")]
+    #[case::gs("gs", "endpoint", "google_storage_token")]
+    #[case::gs_root("gs", "root", "google_storage_token")]
+    #[case::hf("hf", "hf_root", "hf_token")]
+    #[case::unknown("custom", "aws_session_token", "base_2.root")]
+    fn retention_checks_the_namespace_options(
+        #[case] scheme: &str,
+        #[case] route: &str,
+        #[case] rotatable: &str,
+    ) {
+        let opened = HashMap::from([
+            (route.into(), "first".into()),
+            (rotatable.into(), "old".into()),
+        ]);
+        let mut current = opened.clone();
+        current.insert(rotatable.into(), "new".into());
+        current.insert(EXPIRES_AT_MILLIS_KEY.into(), "123".into());
+        assert!(retention_options_match(scheme, &opened, &current));
+        current.insert(route.into(), "second".into());
+        assert!(!retention_options_match(scheme, &opened, &current));
+        current.remove(route);
+        assert!(!retention_options_match(scheme, &opened, &current));
+        assert!(!retention_options_match(scheme, &current, &opened));
+    }
+
+    #[test]
+    fn retention_checks_the_namespace_location() {
+        let url = |path: &str| Url::parse(&format!("az://tables/{path}")).unwrap();
+        let opened = url("history");
+        assert_eq!(
+            retention_location(&opened),
+            retention_location(&url("history/"))
+        );
+        for moved in ["%68istory", "history?revision=other", "history//"] {
+            assert_ne!(retention_location(&opened), retention_location(&url(moved)));
+        }
+    }
 
     /// A namespace whose list_table_versions and describe_table_version always
     /// fail with the configured error, to pin how the store classifies

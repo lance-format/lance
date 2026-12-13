@@ -15,8 +15,8 @@ use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, ROW_ID, Result};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
-use roaring::RoaringTreemap;
-use std::collections::{BTreeMap, HashMap};
+use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,55 +45,6 @@ pub struct UncommittedDelete {
     pub affected_rows: Option<RowAddrTreeMap>,
     /// The number of rows that were deleted.
     pub num_deleted_rows: u64,
-}
-
-/// Apply deletions to fragments based on a RoaringTreemap of row IDs.
-///
-/// Returns the set of modified fragments and removed fragments, if any.
-async fn apply_deletions(
-    dataset: &Dataset,
-    removed_row_addrs: &RoaringTreemap,
-) -> Result<(Vec<Fragment>, Vec<u64>)> {
-    let bitmaps = Arc::new(removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>());
-
-    enum FragmentChange {
-        Unchanged,
-        Modified(Box<Fragment>),
-        Removed(u64),
-    }
-
-    let mut updated_fragments = Vec::new();
-    let mut removed_fragments = Vec::new();
-
-    let mut stream = futures::stream::iter(dataset.get_fragments())
-        .map(move |fragment| {
-            let bitmaps_ref = bitmaps.clone();
-            async move {
-                let fragment_id = fragment.id();
-                if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                    match fragment.extend_deletions(*bitmap).await {
-                        Ok(Some(new_fragment)) => {
-                            Ok(FragmentChange::Modified(Box::new(new_fragment.into())))
-                        }
-                        Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    Ok(FragmentChange::Unchanged)
-                }
-            }
-        })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
-
-    while let Some(res) = stream.next().await.transpose()? {
-        match res {
-            FragmentChange::Unchanged => {}
-            FragmentChange::Modified(fragment) => updated_fragments.push(*fragment),
-            FragmentChange::Removed(fragment_id) => removed_fragments.push(fragment_id),
-        }
-    }
-
-    Ok((updated_fragments, removed_fragments))
 }
 
 /// Builder for configuring delete operations with retry support
@@ -371,8 +322,10 @@ impl RetryExecutor<Dataset> for DeleteJob {
                     let row_id_index = get_row_id_index(&self.dataset).await?;
                     let removed_row_addrs = removed_row_ids.row_addrs(row_id_index.as_deref())?;
 
-                    let (fragments, deleted_ids) =
-                        apply_deletions(&self.dataset, &removed_row_addrs).await?;
+                    let AppliedDeletions {
+                        updated_fragments: fragments,
+                        removed_fragment_ids: deleted_ids,
+                    } = apply_deletions(self.dataset.table_view(), &removed_row_addrs).await?;
                     let num_deleted_rows = removed_row_addrs.len();
                     let affected_rows = RowAddrTreeMap::from(removed_row_addrs.as_ref().clone());
                     (

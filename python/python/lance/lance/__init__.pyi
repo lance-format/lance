@@ -775,6 +775,7 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
+    def start_tracking_index_minor_versions(self) -> None: ...
     def cleanup_frag_reuse_index(self) -> None: ...
     def create_index(
         self,
@@ -836,6 +837,23 @@ class _Dataset:
         *,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
+    ) -> _Dataset: ...
+    @staticmethod
+    def commit_transaction(
+        dest: str | _Dataset,
+        transaction: Transaction,
+        commit_lock: Optional[CommitLock] = None,
+        storage_options: Optional[Dict[str, str]] = None,
+        enable_v2_manifest_paths: Optional[bool] = None,
+        detached: Optional[bool] = None,
+        max_retries: Optional[int] = None,
+        enable_stable_row_ids: Optional[bool] = None,
+        namespace_client: Optional[LanceNamespace] = None,
+        table_id: Optional[List[str]] = None,
+        namespace_client_managed_versioning: bool = False,
+        commit_timeout: Optional[timedelta] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        append_idempotency_property: Optional[str] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(

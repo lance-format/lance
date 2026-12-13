@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Pure metadata rules for schema evolution (`drop_columns` and metadata-only `alter_columns`).
+
+use arrow_schema::DataType;
+use lance_arrow::DataTypeExt;
+use lance_core::datatypes::{Field, Schema};
+use lance_core::{Error, Result};
+use lance_file::version::ConcreteFileVersion;
+
+use super::{Fragment, Manifest};
+
+/// Definition of a change to a column in a dataset
+pub struct ColumnAlteration {
+    /// Path to the existing column to be altered.
+    pub path: String,
+    /// The new name of the column. If None, the column name will not be changed.
+    pub rename: Option<String>,
+    /// Whether the column is nullable. If None, the nullability will not be changed.
+    pub nullable: Option<bool>,
+    /// The new data type of the column. If None, the data type will not be changed.
+    pub data_type: Option<DataType>,
+}
+
+impl ColumnAlteration {
+    pub fn new(path: String) -> Self {
+        Self {
+            path,
+            rename: None,
+            nullable: None,
+            data_type: None,
+        }
+    }
+
+    pub fn rename(mut self, name: String) -> Self {
+        self.rename = Some(name);
+        self
+    }
+
+    pub fn set_nullable(mut self, nullable: bool) -> Self {
+        self.nullable = Some(nullable);
+        self
+    }
+
+    pub fn cast_to(mut self, data_type: DataType) -> Self {
+        self.data_type = Some(data_type);
+        self
+    }
+}
+
+#[doc(hidden)]
+pub fn apply_column_metadata_alteration<'a>(
+    new_schema: &'a mut Schema,
+    field_id: i32,
+    alteration: &ColumnAlteration,
+) -> Result<&'a mut Field> {
+    let field_dest = new_schema.mut_field_by_id(field_id).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "Column \"{}\" was already modified by an earlier type change. \
+             Combine the changes in one alteration or use separate alter_columns calls",
+            alteration.path
+        ))
+    })?;
+    if let Some(rename) = &alteration.rename {
+        field_dest.name.clone_from(rename);
+    }
+    if let Some(nullable) = alteration.nullable {
+        field_dest.nullable = nullable;
+    }
+    Ok(field_dest)
+}
+
+/// Validate and apply metadata-only alterations (renames and non-tightening nullability changes) to `schema`.
+pub fn plan_metadata_alter_columns(
+    schema: &Schema,
+    alterations: &[ColumnAlteration],
+) -> Result<Schema> {
+    let mut new_schema = schema.clone();
+    for alteration in alterations {
+        let field_src = schema.field(&alteration.path).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Column \"{}\" does not exist in the dataset",
+                alteration.path
+            ))
+        })?;
+        if alteration.data_type.is_some() {
+            return Err(Error::invalid_input(format!(
+                "Cannot plan type cast for column \"{}\" without rewriting column data",
+                alteration.path
+            )));
+        }
+        if alteration.nullable == Some(false) && field_src.nullable {
+            return Err(Error::invalid_input(format!(
+                "Cannot tighten column \"{}\" to non-nullable without checking rows for nulls",
+                alteration.path
+            )));
+        }
+        apply_column_metadata_alteration(&mut new_schema, field_src.id, alteration)?;
+    }
+    new_schema.validate()?;
+    new_schema.verify_primary_key()?;
+    Ok(new_schema)
+}
+
+fn exclude_struct_field(field: &Field, other: &Field) -> Option<Field> {
+    field
+        .data_type()
+        .is_struct()
+        .then(|| field.exclude(other))
+        .flatten()
+}
+
+fn exclude_nested_field(field: &Field, other: &Field) -> Option<Field> {
+    field
+        .data_type()
+        .is_nested()
+        .then(|| field.exclude(other))
+        .flatten()
+}
+
+fn exclude_with(
+    source: &Schema,
+    other: &Schema,
+    exclude_nested_field: fn(&Field, &Field) -> Option<Field>,
+) -> Result<Schema> {
+    let mut fields = vec![];
+    for field in source.fields.iter() {
+        if let Some(other_field) = other.fields.iter().find(|other| other.name == field.name) {
+            if let Some(f) = exclude_nested_field(field, other_field) {
+                fields.push(f)
+            }
+        } else {
+            fields.push(field.clone());
+        }
+    }
+    Ok(Schema {
+        fields,
+        metadata: source.metadata.clone(),
+    })
+}
+
+fn exclude_schema(version: ConcreteFileVersion, source: &Schema, other: &Schema) -> Result<Schema> {
+    let exclude = match version {
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
+            exclude_struct_field
+        }
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => exclude_nested_field,
+    };
+    exclude_with(source, other, exclude)
+}
+
+/// Compute and validate the resulting schema for dropping `columns` from `manifest`.
+pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema> {
+    for col in columns {
+        if manifest.schema.field(col).is_none() {
+            return Err(Error::invalid_input(format!(
+                "Column {} does not exist in the dataset",
+                col
+            )));
+        }
+    }
+
+    let columns_to_remove = manifest.schema.project(columns)?;
+    let fallback_version = manifest.data_storage_format.lance_file_format();
+    let mut new_schema = manifest.schema.clone();
+    for field in &columns_to_remove.fields {
+        let source = manifest.schema.project_by_ids(&[field.id], true);
+        let removed = columns_to_remove.project_by_ids(&[field.id], true);
+        let mut projected = None;
+        for data_file in manifest
+            .fragments
+            .iter()
+            .flat_map(Fragment::referenced_lance_files)
+            .filter(|file| {
+                file.fields
+                    .iter()
+                    .any(|id| source.field_by_id(*id).is_some())
+            })
+        {
+            let file_version = data_file.file_version()?;
+            let candidate = exclude_schema(file_version, &source, &removed)?;
+            if projected
+                .as_ref()
+                .is_some_and(|schema| schema != &candidate)
+            {
+                return Err(Error::not_supported_source(
+                    format!(
+                        "Dropping columns from '{}' has different metadata semantics for data file '{}' using exact version {}",
+                        field.name, data_file.path, file_version
+                    )
+                    .into(),
+                ));
+            }
+            projected = Some(candidate);
+        }
+        let projected = match projected {
+            Some(schema) => schema,
+            None => exclude_schema(fallback_version, &source, &removed)?,
+        };
+        new_schema.fields.retain_mut(|existing| {
+            if existing.id != field.id {
+                return true;
+            }
+            if let Some(replacement) = projected.fields.first() {
+                *existing = replacement.clone();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    if new_schema.fields.is_empty() {
+        return Err(Error::invalid_input(
+            "Cannot drop all columns from a dataset",
+        ));
+    }
+
+    Ok(new_schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_core::datatypes::Schema;
+    use lance_file::version::ConcreteFileVersion;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::format::{DataFile, DataStorageFormat, Fragment, Manifest};
+
+    fn test_schema() -> Schema {
+        let nested_fields = Fields::from(vec![
+            ArrowField::new("x", DataType::Int32, true),
+            ArrowField::new("y", DataType::Int32, true),
+        ]);
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("note", DataType::Utf8, true),
+            ArrowField::new("nested", DataType::Struct(nested_fields), true),
+            ArrowField::new(
+                "items",
+                DataType::List(Arc::new(ArrowField::new(
+                    "item",
+                    DataType::Struct(Fields::from(vec![
+                        ArrowField::new("a", DataType::Int32, true),
+                        ArrowField::new("b", DataType::Int32, true),
+                    ])),
+                    true,
+                ))),
+                true,
+            ),
+        ]);
+        Schema::try_from(&arrow).unwrap()
+    }
+
+    fn manifest_with_files(
+        schema: Schema,
+        files: Vec<(ConcreteFileVersion, Vec<i32>)>,
+    ) -> Manifest {
+        let data_files: Vec<_> = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, (version, field_ids))| {
+                let col_indices = (0..field_ids.len() as i32).collect();
+                DataFile::new(
+                    format!("{i}.lance"),
+                    field_ids,
+                    col_indices,
+                    version,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let fragments = if data_files.is_empty() {
+            vec![]
+        } else {
+            vec![Fragment {
+                files: data_files,
+                ..Fragment::new(0)
+            }]
+        };
+        Manifest::new(
+            schema,
+            Arc::new(fragments),
+            DataStorageFormat::new(ConcreteFileVersion::V2_1),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn test_plan_drop_columns_top_level_and_struct_pruning() {
+        let manifest = manifest_with_files(test_schema(), vec![]);
+        let dropped = plan_drop_columns(&manifest, &["note", "nested.x"]).unwrap();
+        assert!(dropped.field("note").is_none());
+        assert!(dropped.field("nested.x").is_none());
+        assert!(dropped.field("nested.y").is_some());
+
+        let parent_removed = plan_drop_columns(&manifest, &["nested.x", "nested.y"]).unwrap();
+        assert!(parent_removed.field("nested").is_none());
+    }
+
+    #[test]
+    fn test_plan_drop_columns_errors() {
+        let schema = test_schema();
+        let manifest = manifest_with_files(schema.clone(), vec![]);
+        assert!(plan_drop_columns(&manifest, &["missing"]).is_err());
+
+        let err = plan_drop_columns(&manifest, &["id", "note", "nested", "items"]).unwrap_err();
+        assert!(err.to_string().contains("Cannot drop all columns"));
+
+        let item_field_ids = schema.project(&["items"]).unwrap().field_ids();
+        let mixed = manifest_with_files(
+            schema,
+            vec![
+                (ConcreteFileVersion::V2_1, item_field_ids.clone()),
+                (ConcreteFileVersion::V2_2, item_field_ids),
+            ],
+        );
+        let err = plan_drop_columns(&mixed, &["items.item.a"]).unwrap_err();
+        assert!(err.to_string().contains("different metadata semantics"));
+    }
+
+    #[rstest]
+    #[case::plain("a", "b", &["a", "b.f2", "b.f3"])]
+    #[case::literal_backtick("a`b", "c`d", &["`a``b`", "`c``d`.f2", "`c``d`.f3"])]
+    #[case::quoted_name("`a`", "`b`", &["```a```", "```b```.f2", "```b```.f3"])]
+    fn test_exclude_fields(
+        #[case] scalar_name: &str,
+        #[case] struct_name: &str,
+        #[case] columns: &[&str],
+    ) {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new(scalar_name, DataType::Int32, false),
+            ArrowField::new(
+                struct_name,
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("f1", DataType::Utf8, true),
+                    ArrowField::new("f2", DataType::Boolean, false),
+                    ArrowField::new("f3", DataType::Float32, false),
+                ])),
+                true,
+            ),
+            ArrowField::new("c", DataType::Float64, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+
+        let projection = schema.project(columns).unwrap();
+        let excluded = exclude_schema(ConcreteFileVersion::V2_2, &schema, &projection).unwrap();
+
+        let expected_arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new(
+                struct_name,
+                DataType::Struct(Fields::from(vec![ArrowField::new(
+                    "f1",
+                    DataType::Utf8,
+                    true,
+                )])),
+                true,
+            ),
+            ArrowField::new("c", DataType::Float64, false),
+        ]);
+        assert_eq!(ArrowSchema::from(&excluded), expected_arrow_schema);
+    }
+
+    #[test]
+    fn test_plan_metadata_alter_columns() {
+        let schema = test_schema();
+        let note_id = schema.field("note").unwrap().id;
+        let updated = plan_metadata_alter_columns(
+            &schema,
+            &[
+                ColumnAlteration::new("note".into())
+                    .rename("comment".into())
+                    .set_nullable(true),
+                ColumnAlteration::new("id".into()).set_nullable(false),
+            ],
+        )
+        .unwrap();
+        assert!(updated.field("note").is_none());
+        let comment = updated.field("comment").unwrap();
+        assert_eq!(comment.id, note_id);
+        assert!(comment.nullable);
+        assert!(!updated.field("id").unwrap().nullable);
+
+        let loosened = plan_metadata_alter_columns(
+            &schema,
+            &[ColumnAlteration::new("id".into()).set_nullable(true)],
+        )
+        .unwrap();
+        assert!(loosened.field("id").unwrap().nullable);
+    }
+
+    #[test]
+    fn test_plan_metadata_alter_columns_rejects_invalid_and_data_changes() {
+        let schema = test_schema();
+        assert!(
+            plan_metadata_alter_columns(
+                &schema,
+                &[ColumnAlteration::new("missing".into()).rename("x".into())]
+            )
+            .is_err()
+        );
+        assert!(
+            plan_metadata_alter_columns(
+                &schema,
+                &[ColumnAlteration::new("note".into()).rename("id".into())]
+            )
+            .is_err()
+        );
+        assert!(
+            plan_metadata_alter_columns(
+                &schema,
+                &[ColumnAlteration::new("note".into()).cast_to(DataType::Int32)]
+            )
+            .is_err()
+        );
+        assert!(
+            plan_metadata_alter_columns(
+                &schema,
+                &[ColumnAlteration::new("note".into()).set_nullable(false)]
+            )
+            .is_err()
+        );
+    }
+}

@@ -22,6 +22,7 @@ use lance_core::{Error, Result, is_system_column};
 use lance_datafusion::expr::safe_coerce_scalar;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_linalg::distance::DistanceType;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceCollector};
@@ -235,6 +236,7 @@ pub struct LsmScanner {
     /// Session for opening SSTables (shares the base's caches).
     /// Defaults to the base table's session.
     session: Option<Arc<Session>>,
+    bounded_count_caller: Option<watch::Receiver<()>>,
     /// Store params for opening SSTables, reusing the base dataset's
     /// store. Defaults to the base table's params.
     store_params: Option<ObjectStoreParams>,
@@ -293,6 +295,7 @@ impl LsmScanner {
             with_memtable_gen: false,
             pk_columns,
             session,
+            bounded_count_caller: None,
             store_params,
             sstable_cache: None,
             warmer: None,
@@ -342,6 +345,7 @@ impl LsmScanner {
             with_memtable_gen: false,
             pk_columns,
             session: None,
+            bounded_count_caller: None,
             store_params: None,
             sstable_cache: None,
             warmer: None,
@@ -416,6 +420,20 @@ impl LsmScanner {
     pub fn with_session(mut self, session: Arc<Session>) -> Self {
         self.session = Some(session);
         self
+    }
+
+    /// Enable budgeted count and membership on a pinned fresh-tier view.
+    ///
+    /// Set the session read budget and the watermark for each shard first.
+    /// The caller closes the channel when the operation can no longer return
+    /// a result. Existing scan plans and explicit membership cuts are unchanged.
+    /// Count predicates must have bounded intermediates. Expanding functions
+    /// and unsupported expression forms return a resource error before planning.
+    #[doc(hidden)]
+    pub fn with_bounded_wal_count(mut self, caller: watch::Receiver<()>) -> Result<Self> {
+        self.bounded_count_caller = Some(caller);
+        self.strict_count_session()?;
+        Ok(self)
     }
 
     /// Set the store params used to open SSTables. Defaults to the
@@ -939,6 +957,29 @@ impl LsmScanner {
 
     /// Count the number of rows that match the query.
     pub async fn count_rows(&self) -> Result<u64> {
+        if let Some((session, caller)) = self.strict_count_session()? {
+            let collector = self.build_collector();
+            let schema = self.schema();
+            validate_projection_names(self.projection.as_deref(), &schema, &[])?;
+            let read = super::count::CountRead::new(
+                session,
+                caller.clone(),
+                self.store_params.as_ref(),
+                collector.collect()?,
+                &self.pk_columns,
+            )
+            .expect("strict count has an explicit read budget");
+            let planner = LsmScanPlanner::new(
+                collector,
+                self.pk_columns.clone(),
+                schema,
+                self.identity_schema.clone(),
+            )
+            .with_count_caller(caller.clone());
+            return read
+                .count_rows(&planner, &self.identity_schema, self.filter.as_ref())
+                .await;
+        }
         // Counting needs no JSON conversion, so skip decoding the values. A
         // plain scan needs none of the projected columns either, so it reads
         // only the key and filter columns instead of a possibly wide
@@ -980,6 +1021,19 @@ impl LsmScanner {
         watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
     ) -> Result<Vec<bool>> {
         let sources = self.build_collector().collect()?;
+        if watermarks.is_none()
+            && let Some((session, caller)) = self.strict_count_session()?
+        {
+            let read = super::count::CountRead::new(
+                session,
+                caller.clone(),
+                self.store_params.as_ref(),
+                sources,
+                &self.pk_columns,
+            )
+            .expect("strict count has an explicit read budget");
+            return read.contains_pks(pks).await;
+        }
         let memberships = super::block_list::fresh_tier_block_list(
             &sources,
             self.session.as_ref(),
@@ -1024,6 +1078,41 @@ impl LsmScanner {
             live = next_live;
         }
         Ok(contained)
+    }
+
+    fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {
+        let Some(caller) = &self.bounded_count_caller else {
+            return Ok(None);
+        };
+        let Some(session) = self
+            .session
+            .as_deref()
+            .filter(|session| session.read_budget().is_some())
+        else {
+            return Err(Error::invalid_input(
+                "bounded WAL count requires a session read budget",
+            ));
+        };
+        if !matches!(&self.base, BaseSource::PathOnly(_))
+            || self.watermarks.is_empty()
+            || self
+                .shard_snapshots
+                .iter()
+                .any(|shard| !self.watermarks.contains_key(&shard.shard_id))
+            || self
+                .in_memory_memtables
+                .keys()
+                .any(|shard| !self.watermarks.contains_key(shard))
+            || self.pk_columns.is_empty()
+            || self.search.has_search()
+            || self.limit.is_some()
+            || self.offset.is_some()
+        {
+            return Err(Error::invalid_input(
+                "bounded WAL count requires a pinned keyed fresh-tier scan without search, limit or offset",
+            ));
+        }
+        Ok(Some((session, caller)))
     }
 
     /// Build the data source collector.
@@ -1183,8 +1272,11 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::drop_matching_count(None)]
+    #[case::close_nonmatching_count(Some("id < 0"))]
     #[tokio::test]
-    async fn cancelling_count_stops_before_probing_the_next_matching_batch() {
+    async fn cancelling_count_stops_before_probing_the_next_batch(#[case] filter: Option<&str>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
 
@@ -1237,12 +1329,29 @@ mod tests {
                     },
                 );
 
-        probes.store(0, Ordering::Relaxed);
-        let mut count = Box::pin(scanner.count_rows());
-        assert!(matches!(futures::poll!(count.as_mut()), Poll::Pending));
-        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        let (caller, cancellation) = watch::channel(());
+        let scanner = if let Some(filter) = filter {
+            scanner
+                .with_session(Arc::new(Session::default().with_read_memory_limit(1 << 20)))
+                .with_bounded_wal_count(cancellation)
+                .unwrap()
+                .filter(filter)
+                .unwrap()
+        } else {
+            scanner
+        };
 
-        drop(count);
+        probes.store(0, Ordering::Relaxed);
+        {
+            let mut count = Box::pin(scanner.count_rows());
+            assert!(matches!(futures::poll!(count.as_mut()), Poll::Pending));
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            drop(caller);
+            if filter.is_some() {
+                let error = count.await.unwrap_err();
+                assert!(error.to_string().contains("WAL count stream closed"));
+            }
+        }
         drop(scanner);
         tokio::task::yield_now().await;
         assert_eq!(probes.load(Ordering::Relaxed), 1);

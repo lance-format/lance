@@ -685,6 +685,24 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         ..Default::default()
     };
     let before = entries_listed.load(Ordering::SeqCst);
+    let describe = |version| {
+        ns.describe_table_version(lance_namespace::models::DescribeTableVersionRequest {
+            id: request.id.clone(),
+            version: Some(version),
+            ..Default::default()
+        })
+    };
+    for v in [37, interleaved as i64] {
+        let record = describe(v).await.unwrap().version;
+        assert_eq!(record.version, v);
+        assert_eq!(record.manifest_size, Some(1));
+    }
+    assert_eq!(
+        entries_listed.load(Ordering::SeqCst),
+        before,
+        "resolving individual retention targets must not enumerate version history"
+    );
+    let before = entries_listed.load(Ordering::SeqCst);
     let page = ns.list_table_versions(request.clone()).await.unwrap();
     assert_eq!(
         page.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
@@ -723,6 +741,14 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     // An apparently complete V2 window still has to account for V1 aliases.
     let alias = ManifestNamingScheme::V1.manifest_path(&table_path, 37);
     ns.object_store.put(&alias, b"m").await.unwrap();
+    let expected = ns
+        .list_versions_under(&table_path, true, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| record.version == 37)
+        .unwrap();
+    assert_eq!(*describe(37).await.unwrap().version, expected);
     let err = ns.list_table_versions(request.clone()).await.unwrap_err();
     assert!(
         err.to_string()

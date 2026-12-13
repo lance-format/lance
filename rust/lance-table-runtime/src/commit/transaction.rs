@@ -22,7 +22,7 @@ use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::action::ApplyError;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
-    has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
+    validate_non_reusable_field_id_transition, validate_operation,
 };
 use prost::Message;
 use uuid::Uuid;
@@ -30,12 +30,12 @@ use uuid::Uuid;
 use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
-use crate::rowids::load_spilled_row_lineage;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
+use super::lineage::load_attempt_lineage;
 use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
@@ -62,26 +62,7 @@ pub(super) async fn build_config_for_attempt(
     let mut config = build_config
         .clone()
         .with_timestamp_nanos(hooks.timestamp_nanos());
-    let reads_existing_lineage = match &transaction.operation {
-        // An update resolves its new fragments' created-at versions from the
-        // existing fragments unless their writer placed them, and refreshes
-        // the existing last-updated-at versions of the offsets it rewrote in
-        // place (`updated_fragment_offsets`).
-        Operation::Update {
-            new_fragments,
-            updated_fragment_offsets,
-            ..
-        } => {
-            !new_fragments.iter().all(has_writer_placed_lineage)
-                || updated_fragment_offsets
-                    .as_ref()
-                    .is_some_and(|offsets| !offsets.0.is_empty())
-        }
-        Operation::DataOverlay { .. } => true,
-        _ => false,
-    };
-    if reads_existing_lineage {
-        let lineage = load_spilled_row_lineage(dataset, dataset.manifest.fragments.iter()).await?;
+    if let Some(lineage) = load_attempt_lineage(dataset, &transaction.operation).await? {
         config = config.with_spilled_row_lineage(lineage);
     }
     Ok(config)
@@ -1465,6 +1446,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

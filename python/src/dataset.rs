@@ -3631,13 +3631,14 @@ impl Dataset {
             namespace_client_managed_versioning,
             commit_timeout,
             base_store_params,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, append_idempotency_property = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3652,6 +3653,7 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        append_idempotency_property: Option<String>,
     ) -> PyResult<Self> {
         let base_store_params = base_store_params.map(base_store_params_from_options);
         let mut rust_transaction = transaction.extract::<PyLance<Transaction>>()?.0;
@@ -3777,6 +3779,10 @@ impl Dataset {
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
             .with_timeout(commit_timeout);
+
+        if let Some(property) = append_idempotency_property {
+            builder = builder.with_append_idempotency_property(property);
+        }
 
         match transaction.getattr("_staged_merge_write") {
             Ok(write) if !write.is_none() => {
@@ -4198,6 +4204,14 @@ impl Dataset {
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(changed)
+    }
+
+    fn start_tracking_index_minor_versions(&mut self) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.start_tracking_index_minor_versions())?
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        self.ds = Arc::new(new_self);
+        Ok(())
     }
 
     #[pyo3(signature = (values, *, replace = false))]

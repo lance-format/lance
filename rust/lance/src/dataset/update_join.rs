@@ -35,7 +35,9 @@ use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, stream};
 use lance_arrow::memory::MemoryAccumulator;
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
-use lance_core::datatypes::{BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema};
+use lance_core::datatypes::{
+    BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
+};
 use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
@@ -655,7 +657,9 @@ pub(super) async fn update_columns_with_options(
     options: UpdateColumnsOptions,
 ) -> Result<FragmentUpdateColumnsResult> {
     options.validate()?;
-    if fragment.schema().field(left_on).is_none() && left_on != ROW_ID && left_on != ROW_ADDR {
+    // Join keys are column names, matched literally like `right_on` below.
+    let left_exists = fragment.schema().fields.iter().any(|f| f.name == left_on);
+    if !left_exists && left_on != ROW_ID && left_on != ROW_ADDR {
         return Err(Error::invalid_input(format!(
             "Column {} does not exist in the left side fragment",
             left_on
@@ -682,7 +686,12 @@ pub(super) async fn update_columns_with_options(
                 field.name()
             )));
         }
-        if fragment.schema().field(field.name()).is_none() {
+        if !fragment
+            .schema()
+            .fields
+            .iter()
+            .any(|f| f.name == *field.name())
+        {
             return Err(Error::invalid_input(format!(
                 "Column {} in right side fragment does not exist in left side fragment",
                 field.name()
@@ -784,7 +793,9 @@ fn validate_key_types(
         ROW_ID | ROW_ADDR => DataType::UInt64,
         _ => fragment
             .schema()
-            .field(left_on)
+            .fields
+            .iter()
+            .find(|f| f.name == left_on)
             .ok_or_else(|| Error::invalid_input(format!("Column {} does not exist", left_on)))?
             .data_type(),
     };
@@ -842,13 +853,15 @@ async fn run_hash_update(
         .data_storage_format
         .lance_file_format();
 
+    // The updater takes field paths, so quote names that contain a backtick.
     let mut read_columns = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
-    if !read_columns.iter().any(|name| name == left_on) {
-        read_columns.push(left_on.to_string());
+    let left_path = format_field_path_minimal(&[left_on]);
+    if !read_columns.contains(&left_path) {
+        read_columns.push(left_path);
     }
     if !read_columns.iter().any(|name| name == ROW_ADDR) {
         read_columns.push(ROW_ADDR.to_string());
@@ -1459,7 +1472,7 @@ async fn run_external_update_inner(
     let mut update_projection = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
     if !update_projection.iter().any(|name| name == ROW_ADDR) {
         update_projection.push(ROW_ADDR.to_string());
@@ -1615,7 +1628,9 @@ async fn scan_left_encoded_keys(
     let read_schema = if left_on == ROW_ADDR || with_row_id {
         Schema::default()
     } else {
-        fragment.schema().project(&[left_on])?
+        fragment
+            .schema()
+            .project(&[format_field_path_minimal(&[left_on])])?
     };
     let batch_size_bytes_cap = u64::try_from(input_batch_cap).unwrap_or(u64::MAX);
     let mut file_reader_options = fragment

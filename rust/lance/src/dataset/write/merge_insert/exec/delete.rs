@@ -25,6 +25,7 @@ use datafusion::{
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use futures::StreamExt;
 use lance_core::ROW_ADDR;
+use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
 use roaring::RoaringTreemap;
 
 use crate::Dataset;
@@ -36,7 +37,7 @@ use crate::dataset::write::merge_insert::{
     create_duplicate_row_error, resolve_target_bases,
 };
 
-use super::{MergeInsertMetrics, apply_deletions};
+use super::MergeInsertMetrics;
 
 /// Specialized physical execution node for delete-only merge insert operations.
 ///
@@ -344,10 +345,12 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             )
             .await?;
 
-            let (updated_fragments, removed_fragment_ids) =
-                apply_deletions(&dataset, &delete_row_addrs)
-                    .await
-                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+            let AppliedDeletions {
+                updated_fragments,
+                removed_fragment_ids,
+            } = apply_deletions(dataset.table_view(), &delete_row_addrs)
+                .await
+                .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
 
             // A primary-key anti join depends on the absence of other target keys.
             // An empty filter records that dependency without claiming any inserted keys.

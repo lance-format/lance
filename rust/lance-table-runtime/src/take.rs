@@ -30,7 +30,7 @@ use lance_select::bitmap_to_ranges;
 use lance_table::rowids::compute_row_offset_array;
 
 use crate::rowids::resolve_take_row_ids;
-use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
+use crate::{FileFragment, FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
 pub use offsets::row_offsets_to_row_addresses;
@@ -119,7 +119,7 @@ impl Table {
     /// # }
     /// ```
     pub async fn take_rows(&self, row_ids: &[u64], projection: &Schema) -> Result<RecordBatch> {
-        let projection = TakeProjection::try_new(Arc::new(self.clone()), projection)?;
+        let projection = TakeProjection::try_new(self.manifest.clone(), projection)?;
         self.take_with_options(
             TakeSelection::RowIds(row_ids),
             &projection,
@@ -147,7 +147,7 @@ impl Table {
         projection: &Schema,
         io_parallelism: Option<NonZeroU32>,
     ) -> Result<RecordBatch> {
-        let projection = TakeProjection::try_new(Arc::new(self.clone()), projection)?;
+        let projection = TakeProjection::try_new(self.manifest.clone(), projection)?;
         self.take_with_options(
             TakeSelection::Indices(indices),
             &projection,
@@ -198,7 +198,9 @@ impl Table {
         options: TakeOptions,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
-        projection.take(self, selection, options, io_stats).await
+        self.view()
+            .take_with_options_with_io_stats(selection, projection, options, io_stats)
+            .await
     }
 
     /// Read the physical inputs for a caller's output expressions. An empty
@@ -224,10 +226,49 @@ impl Table {
         options: TakeOptions,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> BoxFuture<'a, Result<Option<RecordBatch>>> {
+        self.view().take_physical_with_io_stats(
+            selection,
+            projection,
+            with_row_offset,
+            options,
+            io_stats,
+        )
+    }
+}
+
+impl<'a> TableView<'a> {
+    /// Take rows while attributing current-format data-file I/O to `io_stats`.
+    #[doc(hidden)]
+    pub async fn take_with_options_with_io_stats(
+        &self,
+        selection: TakeSelection<'_>,
+        projection: &TakeProjection,
+        options: TakeOptions,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<RecordBatch> {
+        projection.take(*self, selection, options, io_stats).await
+    }
+
+    /// Read physical inputs while attributing current-format data-file I/O to `io_stats`.
+    #[doc(hidden)]
+    pub fn take_physical_with_io_stats<'b>(
+        self,
+        selection: TakeSelection<'b>,
+        projection: &'b Projection,
+        with_row_offset: bool,
+        options: TakeOptions,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> BoxFuture<'b, Result<Option<RecordBatch>>>
+    where
+        'a: 'b,
+    {
         // Keep fragment reader futures out of the layout of callers that
         // compose takes with deeply nested scan and index operations.
-        self.take_physical_impl(selection, projection, with_row_offset, options, io_stats)
-            .boxed()
+        async move {
+            self.take_physical_impl(selection, projection, with_row_offset, options, io_stats)
+                .await
+        }
+        .boxed()
     }
 
     async fn take_physical_impl(
@@ -243,8 +284,7 @@ impl Table {
         }
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
-                let row_addrs =
-                    row_offsets_to_row_addresses(&self.get_fragments(), indices).await?;
+                let row_addrs = self.row_offsets_to_row_addresses(indices).await?;
                 if let Some(position) = row_addrs
                     .iter()
                     .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
@@ -323,12 +363,17 @@ impl Table {
         Ok(Some(batch))
     }
 
-    async fn resolve_row_ids<'a>(
+    async fn resolve_row_ids<'b>(
         &self,
-        row_ids: &'a [u64],
+        row_ids: &'b [u64],
         options: TakeOptions,
-    ) -> Result<Cow<'a, [u64]>> {
-        let Some(resolved) = resolve_take_row_ids(self, row_ids, !options.ignore_deletions).await?
+    ) -> Result<Cow<'b, [u64]>> {
+        if !self.manifest.uses_stable_row_ids() {
+            return Ok(Cow::Borrowed(row_ids));
+        }
+        let table = self.to_table();
+        let Some(resolved) =
+            resolve_take_row_ids(&table, row_ids, !options.ignore_deletions).await?
         else {
             return Ok(Cow::Borrowed(row_ids));
         };
@@ -366,7 +411,7 @@ impl Table {
         }
         if contiguous {
             let fragment_id = first.fragment_id();
-            let fragment = self.get_fragment(fragment_id as usize).ok_or_else(|| {
+            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
                 Error::invalid_input(format!(
                     "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
                     row_addrs[0]
@@ -375,6 +420,7 @@ impl Table {
             if let Some(io_stats) = io_stats.as_ref() {
                 io_stats.record_fragments_selected(1);
             }
+            let fragment = FileFragment::new(Arc::new(self.to_table()), metadata.clone());
             let reader = fragment
                 .open_with_io_stats(&schema, config, io_stats)
                 .await?;
@@ -441,13 +487,13 @@ impl Table {
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
         // Own each fragment for the lifetime of its buffered read.
-        let table = Arc::new(self.clone());
+        let table = Arc::new(self.to_table());
         let mut groups = Vec::new();
         for addresses in sorted_addrs.chunk_by(|a, b| {
             RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
         }) {
             let fragment_id = RowAddress::from(addresses[0]).fragment_id();
-            let metadata = self.view().find_fragment(u64::from(fragment_id)).ok_or_else(|| {
+            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
                 if reorder {
                     Error::invalid_input(format!(
                         "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"

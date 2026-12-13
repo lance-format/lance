@@ -778,6 +778,17 @@ async fn test_cosine_pq_sq_scanner_scales_scores_and_bounds(
         }
     };
     check_mixed(&mixed_scan.try_into_batch().await.unwrap(), 1e-6);
+    let mixed_batch = scan(&dataset, &keys, 3, Some(0.30), Some(0.50));
+    let plan = mixed_batch.explain_plan(false).await.unwrap();
+    assert_eq!(
+        plan.contains("ANNIvfBatch"),
+        index_type == IndexType::IvfPq && !matches!(metadata, CosineIndexMetadata::Legacy),
+        "{plan}"
+    );
+    let results = mixed_batch.try_into_batch().await.unwrap();
+    for i in 0..keys.len() {
+        check_mixed(&rows_for_query(&results, i), 1e-6);
+    }
     if index_type == IndexType::IvfSq {
         let quantized = scan(&dataset, key.as_ref(), 3, Some(0.30), Some(0.50))
             .quantized_refine(2)
@@ -929,6 +940,28 @@ async fn test_ivf_rq_adaptive_range_and_unindexed_tail() {
     assert_eq!(complete.len(), 1);
     assert_eq!(complete[0].0, 65);
     assert!((complete[0].1 - (1.0 - 0.01_f32.cos())).abs() < 1e-6);
+
+    // Both keys need late probes, but must share the appended scan even
+    // when adaptive RQ and exact overfetch require scalar ANN searches.
+    let keys = vectors([0.0, 1.5]);
+    let mixed = |key: &dyn Array| {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, key, 4, Some("i < 4 OR i >= 64"), Some(2), true);
+        scan.search_effort(0.0).unwrap().refine(2);
+        scan
+    };
+    let scan = mixed(&keys);
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(plan.matches("LanceScan:").count(), 1, "{plan}");
+    let results = scan.try_into_batch().await.unwrap();
+    for i in 0..keys.len() {
+        let single = mixed(keys.value(i).as_ref())
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(single.num_rows(), 4);
+        assert_eq!(scores(&rows_for_query(&results, i)), scores(&single));
+    }
 }
 
 /// Batch search with adaptive nprobes must return exactly what each query
