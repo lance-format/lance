@@ -983,11 +983,13 @@ async fn test_v2_0_skewed_repack_split_and_rewrite_sizing_parity() {
         decode_concurrency: 1,
     };
 
-    // Part A: V2.0 Repack — force 16-row input batch to split into >= 2 chunks.
+    // Part A: V2.0 Repack — V2.0 pre-decode admission isolates the skewed 80 KiB row from
+    // the 15 narrow 64 B rows before decoding, emitting >= 2 bounded batches directly without
+    // overshooting into the post-decode splitter.
     let frag0 = table.manifest.fragments[0].clone();
     let field_ids: Vec<i32> = table.schema().fields.iter().map(|f| f.id).collect();
     let repack_opts = CompactionOptions {
-        batch_size: Some(16), // guarantee V2.0 yields one 16-row skewed batch > 64 KiB cap
+        batch_size: Some(16),
         ..Default::default()
     };
     let (repack_res, stats) = Box::pin(with_repack_split_stats(
@@ -1007,16 +1009,10 @@ async fn test_v2_0_skewed_repack_split_and_rewrite_sizing_parity() {
     .await;
     let repack_res = repack_res.unwrap();
     assert!(
-        stats.split_batches >= 1 && stats.split_pieces >= 2,
-        "expected V2.0 repack to split oversized batch into >=2 pieces, got {stats:?}"
-    );
-    assert!(
-        stats.max_decoded_batch_bytes > (policy.batch_size_bytes * 2) as usize,
-        "expected pre-split decoded V2.0 batch overshoot to be measured, got {stats:?}"
-    );
-    assert!(
-        stats.max_coexisting_split_bytes > stats.max_decoded_batch_bytes,
-        "expected coexisting source+pieces peak > pre-split batch size, got {stats:?}"
+        stats.decoded_batches >= 2
+            && stats.split_batches == 0
+            && stats.max_coexisting_split_bytes == 0,
+        "expected V2.0 pre-decode admission to isolate the skewed row into >=2 bounded batches without post-decode split overshoot, got {stats:?}"
     );
     let mut repacked_table = table.clone();
     commit_compaction(&mut repacked_table, vec![repack_res], &repack_opts)
@@ -1024,9 +1020,8 @@ async fn test_v2_0_skewed_repack_split_and_rewrite_sizing_parity() {
         .unwrap();
     assert_eq!(read_ordered_id_payloads(&repacked_table).await, expected);
 
-    // Part B: V2.0 Rewrite — exercise the actual rewrite reader splitting path (with
-    // metadata-derived batch sizing) and verify pre-split decoded bytes, split pieces,
-    // coexisting source+pieces peak, and ordered value parity.
+    // Part B: V2.0 Rewrite — verify V2.0 pre-decode admission similarly isolates the skewed
+    // row in both fragments without post-decode split overshoot, and preserves ordered parity.
     let rewrite_task = TaskData {
         fragments: repacked_table.manifest.fragments.as_ref().clone(),
         kind: CompactionTaskKind::RewriteFragments,
@@ -1049,16 +1044,10 @@ async fn test_v2_0_skewed_repack_split_and_rewrite_sizing_parity() {
     .await;
     let rewrite_res = rewrite_res.unwrap();
     assert!(
-        rewrite_stats.split_batches >= 1 && rewrite_stats.split_pieces >= 2,
-        "expected V2.0 rewrite reader to split oversized skewed batch into >=2 pieces, got {rewrite_stats:?}"
-    );
-    assert!(
-        rewrite_stats.max_decoded_batch_bytes > (policy.batch_size_bytes * 2) as usize,
-        "expected rewrite pre-split decoded V2.0 batch overshoot to be measured, got {rewrite_stats:?}"
-    );
-    assert!(
-        rewrite_stats.max_coexisting_split_bytes > rewrite_stats.max_decoded_batch_bytes,
-        "expected rewrite coexisting source+pieces peak > pre-split batch size, got {rewrite_stats:?}"
+        rewrite_stats.split_batches == 0
+            && rewrite_stats.split_pieces == 0
+            && rewrite_stats.max_coexisting_split_bytes == 0,
+        "expected V2.0 rewrite pre-decode admission to bound both fragments without post-decode split overshoot, got {rewrite_stats:?}"
     );
     commit_compaction(&mut repacked_table, vec![rewrite_res], &rewrite_opts)
         .await
