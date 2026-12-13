@@ -1296,15 +1296,17 @@ fn wkb_point(x: f64, y: f64) -> Vec<u8> {
 }
 
 #[rstest]
-#[case::single_page(10, 5, 2, &["num_items"])]
-#[case::partial_last_leaf(3, 5, 2, &["num_items", "num_pages"])]
-#[case::unique_page_size(2, 1, 3, &["page_size"])]
+#[case::single_page(10, 5, 2, &["num_items"], Some(10))]
+#[case::partial_last_leaf(3, 5, 2, &["num_items", "num_pages"], Some(3))]
+#[case::unique_page_size(2, 1, 3, &["page_size"], Some(2))]
+#[case::ambiguous_page_size(3, 1, 5, &["page_size"], None)]
 #[tokio::test]
 async fn test_rtree_missing_layout_metadata(
     #[case] page_size: u32,
     #[case] rows_per_fragment: i32,
     #[case] fragments: i32,
     #[case] omitted: &[&str],
+    #[case] expected_page_size: Option<u64>,
 ) {
     let dir = TempStrDir::default();
     let (schema, batches) = geo::batches(rows_per_fragment, fragments);
@@ -1364,7 +1366,7 @@ async fn test_rtree_missing_layout_metadata(
     assert_eq!(stats.index_entry_count.unwrap().count, (last + 1) as u64);
     assert_eq!(
         stats.segments[0].scalar.as_ref().unwrap().page_size,
-        Some(u64::from(page_size))
+        expected_page_size
     );
 }
 
