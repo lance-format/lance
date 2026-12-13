@@ -3258,6 +3258,7 @@ fn expand_generic_runs(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use super::*;
@@ -3268,11 +3269,13 @@ mod tests {
     use crate::encodings::logical::primitive::miniblock::MAX_MINIBLOCK_VALUES;
     #[cfg(any(feature = "lz4", feature = "zstd"))]
     use crate::encodings::physical::block::{CompressionConfig, CompressionScheme};
+    use crate::testing::{TestCases, check_round_trip_encoding_of_data};
     use crate::{
         buffer::LanceBuffer,
         compression::{BlockCompressor, BlockDecompressor},
     };
-    use arrow_array::Int32Array;
+    use arrow_array::{Int32Array, types::Int32Type};
+    use lance_datagen::{RowCount, array};
     use rstest::rstest;
 
     fn compress_miniblock(
@@ -4490,12 +4493,6 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn test_rle_encoding_verification() {
-        use crate::testing::{TestCases, check_round_trip_encoding_of_data};
-        use arrow_array::{Array, Int32Array};
-        use lance_datagen::{ArrayGenerator, RowCount};
-        use std::collections::HashMap;
-        use std::sync::Arc;
-
         let test_cases = TestCases::default()
             .with_expected_encoding("rle")
             .with_structural_encodings();
@@ -4509,20 +4506,8 @@ mod tests {
         );
         metadata_explicit.insert("lance-encoding:bss".to_string(), "off".to_string());
 
-        let mut generator = RleDataGenerator::new(vec![
-            i32::MIN,
-            i32::MIN,
-            i32::MIN,
-            i32::MIN,
-            i32::MIN + 1,
-            i32::MIN + 1,
-            i32::MIN + 1,
-            i32::MIN + 1,
-            i32::MIN + 2,
-            i32::MIN + 2,
-            i32::MIN + 2,
-            i32::MIN + 2,
-        ]);
+        let values = array::cycle::<Int32Type>(vec![i32::MIN, i32::MIN + 1, i32::MIN + 2]);
+        let mut generator = array::repeat(values, 4..=4).unwrap();
         let data_explicit = generator.generate_default(RowCount::from(10000)).unwrap();
         check_round_trip_encoding_of_data(vec![data_explicit], &test_cases, metadata_explicit)
             .await;
@@ -4565,53 +4550,12 @@ mod tests {
                     "lz4".to_string()
                 },
             );
-            let mut values = Vec::with_capacity(2048 * 4);
-            for run in 0..2048 {
-                values.extend(std::iter::repeat_n(i32::MIN + (run % 8), 4));
-            }
-            let arr = Arc::new(Int32Array::from(values)) as Arc<dyn Array>;
+            let values = array::cycle::<Int32Type>((i32::MIN..i32::MIN + 8).collect());
+            let mut generator = array::repeat(values, 4..=4).unwrap();
+            let arr = generator
+                .generate_default(RowCount::from(2048 * 4))
+                .unwrap();
             check_round_trip_encoding_of_data(vec![arr], &test_cases, metadata).await;
-        }
-    }
-
-    /// Generator that produces repetitive patterns suitable for RLE
-    #[derive(Debug)]
-    struct RleDataGenerator {
-        pattern: Vec<i32>,
-        idx: usize,
-    }
-
-    impl RleDataGenerator {
-        fn new(pattern: Vec<i32>) -> Self {
-            Self { pattern, idx: 0 }
-        }
-    }
-
-    impl lance_datagen::ArrayGenerator for RleDataGenerator {
-        fn generate(
-            &mut self,
-            _length: lance_datagen::RowCount,
-            _rng: &mut rand_xoshiro::Xoshiro256PlusPlus,
-        ) -> std::result::Result<std::sync::Arc<dyn arrow_array::Array>, arrow_schema::ArrowError>
-        {
-            use arrow_array::Int32Array;
-            use std::sync::Arc;
-
-            // Generate enough repetitive data to trigger RLE
-            let mut values = Vec::new();
-            for _ in 0..10000 {
-                values.push(self.pattern[self.idx]);
-                self.idx = (self.idx + 1) % self.pattern.len();
-            }
-            Ok(Arc::new(Int32Array::from(values)))
-        }
-
-        fn data_type(&self) -> &arrow_schema::DataType {
-            &arrow_schema::DataType::Int32
-        }
-
-        fn element_size_bytes(&self) -> Option<lance_datagen::ByteCount> {
-            Some(lance_datagen::ByteCount::from(4))
         }
     }
 
