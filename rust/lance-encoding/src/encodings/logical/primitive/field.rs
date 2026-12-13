@@ -1037,6 +1037,9 @@ impl StructuralPrimitiveFieldScheduler {
                     mini_block,
                     decompressors,
                 )?;
+                if allow_simple_sharding && list_read_mode.is_none() {
+                    scheduler.enable_sharding_for(&target_field.data_type());
+                }
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
                     data_type: target_field.data_type(),
