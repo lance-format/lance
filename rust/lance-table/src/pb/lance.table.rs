@@ -933,6 +933,8 @@ pub struct Manifest {
     ///    A writer must preserve the word on every segment it carries forward, and
     ///    must leave alone every segment whose declared flags it does not
     ///    recognize.
+    /// * 1 << 26: table_uuid is present. Writers must preserve the UUID across
+    ///    versions and branches. This bit must never be set in reader_feature_flags.
     #[prost(uint64, tag = "10")]
     pub writer_feature_flags: u64,
     /// Highest fragment id ever allocated or reserved in this lineage.
@@ -1039,6 +1041,12 @@ pub struct Manifest {
     /// FLAG_NON_REUSABLE_FIELD_IDS, even after all definitions have been removed.
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
+    /// Persistent identity of this table, shared by its versions and branches.
+    /// Creation and independent shallow or deep clones assign a fresh UUID v4.
+    /// Older tables without an identity leave this field and writer bit 26 unset.
+    /// The field and writer bit must either both be present or both be absent.
+    #[prost(message, optional, tag = "27")]
+    pub table_uuid: ::core::option::Option<Uuid>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {

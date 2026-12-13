@@ -1504,6 +1504,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         branch: m.branch.clone(),
         clustering: m.clustering.iter().map(pb::Clustering::from).collect(),
         max_clustering_id: m.max_clustering_id,
+        table_uuid: None,
         writer_version: m
             .writer_version
             .as_ref()

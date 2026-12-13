@@ -198,6 +198,8 @@ message Manifest {
    *   A writer must preserve the word on every segment it carries forward, and
    *   must leave alone every segment whose declared flags it does not
    *   recognize.
+   * * 1 << 26: table_uuid is present. Writers must preserve the UUID across
+   *   versions and branches. This bit must never be set in reader_feature_flags.
    */
   uint64 writer_feature_flags = 10;
 
@@ -335,6 +337,12 @@ message Manifest {
    */
   uint32 max_clustering_id = 26;
 
+  /* Persistent identity of this table, shared by its versions and branches.
+   * Creation and independent shallow or deep clones assign a fresh UUID v4.
+   * Older tables without an identity leave this field and writer bit 26 unset.
+   * The field and writer bit must either both be present or both be absent.
+   */
+  optional UUID table_uuid = 27;
 } // Manifest
 
 // external dataset base path
