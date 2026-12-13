@@ -4,6 +4,7 @@
 use arrow::array::{RecordBatch, RecordBatchIterator, StructArray};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::record_batch::RecordBatchReader;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use jni::objects::{JByteArray, JIntArray, JMap, JValue, JValueGen};
 use jni::{
@@ -336,7 +337,7 @@ fn create_fragment<'a>(
     file_write_options: JObject,                // FileWriteOptions
     schema_addr: jlong,
     session_handle: jlong, // Session handle, 0 means no session
-    source: impl StreamingWriteSource,
+    source: impl RecordBatchReader + StreamingWriteSource + 'static,
 ) -> Result<JObject<'a>> {
     let path_str = dataset_uri.extract(env)?;
 
@@ -386,19 +387,19 @@ fn create_fragment<'a>(
         });
     }
 
-    let mut builder = FragmentCreateBuilder::new(&path_str).write_params(&write_params);
-    let schema;
-    if schema_addr != 0 {
+    let builder = FragmentCreateBuilder::new(&path_str).write_params(&write_params);
+    let fragments = if schema_addr == 0 {
+        block_on(builder.write_fragments(source))?
+    } else {
         let c_schema_ptr = schema_addr as *mut FFI_ArrowSchema;
         let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
         let arrow_schema = ArrowSchema::try_from(&c_schema)?;
         // Schema::try_from restores Lance field IDs from the LANCE_FIELD_ID_KEY
         // metadata inserted by LanceSchema.asArrowSchemaWithFieldIds().
-        schema = Schema::try_from(&arrow_schema)?;
-        builder = builder.schema(&schema);
-    }
-
-    let fragments = block_on(builder.write_fragments(source))?;
+        let schema = Schema::try_from(&arrow_schema)?;
+        let source = narrow_reader_for_lance(Box::new(source), &arrow_schema)?;
+        block_on(builder.schema(&schema).write_fragments(source))?
+    };
     export_vec(env, &fragments)
 }
 

@@ -325,12 +325,20 @@ impl<'a> CleanupTask<'a> {
             .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
             .boxed();
 
+        let store = &self.dataset.table_state.object_store;
         let all_files = stream::iter(vec![
             unreferenced_files,
             local_staging_files,
             manifest_files,
         ])
-        .flatten();
+        .flatten()
+        .try_filter_map(|file| async move {
+            let pinned = self
+                .tags
+                .protects_file(store, &file.path, Some(file.size_bytes))
+                .await?;
+            Ok((!pinned).then_some(file))
+        });
         let all_files_to_remove = all_files.map(|file| -> Result<CleanupFile> {
             let file = file?;
             if deletes_files {

@@ -248,7 +248,7 @@ impl<'a> CommitBuilder<'a> {
 
     /// Pass a commit handler to use for the dataset.
     ///
-    /// Takes precedence over the destination dataset's own handler. If not
+    /// An override must preserve a managed destination's catalog. If not
     /// set, a `Dataset` destination commits through its own handler and a
     /// `Uri` destination resolves one using the selected store and URI.
     pub fn with_commit_handler(mut self, commit_handler: Arc<dyn CommitHandler>) -> Self {
@@ -767,9 +767,9 @@ impl<'a> CommitBuilder<'a> {
             CommitDestination::Table(dataset) => (
                 dataset.state.object_store.clone(),
                 dataset.state.base.clone(),
-                self.commit_handler
-                    .clone()
-                    .unwrap_or_else(|| dataset.state.commit_handler.clone()),
+                dataset
+                    .state
+                    .resolve_commit_handler(self.commit_handler.as_ref())?,
             ),
             CommitDestination::Uri(uri) => {
                 let commit_handler = match (&self.object_store, &self.commit_handler) {

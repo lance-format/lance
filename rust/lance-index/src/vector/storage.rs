@@ -701,7 +701,7 @@ impl QueryScratchPool {
     fn reserve_pooled_slot(&self) -> bool {
         let limit = self.scratches.capacity();
         self.created
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < limit).then_some(count + 1)
             })
             .is_ok()
