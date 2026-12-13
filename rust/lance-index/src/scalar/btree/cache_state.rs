@@ -112,7 +112,7 @@ impl PageKeySlots {
             chunk
         } else if self
             .allocated_chunks
-            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |count| {
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |count| {
                 (count < MAX_PAGE_KEY_CHUNKS).then_some(count + 1)
             })
             .is_ok()
@@ -1139,7 +1139,7 @@ mod tests {
             .await;
         assert!(
             btree
-                .get_cached_page(overflow_page)
+                .get_cached_page(overflow_page, &crate::metrics::NoOpMetricsCollector)
                 .await
                 .unwrap()
                 .is_some(),

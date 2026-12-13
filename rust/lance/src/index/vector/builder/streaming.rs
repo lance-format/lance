@@ -904,6 +904,8 @@ mod tests {
             metadata: Default::default(),
             clustering_id: None,
             covering_fields: vec![],
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -1910,6 +1912,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_oversized_flat_partition_zero_preserves_writer_options() {
         struct MultiBatchShuffleReader {
             schema: Arc<ArrowSchema>,
@@ -2150,6 +2153,160 @@ mod tests {
             vec![0usize],
             "partition 0 must take the streaming path while partition 1 stays ordinary"
         );
+
+        // 3. Reusing the exact 3-batch streaming fixture with `colocate_partition_pages = true`
+        //    and an 8 KiB `data_cache_bytes` cap (4 KiB per column): partition 0's `_rowid`
+        //    (120 × 8 B = 960 B) stays 1 exact page while `flat` (3 × 5 KiB) flushes >= 2
+        //    contiguous pages. Cold read of partition 0 must execute in strictly 1 read IOP
+        //    covering the exact partition byte span and match single-GET=0 bit-for-bit.
+        let reader_coloc: Arc<dyn ShuffleReader> = Arc::new(MultiBatchShuffleReader {
+            schema: shuffle_schema.clone(),
+            partitions: vec![
+                vec![
+                    make_shuffle_batch(0, 0, 40),
+                    make_shuffle_batch(0, 40, 40),
+                    make_shuffle_batch(0, 80, 40),
+                ],
+                vec![make_shuffle_batch(1, 1000, 4)],
+            ],
+        });
+        let coloc_path = Path::from(dir.as_ref()).join("p0_stream_coloc_multipage.lance");
+        let cfg_coloc = FreshFlatStreamConfig {
+            store: store.clone(),
+            storage_path: coloc_path.clone(),
+            format_version: ConcreteFileVersion::V2_2,
+            transpose_codes: false,
+            column: "vec".to_string(),
+            quantizer: quantizer.clone(),
+            storage_schema: storage_schema.clone(),
+            frag_reuse_index: None,
+            memory_budget_bytes: 16 * 1024,
+        };
+        let opts_coloc = FileWriterOptions {
+            data_cache_bytes: Some(8192),
+            ..Default::default()
+        };
+        let (sw, w0, _) =
+            make_fresh_flat_stream_writer(reader_coloc.clone(), 0, cfg_coloc.clone())(
+                None,
+                true,
+                opts_coloc.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w0, 120);
+        let (mut sw, w1, _) =
+            make_fresh_flat_stream_writer(reader_coloc, 1, cfg_coloc)(sw, true, opts_coloc)
+                .await
+                .unwrap();
+        assert_eq!(w1, 4);
+        sw.take().unwrap().finish().await.unwrap();
+
+        let sched = ScanScheduler::new(
+            store_arc.clone(),
+            SchedulerConfig::max_bandwidth(&store_arc),
+        );
+        let fr = lance_file::reader::FileReader::try_open(
+            sched
+                .open_file(&coloc_path, &lance_io::utils::CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            lance_file::reader::FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let rowid_pages: Vec<u64> = fr.metadata().column_metadatas[0]
+            .pages
+            .iter()
+            .map(|p| p.length)
+            .collect();
+        let vec_pages: Vec<u64> = fr.metadata().column_metadatas[1]
+            .pages
+            .iter()
+            .map(|p| p.length)
+            .collect();
+        assert_eq!(
+            rowid_pages,
+            vec![120, 4],
+            "streamed colocated partition 0 must have 1 exact _rowid page"
+        );
+        assert!(
+            vec_pages.len() >= 3 && vec_pages[..vec_pages.len() - 1].iter().sum::<u64>() == 120,
+            "streamed colocated partition 0 must have >= 2 wide vector pages, got {vec_pages:?}"
+        );
+        let mut min_off = u64::MAX;
+        let mut max_end = 0u64;
+        for cm in &fr.metadata().column_metadatas {
+            let mut row = 0u64;
+            for p in &cm.pages {
+                if row < 120 {
+                    for (&off, &sz) in p.buffer_offsets.iter().zip(p.buffer_sizes.iter()) {
+                        if sz > 0 {
+                            min_off = min_off.min(off);
+                            max_end = max_end.max(off + sz);
+                        }
+                    }
+                }
+                row += p.length;
+            }
+        }
+        let expected_span_bytes = max_end - min_off;
+        // Baseline (single-GET disabled) vs enabled cold read of partition 0 (`0..120`).
+        // SAFETY: serialized within this test (no concurrent single_get env mutations in unit test).
+        unsafe {
+            std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "0");
+        }
+        let base_batches: Vec<RecordBatch> = fr
+            .read_stream(
+                lance_io::ReadBatchParams::Range(0..120),
+                120,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let _ = store_arc.io_stats_incremental();
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
+        }
+        let sg_batches: Vec<RecordBatch> = fr
+            .read_stream(
+                lance_io::ReadBatchParams::Range(0..120),
+                120,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let io_after = store_arc.io_stats_incremental();
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
+        }
+        assert_eq!(
+            io_after.read_iops, 1,
+            "cold multi-page streamed partition read must execute in strictly 1 read IOP"
+        );
+        assert_eq!(
+            io_after.read_bytes, expected_span_bytes,
+            "cold multi-page streamed partition read must fetch exact expected span bytes"
+        );
+        let base_cat =
+            arrow_select::concat::concat_batches(base_batches[0].schema_ref(), &base_batches)
+                .unwrap();
+        let sg_cat =
+            arrow_select::concat::concat_batches(sg_batches[0].schema_ref(), &sg_batches).unwrap();
+        assert_eq!(base_cat, sg_cat);
     }
 
     #[tokio::test]

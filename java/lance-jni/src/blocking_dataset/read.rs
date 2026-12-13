@@ -8,17 +8,23 @@ use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::handle_from_session;
 use crate::traits::{IntoJava, export_vec};
-use arrow::datatypes::Schema;
+use arrow::array::Float32Array;
+use arrow::datatypes::{DataType, Schema};
 use arrow::ffi::FFI_ArrowSchema;
 use arrow::ipc::writer::StreamWriter;
 use jni::JNIEnv;
-use jni::objects::{JLongArray, JObject, JString, JValue};
+use jni::objects::{JFloatArray, JLongArray, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong};
+use lance::dataset::retrieval::{
+    MaskDomain, ScoreDomain, VectorCandidates, refine_vector_candidates,
+};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::ExprFilter;
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{ProjectionRequest, Version, fragment_slice_planning_metadata};
+use lance::index::vector::utils::get_vector_type;
 use lance::table::format::Fragment;
+use lance_linalg::distance::DistanceType;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -782,6 +788,138 @@ fn inner_get_row_addresses<'local>(
     let arr = env.new_long_array(addrs.len() as i32)?;
     env.set_long_array_region(&arr, 0, &addrs)?;
     Ok(arr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeRefineVectorCandidates<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    metric: JString,
+    query_vectors: JObjectArray,
+    row_ids: JObjectArray,
+    k: jint,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_refine_vector_candidates(
+            &mut env,
+            java_dataset,
+            column,
+            metric,
+            query_vectors,
+            row_ids,
+            k,
+        )
+    )
+}
+
+fn inner_refine_vector_candidates<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    metric: JString,
+    query_vectors: JObjectArray,
+    row_ids: JObjectArray,
+    k: jint,
+) -> Result<JObject<'local>> {
+    let column: String = env.get_string(&column)?.into();
+    let metric: String = env.get_string(&metric)?.into();
+    let metric = DistanceType::try_from(metric.as_str())?;
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let (vector_type, element_type) = get_vector_type(dataset.inner.schema(), &column)?;
+    let dimension = match (vector_type, element_type) {
+        (DataType::FixedSizeList(_, dimension), DataType::Float32) if dimension > 0 => dimension,
+        _ => {
+            return Err(Error::input_error(format!(
+                "Column '{column}' must be a fixed-size Float32 vector with positive dimension"
+            )));
+        }
+    };
+    let query_count = env.get_array_length(&query_vectors)?;
+    let mut vectors = Vec::new();
+    let mut candidate_ids = Vec::new();
+    let mut query_indices = Vec::new();
+    let mut ids = Vec::new();
+    for query_index in 0..query_count {
+        env.with_local_frame(2, |env| {
+            let vector = JFloatArray::from(env.get_object_array_element(&query_vectors, query_index)?);
+            if vector.is_null() || env.get_array_length(&vector)? != dimension {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain {dimension} values for column '{column}'"
+                )));
+            }
+            let start = vectors.len();
+            vectors.resize(start + dimension as usize, 0.0);
+            env.get_float_array_region(&vector, 0, &mut vectors[start..])?;
+
+            let row_ids = JLongArray::from(env.get_object_array_element(&row_ids, query_index)?);
+            if row_ids.is_null() {
+                return Err(Error::input_error(format!("rowIds[{query_index}] cannot be null")));
+            }
+            ids.resize(env.get_array_length(&row_ids)? as usize, 0);
+            env.get_long_array_region(&row_ids, 0, &mut ids)?;
+            candidate_ids.extend(ids.iter().map(|&row_id| row_id as u64));
+            query_indices.extend(std::iter::repeat_n(query_index, ids.len()));
+            Ok(())
+        })?;
+    }
+
+    let candidates = VectorCandidates {
+        distances: vec![0.0; candidate_ids.len()],
+        row_ids: candidate_ids,
+        query_indices: Some(query_indices),
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: ScoreDomain::ExactDistance { metric },
+    };
+    let refined = block_on(refine_vector_candidates(
+        &dataset.inner,
+        &column,
+        metric,
+        &Float32Array::from(vectors),
+        true,
+        candidates,
+        k as usize,
+        None,
+        None,
+        None,
+    ))?;
+
+    let mut per_query = vec![Vec::new(); query_count as usize];
+    if let Some(indices) = refined.query_indices {
+        for ((row_id, distance), query_index) in refined
+            .row_ids
+            .into_iter()
+            .zip(refined.distances)
+            .zip(indices)
+        {
+            per_query[query_index as usize].push((row_id, distance));
+        }
+    }
+    let candidate_class = env.find_class("org/lance/index/vector/RefinedVectorCandidate")?;
+    let result = env.new_object_array(
+        query_count,
+        "[Lorg/lance/index/vector/RefinedVectorCandidate;",
+        JObject::null(),
+    )?;
+    for (query_index, candidates) in (0..query_count).zip(per_query) {
+        env.with_local_frame(2, |env| {
+            let array =
+                env.new_object_array(candidates.len() as jint, &candidate_class, JObject::null())?;
+            for (offset, (row_id, distance)) in candidates.into_iter().enumerate() {
+                let candidate = env.new_object(
+                    &candidate_class,
+                    "(JF)V",
+                    &[JValue::Long(row_id as jlong), JValue::Float(distance)],
+                )?;
+                let candidate = env.auto_local(candidate);
+                env.set_object_array_element(&array, offset as jint, &*candidate)?;
+            }
+            env.set_object_array_element(&result, query_index, array)?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    Ok(result.into())
 }
 
 #[unsafe(no_mangle)]

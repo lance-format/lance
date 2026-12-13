@@ -4,6 +4,7 @@
 //! Python dataset delta bindings.
 
 use chrono::{DateTime, Utc};
+use lance::dataset::delta::DeltaScanOptions;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
@@ -32,11 +33,20 @@ impl DatasetDelta {
     }
 
     /// Get inserted rows between begin_version (exclusive) and end_version (inclusive) as a stream reader.
-    fn get_inserted_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (columns=None))]
+    fn get_inserted_rows<'py>(
+        &self,
+        py: Python<'py>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         use arrow::pyarrow::IntoPyArrow;
         use arrow_array::RecordBatchReader;
+        let mut options = DeltaScanOptions::default();
+        if let Some(columns) = columns {
+            options = options.with_columns(columns);
+        }
         let stream = rt()
-            .block_on(None, self.inner.get_inserted_rows())?
+            .block_on(None, self.inner.get_inserted_rows_with_options(&options))?
             .infer_error()?;
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
         reader.into_pyarrow(py)

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod staging;
+
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
@@ -50,7 +52,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
-use roaring::RoaringTreemap;
+use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
 use snafu::ResultExt;
 
 /// Collect a field id and all of its descendant field ids (pre-order). A struct
@@ -640,25 +642,34 @@ impl UpdateJob {
         if !legacy_blob_ids.is_empty() {
             scanner.blob_handling(BlobHandling::SomeBlobsBinary(legacy_blob_ids));
         }
+        let use_row_addr_staging = self.dataset.manifest.uses_stable_row_ids()
+            && self.dataset.supports_physical_row_selection();
         let has_blob_v2_columns = self
             .dataset
             .schema()
             .fields_pre_order()
             .any(|field| field.is_blob_v2());
-        if has_blob_v2_columns {
-            scanner.with_row_address();
-        }
-        scanner.with_row_id();
-        // The rewritten rows keep their created-at versions. On a table that
-        // may spill, read them here, where the source rows are in hand: once
-        // their row ids spill the commit can no longer look them up. Elsewhere
-        // the commit looks them up from the inline row ids, and reading them
-        // would only build a column for every scanned row.
         let mut projection = plan.scan_schema.clone();
-        if spill_budget.is_some() {
-            projection
-                .fields
-                .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+        if use_row_addr_staging {
+            // Capture physical addresses directly from the matched scan so we
+            // avoid eager per-fragment lineage reads on unmatched fragments and
+            // skip the dataset-wide reverse row-ID index build for deletions.
+            scanner.with_row_address();
+        } else {
+            if has_blob_v2_columns {
+                scanner.with_row_address();
+            }
+            scanner.with_row_id();
+            // The rewritten rows keep their created-at versions. On a table that
+            // may spill, read them here, where the source rows are in hand: once
+            // their row ids spill the commit can no longer look them up. Elsewhere
+            // the commit looks them up from the inline row ids, and reading them
+            // would only build a column for every scanned row.
+            if spill_budget.is_some() {
+                projection
+                    .fields
+                    .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+            }
         }
         scanner.project_with_schema(&projection)?;
 
@@ -670,12 +681,25 @@ impl UpdateJob {
             .try_into_dfstream(scanner.execution_options())
             .await?;
 
-        // We keep track of seen row ids so we can delete them from the existing
-        // fragments and then set the row id segments in the new fragments.
-        let (stream, row_id_rx) = make_rowid_capture_stream(
-            from_datafusion_stream(stream),
-            self.dataset.manifest.uses_stable_row_ids(),
-        )?;
+        // Track matched row identities/addresses so we can delete them from the
+        // existing fragments and carry lineage onto the rewritten fragments.
+        enum CapturedUpdateRows {
+            RowAddrs(std::sync::mpsc::Receiver<staging::CapturedRowAddrs>),
+            RowIds(std::sync::mpsc::Receiver<crate::dataset::utils::CapturedRowIds>),
+        }
+        let (stream, captured_rx) = if use_row_addr_staging {
+            let (stream, rx) = staging::make_rowaddr_capture_stream(
+                from_datafusion_stream(stream),
+                has_blob_v2_columns,
+            )?;
+            (stream, CapturedUpdateRows::RowAddrs(rx))
+        } else {
+            let (stream, rx) = make_rowid_capture_stream(
+                from_datafusion_stream(stream),
+                self.dataset.manifest.uses_stable_row_ids(),
+            )?;
+            (stream, CapturedUpdateRows::RowIds(rx))
+        };
 
         let scan_schema = stream.schema();
         let expected_schema: ArrowSchema = (&plan.scan_schema).into();
@@ -801,36 +825,119 @@ impl UpdateJob {
         )
         .await?;
 
-        let removed_row_ids = row_id_rx
-            .try_recv()
-            .map_err(|err| Error::internal(format!("Failed to receive row ids: {}", err)))?;
+        let num_updated_rows = new_fragments
+            .iter()
+            .map(|f| f.physical_rows.unwrap() as u64)
+            .sum::<u64>();
 
-        if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
-            let placed = self
-                .place_rewritten_lineage(
-                    &mut new_fragments,
-                    row_id_sequence,
-                    removed_row_ids.created_at_sequence(),
-                    spill_budget,
-                )
+        let row_addrs = match captured_rx {
+            CapturedUpdateRows::RowAddrs(addr_rx) => {
+                let captured_addrs = match addr_rx.try_recv() {
+                    Ok(captured) => captured,
+                    Err(err) => {
+                        cleanup_data_fragments(
+                            &self.dataset.table_state.object_store,
+                            &self.dataset.table_state.base,
+                            None,
+                            &new_fragments,
+                        )
+                        .await;
+                        return Err(Error::internal(format!(
+                            "Failed to receive row addresses: {}",
+                            err
+                        )));
+                    }
+                };
+                let stage_result = async {
+                    let (row_addrs, touched_fragment_ids) =
+                        staging::resolve_captured_row_addrs(&captured_addrs, num_updated_rows)?;
+                    if row_addrs.is_empty() {
+                        return Ok(row_addrs);
+                    }
+                    let loaded = staging::load_touched_fragment_lineage(
+                        &self.dataset,
+                        &touched_fragment_ids,
+                        spill_budget.is_some(),
+                    )
+                    .await?;
+                    let (row_id_sequence, created_at_sequence) = staging::gather_carried_lineage(
+                        &captured_addrs,
+                        &loaded,
+                        spill_budget.is_some(),
+                    )?;
+                    self.place_rewritten_lineage(
+                        &mut new_fragments,
+                        &row_id_sequence,
+                        created_at_sequence.as_ref(),
+                        spill_budget,
+                    )
+                    .await?;
+                    Ok(row_addrs)
+                }
                 .await;
-            if let Err(e) = placed {
-                cleanup_data_fragments(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                    None,
-                    &new_fragments,
-                )
-                .await;
-                return Err(e);
+                match stage_result {
+                    Ok(row_addrs) => row_addrs,
+                    Err(e) => {
+                        cleanup_data_fragments(
+                            &self.dataset.table_state.object_store,
+                            &self.dataset.table_state.base,
+                            None,
+                            &new_fragments,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
             }
+            CapturedUpdateRows::RowIds(row_id_rx) => {
+                let removed_row_ids = row_id_rx.try_recv().map_err(|err| {
+                    Error::internal(format!("Failed to receive row ids: {}", err))
+                })?;
+
+                if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
+                    let placed = self
+                        .place_rewritten_lineage(
+                            &mut new_fragments,
+                            row_id_sequence,
+                            removed_row_ids.created_at_sequence(),
+                            spill_budget,
+                        )
+                        .await;
+                    if let Err(e) = placed {
+                        cleanup_data_fragments(
+                            &self.dataset.table_state.object_store,
+                            &self.dataset.table_state.base,
+                            None,
+                            &new_fragments,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
+
+                // Apply deletions
+                let row_id_index = get_row_id_index(&self.dataset).await?;
+                removed_row_ids
+                    .row_addrs(row_id_index.as_deref())?
+                    .into_owned()
+            }
+        };
+
+        if row_addrs.is_empty() && new_fragments.is_empty() {
+            return Ok(UpdateData {
+                removed_fragment_ids: Vec::new(),
+                old_fragments: Vec::new(),
+                new_fragments,
+                affected_rows: RowAddrTreeMap::new(),
+                num_updated_rows: 0,
+            });
         }
 
-        // Apply deletions
-        let row_id_index = get_row_id_index(&self.dataset).await?;
-        let row_addrs = removed_row_ids.row_addrs(row_id_index.as_deref())?;
-        let deletions_result = self.apply_deletions(&row_addrs).await;
-        let (old_fragments, removed_fragment_ids) = match deletions_result {
+        let deletions_result = apply_deletions(self.dataset.table_view(), &row_addrs).await;
+        let AppliedDeletions {
+            updated_fragments: old_fragments,
+            removed_fragment_ids,
+        } = match deletions_result {
             Ok(v) => v,
             Err(e) => {
                 cleanup_data_fragments(
@@ -843,12 +950,7 @@ impl UpdateJob {
                 return Err(e);
             }
         };
-        let affected_rows = RowAddrTreeMap::from(row_addrs.as_ref().clone());
-
-        let num_updated_rows = new_fragments
-            .iter()
-            .map(|f| f.physical_rows.unwrap() as u64)
-            .sum::<u64>();
+        let affected_rows = RowAddrTreeMap::from(row_addrs);
 
         Ok(UpdateData {
             removed_fragment_ids,
@@ -1049,55 +1151,6 @@ impl UpdateJob {
             )));
         }
         Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
-    }
-
-    /// Use previous found rows ids to delete rows from existing fragments.
-    ///
-    /// Returns the set of modified fragments and removed fragments, if any.
-    async fn apply_deletions(
-        &self,
-        removed_row_addrs: &RoaringTreemap,
-    ) -> Result<(Vec<Fragment>, Vec<u64>)> {
-        let bitmaps = Arc::new(removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>());
-
-        enum FragmentChange {
-            Unchanged,
-            Modified(Box<Fragment>),
-            Removed(u64),
-        }
-
-        let mut updated_fragments = Vec::new();
-        let mut removed_fragments = Vec::new();
-
-        let mut stream = futures::stream::iter(self.dataset.get_fragments())
-            .map(move |fragment| {
-                let bitmaps_ref = bitmaps.clone();
-                async move {
-                    let fragment_id = fragment.id();
-                    if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                        match fragment.extend_deletions(*bitmap).await {
-                            Ok(Some(new_fragment)) => {
-                                Ok(FragmentChange::Modified(Box::new(new_fragment.into())))
-                            }
-                            Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        Ok(FragmentChange::Unchanged)
-                    }
-                }
-            })
-            .buffer_unordered(self.dataset.table_state.object_store.io_parallelism());
-
-        while let Some(res) = stream.next().await.transpose()? {
-            match res {
-                FragmentChange::Unchanged => {}
-                FragmentChange::Modified(fragment) => updated_fragments.push(*fragment),
-                FragmentChange::Removed(fragment_id) => removed_fragments.push(fragment_id),
-            }
-        }
-
-        Ok((updated_fragments, removed_fragments))
     }
 }
 
@@ -2940,7 +2993,7 @@ mod tests {
             .count()
     }
 
-    /// Site 4 in PR #6320: when `UpdateJob::apply_deletions` fails after the new
+    /// Site 4 in PR #6320: when `write::apply_deletions` fails after the new
     /// rewrite fragments have been written, those new data files must be cleaned up.
     #[tokio::test]
     async fn test_update_cleans_up_data_on_apply_deletions_failure() {

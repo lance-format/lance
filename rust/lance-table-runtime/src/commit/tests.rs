@@ -19,13 +19,15 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
-use lance_table::format::{DeletionFile, DeletionFileType};
-use lance_table::format::{Fragment, IndexFile, IndexMetadata, Manifest, ManifestBuildConfig};
+use lance_table::format::{
+    DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
+    Manifest, ManifestBuildConfig,
+};
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
     ManifestNamingScheme, ManifestWriter, migrate_scheme_to_v2,
 };
-use lance_table::io::manifest::read_manifest_indexes;
+use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
@@ -42,9 +44,9 @@ use object_store::{
 use roaring::{RoaringBitmap, RoaringTreemap};
 use uuid::Uuid;
 
-use super::{CommitHooks, CommitTransactionOptions, commit_transaction};
+use super::{CommitHooks, CommitTransactionOptions, commit_transaction, read_transaction_file};
 use crate::test_util::{test_commit_table, write_file};
-use crate::{CommitBuilder, Table};
+use crate::{CommitBuilder, CommitIndexHook, Table};
 
 async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transaction {
     let a = Int32Array::from_iter_values(values.iter().copied());
@@ -174,6 +176,26 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
         first_latest.load_index_metadata().await.unwrap()[0].uuid,
         first_index.uuid
     );
+    let key = crate::caches::ManifestKey {
+        version: second_location.version,
+        e_tag: second_location.e_tag.as_deref(),
+    };
+    let cached = second
+        .state
+        .metadata_cache
+        .get_with_key(&key)
+        .await
+        .unwrap();
+    assert!(cached.config.contains_key("other"));
+    let parent = super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
+        .await
+        .unwrap();
+    assert_eq!(
+        parent.config.get("touch").map(String::as_str),
+        Some("value")
+    );
+    assert!(!parent.config.contains_key("other"));
+
     let result = super::check_versions_since_read(
         &second,
         &update_config("touch"),
@@ -188,6 +210,10 @@ enum InjectedConflict {
     BeforeWrite,
     AfterWrite,
     AfterWriteWithoutVerification,
+    /// Report a write error and hide the manifest from verification to model
+    /// a storage write that has yet to become visible.
+    AfterWriteErrorHidden,
+    AfterWriteConflictHidden,
 }
 
 #[derive(Debug)]
@@ -239,6 +265,17 @@ impl CommitHandler for ConflictHandler {
         {
             return Err(Error::io("injected manifest verification read error"));
         }
+        if matches!(
+            self.conflict,
+            InjectedConflict::AfterWriteErrorHidden | InjectedConflict::AfterWriteConflictHidden
+        ) && self.attempts.load(Ordering::Relaxed) > 0
+            && version & DETACHED_VERSION_MASK != 0
+        {
+            // Model a verification read that finishes before publication.
+            return Err(Error::not_found(format!(
+                "manifest for version {version} (injected)"
+            )));
+        }
         ConditionalPutCommitHandler
             .resolve_version_location(base_path, version, object_store)
             .await
@@ -270,7 +307,14 @@ impl CommitHandler for ConflictHandler {
             )
             .await?;
         if inject_conflict {
-            return Err(CommitError::CommitConflict);
+            return match self.conflict {
+                // The write landed, but the caller saw a transport-style
+                // failure whose outcome must be verified.
+                InjectedConflict::AfterWriteErrorHidden => Err(CommitError::OtherError(Error::io(
+                    "injected manifest write failure",
+                ))),
+                _ => Err(CommitError::CommitConflict),
+            };
         }
         Ok(location)
     }
@@ -928,6 +972,142 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
     }
 }
 
+#[derive(Default)]
+struct FailDetachedRetryValidation {
+    validations: AtomicU32,
+}
+
+#[lance_derive::async_trait]
+impl CommitIndexHook for FailDetachedRetryValidation {
+    fn usability_predicate(&self) -> fn(&IndexMetadata) -> bool {
+        |_| false
+    }
+
+    async fn infer_legacy_details(&self, _table: &Table, _indices: &mut [IndexMetadata]) {}
+
+    async fn recover_coverage(
+        &self,
+        _table: &Table,
+        _index: &IndexMetadata,
+    ) -> Result<RoaringBitmap, Error> {
+        unreachable!("the detached append fixture has no indices")
+    }
+
+    async fn validate_new_segments(
+        &self,
+        _table: &Table,
+        _operation: &Operation,
+        _candidate: &Manifest,
+        _indices: &[IndexMetadata],
+    ) -> Result<(), Error> {
+        if self.validations.fetch_add(1, Ordering::Relaxed) == 0 {
+            Ok(())
+        } else {
+            Err(Error::io("injected retry index validation failure"))
+        }
+    }
+
+    async fn supports_batch_remapping(
+        &self,
+        _table: &Table,
+        _index: &IndexMetadata,
+    ) -> Result<Option<bool>, Error> {
+        Ok(None)
+    }
+}
+
+/// A writer may finish publishing after the caller sees a failure and a
+/// verification read finds no manifest. Its transaction record must survive
+/// both an immediate return and a later failure during retry preparation.
+#[rstest::rstest]
+#[case::write_error(
+    InjectedConflict::AfterWriteErrorHidden,
+    "injected manifest write failure",
+    1
+)]
+#[case::retry_validation(
+    InjectedConflict::AfterWriteConflictHidden,
+    "injected retry index validation failure",
+    2
+)]
+#[tokio::test]
+async fn detached_commit_absent_verification_keeps_transaction_file(
+    #[case] conflict: InjectedConflict,
+    #[case] expected_message: &str,
+    #[case] expected_validations: u32,
+) {
+    let initial = test_commit_table(4, 2).await;
+    let mut staged = append_transaction(&initial, "staged.lance", &[4]).await;
+    // Force reads to use the external file rather than the inline transaction.
+    staged.transaction_properties = Some(Arc::new(HashMap::from([(
+        "payload".into(),
+        "x".repeat(super::MAX_INLINE_TRANSACTION_BYTES + 1),
+    )])));
+
+    let handler = Arc::new(ConflictHandler {
+        conflict,
+        ..Default::default()
+    });
+    let index_hook = Arc::new(FailDetachedRetryValidation::default());
+    let error = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .with_index_hook(index_hook.clone())
+        .execute(staged.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(error.to_string().contains(expected_message), "{error}");
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        index_hook.validations.load(Ordering::Relaxed),
+        expected_validations
+    );
+
+    // The manifest landed at the attempt's random detached version and
+    // references the transaction file by path. Detached manifests use the
+    // `d{version}.manifest` naming, which ManifestLocation cannot parse.
+    let versions = initial.state.base.clone().join("_versions");
+    let landed: Vec<Path> = initial
+        .state
+        .object_store
+        .inner
+        .list(Some(&versions))
+        .filter_map(|meta| async move {
+            let meta = meta.ok()?;
+            let filename = meta.location.filename()?;
+            ManifestNamingScheme::parse_detached_version(filename).map(|_| meta.location)
+        })
+        .collect()
+        .await;
+    assert_eq!(landed.len(), 1, "the attempt's manifest must have landed");
+    let manifest = read_manifest(&initial.state.object_store, &landed[0], None)
+        .await
+        .unwrap();
+    let transaction_file = manifest
+        .transaction_file
+        .as_deref()
+        .expect("spilled transaction must be referenced by the landed manifest");
+    let transaction_path = initial.transactions_dir().join(transaction_file);
+    assert!(
+        initial
+            .state
+            .object_store
+            .exists(&transaction_path)
+            .await
+            .unwrap(),
+        "the transaction file the landed manifest references must survive a non-definitive Absent outcome"
+    );
+    let recorded = read_transaction_file(
+        &initial.state.object_store,
+        &initial.state.base,
+        transaction_file,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded.uuid, staged.uuid);
+}
+
 fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMetadata {
     IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -950,6 +1130,8 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
         }]),
         clustering_id: None,
         metadata: HashMap::from([("writer".to_string(), "example".to_string())]),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 

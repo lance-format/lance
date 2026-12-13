@@ -1483,6 +1483,74 @@ async fn cleanup_deletes_data_files_newer_than_tagged_version() {
     assert_eq!(after_count.num_tx_files, 2);
 }
 
+#[rstest]
+#[case::untagged_source(false)]
+#[case::tagged_source(true)]
+#[tokio::test]
+async fn cleanup_shallow_clone_source_retention(#[case] has_source_tag: bool) {
+    MockClock::set_system_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let data = || {
+        lance_datagen::gen_batch()
+            .col("value", lance_datagen::array::step::<Int32Type>())
+            .into_reader_rows(2.into(), 1.into())
+    };
+    fixture.create_with_data(data()).await.unwrap();
+    fixture.append_data(data()).await.unwrap();
+    let mut source = fixture.open().await.unwrap();
+    assert_eq!(source.fragments().len(), 2);
+    let source_version = source.version().version;
+    let expected = source.scan().try_into_batch().await.unwrap();
+    if has_source_tag {
+        source
+            .tags()
+            .create("clone-snapshot", source_version)
+            .await
+            .unwrap();
+    }
+
+    let clone_uri = TempStrDir::default();
+    let clone = source
+        .shallow_clone(clone_uri.as_str(), source_version, None)
+        .await
+        .unwrap();
+    assert_eq!(clone.scan().try_into_batch().await.unwrap(), expected);
+    fixture.overwrite_data(data()).await.unwrap();
+    MockClock::set_system_time(Duration::from_secs(10 * 86_400));
+
+    let removed = fixture
+        .run_cleanup_with_override(utc_now() - TimeDelta::days(1), None, Some(false))
+        .await
+        .unwrap();
+    // External clones do not register a retention reference on their source.
+    assert_eq!(
+        removed.data_files_removed,
+        if has_source_tag { 0 } else { 2 }
+    );
+    assert_eq!(removed.old_versions, if has_source_tag { 1 } else { 2 });
+    let reopened = DatasetBuilder::from_uri(clone_uri.as_str())
+        .with_base_store_params(&fixture.dataset_path, Default::default())
+        .load()
+        .await
+        .unwrap();
+    if has_source_tag {
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), expected);
+        drop(reopened);
+        drop(clone);
+        source.tags().delete("clone-snapshot").await.unwrap();
+        let removed = fixture
+            .run_cleanup(utc_now() - TimeDelta::days(1))
+            .await
+            .unwrap();
+        assert_eq!(removed.old_versions, 1);
+        assert_eq!(removed.data_files_removed, 2);
+    } else {
+        let error = reopened.scan().try_into_batch().await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+        assert_contains!(error.to_string(), ".lance");
+    }
+}
+
 #[tokio::test]
 async fn cleanup_rejects_retain_zero_versions() {
     let fixture = MockDatasetFixture::try_new().unwrap();
@@ -1768,4 +1836,124 @@ async fn timestamp_cleanup_preserves_retained_versions_with_older_store_time(
         .await
         .unwrap();
     assert!(retained.count_rows(None).await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn clean_old_explicit_path_delete_files() {
+    use lance_table::format::{DeletionFile, DeletionFileType};
+    use roaring::RoaringBitmap;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let mut data_gen = BatchGenerator::new().col(Box::new(
+        IncrementingInt32::new().named("filter_me".to_owned()),
+    ));
+    fixture.create_with_data(data_gen.batch(16)).await.unwrap();
+    let dataset = *fixture.open().await.unwrap();
+
+    let write = |dataset: &Dataset, rel_path: &str, offsets: &[u32]| {
+        let base = dataset.table_state.base.clone();
+        let version = dataset.manifest.version;
+        let store = dataset.table_state.object_store.clone();
+        let deletion_file = DeletionFile {
+            read_version: version,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(offsets.len()),
+            base_id: None,
+            path: Some(rel_path.to_string()),
+            inline: None,
+        };
+        let stored = deletion_file_path(&base, 0, &deletion_file);
+        let mut bytes = Vec::new();
+        RoaringBitmap::from_iter(offsets.iter().copied())
+            .serialize_into(&mut bytes)
+            .unwrap();
+        async move {
+            store.put(&stored, &bytes).await.unwrap();
+            deletion_file
+        }
+    };
+    let commit = |dataset: Dataset, deletion_file: DeletionFile| async move {
+        let mut fragment = dataset.get_fragment(0).unwrap().metadata().clone();
+        fragment.deletion_file = Some(deletion_file);
+        let read_version = dataset.manifest.version;
+        CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::Delete {
+                    updated_fragments: vec![fragment],
+                    deleted_fragment_ids: vec![],
+                    predicate: "filter_me in (1, 2, 3)".to_string(),
+                },
+                None,
+            ))
+            .await
+            .unwrap()
+    };
+
+    let superseded = write(
+        &dataset,
+        "_deletions/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6a.bin",
+        &[1, 2],
+    )
+    .await;
+    let dataset = commit(dataset, superseded.clone()).await;
+    let latest = write(
+        &dataset,
+        "_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.bin",
+        &[1, 2, 3],
+    )
+    .await;
+    let orphan = write(
+        &dataset,
+        "_deletions/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6c.bin",
+        &[7],
+    )
+    .await;
+
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+    let dataset = commit(dataset, latest.clone()).await;
+    let path_of = |deletion_file: &DeletionFile| {
+        deletion_file_path(&dataset.table_state.base, 0, deletion_file)
+    };
+    let before_count = fixture.count_files().await.unwrap();
+    assert_eq!(before_count.num_delete_files, 3);
+
+    let before = utc_now() - TimeDelta::try_days(8).unwrap();
+    let removed = fixture
+        .run_cleanup_with_override(before, Some(true), None)
+        .await
+        .unwrap();
+
+    assert_eq!(removed.old_versions, 2);
+    assert_eq!(removed.deletion_files_removed, 2);
+    let after_count = fixture.count_files().await.unwrap();
+    assert_eq!(after_count.num_delete_files, 1);
+    for (deletion_file, exists) in [(&latest, true), (&superseded, false), (&orphan, false)] {
+        assert_eq!(
+            dataset
+                .table_state
+                .object_store
+                .exists(&path_of(deletion_file))
+                .await
+                .unwrap(),
+            exists,
+            "{deletion_file:?}"
+        );
+    }
+    let scanned = fixture
+        .open()
+        .await
+        .unwrap()
+        .scan()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let values = scanned["filter_me"]
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(values, [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 }

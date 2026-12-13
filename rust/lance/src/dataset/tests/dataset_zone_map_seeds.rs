@@ -3974,9 +3974,10 @@ async fn assert_boundary_zone_statistics(
             .await
             .unwrap();
         let version = ZoneMapIndexVersion::from_metadata(segment.index_version as u32).unwrap();
-        let batch = ZoneMapIndex::load_zone_statistics(&store, version)
-            .await
-            .unwrap();
+        let batch =
+            ZoneMapIndex::load_zone_statistics(&store, version, &std::collections::BTreeMap::new())
+                .await
+                .unwrap();
         let min = batch["min"].as_primitive::<Int64Type>();
         let max = batch["max"].as_primitive::<Int64Type>();
         let null_count = batch["null_count"].as_primitive::<UInt32Type>();
@@ -4330,9 +4331,10 @@ async fn test_config_seed_boundary_per_type(
             .await
             .unwrap();
         let version = ZoneMapIndexVersion::from_metadata(segment.index_version as u32).unwrap();
-        let batch = ZoneMapIndex::load_zone_statistics(&store, version)
-            .await
-            .unwrap();
+        let batch =
+            ZoneMapIndex::load_zone_statistics(&store, version, &std::collections::BTreeMap::new())
+                .await
+                .unwrap();
         let null_count = batch["null_count"].as_primitive::<UInt32Type>();
         let nan_count = batch["nan_count"].as_primitive::<UInt32Type>();
         let fragment_id = batch["fragment_id"].as_primitive::<UInt64Type>();

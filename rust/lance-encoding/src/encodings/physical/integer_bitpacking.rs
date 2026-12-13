@@ -5,16 +5,19 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     mem::{size_of, size_of_val},
     ops::Range,
+    sync::Arc,
 };
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_schema::DataType;
 use bytemuck::Pod;
+use futures::{FutureExt, future::BoxFuture};
 use lance_bitpacking::BitPackingUninit;
-use lance_core::{Error, Result};
+use lance_core::{Error, Result, utils::tokio::spawn_cpu};
 use num_traits::{PrimInt, WrappingAdd, WrappingSub};
 use prost::Message;
 
@@ -24,7 +27,8 @@ use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
 use crate::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT;
 use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_BYTES, MAX_MINIBLOCK_VALUES, MiniBlockChunk, MiniBlockCompressed,
-    MiniBlockCompressionContext, MiniBlockCompressor, MiniBlockLevelSizes,
+    MiniBlockCompressionContext, MiniBlockCompressor, MiniBlockLevelSizer, MiniBlockLevelSizes,
+    uniform_chunk_counts,
 };
 use crate::encodings::physical::{bitpacking::InlineBitpacking, checked_fixed_values};
 use crate::format::{EncodingUtils, metadata::CompressiveEncoding, pb23};
@@ -286,18 +290,62 @@ fn pack_residuals<T: Word>(
 }
 
 struct PageSizes {
-    values_per_chunk: u64,
-    num_chunks: u64,
+    /// Values in each chunk, in page order.
+    chunk_counts: Vec<u64>,
+    value_buffers: u64,
     aligned_values_bytes: u64,
 }
 
 impl PageSizes {
-    fn new(values_per_chunk: usize, chunk_lengths: impl ExactSizeIterator<Item = u64>) -> Self {
+    fn new(
+        num_values: u64,
+        values_per_chunk: usize,
+        chunk_lengths: impl ExactSizeIterator<Item = u64>,
+    ) -> Self {
+        let chunk_counts = uniform_chunk_counts(num_values, values_per_chunk as u64);
+        debug_assert_eq!(chunk_counts.len(), chunk_lengths.len());
         Self {
-            values_per_chunk: values_per_chunk as u64,
-            num_chunks: chunk_lengths.len() as u64,
+            chunk_counts,
+            value_buffers: 1,
             aligned_values_bytes: chunk_lengths.map(|len| len.next_multiple_of(8)).sum(),
         }
+    }
+
+    /// Sizes of mini-blocks another compressor already produced, whose
+    /// chunks may hold different numbers of values (as RLE chunks do).
+    fn from_compressed(compressed: &MiniBlockCompressed) -> Self {
+        let mut values_before = 0;
+        let chunk_counts = compressed
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let count = chunk.num_values(values_before, compressed.num_values);
+                values_before += count;
+                count
+            })
+            .collect();
+        Self {
+            chunk_counts,
+            value_buffers: compressed.data.len() as u64,
+            aligned_values_bytes: compressed
+                .chunks
+                .iter()
+                .flat_map(|chunk| chunk.buffer_sizes.iter())
+                .map(|&size| u64::from(size).next_multiple_of(8))
+                .sum(),
+        }
+    }
+
+    /// The page size with the levels of this partition, or `None` when the
+    /// levels do not fit this partition's chunk headers.
+    fn serialized_bytes_with_levels(
+        &self,
+        context: MiniBlockCompressionContext,
+        encoding: &CompressiveEncoding,
+        levels: &dyn MiniBlockLevelSizer,
+    ) -> Option<u64> {
+        let level_sizes = levels.level_sizes(&self.chunk_counts).ok()?;
+        Some(self.serialized_bytes(context, encoding, level_sizes))
     }
 
     fn serialized_bytes(
@@ -306,10 +354,11 @@ impl PageSizes {
         encoding: &CompressiveEncoding,
         levels: MiniBlockLevelSizes,
     ) -> u64 {
+        let num_chunks = self.chunk_counts.len() as u64;
         let chunk_bytes = self.aligned_values_bytes
-            + self.num_chunks * context.chunk_header_bytes(1)
+            + num_chunks * context.chunk_header_bytes(self.value_buffers)
             + levels.chunk_bytes;
-        let metadata_bytes = self.num_chunks * 4;
+        let metadata_bytes = num_chunks * 4;
         chunk_bytes.next_multiple_of(DEFAULT_PAGE_BUFFER_ALIGNMENT)
             + metadata_bytes.next_multiple_of(DEFAULT_PAGE_BUFFER_ALIGNMENT)
             + levels
@@ -367,17 +416,102 @@ impl<T: Word> PagePlan<T> {
     }
 }
 
+/// Selects integer bitpacking for a page when it is smaller than `fallback`.
+///
+/// Integer bitpacking chunks must be stored directly, so this compressor never
+/// sits below a General codec. A General codec that the field requests wraps
+/// `fallback` instead, and its size is then measured rather than estimated.
 #[derive(Debug)]
 pub struct IntegerMiniBlockCompressor {
-    pub(crate) fallback: Box<dyn MiniBlockCompressor>,
+    fallback: Arc<dyn MiniBlockCompressor>,
+    measure_fallback: bool,
+}
+
+/// Chunk plans for a page and the values they encode.
+trait PlannedPage: Send {
+    fn encode(&self) -> MiniBlockCompressed;
+}
+
+struct TypedPlannedPage<T: Word> {
+    values: ScalarBuffer<T>,
+    plan: PagePlan<T>,
+}
+
+impl<T: Word> PlannedPage for TypedPlannedPage<T> {
+    fn encode(&self) -> MiniBlockCompressed {
+        self.plan.encode(&self.values)
+    }
+}
+
+/// A planned integer bitpacking page and its exact size in the file. The
+/// chunks are only encoded once integer bitpacking is selected.
+struct IntegerCandidate {
+    page: Box<dyn PlannedPage>,
+    encoding: CompressiveEncoding,
+    serialized_bytes: u64,
+}
+
+impl IntegerCandidate {
+    fn encode(self) -> (MiniBlockCompressed, CompressiveEncoding) {
+        (self.page.encode(), self.encoding)
+    }
+}
+
+/// Level sizes for a page without repetition or definition levels.
+struct NoLevels;
+
+impl MiniBlockLevelSizer for NoLevels {
+    fn level_sizes(&self, _chunk_counts: &[u64]) -> Result<MiniBlockLevelSizes> {
+        Ok(MiniBlockLevelSizes::default())
+    }
+}
+
+/// Adapts the uniform-stride callback of
+/// [`MiniBlockCompressor::compress_with_level_sizes`]. Partitions it cannot
+/// describe, such as RLE chunks of different lengths, cannot be sized.
+struct StrideLevelSizes<'a> {
+    level_sizes: RefCell<&'a mut dyn FnMut(u64) -> Result<MiniBlockLevelSizes>>,
+}
+
+impl MiniBlockLevelSizer for StrideLevelSizes<'_> {
+    fn level_sizes(&self, chunk_counts: &[u64]) -> Result<MiniBlockLevelSizes> {
+        let stride = chunk_counts.first().copied().unwrap_or_default();
+        let num_values = chunk_counts.iter().sum();
+        if uniform_chunk_counts(num_values, stride) != chunk_counts {
+            return Err(Error::invalid_input(
+                "Mini-block level sizes require chunks of one stride",
+            ));
+        }
+        (*self.level_sizes.borrow_mut())(stride)
+    }
 }
 
 impl IntegerMiniBlockCompressor {
-    fn choose<T: Word>(
+    /// Compare against the Flat and InlineBitpacking layouts that `fallback`
+    /// can produce. Their sizes follow from the page statistics, so
+    /// `fallback` only runs when integer bitpacking loses.
+    pub fn new(fallback: Box<dyn MiniBlockCompressor>) -> Self {
+        Self {
+            fallback: Arc::from(fallback),
+            measure_fallback: false,
+        }
+    }
+
+    /// Compare against the output of `fallback`, typically a General codec
+    /// whose size cannot be estimated without compressing the page.
+    pub fn with_measured_fallback(fallback: Box<dyn MiniBlockCompressor>) -> Self {
+        Self {
+            fallback: Arc::from(fallback),
+            measure_fallback: true,
+        }
+    }
+
+    fn plan<T: Word>(
+        &self,
         context: MiniBlockCompressionContext,
         data: &FixedWidthDataBlock,
-        level_sizes: &mut dyn FnMut(u64) -> Result<MiniBlockLevelSizes>,
-    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        levels: &dyn MiniBlockLevelSizer,
+    ) -> Result<Option<IntegerCandidate>> {
         let values = checked_fixed_values::<T>(data, CODEC)?;
         let max_chunk_values = LANES_VALUES.min(*MAX_MINIBLOCK_VALUES as usize);
         if values.is_empty() || max_chunk_values < 2 || !context.supports_large_chunk() {
@@ -392,31 +526,13 @@ impl IntegerMiniBlockCompressor {
         let Some(plan) = plan else {
             return Ok(None);
         };
+        let num_values = data.num_values;
         let integer = PageSizes::new(
+            num_values,
             plan.values_per_chunk,
             plan.chunks.iter().map(|plan| plan.len as u64),
         );
-
-        let word_bytes = size_of::<T>();
         let bits = data.bits_per_value;
-        let flat_values = ValueEncoder::default_values_per_chunk(word_bytes as u64, 1)?;
-        let flat = PageSizes::new(
-            flat_values as usize,
-            values
-                .chunks(flat_values as usize)
-                .map(|chunk| size_of_val(chunk) as u64),
-        );
-        let inline_widths = data.expect_stat(Stat::BitWidth);
-        let inline = PageSizes::new(
-            LANES_VALUES,
-            inline_widths
-                .as_primitive::<UInt64Type>()
-                .values()
-                .iter()
-                .map(|&width| word_bytes as u64 + InlineBitpacking::min_size_bytes(width)),
-        );
-        let flat_encoding = EncodingUtils::flat(bits, None);
-        let inline_encoding = EncodingUtils::inline_bitpacking(bits, None);
         let integer_encoding = CompressiveEncoding {
             compression: Some(pb23::compressive_encoding::Compression::IntegerBitpacking(
                 pb23::IntegerBitpacking {
@@ -425,36 +541,107 @@ impl IntegerMiniBlockCompressor {
             )),
         };
 
-        // Identical partitions share the chunk headers, level buffers and index
-        // sizes. Compare value bytes before file-buffer alignment because the
-        // levels can separate sizes that would round up to the same boundary.
-        let cannot_beat = |other: &PageSizes, encoding: &CompressiveEncoding| {
-            integer.values_per_chunk.min(data.num_values)
-                == other.values_per_chunk.min(data.num_values)
-                && integer.aligned_values_bytes >= other.aligned_values_bytes
-                && integer_encoding.encoded_len() >= encoding.encoded_len()
-        };
-        if cannot_beat(&flat, &flat_encoding) || cannot_beat(&inline, &inline_encoding) {
-            return Ok(None);
-        }
+        let integer_bytes = if self.measure_fallback {
+            let Some(integer_bytes) =
+                integer.serialized_bytes_with_levels(context, &integer_encoding, levels)
+            else {
+                return Ok(None);
+            };
+            integer_bytes
+        } else {
+            let word_bytes = size_of::<T>();
+            let flat_values = ValueEncoder::default_values_per_chunk(word_bytes as u64, 1)?;
+            let flat = PageSizes::new(
+                num_values,
+                flat_values as usize,
+                values
+                    .chunks(flat_values as usize)
+                    .map(|chunk| size_of_val(chunk) as u64),
+            );
+            let inline_widths = data.expect_stat(Stat::BitWidth);
+            let inline = PageSizes::new(
+                num_values,
+                LANES_VALUES,
+                inline_widths
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .map(|&width| word_bytes as u64 + InlineBitpacking::min_size_bytes(width)),
+            );
+            let flat_encoding = EncodingUtils::flat(bits, None);
+            let inline_encoding = EncodingUtils::inline_bitpacking(bits, None);
 
-        let mut cost_with_levels = |sizes: &PageSizes, encoding| {
-            level_sizes(sizes.values_per_chunk)
-                .map(|levels| sizes.serialized_bytes(context, encoding, levels))
+            // Identical partitions share the chunk headers, level buffers and index
+            // sizes. Compare value bytes before file-buffer alignment because the
+            // levels can separate sizes that would round up to the same boundary.
+            let cannot_beat = |other: &PageSizes, encoding: &CompressiveEncoding| {
+                integer.chunk_counts == other.chunk_counts
+                    && integer.aligned_values_bytes >= other.aligned_values_bytes
+                    && integer_encoding.encoded_len() >= encoding.encoded_len()
+            };
+            if cannot_beat(&flat, &flat_encoding) || cannot_beat(&inline, &inline_encoding) {
+                return Ok(None);
+            }
+
+            // If a different partition cannot represent the levels, retain the
+            // original writer's decision and its normal validation path.
+            let (Some(flat_bytes), Some(inline_bytes), Some(integer_bytes)) = (
+                flat.serialized_bytes_with_levels(context, &flat_encoding, levels),
+                inline.serialized_bytes_with_levels(context, &inline_encoding, levels),
+                integer.serialized_bytes_with_levels(context, &integer_encoding, levels),
+            ) else {
+                return Ok(None);
+            };
+            if integer_bytes >= flat_bytes.min(inline_bytes) {
+                return Ok(None);
+            }
+            integer_bytes
         };
-        // If a different partition cannot represent the levels, retain the
-        // original writer's decision and its normal validation path.
-        let (Ok(flat_bytes), Ok(inline_bytes), Ok(integer_bytes)) = (
-            cost_with_levels(&flat, &flat_encoding),
-            cost_with_levels(&inline, &inline_encoding),
-            cost_with_levels(&integer, &integer_encoding),
-        ) else {
+        Ok(Some(IntegerCandidate {
+            page: Box::new(TypedPlannedPage { values, plan }),
+            encoding: integer_encoding,
+            serialized_bytes: integer_bytes,
+        }))
+    }
+
+    fn plan_page(
+        &self,
+        context: MiniBlockCompressionContext,
+        page: &DataBlock,
+        levels: &dyn MiniBlockLevelSizer,
+    ) -> Result<Option<IntegerCandidate>> {
+        let DataBlock::FixedWidth(data) = page else {
             return Ok(None);
         };
-        if integer_bytes >= flat_bytes.min(inline_bytes) {
-            return Ok(None);
+        match data.bits_per_value {
+            8 => self.plan::<u8>(context, data, levels),
+            16 => self.plan::<u16>(context, data, levels),
+            32 => self.plan::<u32>(context, data, levels),
+            64 => self.plan::<u64>(context, data, levels),
+            _ => Ok(None),
         }
-        Ok(Some((plan.encode(&values), integer_encoding)))
+    }
+
+    /// Keep integer bitpacking unless the measured fallback is strictly
+    /// smaller, because integer bitpacking decodes without a general
+    /// decompression pass. The fallback's levels are sized from its own chunk
+    /// counts. A fallback partition that cannot represent the levels keeps
+    /// the integer pages, which were already sized with them.
+    fn select(
+        context: MiniBlockCompressionContext,
+        candidate: IntegerCandidate,
+        fallback: (MiniBlockCompressed, CompressiveEncoding),
+        levels: &dyn MiniBlockLevelSizer,
+    ) -> (MiniBlockCompressed, CompressiveEncoding) {
+        let fallback_bytes = PageSizes::from_compressed(&fallback.0).serialized_bytes_with_levels(
+            context,
+            &fallback.1,
+            levels,
+        );
+        match fallback_bytes {
+            Some(fallback_bytes) if fallback_bytes < candidate.serialized_bytes => fallback,
+            _ => candidate.encode(),
+        }
     }
 }
 
@@ -464,10 +651,11 @@ impl MiniBlockCompressor for IntegerMiniBlockCompressor {
         context: MiniBlockCompressionContext,
         page: DataBlock,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        // Without the levels the candidates cannot be compared.
         if context.has_level_buffers() {
             return self.fallback.compress(context, page);
         }
-        self.compress_with_level_sizes(context, page, &mut |_| Ok(MiniBlockLevelSizes::default()))
+        self.compress_with_chunk_levels(context, page, &NoLevels)
     }
 
     fn compress_with_level_sizes(
@@ -476,19 +664,75 @@ impl MiniBlockCompressor for IntegerMiniBlockCompressor {
         page: DataBlock,
         level_sizes: &mut dyn FnMut(u64) -> Result<MiniBlockLevelSizes>,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
-        if let DataBlock::FixedWidth(data) = &page {
-            let encoded = match data.bits_per_value {
-                8 => Self::choose::<u8>(context, data, level_sizes),
-                16 => Self::choose::<u16>(context, data, level_sizes),
-                32 => Self::choose::<u32>(context, data, level_sizes),
-                64 => Self::choose::<u64>(context, data, level_sizes),
-                _ => Ok(None),
-            }?;
-            if let Some(encoded) = encoded {
-                return Ok(encoded);
-            }
+        let levels = StrideLevelSizes {
+            level_sizes: RefCell::new(level_sizes),
+        };
+        self.compress_with_chunk_levels(context, page, &levels)
+    }
+
+    fn compress_with_chunk_levels(
+        &self,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+        levels: &dyn MiniBlockLevelSizer,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let Some(candidate) = self.plan_page(context, &page, levels)? else {
+            return self.fallback.compress(context, page);
+        };
+        if !self.measure_fallback {
+            return Ok(candidate.encode());
         }
-        self.fallback.compress(context, page)
+        let fallback = self.fallback.compress(context, page)?;
+        Ok(Self::select(context, candidate, fallback, levels))
+    }
+
+    fn prefers_async(&self, page: &DataBlock) -> bool {
+        self.measure_fallback && self.fallback.prefers_async(page)
+    }
+
+    fn compress_async(
+        self: Arc<Self>,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>> {
+        // Without the levels the candidates cannot be compared.
+        if context.has_level_buffers() {
+            return self.fallback.clone().compress_async(context, page);
+        }
+        self.compress_async_with_chunk_levels(context, page, Arc::new(NoLevels))
+    }
+
+    fn compress_async_with_chunk_levels(
+        self: Arc<Self>,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+        levels: Arc<dyn MiniBlockLevelSizer + Send + Sync>,
+    ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>> {
+        async move {
+            if !self.measure_fallback {
+                return spawn_cpu(move || {
+                    self.compress_with_chunk_levels(context, page, levels.as_ref())
+                })
+                .await;
+            }
+            let this = self.clone();
+            let plan_levels = levels.clone();
+            let (candidate, page) = spawn_cpu(move || {
+                let candidate = this.plan_page(context, &page, plan_levels.as_ref())?;
+                Ok::<_, Error>((candidate, page))
+            })
+            .await?;
+            // The fallback, typically General, keeps its own parallel compression.
+            let fallback = self.fallback.clone().compress_async(context, page).await?;
+            let Some(candidate) = candidate else {
+                return Ok(fallback);
+            };
+            spawn_cpu(move || {
+                Ok::<_, Error>(Self::select(context, candidate, fallback, levels.as_ref()))
+            })
+            .await
+        }
+        .boxed()
     }
 }
 
@@ -1240,5 +1484,140 @@ mod tests {
             .flat_map(|r| for_vals[r.start as usize..r.end as usize].iter().copied())
             .collect();
         assert_eq!(for_out, for_expected);
+    }
+
+    /// Stands in for a General codec: records which path compressed the page.
+    #[derive(Debug)]
+    struct RecordingFallback {
+        inner: Box<dyn MiniBlockCompressor>,
+        sync_calls: Arc<std::sync::atomic::AtomicUsize>,
+        async_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MiniBlockCompressor for RecordingFallback {
+        fn compress(
+            &self,
+            context: MiniBlockCompressionContext,
+            page: DataBlock,
+        ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+            self.sync_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.compress(context, page)
+        }
+
+        fn compress_async(
+            self: Arc<Self>,
+            context: MiniBlockCompressionContext,
+            page: DataBlock,
+        ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>> {
+            self.async_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move { self.inner.compress(context, page) }.boxed()
+        }
+    }
+
+    /// Stores a whole page in one tiny chunk, like General on a repetitive page.
+    #[derive(Debug)]
+    struct OneTinyChunk;
+
+    impl MiniBlockCompressor for OneTinyChunk {
+        fn compress(
+            &self,
+            _context: MiniBlockCompressionContext,
+            page: DataBlock,
+        ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+            Ok((
+                MiniBlockCompressed {
+                    data: vec![LanceBuffer::from(vec![0_u8; 8])],
+                    chunks: vec![MiniBlockChunk {
+                        buffer_sizes: vec![8],
+                        log_num_values: 0,
+                    }],
+                    num_values: page.num_values(),
+                },
+                EncodingUtils::flat(64, None),
+            ))
+        }
+    }
+
+    /// Charges two bytes of levels per value and records each partition.
+    #[derive(Default)]
+    struct RecordingLevels(std::sync::Mutex<Vec<Vec<u64>>>);
+
+    impl MiniBlockLevelSizer for RecordingLevels {
+        fn level_sizes(&self, chunk_counts: &[u64]) -> Result<MiniBlockLevelSizes> {
+            self.0.lock().unwrap().push(chunk_counts.to_vec());
+            Ok(MiniBlockLevelSizes {
+                chunk_bytes: chunk_counts
+                    .iter()
+                    .map(|count| (count * 2).next_multiple_of(8))
+                    .sum(),
+                repetition_index_bytes: 0,
+            })
+        }
+    }
+
+    /// Pages with levels compress asynchronously: integer bitpacking is still
+    /// planned with the levels, the fallback runs on its asynchronous path,
+    /// and each candidate's levels follow its own chunk counts.
+    #[rstest]
+    #[case::integer_wins(false)]
+    #[case::fallback_wins(true)]
+    #[tokio::test]
+    async fn measured_fallback_async_with_levels(#[case] fallback_wins: bool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let num_values = 65_536_u64;
+        let page = DataBlock::from_array(arrow_array::UInt64Array::from_iter_values(
+            (0..num_values).map(|value| 1_000_000 + value * 3),
+        ));
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let async_calls = Arc::new(AtomicUsize::new(0));
+        let inner: Box<dyn MiniBlockCompressor> = if fallback_wins {
+            Box::new(OneTinyChunk)
+        } else {
+            Box::new(ValueEncoder::default())
+        };
+        let compressor = Arc::new(IntegerMiniBlockCompressor::with_measured_fallback(
+            Box::new(RecordingFallback {
+                inner,
+                sync_calls: sync_calls.clone(),
+                async_calls: async_calls.clone(),
+            }),
+        ));
+        let levels = Arc::new(RecordingLevels::default());
+        let context = MiniBlockCompressionContext::new(1, true, true);
+        let (compressed, encoding) = compressor
+            .clone()
+            .compress_async_with_chunk_levels(context, page.clone(), levels.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(sync_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(async_calls.load(Ordering::Relaxed), 1);
+        let integer_counts = vec![1024; 64];
+        let partitions = levels.0.lock().unwrap().clone();
+        assert_eq!(partitions[0], integer_counts);
+        if fallback_wins {
+            assert_eq!(partitions[1], vec![num_values]);
+            assert_eq!(encoding, EncodingUtils::flat(64, None));
+        } else {
+            assert!(
+                matches!(
+                    encoding.compression,
+                    Some(pb23::compressive_encoding::Compression::IntegerBitpacking(
+                        _
+                    ))
+                ),
+                "{encoding:?}"
+            );
+        }
+
+        // The synchronous path makes the same choice.
+        let (sync_compressed, sync_encoding) = compressor
+            .compress_with_chunk_levels(context, page, levels.as_ref())
+            .unwrap();
+        assert_eq!(sync_encoding, encoding);
+        assert_eq!(sync_compressed.data, compressed.data);
     }
 }

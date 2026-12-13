@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseVersion};
+use lance_index::pb::JsonIndexDetails;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
+use prost::Message;
+use roaring::RoaringBitmap;
+use uuid::Uuid;
+
+use super::{
+    History, Snapshot, fresh_fragments_in_history, has_overlay_newer_than,
+    read_staged_coverage_record, validate_staged_coverage_record,
+};
+use crate::index::frag_reuse_remapping::{
+    inverted_supports_batch_remapping, vector_supports_batch_remapping,
+};
+use crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse;
+use crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
+use crate::index::segment::index_is_usable;
+use crate::{Dataset, Result};
+
+/// Keep pre-compaction fragment IDs for finalized staged files that can still
+/// serve their translated rows. The live bitmap used to plan publication is
+/// derived separately, just as it is when opening a v0 index.
+pub(in crate::index) async fn restore_staged_v0_sources(
+    dataset: &Dataset,
+    reuse: &CompactFragReuseIndex,
+    retired_by_segment: &HashMap<Uuid, RoaringBitmap>,
+    segments: &mut [IndexMetadata],
+) -> Result<bool> {
+    let live = dataset.fragment_bitmap().as_ref();
+    let mut restored = false;
+    let mut history = None;
+    for segment in segments {
+        let (Some(retired), Some(coverage)) = (
+            retired_by_segment.get(&segment.uuid),
+            segment.fragment_bitmap.as_ref(),
+        ) else {
+            continue;
+        };
+        if !coverage.is_subset(live) || !supports_v0_translation(dataset, segment).await? {
+            // The already-registered recovery path may have supplied its own
+            // source IDs. Do not extend those using a separate proof.
+            continue;
+        }
+        let Some((record, snapshot)) = read_staged_coverage_record(dataset, segment).await? else {
+            continue;
+        };
+        let Some(built) =
+            validate_staged_coverage_record(dataset, segment, &record, snapshot, None).await?
+        else {
+            continue;
+        };
+        let build_version = built.version_id();
+        if build_version < segment.dataset_version {
+            continue;
+        }
+        let built = Arc::new(Snapshot::new(built));
+        let fields: Vec<_> = segment
+            .fields
+            .iter()
+            .chain(&segment.covering_fields)
+            .copied()
+            .collect();
+        // A merge can copy entries that query-time masking kept behind a newer
+        // overlay. Its receipt identifies the files but does not show that
+        // they incorporated that overlay. A rewrite can fold the overlay into
+        // base data and remove the mask, so leave those source groups to scan.
+        let sources: RoaringBitmap = record
+            .fragments
+            .into_iter()
+            .filter(|id| {
+                retired.contains(*id)
+                    && built.fragment(*id).is_some_and(|fragment| {
+                        !has_overlay_newer_than(
+                            fragment,
+                            segment.dataset_version,
+                            &fields,
+                            &built.manifest().schema,
+                        )
+                    })
+            })
+            .collect();
+        if sources.is_empty() {
+            continue;
+        }
+
+        // A merge's published watermark can precede the snapshot that supplied
+        // its values. Only the validated receipt can anchor the first hop.
+        let mut proof = segment.clone();
+        proof.dataset_version = build_version;
+        proof.fragment_bitmap = Some(sources.clone());
+        let history = match &mut history {
+            Some(history) => history,
+            slot => slot.insert(History::new(dataset).await?),
+        };
+        history.snapshots.insert(build_version, built);
+        let fresh = fresh_fragments_in_history(history, reuse, &[proof]).await?;
+        let sources = sources_with_fresh_destinations(
+            &reuse.details.versions,
+            &sources,
+            build_version,
+            &fresh,
+        );
+        if sources.is_empty() {
+            continue;
+        }
+        let mut destinations = sources.clone();
+        reuse.remap_fragment_bitmap(&mut destinations)?;
+        if destinations.is_empty()
+            || !destinations.is_subset(&fresh)
+            || !destinations.is_disjoint(coverage)
+        {
+            continue;
+        }
+
+        segment.fragment_bitmap = Some(coverage | &sources);
+        restored = true;
+    }
+    Ok(restored)
+}
+
+async fn supports_v0_translation(dataset: &Dataset, segment: &IndexMetadata) -> Result<bool> {
+    if !index_is_usable(segment)
+        || segment.index_version < 0
+        || (dataset.manifest.uses_stable_row_ids() && is_hidden_by_frag_reuse(segment))
+    {
+        return Ok(false);
+    }
+    let Some(details) = segment.index_details.as_deref() else {
+        return Ok(false);
+    };
+    let kind = IndexDetailsType::from_url(&details.type_url);
+    match kind {
+        Some(IndexDetailsType::Inverted) => {
+            // The partitioned loader translates row addresses and keeps document
+            // metadata aligned. The unpartitioned loader cannot do so.
+            Ok(inverted_supports_batch_remapping(dataset, segment).await? == Some(true))
+        }
+        Some(IndexDetailsType::Vector) => {
+            // The modern vector-file dispatch only opens native IVF types and
+            // passes the v0 remapper to their storage; legacy dispatch is mixed.
+            vector_supports_batch_remapping(dataset, segment).await
+        }
+        Some(IndexDetailsType::Json) => {
+            let Ok(json) = JsonIndexDetails::decode(details.value.as_slice()) else {
+                return Ok(false);
+            };
+            Ok(json.target_details.as_ref().is_some_and(|target| {
+                scalar_translates_v0(IndexDetailsType::from_url(&target.type_url))
+                    && SCALAR_INDEX_PLUGIN_REGISTRY
+                        .get_plugin_by_details(target)
+                        .is_ok_and(|plugin| {
+                            json.effective_target_version(target) <= plugin.version()
+                        })
+            }))
+        }
+        kind => Ok(scalar_translates_v0(kind)),
+    }
+}
+
+fn scalar_translates_v0(kind: Option<IndexDetailsType>) -> bool {
+    use IndexDetailsType::*;
+    matches!(
+        kind,
+        Some(
+            BTree
+                | Bitmap
+                | LabelList
+                | ZoneMap
+                | BloomFilter
+                | ListElement
+                | Fm
+                | MinHashLsh
+                | RTree
+        )
+    )
+}
+
+/// V0 projects one segment at a time. Its bitmap can represent all of a
+/// rewrite group's outputs or none. A later group can join earlier groups, so
+/// if one branch lacks proof every source connected to it must be withdrawn.
+fn sources_with_fresh_destinations(
+    versions: &[FragReuseVersion],
+    sources: &RoaringBitmap,
+    build_version: u64,
+    fresh: &RoaringBitmap,
+) -> RoaringBitmap {
+    let mut projected = sources.clone();
+    let mut connected: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut unproven = Vec::new();
+    for version in versions {
+        for group in &version.groups {
+            let mut present = group
+                .old_frags
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .filter(|id| projected.remove(*id))
+                .collect::<Vec<_>>();
+            let Some(root) = present.pop() else {
+                continue;
+            };
+            if present.len() + 1 != group.old_frags.len()
+                || version.dataset_version < build_version
+                || group.new_frags.is_empty()
+            {
+                unproven.push(root);
+                unproven.extend(present);
+                continue;
+            }
+            for output in &group.new_frags {
+                let output = output.id as u32;
+                projected.insert(output);
+                present.push(output);
+            }
+            for id in present {
+                connected.entry(root).or_default().push(id);
+                connected.entry(id).or_default().push(root);
+            }
+        }
+    }
+    // A source untouched by the recorded groups also ends here, where it
+    // cannot be fresh because it is retired.
+    unproven.extend(&projected - fresh);
+    let mut withdrawn = RoaringBitmap::new();
+    while let Some(id) = unproven.pop() {
+        if withdrawn.insert(id)
+            && let Some(neighbors) = connected.remove(&id)
+        {
+            unproven.extend(neighbors);
+        }
+    }
+    sources - &withdrawn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_index::frag_reuse::{FragDigest, FragReuseGroup};
+    use rstest::rstest;
+
+    fn group(old: &[u64], new: &[u64]) -> FragReuseGroup {
+        let digests = |ids: &[u64]| {
+            ids.iter()
+                .map(|&id| FragDigest {
+                    id,
+                    physical_rows: 1,
+                    num_deleted_rows: 0,
+                })
+                .collect()
+        };
+        FragReuseGroup {
+            changed_row_addrs: Vec::new(),
+            old_frags: digests(old),
+            new_frags: digests(new),
+        }
+    }
+
+    #[rstest]
+    #[case::fully_covered(&[0, 1, 2, 3], &[10, 13, 20], &[0, 1, 2, 3])]
+    #[case::stale_output(&[0, 1, 2, 3], &[13, 20], &[3])]
+    #[case::split_group(&[0, 2, 3], &[10, 13, 20], &[3])]
+    #[case::missing_move(&[0, 1, 2, 3, 4], &[10, 13, 20], &[0, 1, 2, 3])]
+    fn test_v0_recovers_only_complete_fresh_components(
+        #[case] sources: &[u32],
+        #[case] fresh: &[u32],
+        #[case] expected: &[u32],
+    ) {
+        let versions = [
+            FragReuseVersion {
+                dataset_version: 2,
+                groups: vec![
+                    group(&[0, 1], &[10, 11]),
+                    group(&[2], &[12]),
+                    group(&[3], &[13]),
+                ],
+            },
+            FragReuseVersion {
+                dataset_version: 4,
+                groups: vec![group(&[11, 12], &[20])],
+            },
+        ];
+        assert_eq!(
+            sources_with_fresh_destinations(
+                &versions,
+                &sources.iter().copied().collect(),
+                1,
+                &fresh.iter().copied().collect(),
+            ),
+            expected.iter().copied().collect::<RoaringBitmap>(),
+        );
+    }
+}

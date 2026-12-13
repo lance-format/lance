@@ -1347,6 +1347,12 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
         reuse_live: bool,
     ) -> Result<Arc<dyn VectorIndex>> {
+        if !index_meta.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Vector segment {} stores provisional fragment ids",
+                index_meta.uuid
+            )));
+        }
         let uuid = &index_meta.uuid;
         let can_reuse_live = reuse_live
             && purpose == frag_reuse::OpenPurpose::Query

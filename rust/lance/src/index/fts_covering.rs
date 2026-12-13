@@ -250,6 +250,7 @@ pub fn rebuild_segment<'a>(
             segment.files = Some(finalized);
         }
         record_build(&mut segment, dataset).await?;
+        segment.minor_version = super::segment::written_minor_version(&segment);
         Ok(segment)
     })
 }
@@ -465,7 +466,7 @@ impl CoveringFill {
         let reservation = MemoryConsumer::new("FtsCoveringExec").register(pool);
         reservation.try_grow(bytes).ok()?;
         let previous = in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|total| *total <= limit)
             })
             .ok()?;

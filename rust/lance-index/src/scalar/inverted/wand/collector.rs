@@ -430,7 +430,6 @@ impl<'a> TopKCollector<'a> {
         let into_candidates = heap.into_iter().map(|Reverse(entry)| {
             Ok(DocCandidate {
                 document: to_candidate(entry.document.row_id),
-                posting_doc_id: entry.posting_doc_id,
                 freqs: frequency_slots.take(entry.frequency_slot)?,
                 doc_length: entry.doc_length,
             })

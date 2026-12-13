@@ -17,7 +17,7 @@ use crate::encodings::physical::block::{
     CompressionConfig, CompressionScheme, GeneralBufferCompressor,
 };
 use crate::encodings::physical::byte_stream_split::{
-    ByteStreamSplitEncoder, should_use_bss, should_use_half_float_bss,
+    ByteStreamSplitEncoder, bss_mode_applies_to, should_use_bss, should_use_half_float_bss,
 };
 use crate::encodings::physical::rle::{RleEncoder, select_run_length_width};
 #[cfg(feature = "bitpacking")]
@@ -77,7 +77,7 @@ impl FixedSizeListValues<'_> {
             // Leave that decision with the per-value encoder.
             let mode = params.bss.unwrap_or(BssMode::Auto);
             let bss = (flat_is_chunked || !leaf_type.is_integer())
-                && (should_use_bss(&self.leaf, mode)
+                && ((bss_mode_applies_to(mode, leaf_type) && should_use_bss(&self.leaf, mode))
                     || (is_half_float && should_use_half_float_bss(&self.leaf, mode)));
             let config = scheme
                 .parse()

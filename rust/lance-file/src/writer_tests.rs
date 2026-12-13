@@ -82,9 +82,9 @@ mod tests {
     use lance_encoding::compression_config::{CompressionFieldParams, CompressionParams};
     use lance_encoding::constants::{
         ALP_META_KEY, BSS_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
-        MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_META_KEY, RLE_THRESHOLD_META_KEY,
-        STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
-        STRUCTURAL_ENCODING_SPARSE,
+        DICT_SIZE_RATIO_META_KEY, MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_META_KEY,
+        RLE_THRESHOLD_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
     };
     use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding, PageInfo};
     use lance_encoding::encoder::{
@@ -509,6 +509,302 @@ mod tests {
             other => other,
         };
         assert!(matches!(inner, Compression::Rle(_)), "{encoding:?}");
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// An explicit `lz4` or `zstd` request keeps the 2.3 codecs that store
+    /// these columns smaller: integer bitpacking for ids, plain index codecs
+    /// for dictionary indices, and FSST for short text.
+    #[rstest]
+    #[case::lz4("lz4")]
+    #[case::zstd("zstd")]
+    #[tokio::test]
+    async fn test_v2_3_explicit_general_compression_keeps_domain_codecs(#[case] codec: &str) {
+        let rows = 100_000_usize;
+        let ids = UInt64Array::from_iter_values(0..rows as u64);
+        // Fifty distinct values with no runs, so the page uses a dictionary.
+        let categories = arrow_array::Float64Array::from_iter_values(
+            (0..rows).map(|row| (row * 7 % 50) as f64 + 0.5),
+        );
+        // Distinct passages of a few hundred bytes drawn from a small vocabulary.
+        let words = [
+            "the",
+            "history",
+            "of",
+            "city",
+            "river",
+            "was",
+            "founded",
+            "in",
+            "century",
+            "population",
+            "grew",
+            "during",
+            "industrial",
+            "railway",
+            "region",
+            "markets",
+        ];
+        let text = StringArray::from_iter_values((0..rows / 25).map(|row| {
+            let mut state = (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..60)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    words[(state % words.len() as u64) as usize]
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }));
+        let compression = HashMap::from([(COMPRESSION_META_KEY.into(), codec.into())]);
+        let mut text_metadata = compression.clone();
+        text_metadata.insert(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        );
+        text_metadata.insert(DICT_DIVISOR_META_KEY.into(), "1000000".into());
+        let fields = [
+            ArrowField::new("id", DataType::UInt64, false).with_metadata(compression.clone()),
+            ArrowField::new("category", DataType::Float64, false).with_metadata(compression),
+        ];
+        let numeric = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(fields.to_vec())),
+            vec![Arc::new(ids), Arc::new(categories)],
+        )
+        .unwrap();
+        let text = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("text", DataType::Utf8, false).with_metadata(text_metadata),
+            ])),
+            vec![Arc::new(text)],
+        )
+        .unwrap();
+        let version = ConcreteFileVersion::V2_3;
+
+        let fs = FsFixture::default();
+        let reader =
+            write_minichunk_fixture(&fs, version, &numeric, CompressionParams::new()).await;
+        let columns = &reader.metadata().column_infos;
+        for page in columns[0].page_infos.iter() {
+            assert!(
+                matches!(
+                    minichunk_value_encoding(page),
+                    Compression::IntegerBitpacking(_)
+                ),
+                "{:?}",
+                minichunk_value_encoding(page)
+            );
+        }
+        let id_bytes: u64 = columns[0]
+            .page_infos
+            .iter()
+            .flat_map(|page| page.buffer_offsets_and_sizes.iter().map(|(_, size)| size))
+            .sum();
+        assert!(id_bytes < (rows as u64) * 8 / 16, "{id_bytes} bytes");
+        for page in columns[1].page_infos.iter() {
+            let PageEncoding::Planar(layout) = &page.encoding else {
+                panic!("expected a planar page");
+            };
+            let Some(pb23::value_plane::Codec::Chunked(values)) =
+                layout.values.as_ref().unwrap().codec.as_ref()
+            else {
+                panic!("expected chunked dictionary values");
+            };
+            assert!(
+                values.dictionary.is_some(),
+                "expected dictionary indices: {values:?}"
+            );
+            let indices = match minichunk_value_encoding(page) {
+                Compression::General(general) => general
+                    .values
+                    .as_ref()
+                    .unwrap()
+                    .compression
+                    .as_ref()
+                    .unwrap(),
+                other => other,
+            };
+            assert!(
+                !matches!(indices, Compression::ByteStreamSplit(_)),
+                "{indices:?}"
+            );
+        }
+        assert_minichunk_scan_and_take(&reader, &numeric).await;
+
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &text, CompressionParams::new()).await;
+        for page in reader.metadata().column_infos[0].page_infos.iter() {
+            let PageEncoding::Planar(layout) = &page.encoding else {
+                panic!("expected a planar page");
+            };
+            let Some(pb23::value_plane::Codec::Zipped(values)) =
+                layout.values.as_ref().unwrap().codec.as_ref()
+            else {
+                panic!("expected zipped text values, got {layout:?}");
+            };
+            assert!(
+                matches!(
+                    values.compression.as_ref().unwrap().compression,
+                    Some(Compression::Fsst(_))
+                ),
+                "{:?}",
+                values.compression
+            );
+        }
+        assert_minichunk_scan_and_take(&reader, &text).await;
+    }
+
+    /// Lance 2.1 and 2.2 writers keep the requested codec: short text stays
+    /// per-value zstd and automatic BSS still splits integers.
+    #[rstest]
+    #[tokio::test]
+    async fn test_explicit_general_compression_unchanged_before_v2_3(
+        #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
+        version: ConcreteFileVersion,
+    ) {
+        let rows = 12_000;
+        let text = StringArray::from_iter_values((0..rows).map(|i| format!("compressme{i}")));
+        // A few varying low bytes, which pass the BSS entropy check.
+        let ints =
+            Int32Array::from_iter_values((0..rows).map(|row| 0x1000_0000 + (row * 37 % 4096)));
+        let metadata = |structural: &str| {
+            HashMap::from([
+                (COMPRESSION_META_KEY.into(), "zstd".into()),
+                (STRUCTURAL_ENCODING_META_KEY.into(), structural.into()),
+                (DICT_DIVISOR_META_KEY.into(), "1000000".into()),
+                (DICT_SIZE_RATIO_META_KEY.into(), "0.0001".into()),
+            ])
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("text", DataType::Utf8, false)
+                .with_metadata(metadata(STRUCTURAL_ENCODING_FULLZIP)),
+            ArrowField::new("ints", DataType::Int32, false)
+                .with_metadata(metadata(STRUCTURAL_ENCODING_MINIBLOCK)),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(text), Arc::new(ints)]).unwrap();
+
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &batch, CompressionParams::new()).await;
+        let columns = &reader.metadata().column_infos;
+        for page in columns[0].page_infos.iter() {
+            let PageEncoding::Structural(layout) = &page.encoding else {
+                panic!("expected a structural page");
+            };
+            let Some(metadata::page_layout::Layout::FullZipLayout(full_zip)) = &layout.layout
+            else {
+                panic!("expected a full-zip page, got {layout:?}");
+            };
+            let compression = full_zip.value_compression.as_ref().unwrap();
+            let Some(Compression::General(general)) = &compression.compression else {
+                panic!("expected per-value zstd, got {compression:?}");
+            };
+            assert_eq!(
+                general.compression.as_ref().unwrap().scheme,
+                metadata::CompressionScheme::CompressionAlgorithmZstd as i32
+            );
+        }
+        for page in columns[1].page_infos.iter() {
+            let Compression::General(general) = minichunk_value_encoding(page) else {
+                panic!("expected General, got {:?}", minichunk_value_encoding(page));
+            };
+            let inner = general
+                .values
+                .as_ref()
+                .unwrap()
+                .compression
+                .as_ref()
+                .unwrap();
+            assert!(
+                matches!(inner, Compression::ByteStreamSplit(_)),
+                "{inner:?}"
+            );
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// Integer bitpacking compares itself with a measured RLE fallback whose
+    /// chunks hold different value counts. The definition levels written with
+    /// the selected chunks must follow that exact partition.
+    #[tokio::test]
+    async fn test_v2_3_measured_rle_fallback_with_non_uniform_chunks_round_trips() {
+        let values = Int64Array::from_iter((0_i64..2048).map(|i| match i {
+            1333 => None,
+            0..960 if i % 2 == 0 => Some(i64::MIN),
+            0..960 => Some(i64::MAX - 77),
+            _ => Some(17),
+        }));
+        let field =
+            ArrowField::new("values", DataType::Int64, true).with_metadata(HashMap::from([
+                (COMPRESSION_META_KEY.into(), "zstd".into()),
+                (
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_MINIBLOCK.into(),
+                ),
+                (DICT_DIVISOR_META_KEY.into(), "1000000".into()),
+                (DICT_SIZE_RATIO_META_KEY.into(), "0.0001".into()),
+            ]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new([Ok(batch.clone())], schema),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let batches = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(batch.schema_ref(), &batches).unwrap();
+        assert_eq!(actual, batch);
+    }
+
+    /// Pages of at least 8 MiB compress asynchronously. With definition levels
+    /// they must still consider integer bitpacking against the General codec.
+    #[tokio::test]
+    async fn test_v2_3_large_nullable_page_keeps_integer_bitpacking() {
+        let rows = 1_100_000_i64;
+        // A null slot breaks the stride of its chunk, so keep nulls sparse.
+        let values = Int64Array::from_iter(
+            (0..rows).map(|i| (i % 100_003 != 7).then_some(1_000_000_000 + i * 3)),
+        );
+        let field =
+            ArrowField::new("values", DataType::Int64, true).with_metadata(HashMap::from([
+                (COMPRESSION_META_KEY.into(), "zstd".into()),
+                (
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_MINIBLOCK.into(),
+                ),
+            ]));
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(values)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        assert!(
+            matches!(
+                minichunk_value_encoding(&pages[0]),
+                Compression::IntegerBitpacking(_)
+            ),
+            "{:?}",
+            minichunk_value_encoding(&pages[0])
+        );
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 

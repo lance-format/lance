@@ -1013,6 +1013,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: HashMap::new(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         write_manifest_file_to_path(
             &store,

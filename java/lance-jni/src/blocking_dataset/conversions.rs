@@ -79,7 +79,7 @@ impl FromJObjectWithEnv<ClusteringDefinition> for JObject<'_> {
             .l()?;
         let columns = env.get_integers(&columns_obj)?;
         let provider = env.get_string_from_method(self, "getProvider")?;
-        let version = env.get_u64_from_method(self, "getVersion")?;
+        let version = env.get_u64_bits_from_method(self, "getVersion")?;
         Ok(ClusteringDefinition {
             id,
             columns,

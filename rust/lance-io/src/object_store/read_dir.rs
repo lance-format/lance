@@ -166,11 +166,12 @@ impl ObjectStore {
     ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
         // S3 Standard supports ordered keys and continuing a listing with a
         // different MaxKeys. The generic paginated API makes no such guarantees.
-        // The registered commit policy is bound to `inner`. Assigning `inner`
-        // directly invalidates the binding and may replace listing behavior too.
+        // The native S3 capability is bound to `inner`. A registered custom
+        // provider may reuse the scheme or even replace a native store's backend.
         if self.scheme() != "s3"
             || !self.list_is_lexically_ordered
             || self.commit_handler_type().is_none()
+            || !self.has_native_s3_lister()
         {
             return None;
         }
@@ -554,7 +555,7 @@ mod tests {
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         if backend == Pushdown {
-            store.paginated_lister = Some(Arc::new(FakeListStore {
+            store = store.with_paginated_lister(Arc::new(FakeListStore {
                 keys: keys.iter().map(|key| key.to_string()).collect(),
                 page_bound,
                 requests: requests.clone(),
@@ -713,6 +714,38 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(err.to_string().contains("limit must be at least 1"));
         assert!(store.requests.lock().unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[case::full_listing(FullListing)]
+    #[case::pushdown(Pushdown)]
+    #[tokio::test]
+    async fn test_paging_respects_table_scope(#[case] backend: Backend) {
+        let TestStore { store, requests } = test_store(backend, TABLES).await;
+        let scoped = Arc::new(store)
+            .scoped_to(&Path::from("db/a.lance"))
+            .unwrap();
+
+        let page = scoped
+            .read_dir_page("db/a.lance", ReadDirOptions::default())
+            .await
+            .unwrap();
+        let mut names = page_names(&page);
+        names.sort();
+        assert_eq!(names, vec!["_versions", "data"]);
+        let requests_before = requests.lock().unwrap().len();
+
+        let error = scoped
+            .read_dir_page("db/b.lance", ReadDirOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("outside the table root db/a.lance")
+        );
+        assert_eq!(requests.lock().unwrap().len(), requests_before);
     }
 
     /// Child directories and child objects stay in the two lists a listing reports them in, so

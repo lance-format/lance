@@ -111,6 +111,67 @@ public class TransactionTest {
   }
 
   @Test
+  public void testCreateIndexRoundTripsLocalFragmentAliases(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("create_index_local_fragment_aliases").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+
+      try (Dataset dataset = testDataset.createEmptyDataset()) {
+        assertEquals(1, dataset.version());
+      }
+
+      try (Dataset ignored = testDataset.write(1, 5)) {}
+
+      Index originalIndex;
+      long readVersion;
+      try (Dataset dataset = testDataset.write(2, 5)) {
+        ScalarIndexParams scalarParams = ScalarIndexParams.create("btree", "{\"zone_size\": 2048}");
+        IndexParams indexParams = IndexParams.builder().setScalarIndexParams(scalarParams).build();
+        dataset.createIndex(
+            IndexOptions.builder(Collections.singletonList("id"), IndexType.BTREE, indexParams)
+                .withIndexName("btree_id_index")
+                .build());
+        CreateIndex op = (CreateIndex) dataset.readTransaction().orElseThrow().operation();
+        originalIndex = op.getNewIndices().get(0);
+        readVersion = dataset.version();
+      }
+
+      Map<Long, Long> aliases = Collections.singletonMap(0L, 1L);
+      Index aliasedIndex =
+          Index.builder()
+              .uuid(originalIndex.uuid())
+              .name(originalIndex.name())
+              .fields(originalIndex.fields())
+              .datasetVersion(originalIndex.datasetVersion())
+              .indexVersion(originalIndex.indexVersion())
+              .fragments(Collections.singletonList(1))
+              .localFragmentAliases(aliases)
+              .build();
+
+      try (Dataset dataset = Dataset.open(datasetPath, allocator);
+          Transaction txn =
+              new Transaction.Builder()
+                  .readVersion(readVersion)
+                  .operation(
+                      CreateIndex.builder()
+                          .withNewIndices(Collections.singletonList(aliasedIndex))
+                          .withRemovedIndices(Collections.singletonList(originalIndex))
+                          .build())
+                  .build();
+          Dataset committed = new CommitBuilder(dataset).execute(txn)) {
+        assertEquals(readVersion + 1, committed.version());
+      }
+
+      try (Dataset reopened = Dataset.open(datasetPath, allocator)) {
+        CreateIndex op = (CreateIndex) reopened.readTransaction().orElseThrow().operation();
+        assertEquals(1, op.getNewIndices().size());
+        assertEquals(aliases, op.getNewIndices().get(0).localFragmentAliases());
+      }
+    }
+  }
+
+  @Test
   public void testCommitToUri(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testCommitToUri").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {

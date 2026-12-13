@@ -15,6 +15,7 @@ use arrow::datatypes::Int32Type;
 use arrow_array::Array;
 use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::{Error, Result};
+use smallvec::{SmallVec, smallvec};
 
 use crate::scalar::inverted::builder::BLOCK_SIZE;
 use crate::scalar::inverted::encoding::{
@@ -32,6 +33,7 @@ use crate::scalar::inverted::{
 };
 
 use super::TERMINATED_DOC_ID;
+use super::bounds::conservative_score_sum;
 
 const LINEAR_BLOCK_SKIP_LIMIT: usize = 8;
 
@@ -213,6 +215,10 @@ fn scorer_upper_bound<S: Scorer + ?Sized>(query_weight: f32, scorer: &S) -> f32 
 #[derive(Debug)]
 pub(in crate::scalar::inverted) struct GroupedTermScorer {
     query_weight: f32,
+    // The term index this term's frequency is recorded under on a candidate,
+    // after every query position (see `GroupedExpansionTerms`). 0 until set
+    // by `with_term_index`.
+    term_index: u32,
     freqs_by_posting_doc_id: Vec<(u64, u32)>,
     _memory: Option<MemoryReservation>,
 }
@@ -225,6 +231,7 @@ impl GroupedTermScorer {
             .collect();
         Self {
             query_weight,
+            term_index: 0,
             freqs_by_posting_doc_id,
             _memory: None,
         }
@@ -257,9 +264,15 @@ impl GroupedTermScorer {
         }
         Ok(Self {
             query_weight,
+            term_index: 0,
             freqs_by_posting_doc_id,
             _memory: Some(reservation),
         })
+    }
+
+    pub(in crate::scalar::inverted) fn with_term_index(mut self, term_index: u32) -> Self {
+        self.term_index = term_index;
+        self
     }
 
     pub(in crate::scalar::inverted) fn query_weight(&self) -> f32 {
@@ -298,6 +311,13 @@ pub struct PostingIterator {
     // The union posting drives iteration and pruning; these terms produce the
     // exact score for each candidate document.
     grouped_terms: Option<Arc<[GroupedTermScorer]>>,
+    // Same-position alternatives of one AND or phrase position, such as a code
+    // identifier and its first subword, each iterated with its own block
+    // skipping and bounds. `list` holds the first member's payload only so that
+    // `is_compressed` reports the members' format; `has_grouped_terms` keeps
+    // groups off the bulk AND and score-first paths, which read `list` directly.
+    // `None` for an ordinary posting list, an eagerly merged union included.
+    members: Option<Box<[Self]>>,
     // Position cursors temporarily own this buffer and return it on drop. This
     // keeps repeated cursor creation allocation-free without lending a slice
     // out of the interior-mutable compressed state.
@@ -693,6 +713,10 @@ impl PostingIterator {
     /// skipping: (group doc_up_to, group max score). `None` when the list has
     /// no impact skip data or the group entry is missing/malformed.
     pub(super) fn impact_group_bound<S: Scorer + ?Sized>(&self, scorer: &S) -> Option<(u64, f32)> {
+        // Members' level1 groups do not cover one common document range.
+        if self.members.is_some() {
+            return None;
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 let impacts = list.impacts.as_ref()?;
@@ -811,6 +835,7 @@ impl PostingIterator {
             approximate_upper_bound,
             use_scorer_upper_bound: false,
             grouped_terms: None,
+            members: None,
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
             memory: None,
@@ -829,10 +854,61 @@ impl PostingIterator {
                 let state = state.get_mut();
                 (state.doc_ids.capacity() + state.freqs.capacity()) * size_of::<u32>()
             });
-            reserve_bytes(Some(&reservation), block_bytes + self.token.capacity())?;
+            // A same-position group owns the slice that holds its members;
+            // each member reserved its own buffers when it was created.
+            let member_bytes = self.members.as_deref().map_or(0, size_of_val);
+            reserve_bytes(
+                Some(&reservation),
+                block_bytes + member_bytes + self.token.capacity(),
+            )?;
             self.memory = Some(reservation);
         }
         Ok(self)
+    }
+
+    /// One required clause over the non-empty compressed postings of
+    /// same-position alternatives, iterated lazily. `members` are in the order
+    /// the exact score folds them (by token id within the position), and each
+    /// carries its own query weight and, as its `term_index`, the term index
+    /// its frequency is recorded under (see `current_term_freqs`). Returns
+    /// `None` when there is no member.
+    pub(in crate::scalar::inverted) fn same_position_union(
+        token: String,
+        token_id: u32,
+        position: u32,
+        members: Vec<Self>,
+    ) -> Option<Self> {
+        debug_assert!(
+            members
+                .iter()
+                .all(|member| member.is_compressed() && member.current_doc.is_some()),
+            "same-position members must be non-empty compressed postings"
+        );
+        let members = members.into_boxed_slice();
+        let list = members.first()?.list.clone();
+        let mut posting = Self {
+            token,
+            token_id,
+            position,
+            query_weight: members
+                .iter()
+                .fold(0.0_f32, |sum, member| sum + member.query_weight),
+            list,
+            index: 0,
+            block_idx: 0,
+            current_doc: None,
+            approximate_upper_bound: conservative_score_sum(
+                members.iter().map(Self::approximate_upper_bound),
+            ),
+            use_scorer_upper_bound: false,
+            grouped_terms: None,
+            members: Some(members),
+            position_scratch: RefCell::new(Some(Vec::new())),
+            compressed: None,
+            memory: None,
+        };
+        posting.refresh_member_doc();
+        Some(posting)
     }
 
     pub(in crate::scalar::inverted) fn with_scorer_upper_bound(mut self) -> Self {
@@ -861,6 +937,27 @@ impl PostingIterator {
     /// term tables remain shared; only mutable decode and position state is
     /// recreated.
     pub(in crate::scalar::inverted) fn fork_from_start(&self) -> Self {
+        if let Some(members) = &self.members {
+            let mut posting = Self {
+                token: self.token.clone(),
+                token_id: self.token_id,
+                position: self.position,
+                query_weight: self.query_weight,
+                list: self.list.clone(),
+                index: 0,
+                block_idx: 0,
+                current_doc: None,
+                approximate_upper_bound: self.approximate_upper_bound,
+                use_scorer_upper_bound: false,
+                grouped_terms: None,
+                members: Some(members.iter().map(Self::fork_from_start).collect()),
+                position_scratch: RefCell::new(Some(Vec::new())),
+                compressed: None,
+                memory: None,
+            };
+            posting.refresh_member_doc();
+            return posting;
+        }
         let compressed = match &self.list {
             PostingList::Compressed(list) => {
                 Some(UnsafeCell::new(CompressedState::new(list.block_size)))
@@ -879,6 +976,7 @@ impl PostingIterator {
             approximate_upper_bound: self.approximate_upper_bound,
             use_scorer_upper_bound: self.use_scorer_upper_bound,
             grouped_terms: self.grouped_terms.clone(),
+            members: None,
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
             memory: None,
@@ -922,6 +1020,13 @@ impl PostingIterator {
     /// iterators park in the WAND tail instead of being force-advanced.
     #[inline]
     pub(super) fn global_upper_bound<S: Scorer + ?Sized>(&self, scorer: &S) -> f32 {
+        if let Some(members) = &self.members {
+            return conservative_score_sum(
+                members
+                    .iter()
+                    .map(|member| member.global_upper_bound(scorer)),
+            );
+        }
         if self.has_grouped_terms() {
             return self.approximate_upper_bound;
         }
@@ -959,21 +1064,83 @@ impl PostingIterator {
                 .map(|term| term.score(doc.doc_id(), doc_length, scorer))
                 .sum();
         }
+        if self.members.is_some() && self.current_doc.is_some() {
+            return self.group_score(scorer, doc_length);
+        }
         self.query_weight * scorer.doc_weight(freq, doc_length)
+    }
+
+    // A method that calls itself on its members cannot be inlined into the
+    // search loops, which every query without a group would pay for. So the
+    // hot cursor methods hand their group branch to helpers like this one,
+    // kept out of line.
+    #[inline(never)]
+    fn group_score<S: Scorer + ?Sized>(&self, scorer: &S, doc_length: u32) -> f32 {
+        let (Some(members), Some(doc)) = (&self.members, self.current_doc) else {
+            debug_assert!(false, "`score` calls this only on a group on a document");
+            return 0.0;
+        };
+        // Fold from 0.0 in member order, as the final rescore does, so the
+        // score WAND compares with the threshold is the published one.
+        members
+            .iter()
+            .fold(0.0_f32, |score, member| match member.doc_at(doc.doc_id()) {
+                Some(member_doc) => {
+                    score + member.score(scorer, member_doc.frequency(), doc_length)
+                }
+                None => score,
+            })
+    }
+
+    /// `(term_index, frequency)` pairs this clause contributes to a candidate
+    /// for the final rescore. A same-position group reports one pair for each
+    /// alternative on the document, in member order, under that alternative's
+    /// own term index, so the rescore can apply its query weight; alternatives
+    /// that are not on the document take no space.
+    pub(super) fn current_term_freqs(&self) -> SmallVec<[(u32, u32); 2]> {
+        let Some(doc) = self.doc() else {
+            return SmallVec::new();
+        };
+        if let Some(members) = &self.members {
+            return members
+                .iter()
+                .filter_map(|member| {
+                    member
+                        .doc_at(doc.doc_id())
+                        .map(|member_doc| (member.term_index(), member_doc.frequency()))
+                })
+                .collect();
+        }
+        if let Some(grouped_terms) = &self.grouped_terms {
+            return grouped_terms
+                .iter()
+                .filter_map(|term| {
+                    term.frequency(doc.doc_id())
+                        .map(|frequency| (term.term_index, frequency))
+                })
+                .collect();
+        }
+        smallvec![(self.term_index(), doc.frequency())]
     }
 
     #[inline]
     pub(in crate::scalar::inverted) fn has_grouped_terms(&self) -> bool {
-        self.grouped_terms.is_some()
+        self.grouped_terms.is_some() || self.members.is_some()
     }
 
     #[inline]
     pub(super) fn has_impacts(&self) -> bool {
+        if let Some(members) = &self.members {
+            return members.iter().all(Self::has_impacts);
+        }
         matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
     }
 
     #[inline]
     pub(super) fn cost(&self) -> usize {
+        if let Some(members) = &self.members {
+            return members.iter().map(Self::cost).sum();
+        }
         self.list.len()
     }
 
@@ -982,9 +1149,14 @@ impl PostingIterator {
         self.index >= self.list.len()
     }
 
-    #[inline]
+    // Read for every scored document in the search loops; with its group test
+    // it is no longer small enough for `#[inline]` to inline it there.
+    #[inline(always)]
     pub(in crate::scalar::inverted) fn doc(&self) -> Option<DocInfo> {
         let current_doc = self.current_doc?;
+        if self.members.is_some() {
+            return Some(self.group_doc(current_doc));
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 if current_doc.frequency() != 0 {
@@ -1002,6 +1174,25 @@ impl PostingIterator {
             }
             PostingList::Plain(_) => Some(current_doc),
         }
+    }
+
+    // Out of line, see `group_score`. Same total as the frequency of an
+    // eagerly merged union, which orders exact-phrase clauses.
+    #[inline(never)]
+    fn group_doc(&self, current_doc: DocInfo) -> DocInfo {
+        debug_assert!(self.members.is_some(), "`doc` calls this only on a group");
+        let frequency = self
+            .members
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|member| member.doc_at(current_doc.doc_id()))
+            .map(|member_doc| member_doc.frequency())
+            .sum();
+        DocInfo::Raw(RawDocInfo {
+            doc_id: current_doc.doc_id() as u32,
+            frequency,
+        })
     }
 
     #[cfg(test)]
@@ -1032,6 +1223,42 @@ impl PostingIterator {
     /// in [`WandCursor`].
     pub(in crate::scalar::inverted) fn current_doc_id(&self) -> Option<u64> {
         self.current_doc.map(|doc| doc.doc_id())
+    }
+
+    /// The current document, with its frequency, when this cursor is on `doc_id`.
+    #[inline]
+    fn doc_at(&self, doc_id: u64) -> Option<DocInfo> {
+        if self.current_doc_id() == Some(doc_id) {
+            self.doc()
+        } else {
+            None
+        }
+    }
+
+    /// A group is on the least document any member is on.
+    fn refresh_member_doc(&mut self) {
+        let doc_id = self
+            .members
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Self::current_doc_id)
+            .min();
+        self.current_doc = doc_id.map(|doc_id| {
+            DocInfo::Raw(RawDocInfo {
+                doc_id: doc_id as u32,
+                frequency: 0,
+            })
+        });
+    }
+
+    /// Members that still have postings; an exhausted member bounds nothing.
+    fn live_members(&self) -> impl Iterator<Item = &Self> {
+        self.members
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|member| member.current_doc.is_some())
     }
 
     fn refresh_current_doc(&mut self) {
@@ -1067,6 +1294,9 @@ impl PostingIterator {
         #[cfg(test)]
         {
             POSITION_CURSOR_CALLS.with(|calls| calls.set(calls.get() + 1));
+        }
+        if let Some(members) = &self.members {
+            return self.merged_member_position_cursor(members);
         }
         match self.list {
             PostingList::Plain(ref list) => {
@@ -1268,8 +1498,42 @@ impl PostingIterator {
         }
     }
 
+    /// Positions of every member on the current document, merged and sorted
+    /// with duplicates kept: an identifier and its first subword at one
+    /// document position both report it, exactly as an eager union does.
+    fn merged_member_position_cursor(&self, members: &[Self]) -> Result<PositionCursor<'_>> {
+        let mut values = self.recycled_positions();
+        values.values.clear();
+        if let Some(doc_id) = self.current_doc_id() {
+            for member in members {
+                if member.current_doc_id() == Some(doc_id) {
+                    let cursor = member.position_cursor()?;
+                    reserve_vec(&mut values.values, cursor.len(), self.memory.as_ref())?;
+                    values.values.extend_from_slice(cursor.positions.as_slice());
+                }
+            }
+        }
+        values.values.sort_unstable();
+        Ok(PositionCursor::new(
+            PositionValues::Recycled(values),
+            self.position as i32,
+        ))
+    }
+
     // move to the next doc id that is greater than or equal to least_id
     pub(in crate::scalar::inverted) fn next(&mut self, least_id: u64) {
+        if let Some(members) = self.members.as_deref_mut() {
+            for member in members {
+                if member
+                    .current_doc_id()
+                    .is_some_and(|doc_id| doc_id < least_id)
+                {
+                    member.next(least_id);
+                }
+            }
+            self.refresh_member_doc();
+            return;
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 debug_assert!(least_id <= u32::MAX as u64);
@@ -1326,6 +1590,18 @@ impl PostingIterator {
     /// Move to the next document without materializing its frequency. AND
     /// intersection uses this until a document survives every required list.
     pub(super) fn next_doc_id(&mut self, least_id: u64, is_vectorized_search_enabled: bool) {
+        if let Some(members) = self.members.as_deref_mut() {
+            for member in members {
+                if member
+                    .current_doc_id()
+                    .is_some_and(|doc_id| doc_id < least_id)
+                {
+                    member.next_doc_id(least_id, is_vectorized_search_enabled);
+                }
+            }
+            self.refresh_member_doc();
+            return;
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 debug_assert!(least_id <= u32::MAX as u64);
@@ -1384,6 +1660,10 @@ impl PostingIterator {
     }
 
     pub(super) fn shallow_next(&mut self, least_id: u64) {
+        if self.members.is_some() {
+            self.group_shallow_next(least_id);
+            return;
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 debug_assert!(least_id <= u32::MAX as u64);
@@ -1394,6 +1674,18 @@ impl PostingIterator {
                 // we don't have block max score for legacy index,
                 // and no compression, so just do nothing
             }
+        }
+    }
+
+    // Out of line, see `group_score`.
+    #[inline(never)]
+    fn group_shallow_next(&mut self, least_id: u64) {
+        debug_assert!(
+            self.members.is_some(),
+            "`shallow_next` calls this only on a group"
+        );
+        for member in self.members.as_deref_mut().unwrap_or_default() {
+            member.shallow_next(least_id);
         }
     }
 
@@ -1464,6 +1756,13 @@ impl PostingIterator {
 
     #[inline]
     pub(super) fn block_max_score<S: Scorer + ?Sized>(&self, scorer: &S) -> f32 {
+        // A group's score is the sum of its members' scores on the document,
+        // so the sum of their bounds over the same window bounds it; the
+        // maximum would not. A member already past the group's window has no
+        // document in it and adds nothing.
+        if self.members.is_some() {
+            return self.group_block_max_score(scorer);
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 if self.has_grouped_terms() && list.block_size == MAX_POSTING_BLOCK_SIZE {
@@ -1487,6 +1786,37 @@ impl PostingIterator {
         }
     }
 
+    // Out of line, see `group_score`.
+    #[inline(never)]
+    fn group_block_max_score<S: Scorer + ?Sized>(&self, scorer: &S) -> f32 {
+        let window_end = self.block_end_doc();
+        conservative_score_sum(
+            self.live_members()
+                .filter(|member| {
+                    member
+                        .current_doc_id()
+                        .is_some_and(|doc_id| doc_id <= window_end)
+                })
+                .map(|member| member.block_max_score(scorer)),
+        )
+    }
+
+    /// Bound of this clause's score on `doc_id`, the document it is on. A group
+    /// counts only its members on that document, each with the bound of the
+    /// block that holds it: a member past the document scores nothing there,
+    /// whatever its block bound.
+    #[inline]
+    pub(super) fn doc_max_score<S: Scorer + ?Sized>(&self, doc_id: u64, scorer: &S) -> f32 {
+        if self.members.is_some() {
+            return conservative_score_sum(
+                self.live_members()
+                    .filter(|member| member.current_doc_id() == Some(doc_id))
+                    .map(|member| member.block_max_score(scorer)),
+            );
+        }
+        self.block_max_score(scorer)
+    }
+
     /// Tight max-score bound over `[current block, up_to]`. The common case —
     /// a window ending inside the current block — answers from the anchored
     /// level0 memo; wider windows fall back to the sliding block-max deque,
@@ -1497,6 +1827,28 @@ impl PostingIterator {
         up_to: u64,
         scorer: &S,
     ) -> BlockMaxScore {
+        if self.members.is_some() {
+            #[cfg(test)]
+            let mut blocks_scanned = 0;
+            let members_in_window = self.live_members().filter(|member| {
+                member
+                    .current_doc_id()
+                    .is_some_and(|doc_id| doc_id <= up_to)
+            });
+            let score = conservative_score_sum(members_in_window.map(|member| {
+                let bound = member.block_max_score_up_to_with_stats(up_to, scorer);
+                #[cfg(test)]
+                {
+                    blocks_scanned += bound.blocks_scanned;
+                }
+                bound.score
+            }));
+            return BlockMaxScore {
+                score,
+                #[cfg(test)]
+                blocks_scanned,
+            };
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 if self.has_grouped_terms() && list.block_size == MAX_POSTING_BLOCK_SIZE {
@@ -1569,6 +1921,9 @@ impl PostingIterator {
 
     #[inline]
     pub(super) fn has_next_compressed_block(&self) -> bool {
+        if self.members.is_some() {
+            return self.live_members().any(Self::has_next_compressed_block);
+        }
         match self.list {
             PostingList::Compressed(ref list) => self.block_idx + 1 < list.blocks.len(),
             PostingList::Plain(_) => false,
@@ -1576,6 +1931,9 @@ impl PostingIterator {
     }
 
     pub(super) fn block_first_doc(&self) -> Option<u64> {
+        if self.members.is_some() {
+            return self.live_members().filter_map(Self::block_first_doc).min();
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 Some(list.block_least_doc_id(self.block_idx) as u64)
@@ -1586,6 +1944,11 @@ impl PostingIterator {
 
     #[inline]
     pub(super) fn next_block_first_doc(&self) -> Option<u64> {
+        // The earliest member block boundary ends the window, so no window
+        // spans two blocks of any member.
+        if self.members.is_some() {
+            return self.group_next_block_first_doc();
+        }
         match self.list {
             PostingList::Compressed(ref list) => {
                 if self.block_idx + 1 >= list.blocks.len() {
@@ -1595,6 +1958,14 @@ impl PostingIterator {
             }
             PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).cloned(),
         }
+    }
+
+    // Out of line, see `group_score`.
+    #[inline(never)]
+    fn group_next_block_first_doc(&self) -> Option<u64> {
+        self.live_members()
+            .filter_map(Self::next_block_first_doc)
+            .min()
     }
 
     #[cfg(test)]

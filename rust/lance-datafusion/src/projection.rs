@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaBuilder};
 use datafusion::{
     common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     logical_expr::{
@@ -22,8 +22,11 @@ use tracing::instrument;
 
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET,
-    Result, WILDCARD,
-    datatypes::{Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema},
+    ROW_OFFSET_FIELD, Result, WILDCARD,
+    datatypes::{
+        Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema,
+        format_field_path_minimal,
+    },
 };
 
 use crate::{
@@ -483,8 +486,13 @@ impl ProjectionPlan {
             .map(|f| f.name.as_ref())
             .collect::<Vec<_>>();
 
+        // `union_columns` takes field paths, so quote names that contain a backtick or dot.
+        let physical_paths = physical_cols
+            .iter()
+            .map(|name| format_field_path_minimal(&[name]))
+            .collect::<Vec<_>>();
         let physical_projection =
-            Projection::empty(base.clone()).union_columns(&physical_cols, OnMissing::Ignore)?;
+            Projection::empty(base.clone()).union_columns(&physical_paths, OnMissing::Ignore)?;
 
         let requested_output_expr = physical_cols
             .into_iter()
@@ -637,6 +645,14 @@ impl ProjectionPlan {
 
     pub fn output_schema(&self) -> Result<ArrowSchema> {
         let physical_schema = self.physical_projection.to_arrow_schema();
+        let physical_schema = if self.must_add_row_offset {
+            // A nonempty take computes this column before applying the projection.
+            let mut schema = SchemaBuilder::from(&physical_schema);
+            schema.push(ROW_OFFSET_FIELD.clone().with_nullable(false));
+            schema.finish()
+        } else {
+            physical_schema
+        };
         let exprs = self.to_physical_exprs(&physical_schema)?;
         let fields = exprs
             .iter()

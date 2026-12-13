@@ -61,15 +61,15 @@ use crate::{
                 GeneralBlockDecompressor,
             },
             byte_stream_split::{
-                ByteStreamSplitDecompressor, ByteStreamSplitEncoder, should_use_bss,
-                should_use_half_float_bss,
+                ByteStreamSplitDecompressor, ByteStreamSplitEncoder, bss_mode_applies_to,
+                should_use_bss, should_use_half_float_bss,
             },
             constant::{ConstantBlockDecompressor, ConstantDecompressor},
             delta::DeltaDecompressor,
             dictionary::BlockDictionaryDecompressor,
             fsst::{
                 FsstMiniBlockDecompressor, FsstMiniBlockEncoder, FsstPerValueDecompressor,
-                FsstPerValueEncoder,
+                FsstPerValueEncoder, fsst_beats_per_value_compression,
             },
             general::{
                 FixedWidthGeneralBlockDecompressor, FixedWidthGeneralPerValueDecompressor,
@@ -118,6 +118,9 @@ const PER_VALUE_PROBE_SAMPLES: usize = 4;
 const PER_VALUE_PROBE_MAX_VALUE_BYTES: usize = 64 * 1024;
 /// Default per-value compression must shrink the sampled bytes by at least this percentage.
 const PER_VALUE_PROBE_MIN_SAVINGS_PERCENT: usize = 15;
+/// Longest text value for which FSST may replace a requested per-value codec.
+/// Longer values hold enough repetition for a general codec on its own.
+const FSST_PREFERRED_MAX_VALUE_BYTES: u64 = 4 * 1024;
 const RLE_BLOCK_HEADER_BYTES: u128 = std::mem::size_of::<u64>() as u128;
 
 /// Trait for compression algorithms that compress an entire block of data into one opaque
@@ -945,6 +948,24 @@ pub fn try_byte_stream_split_miniblock(
     try_bss_for_mini_block(data, params)
 }
 
+/// Select byte-stream-split compression for a fixed-width miniblock whose
+/// values have the logical type `data_type`, as Lance 2.3 writers do.
+///
+/// Automatic selection only considers Float32 and Float64 values, so integer
+/// and temporal pages keep their dedicated codecs. An explicit `bss = on`
+/// applies to any 32-bit or 64-bit values, as in
+/// [`try_byte_stream_split_miniblock`].
+pub fn try_byte_stream_split_miniblock_for_type(
+    data_type: &DataType,
+    data: &DataBlock,
+    params: &CompressionFieldParams,
+) -> Option<Box<dyn MiniBlockCompressor>> {
+    if !bss_mode_applies_to(params.bss.unwrap_or(BssMode::Auto), data_type) {
+        return None;
+    }
+    try_byte_stream_split_miniblock(data, params)
+}
+
 /// Whether `field`'s values, or the leaf values of its fixed-size lists, are
 /// half-precision floats: Arrow `Float16` or the `lance.bfloat16` extension.
 pub(crate) fn has_half_float_leaf(field: &Field) -> bool {
@@ -1135,6 +1156,9 @@ pub fn try_wide_bitpacking_miniblock(data: &DataBlock) -> Option<Box<dyn MiniBlo
 /// Consider unstable Lance 2.3 integer bitpacking in place of the default
 /// Flat or InlineBitpacking mini-block compressor. Explicit compression and
 /// mini-block size settings keep the selected compressor and its sizing policy.
+#[deprecated(
+    note = "use `finalize_integer_miniblock_compressor`, which also competes with explicit lz4 and zstd"
+)]
 pub fn with_integer_bitpacking_miniblock(
     _field: &Field,
     _data: &DataBlock,
@@ -1149,9 +1173,61 @@ pub fn with_integer_bitpacking_miniblock(
         && let DataBlock::FixedWidth(data) = _data
         && physical_width(&_field.data_type()).map(u64::from) == Some(data.bits_per_value)
     {
-        return Box::new(IntegerMiniBlockCompressor { fallback });
+        return Box::new(IntegerMiniBlockCompressor::new(fallback));
     }
     fallback
+}
+
+/// The compressor that Lance 2.3 integer bitpacking competes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerFallback {
+    /// Flat values or InlineBitpacking, whose sizes follow from the page statistics.
+    FlatOrInline,
+    /// Run-length encoding, which only yields to integer bitpacking when an
+    /// explicit general codec makes its size measurable.
+    Rle,
+}
+
+/// Apply the requested general compression to `fallback` and consider
+/// unstable Lance 2.3 integer bitpacking in its place.
+///
+/// Integer bitpacking applies to integer and temporal fields whose physical
+/// width matches the page. With default settings it competes with a Flat or
+/// InlineBitpacking `fallback`. With an explicit `lz4` or `zstd` request it
+/// competes with the General-wrapped `fallback` by serialized size, because
+/// readers require integer bitpacking chunks to be stored directly. Explicit
+/// mini-block sizes, RLE thresholds and `bss = on` keep the selected
+/// compressor and its sizing policy.
+///
+/// The returned compressor is final: do not pass it to
+/// [`finalize_miniblock_compressor`].
+pub fn finalize_integer_miniblock_compressor(
+    field: &Field,
+    data: &DataBlock,
+    params: &CompressionFieldParams,
+    fallback: Box<dyn MiniBlockCompressor>,
+    fallback_kind: IntegerFallback,
+) -> Result<Box<dyn MiniBlockCompressor>> {
+    #[cfg(feature = "bitpacking")]
+    if params.rle_threshold.is_none()
+        && params.minichunk_size.is_none()
+        && let DataBlock::FixedWidth(fixed) = data
+        && physical_width(&field.data_type()).map(u64::from) == Some(fixed.bits_per_value)
+    {
+        match (params.compression.as_deref(), fallback_kind) {
+            (None, IntegerFallback::FlatOrInline) if params.compression_level.is_none() => {
+                return Ok(Box::new(IntegerMiniBlockCompressor::new(fallback)));
+            }
+            (Some("lz4" | "zstd"), _) if params.bss != Some(BssMode::On) => {
+                let general = maybe_wrap_general_for_mini_block(fallback, params)?;
+                return Ok(Box::new(
+                    IntegerMiniBlockCompressor::with_measured_fallback(general),
+                ));
+            }
+            _ => {}
+        }
+    }
+    finalize_miniblock_compressor(data, fallback, params)
 }
 
 /// Select inline bitpacking unless its fixed group size conflicts with an
@@ -1655,6 +1731,48 @@ fn default_per_value_compression_saves_space(
     let max_ratio_sum =
         (PER_VALUE_PROBE_SAMPLES * (100 - PER_VALUE_PROBE_MIN_SAVINGS_PERCENT)) as f64 / 100.0;
     Ok(ratio_sum <= max_ratio_sum)
+}
+
+/// Keep FSST for short text whose field requests per-value `lz4` or `zstd`,
+/// when one page-wide FSST symbol table stores the page in fewer bytes.
+///
+/// [`try_variable_width_per_value`] compresses each value on its own frame
+/// for such a request, which cannot share context across rows. This only
+/// applies to Utf8 and LargeUtf8 pages whose longest value is at most 4 KiB,
+/// and it compares sampled encodings of the page both ways. Lance 2.3 writers
+/// call it before [`try_variable_width_per_value`]; earlier versions keep the
+/// requested codec.
+pub fn try_fsst_over_per_value_compression(
+    field: &Field,
+    data: &DataBlock,
+    params: &CompressionFieldParams,
+) -> Result<Option<Box<dyn PerValueCompressor>>> {
+    let DataBlock::VariableWidth(data) = data else {
+        return Ok(None);
+    };
+    if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+        return Ok(None);
+    }
+    let scheme = match params.compression.as_deref() {
+        Some("lz4") => CompressionScheme::Lz4,
+        Some("zstd") => CompressionScheme::Zstd,
+        _ => return Ok(None),
+    };
+    let max_len = data.expect_single_stat::<UInt64Type>(Stat::MaxLength);
+    let data_size = data.expect_single_stat::<UInt64Type>(Stat::DataSize);
+    if data_size < FSST_LEAST_INPUT_SIZE as u64
+        || !(FSST_LEAST_INPUT_MAX_LENGTH..=FSST_PREFERRED_MAX_VALUE_BYTES).contains(&max_len)
+    {
+        return Ok(None);
+    }
+    let requested =
+        CompressedBufferEncoder::try_new(CompressionConfig::new(scheme, params.compression_level))?;
+    if !fsst_beats_per_value_compression(data, requested.compressor.as_ref())? {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(FsstPerValueEncoder::new(Box::new(
+        VariableEncoder::default(),
+    )))))
 }
 
 /// Select fixed-u8 RLE for block compression.

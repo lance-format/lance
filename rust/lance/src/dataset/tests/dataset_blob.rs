@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::dataset::blob::test_util::{
-    BlobTestFixture, complete_blob_v2_array, complete_blob_v2_field,
+    BlobTestFixture, TrackedExternalBlob, complete_blob_v2_array, complete_blob_v2_field,
     create_multi_base_blob_v2_fixture, managed_blob_schema, nested_blob_v2_batch,
+    nested_blob_v2_batch_with_field,
 };
 use crate::dataset::blob::{BlobFile, BlobRangeRequest, BlobReadRange};
 use crate::{
@@ -4737,6 +4738,117 @@ async fn test_blob_v2_external_mapped_to_registered_base(
         0
     };
     assert_eq!(size_queries, expected_size_queries, "{stats:?}");
+}
+
+#[tokio::test]
+async fn test_deep_clone_preserves_registered_external_blob_bases() {
+    let test_dir = TempDir::default();
+    let source_uri = format!("{}/source", test_dir.path_str());
+    let shallow_uri = format!("{}/shallow", test_dir.path_str());
+    let target_uri = format!("{}/target", test_dir.path_str());
+    let first = TrackedExternalBlob::new(7, "first", b"00alpha11");
+    let second = TrackedExternalBlob::new(42, "second", b"999bravo00");
+    let external_blobs = [&first, &second];
+    let values = complete_blob_v2_array(
+        vec![None, None],
+        vec![Some(first.uri.clone()), Some(second.uri.clone())],
+        vec![Some(2), Some(3)],
+        vec![Some(5), Some(5)],
+        None,
+    );
+    let (schema, batch) =
+        nested_blob_v2_batch_with_field(complete_blob_v2_field("blob", true), values);
+    let mut source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &source_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            initial_bases: Some(
+                external_blobs
+                    .iter()
+                    .map(|blob| blob.base.clone())
+                    .collect(),
+            ),
+            base_store_params: Some(
+                external_blobs
+                    .iter()
+                    .map(|blob| (blob.base.path.clone(), blob.store_params()))
+                    .collect(),
+            ),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!source.manifest.has_managed_blobs());
+    let mut shallow = source
+        .shallow_clone(&shallow_uri, source.version().version, None)
+        .await
+        .unwrap();
+    assert!(
+        shallow
+            .manifest
+            .base_paths
+            .values()
+            .any(|base| base.is_dataset_root)
+    );
+
+    for blob in external_blobs {
+        let _ = blob.tracker.incremental_stats();
+    }
+    let cloned = shallow
+        .deep_clone(&target_uri, shallow.version().version, None)
+        .await
+        .unwrap();
+    for blob in external_blobs {
+        blob.assert_no_payload_io();
+    }
+
+    let reopened = DatasetBuilder::from_uri(&target_uri)
+        .with_base_store_params(&first.base.path, first.store_params())
+        .with_base_store_params(&second.base.path, second.store_params())
+        .load()
+        .await
+        .unwrap();
+    for dataset in [cloned, reopened] {
+        let dataset = Arc::new(dataset);
+        let blobs = dataset
+            .take_blobs_by_indices(&[0, 1], "info.blob")
+            .await
+            .unwrap();
+        assert_eq!(blobs.len(), external_blobs.len());
+        assert_eq!(dataset.manifest.base_paths.len(), external_blobs.len());
+        for ((blob, external), expected) in
+            blobs.iter().zip(external_blobs).zip([b"alpha", b"bravo"])
+        {
+            let blob = blob.as_ref().unwrap();
+            assert_eq!(blob.kind(), BlobKind::External);
+            assert_eq!(blob.base_id(), Some(external.base.id));
+            assert_eq!(blob.read().await.unwrap().as_ref(), expected);
+            assert_eq!(
+                dataset.manifest.base_paths[&external.base.id],
+                external.base
+            );
+            let stats = external.tracker.incremental_stats();
+            lance_io::assert_io_gt!(stats, read_bytes, 0);
+        }
+        assert!(
+            dataset
+                .fragments()
+                .iter()
+                .all(|fragment| fragment.files.iter().all(|file| file.base_id.is_none()))
+        );
+    }
+
+    let error = Dataset::open(&target_uri).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("authorize its prefix with base_store_params"),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]

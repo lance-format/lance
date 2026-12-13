@@ -5897,8 +5897,18 @@ def test_index_scan_statistics_hnsw_partitions(tmp_path):
         ]
 
 
-@pytest.mark.parametrize("entry_counts", [(8, 0), (5, 3)], ids=["owned", "shared"])
-def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
+@pytest.mark.parametrize(
+    ("entry_counts", "colocate", "expect_bytes"),
+    [((8, 0), True, True), ((5, 3), True, True), ((5, 3), False, False)],
+    ids=["owned_single", "owned_colocated", "shared"],
+)
+def test_index_scan_statistics_ivf_partition_bytes(
+    tmp_path, monkeypatch, entry_counts, colocate, expect_bytes
+):
+    if colocate:
+        monkeypatch.delenv("LANCE_IVF_COLOCATE_PARTITION_PAGES", raising=False)
+    else:
+        monkeypatch.setenv("LANCE_IVF_COLOCATE_PARTITION_PAGES", "0")
     centroids = np.eye(2, dtype=np.float32)
     vectors = np.repeat(centroids, entry_counts, axis=0)
     dataset = lance.write_dataset(
@@ -5923,8 +5933,11 @@ def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
     for stats in results:
         ivf = stats.segments[0].ivf
         assert ivf.partition_entry_counts == list(entry_counts)
-        if entry_counts[1] == 0:
+        if expect_bytes:
             assert ivf.partition_bytes[0] > 0
-            assert ivf.partition_bytes[1] == 0
+            if entry_counts[1] == 0:
+                assert ivf.partition_bytes[1] == 0
+            else:
+                assert ivf.partition_bytes[1] > 0
         else:
             assert ivf.partition_bytes is None

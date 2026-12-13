@@ -2972,6 +2972,39 @@ fn build_chunk_index(
     Ok(MiniBlockChunkIndex::new(base, byte_starts, rows))
 }
 
+/// Visit the full first buffer of each mini-block touched by a flat range.
+pub(super) fn inspect_miniblock_frames(
+    layout: &metadata::MiniBlockLayout,
+    buffers: MiniBlockBuffers,
+    rows: Range<u64>,
+    read: &impl Fn(Range<u64>) -> Result<Bytes>,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let (start, size) = buffers.chunk_metadata;
+    let words = Words::from_bytes(read(start..start + size)?, layout.has_large_chunk)?;
+    let (start, size) = buffers.chunk_data;
+    let data = LanceBuffer::from_bytes(read(start..start + size)?, 1);
+    let index = build_chunk_index(&words, layout.num_items, 0, size, None)?;
+
+    for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
+        let range = index.byte_range(chunk);
+        let buffer =
+            data.slice_with_length(range.start as usize, (range.end - range.start) as usize);
+        let sections = DecodeMiniBlockTask::split_miniblock_chunk(
+            &buffer,
+            layout.rep_compression.is_some(),
+            layout.def_compression.is_some(),
+            layout.num_buffers,
+            layout.has_large_chunk,
+        )?;
+        let first = sections.value_buffers.first().ok_or_else(|| {
+            Error::corrupt_file_named("miniblock_metadata", "compressed chunk has no values")
+        })?;
+        visit(first.as_ref())?;
+    }
+    Ok(())
+}
+
 impl StructuralPageScheduler for MiniBlockScheduler {
     fn set_cache(&mut self, cache: &Arc<LanceCache>) {
         self.structural_cache = (self.structural_projection.is_some()

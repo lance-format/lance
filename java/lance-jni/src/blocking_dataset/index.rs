@@ -716,6 +716,8 @@ pub(crate) fn optimize_options_from_java(
             env.get_optional_u64_from_method(java_options, "getMaxRowsPerSegment")?;
         options.max_rows_to_consolidate =
             env.get_optional_u64_from_method(java_options, "getMaxRowsToConsolidate")?;
+        options.max_rows_to_upgrade =
+            env.get_optional_u64_from_method(java_options, "getMaxRowsToUpgrade")?;
     }
 
     Ok(options)
@@ -730,6 +732,27 @@ fn inner_optimize_indices(
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
     block_on(dataset_guard.inner.optimize_indices(&options))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeStartTrackingIndexMinorVersions(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_start_tracking_index_minor_versions(&mut env, java_dataset)
+    );
+}
+
+fn inner_start_tracking_index_minor_versions(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+) -> Result<()> {
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.start_tracking_index_minor_versions())?;
     Ok(())
 }
 
@@ -1251,9 +1274,13 @@ fn inner_get_zonemap_stats<'local>(
                             .await
                             .map_err(Error::from)?;
                         batches.push(
-                            ZoneMapIndex::load_zone_statistics(&store, version)
-                                .await
-                                .map_err(Error::from)?,
+                            ZoneMapIndex::load_zone_statistics(
+                                &store,
+                                version,
+                                &index.local_fragment_aliases,
+                            )
+                            .await
+                            .map_err(Error::from)?,
                         );
                     }
                     // A UInt64 bound fits a Java long only up to i64::MAX. One

@@ -1434,6 +1434,115 @@ struct VariableFullZipDecoder {
     num_rows: u64,
 }
 
+/// Walk complete variable-width values using the decoder's control and length
+/// parser. Try the legacy padded NIL layout only when its ordinary walk fails.
+pub(super) fn inspect_fullzip_frames(
+    layout: &metadata::FullZipLayout,
+    buffers: &[(u64, u64)],
+    page_rows: u64,
+    rows: Range<u64>,
+    read: &impl Fn(Range<u64>) -> Result<Bytes>,
+    mut visit: impl FnMut(&[u8]) -> Result<(u64, u64)>,
+    check_caller: &impl Fn() -> Result<()>,
+) -> Result<(u64, u64)> {
+    use metadata::full_zip_layout::Details;
+    let Some(Details::BitsPerOffset(bits @ (32 | 64))) = layout.details else {
+        return Err(Error::corrupt_file_named(
+            "full_zip_layout",
+            "invalid variable length width",
+        ));
+    };
+    if layout.bits_rep != 0 || layout.bits_def > 16 {
+        return Err(Error::backpressure("cannot bound nested full-zip values"));
+    }
+    let parser = ControlWordParser::new(0, layout.bits_def as u8);
+    let meanings = layout
+        .layers
+        .iter()
+        .map(|layer| EncodingUtils::try_repdef_layer_to_def_interp(*layer))
+        .collect::<Result<Vec<_>>>()?;
+    let max_visible = max_visible_level(&meanings);
+    let invalid_page =
+        || Error::corrupt_file_named("variable_full_zip", "invalid flat page framing");
+    let &(start, size) = buffers.first().ok_or_else(invalid_page)?;
+    let (data, expected_rows, rows) = if rows == (0..page_rows) {
+        (read(start..start + size)?, page_rows, rows)
+    } else if let Some(&(index_start, index_size)) = buffers.get(1) {
+        let entries = page_rows.checked_add(1).ok_or_else(invalid_page)?;
+        let width = index_size / entries;
+        if !matches!(width, 1 | 2 | 4 | 8) || index_size % entries != 0 {
+            return Err(invalid_page());
+        }
+        let offsets = LanceBuffer::from_bytes(read(index_start..index_start + index_size)?, 1);
+        let [range] = FullZipScheduler::extract_byte_ranges_from_cached(
+            &offsets,
+            std::slice::from_ref(&rows),
+            width,
+            start,
+            size,
+        )?
+        .try_into()
+        .map_err(|_| invalid_page())?;
+        let selected = rows.end - rows.start;
+        (read(range)?, selected, 0..selected)
+    } else {
+        (read(start..start + size)?, page_rows, rows)
+    };
+    let mut walk = |padded, measure| {
+        let mut data = data.as_ref();
+        let mut row = 0;
+        let mut decoded = 0u64;
+        let mut workspace = 0u64;
+        let mut rep = Vec::new();
+        let mut def = Vec::new();
+        while !data.is_empty() {
+            check_caller()?;
+            if row >= expected_rows || (padded && data[0] != 0) {
+                return Err(invalid_page());
+            }
+            let (control_bytes, flags) = VariableFullZipDecoder::parse_control_word(
+                &parser,
+                data,
+                0,
+                max_visible,
+                &mut rep,
+                &mut def,
+            )?;
+            rep.clear();
+            def.clear();
+            data = &data[control_bytes + usize::from(padded)..];
+            if flags.is_visible && flags.is_valid_item {
+                let length = VariableFullZipDecoder::parse_length(data, bits as u8)?;
+                data = &data[bits as usize / 8..];
+                let length = usize::try_from(length).map_err(|_| invalid_page())?;
+                let value = data.get(..length).ok_or_else(invalid_page)?;
+                data = &data[length..];
+                if measure && rows.contains(&row) {
+                    let (bytes, scratch) = visit(value)?;
+                    decoded = decoded.saturating_add(bytes);
+                    workspace = workspace.max(scratch);
+                }
+            }
+            row += 1;
+        }
+        if row != expected_rows {
+            return Err(invalid_page());
+        }
+        Ok((decoded, workspace))
+    };
+    if matches!(parser, ControlWordParser::NIL) {
+        // A failed framing probe must not retry a budget or cancellation
+        // error raised by inspecting an actual value.
+        match walk(false, false) {
+            Ok(_) => walk(false, true),
+            Err(Error::CorruptFile { .. }) => walk(true, true),
+            Err(error) => Err(error),
+        }
+    } else {
+        walk(false, true)
+    }
+}
+
 impl VariableFullZipDecoder {
     fn new(
         details: Arc<FullZipDecodeDetails>,

@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
-
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, RecordBatch, StructArray};
-use lance_core::datatypes::{BlobVersion, parse_field_path};
+use lance_core::datatypes::{BlobVersion, Schema, parse_field_path};
 use lance_core::{Error, ROW_ADDR, Result};
 
 use super::plan::ResolvedBlobSelection;
@@ -92,7 +90,7 @@ impl Table {
         selection: TakeSelection<'_>,
         column: &str,
     ) -> Result<Vec<Option<BlobFile>>> {
-        let field_id = validate_blob_column(self, column)?;
+        let field_id = validate_blob_column(self.schema(), column)?;
         let collected = collect_blob_selection(self, field_id, column, selection).await?;
         Ok(collected
             .into_iter()
@@ -102,8 +100,7 @@ impl Table {
 }
 
 /// Validate that `column` exists and is a blob column, returning its field id.
-pub(super) fn validate_blob_column(table: &Table, column: &str) -> Result<u32> {
-    let schema = table.schema();
+pub(super) fn validate_blob_column(schema: &Schema, column: &str) -> Result<u32> {
     let blob_field = schema
         .field(column)
         .ok_or_else(|| Error::field_not_found(column, schema.field_paths()))?;
@@ -123,7 +120,7 @@ pub(super) async fn collect_blob_selection(
     selection: TakeSelection<'_>,
 ) -> Result<Vec<ResolvedBlobSelection>> {
     let projection = table.schema().project(&[column])?;
-    let projection = TakeProjection::try_new(Arc::new(table.clone()), &projection)?;
+    let projection = TakeProjection::try_new(table.manifest.clone(), &projection)?;
     let description_and_addr = table
         .take_with_options(
             selection,
@@ -148,7 +145,7 @@ pub(super) async fn collect_blob_selection(
 
     let files = match blob_version_from_descriptions(descriptions)? {
         BlobVersion::V1 => {
-            collect_blob_files_v1(table, blob_field_id, descriptions, row_addrs).await
+            collect_blob_files_v1(table.view(), blob_field_id, descriptions, row_addrs).await
         }
         BlobVersion::V2 => {
             collect_blob_v2_descriptor_files(table, blob_field_id, descriptions, row_addrs.values())

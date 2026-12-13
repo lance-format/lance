@@ -8,6 +8,7 @@ mod create;
 mod detached;
 mod hooks;
 pub(crate) mod index;
+mod lineage;
 mod migration;
 mod publish;
 mod transaction;

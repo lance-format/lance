@@ -4138,7 +4138,9 @@ mod tests {
     #[case::full_width(ConcreteFileVersion::V2_3, "random", None, "flat")]
     #[case::existing_bitpacking(ConcreteFileVersion::V2_3, "narrow", None, "inline")]
     #[case::explicit_none(ConcreteFileVersion::V2_3, "stride", Some("none"), "flat")]
-    #[case::explicit_zstd(ConcreteFileVersion::V2_3, "stride", Some("zstd"), "general")]
+    // Integer bitpacking stores a constant stride in a few bytes per chunk,
+    // well below what zstd produces for the same page.
+    #[case::explicit_zstd(ConcreteFileVersion::V2_3, "stride", Some("zstd"), "integer")]
     #[case::v2_0(ConcreteFileVersion::V2_0, "stride", None, "legacy")]
     #[case::v2_1(ConcreteFileVersion::V2_1, "stride", None, "inline")]
     #[case::v2_2(ConcreteFileVersion::V2_2, "stride", None, "inline")]
@@ -4192,6 +4194,7 @@ mod tests {
                     Compression::Flat(_) => "flat",
                     Compression::InlineBitpacking(_) => "inline",
                     Compression::General(_) => "general",
+                    Compression::IntegerBitpacking(_) => "integer",
                     other => panic!("unexpected compression {other:?}"),
                 }
             };
@@ -8751,6 +8754,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_get_index_built_lazily() {
+        let _guard = super::single_get::tests::ENV_LOCK.lock().await;
         let fs = FsFixture::default();
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "x",

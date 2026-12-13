@@ -633,7 +633,7 @@ fn phrase_skips_position_confirm_when_complete_score_cannot_beat_floor(
     params.phrase_slop = Some(phrase_slop);
     let hits = wand.search(&params, &NoOpMetricsCollector).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].posting_doc_id, phrase_doc as u64);
+    assert_eq!(hits[0].document, phrase_doc as u64);
     assert_eq!(wand.bulk_and_searches, usize::from(mode == BulkAndMode::On));
     let expected_checks = if phrase_first && limit == 1 {
         1

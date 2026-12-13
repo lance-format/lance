@@ -229,7 +229,7 @@ class TensorDataset(torch.utils.data.Dataset):
             raise StopIteration
         start = idx * self._batch_size
         end = min((idx + 1) * self._batch_size, self._data.shape[0])
-        return self._data[start:end, :]
+        return self._data[start:end]
 
 
 def concat_batches(bs):
