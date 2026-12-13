@@ -478,6 +478,16 @@ impl V20PageController for DeferredBinaryPageState {
         }
     }
 
+    fn loaded_metadata_rows_from(&self, rows_to_skip: u64) -> u64 {
+        let win = self.offset_window.lock().unwrap();
+        win.as_ref()
+            .and_then(|w| {
+                (rows_to_skip >= w.start_row && rows_to_skip < w.end_row)
+                    .then_some(w.end_row - rows_to_skip)
+            })
+            .unwrap_or(0)
+    }
+
     fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64> {
         if num_rows == 0 {
             return Ok(0);

@@ -827,6 +827,14 @@ impl V20PageController for DeferredVariableOtherPageState {
         std::future::ready(Ok(())).boxed()
     }
 
+    fn loaded_metadata_rows_from(&self, rows_to_skip: u64) -> u64 {
+        if self.decoder_ready.lock().unwrap().is_some() {
+            self.num_rows.saturating_sub(rows_to_skip)
+        } else {
+            0
+        }
+    }
+
     fn release_page_caches(&self) {
         clear_lz4_caches(&self.lz4_caches);
     }

@@ -665,13 +665,16 @@ impl V20PageController for DeferredListPageState {
                         let rel_start =
                             offsets.offsets[(rows_to_skip - offsets.start_row) as usize]
                                 - w.item_base;
-                        let rel_end =
-                            offsets.offsets[(w.parent_end - offsets.start_row) as usize]
+                        let rel_required_end =
+                            offsets.offsets[(required_parent_end - offsets.start_row) as usize]
                                 - w.item_base;
+                        // Pass ONLY the mandatory item span (`rel_start..rel_required_end`),
+                        // never optional lookahead rows, so nested lists never reject
+                        // individually affordable rows due to lookahead metadata totals.
                         child_admission
                             .ensure_offsets_loaded_for_range(
                                 rel_start,
-                                rel_end.saturating_sub(rel_start),
+                                rel_required_end.saturating_sub(rel_start),
                             )
                             .await?;
                     }
@@ -689,13 +692,13 @@ impl V20PageController for DeferredListPageState {
                         let rel_start =
                             offsets.offsets[(rows_to_skip - offsets.start_row) as usize]
                                 - w.item_base;
-                        let rel_end =
-                            offsets.offsets[(w.parent_end - offsets.start_row) as usize]
+                        let rel_required_end =
+                            offsets.offsets[(required_parent_end - offsets.start_row) as usize]
                                 - w.item_base;
                         child_admission
                             .ensure_offsets_loaded_for_range(
                                 rel_start,
-                                rel_end.saturating_sub(rel_start),
+                                rel_required_end.saturating_sub(rel_start),
                             )
                             .await?;
                     }
@@ -755,11 +758,16 @@ impl V20PageController for DeferredListPageState {
                             )));
                         }
                     }
+                    let max_lookahead_items = if parent_cfg.pool_budget < u64::MAX {
+                        max_window_items.min((parent_cfg.pool_budget / 2) / 24)
+                    } else {
+                        max_window_items
+                    };
                     let mut parent_end = required_parent_end;
                     while parent_end < offsets.end_row {
                         let rel_next = (parent_end + 1 - offsets.start_row) as usize;
                         let next_items = offsets.offsets[rel_next] - item_base;
-                        if next_items > max_window_items {
+                        if next_items > max_lookahead_items {
                             break;
                         }
                         parent_end += 1;
@@ -819,8 +827,12 @@ impl V20PageController for DeferredListPageState {
                                 }
                             }
                         }
+                        // Pass ONLY the mandatory item span (`required_items`), never the
+                        // optional lookahead `total_window_items`, so nested lists load only
+                        // what is affordable and `loaded_metadata_rows_from` advertises the
+                        // exact prefix actually loaded by the child controller.
                         child_admission
-                            .ensure_offsets_loaded_for_range(0, total_window_items)
+                            .ensure_offsets_loaded_for_range(0, required_items)
                             .await?;
                         (Some(child_admission), Some(root_decoder))
                     };
@@ -840,6 +852,50 @@ impl V20PageController for DeferredListPageState {
         .boxed()
     }
 
+    fn loaded_metadata_rows_from(&self, rows_to_skip: u64) -> u64 {
+        let offsets = {
+            let win = self.offsets_window.lock().unwrap();
+            let Some(w) = win.as_ref() else {
+                return 0;
+            };
+            if rows_to_skip < w.start_row || rows_to_skip >= w.end_row {
+                return 0;
+            }
+            w.clone()
+        };
+        if fixed_width_bytes_per_row(&self.items_type).is_some() {
+            return offsets.end_row - rows_to_skip;
+        }
+        let window = {
+            let w = self.child_window.lock().unwrap();
+            let Some(w) = w.as_ref() else {
+                return 0;
+            };
+            if rows_to_skip < w.parent_start || rows_to_skip >= w.parent_end {
+                return 0;
+            }
+            w.clone()
+        };
+        let max_parent_end = window.parent_end.min(offsets.end_row);
+        let Some(child_admission) = &window.child_admission else {
+            return max_parent_end - rows_to_skip;
+        };
+        let rel_start = (rows_to_skip - offsets.start_row) as usize;
+        let item_start = offsets.offsets[rel_start];
+        let rel_item_start = item_start - window.item_base;
+        let child_loaded = child_admission.loaded_metadata_rows_from(rel_item_start);
+        let max_item_end = item_start.saturating_add(child_loaded);
+        let mut p = rows_to_skip;
+        while p < max_parent_end {
+            let next_item_end = offsets.offsets[(p + 1 - offsets.start_row) as usize];
+            if next_item_end > max_item_end {
+                break;
+            }
+            p += 1;
+        }
+        p - rows_to_skip
+    }
+
     fn loaded_chunk_rows_from(&self, rows_to_skip: u64) -> Option<u64> {
         let chunk_rem = {
             let chunks = self.chunks.lock().unwrap();
@@ -851,24 +907,14 @@ impl V20PageController for DeferredListPageState {
                         .then_some(chunk.end_row - rows_to_skip)
                 })
         };
-        let offsets_rem = {
-            let win = self.offsets_window.lock().unwrap();
-            win.as_ref().and_then(|w| {
-                (rows_to_skip >= w.start_row && rows_to_skip < w.end_row)
-                    .then_some(w.end_row - rows_to_skip)
-            })
-        };
-        let child_rem = {
-            let window = self.child_window.lock().unwrap();
-            window.as_ref().and_then(|w| {
-                (rows_to_skip >= w.parent_start && rows_to_skip < w.parent_end)
-                    .then_some(w.parent_end - rows_to_skip)
-            })
-        };
-        [chunk_rem, offsets_rem, child_rem]
-            .into_iter()
-            .flatten()
-            .min()
+        let meta_rem = self.loaded_metadata_rows_from(rows_to_skip);
+        let meta_opt = (meta_rem > 0).then_some(meta_rem);
+        match (chunk_rem, meta_opt) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64> {

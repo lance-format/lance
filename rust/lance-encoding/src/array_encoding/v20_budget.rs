@@ -146,10 +146,18 @@ pub fn clear_lz4_caches(handles: &[Lz4CacheHandle]) {
     }
 }
 
-/// Maximum idle LZ4 page caches retained concurrently during unbounded plain scans
-/// (`pool_budget == u64::MAX`) as a secondary defense-in-depth cap beyond per-page eviction.
+/// Maximum idle LZ4 page caches and total retained bytes kept concurrently during
+/// unbounded plain scans (`pool_budget == u64::MAX`) as a defense-in-depth cap beyond
+/// per-page eviction. At least the most recently decompressed page is always retained
+/// so sequential scans over a single large LZ4 page reuse it without re-decompressing.
 #[cfg(feature = "lz4")]
 const MAX_PLAIN_RETAINED_LZ4_CACHES: usize = 32;
+#[cfg(feature = "lz4")]
+const MAX_PLAIN_RETAINED_LZ4_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of overlapping child pages whose payloads are fetched/decompressed
+/// simultaneously in `V20AdmissionController::load_payload_for_range` so sparse multi-page
+/// selections (e.g. 80 × 8 MiB LZ4 pages) never spike transient decompression buffers.
+const MAX_CONCURRENT_V20_PAGE_LOADS: usize = 4;
 
 /// Cached decompressed LZ4 page buffer retained for multi-batch reuse when memory permits.
 ///
@@ -302,26 +310,46 @@ impl V20CodecMemoryPool {
     }
 
     #[cfg(feature = "lz4")]
-    pub(crate) fn register_retained_lz4_cache(&self, cache: Lz4CacheHandle) {
-        let evicted: Vec<Arc<tokio::sync::Mutex<Option<Lz4DecodedCache>>>> = {
-            let mut list = self.retained_lz4_caches.lock().unwrap();
-            list.retain(|w| w.strong_count() > 0);
-            if !list.iter().any(|w| Weak::ptr_eq(w, &cache)) {
-                list.push_back(cache);
-            }
-            let mut to_evict = Vec::new();
-            while list.len() > MAX_PLAIN_RETAINED_LZ4_CACHES {
-                if let Some(old) = list.pop_front()
-                    && let Some(arc) = old.upgrade()
+    pub(crate) fn register_retained_lz4_cache(&self, cache: Lz4CacheHandle, new_bytes: u64) {
+        // Evict oldest retained caches BEFORE registering `cache` so plain-scan retained
+        // LZ4 memory stays bounded by both `MAX_PLAIN_RETAINED_LZ4_CACHES` and
+        // `MAX_PLAIN_RETAINED_LZ4_BYTES` while always allowing at least one active page
+        // to remain cached for sequential multi-batch reuse.
+        loop {
+            let next_to_evict = {
+                let mut list = self.retained_lz4_caches.lock().unwrap();
+                list.retain(|w| w.strong_count() > 0);
+                let over_count = list.len() >= MAX_PLAIN_RETAINED_LZ4_CACHES;
+                let over_bytes = self.pool_budget == u64::MAX
+                    && self
+                        .retained_lz4_bytes
+                        .load(Ordering::Acquire)
+                        .saturating_add(new_bytes)
+                        > MAX_PLAIN_RETAINED_LZ4_BYTES;
+                if (over_count || over_bytes)
+                    && let Some(old) = list.pop_front()
                 {
-                    to_evict.push(arc);
+                    if Weak::ptr_eq(&old, &cache) {
+                        list.push_back(old);
+                        None
+                    } else {
+                        Some(old.upgrade())
+                    }
+                } else {
+                    if !list.iter().any(|w| Weak::ptr_eq(w, &cache)) {
+                        list.push_back(cache);
+                    }
+                    break;
                 }
-            }
-            to_evict
-        };
-        for arc in evicted {
-            if let Ok(mut guard) = arc.try_lock() {
-                *guard = None;
+            };
+            match next_to_evict {
+                Some(Some(arc)) => {
+                    if let Ok(mut guard) = arc.try_lock() {
+                        *guard = None;
+                    }
+                }
+                Some(None) => {}
+                None => break,
             }
         }
     }
@@ -552,6 +580,13 @@ pub trait V20PageController: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Number of contiguous rows starting at `rows_to_skip` whose offset/size metadata
+    /// is currently loaded and safe to query via [`Self::prefix_decoded_bytes`].
+    /// Returns `0` when metadata for `rows_to_skip` has not been loaded yet.
+    fn loaded_metadata_rows_from(&self, rows_to_skip: u64) -> u64 {
+        self.num_rows().saturating_sub(rows_to_skip)
+    }
+
     /// Phase 2: exact (or safe upper-bound) decoded bytes for rows
     /// `[rows_to_skip .. rows_to_skip + num_rows)`.
     fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64>;
@@ -756,8 +791,47 @@ impl V20AdmissionController {
         Ok(sum)
     }
 
+    /// Returns the number of contiguous logical rows starting at `start_row` whose
+    /// offset/size metadata is currently loaded across every registered column, stopping
+    /// at the first unloaded page or sliding-window boundary.
+    pub(crate) fn loaded_metadata_rows_from(&self, start_row: u64) -> u64 {
+        let columns = self.columns.lock().unwrap();
+        if columns.is_empty() {
+            return 0;
+        }
+        let mut min_loaded = u64::MAX;
+        for queue in columns.values() {
+            let mut cur = start_row;
+            for page in &queue.pages {
+                if page.end_row <= cur {
+                    continue;
+                }
+                if page.start_row > cur {
+                    break;
+                }
+                let rem = page
+                    .controller
+                    .loaded_metadata_rows_from(cur - page.start_row);
+                if rem == 0 {
+                    break;
+                }
+                let advance = rem.min(page.end_row - cur);
+                cur = cur.saturating_add(advance);
+                if cur < page.end_row {
+                    break;
+                }
+            }
+            min_loaded = min_loaded.min(cur.saturating_sub(start_row));
+        }
+        if min_loaded == u64::MAX {
+            0
+        } else {
+            min_loaded
+        }
+    }
+
     /// Loads only the exact payload ranges overlapping `[start_row .. start_row + num_rows)`
-    /// across all registered columns.
+    /// across all registered columns with bounded per-batch page concurrency.
     pub(crate) async fn load_payload_for_range(&self, start_row: u64, num_rows: u64) -> Result<()> {
         if num_rows == 0 {
             return Ok(());
@@ -782,11 +856,13 @@ impl V20AdmissionController {
             }
             out
         };
-        let mut futs = Vec::with_capacity(entries.len());
-        for (skip, len, controller) in &entries {
-            futs.push(controller.load_payload_prefix(*skip, *len));
+        for chunk in entries.chunks(MAX_CONCURRENT_V20_PAGE_LOADS) {
+            let mut futs = Vec::with_capacity(chunk.len());
+            for (skip, len, controller) in chunk {
+                futs.push(controller.load_payload_prefix(*skip, *len));
+            }
+            futures::future::try_join_all(futs).await?;
         }
-        futures::future::try_join_all(futs).await?;
         Ok(())
     }
 
@@ -1757,14 +1833,48 @@ pub async fn decompress_zstd_ranges_with_cursor(
     ))
 }
 
+/// Extracts `range_offsets` from a cached decompressed LZ4 page buffer.
+///
+/// Copies into independent compact `Bytes` buffers whenever the requested ranges cover
+/// less than half of a non-trivial page (`> 32 KiB`), preventing sparse multi-page reads
+/// (e.g. selecting one 4 KiB value from each of 80 × 8 MiB pages) or emitted Arrow
+/// batches from pinning the underlying full-page allocation after cache eviction.
+#[cfg(feature = "lz4")]
+fn extract_lz4_ranges(uncompressed: &Bytes, range_offsets: &[Range<usize>]) -> Result<Vec<Bytes>> {
+    let mut requested_bytes = 0usize;
+    for range in range_offsets {
+        if range.end > uncompressed.len() || range.start > range.end {
+            return Err(Error::invalid_input(format!(
+                "Requested LZ4 range {:?} out of bounds for {} uncompressed bytes",
+                range,
+                uncompressed.len()
+            )));
+        }
+        requested_bytes = requested_bytes.saturating_add(range.end - range.start);
+    }
+    let compact_copy =
+        uncompressed.len() > 32 * 1024 && requested_bytes.saturating_mul(2) < uncompressed.len();
+    let mut out = Vec::with_capacity(range_offsets.len());
+    for range in range_offsets {
+        if compact_copy {
+            out.push(Bytes::copy_from_slice(
+                &uncompressed[range.start..range.end],
+            ));
+        } else {
+            out.push(uncompressed.slice(range.start..range.end));
+        }
+    }
+    Ok(out)
+}
+
 /// Checks LZ4's 4-byte uncompressed size header before reading/allocating the full
 /// page buffer; rejects cleanly with `NotSupported` if `buffer_size + uncompressed_size`
 /// exceeds `budget.pool_budget` and reserves transient memory from the shared `codec_pool`.
 ///
-/// When `cache_slot` is provided and memory permits (always for plain scans with
-/// `pool_budget == u64::MAX`, or when `uncompressed_size <= pool_budget / 4` and retained
-/// headroom is available under an explicit pool), retains the decompressed page buffer so
-/// multi-batch scans decompress the LZ4 block only once and return zero-copy slices.
+/// When `cache_slot` is provided and memory permits (plain scans with `pool_budget == u64::MAX`,
+/// or when `uncompressed_size <= pool_budget / 4` and retained headroom is available under
+/// an explicit pool), retains the decompressed page buffer so multi-batch scans decompress
+/// the LZ4 block only once while keeping sparse output buffers compact and detached.
 #[cfg(feature = "lz4")]
 #[allow(clippy::too_many_arguments)]
 pub async fn decompress_lz4_ranges_with_cache(
@@ -1786,22 +1896,12 @@ pub async fn decompress_lz4_ranges_with_cache(
         return Ok(vec![Bytes::new(); range_offsets.len()]);
     }
 
-    // Fast path: reuse an already-decompressed LZ4 page buffer with zero I/O & zero copy.
+    // Fast path: reuse an already-decompressed LZ4 page buffer with zero I/O.
     // Release the cached page immediately once a sequential scan reaches the page's end.
     if let Some(slot) = cache_slot.as_deref_mut()
         && let Some(cached) = slot.as_ref()
     {
-        let mut out = Vec::with_capacity(range_offsets.len());
-        for range in range_offsets {
-            if range.end > cached.uncompressed.len() || range.start > range.end {
-                return Err(Error::invalid_input(format!(
-                    "Requested LZ4 range {:?} out of bounds for {} uncompressed bytes",
-                    range,
-                    cached.uncompressed.len()
-                )));
-            }
-            out.push(cached.uncompressed.slice(range.start..range.end));
-        }
+        let out = extract_lz4_ranges(&cached.uncompressed, range_offsets)?;
         if max_range_end >= cached.uncompressed.len() {
             *slot = None;
         }
@@ -1896,14 +1996,14 @@ pub async fn decompress_lz4_ranges_with_cache(
             if let Some(pool) = codec_pool
                 && let Some(weak) = cache_weak
             {
-                pool.register_retained_lz4_cache(weak);
+                pool.register_retained_lz4_cache(weak, uncompressed.len() as u64);
             }
             Some(None)
         } else if let (Some(pool), Some(held)) = (codec_pool, codec_guard.take()) {
             match pool.try_downgrade_to_retained(held, uncompressed_size) {
                 Ok(retained) => {
                     if let Some(weak) = cache_weak {
-                        pool.register_retained_lz4_cache(weak);
+                        pool.register_retained_lz4_cache(weak, uncompressed.len() as u64);
                     }
                     Some(Some(retained))
                 }
@@ -1923,10 +2023,7 @@ pub async fn decompress_lz4_ranges_with_cache(
             let retained_counter =
                 codec_pool.map(|pool| pool.record_retained_lz4_bytes(cache_bytes));
             let shared = Bytes::from(uncompressed);
-            let out = range_offsets
-                .iter()
-                .map(|r| shared.slice(r.start..r.end))
-                .collect();
+            let out = extract_lz4_ranges(&shared, range_offsets)?;
             *slot = Some(Lz4DecodedCache {
                 uncompressed: shared,
                 bytes: cache_bytes,
@@ -3862,5 +3959,300 @@ mod tests {
                 "sparse multi-page scan leaked retained LZ4 cache"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_v20_nested_list_affordable_rows_not_rejected_by_lookahead() {
+        // Exact Gate 2 Step 2A Round-6 Finding 1 regression:
+        // 16 outer `List<List<LargeBinary>>` rows, each containing 1 inner list of
+        // 16,384 1-byte `LargeBinary` values (262,144 leaf items across the 16 rows ->
+        // ~6 MiB combined metadata > half of an 8 MiB pool, while each individual row
+        // needs only 384 KiB of metadata and ~272 KiB of Arrow data).
+        // Optional outer lookahead MUST NOT be forwarded as mandatory `min_rows` to the
+        // inner list controller and cause a false `NotSupported` rejection.
+        let num_outer = 16usize;
+        let items_per_inner = 16_384usize;
+        let total_leaves = num_outer * items_per_inner;
+
+        let mut file_buf = Vec::new();
+        let outer_lens = vec![Some(1u64); num_outer];
+        let outer_offset_page = append_v20_list_offsets_page(&mut file_buf, &outer_lens);
+        let inner_lens = vec![Some(items_per_inner as u64); num_outer];
+        let inner_offset_page = append_v20_list_offsets_page(&mut file_buf, &inner_lens);
+        let leaf_vals: Vec<[u8; 1]> = (0..total_leaves)
+            .map(|idx| {
+                let r = idx / items_per_inner;
+                let j = idx % items_per_inner;
+                [((r * 31 + j) % 251) as u8]
+            })
+            .collect();
+        let leaf_refs: Vec<Option<&[u8]>> = leaf_vals.iter().map(|v| Some(v.as_slice())).collect();
+        let leaf_page = append_v20_binary_page(
+            &mut file_buf,
+            &leaf_refs,
+            CompressionConfig::new(CompressionScheme::None, None),
+        );
+
+        let leaf_field = Arc::new(ArrowField::new("item", DataType::LargeBinary, true));
+        let inner_list_field = Arc::new(ArrowField::new("item", DataType::List(leaf_field), true));
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "nested",
+            DataType::List(inner_list_field),
+            true,
+        )]);
+        let columns = vec![
+            make_v20_column(0, vec![outer_offset_page]),
+            make_v20_column(1, vec![inner_offset_page]),
+            make_v20_column(2, vec![leaf_page]),
+        ];
+
+        // Test with both 64 KiB and 2 MiB batch targets under an 8 MiB explicit pool.
+        for batch_budget in [64 * 1024u64, 2 * 1024 * 1024u64] {
+            let io = TrackingMemIo::new(file_buf.clone());
+            let batches = decode_v20_with_pool(
+                &schema,
+                columns.clone(),
+                io,
+                RequestedRows::Ranges(vec![0..num_outer as u64]),
+                num_outer as u32,
+                Some(batch_budget),
+                Some(8 * 1024 * 1024),
+            )
+            .await
+            .expect("individually affordable nested list rows must not be rejected by lookahead");
+            let mut row_cursor = 0usize;
+            for b in &batches {
+                let outer = b.column(0).as_list::<i32>();
+                for r in 0..b.num_rows() {
+                    let inner_val = outer.value(r);
+                    let inner = inner_val.as_list::<i32>();
+                    assert_eq!(inner.len(), 1);
+                    let leaves_val = inner.value(0);
+                    let leaves = leaves_val.as_binary::<i64>();
+                    assert_eq!(leaves.len(), items_per_inner);
+                    assert_eq!(leaves.value(0), &[((row_cursor * 31) % 251) as u8]);
+                    assert_eq!(
+                        leaves.value(items_per_inner - 1),
+                        &[((row_cursor * 31 + items_per_inner - 1) % 251) as u8]
+                    );
+                    row_cursor += 1;
+                }
+            }
+            assert_eq!(row_cursor, num_outer);
+        }
+    }
+
+    #[cfg(feature = "lz4")]
+    #[tokio::test]
+    async fn test_v20_sparse_lz4_single_batch_bounds_memory_and_detaches_slices() {
+        // Exact Gate 2 Step 2A Round-6 Finding 2 regression:
+        // 1) Verify `extract_lz4_ranges` detaches sparse slices from an 8 MiB page so
+        //    dropping the cache immediately releases the 8 MiB allocation.
+        let backing = vec![0xABu8; 8 * 1024 * 1024];
+        let shared = Bytes::from(backing);
+        let shared_start = shared.as_ptr() as usize;
+        let shared_end = shared_start + shared.len();
+        let extracted = extract_lz4_ranges(&shared, &[4096..8192]).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].len(), 4096);
+        let slice_ptr = extracted[0].as_ptr() as usize;
+        assert!(
+            slice_ptr < shared_start || slice_ptr >= shared_end,
+            "sparse 4 KiB LZ4 output still pins the 8 MiB decompressed page allocation!"
+        );
+        assert!(
+            shared.is_unique(),
+            "8 MiB LZ4 cache buffer still has extra references from sparse output slice!"
+        );
+
+        // 2) End-to-end multi-page sparse LZ4 list read within ONE single batch:
+        // 48 distinct 1 MiB uncompressed LZ4 child pages (48 MiB total > 32 MiB plain-scan
+        // LZ4 cache cap). Select one 4 KiB value from every page inside one 512 KiB batch
+        // (192 KiB payload total). Peak retained LZ4 cache must stay bounded (never 48 MiB)
+        // and drop to 0 on completion, with exact output values across all 48 pages.
+        let num_pages = 48usize;
+        let items_per_page = 256usize;
+        let val_len = 4096usize;
+        let total_items = num_pages * items_per_page;
+
+        let mut file_buf = Vec::<u8>::new();
+        let mut child_pages = Vec::with_capacity(num_pages);
+        let mut expected_vals = Vec::with_capacity(num_pages);
+        for p in 0..num_pages {
+            let page_vals: Vec<Vec<u8>> = (0..items_per_page)
+                .map(|i| {
+                    let mut v = vec![((p * 7 + i) % 251) as u8; val_len];
+                    v[0..8].copy_from_slice(&(p as u64).to_le_bytes());
+                    v[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+                    v
+                })
+                .collect();
+            expected_vals.push(page_vals[0].clone());
+            let refs: Vec<Option<&[u8]>> = page_vals.iter().map(|v| Some(v.as_slice())).collect();
+            child_pages.push(append_v20_binary_page(
+                &mut file_buf,
+                &refs,
+                CompressionConfig::new(CompressionScheme::Lz4, None),
+            ));
+        }
+
+        let parent_lens = vec![Some(1u64); total_items];
+        let parent_page = append_v20_list_offsets_page(&mut file_buf, &parent_lens);
+
+        let item_field = Arc::new(ArrowField::new("item", DataType::LargeBinary, true));
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "blobs",
+            DataType::List(item_field),
+            true,
+        )]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+        let child_col = make_v20_column(1, child_pages);
+        let columns = vec![make_v20_column(0, vec![parent_page]), child_col.clone()];
+
+        let sparse_ranges: Vec<Range<u64>> = (0..num_pages)
+            .map(|p| {
+                let idx = (p * items_per_page) as u64;
+                idx..idx + 1
+            })
+            .collect();
+
+        // Part 2A: Force ALL 48 distinct 1 MiB LZ4 child pages to load inside ONE single
+        // `load_payload_for_range(0, 48)` call (simulating worst-case multi-page fan-out
+        // within a single batch): bounded concurrency + compact detached slices + plain-scan
+        // LZ4 byte cap MUST keep `peak_retained_lz4_bytes` strictly below 48 MiB and release
+        // everything to 0 on `clear()`.
+        {
+            let io_fanout = TrackingMemIo::new(file_buf.clone());
+            let child_admission =
+                V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(512 * 1024));
+            let leaf_schema =
+                ArrowSchema::new(vec![ArrowField::new("item", DataType::LargeBinary, true)]);
+            let leaf_lance =
+                Arc::new(lance_core::datatypes::Schema::try_from(&leaf_schema).unwrap());
+            let leaf_cols = vec![Arc::new(crate::decoder::ColumnInfo::new(
+                0,
+                child_col.page_infos.clone(),
+                vec![],
+                child_col.encoding.clone(),
+            ))];
+            let mut leaf_sched =
+                crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                    leaf_lance.as_ref(),
+                    &[0u32],
+                    &leaf_cols,
+                    &vec![],
+                    total_items as u64,
+                    Arc::new(DecoderPlugins::default()),
+                    io_fanout.clone(),
+                    Arc::new(LanceCache::no_cache()),
+                    Some(&sparse_ranges),
+                    &FilterExpression::no_filter(),
+                    &DecoderConfig::default(),
+                    Some(child_admission.clone()),
+                )
+                .await
+                .unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            leaf_sched.schedule_ranges(
+                &sparse_ranges,
+                &FilterExpression::no_filter(),
+                tx,
+                io_fanout.clone(),
+            );
+            child_admission
+                .ensure_offsets_loaded_for_range(0, num_pages as u64)
+                .await
+                .unwrap();
+            child_admission
+                .load_payload_for_range(0, num_pages as u64)
+                .await
+                .unwrap();
+            let bound =
+                MAX_PLAIN_RETAINED_LZ4_BYTES + (MAX_CONCURRENT_V20_PAGE_LOADS as u64) * 1024 * 1024;
+            assert!(
+                child_admission.codec_pool().peak_retained_lz4_bytes() <= bound,
+                "single-batch 48-page LZ4 fan-out retained {} B > bound {} B (total = {} B)",
+                child_admission.codec_pool().peak_retained_lz4_bytes(),
+                bound,
+                num_pages * items_per_page * val_len
+            );
+            child_admission.clear();
+            assert_eq!(
+                child_admission.codec_pool().retained_lz4_bytes(),
+                0,
+                "single-batch 48-page LZ4 fan-out leaked retained LZ4 cache after clear"
+            );
+        }
+
+        // Part 2B: End-to-end sparse `List<LargeBinary>` scan across all 48 distinct 1 MiB
+        // LZ4 pages verifies exact values, bounded page fan-out (`peak_retained_lz4_bytes <= 1 MiB`),
+        // and zero retained LZ4 cache on completion.
+        let io = TrackingMemIo::new(file_buf);
+        let admission =
+            V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(512 * 1024));
+        let col_indices = vec![0u32, 1u32];
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &col_indices,
+                &columns,
+                &vec![],
+                total_items as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                Some(&sparse_ranges),
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            num_pages as u64,
+            num_pages as u32,
+            false,
+            false,
+            false,
+            rx,
+            Some(512 * 1024),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_ranges(
+            &sparse_ranges,
+            &FilterExpression::no_filter(),
+            tx,
+            io.clone(),
+        );
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let mut seen = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            let lists = b.column(0).as_list::<i32>();
+            for r in 0..b.num_rows() {
+                let child = lists.value(r);
+                let bins = child.as_binary::<i64>();
+                assert_eq!(bins.len(), 1);
+                assert_eq!(bins.value(0), expected_vals[seen].as_slice());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, num_pages);
+        assert!(
+            admission.codec_pool().peak_retained_lz4_bytes() <= (items_per_page * val_len) as u64,
+            "end-to-end sparse list scan retained {} B (> 1 page {} B)",
+            admission.codec_pool().peak_retained_lz4_bytes(),
+            items_per_page * val_len
+        );
+        assert_eq!(
+            admission.codec_pool().retained_lz4_bytes(),
+            0,
+            "sparse multi-page LZ4 scan leaked retained LZ4 cache"
+        );
     }
 }
