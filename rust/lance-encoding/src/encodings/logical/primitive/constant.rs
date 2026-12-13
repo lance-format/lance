@@ -402,17 +402,18 @@ impl ConstantPageDecoder {
 }
 
 impl ConstantPageDecoder {
-    fn count_planned_items(&self, num_rows: u64) -> Result<(u64, u64)> {
+    fn count_planned_items(&self, num_rows: u64) -> Result<(u64, u64, u64)> {
         if num_rows == 0 {
-            return Ok((0, 0));
+            return Ok((0, 0, 0));
         }
         if self.rep.is_none() && self.def.is_none() {
-            return Ok((num_rows, num_rows));
+            return Ok((num_rows, num_rows, num_rows));
         }
 
         let mut rows_desired = num_rows;
         let mut cursor_row = self.cursor_row;
         let mut cursor_level = self.cursor_level;
+        let mut level_count = 0_u64;
         let mut visible_items = 0_u64;
         let mut non_null_items = 0_u64;
 
@@ -456,6 +457,10 @@ impl ConstantPageDecoder {
             let level_start = cursor_level;
             advance_to_row(sub_end, &mut cursor_row, &mut cursor_level)?;
             let level_end = cursor_level;
+            let slice_levels = (level_end - level_start) as u64;
+            level_count = level_count.checked_add(slice_levels).ok_or_else(|| {
+                Error::not_supported("decoded_bytes: constant level count overflowed u64")
+            })?;
             if let Some(def) = &self.def {
                 if level_end > def.len() {
                     return Err(Error::internal(
@@ -471,9 +476,8 @@ impl ConstantPageDecoder {
                     }
                 }
             } else {
-                let count = (level_end - level_start) as u64;
-                visible_items += count;
-                non_null_items += count;
+                visible_items += slice_levels;
+                non_null_items += slice_levels;
             }
             rows_desired -= take;
         }
@@ -482,7 +486,7 @@ impl ConstantPageDecoder {
                 "decoded_bytes requested {num_rows} rows from constant page, {rows_desired} short"
             )));
         }
-        Ok((visible_items, non_null_items))
+        Ok((level_count, visible_items, non_null_items))
     }
 
     fn estimate_items_bytes(&self, visible_items: u64, non_null_items: u64) -> Result<u64> {
@@ -583,7 +587,7 @@ impl crate::encodings::logical::primitive::StructuralPageDecoder for ConstantPag
         if num_rows == 0 {
             return Ok(0);
         }
-        let (visible_items, non_null_items) = self.count_planned_items(num_rows)?;
+        let (_level_count, visible_items, non_null_items) = self.count_planned_items(num_rows)?;
         self.estimate_items_bytes(visible_items, non_null_items)
     }
 
@@ -595,11 +599,13 @@ impl crate::encodings::logical::primitive::StructuralPageDecoder for ConstantPag
         if num_rows == 0 {
             return Ok(crate::decoder::RepeatedSizeEstimate::default());
         }
-        let (visible_items, non_null_items) = self.count_planned_items(num_rows)?;
+        let (level_count, visible_items, non_null_items) = self.count_planned_items(num_rows)?;
         let bytes = self.estimate_items_bytes(visible_items, non_null_items)?;
         Ok(crate::decoder::RepeatedSizeEstimate {
             bytes,
-            max_items: visible_items.max(num_rows),
+            // RepeatedSizeEstimate::max_items must include empty/null list markers so
+            // enclosing List/Struct layers bound their offset and validity buffers.
+            max_items: level_count.max(visible_items).max(num_rows),
         })
     }
 
@@ -850,5 +856,54 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("Boolean"));
         assert!(error.to_string().contains("UInt8"));
+    }
+
+    #[test]
+    fn constant_repeated_bytes_counts_empty_nested_list_levels() {
+        use crate::encodings::logical::primitive::StructuralPageDecoder as _;
+        use arrow_array::Int32Array;
+
+        // 32 rows of List<List<Int32>> where each outer row has 256 empty inner lists
+        // plus one singleton `[7]` => 257 levels per row (8,224 levels total), only 32
+        // visible leaf items. `max_items` MUST count all 8,224 levels so enclosing
+        // list decoders budget the ~32.9 KiB of inner offsets.
+        let rows = 32_u64;
+        let empties_per_row = 256_usize;
+        let max_rep = 2_u16;
+        let max_visible_def = 0_u16;
+        let mut rep = Vec::with_capacity(rows as usize * (empties_per_row + 1));
+        let mut def = Vec::with_capacity(rows as usize * (empties_per_row + 1));
+        for _ in 0..rows {
+            // First empty inner list starts the outer row (`rep = max_rep`).
+            rep.push(max_rep);
+            def.push(1); // empty inner list marker (> max_visible_def)
+            for _ in 1..empties_per_row {
+                rep.push(1); // next inner list within same outer row
+                def.push(1);
+            }
+            // Final singleton `[7]` within the same outer row.
+            rep.push(1);
+            def.push(0); // visible leaf item
+        }
+        let decoder = ConstantPageDecoder {
+            ranges: VecDeque::from([0..rows]),
+            scalar: Arc::new(Int32Array::from(vec![7_i32])),
+            rep: Some(ScalarBuffer::from(rep)),
+            def: Some(ScalarBuffer::from(def)),
+            def_meaning: Arc::from([
+                DefinitionInterpretation::EmptyableList,
+                DefinitionInterpretation::EmptyableList,
+                DefinitionInterpretation::AllValidItem,
+            ]),
+            max_rep,
+            max_visible_def,
+            cursor_row: 0,
+            cursor_level: 0,
+            num_rows: rows,
+        };
+        let estimate = decoder.decoded_repeated_bytes(rows, Some(32)).unwrap();
+        assert_eq!(estimate.max_items, rows * (empties_per_row as u64 + 1));
+        // 32 visible Int32 items * 4 bytes + validity bitmap (ceil(32/8) = 4 bytes)
+        assert_eq!(estimate.bytes, rows * 4 + rows.div_ceil(8));
     }
 }

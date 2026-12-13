@@ -1818,15 +1818,19 @@ impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
         let mut total = 0_u64;
         for field in &self.fields {
             match &field.kind {
-                VariablePackedStructFieldKind::Fixed {
-                    bits_per_value: 0, ..
-                } => {}
                 VariablePackedStructFieldKind::Fixed { decompressor, .. } => {
+                    // Use the decompressor's decoded-size bound even when stored
+                    // `bits_per_value == 0` (e.g. a Constant child still expands).
                     let fixed_bytes =
                         decompressor.decoded_size_bytes(num_values).or_else(|| {
-                            num_values
-                                .checked_mul(decompressor.bits_per_value())
-                                .map(|bits| bits.div_ceil(8))
+                            let bits = decompressor.bits_per_value();
+                            (bits > 0)
+                                .then(|| {
+                                    num_values
+                                        .checked_mul(bits)
+                                        .map(|total_bits| total_bits.div_ceil(8))
+                                })
+                                .flatten()
                         })?;
                     total = total.checked_add(fixed_bytes)?;
                 }
@@ -4423,6 +4427,36 @@ mod tests {
         );
         let wide_dec = PlanarDecompressionStrategy::with_field(&base, &wide_field)
             .create_variable_per_value_decompressor(&wide_encoding)?;
+        // Verify decompressed_size accounts for the zero-bit constant FixedSizeBinary(257)
+        // child (3 * 257 = 771 bytes) as well as the variable Binary(257) child (3 * 257 + 16).
+        let planned_bytes = wide_dec
+            .decompressed_size(
+                wide_var.data.as_ref(),
+                wide_var.offsets.as_ref(),
+                wide_var.bits_per_offset,
+            )
+            .expect("packed struct with bound constant child must report decompressed_size");
+        assert_eq!(planned_bytes, 3 * 257 + 3 * 257 + 4 * 4);
+        // Unbound zero-bit constant child must return None rather than 0.
+        let unbound_dec = PackedStructVariablePerValueDecompressor::new(vec![
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 0,
+                    decompressor: Arc::new(
+                        crate::encodings::physical::constant::TypedConstantPerValueDecompressor::try_new(
+                            None,
+                            LanceBuffer::from(vec![0xAB; 257]),
+                        )?,
+                    ),
+                },
+            },
+        ]);
+        let empty_offsets = [0_u32, 0, 0, 0];
+        let empty_offsets_bytes: &[u8] = bytemuck::cast_slice(&empty_offsets);
+        assert_eq!(
+            unbound_dec.decompressed_size(&[], empty_offsets_bytes, 32),
+            None
+        );
         let wide_decoded = wide_dec.decompress(wide_var)?;
         let wide_arr = make_array(wide_decoded.into_arrow(DataType::Struct(wide_fields), true)?);
         let wide_sa = wide_arr.as_any().downcast_ref::<StructArray>().unwrap();

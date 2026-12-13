@@ -3026,13 +3026,10 @@ impl StructuralBatchDecodeStream {
                         to_take = lo;
                     }
                 }
-                Err(Error::NotSupported { .. })
-                    if self.has_variable_width
-                        && self.bytes_per_row_feedback.load(Ordering::Relaxed) == 0 =>
-                {
-                    // Unknown-width variable chunk before decoder feedback arrives: fall back
-                    // conservatively to a single row so the first batch stays bounded while
-                    // seeding `bytes_per_row_feedback` for subsequent batches.
+                Err(Error::NotSupported { .. }) if self.has_variable_width => {
+                    // Unknown-width variable chunk (or decoder without pre-decode byte bounds):
+                    // fall back conservatively to a single row on every batch (including after
+                    // feedback arrives) so narrow-to-wide transitions stay bounded.
                     to_take = 1;
                 }
                 Err(Error::NotSupported { .. }) => {}
@@ -6736,13 +6733,46 @@ mod tests {
     async fn test_structural_unknown_width_and_fullzip_list_bounded_admission() {
         use arrow_array::Array as _;
         // 1) A genuinely unknown-width variable page (`decoded_bytes` -> NotSupported)
-        // MUST fall back conservatively to 1 row instead of admitting 128 speculative rows.
+        // MUST fall back conservatively to 1 row both before AND after narrow decoder
+        // feedback arrives (protecting narrow-to-wide transitions).
+        #[derive(Debug)]
+        struct UnknownWidthDecodeTask {
+            num_rows: u64,
+        }
+
+        impl DecodePageTask for UnknownWidthDecodeTask {
+            fn decode(self: Box<Self>) -> Result<DecodedPage> {
+                let mut data = Vec::with_capacity(self.num_rows as usize);
+                let mut offsets = Vec::with_capacity(self.num_rows as usize + 1);
+                offsets.push(0_u64);
+                for _ in 0..self.num_rows {
+                    data.push(b'x');
+                    offsets.push(data.len() as u64);
+                }
+                Ok(DecodedPage {
+                    data: DataBlock::VariableWidth(crate::data::VariableWidthBlock {
+                        data: crate::buffer::LanceBuffer::from(data),
+                        offsets: crate::buffer::LanceBuffer::reinterpret_vec(offsets),
+                        bits_per_offset: 64,
+                        num_values: self.num_rows,
+                        block_info: crate::data::BlockInfo::new(),
+                    }),
+                    repdef: crate::repdef::RepDefUnraveler::new(
+                        None,
+                        None,
+                        Arc::new([crate::repdef::DefinitionInterpretation::AllValidItem]),
+                        self.num_rows,
+                    ),
+                })
+            }
+        }
+
         #[derive(Debug)]
         struct UnknownWidthPageDecoder(u64);
 
         impl StructuralPageDecoder for UnknownWidthPageDecoder {
-            fn drain(&mut self, _num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
-                Ok(Box::new(StaticStructuralDecodeTask::Empty))
+            fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
+                Ok(Box::new(UnknownWidthDecodeTask { num_rows }))
             }
 
             fn num_rows(&self) -> u64 {
@@ -6773,11 +6803,14 @@ mod tests {
             first.num_rows, 1,
             "unknown-width variable page must admit 1 row conservatively, not 128"
         );
-        drop(first);
+        // Await the first narrow batch so `bytes_per_row_feedback` is populated with a
+        // small width before polling the second task.
+        let first_batch = first.task.await.unwrap();
+        assert_eq!(first_batch.num_rows(), 1);
         let second = tasks.next().await.unwrap();
         assert_eq!(
             second.num_rows, 1,
-            "unknown-width variable page must stay bounded to 1 row without decoded_bytes"
+            "unknown-width variable page must stay bounded to 1 row even after narrow feedback arrives"
         );
 
         // 2) FullZip `List<LargeBinary>` (wide repeated values, forced full-zip layout)

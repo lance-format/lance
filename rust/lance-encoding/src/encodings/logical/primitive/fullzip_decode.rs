@@ -1424,8 +1424,35 @@ impl FixedFullZipDecoder {
 
 impl StructuralPageDecoder for FixedFullZipDecoder {
     fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
-        if num_rows == 0 || self.total_bytes_per_value == 0 {
+        if num_rows == 0 {
             return Ok(0);
+        }
+        if self.total_bytes_per_value == 0 {
+            let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
+                return Err(Error::internal(
+                    "FixedFullZipDecoder requires a fixed-width decompressor",
+                ));
+            };
+            // Zero stored bytes per row can still materialize values (e.g. a
+            // ConstantDecompressor or packed struct of constant children).
+            return decompressor
+                .decoded_size_bytes(num_rows)
+                .or_else(|| {
+                    let bits = decompressor.bits_per_value();
+                    (bits > 0)
+                        .then(|| {
+                            num_rows
+                                .checked_mul(bits)
+                                .map(|total_bits| total_bits.div_ceil(8))
+                        })
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    Error::not_supported(
+                        "decoded_bytes: zero-width fixed full-zip decompressor does not report a reliable size"
+                            .to_string(),
+                    )
+                });
         }
         let num_items = if self.details.ctrl_word_parser.has_rep() {
             let bytes_per_word = self.details.bytes_per_word();
@@ -1488,11 +1515,21 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
         decompressor
             .decoded_size_bytes(num_items)
             .or_else(|| {
-                num_items
-                    .checked_mul(decompressor.bits_per_value())
-                    .map(|bits| bits.div_ceil(8))
+                let bits = decompressor.bits_per_value();
+                (bits > 0)
+                    .then(|| {
+                        num_items
+                            .checked_mul(bits)
+                            .map(|total_bits| total_bits.div_ceil(8))
+                    })
+                    .flatten()
             })
-            .ok_or_else(|| Error::not_supported("decoded_bytes: fixed full-zip overflowed u64"))
+            .ok_or_else(|| {
+                Error::not_supported(
+                    "decoded_bytes: fixed full-zip decompressor does not report a reliable size"
+                        .to_string(),
+                )
+            })
     }
 
     fn decoded_repeated_bytes(
@@ -3126,6 +3163,45 @@ pub(super) mod tests {
         let error = decoder.decoded_repeated_bytes(1, Some(0)).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("exceeds 0 scheduled bytes"));
+    }
+
+    #[test]
+    fn test_fixed_fullzip_decoded_bytes_accounts_for_zero_width_constant_expansion() {
+        use crate::encodings::physical::constant::TypedConstantPerValueDecompressor;
+
+        let bound_const = TypedConstantPerValueDecompressor::try_new(
+            Some(&DataType::FixedSizeBinary(257)),
+            LanceBuffer::from(vec![0xAB; 257]),
+        )
+        .unwrap();
+        let make_decoder = |decompressor: Arc<dyn FixedPerValueDecompressor>| FixedFullZipDecoder {
+            details: Arc::new(FullZipDecodeDetails {
+                value_decompressor: PerValueDecompressor::Fixed(decompressor),
+                ctrl_word_parser: ControlWordParser::NIL,
+                def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+                max_rep: 0,
+                max_visible_def: 0,
+                is_padded: false,
+            }),
+            data: std::collections::VecDeque::new(),
+            offset_in_current: 0,
+            bytes_per_value: 0,
+            total_bytes_per_value: 0,
+            num_rows: 100,
+        };
+
+        let bound_decoder = make_decoder(Arc::new(bound_const));
+        assert_eq!(bound_decoder.decoded_bytes(0).unwrap(), 0);
+        assert_eq!(bound_decoder.decoded_bytes(100).unwrap(), 100 * 257);
+
+        let unbound_const =
+            TypedConstantPerValueDecompressor::try_new(None, LanceBuffer::from(vec![0xAB; 257]))
+                .unwrap();
+        let unbound_decoder = make_decoder(Arc::new(unbound_const));
+        assert!(matches!(
+            unbound_decoder.decoded_bytes(100),
+            Err(Error::NotSupported { .. })
+        ));
     }
 
     #[test]
