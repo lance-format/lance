@@ -338,12 +338,17 @@ impl V20PageController for DeferredBinaryPageState {
                     // total across all active columns when memory permits) so tiny
                     // `batch_size_bytes` hints don't fragment remote offset reads into
                     // dozens of tiny sequential GETs, while bounding aggregate metadata.
+                    let meta_floor = if active_cols <= 4 {
+                        1024 * 1024
+                    } else {
+                        256 * 1024
+                    };
                     let meta_budget = if cfg.pool_budget < u64::MAX {
                         cfg.batch_budget
-                            .max(256 * 1024)
+                            .max(meta_floor)
                             .min(cfg.pool_budget / 16)
                     } else {
-                        cfg.batch_budget.max(256 * 1024)
+                        cfg.batch_budget.max(meta_floor)
                     };
                     let rows = (meta_budget / (32 * active_cols)).clamp(256, 32_768);
                     (rows, cfg.pool_budget)
@@ -479,6 +484,16 @@ impl V20PageController for DeferredBinaryPageState {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    fn has_loaded_chunk_at(&self, rows_to_skip: u64) -> bool {
+        let chunks = self.chunks.lock().unwrap();
+        chunks
+            .range(..=rows_to_skip)
+            .next_back()
+            .is_some_and(|(_, chunk)| {
+                rows_to_skip >= chunk.start_row && rows_to_skip < chunk.end_row
+            })
     }
 
     fn loaded_metadata_rows_from(&self, rows_to_skip: u64) -> u64 {

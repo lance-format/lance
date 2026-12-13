@@ -541,12 +541,17 @@ impl V20PageController for DeferredListPageState {
                             // (at least 256 KiB total across all active columns when memory
                             // permits) so tiny `batch_size_bytes` hints don't fragment remote
                             // offset reads into dozens of tiny sequential GETs.
+                            let meta_floor = if active_cols <= 4 {
+                                1024 * 1024
+                            } else {
+                                256 * 1024
+                            };
                             let meta_budget = if cfg.pool_budget < u64::MAX {
                                 cfg.batch_budget
-                                    .max(256 * 1024)
+                                    .max(meta_floor)
                                     .min(cfg.pool_budget / 16)
                             } else {
-                                cfg.batch_budget.max(256 * 1024)
+                                cfg.batch_budget.max(meta_floor)
                             };
                             let rows = (meta_budget / (32 * active_cols)).clamp(256, 32_768);
                             (rows, cfg.pool_budget)
@@ -711,14 +716,25 @@ impl V20PageController for DeferredListPageState {
                         let rel_required_end =
                             offsets.offsets[(required_parent_end - offsets.start_row) as usize]
                                 - w.item_base;
-                        // Pass ONLY the mandatory item span (`rel_start..rel_required_end`),
+                        let is_nested_list =
+                            matches!(self.items_type, DataType::List(_) | DataType::LargeList(_));
+                        let req_items = rel_required_end.saturating_sub(rel_start);
+                        let load_items = if !is_nested_list
+                            && child_admission.config().pool_budget == u64::MAX
+                        {
+                            let window_end_item = offsets.offsets
+                                [(w.parent_end - offsets.start_row) as usize]
+                                - w.item_base;
+                            let rem_items = window_end_item.saturating_sub(rel_start);
+                            req_items.max(rem_items.min(256))
+                        } else {
+                            req_items
+                        };
+                        // For nested lists, pass ONLY the mandatory item span (`req_items`),
                         // never optional lookahead rows, so nested lists never reject
                         // individually affordable rows due to lookahead metadata totals.
                         child_admission
-                            .ensure_offsets_loaded_for_range(
-                                rel_start,
-                                rel_required_end.saturating_sub(rel_start),
-                            )
+                            .ensure_offsets_loaded_for_range(rel_start, load_items)
                             .await?;
                     }
                     return Ok(());
@@ -738,11 +754,22 @@ impl V20PageController for DeferredListPageState {
                         let rel_required_end =
                             offsets.offsets[(required_parent_end - offsets.start_row) as usize]
                                 - w.item_base;
+                        let is_nested_list =
+                            matches!(self.items_type, DataType::List(_) | DataType::LargeList(_));
+                        let req_items = rel_required_end.saturating_sub(rel_start);
+                        let load_items = if !is_nested_list
+                            && child_admission.config().pool_budget == u64::MAX
+                        {
+                            let window_end_item = offsets.offsets
+                                [(w.parent_end - offsets.start_row) as usize]
+                                - w.item_base;
+                            let rem_items = window_end_item.saturating_sub(rel_start);
+                            req_items.max(rem_items.min(256))
+                        } else {
+                            req_items
+                        };
                         child_admission
-                            .ensure_offsets_loaded_for_range(
-                                rel_start,
-                                rel_required_end.saturating_sub(rel_start),
-                            )
+                            .ensure_offsets_loaded_for_range(rel_start, load_items)
                             .await?;
                     }
                     return Ok(());
@@ -762,13 +789,18 @@ impl V20PageController for DeferredListPageState {
                     // when items are themselves nested lists since each inner list can fan out.
                     let is_nested_list =
                         matches!(self.items_type, DataType::List(_) | DataType::LargeList(_));
+                    let meta_floor = if active_cols <= 4 {
+                        1024 * 1024
+                    } else {
+                        256 * 1024
+                    };
                     let meta_budget = if parent_cfg.pool_budget < u64::MAX {
                         parent_cfg
                             .batch_budget
-                            .max(256 * 1024)
+                            .max(meta_floor)
                             .min(parent_cfg.pool_budget / 16)
                     } else {
-                        parent_cfg.batch_budget.max(256 * 1024)
+                        parent_cfg.batch_budget.max(meta_floor)
                     };
                     let max_window_items = if is_nested_list {
                         (meta_budget / (24 * 64 * active_cols)).clamp(16, 1024)
@@ -890,22 +922,56 @@ impl V20PageController for DeferredListPageState {
                                 }
                             }
                         }
-                        // Release every finished page from the previous window BEFORE loading
-                        // any offsets for the new window, while preserving any physical page's
-                        // warm LZ4 cache / Zstd cursor if the new window continues that page.
-                        if let Some(prev) = prev_window
-                            && let Some(prev_adm) = &prev.child_admission
+                        // Release every finished page from the previous window while preserving
+                        // any physical page's warm LZ4 cache / Zstd cursor if the new window
+                        // continues that page.
+                        //
+                        // For nested lists (`List<List<...>>`), the newly scheduled inner list
+                        // discovers its leaf page cache handles during `ensure_offsets_loaded_for_range`,
+                        // so evict all non-trailing previous pages first, load mandatory child
+                        // offsets, and then hand off the surviving trailing leaf cache via
+                        // `clear_except(&keep)` (clearing `prev_adm` on error).
+                        let initial_offset_items = if !is_nested_list
+                            && parent_cfg.pool_budget == u64::MAX
                         {
-                            let keep = child_admission.collect_all_cache_handles();
-                            prev_adm.clear_except(&keep);
+                            required_items.max(total_window_items.min(256))
+                        } else {
+                            required_items
+                        };
+                        if is_nested_list {
+                            if let Some(prev) = &prev_window
+                                && let Some(prev_adm) = &prev.child_admission
+                            {
+                                prev_adm.evict_drained_pages(u64::MAX);
+                            }
+                            if let Err(err) = child_admission
+                                .ensure_offsets_loaded_for_range(0, initial_offset_items)
+                                .await
+                            {
+                                if let Some(prev) = prev_window
+                                    && let Some(prev_adm) = &prev.child_admission
+                                {
+                                    prev_adm.clear();
+                                }
+                                return Err(err);
+                            }
+                            if let Some(prev) = prev_window
+                                && let Some(prev_adm) = &prev.child_admission
+                            {
+                                let keep = child_admission.collect_all_cache_handles();
+                                prev_adm.clear_except(&keep);
+                            }
+                        } else {
+                            if let Some(prev) = prev_window
+                                && let Some(prev_adm) = &prev.child_admission
+                            {
+                                let keep = child_admission.collect_all_cache_handles();
+                                prev_adm.clear_except(&keep);
+                            }
+                            child_admission
+                                .ensure_offsets_loaded_for_range(0, initial_offset_items)
+                                .await?;
                         }
-                        // Pass ONLY the mandatory item span (`required_items`), never the
-                        // optional lookahead `total_window_items`, so nested lists load only
-                        // what is affordable and `loaded_metadata_rows_from` advertises the
-                        // exact prefix actually loaded by the child controller.
-                        child_admission
-                            .ensure_offsets_loaded_for_range(0, required_items)
-                            .await?;
                         (Some(child_admission), Some(root_decoder))
                     };
 
@@ -990,6 +1056,16 @@ impl V20PageController for DeferredListPageState {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    fn has_loaded_chunk_at(&self, rows_to_skip: u64) -> bool {
+        let chunks = self.chunks.lock().unwrap();
+        chunks
+            .range(..=rows_to_skip)
+            .next_back()
+            .is_some_and(|(_, chunk)| {
+                rows_to_skip >= chunk.start_row && rows_to_skip < chunk.end_row
+            })
     }
 
     fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64> {

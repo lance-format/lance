@@ -271,7 +271,10 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                         } else {
                             EAGER_FIXED_PAGE_THRESHOLD_BYTES
                         };
-                        if bpr.saturating_mul(num_rows_in_next) > defer_threshold {
+                        let has_compressed_caches = !page_caches.is_empty();
+                        if has_compressed_caches
+                            || bpr.saturating_mul(num_rows_in_next) > defer_threshold
+                        {
                             let state = Arc::new(DeferredFixedWidthPageState {
                                 num_rows: num_rows_in_next,
                                 bytes_per_row: bpr,
@@ -695,6 +698,10 @@ impl V20PageController for DeferredFixedWidthPageState {
             })
     }
 
+    fn has_loaded_chunk_at(&self, rows_to_skip: u64) -> bool {
+        self.loaded_chunk_rows_from(rows_to_skip).is_some()
+    }
+
     fn prefix_decoded_bytes(&self, _rows_to_skip: u64, num_rows: u64) -> Result<u64> {
         Ok(num_rows
             .saturating_mul(self.bytes_per_row)
@@ -716,7 +723,8 @@ impl V20PageController for DeferredFixedWidthPageState {
                     return Ok(());
                 }
             }
-            let fetch_rows = if let Some(adm) = self.admission.upgrade()
+            let fetch_rows = if self.page_caches.is_empty()
+                && let Some(adm) = self.admission.upgrade()
                 && self.bytes_per_row > 0
                 && self.bytes_per_row <= 256
             {
