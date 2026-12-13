@@ -32,6 +32,7 @@ from .blob import (
     read_blob_file_ranges,
     read_blob_files,
 )
+from .commit import AppendAlreadyCommittedError
 from .dataset import (
     LanceDataset,
     Session,
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AppendAlreadyCommittedError",
     "Blob",
     "BlobArray",
     "BlobColumn",

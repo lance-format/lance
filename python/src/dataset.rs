@@ -3623,13 +3623,14 @@ impl Dataset {
             table_id,
             namespace_client_managed_versioning,
             commit_timeout,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3643,6 +3644,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
+        append_idempotency_property: Option<String>,
     ) -> PyResult<Self> {
         let mut rust_transaction = transaction.extract::<PyLance<Transaction>>()?.0;
         let operation = transaction.getattr("operation")?;
@@ -3750,6 +3752,10 @@ impl Dataset {
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
             .with_timeout(commit_timeout);
+
+        if let Some(property) = append_idempotency_property {
+            builder = builder.with_append_idempotency_property(property);
+        }
 
         match transaction.getattr("_staged_merge_write") {
             Ok(write) if !write.is_none() => {

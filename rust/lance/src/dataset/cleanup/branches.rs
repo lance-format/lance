@@ -68,6 +68,13 @@ impl<'a> CleanupTask<'a> {
         let state = &self.dataset.table_state;
         Ok(
             try_join_all(source_versions.into_iter().map(|version| async move {
+                // A version-only policy decides expiry from the version number
+                // alone, so the commit time is not needed. The main sweep either
+                // reads this manifest for its references or skips it under
+                // `delete_unverified`, so this read is a duplicate or useless.
+                if expiry.is_old_by_version(version) {
+                    return Ok(Some(version));
+                }
                 let manifest = if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {
