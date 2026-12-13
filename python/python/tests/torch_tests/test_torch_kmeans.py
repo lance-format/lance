@@ -35,6 +35,35 @@ def test_kmeans():
     assert len(cnts) == 4  # all cluster has data
 
 
+@pytest.mark.parametrize("with_centroids", [False, True])
+def test_kmeans_fit_reversed_numpy_vectors(with_centroids):
+    data = np.array([[0, 0], [0, 2], [8, 0], [10, 0]], dtype=np.float32)[::-1]
+    centroids = torch.tensor([[8.0, 0.0], [0.0, 2.0]]) if with_centroids else None
+    model = KMeans(2, seed=1, max_iters=1, centroids=centroids, device="cpu")
+    expected = KMeans(2, seed=1, max_iters=1, centroids=centroids, device="cpu")
+
+    expected.fit(data.copy())
+    model.fit(data)
+
+    assert model.centroids.tolist() == [[9, 0], [0, 1]]
+    assert torch.equal(model.centroids, expected.centroids)
+    assignments = model.transform(data)
+    assert assignments.tolist() == [0, 0, 1, 1]
+    assert torch.equal(assignments, expected.transform(data.copy()))
+
+
+@pytest.mark.parametrize("single_row", [False, True])
+def test_kmeans_transform_reversed_numpy_vectors(single_row):
+    data = np.eye(2, dtype=np.float32)[::-1]
+    if single_row:
+        # A size-one axis can be C-contiguous while retaining a negative stride.
+        data = data[:1]
+        assert data.flags.c_contiguous
+    model = KMeans(2, centroids=torch.eye(2), device="cpu")
+
+    assert model.transform(data).tolist() == [1, 0][: len(data)]
+
+
 def test_kmeans_fit_sliced_fixed_size_list():
     data = np.array([[-10, 0], [0, 0], [0, 2], [8, 0], [10, 0], [20, 0]], dtype="f")
     vectors = pa.FixedSizeListArray.from_arrays(data.ravel(), 2)

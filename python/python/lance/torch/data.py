@@ -202,6 +202,13 @@ def _to_tensor(
     return ret
 
 
+def _from_numpy(data: np.ndarray) -> torch.Tensor:
+    # PyTorch rejects negative strides, including those on size-one axes.
+    if any(stride < 0 for stride in data.strides):
+        data = data.copy()
+    return torch.from_numpy(data)
+
+
 class TensorDataset(torch.utils.data.Dataset):
     """A PyTorch Dataset that wraps over a tensor, returns in batches.
 
@@ -214,7 +221,7 @@ class TensorDataset(torch.utils.data.Dataset):
     ):
         super().__init__(*args, **kwargs)
         if _check_for_numpy(data) and isinstance(data, np.ndarray):
-            data = torch.from_numpy(data)
+            data = _from_numpy(data)
         self._data: torch.Tensor = data
         self._batch_size = batch_size
 

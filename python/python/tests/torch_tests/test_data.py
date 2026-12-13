@@ -34,6 +34,25 @@ def test_tensor_dataset_batches_one_dimensional_input(arange):
     assert [batch.tolist() for batch in batches] == [[0, 1], [2, 3], [4]]
 
 
+@pytest.mark.parametrize(
+    "rows,columns",
+    [
+        (slice(None, None, -1), slice(None)),
+        (slice(None), slice(None, None, -1)),
+        (slice(None, 1), slice(None, None, -1)),
+        (slice(None, None, 2), slice(None, None, 2)),
+    ],
+    ids=["reversed_rows", "reversed_columns", "single_row", "positive_strides"],
+)
+def test_tensor_dataset_numpy_strides(rows, columns):
+    data = np.arange(20).reshape(5, 4)[rows, columns]
+    dataset = TensorDataset(data, batch_size=2)
+
+    assert torch.cat(list(dataset)).tolist() == data.tolist()
+    if all(stride >= 0 for stride in data.strides):
+        assert np.shares_memory(dataset[0].numpy(), data)
+
+
 def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
     data = np.random.random((10240, 32)).astype("f")
 
