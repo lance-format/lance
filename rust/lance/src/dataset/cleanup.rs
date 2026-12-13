@@ -50,7 +50,7 @@ mod managed_blobs;
 mod policy;
 pub mod retention;
 
-use branches::cleanup_cascade_branch_run;
+use branches::cascade_branch_task;
 pub(crate) use deletion::calculate_duration;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
 use expiry::VersionExpiry;
@@ -59,7 +59,7 @@ use policy::build_cleanup_operation;
 use retention::validate_retention_policy;
 pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
 
-use super::refs::TagContents;
+use super::version_retention::RetentionTags;
 use crate::{Dataset, utils::temporal::utc_now};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
@@ -361,6 +361,7 @@ struct DeleteExecution {
 #[derive(Clone, Debug)]
 struct CleanupTask<'a> {
     // Shared by every manifest and cascaded branch in this run, including previews.
+    tags: Arc<RetentionTags>,
     managed_scan_permits: Arc<Semaphore>,
     delete_execution: Option<Arc<DeleteExecution>>,
     dataset: &'a Dataset,
@@ -688,6 +689,7 @@ impl<'a> CleanupTask<'a> {
             ))
         });
         Ok(Self {
+            tags: Arc::default(),
             managed_scan_permits,
             delete_execution,
             dataset: operation.dataset,
@@ -703,6 +705,13 @@ impl<'a> CleanupTask<'a> {
     }
 
     async fn run(self) -> Result<CleanupRunResult> {
+        // Read all tag authorities before a cascade can delete a descendant's files.
+        let tags = RetentionTags::resolve(self.dataset).await?;
+        self.run_with_tags(Arc::new(tags)).await
+    }
+
+    async fn run_with_tags(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {
+        self.tags = tags;
         let now = utc_now();
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.
@@ -756,25 +765,11 @@ impl<'a> CleanupTask<'a> {
             }
         }
 
-        // we process all manifest files in parallel to figure
-        // out which files are referenced by valid manifests
-
-        // get protected manifests first, and include those in process_manifests
-        // pass on option to process manifests around whether to return error
-        // or clean around the manifest
-        let tags = self.dataset.tags().list().await?;
-        let current_branch = &self.dataset.manifest.branch;
-
-        // Only retain tags on the current branch.
-        // Tags on other branches would take effect in retain_branch_lineage_files
-        let tagged_versions: HashSet<u64> = tags
-            .values()
-            .filter(|tag| match (tag.branch.as_ref(), current_branch.as_ref()) {
-                (Some(branch_of_tag), Some(current_branch)) => branch_of_tag == current_branch,
-                (None, None) => true,
-                _ => false,
-            })
-            .map(|tag_content| tag_content.version)
+        let current_branch = self.dataset.manifest.branch.as_deref();
+        let tagged_versions = self
+            .tags
+            .on_branch(current_branch)
+            .map(|(&version, _)| version)
             .collect();
 
         // Discover retained branch roots before classifying their files. A source
@@ -806,7 +801,7 @@ impl<'a> CleanupTask<'a> {
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
             return Err(tagged_old_versions_cleanup_error(
-                &tags,
+                self.tags.on_branch(current_branch),
                 &inspection.tagged_old_versions,
             ));
         }
@@ -902,13 +897,14 @@ pub async fn cleanup_cascade_branch(
     let Some(operation) = build_cleanup_operation(dataset, manifest, false).await? else {
         return Ok(None);
     };
-    let result = cleanup_cascade_branch_run(
+    let result = cascade_branch_task(
         operation,
         CleanupAction::Execute,
         HashSet::new(),
         None,
         None,
-    )
+    )?
+    .run()
     .await?;
     Ok(Some(result.stats))
 }
@@ -944,25 +940,19 @@ pub async fn build_cleanup_policy(
     Ok(operation.map(|operation| operation.policy))
 }
 
-fn tagged_old_versions_cleanup_error(
-    tags: &HashMap<String, TagContents>,
+fn tagged_old_versions_cleanup_error<'a>(
+    tags: impl Iterator<Item = (&'a u64, &'a HashSet<String>)>,
     tagged_old_versions: &HashSet<u64>,
 ) -> Error {
-    let unreferenced_tags: HashMap<String, u64> = tags
-        .iter()
-        .filter_map(|(k, v)| {
-            if tagged_old_versions.contains(&v.version) {
-                Some((k.clone(), v.version))
-            } else {
-                None
-            }
-        })
+    let unreferenced_tags: std::collections::BTreeSet<_> = tags
+        .filter(|(version, _)| tagged_old_versions.contains(version))
+        .flat_map(|(version, names)| names.iter().map(move |name| (name, version)))
         .collect();
 
     Error::Cleanup {
         message: format!(
             "{} tagged version(s) have been marked for cleanup. Either set `error_if_tagged_old_versions=false` or delete the following tag(s) to enable cleanup: {:?}",
-            unreferenced_tags.len(),
+            tagged_old_versions.len(),
             unreferenced_tags
         ),
     }
