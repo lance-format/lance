@@ -49,7 +49,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
             } else {
                 None
             };
-        add_build_sources(&mut history, segment, build, &mut sources, &mut unverified);
+        add_build_sources(segment, build, &mut sources, &mut unverified);
     }
     fragments_with_freshness(
         &mut history,
@@ -121,7 +121,6 @@ impl ValidatedBuild {
 /// Anchor only the physical coverage named by the receipt. Replay unproven
 /// contributions alongside verified ones so a shared destination stays stale.
 pub(super) fn add_build_sources(
-    history: &mut History<'_, Dataset>,
     mut segment: IndexMetadata,
     build: Option<ValidatedBuild>,
     sources: &mut Vec<IndexMetadata>,
@@ -140,9 +139,9 @@ pub(super) fn add_build_sources(
         legacy_source.fragment_bitmap = Some(legacy);
         sources.push(legacy_source);
     }
-    let version = build.snapshot.manifest().version;
-    history.snapshots.insert(version, build.snapshot);
-    segment.dataset_version = version;
+    // The replay opens build snapshots on demand and can evict them after
+    // their final use. Retain only the version and fragment evidence here.
+    segment.dataset_version = build.snapshot.manifest().version;
     segment.fragment_bitmap = Some(anchored);
     sources.push(segment);
 }
@@ -195,6 +194,7 @@ pub(in crate::index) async fn restore_staged_v0_sources(
         };
         let build_version = build.snapshot.manifest().version;
         let sources = build.fresh_at_build(segment, &(retired & &build.physical));
+        drop(build);
         if sources.is_empty() {
             continue;
         }
@@ -208,7 +208,6 @@ pub(in crate::index) async fn restore_staged_v0_sources(
             Some(history) => history,
             slot => slot.insert(History::new(dataset).await?),
         };
-        history.snapshots.insert(build_version, build.snapshot);
         let fresh = fresh_fragments_in_history(history, reuse, &[proof]).await?;
         let sources = sources_with_fresh_destinations(
             &reuse.details.versions,
@@ -249,16 +248,22 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
     };
     let versions = &reuse.details.versions;
     let mut projected: RoaringBitmap = destinations_since(reuse, source.dataset_version).collect();
-    if claimed.is_disjoint(&projected) {
+    let was_physical = claimed.is_disjoint(&projected);
+    if was_physical
+        && (!segment_has_btree_details(source)
+            || claimed.is_subset(dataset.fragment_bitmap().as_ref()))
+    {
         return Ok(None);
     }
-
     let matches_source = |stored: &IndexMetadata| {
         same_physical_segment(stored, source)
             && stored.local_fragment_aliases == source.local_fragment_aliases
             && stored.minor_version == source.minor_version
     };
     let stored = registered.iter().find(|stored| matches_source(stored));
+    if was_physical && stored.is_some() {
+        return Ok(None);
+    }
     let physical = stored.and_then(|stored| stored.fragment_bitmap.as_ref());
     if let Some(physical) = physical
         && physical.is_disjoint(&projected)
@@ -269,7 +274,8 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
     }
     // The declared version can belong to an older input of a staged merge
     // whose output files physically contain later fragments.
-    if source.local_fragment_aliases.is_empty()
+    if !was_physical
+        && source.local_fragment_aliases.is_empty()
         && let Some((record, snapshot)) = read_staged_coverage_record(dataset, source).await?
         && record.fragments.iter().any(|id| projected.contains(*id))
         && validate_staged_coverage_record(dataset, source, &record, snapshot, None)
@@ -291,7 +297,7 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
                     .await?;
         }
     }
-    if claimed.is_disjoint(&projected) {
+    if !was_physical && claimed.is_disjoint(&projected) {
         return Ok(None);
     }
 
@@ -303,7 +309,8 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
     }
     if stored.is_none() {
         // Drop and replacement remove the current entry without removing its
-        // files. Look for the same files immediately before a retained rewrite.
+        // files. Look for the same files immediately before a retained rewrite,
+        // including BTree files listed before their physical sources retired.
         let history = match history {
             Some(history) => history,
             None => history.insert(History::new(dataset).await?),
@@ -312,6 +319,16 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
             .iter()
             .filter(|version| version.dataset_version >= source.dataset_version)
         {
+            if was_physical
+                && !version.groups.iter().any(|group| {
+                    group
+                        .old_frags
+                        .iter()
+                        .any(|fragment| claimed.contains(fragment.id as u32))
+                })
+            {
+                continue;
+            }
             let Some(prior) = history.at(version.dataset_version).await? else {
                 continue;
             };
@@ -321,6 +338,9 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
                 .to_table()
                 .load_index_metadata()
                 .await?;
+            if was_physical && version.dataset_version != dataset.version_id() {
+                history.snapshots.remove(&version.dataset_version);
+            }
             if let Some(original) = indices
                 .iter()
                 .find(|original| original.base_id.is_none() && matches_source(original))
@@ -334,6 +354,9 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
         }
     }
     let unresolved = claimed & &projected;
+    if unresolved.is_empty() {
+        return Ok(None);
+    }
     Err(Error::invalid_input(format!(
         "Cannot recover physical coverage for projected fragments {unresolved:?} of index segment {}. Rebuild it from version {}",
         source.uuid,

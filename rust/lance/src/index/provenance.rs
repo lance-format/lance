@@ -1099,7 +1099,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
         let mut history = History::new(dataset).await?;
         let mut builds = Vec::with_capacity(2);
         let mut unverified = RoaringBitmap::new();
-        staged_v0::add_build_sources(&mut history, source, build, &mut builds, &mut unverified);
+        staged_v0::add_build_sources(source, build, &mut builds, &mut unverified);
         let stale = fragments_with_freshness(
             &mut history,
             &reuse,
@@ -1207,6 +1207,21 @@ pub(super) async fn validate_srid_fri_merge_sources(
         // The caller's bitmaps can be disjoint in different fragment spaces
         // but resolve to overlapping physical rows.
         super::segment::validate_segment_metadata("uncommitted", sources)?;
+    }
+    if v0
+        .as_ref()
+        .is_some_and(|reuse| append::fragment_reuse_affects_segments(reuse, sources.iter()))
+    {
+        for source in sources
+            .iter_mut()
+            .filter(|source| segment_has_btree_details(source))
+        {
+            // A sibling's v0 rewrite can advance the output's watermark
+            // even when this source still covers live fragments. Check those
+            // stored postings before fixing the merge's physical input bounds.
+            let unverified = unverified_coverage(dataset, source, None, None, true).await?;
+            withdraw_unverified_coverage(source, &unverified);
+        }
     }
     Ok(())
 }
