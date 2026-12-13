@@ -112,6 +112,11 @@ public class WriteFragmentBuilder {
    * the existing dataset to infer the schema in APPEND mode. The schema should come from the target
    * dataset so Lance field IDs are preserved.
    *
+   * <p>Decimal128 input for a top-level Decimal32 or Decimal64 column with the same scale is
+   * converted to the target type. Use {@link #dataStorageVersion(String)} to select version 2.3 or
+   * later. {@link #execute()} throws {@link IllegalArgumentException} if a value exceeds the target
+   * precision.
+   *
    * @param schema the target Lance dataset schema
    * @return this builder
    */
