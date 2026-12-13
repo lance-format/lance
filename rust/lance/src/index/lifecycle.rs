@@ -55,10 +55,10 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
-    record_built_coverage, record_written_coverage, remap_merged_segment_coverage,
-    replay_staged_segments, restore_staged_v0_sources, validate_srid_merge_sources,
-    with_local_optimize_coverage,
+    in_local_optimize_scope, normalize_staged_coverage, normalize_staged_publication,
+    prune_stale_segment_coverage, record_built_coverage, record_written_coverage,
+    remap_merged_segment_coverage, replay_staged_segments, restore_staged_v0_sources,
+    validate_srid_merge_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -685,7 +685,11 @@ impl Dataset {
                 if let Some(coverage) = &merged_segment.fragment_bitmap
                     && coverage.is_disjoint(&unproven)
                 {
-                    record_built_coverage(self, &merged_segment).await?;
+                    if in_local_optimize_scope() {
+                        record_written_coverage(self, &merged_segment).await?;
+                    } else {
+                        record_built_coverage(self, &merged_segment).await?;
+                    }
                 }
             } else if has_srid_fri && (all_zonemap || all_bloomfilter) {
                 // Merged zones can retain earlier boundaries.

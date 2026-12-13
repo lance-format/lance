@@ -1023,16 +1023,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
     {
         claimed -= direct;
     }
-    if let Ok(Some(built)) = LOCAL_BUILT_INDICES.try_with(|(uri, indices)| {
-        (uri == dataset.uri())
-            .then(|| {
-                indices
-                    .iter()
-                    .find(|index| same_physical_segment(index, segment))
-            })
-            .flatten()
-            .and_then(|index| index.fragment_bitmap.clone())
-    }) {
+    if let Some(built) = local_built_coverage(dataset, segment) {
         claimed -= &built;
     }
     if claimed.is_empty() {
@@ -1241,6 +1232,11 @@ pub(super) async fn validate_srid_merge_sources(
         if let Some(physical) = registered.and_then(|stored| stored.fragment_bitmap.as_ref()) {
             unproven -= physical;
         }
+        if source.dataset_version == dataset.manifest.version
+            && let Some(built) = local_built_coverage(dataset, source)
+        {
+            unproven -= &built;
+        }
         if !unproven.is_empty()
             && let Some(build) = staged_v0::validate_build(
                 dataset,
@@ -1285,18 +1281,7 @@ async fn unverified_coverage(
     }
     let rebased_build = rebased_from == Some(segment.dataset_version);
     if (rebased_build || segment.dataset_version == dataset.manifest.version)
-        && let Some(built) = LOCAL_BUILT_INDICES
-            .try_with(|(uri, indices)| {
-                if uri != dataset.uri() {
-                    return None;
-                }
-                indices
-                    .iter()
-                    .find(|built| same_physical_segment(built, segment))
-                    .and_then(|built| built.fragment_bitmap.clone())
-            })
-            .ok()
-            .flatten()
+        && let Some(built) = local_built_coverage(dataset, segment)
     {
         coverage -= built;
     }
@@ -1505,12 +1490,32 @@ tokio::task_local! {
 
 /// Carry proof for files freshly built by this call and committed in the same
 /// task. A rebase can validate changes since that known build snapshot.
-pub(super) fn with_local_built_indices<T>(
+pub(crate) fn with_local_built_indices<T>(
     dataset_uri: String,
     indices: Vec<IndexMetadata>,
     commit: impl Future<Output = T>,
 ) -> impl Future<Output = T> {
     LOCAL_BUILT_INDICES.scope((dataset_uri, indices), commit)
+}
+
+pub(super) fn in_local_optimize_scope() -> bool {
+    LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok()
+}
+
+fn local_built_coverage(dataset: &Dataset, segment: &IndexMetadata) -> Option<RoaringBitmap> {
+    LOCAL_BUILT_INDICES
+        .try_with(|(uri, indices)| {
+            (uri == dataset.uri())
+                .then(|| {
+                    indices
+                        .iter()
+                        .find(|built| same_physical_segment(built, segment))
+                })
+                .flatten()
+                .and_then(|built| built.fragment_bitmap.clone())
+        })
+        .ok()
+        .flatten()
 }
 
 /// Keep writer evidence through validation and retries in a single optimize call.
@@ -1716,7 +1721,7 @@ pub(crate) async fn record_written_coverage(
 
 /// Also record directly built staged segments, whose publication may be
 /// delayed until cleanup has made their history incomplete.
-pub(crate) async fn record_built_coverage(
+pub(super) async fn record_built_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {

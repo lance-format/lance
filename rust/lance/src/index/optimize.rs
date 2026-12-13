@@ -1665,7 +1665,7 @@ impl OptimizeIndexTask {
             .collect();
         let mut segment = results.into_metadata(&self.reference);
         super::fts_covering::record_population(&mut segment, &dataset);
-        super::provenance::record_built_coverage(&dataset, &segment).await?;
+        super::provenance::record_written_coverage(&dataset, &segment).await?;
         Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,
             read_version: self.read_version,
@@ -1753,7 +1753,17 @@ impl OptimizeIndexMerge {
                     super::provenance::record_written_coverage(&dataset, &merged).await?;
                     merged
                 } else {
-                    dataset.merge_existing_index_segments(inputs).await?
+                    let task_built: Vec<IndexMetadata> = task_results
+                        .iter()
+                        .filter(|result| result.group == self.group)
+                        .map(|result| result.segment.clone())
+                        .collect();
+                    super::provenance::with_local_built_indices(
+                        dataset.uri().to_string(),
+                        task_built,
+                        dataset.merge_existing_index_segments(inputs),
+                    )
+                    .await?
                 }
             }
         };
