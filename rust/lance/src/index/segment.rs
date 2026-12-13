@@ -353,7 +353,7 @@ pub fn current_minor_version(segment: &IndexMetadata) -> Option<u32> {
                 .ok()
                 .and_then(|plugin| plugin.current_minor_version(index_version, details))
         }
-        Some(details) => Some(vector_minor_version(index_version, Some(details))),
+        Some(details) => vector_minor_version(index_version, Some(details)),
         // BTree segments from before details were recorded.
         None if segment_has_btree_details(segment) => {
             let details =
@@ -364,9 +364,7 @@ pub fn current_minor_version(segment: &IndexMetadata) -> Option<u32> {
                 .ok()
                 .and_then(|plugin| plugin.current_minor_version(index_version, &details))
         }
-        None if segment_has_vector_details(segment) => {
-            Some(vector_minor_version(index_version, None))
-        }
+        None if segment_has_vector_details(segment) => vector_minor_version(index_version, None),
         None => Some(0),
     }
 }
@@ -380,7 +378,7 @@ pub(crate) fn written_minor_version(segment: &IndexMetadata) -> u32 {
 /// match has no catch-all, so a new kind does not compile until it is given
 /// one. A segment that does not record its kind is behind once any kind is.
 /// A raise applies only to the `index_version` that kind writes now.
-fn vector_minor_version(_index_version: u32, details: Option<&prost_types::Any>) -> u32 {
+fn vector_minor_version(_index_version: u32, details: Option<&prost_types::Any>) -> Option<u32> {
     use lance_index::pb::vector_index_details::Compression;
     const FLAT: u32 = 0;
     const PQ: u32 = 0;
@@ -390,13 +388,15 @@ fn vector_minor_version(_index_version: u32, details: Option<&prost_types::Any>)
         .and_then(|details| super::vector::details::decode_vector_details(details).ok())
         .flatten()
         .and_then(|details| details.compression);
-    match compression {
+    Some(match compression {
         None => [FLAT, PQ, SQ, RQ].into_iter().max().unwrap_or(0),
         Some(Compression::Flat(_)) => FLAT,
         Some(Compression::Pq(_)) => PQ,
         Some(Compression::Sq(_)) => SQ,
         Some(Compression::Rq(_)) => RQ,
-    }
+        // The format is defined, but this build has no TurboQuant writer.
+        Some(Compression::Turboquant(_)) => return None,
+    })
 }
 
 /// Whether the current writer would produce a newer layout for `segment` at

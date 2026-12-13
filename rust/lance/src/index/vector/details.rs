@@ -81,6 +81,9 @@ enum CompressionDetailsJson {
         num_bits: u32,
         rotation_type: &'static str,
     },
+    TurboQuant {
+        num_bits: u32,
+    },
 }
 
 /// Build a `VectorIndexDetails` proto from build params at index creation time.
@@ -470,6 +473,7 @@ pub(in crate::index) fn decoded_vector_index_type(d: &VectorIndexDetails) -> Str
         Some(Compression::Pq(_)) => index_type.push_str("PQ"),
         Some(Compression::Sq(_)) => index_type.push_str("SQ"),
         Some(Compression::Rq(_)) => index_type.push_str("RQ"),
+        Some(Compression::Turboquant(_)) => index_type.push_str("TURBOQUANT"),
     }
     index_type
 }
@@ -561,6 +565,9 @@ fn vector_details_json(d: VectorIndexDetails) -> VectorDetailsJson {
         }),
         Compression::Sq(sq) => Some(CompressionDetailsJson::Sq {
             num_bits: sq.num_bits,
+        }),
+        Compression::Turboquant(tq) => Some(CompressionDetailsJson::TurboQuant {
+            num_bits: tq.num_bits,
         }),
         Compression::Rq(rq) => {
             let rotation_type = match rabit_quantization::RotationType::try_from(rq.rotation_type) {
@@ -947,6 +954,42 @@ mod tests {
             vector_details_as_json(&details).unwrap(),
             r#"{"metric_type":"COSINE","hnsw":{"max_connections":30,"construction_ef":200,"max_level":8},"compression":{"type":"sq","num_bits":4}}"#
         );
+    }
+
+    #[test]
+    fn test_turboquant_metadata_without_codec() {
+        let details = make_details(
+            VectorMetricType::Cosine,
+            None,
+            Some(Compression::Turboquant(TurboQuantCompression {
+                num_bits: 3,
+            })),
+        );
+        assert_eq!(derive_vector_index_type(&details), "IVF_TURBOQUANT");
+        assert_eq!(
+            vector_details_as_json(&details).unwrap(),
+            r#"{"metric_type":"COSINE","compression":{"type":"turboquant","num_bits":3}}"#
+        );
+
+        let segment = IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: vec![],
+            name: "ivf_turboquant".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: Some(Arc::new(details)),
+            index_version: 6,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        assert!(!crate::index::segment::index_is_usable(&segment));
+        assert_eq!(crate::index::segment::current_minor_version(&segment), None);
     }
 
     #[test]
