@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::Utf8Error;
 
 use arrow_schema::ArrowError;
-use jni::{JNIEnv, errors::Error as JniError};
+use jni::{JNIEnv, errors::Error as JniError, objects::JThrowable};
 use lance::Error as LanceError;
 use lance_namespace::error::NamespaceError;
 use serde_json::Error as JsonError;
@@ -116,12 +116,8 @@ impl Error {
 
         if let JavaExceptionClass::AppendAlreadyCommittedException(version) = self.java_class {
             if let Err(error) = env
-                .new_object(
-                    self.java_class.as_str(),
-                    "(J)V",
-                    &[jni::objects::JValue::Long(version)],
-                )
-                .and_then(|exception| env.throw(jni::objects::JThrowable::from(exception)))
+                .new_object(self.java_class.as_str(), "(J)V", &[version.into()])
+                .and_then(|exception| env.throw(JThrowable::from(exception)))
             {
                 Self::from(error).throw(env);
             }
@@ -195,8 +191,7 @@ impl Error {
         };
 
         // Throw the exception
-        env.throw(jni::objects::JThrowable::from(exception))
-            .map_err(|_| ())?;
+        env.throw(JThrowable::from(exception)).map_err(|_| ())?;
 
         Ok(())
     }
