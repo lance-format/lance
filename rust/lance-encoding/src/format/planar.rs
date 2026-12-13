@@ -189,6 +189,19 @@ impl pb23::PlanarLayout {
 }
 
 impl pb23::ZippedValues {
+    /// Whether buffer 1 contains offsets into the zipped value stream.
+    /// Variable-width values always carry offsets, including sparse values.
+    /// Fixed-width values need offsets only for dense repetition levels.
+    pub fn has_repetition_index(&self) -> bool {
+        matches!(
+            self.addressing,
+            Some(pb23::zipped_values::Addressing::BitsPerOffset(_))
+        ) || self
+            .levels
+            .as_ref()
+            .is_some_and(|levels| levels.bits_repetition > 0)
+    }
+
     /// Build a zipped execution description, with optional dense controls.
     pub(crate) fn full_zip(
         &self,

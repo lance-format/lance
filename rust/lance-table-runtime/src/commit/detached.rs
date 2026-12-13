@@ -20,8 +20,8 @@ use rand::{Rng, rng};
 use crate::Table;
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 
-use super::index::validate_new_segments;
-use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
+use super::index::{finalize_index_coverage, validate_new_segments};
+use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
     write_manifest_file_for_transaction, write_transaction_file,
@@ -100,9 +100,20 @@ async fn do_commit_detached_transaction(
     // We still do a loop since we may have conflicts in the random version we pick
     let mut backoff = Backoff::default();
     let start = Instant::now();
+    // Whether verification ever observed CommitOutcome::Absent for an attempt:
+    // an outstanding manifest write may still complete after that observation,
+    // so the transaction file cannot be reclaimed — a landed manifest
+    // references it by path, and deleting it would corrupt that version.
+    // Sticky: a later attempt's definitive outcome says nothing about an
+    // earlier attempt whose write is still outstanding.
+    let mut may_still_land = false;
+    let cleanup_if_unpublished = async |may_still_land: bool| {
+        if !may_still_land {
+            cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+        }
+    };
     while backoff.attempt() < commit_config.num_retries {
-        // Pick a random u64 with the highest bit set to indicate it is detached
-        let random_version = rng().random::<u64>() | DETACHED_VERSION_MASK;
+        let random_version = draw_detached_version(|| rng().random::<u64>());
 
         let attempt_build_config =
             build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
@@ -143,25 +154,6 @@ async fn do_commit_detached_transaction(
             }
         };
 
-        // Boxed with its cleanup: an error held across the cleanup's await
-        // would be stored in the commit future itself.
-        Box::pin(async {
-            let checked = validate_new_segments(
-                hooks.index,
-                dataset,
-                &transaction.operation,
-                &manifest,
-                &indices,
-            )
-            .await;
-            if checked.is_err() {
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
-            }
-            checked
-        })
-        .await?;
-
         manifest.version = random_version;
 
         // recompute_stats is always false so far because detached manifests are newer than
@@ -181,30 +173,47 @@ async fn do_commit_detached_transaction(
         check_fragment_ids(&manifest)?;
         // Runs after the coverage derivation and can replace a fragment bitmap
         // while keeping its UUID, so anything it narrowed loses its position.
-        let recovered_coverage = migrate_indices(dataset, &mut indices, hooks.index).await?;
-        Transaction::withdraw_coverage_invalidated_after_build(
-            &mut indices,
-            &recovered_coverage,
-            manifest.version,
-        )?;
-
-        // Checked against the manifest the detached one is built on, which need
-        // not be the transaction's read version.
-        if let Err(error) = validate_frag_reuse_history(
-            &transaction.operation,
-            dataset,
-            ReadSnapshot::Version {
-                base: dataset,
-                version: transaction.read_version,
-            },
-            &manifest,
-            &indices,
-        )
-        .await
-        {
-            cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
-            return Err(error);
-        }
+        Box::pin(async {
+            let checked = async {
+                let recovered = finalize_index_coverage(
+                    dataset,
+                    &transaction.operation,
+                    &mut indices,
+                    hooks.index,
+                )
+                .await?;
+                Transaction::withdraw_coverage_invalidated_after_build(
+                    &mut indices,
+                    &recovered,
+                    manifest.version,
+                )?;
+                validate_frag_reuse_history(
+                    &transaction.operation,
+                    dataset,
+                    ReadSnapshot::Version {
+                        base: dataset,
+                        version: transaction.read_version,
+                    },
+                    &manifest,
+                    &indices,
+                )
+                .await?;
+                validate_new_segments(
+                    hooks.index,
+                    dataset,
+                    &transaction.operation,
+                    &manifest,
+                    &indices,
+                )
+                .await
+            }
+            .await;
+            if checked.is_err() {
+                cleanup_if_unpublished(may_still_land).await;
+            }
+            checked
+        })
+        .await?;
 
         // Try to commit the manifest
         dataset.view().ensure_branch_exists().await?;
@@ -224,6 +233,7 @@ async fn do_commit_detached_transaction(
             inline_tx.take(),
             transaction,
             &mut submitted,
+            None,
             may_change_schema,
             hooks,
         )
@@ -234,8 +244,7 @@ async fn do_commit_detached_transaction(
                 return Ok((manifest, location));
             }
             Err(error) if !submitted => {
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                cleanup_if_unpublished(may_still_land).await;
                 return Err(error.into());
             }
             Err(CommitError::CommitConflict) => {
@@ -247,7 +256,7 @@ async fn do_commit_detached_transaction(
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
-                    ManifestNamingScheme::V2,
+                    Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
                 )
@@ -260,7 +269,9 @@ async fn do_commit_detached_transaction(
                         return Ok((*committed_manifest, location));
                     }
                     CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
-                    CommitOutcome::Absent => {}
+                    CommitOutcome::Absent => {
+                        may_still_land = true;
+                    }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
@@ -272,16 +283,14 @@ async fn do_commit_detached_transaction(
                     }
                 }
                 if start.elapsed() > retry_timeout {
-                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                        .await;
+                    cleanup_if_unpublished(may_still_land).await;
                     return Err(timeout_error(retry_timeout, backoff.attempt() + 1));
                 }
                 let sleep_fut = tokio::time::sleep(backoff.next_backoff());
                 if let Err(error) =
                     maybe_timeout(backoff.attempt(), start, retry_timeout, sleep_fut).await
                 {
-                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                        .await;
+                    cleanup_if_unpublished(may_still_land).await;
                     return Err(error);
                 }
                 // The inline copy was moved into the failed attempt; rebuild
@@ -298,7 +307,7 @@ async fn do_commit_detached_transaction(
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
-                    ManifestNamingScheme::V2,
+                    Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
                 )
@@ -314,7 +323,9 @@ async fn do_commit_detached_transaction(
                         return Ok((*committed_manifest, location));
                     }
                     CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
-                    CommitOutcome::Absent => {}
+                    CommitOutcome::Absent => {
+                        may_still_land = true;
+                    }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
@@ -322,8 +333,7 @@ async fn do_commit_detached_transaction(
                         ));
                     }
                 }
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                cleanup_if_unpublished(may_still_land).await;
                 return Err(err);
             }
         }
@@ -331,7 +341,7 @@ async fn do_commit_detached_transaction(
 
     // This should be extremely unlikely.  There should not be *that* many detached commits.  If
     // this happens then it seems more likely there is a bug in our random u64 generation.
-    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+    cleanup_if_unpublished(may_still_land).await;
     Err(Error::commit_conflict_source(
         0,
         format!(
@@ -350,6 +360,7 @@ pub(super) async fn commit_detached_transaction(
     options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
+    super::transaction::ensure_prepared_on_published(transaction)?;
     dataset.view().ensure_branch_exists().await?;
     let result = do_commit_detached_transaction(
         dataset,
@@ -362,4 +373,26 @@ pub(super) async fn commit_detached_transaction(
     .await;
     dataset.view().ensure_branch_exists().await?;
     result
+}
+
+fn draw_detached_version(mut draw: impl FnMut() -> u64) -> u64 {
+    loop {
+        let version = draw() | DETACHED_VERSION_MASK;
+        if version != lance_table::format::STAGED_VERSION {
+            return version;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detached_commit_draws_again_on_the_staged_version() {
+        let mut draws = [u64::MAX, 42].into_iter();
+        let version = draw_detached_version(|| draws.next().unwrap());
+        assert_eq!(version, 42 | DETACHED_VERSION_MASK);
+        assert_ne!(version, lance_table::format::STAGED_VERSION);
+    }
 }

@@ -22,7 +22,7 @@ use lance_linalg::distance::{Dot, L2, Normalize};
 use rayon::prelude::*;
 
 use super::ProductQuantizer;
-use super::utils::divide_to_subvectors;
+use super::utils::{divide_to_subvectors, extract_subvector};
 use super::validate_supplied_codebook;
 use crate::vector::kmeans::{KMeansParams, train_kmeans};
 
@@ -105,6 +105,10 @@ impl QuantizerBuildParams for PQBuildParams {
     fn use_residual(distance_type: DistanceType) -> bool {
         matches!(distance_type, DistanceType::L2 | DistanceType::Cosine)
     }
+
+    fn is_precomputed(&self) -> bool {
+        self.codebook.is_some()
+    }
 }
 
 impl PQBuildParams {
@@ -171,64 +175,96 @@ impl PQBuildParams {
         };
         let max_training_rows = self.try_sample_size()?;
         let training_rows = data.len().min(max_training_rows);
-        let sub_vectors = divide_to_subvectors::<T>(data, self.num_sub_vectors, training_rows)?;
         let dimension = data.value_length() as usize;
+        if self.num_sub_vectors == 0 {
+            return Err(Error::invalid_input(
+                "num_sub_vectors must be positive, got 0".to_string(),
+            ));
+        }
+        if !dimension.is_multiple_of(self.num_sub_vectors) {
+            return Err(Error::invalid_input(format!(
+                "num_sub_vectors must divide vector dimension {}, but got {}",
+                dimension, self.num_sub_vectors
+            )));
+        }
         let sub_vector_dimension = dimension / self.num_sub_vectors;
 
-        // One independent k-means per sub-vector, run side by side.
-        let d = sub_vectors
-            .into_par_iter()
-            .enumerate()
-            .map(|(sub_vec_idx, sub_vec)| {
-                // Samples too small for mini-batches train with Lloyd: there
-                // it is cheap, and with few rows per code it keeps every
-                // distinct row as an exact code.
-                if let Some(emeans_params) = emeans_params.filter(|_| {
-                    self.codebook.is_none()
-                        && training_rows >= EMEANS_MIN_ROWS_PER_CODE * num_centroids
-                }) {
-                    let sub_vec = FixedSizeListArray::try_new_from_values(
-                        sub_vec,
-                        sub_vector_dimension as i32,
-                    )?;
-                    let params = EMeansParams {
-                        seed: Some(
-                            emeans_params
-                                .seed
-                                .unwrap_or(0)
-                                .wrapping_add(sub_vec_idx as u64),
+        let train_subvector = |sub_vec_idx: usize, sub_vec: PrimitiveArray<T>| {
+            // Samples too small for mini-batches train with Lloyd: there
+            // it is cheap, and with few rows per code it keeps every
+            // distinct row as an exact code.
+            if let Some(emeans_params) = emeans_params.filter(|_| {
+                self.codebook.is_none() && training_rows >= EMEANS_MIN_ROWS_PER_CODE * num_centroids
+            }) {
+                let sub_vec =
+                    FixedSizeListArray::try_new_from_values(sub_vec, sub_vector_dimension as i32)?;
+                let params = EMeansParams {
+                    seed: Some(
+                        emeans_params
+                            .seed
+                            .unwrap_or(0)
+                            .wrapping_add(sub_vec_idx as u64),
+                    ),
+                    ..emeans_params.clone()
+                };
+                return train_emeans(&sub_vec, num_centroids, &params)
+                    .map(|kmeans| kmeans.centroids);
+            }
+            let params = KMeansParams::new(
+                self.codebook.as_ref().map(|cb| {
+                    let sub_vec_centroids = FixedSizeListArray::try_new_from_values(
+                        cb.as_fixed_size_list().values().as_primitive::<T>().slice(
+                            sub_vec_idx * num_centroids * sub_vector_dimension,
+                            num_centroids * sub_vector_dimension,
                         ),
-                        ..emeans_params.clone()
-                    };
-                    return train_emeans(&sub_vec, num_centroids, &params)
-                        .map(|kmeans| kmeans.centroids);
-                }
-                let params = KMeansParams::new(
-                    self.codebook.as_ref().map(|cb| {
-                        let sub_vec_centroids = FixedSizeListArray::try_new_from_values(
-                            cb.as_fixed_size_list().values().as_primitive::<T>().slice(
-                                sub_vec_idx * num_centroids * sub_vector_dimension,
-                                num_centroids * sub_vector_dimension,
-                            ),
-                            sub_vector_dimension as i32,
-                        )
-                        .unwrap();
-                        Arc::new(sub_vec_centroids)
-                    }),
-                    self.max_iters as u32,
-                    self.kmeans_redos,
-                    distance_type,
-                );
-                train_kmeans::<T>(
-                    &sub_vec,
-                    params,
-                    sub_vector_dimension,
-                    num_centroids,
-                    self.sample_rate,
-                )
-                .map(|kmeans| kmeans.centroids)
-            })
-            .collect::<Result<Vec<_>>>()?;
+                        sub_vector_dimension as i32,
+                    )
+                    .unwrap();
+                    Arc::new(sub_vec_centroids)
+                }),
+                self.max_iters as u32,
+                self.kmeans_redos,
+                distance_type,
+            );
+            train_kmeans::<T>(
+                &sub_vec,
+                params,
+                sub_vector_dimension,
+                num_centroids,
+                self.sample_rate,
+            )
+            .map(|kmeans| kmeans.centroids)
+        };
+
+        // Under constrained cgroups (< 2 GiB), extract and train one sub-vector
+        // at a time so we never hold a second full-width copy of `data` or run
+        // `num_sub_vectors` k-means scratch buffers simultaneously; inner k-means
+        // still parallelizes across Rayon workers.
+        let constrained = lance_core::memory::constrained_cgroup_limit_bytes(
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        )
+        .is_some();
+        let d = if constrained {
+            (0..self.num_sub_vectors)
+                .map(|sub_vec_idx| {
+                    let sub_vec = extract_subvector::<T>(
+                        data,
+                        self.num_sub_vectors,
+                        sub_vec_idx,
+                        training_rows,
+                    )?;
+                    train_subvector(sub_vec_idx, sub_vec)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let sub_vectors = divide_to_subvectors::<T>(data, self.num_sub_vectors, training_rows)?;
+            // One independent k-means per sub-vector, run side by side.
+            sub_vectors
+                .into_par_iter()
+                .enumerate()
+                .map(|(sub_vec_idx, sub_vec)| train_subvector(sub_vec_idx, sub_vec))
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut codebook_builder = PrimitiveBuilder::<T>::with_capacity(num_centroids * dimension);
         for centroid in d.iter() {
             let c = centroid
@@ -713,5 +749,18 @@ mod tests {
                 "the error must give the supplied and the required size: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_pq_build_rejects_zero_sub_vectors() {
+        let fsl = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter((0..32 * 8).map(|i| i as f32)),
+            8,
+        )
+        .unwrap();
+        let error = PQBuildParams::new(0, 4)
+            .build(&fsl, DistanceType::L2)
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     }
 }

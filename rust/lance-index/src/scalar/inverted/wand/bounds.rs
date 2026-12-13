@@ -23,6 +23,16 @@ impl CompetitiveFloorMode {
         }
     }
 
+    /// Whether a score exactly equal to the floor is still admitted.
+    ///
+    /// Fast paths that invert the predicate into a precomputed limit are
+    /// exclusive by construction and cannot express this mode, so they consult
+    /// it to decide whether to disable themselves.
+    #[inline]
+    pub(super) fn is_inclusive(self) -> bool {
+        matches!(self, Self::Inclusive)
+    }
+
     #[inline]
     pub(super) fn accepts_score(self, score: f32, floor: f32) -> bool {
         match self {

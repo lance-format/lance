@@ -27,7 +27,7 @@ pub(super) struct FileOpenState {
     pub(super) physical: Option<PhysicalProjection>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct PhysicalProjection {
     pub(super) legacy_blobs: Arc<HashSet<i32>>,
     pub(super) reader_projection: ReaderProjection,

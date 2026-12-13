@@ -3,7 +3,7 @@
 
 //! Bounded-memory implementation of fragment column updates.
 
-mod late_materialize;
+pub(super) mod late_materialize;
 pub(super) mod skip_null;
 
 use std::collections::HashSet;
@@ -34,7 +34,9 @@ use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, stream};
 use lance_arrow::memory::MemoryAccumulator;
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
-use lance_core::datatypes::{BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema};
+use lance_core::datatypes::{
+    BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
+};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
@@ -622,7 +624,9 @@ pub(super) async fn update_columns_with_options(
     options: UpdateColumnsOptions,
 ) -> Result<FragmentUpdateColumnsResult> {
     options.validate()?;
-    if fragment.schema().field(left_on).is_none() && left_on != ROW_ID && left_on != ROW_ADDR {
+    // Join keys are column names, matched literally like `right_on` below.
+    let left_exists = fragment.schema().fields.iter().any(|f| f.name == left_on);
+    if !left_exists && left_on != ROW_ID && left_on != ROW_ADDR {
         return Err(Error::invalid_input(format!(
             "Column {} does not exist in the left side fragment",
             left_on
@@ -649,7 +653,12 @@ pub(super) async fn update_columns_with_options(
                 field.name()
             )));
         }
-        if fragment.schema().field(field.name()).is_none() {
+        if !fragment
+            .schema()
+            .fields
+            .iter()
+            .any(|f| f.name == *field.name())
+        {
             return Err(Error::invalid_input(format!(
                 "Column {} in right side fragment does not exist in left side fragment",
                 field.name()
@@ -748,7 +757,9 @@ fn validate_key_types(
         ROW_ID | ROW_ADDR => DataType::UInt64,
         _ => fragment
             .schema()
-            .field(left_on)
+            .fields
+            .iter()
+            .find(|f| f.name == left_on)
             .ok_or_else(|| Error::invalid_input(format!("Column {} does not exist", left_on)))?
             .data_type(),
     };
@@ -781,13 +792,15 @@ async fn run_hash_update(
             .with_skip_null(skip_null),
     );
 
+    // The updater takes field paths, so quote names that contain a backtick.
     let mut read_columns = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
-    if !read_columns.iter().any(|name| name == left_on) {
-        read_columns.push(left_on.to_string());
+    let left_path = format_field_path_minimal(&[left_on]);
+    if !read_columns.contains(&left_path) {
+        read_columns.push(left_path);
     }
     if !read_columns.iter().any(|name| name == ROW_ADDR) {
         read_columns.push(ROW_ADDR.to_string());
@@ -915,12 +928,14 @@ async fn run_external_update(
     let narrow_right_schema = narrow_right.schema();
 
     let mut scanner = fragment.scan();
-    let mut left_projection = vec![left_on];
+    // Keep the literal key as the output name; `project` would read a name
+    // such as `` `c` `` as the path `c`.
+    let mut left_projection = vec![(left_on.to_string(), format_field_path_minimal(&[left_on]))];
     if left_on != ROW_ADDR {
-        left_projection.push(ROW_ADDR);
+        left_projection.push((ROW_ADDR.to_string(), ROW_ADDR.to_string()));
     }
     scanner
-        .project(&left_projection)?
+        .project_with_transform(&left_projection)?
         .batch_size(execution_batch_size)
         .batch_size_bytes(u64::try_from(input_batch_cap).unwrap_or(u64::MAX));
     let left_stream = scanner.try_into_dfstream(execution_options.clone()).await?;
@@ -1028,7 +1043,7 @@ async fn run_external_update(
     let mut update_projection = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
     if !update_projection.iter().any(|name| name == ROW_ADDR) {
         update_projection.push(ROW_ADDR.to_string());
@@ -2570,6 +2585,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
         let update_options = || UpdateColumnsOptions {
             skip_null: true,
             ..if is_external {
@@ -2624,7 +2640,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut scanner = dataset.scan();
+        let legacy_reader = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
+        let mut scanner = legacy_reader.scan();
         scanner.blob_handling(BlobHandling::AllBinary);
         let batch = scanner.try_into_batch().await.unwrap();
         assert_eq!(
@@ -2715,6 +2732,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
         let update = |a: [Blob; 2], b: [Blob; 2]| {
             let batch = RecordBatch::try_new(
                 schema.clone(),
@@ -2775,7 +2793,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut scanner = updated.scan();
+        let legacy_reader = crate::dataset::blob::test_util::with_legacy_blob_reads(&updated).await;
+        let mut scanner = legacy_reader.scan();
         scanner.blob_handling(BlobHandling::AllBinary);
         let batch = scanner.try_into_batch().await.unwrap();
         let a = batch.column_by_name("a").unwrap().as_binary::<i64>();

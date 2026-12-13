@@ -5,7 +5,6 @@
 
 use super::row_map::{RowMapBlockCache, RowMapReader, open_file};
 use crate::format::pb::fragment_reuse_index_details::FragmentDigest;
-use async_trait::async_trait;
 use futures::future::BoxFuture;
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::{Context, DeepSizeOf};
@@ -13,6 +12,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::fragment_reuse::MappingReader;
 use lance_core::utils::stable_partition::CountsMatrix;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use lance_io::utils::CachedFileSize;
 use object_store::path::Path;

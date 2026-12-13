@@ -276,6 +276,14 @@ pub fn finalize_external_metadata_column(
     }
 }
 
+/// Whether the file format supports reading selected column metadata through its index.
+pub fn supports_indexed_metadata(version: ConcreteFileVersion) -> bool {
+    matches!(
+        version,
+        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+    )
+}
+
 /// Open a projected reader while keeping exact metadata-form selection in the
 /// file layer.
 ///
@@ -295,21 +303,19 @@ where
     OpenFull: FnOnce() -> FullFuture + Send,
     FullFuture: Future<Output = Result<ProjectedFileReader>> + Send,
 {
-    match version {
-        ConcreteFileVersion::V1 => Err(Error::not_supported(
+    if version == ConcreteFileVersion::V1 {
+        return Err(Error::not_supported(
             "projected current-format readers cannot open Lance v1 files".to_string(),
-        )),
-        ConcreteFileVersion::V2_0 => open_full().await,
-        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            if prefer_indexed
-                && FileMetadataProvider::projection_matches_indexed_metadata(projection)
-                && let Some(reader) = open_indexed().await?
-            {
-                return Ok(reader);
-            }
-            open_full().await
-        }
+        ));
     }
+    if supports_indexed_metadata(version)
+        && prefer_indexed
+        && FileMetadataProvider::projection_matches_indexed_metadata(projection)
+        && let Some(reader) = open_indexed().await?
+    {
+        return Ok(reader);
+    }
+    open_full().await
 }
 
 /// Open a self-described file and dispatch to the matching reader.

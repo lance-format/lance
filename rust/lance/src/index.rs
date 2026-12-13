@@ -21,8 +21,10 @@ pub mod frag_reuse_reader;
 mod frag_reuse_remapping;
 mod frag_reuse_v0_cache;
 pub(crate) mod frag_reuse_with_stable_row_ids;
+pub(crate) mod fts_covering;
 mod lifecycle;
 pub(crate) mod loading;
+pub(crate) mod local_fragment_aliases;
 pub mod mem_wal;
 pub(crate) mod memory_progress;
 pub mod optimize;
@@ -55,6 +57,7 @@ pub use scan_statistics::{
     IndexScanSegmentStatistics, IndexScanStatistics, IndexScanStatisticsOptions,
     IndexTermStatistics,
 };
+pub use segment::{current_minor_version, segment_is_behind};
 pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
 
 /// Register a statically linked scalar index plugin before using any datasets.
@@ -82,7 +85,7 @@ pub fn register_scalar_index_plugin<
 }
 
 /// Builds an index.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait IndexBuilder {
     /// Return the concrete index type.
     fn index_type() -> IndexType;

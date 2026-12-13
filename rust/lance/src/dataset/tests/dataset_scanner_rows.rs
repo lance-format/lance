@@ -32,6 +32,7 @@ use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{BooleanQuery, BoostQuery, FtsQuery, MatchQuery, Occur};
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_index::vector::DIST_COL;
 use lance_index::vector::ivf::IvfBuildParams;
@@ -179,10 +180,17 @@ async fn fragment_slices_core_semantics(#[case] stable_ids: bool) {
 }
 
 #[rstest]
-#[case::ann(true)]
-#[case::fts(false)]
+#[case::ann(|scan: &mut Scanner| {
+    scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 1).unwrap();
+})]
+#[case::fts(|scan: &mut Scanner| {
+    scan.full_text_search(FullTextSearchQuery::new("query".into())).unwrap();
+})]
+#[case::minhash(|scan: &mut Scanner| {
+    scan.minhash_search(MinHashQuery::new("query", "s")).unwrap();
+})]
 #[tokio::test]
-async fn physical_row_selection_rejects_search(#[case] is_ann: bool) {
+async fn physical_row_selection_rejects_search(#[case] search: fn(&mut Scanner)) {
     let fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
         .await
         .unwrap();
@@ -194,19 +202,13 @@ async fn physical_row_selection_rejects_search(#[case] is_ann: bool) {
     }])
     .await
     .unwrap();
-    if is_ann {
-        scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 1)
-            .unwrap();
-    } else {
-        scan.full_text_search(FullTextSearchQuery::new("query".into()))
-            .unwrap();
-    }
+    search(&mut scan);
     let error = scan.create_plan().await.unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }));
     assert!(
         error
             .to_string()
-            .contains("not supported for vector or full-text search")
+            .contains("not supported for vector, full-text or MinHash search")
     );
 }
 
@@ -259,7 +261,7 @@ async fn physical_row_addr_prefilter_rejects_invalid_addresses() {
     assert!(
         error
             .to_string()
-            .contains("not supported for vector or full-text search")
+            .contains("not supported for vector, full-text or MinHash search")
     );
 }
 
@@ -1625,24 +1627,16 @@ async fn test_filter_to_take_with_stable_row_ids() {
         .unwrap();
     assert_eq!(batch["idx"].as_primitive::<Int32Type>().values(), &[10, 11]);
 
-    // `_rowoffset` shares the arm, and the contract that matters is that a
-    // negated list never turns into a take of the listed values. It cannot
-    // be answered as a scan filter either: `_rowoffset` is only reachable
-    // through this lowering, so it is absent from the filterable read
-    // schema and any predicate that survives to the planner is rejected.
-    // Pin that it fails rather than returning the complement. Plain
-    // comparisons such as `_rowoffset > 2` fail the same way, so this is
-    // the column's existing limit, not something the guard introduced.
-    let err = ds
+    let batch = ds
         .scan()
         .filter(&format!("{ROW_OFFSET} NOT IN (0, 1, 2, 4)"))
         .unwrap()
         .try_into_batch()
         .await
-        .expect_err("a negated _rowoffset list must not be answered from a take");
-    assert!(
-        err.to_string().contains(ROW_OFFSET),
-        "the error should name the column, got: {err}"
+        .unwrap();
+    assert_eq!(
+        batch["idx"].as_primitive::<Int32Type>().values(),
+        &[3, 5, 6, 7, 8, 9, 10, 11]
     );
 }
 

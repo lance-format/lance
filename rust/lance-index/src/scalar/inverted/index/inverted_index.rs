@@ -6,6 +6,7 @@ use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
+use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
 use lance_index_core::remapping::RowAddrTranslator;
 
 #[derive(Debug, Default)]
@@ -65,6 +66,7 @@ pub struct InvertedIndexLoad<'a> {
     remapping: InvertedLoadRemapping,
     index_cache: &'a LanceCache,
     results_are_row_addresses: bool,
+    partition_ids: Option<Arc<[u64]>>,
 }
 
 impl InvertedIndexLoad<'_> {
@@ -86,6 +88,18 @@ impl InvertedIndexLoad<'_> {
             self
         }
     }
+
+    /// Restrict the load to an explicit non-empty subset of physical
+    /// `InvertedPartition` IDs recorded in `metadata.lance`.
+    ///
+    /// Duplicate IDs are deduplicated and sorted ascending. Unknown partition
+    /// IDs, an empty list, or an unpartitioned legacy segment without
+    /// `metadata.lance` return an error rather than silently widening to the
+    /// whole segment.
+    pub fn with_partition_ids(mut self, partition_ids: impl Into<Arc<[u64]>>) -> Self {
+        self.partition_ids = Some(partition_ids.into());
+        self
+    }
 }
 
 impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
@@ -98,6 +112,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
             remapping,
             index_cache,
             results_are_row_addresses,
+            partition_ids,
         } = self;
         match remapping {
             InvertedLoadRemapping::RowId(frag_reuse_index) => {
@@ -106,6 +121,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     frag_reuse_index,
                     index_cache,
                     results_are_row_addresses,
+                    partition_ids,
                 ))
             }
             InvertedLoadRemapping::Batch(remapping) => {
@@ -114,6 +130,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     remapping,
                     index_cache,
                     results_are_row_addresses,
+                    partition_ids,
                 ))
             }
         }
@@ -261,6 +278,22 @@ impl InvertedIndex {
         self.tokenizer.clone()
     }
 
+    /// Get the configured tokenizer with the query syntax for the requested fuzziness.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::{InvertedIndex, query::MatchQuery};
+    ///
+    /// # fn example(index: &InvertedIndex, query: &MatchQuery) {
+    /// let mut tokenizer = index.tokenizer_for_match_query(query.fuzziness);
+    /// let tokens = tokenizer.token_stream_for_search(&query.terms);
+    /// # }
+    /// ```
+    pub fn tokenizer_for_match_query(&self, fuzziness: Option<u32>) -> Box<dyn LanceTokenizer> {
+        self.params
+            .match_query_tokenizer_override(self.tokenizer.as_ref(), fuzziness)
+            .unwrap_or_else(|| self.tokenizer())
+    }
+
     pub fn params(&self) -> &InvertedIndexParams {
         &self.params
     }
@@ -268,6 +301,11 @@ impl InvertedIndex {
     /// Returns the number of partitions in this inverted index.
     pub fn partition_count(&self) -> usize {
         self.partitions.len()
+    }
+
+    /// Returns the persistent physical partition IDs loaded in this index.
+    pub fn partition_ids(&self) -> Vec<u64> {
+        self.partitions.iter().map(|part| part.id()).collect()
     }
     /// Returns the set of fragments which are contained in the index, but no longer in the dataset.
     ///
@@ -312,73 +350,154 @@ impl InvertedIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
-        let Some(first) = segments.first() else {
+        if segments.len() != old_data_filters.len() {
             return Err(Error::invalid_input(
-                "cannot merge inverted index without at least one source segment".to_string(),
+                "expected one old-data filter per inverted segment",
             ));
-        };
-
-        for segment in segments.iter().skip(1) {
-            if segment.params != first.params {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different parameters".to_string(),
-                ));
-            }
-            if segment.token_set_format != first.token_set_format {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different token set formats"
-                        .to_string(),
-                ));
-            }
-            if segment.format_version() != first.format_version() {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different format versions"
-                        .to_string(),
-                ));
-            }
-            if segment.posting_tail_codec() != first.posting_tail_codec() {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different posting tail codecs"
-                        .to_string(),
-                ));
-            }
-            if segment.results_are_row_addresses != first.results_are_row_addresses {
-                return Err(Error::index(
-                    "cannot merge inverted index segments that disagree on whether they store \
-                     row ids or row addresses -- rebuild them into one segment first"
-                        .to_string(),
-                ));
-            }
         }
+        let total = segments
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        let sources = stream::iter(
+            segments
+                .iter()
+                .cloned()
+                .zip(old_data_filters.iter().cloned())
+                .map(Ok),
+        );
+        Self::merge_source_stream(sources.boxed(), Some(total), new_data, dest_store, progress)
+            .await
+    }
 
-        let can_update = match (segments, old_data_filters, first.partitions.as_slice()) {
-            ([_], [filter], [partition]) if first.deleted_fragments.is_empty() => {
-                match partition.docs.modern() {
-                    Some(docs) => docs.can_copy_unchanged(filter.as_ref()).await?,
-                    None => false,
-                }
-            }
-            _ => false,
-        };
+    /// Merge lazily opened segments. Each filter belongs to the segment it travels with.
+    /// Sources are consumed in order. Pass the partition total for progress reporting
+    /// if it is already known; otherwise the builder reports completed partitions.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use futures::{StreamExt, stream};
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # use lance_core::Result;
+    /// # use lance_index::{progress::noop_progress, scalar::{IndexStore, OldIndexDataFilter, inverted::InvertedIndex}};
+    /// # async fn example(store: &dyn IndexStore, tail: SendableRecordBatchStream,
+    /// #     open: impl Future<Output = Result<Arc<InvertedIndex>>> + Send) -> Result<()> {
+    /// let sources = stream::once(async { Ok((open.await?, None::<OldIndexDataFilter>)) });
+    /// InvertedIndex::merge_source_stream(sources.boxed(), None, tail, store, noop_progress()).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn merge_source_stream(
+        mut sources: stream::BoxStream<'_, Result<(Arc<Self>, Option<OldIndexDataFilter>)>>,
+        total_partitions: Option<u64>,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        let (first, filter) = sources.try_next().await?.ok_or_else(|| {
+            Error::invalid_input("cannot merge inverted index without at least one source segment")
+        })?;
+        // Extract lightweight compatibility metadata up front so `first` does not
+        // stay pinned across the entire merge stream (allowing `Arc::try_unwrap`
+        // to consume its partitions without cloning and release them immediately).
+        let compat = MergeCompatibility::from_index(&first);
+        // Only peek a second segment when `first` could take the single-partition
+        // in-place update shortcut; otherwise avoid opening two segments at once.
+        let (second, can_update) =
+            if first.partitions.len() == 1 && first.deleted_fragments.is_empty() {
+                let second = sources.try_next().await?;
+                let can_update = if second.is_none() {
+                    match first.partitions[0].docs.modern() {
+                        Some(docs) => docs.can_copy_unchanged(filter.as_ref()).await?,
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                (second, can_update)
+            } else {
+                (None, false)
+            };
+
         let mut builder;
         let files = if can_update {
-            // A single unchanged partition has nothing to merge yet. Copy it
-            // and consolidate with the new tail once, instead of decoding and
-            // writing the old postings before decoding them again at finalize.
             builder = first.to_builder().with_progress(progress);
             builder.update(new_data, dest_store, None).await?
         } else {
-            builder = InvertedIndexBuilder::new(first.params.clone())
+            builder = InvertedIndexBuilder::new(compat.params.clone())
                 .with_progress(progress)
-                .with_token_set_format(first.token_set_format)
-                .with_format_version(first.format_version())
-                .at_index_version(first.index_version());
+                .with_token_set_format(compat.token_set_format)
+                .with_format_version(compat.format_version)
+                .at_index_version(compat.index_version);
+            let compat_for_stream = compat.clone();
+            let following = stream::iter(second.map(Ok))
+                .chain(sources)
+                .map(move |source| {
+                    let (segment, filter) = source?;
+                    compat_for_stream.check(&segment)?;
+                    Ok((segment, filter))
+                });
+            let sources = stream::iter([Ok((first, filter))]).chain(following).boxed();
             builder
-                .update_from_segments(new_data, dest_store, segments, old_data_filters)
+                .update_from_source_stream(new_data, dest_store, sources, total_partitions)
                 .await?
         };
 
-        builder.into_created_index(files, first.index_version())
+        builder.into_created_index(files, compat.index_version)
+    }
+}
+
+#[derive(Clone)]
+struct MergeCompatibility {
+    params: InvertedIndexParams,
+    token_set_format: TokenSetFormat,
+    format_version: InvertedListFormatVersion,
+    posting_tail_codec: PostingTailCodec,
+    results_are_row_addresses: bool,
+    index_version: u32,
+}
+
+impl MergeCompatibility {
+    fn from_index(index: &InvertedIndex) -> Self {
+        Self {
+            params: index.params.clone(),
+            token_set_format: index.token_set_format,
+            format_version: index.format_version(),
+            posting_tail_codec: index.posting_tail_codec(),
+            results_are_row_addresses: index.results_are_row_addresses,
+            index_version: index.index_version(),
+        }
+    }
+
+    fn check(&self, segment: &InvertedIndex) -> Result<()> {
+        if segment.params != self.params {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different parameters".to_string(),
+            ));
+        }
+        if segment.token_set_format != self.token_set_format {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different token set formats".to_string(),
+            ));
+        }
+        if segment.format_version() != self.format_version {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different format versions".to_string(),
+            ));
+        }
+        if segment.posting_tail_codec() != self.posting_tail_codec {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different posting tail codecs"
+                    .to_string(),
+            ));
+        }
+        if segment.results_are_row_addresses != self.results_are_row_addresses {
+            return Err(Error::index(
+                "cannot merge inverted index segments that disagree on whether they store \
+                     row ids or row addresses -- rebuild them into one segment first"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -419,6 +538,17 @@ impl InvertedIndex {
         store: Arc<dyn IndexStore>,
         remapping: Option<DocumentRemapping>,
     ) -> Result<Option<Self>> {
+        self.with_store_and_cache(store, remapping, None)
+    }
+
+    /// Like [`Self::with_store`], also rebinding each partition's weak cache
+    /// handle to the caller's live segment-scoped `index_cache` when provided.
+    pub(in super::super) fn with_store_and_cache(
+        &self,
+        store: Arc<dyn IndexStore>,
+        remapping: Option<DocumentRemapping>,
+        index_cache: Option<&LanceCache>,
+    ) -> Result<Option<Self>> {
         if self.is_legacy() || self.partitions.iter().any(|part| part.is_legacy()) {
             return Ok(None);
         }
@@ -428,18 +558,25 @@ impl InvertedIndex {
             let Some(docs) = part.docs.modern() else {
                 return Err(Error::internal("modern FTS partition has legacy documents"));
             };
+            let part_cache = index_cache
+                .map(|cache| cache.with_key_prefix(format!("part-{}", part.id).as_str()));
             partitions.push(Arc::new(InvertedPartition {
                 id: part.id,
                 store: store.clone(),
                 tokens: part.tokens.clone(),
-                inverted_list: Arc::new(
-                    part.inverted_list
-                        .with_store(store.clone(), posting_file_path(part.id))?,
-                ),
-                docs: PartitionDocumentStore::Modern(Arc::new(
-                    docs.with_store(store, remapping.clone()),
-                )),
+                inverted_list: Arc::new(part.inverted_list.with_store_and_cache(
+                    store.clone(),
+                    posting_file_path(part.id),
+                    part_cache.as_ref(),
+                )?),
+                docs: PartitionDocumentStore::Modern(Arc::new(docs.with_store_and_cache(
+                    store,
+                    remapping.clone(),
+                    part_cache.as_ref(),
+                ))),
                 token_set_format: part.token_set_format,
+                #[cfg(test)]
+                is_same_position_union_eager: false,
             }));
         }
         Ok(Some(Self {
@@ -460,24 +597,21 @@ impl InvertedIndex {
 
     async fn load_legacy_index(
         store: Arc<dyn IndexStore>,
+        token_reader: Arc<dyn IndexReader>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
     ) -> Result<Arc<Self>> {
         log::warn!("loading legacy FTS index");
-        let tokens_fut = lance_core::utils::tokio::spawn({
-            let store = store.clone();
-            async move {
-                let token_reader = store.open_index_file(TOKENS_FILE).await?;
-                let tokenizer = token_reader
-                    .schema()
-                    .metadata
-                    .get("tokenizer")
-                    .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
-                    .transpose()?
-                    .unwrap_or_default();
-                let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
-                Result::Ok((tokenizer, tokens))
-            }
+        let tokens_fut = lance_core::utils::tokio::spawn(async move {
+            let tokenizer = token_reader
+                .schema()
+                .metadata
+                .get("tokenizer")
+                .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
+                .transpose()?
+                .unwrap_or_default();
+            let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
+            Result::Ok((tokenizer, tokens))
         });
         let invert_list_fut = lance_core::utils::tokio::spawn({
             let store = store.clone();
@@ -517,6 +651,8 @@ impl InvertedIndex {
                 inverted_list,
                 docs: PartitionDocumentStore::Legacy(Arc::new(docs)),
                 token_set_format: TokenSetFormat::Arrow,
+                #[cfg(test)]
+                is_same_position_union_eager: false,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
@@ -533,24 +669,21 @@ impl InvertedIndex {
     /// require asynchronous batch row-ID translation.
     async fn load_legacy_index_with_remapping(
         store: Arc<dyn IndexStore>,
+        token_reader: Arc<dyn IndexReader>,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
     ) -> Result<Arc<Self>> {
         log::warn!("loading legacy FTS index");
-        let tokens_fut = lance_core::utils::tokio::spawn({
-            let store = store.clone();
-            async move {
-                let token_reader = store.open_index_file(TOKENS_FILE).await?;
-                let tokenizer = token_reader
-                    .schema()
-                    .metadata
-                    .get("tokenizer")
-                    .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
-                    .transpose()?
-                    .unwrap_or_default();
-                let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
-                Result::Ok((tokenizer, tokens))
-            }
+        let tokens_fut = lance_core::utils::tokio::spawn(async move {
+            let tokenizer = token_reader
+                .schema()
+                .metadata
+                .get("tokenizer")
+                .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
+                .transpose()?
+                .unwrap_or_default();
+            let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
+            Result::Ok((tokenizer, tokens))
         });
         let invert_list_fut = lance_core::utils::tokio::spawn({
             let store = store.clone();
@@ -590,6 +723,8 @@ impl InvertedIndex {
                 inverted_list,
                 docs: PartitionDocumentStore::Legacy(Arc::new(docs)),
                 token_set_format: TokenSetFormat::Arrow,
+                #[cfg(test)]
+                is_same_position_union_eager: false,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
@@ -713,6 +848,75 @@ impl InvertedIndex {
     /// For a segment persisted before that version, whose identity column holds
     /// row ids instead, chain [`InvertedIndexLoad::in_legacy_row_id_domain`]
     /// before awaiting.
+    fn select_requested_partitions(
+        available: Vec<u64>,
+        requested: Option<Arc<[u64]>>,
+    ) -> Result<Vec<u64>> {
+        let Some(requested) = requested else {
+            return Ok(available);
+        };
+        if requested.is_empty() {
+            return Err(Error::invalid_input(
+                "partition-scoped FTS load requires at least one partition ID".to_string(),
+            ));
+        }
+        if requested.len() == 1 {
+            let part_id = requested[0];
+            if !available.contains(&part_id) {
+                return Err(Error::invalid_input(format!(
+                    "requested FTS partition {part_id} does not exist in segment metadata"
+                )));
+            }
+            return Ok(vec![part_id]);
+        }
+        let available_set: HashSet<u64> = available.into_iter().collect();
+        let mut selected = requested.to_vec();
+        selected.sort_unstable();
+        selected.dedup();
+        for &part_id in &selected {
+            if !available_set.contains(&part_id) {
+                return Err(Error::invalid_input(format!(
+                    "requested FTS partition {part_id} does not exist in segment metadata"
+                )));
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Resolve a `metadata.lance` open failure by probing root `tokens.lance`
+    /// (matching `load_params_with_metadata` for S3 buckets without
+    /// `s3:ListBucket` that return 403 for a missing object).
+    ///
+    /// Returns `Ok(token_reader)` only when a readable legacy root `tokens.lance`
+    /// is confirmed for an unscoped load.
+    async fn resolve_legacy_fallback_after_metadata_error(
+        store: &dyn IndexStore,
+        metadata_error: Error,
+        requested_partitions: Option<&Arc<[u64]>>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        if requested_partitions.is_some() && metadata_error.is_not_found() {
+            return Err(Error::invalid_input(format!(
+                "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
+            )));
+        }
+        match store.open_index_file(TOKENS_FILE).await {
+            Ok(token_reader) => {
+                if requested_partitions.is_some() {
+                    return Err(Error::invalid_input(format!(
+                        "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
+                    )));
+                }
+                Ok(token_reader)
+            }
+            Err(token_error) => {
+                if metadata_error.is_not_found() && !token_error.is_not_found() {
+                    return Err(token_error);
+                }
+                Err(metadata_error)
+            }
+        }
+    }
+
     pub fn load(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
@@ -723,6 +927,7 @@ impl InvertedIndex {
             remapping: InvertedLoadRemapping::RowId(frag_reuse_index),
             index_cache,
             results_are_row_addresses: true,
+            partition_ids: None,
         }
     }
 
@@ -731,6 +936,7 @@ impl InvertedIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        requested_partitions: Option<Arc<[u64]>>,
     ) -> Result<Arc<Self>>
     where
         Self: Sized,
@@ -753,6 +959,8 @@ impl InvertedIndex {
                     .get("partitions")
                     .ok_or(Error::index("partitions not found in metadata".to_owned()))?;
                 let partitions: Vec<u64> = serde_json::from_str(partitions)?;
+                let partitions =
+                    Self::select_requested_partitions(partitions, requested_partitions)?;
                 let token_set_format = reader
                     .schema()
                     .metadata
@@ -795,10 +1003,11 @@ impl InvertedIndex {
                         ))
                     }
                 });
-                let partitions = stream::iter(partitions)
+                let mut partitions = stream::iter(partitions)
                     .buffer_unordered(store.io_parallelism())
                     .try_collect::<Vec<_>>()
                     .await?;
+                partitions.sort_by_key(|part| part.id());
 
                 let coordinate_rank = partitions
                     .first()
@@ -836,9 +1045,15 @@ impl InvertedIndex {
                     results_are_row_addresses,
                 }))
             }
-            Err(_) => {
+            Err(metadata_error) => {
+                let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
+                    store.as_ref(),
+                    metadata_error,
+                    requested_partitions.as_ref(),
+                )
+                .await?;
                 // old index format
-                Self::load_legacy_index(store, frag_reuse_index, index_cache).await
+                Self::load_legacy_index(store, token_reader, frag_reuse_index, index_cache).await
             }
         }
     }
@@ -856,6 +1071,7 @@ impl InvertedIndex {
             remapping: InvertedLoadRemapping::Batch(remapping),
             index_cache,
             results_are_row_addresses: true,
+            partition_ids: None,
         }
     }
 
@@ -864,6 +1080,7 @@ impl InvertedIndex {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        requested_partitions: Option<Arc<[u64]>>,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
         // for new index format, there is a metadata file and multiple partitions,
@@ -884,6 +1101,8 @@ impl InvertedIndex {
                     .get("partitions")
                     .ok_or(Error::index("partitions not found in metadata".to_owned()))?;
                 let partitions: Vec<u64> = serde_json::from_str(partitions)?;
+                let partitions =
+                    Self::select_requested_partitions(partitions, requested_partitions)?;
                 let token_set_format = reader
                     .schema()
                     .metadata
@@ -926,10 +1145,11 @@ impl InvertedIndex {
                         ))
                     }
                 });
-                let partitions = stream::iter(partitions)
+                let mut partitions = stream::iter(partitions)
                     .buffer_unordered(store.io_parallelism())
                     .try_collect::<Vec<_>>()
                     .await?;
+                partitions.sort_by_key(|part| part.id());
 
                 let coordinate_rank = partitions
                     .first()
@@ -967,7 +1187,13 @@ impl InvertedIndex {
                     results_are_row_addresses,
                 }))
             }
-            Err(_) => {
+            Err(metadata_error) => {
+                let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
+                    store.as_ref(),
+                    metadata_error,
+                    requested_partitions.as_ref(),
+                )
+                .await?;
                 // Old index format. Its document store keeps per-document
                 // lengths positionally aligned with the row ids it was built
                 // with; translating the row ids under a mapping that drops
@@ -981,7 +1207,7 @@ impl InvertedIndex {
                          fragment reuse history; rebuild the index to use it there",
                     ));
                 }
-                Self::load_legacy_index_with_remapping(store, None, index_cache).await
+                Self::load_legacy_index_with_remapping(store, token_reader, None, index_cache).await
             }
         }
     }
@@ -1250,19 +1476,71 @@ impl InvertedIndex {
         }
     }
     /// Search docs match the input tokens.
-    async fn do_search(&self, tokens: Tokens) -> Result<RecordBatch> {
+    async fn do_search(
+        &self,
+        tokens: Tokens,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RecordBatch> {
+        struct ScopedMetricsCollector {
+            local: LocalMetricsCollector,
+            io_stats: Option<lance_io::scheduler::IoStats>,
+            read_budget: Option<lance_io::read_budget::BudgetReader>,
+        }
+
+        impl MetricsCollector for ScopedMetricsCollector {
+            fn record_parts_loaded(&self, num_parts: usize) {
+                self.local.record_parts_loaded(num_parts);
+            }
+            fn record_index_loads(&self, num_indexes: usize) {
+                self.local.record_index_loads(num_indexes);
+            }
+            fn record_comparisons(&self, num_comparisons: usize) {
+                self.local.record_comparisons(num_comparisons);
+            }
+            fn record_timing(&self, stage: IndexTiming, elapsed: std::time::Duration) {
+                self.local.record_timing(stage, elapsed);
+            }
+            fn record_index_cache_hits(&self, num_hits: usize) {
+                self.local.record_index_cache_hits(num_hits);
+            }
+            fn record_index_cache_misses(&self, num_misses: usize) {
+                self.local.record_index_cache_misses(num_misses);
+            }
+            fn record_batch_reads(&self, num_reads: usize) {
+                self.local.record_batch_reads(num_reads);
+            }
+            fn record_single_page_reads(&self, num_reads: usize) {
+                self.local.record_single_page_reads(num_reads);
+            }
+            fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+                self.io_stats.clone()
+            }
+            fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
+                self.read_budget
+                    .as_ref()
+                    .map(lance_io::read_budget::BudgetReader::sibling)
+            }
+        }
+
+        let scoped = Arc::new(ScopedMetricsCollector {
+            local: LocalMetricsCollector::default(),
+            io_stats: metrics.io_stats(),
+            read_budget: metrics.read_budget(),
+        });
         let params = FtsSearchParams::new();
-        let (doc_ids, _) = self
+        let res = self
             .bm25_search(
                 Arc::new(tokens),
                 params.into(),
                 Operator::And,
                 Arc::new(NoFilter),
-                Arc::new(NoOpMetricsCollector),
+                scoped.clone(),
                 None,
             )
             .boxed()
-            .await?;
+            .await;
+        scoped.local.record_into(metrics);
+        let (doc_ids, _) = res?;
 
         Ok(RecordBatch::try_new(
             ROW_ID_SCHEMA.clone(),
@@ -1280,9 +1558,28 @@ impl InvertedIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        self.remap_with_columns(mapping, dest_store, &[]).await
+    }
+
+    /// Physically remap a partitioned index and carry the declared document
+    /// columns through the same removed-ordinal selection as its postings.
+    /// The source and destination stores contain all the data this reads.
+    ///
+    /// ```
+    /// # use lance_index::scalar::{IndexStore, RowAddrTranslatorRef, inverted::InvertedIndex};
+    /// # async fn example(index: &InvertedIndex, map: RowAddrTranslatorRef<'_>, dest: &dyn IndexStore) -> lance_core::Result<()> {
+    /// index.remap_with_columns(map, dest, &[3]).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn remap_with_columns(
+        &self,
+        mapping: RowAddrTranslatorRef<'_>,
+        dest_store: &dyn IndexStore,
+        fields: &[i32],
+    ) -> Result<CreatedIndex> {
         let mut builder = self.to_builder();
         let files = builder
-            .remap_with(mapping, self.store.clone(), dest_store)
+            .remap_with(mapping, self.store.clone(), dest_store, fields)
             .await?;
 
         builder.into_created_index(files, self.index_version())
@@ -1296,7 +1593,7 @@ impl ScalarIndex for InvertedIndex {
     async fn search(
         &self,
         query: &dyn AnyQuery,
-        _metrics: &dyn MetricsCollector,
+        metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
         let query = query.as_any().downcast_ref::<TokenQuery>().unwrap();
 
@@ -1309,7 +1606,7 @@ impl ScalarIndex for InvertedIndex {
                 if tokens.is_empty() {
                     return Ok(SearchResult::at_least(RowAddrTreeMap::new()));
                 }
-                let records = self.do_search(tokens).await?;
+                let records = self.do_search(tokens, metrics).await?;
                 let row_ids = records
                     .column(0)
                     .as_any()

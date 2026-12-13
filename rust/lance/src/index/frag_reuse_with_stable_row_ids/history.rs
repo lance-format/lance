@@ -1560,8 +1560,8 @@ pub mod tests {
         };
         assert_eq!(
             read,
-            Some(!separate_sessions),
-            "the rewrite as the late index's commit read it"
+            (!separate_sessions).then_some(true),
+            "catch-up must leave the ordinary transaction cache alone"
         );
 
         if index_first {
@@ -1757,12 +1757,15 @@ pub mod tests {
 
     async fn clone_table(source: &mut Dataset, uri: &str, is_shallow: bool) -> Dataset {
         let version = source.manifest.version;
-        if is_shallow {
-            source.shallow_clone(uri, version, None).await.unwrap();
+        let clone = if is_shallow {
+            source.shallow_clone(uri, version, None).await.unwrap()
         } else {
-            source.deep_clone(uri, version, None).await.unwrap();
-        }
-        Dataset::open(uri).await.unwrap()
+            source.deep_clone(uri, version, None).await.unwrap()
+        };
+        crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap()
     }
 
     /// A clone starts its history from the source's: stable row ids and every
@@ -1783,7 +1786,7 @@ pub mod tests {
         assert!(clone.manifest.uses_stable_row_ids());
         assert!(has_frag_reuse_flag(&clone));
         assert_same_history(&history(&clone).await, &history(&source).await);
-        assert_translations_hold(&before, &clone_uri).await;
+        assert_translations_hold_through(&before, &clone).await;
     }
 
     /// A clone of a recording table whose rows were all deleted keeps stable
@@ -1838,10 +1841,17 @@ pub mod tests {
         .await
         .unwrap();
         assert_eq!(history(&clone).await.len(), recorded.len() + 1);
-        assert_translations_hold(&before, &clone_uri).await;
+        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
+        assert_translations_hold_through(&before, &reopened).await;
 
         cleanup_frag_reuse_index(&mut clone).await.unwrap();
-        let latest = Dataset::open(&clone_uri).await.unwrap();
+        let latest = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
         assert!(history(&latest).await.is_empty());
         assert!(has_frag_reuse_flag(&latest));
 
@@ -1871,7 +1881,11 @@ pub mod tests {
         .await
         .unwrap();
         assert_eq!(history(&clone).await.len(), 1);
-        assert_translations_hold(&before, &clone_uri).await;
+        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
+        assert_translations_hold_through(&before, &reopened).await;
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2474,14 +2488,13 @@ pub mod tests {
         Saved,
     }
 
-    /// A zone map segment built before a recorded compaction is committed from
-    /// a fresh handle after it. A staged segment covers the fragments the
-    /// compaction retired, so its rows are scanned whether a cleanup no index
-    /// holds back trimmed the record or not. A saved segment covers the
-    /// compaction's output and, while the record is kept, answers through the
-    /// index. Lookups always match a scan. A saved segment committed after the
-    /// record is trimmed is left out: validating that publication is deferred
-    /// with #9947.
+    /// A zone map segment built before a v0 compaction is committed from a
+    /// fresh handle after it. A staged segment keeps its source coverage and
+    /// can answer through the index while the reuse record is available. If
+    /// cleanup trimmed the record before publication, its rows are scanned.
+    /// A previously registered segment also answers through the index while
+    /// the record is retained. Lookups always match a scan. Validating a saved
+    /// segment committed after the record is trimmed is deferred with #9947.
     #[rstest]
     #[case::staged(Republished::Staged, false)]
     #[case::staged_after_a_trim(Republished::Staged, true)]
@@ -2495,6 +2508,7 @@ pub mod tests {
         let uri = dir.as_str();
         let mut dataset = zone_mapped_table(uri).await;
         let mut segment = stage_zone_map(&mut dataset, "i", "late").await;
+        let build_version = dataset.version_id();
         let saved = matches!(republished, Republished::Saved);
         if saved {
             dataset
@@ -2527,9 +2541,23 @@ pub mod tests {
             .await
             .unwrap();
         let coverage = coverage_of(&load_all_indices(&latest).await.unwrap(), "late");
-        if saved && !trimmed {
+        if !trimmed {
             assert_eq!(coverage, RoaringBitmap::from_iter([compacted]));
             assert_answers_through(&latest, "late", "i < 150").await;
+            if !saved {
+                let indices = latest
+                    .table_view()
+                    .to_table()
+                    .load_index_metadata()
+                    .await
+                    .unwrap();
+                let stored = indices.iter().find(|index| index.name == "late").unwrap();
+                assert_eq!(stored.dataset_version, build_version);
+                assert_eq!(
+                    stored.fragment_bitmap.as_ref(),
+                    Some(&RoaringBitmap::from_iter([0, 1, 2, 3]))
+                );
+            }
         } else {
             assert!(coverage.is_empty(), "{coverage:?}");
             assert_matches_a_scan(&latest, "i < 150").await;
@@ -2692,6 +2720,13 @@ pub mod tests {
     ) {
         let dir = TempStrDir::default();
         let (clone, _, base_id, elsewhere) = Box::pin(relocatable_history(&dir, relocation)).await;
+        let clone = clone
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                base_store_params: HashMap::from([(elsewhere.clone(), Default::default())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         // Read through the replaced manifest first, so a stale resolution
         // would find the history cached at its old location.
         let recorded = history(&clone).await;
@@ -2747,7 +2782,6 @@ pub mod tests {
         let dir = TempStrDir::default();
         let (clone, before, base_id, elsewhere) =
             Box::pin(relocatable_history(&dir, relocation)).await;
-        let clone_uri = clone.uri().to_string();
         let recorded = history(&clone).await;
         let operation = Operation::UpdateBases {
             new_bases: vec![BasePath::new(
@@ -2760,7 +2794,10 @@ pub mod tests {
 
         let result = commit(&clone, clone.manifest.version, operation, false).await;
         if let Ok(published) = &result {
-            let reopened = Dataset::open(&clone_uri).await.unwrap();
+            let reopened = crate::utils::test::reopen_with_base_bindings(published)
+                .load()
+                .await
+                .unwrap();
             let resolved = reopened
                 .frag_reuse_index()
                 .await
@@ -2784,10 +2821,13 @@ pub mod tests {
             );
         }
         assert_refused(result, "Cannot replace base ID");
-        let latest = Dataset::open(&clone_uri).await.unwrap();
+        let latest = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(latest.manifest.version, clone.manifest.version);
         assert_same_history(&history(&latest).await, &recorded);
-        assert_translations_hold(&before, &clone_uri).await;
+        assert_translations_hold_through(&before, &latest).await;
     }
 
     /// The same saved zone map published by a raw `CreateIndex` that also

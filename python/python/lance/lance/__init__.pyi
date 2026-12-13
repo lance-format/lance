@@ -39,6 +39,7 @@ from .._dataset.refs import Branch, Tag, Version, VersionRef
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
+    DeleteResult,
     ExecuteResult,
     LanceOperation,
     Transaction,
@@ -467,6 +468,14 @@ class LanceBlobFile:
     def set_buffer_size(self, buffer_size: int) -> None: ...
     def _range_submission_count(self) -> int: ...
 
+class TagSnapshot:
+    @property
+    def contents(self) -> Tag: ...
+    def update(
+        self, reference: int | str | Tuple[Optional[str], Optional[int]]
+    ) -> None: ...
+    def close(self) -> None: ...
+
 class _Dataset:
     @property
     def uri(self) -> str: ...
@@ -586,6 +595,7 @@ class _Dataset:
         minhash_query: Optional[Dict[str, str]] = None,
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
+        fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -597,9 +607,11 @@ class _Dataset:
     ) -> pa.RecordBatch: ...
     def take_rows(
         self,
-        row_indices: List[int],
+        row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.RecordBatch: ...
     def take_blobs(
         self,
@@ -653,7 +665,13 @@ class _Dataset:
     ) -> pa.RecordBatchReader: ...
     def alter_columns(self, alterations: List[AlterColumn]): ...
     def merge(self, reader: pa.RecordBatchReader, left_on: str, right_on: str): ...
-    def delete(self, predicate: str | bytes): ...
+    def delete(
+        self,
+        predicate: str | bytes,
+        conflict_retries: int | None = None,
+        retry_timeout: timedelta | None = None,
+        commit_message: str | None = None,
+    ) -> DeleteResult: ...
     def update(
         self,
         updates: Dict[str, str],
@@ -670,6 +688,9 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
+    def _version_as_of(
+        self, matches_timestamp: Callable[[int], bool]
+    ) -> int | None: ...
     def count_versions(self) -> int: ...
     def version_refs(self) -> List[VersionRef]: ...
     def version(self) -> int: ...
@@ -714,6 +735,7 @@ class _Dataset:
     ) -> CleanupExplanation: ...
     def get_version(self, tag: str) -> int: ...
     # Tag operations
+    def observe_tag(self, tag: str) -> TagSnapshot: ...
     def get_tag(self, tag: str) -> Tag: ...
     def tags(self) -> Dict[str, Tag]: ...
     def tags_ordered(self, order: Optional[str]) -> List[Tuple[str, Tag]]: ...
@@ -753,6 +775,7 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
+    def start_tracking_index_minor_versions(self) -> None: ...
     def cleanup_frag_reuse_index(self) -> None: ...
     def create_index(
         self,
@@ -811,7 +834,26 @@ class _Dataset:
         max_retries: Optional[int] = None,
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
+        *,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
+    ) -> _Dataset: ...
+    @staticmethod
+    def commit_transaction(
+        dest: str | _Dataset,
+        transaction: Transaction,
+        commit_lock: Optional[CommitLock] = None,
+        storage_options: Optional[Dict[str, str]] = None,
+        enable_v2_manifest_paths: Optional[bool] = None,
+        detached: Optional[bool] = None,
+        max_retries: Optional[int] = None,
+        enable_stable_row_ids: Optional[bool] = None,
+        namespace_client: Optional[LanceNamespace] = None,
+        table_id: Optional[List[str]] = None,
+        namespace_client_managed_versioning: bool = False,
+        commit_timeout: Optional[timedelta] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        append_idempotency_property: Optional[str] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
@@ -823,6 +865,7 @@ class _Dataset:
         detached: Optional[bool] = None,
         max_retries: Optional[int] = None,
         commit_timeout: Optional[timedelta] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Tuple[_Dataset, Transaction]: ...
     def validate(self): ...
     def migrate_manifest_paths_v2(self): ...
@@ -933,10 +976,14 @@ class _Scanner:
     def explain_plan(self, verbose: bool) -> str: ...
     def analyze_plan(self, count_rows: bool = False) -> str: ...
     def count_rows(self) -> int: ...
+    def without_pagination_and_ordering(self) -> _Scanner: ...
     def take_sorted_positions(
         self, positions: list[int]
     ) -> tuple[list[pa.RecordBatch], int]: ...
     def _with_fragment_id(self) -> tuple[_Scanner, str]: ...
+    def plan_splits(
+        self, max_rows: int | None = None, max_bytes: int | None = None
+    ) -> list[list[tuple[int, int, int]]]: ...
     def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
@@ -1212,12 +1259,15 @@ def bfloat16_array(values: Sequence[float | None]) -> BFloat16Array: ...
 class PyFullTextQuery:
     @staticmethod
     def match_query(
-        column: str,
         query: str,
+        column: str,
         boost: float = 1.0,
         fuzziness: Optional[int] = 0,
         max_expansions: int = 50,
         operator: str = "OR",
+        prefix_length: int = 0,
+        document_granularity: Optional[str] = None,
+        json_path: Optional[str] = None,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def phrase_query(
@@ -1287,9 +1337,15 @@ class ScanStatistics:
     not resident and had to be materialised, typically from storage). See
     the sibling ``index_cache_hits`` for the paired counter and the list of
     instrumented boundaries."""
-    all_counts: Dict[
-        str, int
-    ]  # Additional metrics for debugging purposes. Subject to change.
+    all_counts: Dict[str, int]
+    """Additional counters for debugging. Keys are subject to change.
+
+    ``scalar_index_evaluations`` counts the scalar index searches the scan
+    started, including those served from the index cache, which
+    ``indices_loaded`` does not count. It counts searches, not indices or
+    predicates: ``a = 1 OR a = 2`` searches one index twice, and a predicate
+    that an ``AND`` short-circuit skips counts nothing. A scan that searched
+    no scalar index omits the key."""
     all_times: Dict[str, int]
     """Additional debugging timings in nanoseconds. Keys are subject to change.
 

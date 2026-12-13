@@ -44,8 +44,13 @@ use lance_select::RowAddrMask;
 use roaring::RoaringBitmap;
 
 use super::adaptive_probe::AutoProbePolicy;
-use super::{AnnIndexMetrics, LateSearchBudget, restrict_to_segment, segment_owns_rows};
+use super::{
+    AnnIndexMetrics, LateSearchBudget, restrict_to_segment, retain_rows_with_vectors,
+    segment_owns_rows,
+};
+use crate::dataset::Dataset;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::ivf::search_memory::{SegmentSearchMemory, with_search_memory};
 
 /// One query's probe plan against one index delta.
 pub(super) struct QueryProbePlan {
@@ -85,6 +90,7 @@ impl QueryProbePlan {
 /// A searched index delta: the opened index, the batch query normalized for
 /// it, one probe plan per query (in query order), and its segment ownership.
 pub(super) struct BatchDelta {
+    pub(super) memory: Option<SegmentSearchMemory>,
     pub(super) index: Arc<dyn VectorIndex>,
     pub(super) query: Query,
     pub(super) plans: Vec<QueryProbePlan>,
@@ -260,12 +266,10 @@ pub(super) fn append_candidates(
 /// Run `search_partitions_batch`, check it returned one batch per query, and
 /// drop rows the segment does not own (see [`super::restrict_to_segment`]).
 pub(super) async fn search_batch(
-    index: Arc<dyn VectorIndex>,
+    delta: &BatchDelta,
     query: Query,
     partitions: Vec<Arc<UInt32Array>>,
     q_c_dists: Vec<Arc<Float32Array>>,
-    pre_filter: Arc<dyn PreFilter>,
-    seg_mask: Option<&RowAddrMask>,
     metrics: &AnnIndexMetrics,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let query_count = partitions.len();
@@ -273,15 +277,27 @@ pub(super) async fn search_batch(
         .iter()
         .flat_map(|parts| parts.values().iter().copied())
         .collect();
-    // The batch search loads each distinct partition once for every query that
-    // probes it, so the union is the honest "partitions searched" count.
-    metrics
-        .partitions_searched
-        .add(distinct_partitions.len() as usize);
     let index_metrics: Arc<dyn MetricsCollector> = Arc::new(metrics.index_metrics.clone());
-    let per_query = index
-        .search_partitions_batch(query, partitions, q_c_dists, pre_filter, index_metrics)
-        .await?;
+    let per_query = with_search_memory(
+        delta.memory.clone(),
+        delta.index.clone().search_partitions_batch(
+            query,
+            partitions,
+            q_c_dists,
+            delta.pre_filter.clone(),
+            index_metrics,
+        ),
+    )
+    .await?;
+    // The batch search loads each distinct partition once for every query that
+    // probes it, so the union is the honest "partitions searched" count. When
+    // the prefilter selects nothing, `search_partitions_batch` short-circuits
+    // before loading any partitions.
+    if !delta.pre_filter.selects_nothing() {
+        metrics
+            .partitions_searched
+            .add(distinct_partitions.len() as usize);
+    }
     // A mismatch would silently drop or misattribute results.
     if per_query.len() != query_count {
         return Err(DataFusionError::Internal(format!(
@@ -291,7 +307,7 @@ pub(super) async fn search_batch(
     }
     per_query
         .into_iter()
-        .map(|batch| restrict_to_segment(batch, seg_mask))
+        .map(|batch| restrict_to_segment(batch, delta.seg_mask.as_deref()))
         .collect()
 }
 
@@ -409,6 +425,10 @@ impl LateSearchProgress {
 /// at `+inf` distance when fewer than `k` rows can match). Rounds admit whole
 /// queries under a shared probe cap; deltas share each query's found count, so
 /// a query stops as soon as its budget is met.
+///
+/// `vector_column` names the dataset and column the indexed vectors come from;
+/// the unseen prefilter rows are read from it to drop rows without a vector.
+/// `None` skips that check, for indices with no backing dataset.
 pub(super) async fn late_search(
     deltas: &[BatchDelta],
     dim: usize,
@@ -416,6 +436,7 @@ pub(super) async fn late_search(
     pre_filter: Arc<DatasetPreFilter>,
     candidates: &mut [TopHits],
     metrics: &AnnIndexMetrics,
+    vector_column: Option<(&Dataset, &str)>,
 ) -> DataFusionResult<()> {
     let query_count = candidates.len();
     let needs_late: Vec<bool> = (0..query_count)
@@ -440,10 +461,30 @@ pub(super) async fn late_search(
     // Rows found so far, counted like the single-query `initial_ids` (capped at k).
     let mut found: Vec<usize> = candidates.iter().map(|c| k - c.missing()).collect();
     let mut is_active: Vec<bool> = Vec::with_capacity(query_count);
+    // Allowed rows that have a vector, read once for every query that needs them.
+    let mut allowed_with_vectors: Option<HashSet<u64>> = None;
     for query_index in 0..query_count {
         if !needs_late[query_index] || found[query_index] >= k {
             is_active.push(false);
             continue;
+        }
+        if stop.emits_unseen_rows(found[query_index])
+            && allowed_with_vectors.is_none()
+            && let Some((dataset, column)) = vector_column
+        {
+            // The shortcut below returns at most k allowed rows; read them once.
+            let rows = prefilter_mask
+                .iter_addrs()
+                .into_iter()
+                .flatten()
+                .map(u64::from)
+                .collect();
+            allowed_with_vectors = Some(
+                retain_rows_with_vectors(dataset, column, rows)
+                    .await?
+                    .into_iter()
+                    .collect(),
+            );
         }
         if stop.emits_unseen_rows(found[query_index])
             && let Some(allowed) = prefilter_mask.iter_addrs()
@@ -464,13 +505,16 @@ pub(super) async fn late_search(
             let unseen: Vec<MinHashHit> = allowed
                 .map(u64::from)
                 .filter(|&addr| {
-                    (is_unrestricted
-                        || joining.iter().any(|delta| {
-                            delta
-                                .seg_mask
-                                .as_ref()
-                                .is_some_and(|mask| mask.selected(addr))
-                        }))
+                    allowed_with_vectors
+                        .as_ref()
+                        .is_none_or(|rows| rows.contains(&addr))
+                        && (is_unrestricted
+                            || joining.iter().any(|delta| {
+                                delta
+                                    .seg_mask
+                                    .as_ref()
+                                    .is_some_and(|mask| mask.selected(addr))
+                            }))
                         && seen.insert(addr)
                 })
                 .map(|row_id| MinHashHit {
@@ -516,22 +560,12 @@ pub(super) async fn late_search(
                         q_c_dists.push(Arc::new(plan.q_c_dists.slice(offset, 1)));
                     }
                 }
-                let pre_filter = delta.pre_filter.clone();
-                let seg_mask = delta.seg_mask.as_deref();
                 async move {
                     let key_refs: Vec<&dyn Array> = keys.iter().map(|key| key.as_ref()).collect();
                     let mut round_query = delta.query.clone();
                     round_query.key = arrow_select::concat::concat(&key_refs)?;
-                    let results = search_batch(
-                        delta.index.clone(),
-                        round_query,
-                        partitions,
-                        q_c_dists,
-                        pre_filter,
-                        seg_mask,
-                        metrics,
-                    )
-                    .await?;
+                    let results =
+                        search_batch(delta, round_query, partitions, q_c_dists, metrics).await?;
                     Ok::<_, DataFusionError>((d, results))
                 }
             });
@@ -616,6 +650,7 @@ mod tests {
             .collect();
         (
             BatchDelta {
+                memory: None,
                 index,
                 query,
                 plans,
@@ -780,6 +815,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -812,6 +848,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -853,6 +890,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -935,6 +973,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -966,6 +1005,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -992,6 +1032,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -1028,6 +1069,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -1052,6 +1094,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();

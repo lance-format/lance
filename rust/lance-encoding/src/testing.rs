@@ -20,24 +20,26 @@ use futures::{FutureExt, StreamExt, future::BoxFuture};
 use log::{debug, info, trace};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use lance_arrow::FieldExt;
 use lance_core::{Error, Result, datatypes::Field as LanceField, utils::bit::pad_bytes};
 use lance_datagen::{ArrayGenerator, RowCount, Seed, array, gen_batch};
 
 use crate::compression::PerValueGeneralCompression;
-use crate::compression::try_packed_struct_per_value;
+use crate::compression::{try_packed_struct_per_value, try_planar_packed_struct_per_value};
 use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
     compression::{
         BlockCompressor, CompressionStrategy, field_metadata_params, finalize_miniblock_compressor,
         reject_packed_struct_per_value, try_alp_miniblock, try_bitpacking_block,
-        try_bitpacking_miniblock, try_byte_stream_split_miniblock, try_child_rle_miniblock,
+        try_bitpacking_miniblock, try_byte_stream_split_miniblock,
+        try_byte_stream_split_miniblock_for_type, try_child_rle_miniblock,
         try_fixed_packed_struct_miniblock, try_fixed_u8_rle_block, try_fixed_u8_rle_miniblock,
-        try_general_block, try_pcodec_miniblock, try_raw_block, try_raw_fixed_size_list_miniblock,
-        try_raw_fixed_width_miniblock, try_raw_per_value, try_uncompressed_fixed_width_miniblock,
-        try_variable_rle_block, try_variable_width_miniblock,
-        try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
-        try_wide_bitpacking_block, try_wide_bitpacking_miniblock,
+        try_fsst_over_per_value_compression, try_general_block, try_pcodec_miniblock,
+        try_raw_block, try_raw_fixed_size_list_miniblock, try_raw_fixed_width_miniblock,
+        try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
+        try_variable_width_miniblock, try_variable_width_miniblock_with_generic_offsets,
+        try_variable_width_per_value, try_wide_bitpacking_block, try_wide_bitpacking_miniblock,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
     constants::PCODEC_COMPRESSION,
@@ -148,7 +150,9 @@ impl CompressionStrategy for TestCompressionStrategy {
         }
         let params = self.auxiliary_params(field);
         let compressor = try_uncompressed_fixed_width_miniblock(data, &params)
-            .or_else(|| try_byte_stream_split_miniblock(data, &params))
+            // Indices are unsigned integers whatever the value type, so only an
+            // explicit `bss = on` splits them.
+            .or_else(|| try_byte_stream_split_miniblock_for_type(&DataType::UInt32, data, &params))
             .or_else(|| try_fixed_u8_rle_miniblock(data, &params))
             .or_else(|| try_bitpacking_miniblock(data))
             .or_else(|| try_raw_fixed_width_miniblock(data))
@@ -173,7 +177,11 @@ impl CompressionStrategy for TestCompressionStrategy {
                 compressor
             } else if is_v2_3 && let Some(compressor) = try_alp_miniblock(field, data, &params) {
                 compressor
-            } else if let Some(compressor) = try_byte_stream_split_miniblock(data, &params) {
+            } else if let Some(compressor) = if is_v2_3 {
+                try_byte_stream_split_miniblock_for_type(&field.data_type(), data, &params)
+            } else {
+                try_byte_stream_split_miniblock(data, &params)
+            } {
                 compressor
             } else if let Some(compressor) = match self.encoding {
                 TestEncoding::StructuralSparse => try_child_rle_miniblock(data, &params),
@@ -234,14 +242,20 @@ impl CompressionStrategy for TestCompressionStrategy {
             TestEncoding::Array | TestEncoding::StructuralU16 => {
                 reject_packed_struct_per_value(field, data)?
             }
-            TestEncoding::StructuralU32 | TestEncoding::StructuralSparse => {
+            TestEncoding::StructuralU32 => {
                 try_packed_struct_per_value(Arc::new(self.clone()), field, data)?
+            }
+            TestEncoding::StructuralSparse => {
+                try_planar_packed_struct_per_value(Arc::new(self.clone()), field, data)?
             }
         };
         if let Some(compressor) = packed {
             return Ok(compressor);
         }
         let general_compression = if self.encoding == TestEncoding::StructuralSparse {
+            if let Some(compressor) = try_fsst_over_per_value_compression(field, data, &params)? {
+                return Ok(compressor);
+            }
             PerValueGeneralCompression::Any
         } else {
             PerValueGeneralCompression::ZstdOnly
@@ -492,7 +506,7 @@ fn column_indices_from_schema_helper(
     // In the old style, every field except FSL gets its own column.  In the new style only primitive
     // leaf fields get their own column.
     for field in fields {
-        if is_structural_encoding && field.metadata().contains_key("lance-encoding:packed") {
+        if is_structural_encoding && field.is_packed_struct() {
             column_indices.push(*column_counter);
             *column_counter += 1;
             continue;
@@ -1033,6 +1047,7 @@ fn tag(e: &Compression) -> &'static str {
         Alp(_) => "alp",
         Pcodec(_) => "pcodec",
         IntegerBitpacking(_) => "integer bitpacking",
+        ShiftedBitpacking(_) => "shifted bitpacking",
     }
 }
 

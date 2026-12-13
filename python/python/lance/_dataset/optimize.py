@@ -47,6 +47,7 @@ class DatasetOptimizer:
         excluded_fragment_ids: Optional[list[int]] = None,
         data_storage_version: Optional[str] = None,
         max_data_files_per_fragment: Optional[int] = None,
+        reclaim_dead_columns: bool = False,
         scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
         data_cache_bytes: Optional[int] = None,
     ) -> CompactionMetrics:
@@ -194,13 +195,16 @@ class DatasetOptimizer:
             backfill adds one file per fragment. A repack rewrites only the
             columns that move and keeps rows, fragment ids and indices as they
             are. If not specified, uses the manifest config value, or no limit.
-            The file count is the only repack trigger.
+        reclaim_dead_columns: bool, default False
+            Repack one eligible V2 file per fragment that holds both live and
+            dead columns. Whole-fragment rewrites take precedence. Requires a
+            scope that allows repacks and a mode that allows re-encoding.
         scope: str, optional
             Which tasks to plan: ``"rewrite_fragments"`` only rewrites
             fragments, ``"repack_columns"`` only repacks columns, and
             ``"all"`` (the default) does both. ``"repack_columns"`` requires
-            ``max_data_files_per_fragment``, as an argument or from the table
-            config, and refuses the ``"force_binary_copy"`` mode. A run that
+            ``max_data_files_per_fragment`` or ``reclaim_dead_columns=True``
+            and refuses the ``"force_binary_copy"`` mode. A run that
             does both commits the rewrites and the repacks separately; if the
             repack commit fails, the rewrites stay committed and the dataset is
             left at their version, or at its previous version if another thread
@@ -244,6 +248,7 @@ class DatasetOptimizer:
                 excluded_fragment_ids=excluded_fragment_ids,
                 data_storage_version=data_storage_version,
                 max_data_files_per_fragment=max_data_files_per_fragment,
+                reclaim_dead_columns=reclaim_dead_columns,
                 scope=scope,
                 data_cache_bytes=data_cache_bytes,
             ).items()
@@ -302,6 +307,7 @@ class DatasetOptimizer:
         max_rows_per_segment: Optional[int] = None,
         max_rows_to_consolidate: Optional[int] = None,
         segments_to_consolidate: Optional[Iterable[str | uuid.UUID]] = None,
+        max_rows_to_upgrade: Optional[int] = None,
     ) -> None:
         """Optimizes index performance.
 
@@ -383,6 +389,12 @@ class DatasetOptimizer:
             segments and splitting a selected segment larger than the limit.
             Cannot be combined with `max_rows_to_consolidate`, `retrain`,
             `num_indices_to_merge` or `enable_partition_rebalancing`.
+        max_rows_to_upgrade: optional, int, default None
+            Rebuild segments behind their type's current minor version from
+            their source rows, oldest first, within this budget of physical
+            rows per index; a segment over the remaining budget waits.
+            Only a dataset that tracks minor versions has segments behind (see
+            :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`).
 
         See :py:class:`lance.optimize.OptimizeIndices` to run the same
         optimization as a plan whose tasks execute on several workers. Options
@@ -400,6 +412,7 @@ class DatasetOptimizer:
             max_rows_per_segment=max_rows_per_segment,
             max_rows_to_consolidate=max_rows_to_consolidate,
             segments_to_consolidate=segments_to_consolidate,
+            max_rows_to_upgrade=max_rows_to_upgrade,
         )
 
     def cleanup_frag_reuse_index(self) -> None:

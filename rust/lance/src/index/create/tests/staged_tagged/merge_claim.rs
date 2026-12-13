@@ -1568,3 +1568,227 @@ async fn overlay_before_declined_merge_is_honored(#[case] kind: Kind) {
         label,
     );
 }
+
+/// Gate 2 Mandatory Item #2:
+/// When a tagged FTS merge claim is declined while unindexed fragments remain
+/// and `reference_idx` differs from the last committed segment `D`,
+/// `optimize_indices` reopens `D` through the scoped uncached reference opener.
+/// With a multi-partition last segment `D`, verify it opens at most one
+/// partition of `D` and causes zero session `index_cache` growth.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth() {
+    use std::collections::BTreeSet;
+
+    use crate::dataset::index::LanceIndexStoreExt;
+    use crate::index::scalar::inverted::{
+        finalize_segment_files_if_needed, read_fts_partition_ids,
+    };
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    let state = Box::pin(joined_state(Kind::Fts, true, &[])).await;
+    let mut dataset = state.dataset;
+
+    // Build a multi-partition FTS sibling `D` over destination fragment 10 so
+    // `old_indices = [S, T, D]` and `OptimizeOptions::merge(2)` selects `[T, D]`
+    // (`reference_idx = T != D`), gets `MergeClaim::Declined`, and falls back to
+    // reopening `D` at `append.rs:2499`.
+    let d_params = InvertedIndexParams::default()
+        .with_position(true)
+        .num_workers(1)
+        .memory_limit_mb(1);
+    let mut direct =
+        CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &d_params)
+            .name(format!("{TEXT}_sibling"))
+            .fragments(vec![DESTINATIONS[0]])
+            .execute_uncommitted()
+            .await
+            .expect("fixture: D builds over destination 10");
+    finalize_segment_files_if_needed(&dataset, &direct)
+        .await
+        .expect("fixture: finalize staged FTS segment D");
+
+    // Duplicate D's single partition file set into a second partition ID and
+    // rewrite D's `metadata.lance` so D is genuinely multi-partition on disk.
+    let d_dir = dataset.indices_dir().join(direct.uuid.to_string());
+    let d_store = LanceIndexStore::from_dataset_for_existing(&dataset, &direct)
+        .await
+        .unwrap();
+    let orig_parts = read_fts_partition_ids(&d_store)
+        .await
+        .unwrap()
+        .expect("modern FTS segment D should have metadata.lance");
+    assert_eq!(orig_parts.len(), 1);
+    let p0 = orig_parts[0];
+    let p1 = p0 + 1;
+    for suffix in ["tokens.lance", "invert.lance", "docs.lance"] {
+        d_store
+            .copy_index_file_to(
+                &format!("part_{p0}_{suffix}"),
+                &format!("part_{p1}_{suffix}"),
+                &d_store,
+            )
+            .await
+            .unwrap();
+    }
+    let meta_reader = d_store
+        .open_index_file(lance_index::scalar::inverted::METADATA_FILE)
+        .await
+        .unwrap();
+    let mut meta = meta_reader.schema().metadata.clone();
+    meta.insert(
+        "partitions".to_string(),
+        serde_json::to_string(&vec![p0, p1]).unwrap(),
+    );
+    let meta_batch = if meta_reader.num_rows() > 0 {
+        Some(
+            meta_reader
+                .read_range(0..meta_reader.num_rows(), None)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let meta_schema = Arc::new(arrow_schema::Schema::new(
+        meta_reader
+            .schema()
+            .fields
+            .iter()
+            .map(arrow_schema::Field::from)
+            .collect::<Vec<_>>(),
+    ));
+    drop(meta_reader);
+    dataset
+        .table_state
+        .object_store
+        .delete(&d_dir.join(lance_index::scalar::inverted::METADATA_FILE))
+        .await
+        .unwrap();
+    let mut meta_writer = d_store
+        .new_index_file(lance_index::scalar::inverted::METADATA_FILE, meta_schema)
+        .await
+        .unwrap();
+    if let Some(batch) = meta_batch {
+        meta_writer.write_record_batch(batch).await.unwrap();
+    }
+    meta_writer.finish_with_metadata(meta).await.unwrap();
+    dataset.table_state.metadata_cache.clear().await;
+
+    let d_store_reloaded = LanceIndexStore::from_dataset_for_existing(&dataset, &direct)
+        .await
+        .unwrap();
+    let verified_parts = read_fts_partition_ids(&d_store_reloaded)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        verified_parts,
+        vec![p0, p1],
+        "fixture: D must have 2 physical partitions on disk"
+    );
+
+    direct.name = TEXT.into();
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![direct.clone()],
+                    removed_indices: vec![],
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .expect("fixture: D commits");
+
+    // Reopen fresh session and warm only the FRI listing/remapper metadata via
+    // segment T so any cache growth from opening multi-partition D is isolated.
+    let mut dataset = fresh_session(&state.uri).await;
+    let _ = dataset.load_indices().await.unwrap();
+    let _ = crate::index::scalar::inverted::open_fts_segment_for_reference(
+        &dataset,
+        "text",
+        &state.t,
+        &lance_index::metrics::NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let cache_before_d_ref = dataset.index_cache_entry_count().await;
+    let direct_ref = crate::index::scalar::inverted::open_fts_segment_for_reference(
+        &dataset,
+        "text",
+        &direct,
+        &lance_index::metrics::NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let direct_ref_inv = direct_ref
+        .as_any()
+        .downcast_ref::<lance_index::scalar::inverted::InvertedIndex>()
+        .expect("reference index must be InvertedIndex");
+    assert_eq!(
+        direct_ref_inv.partition_count(),
+        1,
+        "open_fts_segment_for_reference must load at most 1 partition from multi-partition D"
+    );
+    drop(direct_ref);
+    assert_eq!(
+        dataset.index_cache_entry_count().await,
+        cache_before_d_ref,
+        "open_fts_segment_for_reference on multi-partition D must cause zero session.index_cache growth"
+    );
+
+    let _ = dataset.table_state.object_store.io_stats_incremental();
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(2))
+        .await
+        .unwrap();
+
+    let io_stats = dataset.table_state.object_store.io_stats_incremental();
+    for seg_uuid in [state.s.uuid, state.t.uuid, direct.uuid] {
+        assert!(
+            crate::index::scalar::cached_scalar_index_container(&dataset, &seg_uuid)
+                .await
+                .is_none(),
+            "declined FTS merge must not cache scalar index container for segment {seg_uuid}"
+        );
+    }
+
+    let d_uuid = direct.uuid.to_string();
+    let mut opened_d_partitions = BTreeSet::new();
+    for req in &io_stats.requests {
+        let path_str = req.path.as_ref();
+        if let Some(pos) = path_str.find(&d_uuid) {
+            let tail = &path_str[pos + d_uuid.len()..];
+            if let Some(rest) = tail.trim_start_matches('/').strip_prefix("part_")
+                && let Some((part_id, _)) = rest.split_once('_')
+                && let Ok(id) = part_id.parse::<u64>()
+            {
+                opened_d_partitions.insert(id);
+            }
+        }
+    }
+    assert_eq!(
+        opened_d_partitions.len(),
+        1,
+        "declined FTS merge must open at most one partition of multi-partition last segment D, opened: {opened_d_partitions:?}"
+    );
+
+    // Verify S, T, D stayed untouched and the new segment covers the appended fragment.
+    let reopened = fresh_session(&state.uri).await;
+    let n = only_new_segment(&reopened, TEXT, &[state.s.uuid, state.t.uuid, direct.uuid]).await;
+    assert_eq!(
+        raw_bitmaps(&reopened, TEXT).await,
+        expected_bitmaps(&[
+            (state.s.uuid, &[0]),
+            (state.t.uuid, &[1]),
+            (direct.uuid, &[DESTINATIONS[0]]),
+            (n.uuid, &[state.appended]),
+        ]),
+    );
+}

@@ -10,9 +10,9 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
+use lance_derive::async_trait;
 use roaring::RoaringBitmap;
 use serde::Serialize;
 

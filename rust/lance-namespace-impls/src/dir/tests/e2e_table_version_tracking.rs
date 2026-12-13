@@ -9,9 +9,11 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_io::object_store::ObjectStore;
+use lance_namespace::models::ListTableTagsResponse;
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use object_store::path::Path;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -23,6 +25,9 @@ struct TrackingNamespace {
     list_table_versions_count: AtomicUsize,
     /// While set, `create_table_version` fails without reaching `inner`.
     fail_create_table_version: AtomicBool,
+    /// Optional sequence of catalog responses, independent of storage tags.
+    tag_responses: Mutex<Option<VecDeque<Result<ListTableTagsResponse>>>>,
+    tagged_record: Mutex<Option<(DescribeTableVersionRequest, DescribeTableVersionResponse)>>,
 }
 
 impl TrackingNamespace {
@@ -33,6 +38,8 @@ impl TrackingNamespace {
             describe_table_version_count: AtomicUsize::new(0),
             list_table_versions_count: AtomicUsize::new(0),
             fail_create_table_version: AtomicBool::new(false),
+            tag_responses: Mutex::new(None),
+            tagged_record: Mutex::new(None),
         }
     }
 
@@ -149,6 +156,13 @@ impl LanceNamespace for TrackingNamespace {
     ) -> Result<DescribeTableVersionResponse> {
         self.describe_table_version_count
             .fetch_add(1, Ordering::SeqCst);
+        if let Some((target, record)) = self.tagged_record.lock().unwrap().as_ref()
+            && request.id == target.id
+            && request.branch == target.branch
+            && request.version == target.version
+        {
+            return Ok(record.clone());
+        }
         self.inner.describe_table_version(request).await
     }
 
@@ -161,6 +175,16 @@ impl LanceNamespace for TrackingNamespace {
 
     fn namespace_id(&self) -> String {
         self.inner.namespace_id()
+    }
+
+    async fn list_table_tags(
+        &self,
+        request: ListTableTagsRequest,
+    ) -> Result<ListTableTagsResponse> {
+        if let Some(responses) = self.tag_responses.lock().unwrap().as_mut() {
+            return responses.pop_front().expect("unexpected extra tag listing");
+        }
+        self.inner.list_table_tags(request).await
     }
 }
 
@@ -211,10 +235,14 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
+    use futures::TryStreamExt;
     use lance::Dataset;
     use lance::dataset::builder::DatasetBuilder;
-    use lance::dataset::{WriteMode, WriteParams};
+    use lance::dataset::transaction::Operation;
+    use lance::dataset::{DatasetRuntimeConfig, WriteMode, WriteParams};
     use lance_namespace::models::CreateNamespaceRequest;
+    use lance_table::io::commit::RenameCommitHandler;
+    use std::collections::BTreeSet;
 
     let temp_dir = TempStdDir::default();
     let temp_path = temp_dir.to_str().unwrap();
@@ -270,6 +298,77 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
         1,
         "create_table_version should have been called once during initial write_into_namespace"
     );
+
+    // A storage-only handler would publish v2 without registering it in the catalog.
+    let store = dataset.object_store(None).await.unwrap();
+    let root = dataset.branch_location().path;
+    let files = || {
+        store
+            .inner
+            .list(Some(&root))
+            .map_ok(|file| file.location)
+            .try_collect::<BTreeSet<_>>()
+    };
+    let before = files().await.unwrap();
+    let storage: Option<Arc<dyn CommitHandler>> = Some(Arc::new(RenameCommitHandler));
+    let direct = Dataset::commit(
+        Arc::new(dataset.clone()),
+        Operation::Append { fragments: vec![] },
+        Some(1),
+        None,
+        storage.clone(),
+        dataset.session(),
+        true,
+    )
+    .await;
+    let insert = dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch)], arrow_schema.clone()),
+            Some(WriteParams {
+                commit_handler: storage.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let reconfigure = |commit_handler| {
+        dataset.reconfigure(DatasetRuntimeConfig {
+            commit_handler,
+            ..Default::default()
+        })
+    };
+    let managed = |id| -> Option<Arc<dyn CommitHandler>> {
+        Some(Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
+                ns.clone(),
+                id,
+                root.clone(),
+            )),
+        }))
+    };
+    for error in [
+        DatasetBuilder::from_namespace(ns.clone(), table_id.clone())
+            .await
+            .unwrap()
+            .with_commit_handler(Arc::new(RenameCommitHandler))
+            .load()
+            .await
+            .unwrap_err(),
+        direct.unwrap_err(),
+        insert.unwrap_err(),
+        reconfigure(storage).await.unwrap_err(),
+        reconfigure(managed(vec!["other".into()]))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("commit_handler"), "{error}");
+    }
+    assert_eq!(files().await.unwrap(), before);
+    assert_eq!(tracking_ns.create_table_version_calls(), 1);
+    dataset = reconfigure(managed(table_id.clone())).await.unwrap();
 
     // Append data - this should call create_table_version again
     let append_batch = RecordBatch::try_new(
@@ -689,6 +788,132 @@ async fn test_dataset_commit_with_external_manifest_store() {
     assert!(
         version_2_found,
         "Version 2 manifest should exist in versions directory"
+    );
+}
+
+#[tokio::test]
+async fn managed_cleanup_reads_tags_before_cascading() {
+    use arrow::array::record_batch;
+    use lance::dataset::cleanup::CleanupPolicyBuilder;
+    use lance_namespace::models::TagContents;
+
+    let temp = TempStdDir::default();
+    let inner = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .manifest_enabled(true)
+        .table_version_tracking_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    let catalog = Arc::new(TrackingNamespace::new(inner));
+    let id = vec!["t".to_string()];
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut main = Dataset::write_into_namespace(batch(1), catalog.clone(), id.clone(), None)
+        .await
+        .unwrap();
+    main.append(batch(2), None).await.unwrap();
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.append(batch(7), None).await.unwrap();
+    dev.update_config([
+        ("lance.auto_cleanup.interval", "4"),
+        ("lance.auto_cleanup.retain_versions", "1"),
+    ])
+    .await
+    .unwrap();
+    // Make v4 eligible for cascade cleanup without running it during setup.
+    dev.append(
+        batch(8),
+        Some(WriteParams {
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    main.append(batch(3), None).await.unwrap();
+
+    let mut tag = TagContents::new(2, 0);
+    tag.branch = Some("dev".into());
+    let page = ListTableTagsResponse::new(HashMap::from([("pin".into(), tag)]));
+    *catalog.tag_responses.lock().unwrap() = Some(VecDeque::from([
+        Err(lance_core::Error::not_supported("not implemented")),
+        Err(NamespaceError::Internal {
+            message: "tag inventory unavailable".into(),
+        }
+        .into()),
+        Ok(page.clone()),
+        Ok(page),
+    ]));
+    let cleanup = main.cleanup(
+        CleanupPolicyBuilder::default()
+            .clean_referenced_branches(true)
+            .delete_unverified(true)
+            .error_if_tagged_old_versions(false)
+            .build(),
+    );
+    let unsupported = cleanup.execute().await.unwrap_err();
+    assert!(matches!(
+        unsupported,
+        lance_core::Error::NotSupported { .. }
+    ));
+    assert!(unsupported.to_string().contains("list_table_tags"));
+    assert!(unsupported.to_string().contains(r#"["t"]"#));
+    let error = cleanup.execute().await.unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::Namespace { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("tag inventory unavailable"));
+    let versions = |branch| list_versions(&catalog.inner, "t", branch);
+    assert_eq!(versions(Some("dev")).await.unwrap().len(), 4);
+    assert_eq!(versions(None).await.unwrap().len(), 3);
+
+    // The pinned child snapshot is registered outside its versions directory.
+    // Parent cleanup also visits the index directory that holds the manifest.
+    let target = DescribeTableVersionRequest {
+        id: Some(id.clone()),
+        branch: Some("dev".into()),
+        version: Some(2),
+        ..Default::default()
+    };
+    let mut record = catalog
+        .describe_table_version(target.clone())
+        .await
+        .unwrap();
+    let original = Path::parse(&record.version.manifest_path).unwrap();
+    let registered = main
+        .indices_dir()
+        .join("tagged-snapshots")
+        .join(original.filename().unwrap());
+    main.object_store(None)
+        .await
+        .unwrap()
+        .rename(&original, &registered)
+        .await
+        .unwrap();
+    record.version.manifest_path = registered.to_string();
+    *catalog.tagged_record.lock().unwrap() = Some((target, record));
+
+    let preview = cleanup.explain().await.unwrap();
+    assert_eq!(preview.stats, cleanup.execute().await.unwrap());
+    let responses = catalog.tag_responses.lock().unwrap().take().unwrap();
+    assert!(responses.is_empty());
+    let child = versions(Some("dev")).await.unwrap();
+    let parent = versions(None).await.unwrap();
+    assert!(!child.iter().any(|v| v.version == 3));
+    assert!(!parent.iter().any(|v| v.version == 2));
+    let kept = DatasetBuilder::from_namespace(catalog, id)
+        .await
+        .unwrap()
+        .with_branch("dev", Some(2))
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.scan().try_into_batch().await.unwrap(),
+        record_batch!(("id", Int32, [1, 7])).unwrap()
     );
 }
 

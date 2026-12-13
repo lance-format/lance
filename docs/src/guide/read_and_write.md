@@ -546,6 +546,179 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+#### Read a nested field in Python
+
+Pass the dotted path of a struct field in `columns`. The list form uses the
+full path as the output column name. To choose an alias, pass a dictionary
+from output names to SQL expressions. A null struct yields a null field value.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import lance
+import pyarrow as pa
+
+data = pa.table(
+    {
+        "metadata": [
+            {"quality_score": 90, "source": "web"},
+            None,
+            {"quality_score": 70, "source": "file"},
+        ]
+    }
+)
+
+with TemporaryDirectory() as directory:
+    dataset = lance.write_dataset(data, Path(directory) / "items.lance")
+
+    batches = dataset.to_batches(columns=["metadata.quality_score"])
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'metadata.quality_score': [90, None, 70]}
+
+    batches = dataset.to_batches(columns={"quality_score": "metadata.quality_score"})
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'quality_score': [90, None, 70]}
+```
+
+#### Slice array values
+
+SQL projections and filters accept `items[start:stop]` and
+`items[start:stop:stride]`, including slices of nested fields such as
+`metadata.items[1:3]`. Bounds are **1-based and inclusive**; negative bounds
+count from the end (`-1` is the last element). Both bounds are required.
+The stride defaults to `1`; a negative stride traverses in reverse order.
+These expressions use the same semantics as DataFusion's `array_slice`.
+
+```python
+dataset.to_table(columns={"prefix": "items[1:3]"})
+dataset.to_table(columns={"reversed": "items[-1:1:-1]"})
+dataset.to_table(filter="array_length(items[2:4]) >= 2")
+```
+
+Bounds and strides can also be column expressions, for example
+`items[start_pos:end_pos:step]`. NULL inputs or bounds produce NULL; empty
+arrays remain empty. List, large-list and fixed-size-list inputs are supported.
+Slices return list values, so a slice of a fixed-size list is variable-length.
+Out-of-range bounds follow `array_slice` rules, and zero strides are invalid.
+
+### Read fragment slices
+
+To split a large fragment across workers, give each scan a range of physical
+row offsets. Offsets are physical: a deleted row keeps its offset and is
+omitted from the output unless `include_deleted_rows=True`. Use the slices
+with the dataset version they were planned against.
+
+=== "Python"
+
+    ```python
+    from lance import FragmentSlice
+
+    fragment_id = ds.get_fragments()[0].fragment_id
+    table = ds.to_table(
+        filter="label = 2",
+        fragment_slices=[FragmentSlice(fragment_id, row_offset=0, row_count=1000)],
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::FragmentSlice;
+
+    let mut scan = ds.scan();
+    scan.filter("label = 2")?;
+    scan.with_fragment_slices(&[FragmentSlice {
+        fragment_id: 0,
+        row_offset: 0,
+        row_count: 1000,
+    }])
+    .await?;
+    let batch = scan.try_into_batch().await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FragmentSlice;
+
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .filter("label = 2")
+            .fragmentSlices(Collections.singletonList(new FragmentSlice(0, 0, 1000)))
+            .build();
+    ```
+
+Overlapping slices return each row once, and rows follow scan order rather
+than slice order. A fragment scope is intersected with the slices. Vector,
+full-text and MinHash searches are not supported, nor is legacy storage.
+
+### Plan scan splits
+
+To divide a scan among workers, ask the scanner for splits of fragment
+slices. Consecutive fragments share a split while they fit the caps, and a
+larger fragment is cut into ranges. `max_rows` counts physical rows,
+deleted ones included. `max_bytes` caps each split's share, prorated by
+physical rows, of the sizes of the base data files that hold a column the
+scan projects or filters on. Overlay and deletion files are not counted.
+Sizes come from the manifest without file IO, and a file with no known
+size is an error. A split holds at least one row, so its estimate can
+exceed the cap.
+Planning prunes fragments with index metadata but evaluates no filter. Each
+worker must scan its split at the same dataset version, with the same
+filter and columns. Bind values such as `now()` as literals first.
+
+=== "Python"
+
+    ```python
+    scanner = ds.scanner(columns=["image"], filter="label = 2")
+    for split in scanner.plan_splits(max_rows=1_000_000, max_bytes=256 << 20):
+        # On a worker, with the dataset opened at the same version:
+        table = ds.to_table(
+            columns=["image"], filter="label = 2", fragment_slices=split
+        )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::SplitOptions;
+
+    let mut planner = ds.scan();
+    planner.project(&["image"])?.filter("label = 2")?;
+    let options = SplitOptions {
+        max_rows: Some(1_000_000),
+        max_bytes: Some(256 << 20),
+    };
+    let splits = planner.plan_splits(&options).await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.SplitOptions;
+
+    ScanOptions scan =
+        new ScanOptions.Builder()
+            .columns(Collections.singletonList("image"))
+            .filter("label = 2")
+            .build();
+    SplitOptions caps =
+        SplitOptions.builder().maxRows(1_000_000).maxBytes(256L << 20).build();
+    List<List<FragmentSlice>> splits;
+    try (LanceScanner planner = dataset.newScan(scan)) {
+        splits = planner.planSplits(caps);
+    }
+    // On a worker, with the dataset opened at the same version:
+    ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
+    ```
+
+Searches, limits, offsets, pagination, ordering, aggregates, row
+allowlists and blocklists, existing fragment slices and legacy storage are
+not supported. Neither are candidate fragments that share an ID, which
+manifests from Lance 0.16 and earlier can contain. A plan holds at most
+100,000 splits.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
@@ -611,6 +784,11 @@ For example, the following filter string is acceptable:
 ((label IN [10, 20]) AND (note['email'] IS NOT NULL))
     OR NOT note['created']
 ```
+
+A filter is one expression, optionally followed by `;`. Anything after it, such
+as `LIMIT 1`, `ORDER BY a` or a second expression, is rejected with an error. To
+bound the result, use the scan's `limit` and `offset` options, as shown in
+[Reading Lance Dataset](#reading-lance-dataset).
 
 Nested fields can be accessed using the subscripts. Struct fields can be
 subscripted using field names, while list fields can be subscripted using
@@ -711,7 +889,8 @@ array_any_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)
 Lance rewrites it to the `any_element` call above, so the two behave the same.
 `any_match` is an alias, and fields can also be written `d['label']`. The lambda
 has one parameter, and its body may only refer to that parameter's fields.
-Other lambdas, such as in `array_filter`, are not supported in filters.
+`array_filter` also accepts an element predicate, as described below. Other
+lambda functions and lambdas nested inside a predicate body are not supported.
 
 A `listelement` scalar index on the list column answers `any_element` filters
 from the index. Its `keys` name the element fields it indexes, in order:
@@ -740,6 +919,55 @@ and recreate it.
     The `listelement` index is an experimental format feature. Its files may
     change incompatibly; after such a change the index must be rebuilt, but the
     data itself is never rewritten.
+
+### Filtering elements within a list
+
+!!! warning "Experimental API"
+
+    `filter_elements` and the `array_filter` lambda syntax are experimental
+    and may change incompatibly in future releases.
+
+Use `filter_elements` to keep matching elements inside each `list<struct>` row:
+
+```python
+cars = "filter_elements(detections, 'label = ''car'' AND confidence > 0.9')"
+table = dataset.to_table(columns={"cars": cars})
+```
+
+In row filters, the equivalent lambda form needs no nested quoting:
+
+```sql
+array_length(array_filter(detections, d -> d.label = 'car' AND d.confidence > 0.9)) > 0
+```
+
+Only TRUE keeps an element; FALSE and NULL discard it. Element order and
+duplicates are preserved. A NULL list stays NULL; an empty list or a list
+without matches returns an empty list. A NULL struct element reads as NULL in
+every field, so `d.label IS NULL` can retain it. Nested struct fields are
+supported, including fields below NULL structs.
+
+The predicate follows the same field-scope and immutable-function rules as
+`any_element`. List and LargeList retain their type and item metadata.
+FixedSizeList returns a variable-length List because filtering changes row
+lengths. Primitive element types are not supported.
+
+Filtered lists can be composed and used in row filters or updates:
+
+```python
+table = dataset.to_table(filter=f"array_length({cars}) > 0")
+dataset.update({"detections": cars}, where="width >= 1920")
+```
+
+```sql
+filter_elements(filter_elements(detections, 'label = ''car'''), 'confidence > 0.9')
+```
+
+Filtering elements evaluates the list values; it does not use a `listelement`
+index to construct the returned list.
+
+The lambda rewrite described here applies to row filters. Projection expressions
+using DataFusion's native lambda functions retain their existing behavior; use
+`filter_elements` in projections and updates for the semantics described above.
 
 ### Random read
 
@@ -811,11 +1039,26 @@ ordering of the data will be preserved.
 
 === "Python"
 
-    ```python
-    import lance
+    Compact after small fragments accumulate so each rewrite can combine several fragments.
+    The example uses a target of six rows.
 
-    dataset = lance.dataset("./alice_and_bob.lance")
-    dataset.optimize.compact_files(target_rows_per_fragment=1024 * 1024)
+    ```python
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    import lance
+    import pyarrow as pa
+
+    with TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "events.lance"
+        dataset = lance.write_dataset(pa.table({"id": [0, 1]}), path)
+        dataset.insert(pa.table({"id": [2, 3]}))
+        dataset.insert(pa.table({"id": [4, 5]}))
+
+        print(len(dataset.get_fragments()))  # 3
+        dataset.optimize.compact_files(target_rows_per_fragment=6)
+        print(len(dataset.get_fragments()))  # 1
+        print(dataset.to_table(columns=["id"])["id"].to_pylist())  # [0, 1, 2, 3, 4, 5]
     ```
 
 === "Rust"
@@ -871,13 +1114,12 @@ addresses, deletions, data overlays and index coverage stay as they are.
 Repacking is off by default. Set `max_data_files_per_fragment`, as a
 `compact_files` argument or as the table config key
 `lance.compaction.max_data_files_per_fragment`, to repack a fragment that holds
-its columns in more files than this. The file count is the only thing that
-triggers a repack.
+its columns in more files than this.
 
 `scope` limits a run to one kind of work: `"rewrite_fragments"`,
 `"repack_columns"`, or `"all"` (the default). `scope="repack_columns"` is
-refused without `max_data_files_per_fragment` or with the `force_binary_copy`
-compaction mode, since such a run could plan nothing. Repack tasks come after
+available when `max_data_files_per_fragment` is set or `reclaim_dead_columns=True`
+and the compaction mode allows re-encoding. Repack tasks come after
 the rewrite tasks, so `max_source_fragments`, `max_source_rows` and
 `max_source_bytes` reach them only once the rewrites fit; use
 `scope="repack_columns"` to budget repacks on their own.
@@ -893,10 +1135,29 @@ dataset.optimize.compact_files(max_data_files_per_fragment=1, scope="repack_colu
 dataset.stats.column_layout_stats()
 ```
 
-A repack only merges files it can empty. Files holding a blob column, a column
+A file-count repack only merges files it can empty. Files holding a blob column, a column
 only partly present in the fragment, or spilled row lineage stay as they are,
 so a fragment can stay above the limit. Fragments with legacy (V1) data files
 are not repacked.
+
+To reclaim space after dropping or recomputing a column, set
+`reclaim_dead_columns=True`. This repacks up to one eligible primary-storage V2
+file per fragment that contains both dead slots and live columns. All those
+live columns must fit entirely in that source file. Other live files, such as
+one holding a recomputed embedding, keep their paths and column mappings.
+Whole-fragment rewrites take precedence. With both triggers enabled, reclamation
+takes precedence for each fragment eligible for repacking.
+
+```python
+dataset.optimize.compact_files(reclaim_dead_columns=True, scope="repack_columns")
+
+# Keep just the latest version when older versions are no longer needed.
+dataset.cleanup_old_versions(retain_versions=1)
+```
+
+Repacked files remain readable from retained versions until cleanup removes
+their last references. The dead-slot ratio counts slots, so compare actual file
+sizes to measure space reclamation.
 
 ### Cleanup old versions
 
@@ -912,8 +1173,18 @@ can continue reading it without interference from concurrent writers, providing
 snapshot isolation. Old versions also enable time travel queries, letting you
 read snapshots from the retained version history.
 
-`cleanup_old_versions` deletes old version metadata and any data files that are
-no longer referenced by any version, reclaiming the accumulated storage.
+`cleanup_old_versions` deletes old version metadata and data files no longer
+needed by retained versions or descendant branches in the same dataset root,
+reclaiming the accumulated storage.
+
+!!! warning "Shallow-clone sources need explicit retention"
+
+    Cleanup cannot discover shallow clones at separate dataset URIs. Cleaning
+    their source, including through automatic cleanup, can delete shared files
+    and cause not-found errors when reading the clones. Before creating a shallow
+    clone, tag the cloned version on the source and keep that tag while the clone
+    needs its files. See [Shallow clones and cleanup](tags_and_branches.md#shallow-clones-and-cleanup)
+    for the retention workflow and its limits.
 
 !!! warning
 

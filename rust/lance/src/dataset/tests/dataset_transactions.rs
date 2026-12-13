@@ -195,8 +195,8 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
 
-    // Assert there is one active store.
     assert_eq!(registry.active_stores().len(), 1);
+    assert_eq!(registry.stats().active_stores, 1);
 
     // If we create another dataset also in memory, it should re-use the
     // existing store.
@@ -205,10 +205,21 @@ async fn test_session_store_registry() {
         .execute(vec![batch.clone()])
         .await
         .unwrap();
-    assert_eq!(registry.active_stores().len(), 1);
-    assert_eq!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset2.table_state.object_store.as_ref().inner)
+    let stores = registry.active_stores();
+    assert_eq!(stores.len(), 1);
+    assert!(stores[0].table_root().is_none());
+    let requests = stores[0].io_stats_snapshot().requests;
+    for table in [&dataset, &dataset2] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.prefix_matches(&table.table_state.base))
+        );
+    }
+    drop(stores);
+    assert_ne!(
+        dataset.table_state.object_store.table_root(),
+        dataset2.table_state.object_store.table_root()
     );
 
     // If we create another with **different parameters**, it should create a new store.
@@ -225,18 +236,45 @@ async fn test_session_store_registry() {
         .execute(vec![batch.clone()])
         .await
         .unwrap();
-    assert_eq!(registry.active_stores().len(), 2);
-    assert_ne!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset3.table_state.object_store.as_ref().inner)
+    let stores = registry.active_stores();
+    assert_eq!(stores.len(), 2);
+    assert_eq!(registry.stats().active_stores, 2);
+    assert_eq!(dataset3.table_state.object_store.block_size(), 10_000);
+    let separate = stores
+        .iter()
+        .find(|store| store.block_size() == 10_000)
+        .unwrap();
+    let shared = stores
+        .iter()
+        .find(|store| store.block_size() != 10_000)
+        .unwrap();
+    let path = &dataset3.table_state.base;
+    assert!(
+        separate
+            .io_stats_snapshot()
+            .requests
+            .iter()
+            .any(|request| request.path.prefix_matches(path))
     );
+    assert!(
+        !shared
+            .io_stats_snapshot()
+            .requests
+            .iter()
+            .any(|request| request.path.prefix_matches(path))
+    );
+    let separate = Arc::downgrade(separate);
+    let shared = Arc::downgrade(shared);
+    drop(stores);
 
-    // Remove both datasets
     drop(dataset3);
+    assert!(separate.upgrade().is_none());
     assert_eq!(registry.active_stores().len(), 1);
     drop(dataset2);
     drop(dataset);
-    assert_eq!(registry.active_stores().len(), 0);
+    assert!(shared.upgrade().is_none());
+    assert!(registry.active_stores().is_empty());
+    assert_eq!(registry.stats().active_stores, 0);
 }
 
 /// A transaction as a future Lance might write it: the `operation` oneof holds
@@ -615,8 +653,7 @@ async fn test_inline_transaction() {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use std::sync::Arc;
 
-    async fn create_dataset(rows: i32) -> Arc<Dataset> {
-        let dir = TempDir::default();
+    async fn create_dataset(dir: &TempDir, rows: i32) -> Arc<Dataset> {
         let uri = dir.path_str();
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "i",
@@ -657,7 +694,8 @@ async fn test_inline_transaction() {
     let session = Arc::new(Session::default());
 
     // Case 1: Default write_flag=true, delete external transaction file, read should use inline transaction
-    let ds = create_dataset(5).await;
+    let inline_dir = TempDir::default();
+    let ds = create_dataset(&inline_dir, 5).await;
     let read_version = ds.manifest().version;
     let tx = make_tx(read_version);
     let ds2 = CommitBuilder::new(ds.clone())
@@ -693,7 +731,8 @@ async fn test_inline_transaction() {
     assert_eq!(inline_tx, tx);
 
     // Case 3: manifest does not contain inline transaction, read should fall back to external transaction file
-    let ds = create_dataset(2).await;
+    let external_dir = TempDir::default();
+    let ds = create_dataset(&external_dir, 2).await;
     let tx = make_tx(ds.manifest().version);
     let tx_file = crate::io::commit::write_transaction_file(
         ds.table_state.object_store.as_ref(),
@@ -1210,7 +1249,7 @@ async fn test_read_version_transaction_on_branch() {
     // Commit on the branch.
     let branch_ds = Dataset::write(
         gen_rows(),
-        branch_ds.uri(),
+        Arc::new(branch_ds),
         Some(WriteParams {
             mode: WriteMode::Append,
             ..Default::default()
@@ -1248,11 +1287,13 @@ async fn test_read_version_transaction_on_branch() {
     ));
 
     let first = branch_ds.checkout_version(1).await.unwrap();
-    let uncached = DatasetBuilder::from_uri(branch_ds.uri()).with_session(Arc::new(Session::new(
-        0,
-        0,
-        main_ds.session.store_registry(),
-    )));
+    let uncached = DatasetBuilder::from_uri(main_ds.uri())
+        .with_branch("dev", None)
+        .with_session(Arc::new(Session::new(
+            0,
+            0,
+            main_ds.session.store_registry(),
+        )));
     let retained = uncached.clone().load().await.unwrap();
     assert_eq!(
         retained.get_transactions(1).await.unwrap(),
@@ -1359,7 +1400,8 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
 
     // A transferred manifest can predate the registration and location bound at open.
     let serialized = lance_table::format::pb::Manifest::from(cached.manifest()).encode_to_vec();
-    let transferred = DatasetBuilder::from_uri(fresh.uri())
+    let transferred = DatasetBuilder::from_uri(root.uri())
+        .with_branch("dev", Some(2))
         .with_serialized_manifest(&serialized)
         .unwrap()
         .load()
@@ -1881,7 +1923,7 @@ impl GateNextCommitHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for GateNextCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         self.inner.is_version_not_found_definitive()
@@ -2222,6 +2264,62 @@ async fn test_restore_from_does_not_rebase_after_predecessor_validation() {
     let latest = reopen(&dir).await;
     assert_eq!(latest.version().version, 3);
     assert_eq!(latest.count_rows(None).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
+    let (dir, dataset) = restore_fence_dataset().await;
+    let handler = Arc::new(GateNextCommitHandler {
+        inner: Arc::new(ConditionalPutCommitHandler),
+        gate_next: AtomicBool::new(false),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    handler.arm();
+
+    let mut staged = dataset.begin_experimental_transaction().await.unwrap();
+    staged
+        .append(vec![record_batch!(("id", Int32, [3])).unwrap()])
+        .await
+        .unwrap();
+    let staged_rows = staged.scan().unwrap().try_into_batch().await.unwrap();
+    assert_eq!(staged_rows.num_rows(), 3);
+
+    let gated_handler: Arc<dyn CommitHandler> = handler.clone();
+    let commit = tokio::spawn(async move {
+        staged
+            .commit_with()
+            .with_commit_handler(gated_handler)
+            .execute()
+            .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        handler.entered.notified(),
+    )
+    .await
+    .expect("staged commit must reach publication");
+
+    InsertBuilder::new(Arc::new(dataset))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![record_batch!(("id", Int32, [4])).unwrap()])
+        .await
+        .unwrap();
+
+    handler.release.notify_one();
+    let error = commit.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+        "staged commit must not rebase after a scan: {error:?}"
+    );
+
+    let latest = reopen(&dir).await;
+    assert_eq!(latest.version().version, 3);
+    let rows = latest.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_primitive::<Int32Type>().values(), &[1, 2, 4]);
 }
 
 /// Partial RewriteColumns refresh in `build_manifest`: only matched physical
@@ -3034,6 +3132,8 @@ async fn test_create_index_commits_independent_covering_fields(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
 
     let transaction = Transaction::new(
@@ -3108,6 +3208,8 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     dataset
         .apply_commit(
@@ -3288,6 +3390,8 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let uuid = index.uuid;
 
@@ -3443,12 +3547,12 @@ mod composite {
         new_mem_wal_index_meta,
     };
     use lance_table::transaction::action::{
-        Action, AddBase, AddDataFile, AddField, AddFragment, AddIndexSegment, AddOverlays,
-        AdjustIndexCoverage, AlterField, AssertCellsUnchanged, AssertUniqueKeys,
-        CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref, RefreshRowVersionMetadata,
-        RemoveFragment, RemoveIndexSegment, ReserveFragmentIds, ReserveRowIds, ResetTable,
-        RowSelection, SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables,
-        UserStep,
+        Action, AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
+        AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage, AdjustIndexCoverageParts,
+        AlterField, AssertCellsUnchanged, AssertUniqueKeys, CompositeOperation, ConfigUpdate,
+        DropField, FieldRef, Ref, RefreshRowVersionMetadata, RemoveFragment, RemoveIndexSegment,
+        ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection, SelectedRows, SetDeletionFile,
+        TombstoneFieldData, UpdateCompactedSsTables, UserStep,
     };
     use lance_table::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
     use roaring::RoaringBitmap;
@@ -3564,6 +3668,8 @@ mod composite {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         dataset
             .apply_commit(
@@ -3590,7 +3696,7 @@ mod composite {
         // this commit publishes, not of what the actions touch.
         let dataset = commit(
             dataset,
-            vec![Action::ReserveFragmentIds(ReserveFragmentIds { count: 1 })],
+            vec![Action::ReserveFragmentIds(ReserveFragmentIds::new(1))],
         )
         .await;
 
@@ -3616,10 +3722,9 @@ mod composite {
         let error = CommitBuilder::new(Arc::new(dataset))
             .execute(composite_txn(
                 read_version,
-                vec![Action::RemoveFragment(RemoveFragment {
-                    fragment: Ref::Committed(0),
-                    data_change: true,
-                })],
+                vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+                    0,
+                )))],
             ))
             .await
             .unwrap_err();
@@ -3663,19 +3768,15 @@ mod composite {
                 .execute(composite_txn(
                     dataset.version().version,
                     vec![
-                        Action::AddField(AddField {
-                            local: 0,
-                            parent: None,
-                            def: int32_field(&format!("racer_{racer}")),
-                        }),
-                        Action::AddFragment(AddFragment {
+                        Action::AddField(AddField::new(0, int32_field(&format!("racer_{racer}")))),
+                        Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                             id: Ref::Local(0),
                             physical_rows: 5,
                             row_id_meta: None,
                             last_updated_at_version_meta: None,
                             created_at_version_meta: None,
                             data_change: true,
-                        }),
+                        })),
                     ],
                 ))
                 .await
@@ -3689,26 +3790,25 @@ mod composite {
             .execute(composite_txn(
                 read_version,
                 vec![
-                    Action::AddField(AddField {
-                        local: 0,
-                        parent: None,
-                        def: int32_field("mine"),
-                    }),
-                    Action::AddFragment(AddFragment {
+                    Action::AddField(AddField::new(0, int32_field("mine"))),
+                    Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                         id: Ref::Local(0),
                         physical_rows: 5,
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
                         data_change: true,
-                    }),
-                    Action::AddDataFile(AddDataFile {
-                        fragment: Ref::Local(0),
-                        file: without_fields(borrowed_file),
-                        field_ids: vec![FieldRef::Local(0)],
-                        data_change: true,
-                        base: None,
-                    }),
+                    })),
+                    Action::AddDataFile(
+                        AddDataFile::try_new_unchecked(
+                            Ref::Local(0),
+                            without_fields(borrowed_file),
+                            vec![FieldRef::Local(0)],
+                            None,
+                            true,
+                        )
+                        .unwrap(),
+                    ),
                 ],
             ))
             .await
@@ -3754,15 +3854,15 @@ mod composite {
 
         let dataset = commit(
             dataset,
-            vec![Action::AddBase(AddBase {
-                local: 0,
-                base: BasePath::new(
+            vec![Action::AddBase(AddBase::new(
+                0,
+                BasePath::new(
                     0,
                     "s3://elsewhere/data".into(),
                     Some("staging".into()),
                     false,
                 ),
-            })],
+            ))],
         )
         .await;
 
@@ -3782,10 +3882,9 @@ mod composite {
 
         let dataset = commit(
             dataset,
-            vec![Action::RemoveFragment(RemoveFragment {
-                fragment: Ref::Committed(removed),
-                data_change: true,
-            })],
+            vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+                removed,
+            )))],
         )
         .await;
 
@@ -3801,20 +3900,23 @@ mod composite {
 
         let dataset = commit(
             dataset,
-            vec![Action::SetDeletionFile(SetDeletionFile {
-                fragment: Ref::Committed(fragment_id),
-                deletion_file: DeletionFile {
-                    read_version,
-                    id: 1,
-                    file_type: DeletionFileType::Array,
-                    num_deleted_rows: Some(2),
-                    base_id: None,
-                    path: None,
-                    inline: None,
-                },
-                data_change: true,
-                base: None,
-            })],
+            vec![Action::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(
+                    Ref::Committed(fragment_id),
+                    DeletionFile {
+                        read_version,
+                        id: 1,
+                        file_type: DeletionFileType::Array,
+                        num_deleted_rows: Some(2),
+                        base_id: None,
+                        path: None,
+                        inline: None,
+                    },
+                    None,
+                    true,
+                )
+                .unwrap(),
+            )],
         )
         .await;
 
@@ -3833,11 +3935,11 @@ mod composite {
 
         let dataset = commit(
             dataset,
-            vec![Action::AlterField(AlterField {
-                field: FieldRef::Committed(field_id),
-                name: Some("renamed".into()),
-                nullable: Some(true),
-            })],
+            vec![Action::AlterField(
+                AlterField::new(FieldRef::Committed(field_id))
+                    .with_name("renamed")
+                    .with_nullable(true),
+            )],
         )
         .await;
 
@@ -3863,18 +3965,15 @@ mod composite {
 
         let dataset = commit(
             dataset,
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                config: Some(UpdateMap {
+            vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+                UpdateMap {
                     update_entries: vec![UpdateMapEntry {
                         key: "owner".into(),
                         value: Some("analytics".into()),
                     }],
                     replace: false,
-                }),
-                table_metadata: None,
-                schema_metadata: None,
-                field_metadata: Vec::new(),
-            })],
+                },
+            ))],
         )
         .await;
 
@@ -3887,9 +3986,8 @@ mod composite {
     /// `SetDeletionFile` carries an absolute post-image -- the whole deletion
     /// file, computed against the read version -- and apply writes it in
     /// blindly. That is only safe because two sets touching the same fragment's
-    /// deletions collide on `Coordinate::FragmentDeletions`: without the
-    /// conflict, the loser's deletions would be silently dropped rather than
-    /// recomputed. This pins that.
+    /// deletions collide on `Part::Deletions`: without the conflict, the
+    /// loser's deletions would be silently dropped rather than recomputed.
     #[tokio::test]
     async fn test_two_action_sets_setting_the_same_deletion_file_conflict() {
         let dataset = Arc::new(test_dataset(false).await);
@@ -3899,20 +3997,23 @@ mod composite {
         let delete = |id: u64| {
             composite_txn(
                 read_version,
-                vec![Action::SetDeletionFile(SetDeletionFile {
-                    fragment: Ref::Committed(fragment_id),
-                    deletion_file: DeletionFile {
-                        read_version,
-                        id,
-                        file_type: DeletionFileType::Array,
-                        num_deleted_rows: Some(1),
-                        base_id: None,
-                        path: None,
-                        inline: None,
-                    },
-                    data_change: true,
-                    base: None,
-                })],
+                vec![Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        Ref::Committed(fragment_id),
+                        DeletionFile {
+                            read_version,
+                            id,
+                            file_type: DeletionFileType::Array,
+                            num_deleted_rows: Some(1),
+                            base_id: None,
+                            path: None,
+                            inline: None,
+                        },
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                )],
             )
         };
 
@@ -3946,35 +4047,40 @@ mod composite {
         let dataset = commit(
             dataset,
             vec![
-                Action::AddFragment(AddFragment {
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(0),
                     physical_rows: 4,
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Local(0),
-                    file: first_file,
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        first_file,
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
                 // The same commit then replaces the data it just added, naming the
                 // fragment by the token it was minted under.
-                Action::TombstoneFieldData(TombstoneFieldData {
-                    fragment: Ref::Local(0),
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Local(0),
-                    file: second_file,
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Local(0),
+                    vec![FieldRef::Committed(0)],
+                )),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        second_file,
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -4003,23 +4109,21 @@ mod composite {
         let dataset = commit(
             dataset,
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: lance_core::datatypes::Field::try_from(Field::new(
-                        "b",
-                        DataType::Int32,
+                Action::AddField(AddField::new(
+                    0,
+                    lance_core::datatypes::Field::try_from(Field::new("b", DataType::Int32, true))
+                        .unwrap(),
+                )),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(fragment_id),
+                        without_fields(file),
+                        vec![FieldRef::Local(0)],
+                        None,
                         true,
-                    ))
+                    )
                     .unwrap(),
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(fragment_id),
-                    file: without_fields(file),
-                    field_ids: vec![FieldRef::Local(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                ),
             ],
         )
         .await;
@@ -4044,26 +4148,22 @@ mod composite {
         let dataset = commit(
             dataset,
             vec![
-                Action::DropField(DropField {
-                    field: FieldRef::Committed(0),
-                }),
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: lance_core::datatypes::Field::try_from(Field::new(
-                        "a",
-                        DataType::Int64,
+                Action::DropField(DropField::new(FieldRef::Committed(0))),
+                Action::AddField(AddField::new(
+                    0,
+                    lance_core::datatypes::Field::try_from(Field::new("a", DataType::Int64, true))
+                        .unwrap(),
+                )),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(fragment_id),
+                        without_fields(file),
+                        vec![FieldRef::Local(0)],
+                        None,
                         true,
-                    ))
+                    )
                     .unwrap(),
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(fragment_id),
-                    file: without_fields(file),
-                    field_ids: vec![FieldRef::Local(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                ),
             ],
         )
         .await;
@@ -4136,9 +4236,7 @@ mod composite {
 
         let committed = commit(
             dataset,
-            vec![Action::DropField(DropField {
-                field: FieldRef::Committed(0),
-            })],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
         )
         .await;
         // Reopen with a fresh session so the page table is loaded from the
@@ -4185,22 +4283,22 @@ mod composite {
         let dataset = commit(
             dataset,
             vec![
-                Action::AddFragment(AddFragment {
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(0),
                     physical_rows: 4,
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
-                Action::AddFragment(AddFragment {
+                })),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(1),
                     physical_rows: 6,
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
+                })),
             ],
         )
         .await;
@@ -4229,8 +4327,8 @@ mod composite {
         let reserved = commit(
             dataset,
             vec![
-                Action::ReserveFragmentIds(ReserveFragmentIds { count: 1 }),
-                Action::ReserveRowIds(ReserveRowIds { count: 5 }),
+                Action::ReserveFragmentIds(ReserveFragmentIds::new(1)),
+                Action::ReserveRowIds(ReserveRowIds::new(5)),
             ],
         )
         .await;
@@ -4243,7 +4341,7 @@ mod composite {
         let written = commit(
             reserved,
             vec![
-                Action::AddFragment(AddFragment {
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Committed(2),
                     physical_rows: 5,
                     row_id_meta: Some(RowIdMeta::Inline(
@@ -4252,14 +4350,17 @@ mod composite {
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(2),
-                    file: without_fields(file),
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(2),
+                        without_fields(file),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -4276,19 +4377,21 @@ mod composite {
     }
 
     #[tokio::test]
-    async fn test_two_action_sets_on_disjoint_coordinates_both_commit() {
+    async fn test_two_action_sets_on_disjoint_parts_both_commit() {
         let dataset = Arc::new(test_dataset(false).await);
         let read_version = dataset.version().version;
 
         let append = |local| {
-            vec![Action::AddFragment(AddFragment {
-                id: Ref::Local(local),
-                physical_rows: 4,
-                row_id_meta: None,
-                last_updated_at_version_meta: None,
-                created_at_version_meta: None,
-                data_change: true,
-            })]
+            vec![Action::AddFragment(AddFragment::new_unchecked(
+                AddFragmentParts {
+                    id: Ref::Local(local),
+                    physical_rows: 4,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    data_change: true,
+                },
+            ))]
         };
 
         let first = CommitBuilder::new(dataset.clone())
@@ -4335,11 +4438,10 @@ mod composite {
                 read_version,
                 Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                     "step",
-                    vec![Action::TombstoneFieldData(TombstoneFieldData {
-                        fragment: Ref::Committed(fragment_id),
-                        field_ids: vec![FieldRef::Committed(0)],
-                        data_change: true,
-                    })],
+                    vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                        Ref::Committed(fragment_id),
+                        vec![FieldRef::Committed(0)],
+                    ))],
                 )])),
                 None,
             )
@@ -4358,7 +4460,10 @@ mod composite {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("preempted"),
+            error.to_string().contains(
+                "Commit conflict with a concurrent step \"step\" (version 2) in step \"step\": \
+                 the data of field 'a' in fragment 0 changed. Retry the operation."
+            ),
             "unexpected error: {error}"
         );
     }
@@ -4415,27 +4520,32 @@ mod composite {
         let source_id = dataset.schema().field(source).unwrap().id;
 
         let mut actions = vec![
-            Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(fragment_id),
-                field_ids: vec![FieldRef::Committed(target_id)],
-                data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment_id),
-                file: without_fields(file),
-                field_ids: vec![FieldRef::Committed(target_id)],
-                data_change: true,
-                base: None,
-            }),
+            Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(fragment_id),
+                vec![FieldRef::Committed(target_id)],
+            )),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment_id),
+                    without_fields(file),
+                    vec![FieldRef::Committed(target_id)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
         ];
         if declare_read {
-            actions.push(Action::AssertCellsUnchanged(AssertCellsUnchanged {
-                fields: vec![FieldRef::Committed(source_id)],
-                rows: vec![RowSelection {
-                    fragment_id: u32::try_from(fragment_id).unwrap(),
-                    rows: SelectedRows::Full,
-                }],
-            }));
+            actions.push(Action::AssertCellsUnchanged(
+                AssertCellsUnchanged::try_new(
+                    vec![FieldRef::Committed(source_id)],
+                    vec![RowSelection {
+                        fragment_id: u32::try_from(fragment_id).unwrap(),
+                        rows: SelectedRows::Full,
+                    }],
+                )
+                .unwrap(),
+            ));
         }
         actions
     }
@@ -4521,41 +4631,47 @@ mod composite {
 
     fn append_with_both_fields(dataset: &Dataset) -> Vec<Action> {
         vec![
-            Action::AddFragment(AddFragment {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 5,
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
                 data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Local(0),
-                file: existing_data_file(dataset, 0),
-                field_ids: vec![FieldRef::Committed(0), FieldRef::Committed(1)],
-                data_change: true,
-                base: None,
-            }),
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    existing_data_file(dataset, 0),
+                    vec![FieldRef::Committed(0), FieldRef::Committed(1)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
         ]
     }
 
     fn append_with_field_zero(dataset: &Dataset) -> Vec<Action> {
         vec![
-            Action::AddFragment(AddFragment {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 5,
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
                 data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Local(0),
-                file: existing_data_file(dataset, 0),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: true,
-                base: None,
-            }),
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    existing_data_file(dataset, 0),
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
         ]
     }
 
@@ -4574,19 +4690,21 @@ mod composite {
     }
 
     fn add_non_nullable_b_over_existing_data(dataset: &Dataset) -> Vec<Action> {
-        let mut actions = vec![Action::AddField(AddField {
-            local: 0,
-            parent: None,
-            def: LanceField::try_from(Field::new("b", DataType::Int32, false)).unwrap(),
-        })];
+        let mut actions = vec![Action::AddField(AddField::new(
+            0,
+            LanceField::try_from(Field::new("b", DataType::Int32, false)).unwrap(),
+        ))];
         for (index, fragment) in dataset.fragments().iter().enumerate() {
-            actions.push(Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment.id),
-                file: existing_data_file(dataset, index),
-                field_ids: vec![FieldRef::Local(0)],
-                data_change: true,
-                base: None,
-            }));
+            actions.push(Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment.id),
+                    existing_data_file(dataset, index),
+                    vec![FieldRef::Local(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ));
         }
         actions
     }
@@ -4617,21 +4735,17 @@ mod composite {
     async fn nullable_test_dataset() -> Dataset {
         commit(
             test_dataset(false).await,
-            vec![Action::AlterField(AlterField {
-                field: FieldRef::Committed(0),
-                name: None,
-                nullable: Some(true),
-            })],
+            vec![Action::AlterField(
+                AlterField::new(FieldRef::Committed(0)).with_nullable(true),
+            )],
         )
         .await
     }
 
     fn tighten_field_zero() -> Vec<Action> {
-        vec![Action::AlterField(AlterField {
-            field: FieldRef::Committed(0),
-            name: None,
-            nullable: Some(false),
-        })]
+        vec![Action::AlterField(
+            AlterField::new(FieldRef::Committed(0)).with_nullable(false),
+        )]
     }
 
     /// The tightening was valid against the version it read, but nulls written
@@ -4661,25 +4775,20 @@ mod composite {
         let original = test_dataset(false).await;
         let read_version = original.version().version;
         let mut add_and_tighten = vec![
-            Action::AddField(AddField {
-                local: 0,
-                parent: None,
-                def: int32_field("b"),
-            }),
-            Action::AlterField(AlterField {
-                field: FieldRef::Local(0),
-                name: None,
-                nullable: Some(false),
-            }),
+            Action::AddField(AddField::new(0, int32_field("b"))),
+            Action::AlterField(AlterField::new(FieldRef::Local(0)).with_nullable(false)),
         ];
         for (index, fragment) in original.fragments().iter().enumerate() {
-            add_and_tighten.push(Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment.id),
-                file: existing_data_file(&original, index),
-                field_ids: vec![FieldRef::Local(0)],
-                data_change: true,
-                base: None,
-            }));
+            add_and_tighten.push(Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment.id),
+                    existing_data_file(&original, index),
+                    vec![FieldRef::Local(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ));
         }
         let append = append_with_field_zero(&original);
         let (first, stale) = if append_first {
@@ -4703,31 +4812,30 @@ mod composite {
         let nullable = nullable_test_dataset().await;
         let with_b = commit(
             nullable,
-            vec![Action::AddField(AddField {
-                local: 0,
-                parent: None,
-                def: int32_field("b"),
-            })],
+            vec![Action::AddField(AddField::new(0, int32_field("b")))],
         )
         .await;
         let read_version = with_b.version().version;
         let b = with_b.schema().field("b").unwrap().id;
         let append_only_b = vec![
-            Action::AddFragment(AddFragment {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 5,
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
                 data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Local(0),
-                file: existing_data_file(&with_b, 0),
-                field_ids: vec![FieldRef::Committed(b)],
-                data_change: true,
-                base: None,
-            }),
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    existing_data_file(&with_b, 0),
+                    vec![FieldRef::Committed(b)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
         ];
         let (first, stale) = if append_first {
             (append_only_b, tighten_field_zero())
@@ -4755,20 +4863,17 @@ mod composite {
                 .execute(composite_txn(read_version, actions))
         };
 
-        let error = detached(vec![Action::AddField(AddField {
-            local: 0,
-            parent: None,
-            def: int32_field("detached"),
-        })])
+        let error = detached(vec![Action::AddField(AddField::new(
+            0,
+            int32_field("detached"),
+        ))])
         .await
         .unwrap_err();
         assert!(error.to_string().contains("Detached"), "{error}");
 
-        detached(vec![Action::AlterField(AlterField {
-            field: FieldRef::Committed(0),
-            name: Some("renamed".into()),
-            nullable: None,
-        })])
+        detached(vec![Action::AlterField(
+            AlterField::new(FieldRef::Committed(0)).with_name("renamed"),
+        )])
         .await
         .unwrap();
     }
@@ -4826,18 +4931,20 @@ mod composite {
         let updated = commit(
             original,
             vec![
-                Action::TombstoneFieldData(TombstoneFieldData {
-                    fragment: Ref::Committed(fragment_id),
-                    field_ids: fields.clone(),
-                    data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(fragment_id),
-                    file: without_fields(file),
-                    field_ids: fields,
-                    data_change: true,
-                    base: None,
-                }),
+                Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(fragment_id),
+                    fields.clone(),
+                )),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(fragment_id),
+                        without_fields(file),
+                        fields,
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -4858,16 +4965,13 @@ mod composite {
         let dataset = test_dataset(false).await;
         let version = dataset.version().version;
         let set = |key: &str, value: &str| {
-            Action::ConfigUpdate(ConfigUpdate {
-                config: Some(UpdateMap {
-                    update_entries: vec![UpdateMapEntry {
-                        key: key.into(),
-                        value: Some(value.into()),
-                    }],
-                    replace: false,
-                }),
-                ..Default::default()
-            })
+            Action::ConfigUpdate(ConfigUpdate::default().with_config(UpdateMap {
+                update_entries: vec![UpdateMapEntry {
+                    key: key.into(),
+                    value: Some(value.into()),
+                }],
+                replace: false,
+            }))
         };
 
         let error = try_commit(
@@ -4922,16 +5026,13 @@ mod composite {
             0
         );
         let opt_in = |value: &str| {
-            Action::ConfigUpdate(ConfigUpdate {
-                schema_metadata: Some(UpdateMap {
-                    update_entries: vec![UpdateMapEntry {
-                        key: MANAGED_BLOBS_META_KEY.into(),
-                        value: Some(value.into()),
-                    }],
-                    replace: false,
-                }),
-                ..Default::default()
-            })
+            Action::ConfigUpdate(ConfigUpdate::default().with_schema_metadata(UpdateMap {
+                update_entries: vec![UpdateMapEntry {
+                    key: MANAGED_BLOBS_META_KEY.into(),
+                    value: Some(value.into()),
+                }],
+                replace: false,
+            }))
         };
 
         let error = try_commit(dataset.clone(), vec![opt_in("maybe")])
@@ -5003,18 +5104,20 @@ mod composite {
             .unwrap();
         assert_eq!(file.fields.as_ref(), &[0]);
         vec![
-            Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(fragment_id),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment_id),
-                file: without_fields(file),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: true,
-                base: None,
-            }),
+            Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(fragment_id),
+                vec![FieldRef::Committed(0)],
+            )),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment_id),
+                    without_fields(file),
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
         ]
     }
 
@@ -5061,7 +5164,7 @@ mod composite {
     /// An index segment naming `covered`, with no files of its own -- these
     /// tests inspect the manifest's index section rather than opening the index.
     fn index_segment(name: &str, covered: Vec<Ref>) -> AddIndexSegment {
-        AddIndexSegment {
+        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             uuid: Uuid::new_v4(),
             name: name.into(),
             fields: vec![FieldRef::Committed(0)],
@@ -5074,7 +5177,9 @@ mod composite {
             created_at: None,
             dataset_version: None,
             data_change: false,
-        }
+            minor_version: 0,
+        })
+        .unwrap()
     }
 
     async fn index_coverage(dataset: &Dataset, name: &str) -> Vec<u32> {
@@ -5100,21 +5205,24 @@ mod composite {
         let dataset = commit(
             dataset,
             vec![
-                Action::AddFragment(AddFragment {
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(0),
                     physical_rows: 5,
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Local(0),
-                    file,
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        file,
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
                 // The index covers the fragment this same commit minted, which
                 // has no id until the commit lands.
                 Action::AddIndexSegment(index_segment(
@@ -5153,26 +5261,28 @@ mod composite {
             "{error}"
         );
 
-        let mut actions = vec![Action::AddField(AddField {
-            local: 0,
-            parent: None,
-            def: int32_field("b"),
-        })];
+        let mut actions = vec![Action::AddField(AddField::new(0, int32_field("b")))];
         let mut covered = Vec::new();
         for (index, fragment) in dataset.fragments().iter().enumerate() {
-            actions.push(Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment.id),
-                file: existing_data_file(&dataset, index),
-                field_ids: vec![FieldRef::Local(0)],
-                data_change: true,
-                base: None,
-            }));
+            actions.push(Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment.id),
+                    existing_data_file(&dataset, index),
+                    vec![FieldRef::Local(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ));
             covered.push(Ref::Committed(fragment.id));
         }
-        actions.push(Action::AddIndexSegment(AddIndexSegment {
-            fields: vec![FieldRef::Local(0)],
-            ..index_segment("by_b", covered)
-        }));
+        actions.push(Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                fields: vec![FieldRef::Local(0)],
+                ..index_segment("by_b", covered).into_parts()
+            })
+            .unwrap(),
+        ));
         let dataset = commit(dataset, actions).await;
 
         let b = dataset.schema().field("b").expect("field b was added").id;
@@ -5197,19 +5307,17 @@ mod composite {
     async fn test_one_commit_replaces_an_index_segment() {
         let dataset = test_dataset(false).await;
         let old = index_segment("by_a", vec![Ref::Committed(0)]);
-        let old_uuid = old.uuid;
+        let old_uuid = old.parts().uuid;
         let dataset = commit(dataset, vec![Action::AddIndexSegment(old)]).await;
 
         let new = index_segment("by_a", vec![Ref::Committed(0), Ref::Committed(1)]);
-        let new_uuid = new.uuid;
+        let new_uuid = new.parts().uuid;
         let dataset = commit(
             dataset,
             vec![
-                Action::RemoveIndexSegment(RemoveIndexSegment {
-                    uuid: old_uuid,
-                    name: "by_a".into(),
-                    data_change: false,
-                }),
+                Action::RemoveIndexSegment(
+                    RemoveIndexSegment::try_new_unchecked(old_uuid, "by_a", false).unwrap(),
+                ),
                 Action::AddIndexSegment(new),
             ],
         )
@@ -5306,18 +5414,20 @@ mod composite {
     /// rewrite does.
     fn rewrite_field_zero(file: DataFile) -> Vec<Action> {
         vec![
-            Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(0),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(0),
-                file,
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: true,
-                base: None,
-            }),
+            Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(0),
+                vec![FieldRef::Committed(0)],
+            )),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(0),
+                    file,
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
         ]
     }
 
@@ -5374,13 +5484,16 @@ mod composite {
     /// Apply-time pruning only discharges that obligation when the rewrite is
     /// the later commit, as the control above shows. A segment built before the
     /// rewrite but committed after it carries no rebind of its own, so nothing
-    /// prunes it. Its footprint has to catch it instead: the segment requires
-    /// the `FieldData` coordinates the rewrite writes.
+    /// prunes it. Its footprint has to catch it instead: the segment records
+    /// the data it was built from, which the rewrite replaced.
     #[tokio::test]
     async fn test_an_index_segment_staged_before_a_rewrite_conflicts_with_it() {
         let dataset = test_dataset(false).await;
         let stale = Arc::new(dataset.clone());
-        let file = existing_data_file(&dataset, 0);
+        // A real rewrite writes a new file; rebinding the file it read would
+        // look unchanged to the check.
+        let mut file = existing_data_file(&dataset, 0);
+        file.path = format!("rewritten-{}", file.path);
 
         // The rewrite wins the race.
         commit(dataset, rewrite_field_zero(file)).await;
@@ -5412,20 +5525,23 @@ mod composite {
     async fn test_a_commit_extends_an_index_segments_coverage() {
         let dataset = test_dataset(false).await;
         let segment = index_segment("by_a", vec![Ref::Committed(0)]);
-        let uuid = segment.uuid;
+        let uuid = segment.parts().uuid;
         let dataset = commit(dataset, vec![Action::AddIndexSegment(segment)]).await;
         assert_eq!(index_coverage(&dataset, "by_a").await, vec![0]);
 
         let dataset = commit(
             dataset,
-            vec![Action::AdjustIndexCoverage(AdjustIndexCoverage {
-                uuid,
-                name: "by_a".into(),
-                add_fragments: vec![Ref::Committed(1)],
-                remove_fragments: vec![0],
-                fields: vec![FieldRef::Committed(0)],
-                covering_fields: Vec::new(),
-            })],
+            vec![Action::AdjustIndexCoverage(
+                AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+                    uuid,
+                    name: "by_a".into(),
+                    add_fragments: vec![Ref::Committed(1)],
+                    remove_fragments: vec![0],
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: Vec::new(),
+                })
+                .unwrap(),
+            )],
         )
         .await;
 
@@ -5435,26 +5551,30 @@ mod composite {
     /// Commit a segment a builder staged, as the action set a writer would
     /// compose for it.
     fn add_built_segment(metadata: IndexMetadata) -> Action {
-        Action::AddIndexSegment(AddIndexSegment {
-            uuid: metadata.uuid,
-            name: metadata.name,
-            fields: metadata
-                .fields
-                .into_iter()
-                .map(FieldRef::Committed)
-                .collect(),
-            covering_fields: Vec::new(),
-            index_details: metadata.index_details,
-            index_version: metadata.index_version,
-            covered_fragments: metadata
-                .fragment_bitmap
-                .map(|ids| ids.iter().map(|id| Ref::Committed(id as u64)).collect()),
-            files: metadata.files.unwrap_or_default(),
-            base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
-            created_at: metadata.created_at,
-            dataset_version: Some(metadata.dataset_version),
-            data_change: false,
-        })
+        Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid: metadata.uuid,
+                name: metadata.name,
+                fields: metadata
+                    .fields
+                    .into_iter()
+                    .map(FieldRef::Committed)
+                    .collect(),
+                covering_fields: Vec::new(),
+                index_details: metadata.index_details,
+                index_version: metadata.index_version,
+                covered_fragments: metadata
+                    .fragment_bitmap
+                    .map(|ids| ids.iter().map(|id| Ref::Committed(id as u64)).collect()),
+                files: metadata.files.unwrap_or_default(),
+                base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
+                created_at: metadata.created_at,
+                dataset_version: Some(metadata.dataset_version),
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap(),
+        )
     }
 
     /// Two segments under one name keyed on different columns would have the
@@ -5523,18 +5643,20 @@ mod composite {
         let rewritten = commit(
             dataset,
             vec![
-                Action::TombstoneFieldData(TombstoneFieldData {
-                    fragment: Ref::Committed(1),
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(1),
-                    file,
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(1),
+                    vec![FieldRef::Committed(0)],
+                )),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(1),
+                        file,
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -5595,21 +5717,24 @@ mod composite {
         commit(
             dataset,
             vec![
-                Action::AddFragment(AddFragment {
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(0),
                     physical_rows: 5,
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Local(0),
-                    file,
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        file,
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -5651,19 +5776,25 @@ mod composite {
         let stale = Arc::new(dataset.clone());
         commit(
             dataset,
-            vec![Action::AddIndexSegment(AddIndexSegment {
-                index_details: details(1024),
-                ..index_segment("shared", vec![Ref::Committed(0)])
-            })],
+            vec![Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    index_details: details(1024),
+                    ..index_segment("shared", vec![Ref::Committed(0)]).into_parts()
+                })
+                .unwrap(),
+            )],
         )
         .await;
 
         let result = commit_from_stale(
             stale,
-            vec![Action::AddIndexSegment(AddIndexSegment {
-                index_details: details(their_target_partition_size),
-                ..index_segment("shared", vec![Ref::Committed(1)])
-            })],
+            vec![Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    index_details: details(their_target_partition_size),
+                    ..index_segment("shared", vec![Ref::Committed(1)]).into_parts()
+                })
+                .unwrap(),
+            )],
         )
         .await;
 
@@ -5781,17 +5912,16 @@ mod composite {
         let mut field = dataset.schema().field("vector").unwrap().clone();
         field.name = "new_vector".into();
         field.nullable = true;
-        let mut actions = vec![Action::AddField(AddField {
-            local: 0,
-            parent: None,
-            def: field,
-        })];
+        let mut actions = vec![Action::AddField(AddField::new(0, field))];
         for segment in [l2.clone(), incoming.clone()] {
-            let Action::AddIndexSegment(mut addition) = add_built_segment(segment) else {
+            let Action::AddIndexSegment(addition) = add_built_segment(segment) else {
                 unreachable!();
             };
-            addition.fields = vec![FieldRef::Local(0)];
-            actions.push(Action::AddIndexSegment(addition));
+            let mut parts = addition.into_parts();
+            parts.fields = vec![FieldRef::Local(0)];
+            actions.push(Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(parts).unwrap(),
+            ));
         }
         let error = CommitBuilder::new(Arc::new(dataset.clone()))
             .with_experimental_composite_operations(true)
@@ -5843,11 +5973,9 @@ mod composite {
                 vec![
                     add_built_segment(first),
                     add_built_segment(second),
-                    Action::RemoveIndexSegment(RemoveIndexSegment {
-                        uuid: l2.uuid,
-                        name: "shared".into(),
-                        data_change: false,
-                    }),
+                    Action::RemoveIndexSegment(
+                        RemoveIndexSegment::try_new_unchecked(l2.uuid, "shared", false).unwrap(),
+                    ),
                 ],
             ))
             .await
@@ -5885,31 +6013,33 @@ mod composite {
         let dataset = commit(
             dataset,
             vec![
-                Action::AddFragment(AddFragment {
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(0),
                     physical_rows: 5,
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Local(0),
-                    file,
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
-                Action::AddOverlays(AddOverlays {
-                    fragment: Ref::Committed(overlaid),
-                    overlays: vec![DataOverlayFile {
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        file,
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::AddOverlays(AddOverlays::new_unchecked(
+                    Ref::Committed(overlaid),
+                    vec![DataOverlayFile {
                         data_file: overlay_file,
                         coverage: OverlayCoverage::dense([0u32, 2].into_iter().collect()),
                         // Left for the commit to stamp.
                         committed_version: 0,
                     }],
-                    data_change: true,
-                }),
+                )),
             ],
         )
         .await;
@@ -5936,24 +6066,27 @@ mod composite {
             vec![
                 // Rewriting a column in place leaves the rows where they are, so
                 // nothing else in the commit says when they last changed.
-                Action::TombstoneFieldData(TombstoneFieldData {
-                    fragment: Ref::Committed(rewritten),
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(rewritten),
-                    file,
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
-                Action::RefreshRowVersionMetadata(RefreshRowVersionMetadata {
-                    rows: vec![RowSelection {
+                Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(rewritten),
+                    vec![FieldRef::Committed(0)],
+                )),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(rewritten),
+                        file,
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::RefreshRowVersionMetadata(
+                    RefreshRowVersionMetadata::try_new(vec![RowSelection {
                         fragment_id: u32::try_from(rewritten).unwrap(),
                         rows: SelectedRows::Full,
-                    }],
-                }),
+                    }])
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -6000,9 +6133,10 @@ mod composite {
 
         let dataset = commit(
             dataset,
-            vec![Action::UpdateCompactedSsTables(UpdateCompactedSsTables {
-                compacted_sstables: vec![CompactedSsTable::new(shard, 3)],
-            })],
+            vec![Action::UpdateCompactedSsTables(
+                UpdateCompactedSsTables::try_new_unchecked(vec![CompactedSsTable::new(shard, 3)])
+                    .unwrap(),
+            )],
         )
         .await;
 
@@ -6025,30 +6159,36 @@ mod composite {
     /// when `key_hashes` is given.
     fn keyed_append(dataset: &Dataset, key_hashes: Option<&[u64]>) -> Vec<Action> {
         let mut actions = vec![
-            Action::AddFragment(AddFragment {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 5,
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
                 data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Local(0),
-                file: existing_data_file(dataset, 0),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: true,
-                base: None,
-            }),
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    existing_data_file(dataset, 0),
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
         ];
         if let Some(key_hashes) = key_hashes {
-            actions.push(Action::AssertUniqueKeys(AssertUniqueKeys {
-                key_fields: vec![FieldRef::Committed(0)],
-                filter: KeyExistenceFilter {
-                    field_ids: Vec::new(),
-                    filter: FilterType::ExactSet(key_hashes.iter().copied().collect()),
-                },
-            }));
+            actions.push(Action::AssertUniqueKeys(
+                AssertUniqueKeys::try_new_unchecked(
+                    vec![FieldRef::Committed(0)],
+                    KeyExistenceFilter {
+                        field_ids: Vec::new(),
+                        filter: FilterType::ExactSet(key_hashes.iter().copied().collect()),
+                    },
+                )
+                .unwrap(),
+            ));
         }
         actions
     }
@@ -6069,7 +6209,9 @@ mod composite {
     #[rstest::rstest]
     #[case::overlapping_keys(Some(&[2, 3][..]), true)]
     #[case::disjoint_keys(Some(&[3, 4][..]), false)]
-    #[case::unqualified_append(None, true)]
+    // A key assertion is a precondition only on the set that carries it, so
+    // an append asserting nothing lands over a committed keyed append.
+    #[case::unqualified_append(None, false)]
     #[tokio::test]
     async fn test_a_concurrent_insert_is_checked_against_a_key_assertion(
         #[case] stale_key_hashes: Option<&'static [u64]>,
@@ -6093,15 +6235,14 @@ mod composite {
     }
 
     fn overlay_action(dataset: &Dataset, fragment: u64) -> Action {
-        Action::AddOverlays(AddOverlays {
-            fragment: Ref::Committed(fragment),
-            overlays: vec![DataOverlayFile {
+        Action::AddOverlays(AddOverlays::new_unchecked(
+            Ref::Committed(fragment),
+            vec![DataOverlayFile {
                 data_file: existing_overlay_file(dataset, 1),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter(0..5)),
                 committed_version: 0,
             }],
-            data_change: true,
-        })
+        ))
     }
 
     /// Incremental consumers find changed rows through the last-updated
@@ -6149,35 +6290,41 @@ mod composite {
     async fn test_an_overlay_and_a_row_moving_update_conflict_in_either_order() {
         let moving_update = |dataset: &Dataset, fragment: u64, read_version: u64| {
             vec![
-                Action::SetDeletionFile(SetDeletionFile {
-                    fragment: Ref::Committed(fragment),
-                    deletion_file: DeletionFile {
-                        read_version,
-                        id: 1,
-                        file_type: DeletionFileType::Array,
-                        num_deleted_rows: Some(1),
-                        base_id: None,
-                        path: None,
-                        inline: None,
-                    },
-                    data_change: true,
-                    base: None,
-                }),
-                Action::AddFragment(AddFragment {
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        Ref::Committed(fragment),
+                        DeletionFile {
+                            read_version,
+                            id: 1,
+                            file_type: DeletionFileType::Array,
+                            num_deleted_rows: Some(1),
+                            base_id: None,
+                            path: None,
+                            inline: None,
+                        },
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(0),
                     physical_rows: 1,
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
                     data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Local(0),
-                    file: existing_data_file(dataset, 0),
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        existing_data_file(dataset, 0),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ]
         };
 
@@ -6218,18 +6365,21 @@ mod composite {
         let read_version = original.version().version;
         let overlay = vec![overlay_action(&original, fragment)];
         let reencode = vec![
-            Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(fragment),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: false,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment),
-                file: existing_data_file(&original, 0),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: false,
-                base: None,
-            }),
+            Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
+                Ref::Committed(fragment),
+                vec![FieldRef::Committed(0)],
+                false,
+            )),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment),
+                    existing_data_file(&original, 0),
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    false,
+                )
+                .unwrap(),
+            ),
         ];
         let (first, second) = if overlay_first {
             (overlay, reencode)
@@ -6279,38 +6429,42 @@ mod composite {
         let read_version = dataset.version().version;
         // The base file is declared for `b` alone, so the conflict with dropping
         // `a` comes from the overlay, whose file carries `a`.
+        let b_only = DataFile {
+            column_indices: vec![1].into(),
+            ..existing_data_file(&dataset, 0)
+        };
         let stale_append = vec![
-            Action::AddFragment(AddFragment {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 5,
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
                 data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Local(0),
-                file: existing_data_file(&dataset, 0),
-                field_ids: vec![FieldRef::Committed(1)],
-                data_change: true,
-                base: None,
-            }),
-            Action::AddOverlays(AddOverlays {
-                fragment: Ref::Local(0),
-                overlays: vec![DataOverlayFile {
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    b_only,
+                    vec![FieldRef::Committed(1)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
+            Action::AddOverlays(AddOverlays::new_unchecked(
+                Ref::Local(0),
+                vec![DataOverlayFile {
                     data_file: existing_overlay_file(&dataset, 1),
                     coverage: OverlayCoverage::dense(RoaringBitmap::from_iter(0..5)),
                     committed_version: 0,
                 }],
-                data_change: true,
-            }),
+            )),
         ];
 
         let dropped = commit(
             dataset.clone(),
-            vec![Action::DropField(DropField {
-                field: FieldRef::Committed(0),
-            })],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
         )
         .await;
 
@@ -6392,33 +6546,37 @@ mod composite {
             let mut actions: Vec<Action> = sources
                 .iter()
                 .map(|source| {
-                    Action::RemoveFragment(RemoveFragment {
-                        fragment: Ref::Committed(*source),
-                        data_change: false,
-                    })
+                    Action::RemoveFragment(RemoveFragment::new_unchecked(
+                        Ref::Committed(*source),
+                        false,
+                    ))
                 })
                 .collect();
-            actions.push(Action::AddFragment(AddFragment {
-                id: Ref::Local(0),
-                physical_rows: written.physical_rows.unwrap() as u64,
-                row_id_meta: None,
-                last_updated_at_version_meta: None,
-                created_at_version_meta: None,
-                data_change: false,
-            }));
-            for file in &written.files {
-                actions.push(Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Local(0),
-                    field_ids: file
-                        .fields
-                        .iter()
-                        .copied()
-                        .map(FieldRef::Committed)
-                        .collect(),
-                    file: without_fields(file.clone()),
+            actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: written.physical_rows.unwrap() as u64,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
                     data_change: false,
-                    base: None,
-                }));
+                },
+            )));
+            for file in &written.files {
+                actions.push(Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        without_fields(file.clone()),
+                        file.fields
+                            .iter()
+                            .copied()
+                            .map(FieldRef::Committed)
+                            .collect(),
+                        None,
+                        false,
+                    )
+                    .unwrap(),
+                ));
             }
             if record_transition {
                 let mut survivors = RoaringTreemap::new();
@@ -6431,13 +6589,14 @@ mod composite {
                 let mut changed_row_addrs = Vec::new();
                 survivors.serialize_into(&mut changed_row_addrs).unwrap();
                 actions.push(Action::AppendFragReuseTransition(
-                    AppendFragReuseTransition {
-                        sources: sources.iter().copied().map(Ref::Committed).collect(),
-                        destinations: vec![Ref::Local(0)],
-                        mapping: FragReuseMapping::OrderedCompaction(pb_fri::OrderedCompaction {
+                    AppendFragReuseTransition::try_new_unchecked(
+                        sources.iter().copied().map(Ref::Committed).collect(),
+                        vec![Ref::Local(0)],
+                        FragReuseMapping::OrderedCompaction(pb_fri::OrderedCompaction {
                             changed_row_addrs,
                         }),
-                    },
+                    )
+                    .unwrap(),
                 ));
             }
             actions
@@ -6509,6 +6668,26 @@ mod composite {
             scan.try_into_batch().await.unwrap().num_rows()
         }
 
+        /// A concurrent compaction tags the fragment reuse history, where
+        /// overlays are unsupported, so a retry would fail the same way.
+        #[tokio::test]
+        async fn test_an_overlay_unsupported_after_a_concurrent_compaction_is_not_retryable() {
+            let dataset = four_fragments().await;
+            let stale = Arc::new(dataset.clone());
+            let overlay = vec![overlay_action(&dataset, 3)];
+            let compact = compaction(&dataset, &[0, 1], true).await;
+            let dataset = commit(dataset, compact).await;
+            drop(dataset);
+
+            let error = commit_from_stale(stale, overlay).await.unwrap_err();
+
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("tagged fragment reuse history"),
+                "{error}"
+            );
+        }
+
         /// Removal isn't staleness: an index build and a compaction of the
         /// fragments it covers both commit, in either order, with or without
         /// a transition. With one the segment translates onto the
@@ -6575,10 +6754,9 @@ mod composite {
             let segment = build_segment(&dataset, vec![0, 1]).await;
             let deleted = commit(
                 dataset,
-                vec![Action::RemoveFragment(RemoveFragment {
-                    fragment: Ref::Committed(0),
-                    data_change: true,
-                })],
+                vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+                    0,
+                )))],
             )
             .await;
             drop(deleted);
@@ -6598,18 +6776,17 @@ mod composite {
             let dataset = four_fragments().await;
             let read_version = dataset.version().version;
             let new_column = vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: int32_field("b"),
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(0),
-                    file: existing_data_file(&dataset, 0),
-                    field_ids: vec![FieldRef::Local(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                Action::AddField(AddField::new(0, int32_field("b"))),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(0),
+                        existing_data_file(&dataset, 0),
+                        vec![FieldRef::Local(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ];
             let compacted = commit(dataset, compaction_without_files(&[0])).await;
 
@@ -6622,10 +6799,10 @@ mod composite {
             sources
                 .iter()
                 .map(|source| {
-                    Action::RemoveFragment(RemoveFragment {
-                        fragment: Ref::Committed(*source),
-                        data_change: false,
-                    })
+                    Action::RemoveFragment(RemoveFragment::new_unchecked(
+                        Ref::Committed(*source),
+                        false,
+                    ))
                 })
                 .collect()
         }

@@ -73,9 +73,7 @@ use crate::dataset::mem_wal::index::FtsMemQuery;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::memtable::scanner::{MemTableScanner, local_fts_query};
-use crate::dataset::scanner::fts::{
-    apply_dataset_planner_auto_fuzziness_compatibility_gate, zero_candidate_plan,
-};
+use crate::dataset::scanner::fts::zero_candidate_plan;
 use crate::index::scalar::inverted::{
     indexed_fts_document_granularities, indexed_fts_index_params, resolve_fts_field,
 };
@@ -973,9 +971,6 @@ impl LsmFtsSearchPlanner {
             resolve_fts_field(&schema, column, document_granularity)?;
         }
         set_query_document_granularity(&mut query.query, document_granularity);
-        // The dataset scanner runs AUTO as exact on the base and SSTable arms;
-        // do the same for the memtable arm.
-        apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut query.query);
         if sources.iter().any(|source| {
             columns
                 .iter()
@@ -3032,8 +3027,9 @@ mod tests {
     /// Fuzzy AND treats an indexed base row and an identical active row alike.
     #[rstest::rstest]
     #[case::fuzzy_and_matches_both_tiers("alphb beta", Some(1), 50, vec![1, 2])]
-    #[case::auto_fuzziness_runs_exact("alphb beta", None, 50, vec![])]
-    #[case::explicit_fuzzy_keeps_stop_words("alpha the", Some(1), 50, vec![])]
+    #[case::auto_fuzziness_matches_both_tiers("alphb beta", None, 50, vec![1, 2])]
+    #[case::exact_and_excludes_typo("alphb beta", Some(0), 50, vec![])]
+    #[case::fuzzy_drops_stop_words("ALPHA the", Some(1), 50, vec![1, 2])]
     #[case::expansion_budget_spans_the_leaf("alpha beta", Some(1), 1, vec![])]
     #[tokio::test]
     async fn fuzzy_and_matches_identically_on_base_and_active(

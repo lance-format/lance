@@ -18,8 +18,9 @@
 //! search) defines it. It is evaluated as
 //! `(‖x̂a − x̂b‖² − (‖x̂a‖ − ‖x̂b‖)²) / (2‖x̂a‖‖x̂b‖)` from norms staged once per
 //! row, so identical codes score exactly zero. A zero-norm reconstruction has
-//! no cosine distance (NaN). Unrefined ANN search over quantized cosine indices
-//! reports `‖q̂ − x̂‖²` of normalized vectors instead, about twice this value.
+//! no cosine distance (NaN). The underlying PQ, SQ, and RQ ANN scorers use
+//! squared L2 for cosine. A dense scanner can convert those scores to public
+//! cosine units without renormalizing the reconstructed index vectors.
 //!
 //! Each distance depends only on its two rows, with the lower storage position
 //! as the anchor, so results are bit-identical for every batch, block, spill and

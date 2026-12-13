@@ -94,11 +94,11 @@ impl FileFragment {
                 data_file.path
             ))
         })?;
-        let path = self
+        let (object_store, path) = self
             .table
-            .data_file_dir(data_file)?
-            .join(data_file.path.as_str());
-        let object_store = self.table.object_store(data_file.base_id).await?;
+            .view()
+            .resolve_data_file_location(data_file)
+            .await?;
         let field_id_offset = Self::get_field_id_offset(data_file);
         let reader = V1FileReader::try_new_with_fragment_id(
             &object_store,

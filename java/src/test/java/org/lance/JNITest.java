@@ -28,8 +28,10 @@ import org.lance.ipc.Query;
 import org.lance.ipc.ScanOptions;
 import org.lance.test.JniTestHelper;
 
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
@@ -38,10 +40,186 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class JNITest {
+  @BeforeAll
+  public static void loadNativeLibrary() {
+    JniLoader.ensureLoaded();
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "usize, 0", "usize, 2147483647",
+    "u32, 0", "u32, 2147483647",
+    "u8, 0", "u8, 127"
+  })
+  public void testUnsignedIntegerFromMethod(String targetType, int value) {
+    String getter = targetType.equals("u8") ? "byteValue" : "intValue";
+    assertEquals(
+        Long.valueOf(value), JniTestHelper.getIntegerFromMethod(value, getter, targetType));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "usize, -1", "usize, -2147483648",
+    "u32, -1", "u32, -2147483648",
+    "u8, -1", "u8, -128"
+  })
+  public void testUnsignedIntegerFromMethodRejectsNegativeValues(String targetType, int value) {
+    String getter = targetType.equals("u8") ? "byteValue" : "intValue";
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JniTestHelper.getIntegerFromMethod(value, getter, targetType));
+    assertTrue(error.getMessage().contains(getter + " returned " + value), error.getMessage());
+    assertTrue(error.getMessage().contains("as " + targetType), error.getMessage());
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {0L, Long.MAX_VALUE})
+  public void testU64FromMethod(long value) {
+    assertEquals(
+        Long.valueOf(value), JniTestHelper.getIntegerFromMethod(value, "longValue", "u64"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {-1L, Long.MIN_VALUE})
+  public void testU64FromMethodRejectsNegativeValues(long value) {
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JniTestHelper.getIntegerFromMethod(value, "longValue", "u64"));
+    assertTrue(error.getMessage().contains("longValue returned " + value), error.getMessage());
+    assertTrue(error.getMessage().contains("as u64"), error.getMessage());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"-2147483648, 2147483648", "-1, 4294967295", "0, 0", "2147483647, 2147483647"})
+  public void testU32BitsFromMethod(int value, long expected) {
+    assertEquals(
+        Long.valueOf(expected), JniTestHelper.getIntegerFromMethod(value, "intValue", "u32_bits"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {Long.MIN_VALUE, -1L, 0L, Long.MAX_VALUE})
+  public void testU64BitsFromMethod(long value) {
+    assertEquals(
+        Long.valueOf(value), JniTestHelper.getIntegerFromMethod(value, "longValue", "u64_bits"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {Long.MIN_VALUE, -1L, 0L, Long.MAX_VALUE})
+  public void testU64BitsOpt(long value) {
+    assertEquals(
+        Long.valueOf(value),
+        JniTestHelper.getIntegerFromMethod(
+            new OptionalValue(Optional.of(value)), "getValue", "u64_bits_opt"));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "optional_usize, 0",
+    "optional_usize, 2147483647",
+    "optional_u32, 0",
+    "optional_u32, 2147483647",
+    "optional_u8, 0",
+    "optional_u8, 255",
+    "optional_i32, -2147483648",
+    "optional_i32, -1",
+    "optional_i32, 2147483647"
+  })
+  public void testOptionalIntegerFromMethod(String targetType, int value) {
+    OptionalValue object = new OptionalValue(Optional.of(value));
+    assertEquals(
+        Long.valueOf(value), JniTestHelper.getIntegerFromMethod(object, "getValue", targetType));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "optional_usize, -1", "optional_usize, -2147483648",
+    "optional_u32, -1", "optional_u32, -2147483648",
+    "optional_u8, -1", "optional_u8, 256"
+  })
+  public void testOptionalIntegerFromMethodRejectsOutOfRangeValues(String targetType, int value) {
+    OptionalValue object = new OptionalValue(Optional.of(value));
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JniTestHelper.getIntegerFromMethod(object, "getValue", targetType));
+    assertTrue(error.getMessage().contains("getValue returned " + value), error.getMessage());
+    assertTrue(
+        error.getMessage().contains("as " + targetType.substring("optional_".length())),
+        error.getMessage());
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "optional_u64, 0",
+    "optional_u64, 9223372036854775807",
+    "u64_opt, 0",
+    "u64_opt, 9223372036854775807",
+    "optional_i64, -9223372036854775808",
+    "optional_i64, -1",
+    "optional_i64, 9223372036854775807"
+  })
+  public void testOptionalLongFromMethod(String targetType, long value) {
+    OptionalValue object = new OptionalValue(Optional.of(value));
+    assertEquals(
+        Long.valueOf(value), JniTestHelper.getIntegerFromMethod(object, "getValue", targetType));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "optional_u64, -1, getValue",
+    "optional_u64, -9223372036854775808, getValue",
+    "u64_opt, -1, longValue",
+    "u64_opt, -9223372036854775808, longValue"
+  })
+  public void testOptionalU64RejectsNegativeValues(
+      String targetType, long value, String errorGetter) {
+    OptionalValue object = new OptionalValue(Optional.of(value));
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JniTestHelper.getIntegerFromMethod(object, "getValue", targetType));
+    assertTrue(error.getMessage().contains(errorGetter + " returned " + value), error.getMessage());
+    assertTrue(error.getMessage().contains("as u64"), error.getMessage());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "optional_usize",
+        "optional_u8",
+        "optional_u32",
+        "optional_u64",
+        "u64_opt",
+        "u64_bits_opt",
+        "optional_i32",
+        "optional_i64"
+      })
+  public void testOptionalIntegerFromMethodAbsentValues(String targetType) {
+    assertNull(
+        JniTestHelper.getIntegerFromMethod(
+            new OptionalValue(Optional.empty()), "getValue", targetType));
+    assertNull(JniTestHelper.getIntegerFromMethod(new OptionalValue(null), "getValue", targetType));
+  }
+
+  public static class OptionalValue {
+    private final Optional<? extends Number> value;
+
+    public OptionalValue(Optional<? extends Number> value) {
+      this.value = value;
+    }
+
+    public Optional<? extends Number> getValue() {
+      return value;
+    }
+  }
+
   @Test
   public void testInts() {
     JniTestHelper.parseInts(Arrays.asList(1, 2, 3));

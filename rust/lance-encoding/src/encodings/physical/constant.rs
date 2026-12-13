@@ -8,11 +8,16 @@ use crate::{
     compression::{
         BlockCompressor, BlockDecompressor, FixedPerValueDecompressor, require_no_block_payload,
     },
-    data::{AllNullDataBlock, ConstantDataBlock, DataBlock, FixedWidthDataBlock},
+    data::{
+        AllNullDataBlock, BlockInfo, ConstantDataBlock, DataBlock, FixedWidthDataBlock,
+        VariableWidthBlock,
+    },
     encodings::physical::{checked_fixed_values, try_vec_with_capacity},
     format::{EncodingUtils, metadata::CompressiveEncoding},
 };
 
+use arrow_schema::DataType;
+use lance_arrow::DataTypeExt;
 use lance_core::{Error, Result};
 
 /// Metadata-only compressor for a repeated unsigned `u32` or `u64` value.
@@ -202,6 +207,283 @@ impl FixedPerValueDecompressor for ConstantDecompressor {
             .as_ref()
             .map(|s| s.len() as u64 * 8)
             .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TypedConstantKind {
+    Boolean(bool),
+    FixedWidth {
+        bits_per_value: u64,
+        bytes: LanceBuffer,
+    },
+    VariableWidth {
+        bits_per_offset: u8,
+        bytes: LanceBuffer,
+    },
+    /// Used during schema-free metadata validation when the Arrow field type is not available yet.
+    Unbound,
+}
+
+pub(crate) fn validate_and_materialize_constant_scalar(
+    data_type: &DataType,
+    scalar: &[u8],
+    num_values: u64,
+) -> Result<DataBlock> {
+    let decoder = TypedConstantPerValueDecompressor::try_new(
+        Some(data_type),
+        LanceBuffer::from(scalar.to_vec()),
+    )?;
+    decoder.materialize(num_values)
+}
+
+/// Typed Lance 2.3 per-value constant decompressor (`bits_per_value = 0` in the zipped buffer).
+///
+/// Materializes ordinary `FixedWidthDataBlock` or `VariableWidthBlock` directly from explicit
+/// row cardinality so downstream builders and Arrow conversion never encounter `DataBlock::Constant`.
+#[derive(Debug, Clone)]
+pub(crate) struct TypedConstantPerValueDecompressor {
+    kind: TypedConstantKind,
+}
+
+impl TypedConstantPerValueDecompressor {
+    pub(crate) fn try_new(data_type: Option<&DataType>, scalar: LanceBuffer) -> Result<Self> {
+        let Some(data_type) = data_type else {
+            return Ok(Self {
+                kind: TypedConstantKind::Unbound,
+            });
+        };
+
+        let kind = match data_type {
+            DataType::Boolean => {
+                if scalar.len() != 1 {
+                    return Err(Error::invalid_input(format!(
+                        "Per-value Constant for Boolean requires 1 byte, got {}",
+                        scalar.len()
+                    )));
+                }
+                TypedConstantKind::Boolean(scalar.as_ref()[0] != 0)
+            }
+            DataType::Utf8 | DataType::LargeUtf8 => {
+                std::str::from_utf8(scalar.as_ref()).map_err(|err| {
+                    Error::corrupt_file_named(
+                        "constant",
+                        format!("Per-value Constant UTF-8 scalar is invalid: {err}"),
+                    )
+                })?;
+                let bits_per_offset = if matches!(data_type, DataType::Utf8) {
+                    32
+                } else {
+                    64
+                };
+                TypedConstantKind::VariableWidth {
+                    bits_per_offset,
+                    bytes: scalar,
+                }
+            }
+            DataType::Binary | DataType::LargeBinary => {
+                let bits_per_offset = if matches!(data_type, DataType::Binary) {
+                    32
+                } else {
+                    64
+                };
+                TypedConstantKind::VariableWidth {
+                    bits_per_offset,
+                    bytes: scalar,
+                }
+            }
+            other
+                if !matches!(other, DataType::FixedSizeList(_, _) | DataType::Struct(_))
+                    && other.byte_width_opt().is_some() =>
+            {
+                let expected_width = other.byte_width_opt().unwrap();
+                if expected_width == 0 || scalar.len() != expected_width {
+                    return Err(Error::invalid_input(format!(
+                        "Per-value Constant for {other} requires {expected_width} byte(s), got {}",
+                        scalar.len()
+                    )));
+                }
+                let bits_per_value = (expected_width as u64).checked_mul(8).ok_or_else(|| {
+                    Error::invalid_input("Per-value Constant bit width overflows u64")
+                })?;
+                TypedConstantKind::FixedWidth {
+                    bits_per_value,
+                    bytes: scalar,
+                }
+            }
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "Per-value Constant does not support data type {other}"
+                )));
+            }
+        };
+
+        Ok(Self { kind })
+    }
+
+    pub(crate) fn materialize(&self, num_values: u64) -> Result<DataBlock> {
+        let count = usize::try_from(num_values)
+            .map_err(|_| Error::invalid_input("Per-value Constant row count does not fit usize"))?;
+        match &self.kind {
+            TypedConstantKind::Boolean(val) => {
+                let byte_len = count.div_ceil(8);
+                let fill = if *val { u8::MAX } else { 0 };
+                let mut data = try_vec_with_capacity::<u8>(byte_len as u64, "Constant boolean")?;
+                data.resize(byte_len, fill);
+                Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(data),
+                    bits_per_value: 1,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }))
+            }
+            TypedConstantKind::FixedWidth {
+                bits_per_value,
+                bytes,
+            } => {
+                let width = bytes.len();
+                let total_bytes = num_values.checked_mul(width as u64).ok_or_else(|| {
+                    Error::invalid_input("Per-value Constant fixed-width output size overflows u64")
+                })?;
+                let total_usize = usize::try_from(total_bytes).map_err(|_| {
+                    Error::invalid_input(
+                        "Per-value Constant fixed-width output size does not fit usize",
+                    )
+                })?;
+                let mut out = try_vec_with_capacity::<u8>(total_bytes, "Constant fixed-width")?;
+                let src = bytes.as_ref();
+                for _ in 0..count {
+                    out.extend_from_slice(src);
+                }
+                debug_assert_eq!(out.len(), total_usize);
+                Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(out),
+                    bits_per_value: *bits_per_value,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }))
+            }
+            TypedConstantKind::VariableWidth {
+                bits_per_offset,
+                bytes,
+            } => {
+                let step = bytes.len() as u64;
+                let total_bytes = num_values.checked_mul(step).ok_or_else(|| {
+                    Error::invalid_input("Per-value Constant variable-width byte count overflows")
+                })?;
+                let max_signed_offset = if *bits_per_offset == 32 {
+                    i32::MAX as u64
+                } else {
+                    i64::MAX as u64
+                };
+                if total_bytes > max_signed_offset {
+                    return Err(Error::invalid_input(format!(
+                        "Per-value Constant variable-width output ({total_bytes} bytes) exceeds {bits_per_offset}-bit signed Arrow offset limit"
+                    )));
+                }
+                let offset_count = num_values.checked_add(1).ok_or_else(|| {
+                    Error::invalid_input("Per-value Constant offset count overflows u64")
+                })?;
+                let _ = usize::try_from(offset_count).map_err(|_| {
+                    Error::invalid_input("Per-value Constant offset count does not fit usize")
+                })?;
+                let _ = usize::try_from(total_bytes).map_err(|_| {
+                    Error::invalid_input("Per-value Constant byte length does not fit usize")
+                })?;
+
+                let mut out_bytes =
+                    try_vec_with_capacity::<u8>(total_bytes, "Constant variable data")?;
+                let src = bytes.as_ref();
+                if !src.is_empty() {
+                    for _ in 0..count {
+                        out_bytes.extend_from_slice(src);
+                    }
+                }
+
+                let offsets = if *bits_per_offset == 32 {
+                    let mut offs =
+                        try_vec_with_capacity::<u32>(offset_count, "Constant variable offsets")?;
+                    let step_u32 = step as u32;
+                    let mut acc = 0_u32;
+                    offs.push(0);
+                    for _ in 0..count {
+                        acc += step_u32;
+                        offs.push(acc);
+                    }
+                    LanceBuffer::reinterpret_vec(offs)
+                } else {
+                    let mut offs =
+                        try_vec_with_capacity::<u64>(offset_count, "Constant variable offsets")?;
+                    let mut acc = 0_u64;
+                    offs.push(0);
+                    for _ in 0..count {
+                        acc += step;
+                        offs.push(acc);
+                    }
+                    LanceBuffer::reinterpret_vec(offs)
+                };
+
+                Ok(DataBlock::VariableWidth(VariableWidthBlock {
+                    data: LanceBuffer::from(out_bytes),
+                    bits_per_offset: *bits_per_offset,
+                    offsets,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }))
+            }
+            TypedConstantKind::Unbound => Err(Error::internal(
+                "TypedConstantPerValueDecompressor cannot decompress without a bound Arrow DataType",
+            )),
+        }
+    }
+}
+
+impl FixedPerValueDecompressor for TypedConstantPerValueDecompressor {
+    fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock> {
+        if data.bits_per_value != 0 || !data.data.is_empty() {
+            return Err(Error::corrupt_file_named(
+                "constant",
+                format!(
+                    "Per-value Constant expects 0-bit empty input, got {} bits and {} bytes",
+                    data.bits_per_value,
+                    data.data.len()
+                ),
+            ));
+        }
+        self.materialize(num_values)
+    }
+
+    fn bits_per_value(&self) -> u64 {
+        0
+    }
+
+    fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
+        match &self.kind {
+            TypedConstantKind::Boolean(_) => Some(num_values.div_ceil(8)),
+            TypedConstantKind::FixedWidth { bytes, .. } => {
+                num_values.checked_mul(bytes.len() as u64)
+            }
+            TypedConstantKind::VariableWidth {
+                bits_per_offset,
+                bytes,
+            } => {
+                let data_bytes = num_values.checked_mul(bytes.len() as u64)?;
+                let offset_bytes = num_values
+                    .checked_add(1)?
+                    .checked_mul((*bits_per_offset / 8) as u64)?;
+                data_bytes.checked_add(offset_bytes)
+            }
+            TypedConstantKind::Unbound => None,
+        }
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        let payload = match &self.kind {
+            TypedConstantKind::FixedWidth { bytes, .. }
+            | TypedConstantKind::VariableWidth { bytes, .. } => bytes.len(),
+            TypedConstantKind::Boolean(_) | TypedConstantKind::Unbound => 0,
+        };
+        std::mem::size_of::<Self>().saturating_add(payload)
     }
 }
 

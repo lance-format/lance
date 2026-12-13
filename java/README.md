@@ -192,7 +192,7 @@ void addColumnsBySchema() {
           Arrays.asList(
               Field.nullable("id", new ArrowType.Int(32, true)),
               Field.nullable("name", new ArrowType.Utf8()),
-              Field.nullable("age", new ArrowType.Int(32, true)))), Optional.empty());
+              Field.nullable("age", new ArrowType.Int(32, true)))));
     }
   }
 }

@@ -16,7 +16,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt16Type;
 use arrow_array::{Array, RecordBatch, UInt16Array};
 use arrow_schema::DataType;
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
@@ -26,6 +25,7 @@ use lance_core::utils::stable_partition::{
     CountsMatrix, DEFAULT_BLOCK_ROWS, SweepTranslator, translate_in_block,
 };
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, FilterExpression};
 use lance_io::ReadBatchParams;
@@ -402,40 +402,43 @@ impl RowMapReader {
                 "block {block} is out of bounds for a row map with {num_blocks} blocks"
             )));
         }
-        let span = match held {
-            Some(span) if span.blocks.contains(&block) => span,
-            _ => {
-                let loaded = match &self.block_cache {
-                    Some(block_cache) => {
-                        let chunk_idx = block / ROW_MAP_CACHE_CHUNK_BLOCKS;
-                        let first = chunk_idx * ROW_MAP_CACHE_CHUNK_BLOCKS;
-                        HeldLabels {
-                            blocks: first
-                                ..(first + ROW_MAP_CACHE_CHUNK_BLOCKS)
-                                    .min(self.counts.num_blocks()),
-                            labels: self.chunk_labels(block_cache, chunk_idx).await?,
-                        }
+        let needs_load = !held
+            .as_ref()
+            .is_some_and(|span| span.blocks.contains(&block));
+        if needs_load {
+            // Release the previous chunk BEFORE loading the next chunk so at
+            // most one `HeldLabels` chunk is resident across chunk switches.
+            *held = None;
+            let loaded = match &self.block_cache {
+                Some(block_cache) => {
+                    let chunk_idx = block / ROW_MAP_CACHE_CHUNK_BLOCKS;
+                    let first = chunk_idx * ROW_MAP_CACHE_CHUNK_BLOCKS;
+                    HeldLabels {
+                        blocks: first
+                            ..(first + ROW_MAP_CACHE_CHUNK_BLOCKS).min(self.counts.num_blocks()),
+                        labels: self.chunk_labels(block_cache, chunk_idx).await?,
                     }
-                    None => {
-                        let end = last_block
-                            .max(block)
-                            .min(block + ROW_MAP_CACHE_CHUNK_BLOCKS - 1)
-                            .min(self.counts.num_blocks() - 1);
-                        let rows =
-                            self.counts.block_range(block).start..self.counts.block_range(end).end;
-                        HeldLabels {
-                            blocks: block..end + 1,
-                            labels: Arc::new(RowMapChunk {
-                                labels: self
-                                    .read_labels(rows.start as usize..rows.end as usize)
-                                    .await?,
-                            }),
-                        }
+                }
+                None => {
+                    let end = last_block
+                        .max(block)
+                        .min(block + ROW_MAP_CACHE_CHUNK_BLOCKS - 1)
+                        .min(self.counts.num_blocks() - 1);
+                    let rows =
+                        self.counts.block_range(block).start..self.counts.block_range(end).end;
+                    HeldLabels {
+                        blocks: block..end + 1,
+                        labels: Arc::new(RowMapChunk {
+                            labels: self
+                                .read_labels(rows.start as usize..rows.end as usize)
+                                .await?,
+                        }),
                     }
-                };
-                held.insert(loaded)
-            }
-        };
+                }
+            };
+            *held = Some(loaded);
+        }
+        let span = held.as_ref().expect("held labels populated above");
         // Slice the requested block out of the held labels.
         let span_start = self.counts.block_range(span.blocks.start).start;
         let block_range = self.counts.block_range(block);
@@ -600,5 +603,112 @@ impl RowMapReader {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{Field, Schema as ArrowSchema};
+    use lance_core::utils::stable_partition::CountsMatrixBuilder;
+    use std::sync::{Mutex, Weak};
+
+    struct CrossChunkCheckFile {
+        schema: Schema,
+        counts_bytes: Bytes,
+        total_rows: u64,
+        prev_chunk: Mutex<Option<Weak<RowMapChunk>>>,
+        reads: Mutex<Vec<Range<usize>>>,
+    }
+
+    #[async_trait]
+    impl RowMapFile for CrossChunkCheckFile {
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        fn num_rows(&self) -> u64 {
+            self.total_rows
+        }
+
+        async fn read_global_buffer(&self, _index: u32) -> Result<Bytes> {
+            Ok(self.counts_bytes.clone())
+        }
+
+        async fn read_range(&self, range: Range<usize>) -> Result<RecordBatch> {
+            if let Some(prev) = self.prev_chunk.lock().unwrap().as_ref() {
+                assert_eq!(
+                    prev.strong_count(),
+                    0,
+                    "previous HeldLabels chunk must be dropped before reading the next chunk ({range:?})"
+                );
+            }
+            self.reads.lock().unwrap().push(range.clone());
+            let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                LABEL_COLUMN,
+                DataType::UInt16,
+                true,
+            )]));
+            let labels = UInt16Array::from(vec![Some(0u16); range.len()]);
+            Ok(RecordBatch::try_new(arrow_schema, vec![Arc::new(labels)])?)
+        }
+
+        async fn read_ranges(&self, ranges: &[Range<usize>]) -> Result<RecordBatch> {
+            let total: usize = ranges.iter().map(Range::len).sum();
+            self.read_range(0..total).await
+        }
+    }
+
+    #[tokio::test]
+    async fn block_labels_reusing_drops_previous_chunk_before_reading_next() {
+        // Gate 2 Step 2B R2 Finding 1: switching across a 32-block chunk boundary
+        // without row-map cache must drop chunk 0's `HeldLabels` buffer BEFORE
+        // allocating/reading chunk 1 so peak label memory never holds two chunks.
+        let num_blocks = ROW_MAP_CACHE_CHUNK_BLOCKS * 2;
+        let block_rows = 4u32;
+        let total_rows = num_blocks as u64 * u64::from(block_rows);
+        let mut counts_builder = CountsMatrixBuilder::try_new(1, block_rows).unwrap();
+        for _ in 0..total_rows {
+            counts_builder.push(Some(0)).unwrap();
+        }
+        let counts_bytes = counts_builder.finish().encode();
+
+        let arrow_schema = ArrowSchema::new_with_metadata(
+            vec![Field::new(LABEL_COLUMN, DataType::UInt16, true)],
+            [(COUNTS_BUFFER_INDEX_KEY.to_owned(), "0".to_owned())].into(),
+        );
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let file = Arc::new(CrossChunkCheckFile {
+            schema,
+            counts_bytes: Bytes::from(counts_bytes),
+            total_rows,
+            prev_chunk: Mutex::new(None),
+            reads: Mutex::new(Vec::new()),
+        });
+
+        let reader = RowMapReader::open(file.clone()).await.unwrap();
+        let mut held = None;
+
+        // Read block 0 with lookahead across all 64 blocks -> loads chunk 0 (blocks 0..32).
+        let b0 = reader
+            .block_labels_reusing(0, num_blocks - 1, &mut held)
+            .await
+            .unwrap();
+        assert_eq!(b0.len(), block_rows as usize);
+        drop(b0);
+
+        // Record weak pointer to chunk 0; `held` is now its sole strong owner.
+        let chunk0_weak = Arc::downgrade(&held.as_ref().unwrap().labels);
+        assert_eq!(chunk0_weak.strong_count(), 1);
+        *file.prev_chunk.lock().unwrap() = Some(chunk0_weak.clone());
+
+        // Advance to block 32 (chunk 1) -> `read_range` asserts chunk 0 was dropped first!
+        let b32 = reader
+            .block_labels_reusing(ROW_MAP_CACHE_CHUNK_BLOCKS, num_blocks - 1, &mut held)
+            .await
+            .unwrap();
+        assert_eq!(b32.len(), block_rows as usize);
+        assert_eq!(chunk0_weak.strong_count(), 0);
+        assert_eq!(file.reads.lock().unwrap().len(), 2);
     }
 }

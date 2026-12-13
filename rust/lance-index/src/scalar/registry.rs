@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arc_swap::ArcSwap;
 use arrow_schema::{DataType, Field, Fields};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::future::BoxFuture;
 use lance_core::{
@@ -15,6 +14,7 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey},
     deepsize::{Context, DeepSizeOf},
 };
+use lance_derive::async_trait;
 
 use crate::progress::IndexBuildProgress;
 use crate::registry::IndexPluginRegistry;
@@ -277,6 +277,25 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// The latest minor version this plugin writes for an index at
+    /// `index_version` with these details, or `None` if it no longer writes
+    /// that version.
+    ///
+    /// Raise it with every reader-compatible change to the layout written at
+    /// that version, so that segments written before the change are reported
+    /// as behind and rebuilt by an upgrade, which keeps their version. A
+    /// segment at a version answered `None` is never behind: an upgrade could
+    /// not rebuild it without changing its version. This method must not read
+    /// index files.
+    ///
+    /// Required, so that adding an index type is a decision about its minor
+    /// version: a new type starts at 0.
+    fn current_minor_version(
+        &self,
+        index_version: u32,
+        index_details: &prost_types::Any,
+    ) -> Option<u32>;
+
     /// Whether Lance may maintain this index through `optimize_indices`.
     ///
     /// Return `false` when an external service owns refreshing and merging the
@@ -498,6 +517,22 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         _remapping: Option<Arc<dyn BatchRowIdRemapper>>,
     ) -> Result<Option<Arc<dyn ScalarIndex>>> {
         Ok(None)
+    }
+
+    /// Reconstruct cached state with the current store, batch row-ID remapper,
+    /// and live request cache handle.
+    ///
+    /// Defaults to [`Self::rebind_with_remapping`]. Plugins whose cached state
+    /// retains weak cache handles (such as FTS posting and document readers)
+    /// override this to rebind those handles to `cache` across session turnover.
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        _cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        self.rebind_with_remapping(index, index_store, remapping)
     }
 
     /// Open an index through the cache, awaiting `load` only on a miss.

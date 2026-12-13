@@ -89,8 +89,15 @@ class KMeans:
         return f"KMeans(k={self.k}, metric={self.metric}, device={self.device})"
 
     def _to_tensor(
-        self, data: Union[pa.FixedSizeListArray, np.ndarray, torch.Tensor]
+        self, data: Union[pa.Array, np.ndarray, torch.Tensor]
     ) -> torch.Tensor:
+        if isinstance(data, pa.FixedShapeTensorArray):
+            if len(data.type.shape) != 1 or data.null_count:
+                raise ValueError(
+                    "KMeans.transform requires non-null vectors, "
+                    f"got shape={data.type.shape}, null_count={data.null_count}"
+                )
+            data = data.storage
         if isinstance(data, pa.FixedSizeListArray):
             # ``values`` ignores the array offset and length, so slice explicitly.
             dim = data.type.list_size
@@ -115,6 +122,9 @@ class KMeans:
         if self.centroids is not None:
             LOGGER.debug("KMeans centroids already initialized")
             return
+
+        if self.init != "random":
+            raise ValueError(f"Unsupported init={self.init!r}, expected 'random'")
 
         is_numpy = _check_for_numpy(data) and isinstance(data, np.ndarray)
         if is_numpy or (_check_for_torch(data) and isinstance(data, torch.Tensor)):
@@ -144,7 +154,17 @@ class KMeans:
         """
         start = time.time()
         if isinstance(data, pa.FixedSizeListArray):
-            data = np.stack(data.to_numpy(zero_copy_only=False))
+            # Copy a dense slice in bulk instead of stacking one array per row.
+            # Flattening a null list would drop a training row.
+            if (
+                len(data)
+                and not data.null_count
+                and pa.types.is_floating(data.type.value_type)
+            ):
+                values = data.flatten().to_numpy(zero_copy_only=False, writable=True)
+                data = values.reshape(len(data), data.type.list_size)
+            else:
+                data = np.stack(data.to_numpy(zero_copy_only=False))
         elif isinstance(data, pa.FixedShapeTensorArray):
             data = data.to_numpy_ndarray()
         if (_check_for_torch(data) and isinstance(data, torch.Tensor)) or (

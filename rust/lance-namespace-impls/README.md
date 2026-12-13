@@ -54,15 +54,15 @@ Supported storage backends:
 ### Connecting to a Namespace
 
 ```rust
-use lance_namespace_impls::connect;
-use std::collections::HashMap;
+use lance_namespace_impls::ConnectBuilder;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to REST implementation
-    let mut props = HashMap::new();
-    props.insert("uri".to_string(), "http://localhost:8080".to_string());
-    let namespace = connect("rest", props).await?;
+    let namespace = ConnectBuilder::new("rest")
+        .property("uri", "http://localhost:8080")
+        .connect()
+        .await?;
 
     Ok(())
 }
@@ -71,21 +71,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Using Directory Namespace
 
 ```rust
-use lance_namespace_impls::connect;
-use std::collections::HashMap;
+use lance_namespace_impls::ConnectBuilder;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to local directory
-    let mut props = HashMap::new();
-    props.insert("root".to_string(), "/path/to/data".to_string());
-    let namespace = connect("dir", props).await?;
+    let namespace = ConnectBuilder::new("dir")
+        .property("root", "/path/to/data")
+        .connect()
+        .await?;
 
     // Connect to S3
-    let mut props = HashMap::new();
-    props.insert("root".to_string(), "s3://my-bucket/path".to_string());
-    props.insert("storage.region".to_string(), "us-west-2".to_string());
-    let namespace = connect("dir", props).await?;
+    let namespace = ConnectBuilder::new("dir")
+        .property("root", "s3://my-bucket/path")
+        .property("storage.region", "us-west-2")
+        .connect()
+        .await?;
 
     Ok(())
 }

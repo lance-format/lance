@@ -216,7 +216,7 @@ impl std::fmt::Display for PayloadStore {
 
 // Delegate storage unchanged except for the payload-only read barrier, following
 // the existing controlled-store fixtures. RAII counts cancelled reads too.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStore for PayloadStore {
     async fn put_opts(
         &self,

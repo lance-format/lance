@@ -20,13 +20,13 @@ use arrow_array::{
     UInt64Array, make_array,
 };
 use arrow_schema::{DataType, Field, SchemaRef};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use itertools::{Itertools, izip};
 use lance_arrow::{ArrowFloatType, FixedSizeListArrayExt, FloatArray, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_linalg::distance::{DistanceType, Dot, dot};
 use lance_linalg::simd::{
@@ -896,6 +896,8 @@ fn copy_subtract_f32(lhs: &[f32], rhs: &[f32], output: &mut [f32]) {
         let lhs = f32x16::from(&lhs[idx..]);
         let rhs = f32x16::from(&rhs[idx..]);
         let result = lhs - rhs;
+        // SAFETY: simd_len rounds down the shared input/output bound to whole
+        // f32x16 vectors, so this store stays within the exclusive output slice.
         unsafe {
             result.store_unaligned(output.as_mut_ptr().add(idx));
         }
@@ -1418,6 +1420,9 @@ impl<'a> RabitDistCalculator<'a> {
                             dist_table,
                             &mut tile_u32[..tile_len],
                         );
+                        // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                        // elements. MaybeUninit has the element's layout and alignment;
+                        // the stack buffer remains live and is not mutated while borrowed.
                         let q_slice = unsafe {
                             std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                         };
@@ -1438,6 +1443,9 @@ impl<'a> RabitDistCalculator<'a> {
                             dist_table,
                             &mut tile_u16[..tile_len],
                         );
+                        // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                        // elements. MaybeUninit has the element's layout and alignment;
+                        // the stack buffer remains live and is not mutated while borrowed.
                         let q_slice = unsafe {
                             std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                         };
@@ -1648,6 +1656,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u32[..tile_len],
                 );
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
@@ -1660,6 +1671,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u32[..tile_len],
                 );
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
@@ -1672,6 +1686,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u16[..tile_len],
                 );
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                 };
@@ -1858,7 +1875,8 @@ impl<'a> RabitDistCalculator<'a> {
             .for_each(|(id, dist)| {
                 dist.write(self.binary_ip(id, code_len));
             });
-        // Every reserved slot was initialized above.
+        // SAFETY: reserve(n) provides capacity after clear(), and the loop
+        // initializes every slot in 0..n before the vector exposes them.
         unsafe { dists.set_len(n) };
     }
 
@@ -1973,7 +1991,9 @@ impl<'a> RabitDistCalculator<'a> {
             .for_each(|(id, dist)| {
                 dist.write(self.binary_ip(simd_len + id, code_len));
             });
-        // Both the SIMD reconstruction and scalar remainder initialized their slots.
+        // SAFETY: reserve(n) provides capacity after clear(). The quantized
+        // vector has simd_len initialized entries, so the zip fills that prefix;
+        // the remainder loop initializes every slot in simd_len..n.
         unsafe { dists.set_len(n) };
         self.adjust_remapped_binary_tail(n, code_len, dists, |id| {
             let sum: u32 = if self.has_row_major_codes {
@@ -2067,7 +2087,9 @@ impl<'a> RabitDistCalculator<'a> {
             .for_each(|(id, dist)| {
                 dist.write(self.binary_ip(simd_len + id, code_len));
             });
-        // Both the SIMD reconstruction and scalar remainder initialized their slots.
+        // SAFETY: reserve(n) provides capacity after clear(). The quantized
+        // vector has simd_len initialized entries, so the zip fills that prefix;
+        // the remainder loop initializes every slot in simd_len..n.
         unsafe { dists.set_len(n) };
         self.adjust_remapped_binary_tail(n, code_len, dists, |id| {
             let sum = if self.has_row_major_codes {
@@ -2714,7 +2736,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u32[..tile_len],
                 );
-                // SAFETY: the kernel initialized `tile_u32[..tile_len]`.
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
@@ -2729,7 +2753,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u16[..tile_len],
                 );
-                // SAFETY: the kernel initialized `tile_u16[..tile_len]`.
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                 };
@@ -3112,6 +3138,16 @@ fn blocked_ex_codes_from_sequential(
 /// accepting both the blocked format and the legacy sequential format. Legacy
 /// batches are normalized in place (the sequential column is replaced by the
 /// blocked one), so rewrites — remap, optimize merges — always emit the
+pub(crate) fn validate_rq_rotated_dim(rotated_dim: usize) -> Result<()> {
+    if !rotated_dim.is_multiple_of(8) {
+        return Err(Error::invalid_input(format!(
+            "RabitQ vector dimension must be divisible by 8, got {rotated_dim}. \
+             Rebuild the index."
+        )));
+    }
+    Ok(())
+}
+
 /// blocked format and legacy indexes upgrade on their next rewrite.
 pub(crate) fn load_blocked_ex_codes(
     batch: RecordBatch,
@@ -4100,16 +4136,20 @@ fn build_frag_reuse_mapping(
     row_ids: &UInt64Array,
 ) -> Option<HashMap<u64, Option<u64>>> {
     let fri = fri?;
+    let has_nulls = row_ids.null_count() > 0;
     let mut mapping: HashMap<u64, Option<u64>> = HashMap::new();
-    for row_id in row_ids.values().iter() {
-        match fri.remap_row_id(*row_id) {
-            Some(new_id) if new_id == *row_id => {}
+    for (idx, &row_id) in row_ids.values().iter().enumerate() {
+        if has_nulls && row_ids.is_null(idx) {
+            continue;
+        }
+        match fri.remap_row_id(row_id) {
+            Some(new_id) if new_id == row_id => {}
             mapped => {
-                mapping.insert(*row_id, mapped);
+                mapping.insert(row_id, mapped);
             }
         }
     }
-    if mapping.is_empty() {
+    if mapping.is_empty() && !has_nulls {
         None
     } else {
         Some(mapping)
@@ -4161,12 +4201,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
         // very indices this rejects, and `rotated_dim()` recovers the real
         // dimension from the rotation matrix that `parse_buffer` backfills.
         let rotated_dim = metadata.rotated_dim();
-        if rotated_dim % 8 != 0 {
-            return Err(Error::invalid_input(format!(
-                "RabitQ vector dimension must be divisible by 8, got {rotated_dim}. \
-                 Rebuild the index."
-            )));
-        }
+        validate_rq_rotated_dim(rotated_dim)?;
         let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().clone();
         let codes = batch[RABIT_CODE_COLUMN].as_fixed_size_list().clone();
         // `rotated_dim() == 0` means the metadata never recorded a code
@@ -4318,7 +4353,11 @@ impl QuantizerStorage for RabitQuantizationStorage {
         let mut new_codes = Vec::with_capacity(codes.len());
 
         let has_row_major_codes = self.has_row_major_codes();
+        let has_nulls = self.row_ids.null_count() > 0;
         for (i, &row_id) in self.row_ids.values().iter().enumerate() {
+            if has_nulls && self.row_ids.is_null(i) {
+                continue;
+            }
             let Some(new_id) = mapping.get(row_id).unwrap_or(Some(row_id)) else {
                 continue;
             };
@@ -4475,11 +4514,7 @@ fn compute_single_rq_distance(
     dist_table: &[f32],
 ) -> f32 {
     let remainder = num_vectors % BATCH_SIZE;
-    let mut dist_table_iter = dist_table
-        .as_chunks::<SEGMENT_NUM_CODES>()
-        .0
-        .iter()
-        .tuples();
+    let dist_table_pairs = dist_table.as_chunks::<{ SEGMENT_NUM_CODES * 2 }>().0;
 
     if id < num_vectors - remainder {
         let batch_codes = &codes[id / BATCH_SIZE * BATCH_SIZE * num_code_bytes
@@ -4487,19 +4522,22 @@ fn compute_single_rq_distance(
 
         let id_in_batch = id % BATCH_SIZE;
         let idx = PERM0_INVERSE[id_in_batch % 16];
-        let is_lower = id_in_batch < 16;
+        let blocks = batch_codes.as_chunks::<BATCH_SIZE>().0;
 
+        // Hoist `is_lower` and decode both nibbles directly without packing
+        // and unpacking a byte, preserving exact left-to-right f32 addition order.
         let mut dist = 0.0f32;
-        for block in batch_codes.as_chunks::<BATCH_SIZE>().0 {
-            let code_byte = if is_lower {
-                (block[idx] & 0xF) | (block[idx + 16] << 4)
-            } else {
-                (block[idx] >> 4) | (block[idx + 16] & 0xF0)
-            };
-            if let Some((current_dt, next_dt)) = dist_table_iter.next() {
-                let current_code = (code_byte & 0x0F) as usize;
-                let next_code = (code_byte >> 4) as usize;
-                dist += current_dt[current_code] + next_dt[next_code];
+        if id_in_batch < 16 {
+            for (block, dt_pair) in blocks.iter().zip(dist_table_pairs.iter()) {
+                let current_code = (block[idx] & 0x0F) as usize;
+                let next_code = (block[idx + 16] & 0x0F) as usize;
+                dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
+            }
+        } else {
+            for (block, dt_pair) in blocks.iter().zip(dist_table_pairs.iter()) {
+                let current_code = (block[idx] >> 4) as usize;
+                let next_code = (block[idx + 16] >> 4) as usize;
+                dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
             }
         }
         dist
@@ -4508,12 +4546,15 @@ fn compute_single_rq_distance(
         let remainder_codes = &codes[(num_vectors - remainder) * num_code_bytes..];
 
         let mut dist = 0.0f32;
-        for &code_byte in remainder_codes.iter().skip(offset_id).step_by(remainder) {
-            if let Some((current_dt, next_dt)) = dist_table_iter.next() {
-                let current_code = (code_byte & 0x0F) as usize;
-                let next_code = (code_byte >> 4) as usize;
-                dist += current_dt[current_code] + next_dt[next_code];
-            }
+        for (&code_byte, dt_pair) in remainder_codes
+            .iter()
+            .skip(offset_id)
+            .step_by(remainder)
+            .zip(dist_table_pairs.iter())
+        {
+            let current_code = (code_byte & 0x0F) as usize;
+            let next_code = (code_byte >> 4) as usize;
+            dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
         }
         dist
     }
@@ -7526,7 +7567,7 @@ mod tests {
         mask: Arc<lance_select::RowAddrMask>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl crate::prefilter::PreFilter for AllowedRowsPreFilter {
         async fn wait_for_ready(&self) -> Result<()> {
             Ok(())
@@ -7683,6 +7724,93 @@ mod tests {
                 assert!(enc > p, "ordering failed for {v}");
             }
             prev = Some(enc);
+        }
+    }
+
+    #[test]
+    fn test_compute_single_rq_distance_matches_reference_bit_for_bit() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+
+        fn reference_compute_single_rq_distance(
+            codes: &[u8],
+            id: usize,
+            num_vectors: usize,
+            num_code_bytes: usize,
+            dist_table: &[f32],
+        ) -> f32 {
+            let remainder = num_vectors % BATCH_SIZE;
+            let mut dist_table_iter = dist_table
+                .as_chunks::<SEGMENT_NUM_CODES>()
+                .0
+                .iter()
+                .tuples();
+
+            if id < num_vectors - remainder {
+                let batch_codes = &codes[id / BATCH_SIZE * BATCH_SIZE * num_code_bytes
+                    ..(id / BATCH_SIZE + 1) * BATCH_SIZE * num_code_bytes];
+                let id_in_batch = id % BATCH_SIZE;
+                let idx = PERM0_INVERSE[id_in_batch % 16];
+                let is_lower = id_in_batch < 16;
+
+                let mut dist = 0.0f32;
+                for block in batch_codes.as_chunks::<BATCH_SIZE>().0 {
+                    let code_byte = if is_lower {
+                        (block[idx] & 0xF) | (block[idx + 16] << 4)
+                    } else {
+                        (block[idx] >> 4) | (block[idx + 16] & 0xF0)
+                    };
+                    if let Some((current_dt, next_dt)) = dist_table_iter.next() {
+                        let current_code = (code_byte & 0x0F) as usize;
+                        let next_code = (code_byte >> 4) as usize;
+                        dist += current_dt[current_code] + next_dt[next_code];
+                    }
+                }
+                dist
+            } else {
+                let offset_id = id - (num_vectors - remainder);
+                let remainder_codes = &codes[(num_vectors - remainder) * num_code_bytes..];
+
+                let mut dist = 0.0f32;
+                for &code_byte in remainder_codes.iter().skip(offset_id).step_by(remainder) {
+                    if let Some((current_dt, next_dt)) = dist_table_iter.next() {
+                        let current_code = (code_byte & 0x0F) as usize;
+                        let next_code = (code_byte >> 4) as usize;
+                        dist += current_dt[current_code] + next_dt[next_code];
+                    }
+                }
+                dist
+            }
+        }
+
+        let mut rng = SmallRng::seed_from_u64(0x5eed_1234);
+        for &(num_vectors, num_code_bytes) in &[(64, 16), (77, 32), (33, 128), (19, 8)] {
+            let codes: Vec<u8> = (0..num_vectors * num_code_bytes)
+                .map(|_| rng.random::<u8>())
+                .collect();
+            let dist_table: Vec<f32> = (0..num_code_bytes * 2 * SEGMENT_NUM_CODES)
+                .map(|_| rng.random_range(-3.0f32..3.0f32))
+                .collect();
+            for id in 0..num_vectors {
+                let expected = reference_compute_single_rq_distance(
+                    &codes,
+                    id,
+                    num_vectors,
+                    num_code_bytes,
+                    &dist_table,
+                );
+                let actual = compute_single_rq_distance(
+                    &codes,
+                    id,
+                    num_vectors,
+                    num_code_bytes,
+                    &dist_table,
+                );
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "mismatch for num_vectors={num_vectors} num_code_bytes={num_code_bytes} id={id}"
+                );
+            }
         }
     }
 }

@@ -303,7 +303,7 @@ mod half_c {
 
     use crate::distance::{BatchKernel, PairKernel};
 
-    mod ffi {
+    pub(super) mod ffi {
         use half::{bf16, f16};
 
         unsafe extern "C" {
@@ -313,6 +313,18 @@ mod half_c {
             pub fn l2_f16_avx2(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
             #[cfg(target_arch = "aarch64")]
             pub fn l2_f16_neon(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "aarch64")]
+            pub fn l2_batch4_f16_neon(
+                x: *const f16,
+                y0: *const f16,
+                y1: *const f16,
+                y2: *const f16,
+                y3: *const f16,
+                len: u32,
+                out: *mut f32,
+            );
+            #[cfg(all(test, target_arch = "aarch64"))]
+            pub fn l2_f16_stock_oracle_neon(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
             pub fn l2_f16_lasx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
@@ -390,12 +402,52 @@ mod half_c {
         L2_F16_BATCH_AVX512 = l2_batch_f16_avx512(l2_f16_avx512; "avx512fp16");
         #[cfg(target_arch = "x86_64")]
         L2_F16_BATCH_AVX2 = l2_batch_f16_avx2(l2_f16_avx2; "avx2", "fma", "f16c", "bmi1", "bmi2");
-        #[cfg(target_arch = "aarch64")]
-        L2_F16_BATCH_NEON = l2_batch_f16_neon(l2_f16_neon; "neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
         L2_F16_BATCH_LASX = l2_batch_f16_lasx(l2_f16_lasx; "lasx");
         #[cfg(target_arch = "loongarch64")]
         L2_F16_BATCH_LSX = l2_batch_f16_lsx(l2_f16_lsx; "lsx");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    lance_core::target_kernel! {
+        #[target_features("neon", "fp16")]
+        #[candidate(pub(super) L2_F16_BATCH_NEON: BatchKernel<f16>)]
+        #[inline(never)]
+        fn l2_batch_f16_neon(x: &[f16], batch: &[f16], dimension: usize, output: &mut [f32]) {
+            let num_rows = output.len();
+            let batch = &batch[..num_rows * dimension];
+            let dim_u32 = dimension as u32;
+            let x_ptr = x.as_ptr();
+            let mut row = 0usize;
+            while row + 4 <= num_rows {
+                // SAFETY: `batch` holds `num_rows * dimension` elements and
+                // `output` has at least `row + 4` elements.
+                unsafe {
+                    let y0 = batch.as_ptr().add(row * dimension);
+                    let y1 = y0.add(dimension);
+                    let y2 = y1.add(dimension);
+                    let y3 = y2.add(dimension);
+                    ffi::l2_batch4_f16_neon(
+                        x_ptr,
+                        y0,
+                        y1,
+                        y2,
+                        y3,
+                        dim_u32,
+                        output.as_mut_ptr().add(row),
+                    );
+                }
+                row += 4;
+            }
+            while row < num_rows {
+                // SAFETY: `row < num_rows` keeps `y` and `output[row]` in bounds.
+                unsafe {
+                    let y = batch.as_ptr().add(row * dimension);
+                    output[row] = ffi::l2_f16_neon(x_ptr, y, dim_u32);
+                }
+                row += 1;
+            }
+        }
     }
 
     half_c_kernels! {
@@ -789,6 +841,8 @@ mod x86 {
             let mut row = 0;
 
             if dimension == 128 {
+                // SAFETY: `L2::l2_batch_into` enforces `x.len() == dimension`;
+                // with `dimension == 128`, all eight 16-float loads fit in `x`.
                 let (q0, q1, q2, q3, q4, q5, q6, q7) = unsafe {
                     let xp = x.as_ptr();
                     (
@@ -804,6 +858,8 @@ mod x86 {
                 };
                 let bp = batch.as_ptr();
                 while row + 4 <= num_rows {
+                    // SAFETY: The caller guarantees `batch.len() == num_rows * dimension`; `row + 4
+                    // <= num_rows` bounds all four row loads and the four-lane output store.
                     unsafe {
                         let p0 = bp.add(row * 128);
                         let p1 = p0.add(128);
@@ -862,6 +918,8 @@ mod x86 {
                     let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
                     let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
                     for i in (0..unrolled_len).step_by(16) {
+                        // SAFETY: The caller guarantees `x.len() == dimension`; each batch row
+                        // also has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                         unsafe {
                             let q = _mm512_loadu_ps(x.as_ptr().add(i));
                             let d0 = _mm512_sub_ps(q, _mm512_loadu_ps(y0.as_ptr().add(i)));
@@ -875,6 +933,8 @@ mod x86 {
                         }
                     }
                     if !has_tail {
+                        // SAFETY: `row + 4 <= num_rows`, so the four-lane unaligned store fits in
+                        // `output`; AVX-512 is enabled for this kernel.
                         unsafe {
                             _mm_storeu_ps(
                                 output.as_mut_ptr().add(row),
@@ -883,6 +943,8 @@ mod x86 {
                         }
                     } else {
                         let mut sums = [0.0f32; 4];
+                        // SAFETY: `sums` has four elements, exactly matching the four-lane
+                        // unaligned store.
                         unsafe {
                             _mm_storeu_ps(
                                 sums.as_mut_ptr(),
@@ -918,6 +980,8 @@ mod x86 {
                 {
                     let mut acc = _mm512_setzero_ps();
                     for i in (0..unrolled_len).step_by(16) {
+                        // SAFETY: The caller guarantees `x.len() == dimension`; each batch row
+                        // also has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                         unsafe {
                             let d = _mm512_sub_ps(
                                 _mm512_loadu_ps(x.as_ptr().add(i)),
@@ -926,6 +990,8 @@ mod x86 {
                             acc = _mm512_fmadd_ps(d, d, acc);
                         }
                     }
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     let sum = unsafe { _mm_cvtss_f32(hsum4_512_ps(acc, zero, zero, zero)) };
                     let mut tail = 0.0f32;
                     for i in unrolled_len..dimension {
@@ -961,6 +1027,8 @@ mod x86 {
                 let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
                 let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
                 for i in (0..unrolled_len).step_by(8) {
+                    // SAFETY: The caller guarantees `x.len() == dimension`; each batch row also
+                    // has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                     unsafe {
                         let q = _mm256_loadu_ps(x.as_ptr().add(i));
                         let d0 = _mm256_sub_ps(q, _mm256_loadu_ps(y0.as_ptr().add(i)));
@@ -973,6 +1041,8 @@ mod x86 {
                         acc3 = _mm256_fmadd_ps(d3, d3, acc3);
                     }
                 }
+                // SAFETY: AVX is enabled for this kernel, which is the only requirement of
+                // `hsum256_ps`.
                 let (s0, s1, s2, s3) = unsafe {
                     (
                         hsum256_ps(acc0),
@@ -1005,6 +1075,8 @@ mod x86 {
             {
                 let mut acc = _mm256_setzero_ps();
                 for i in (0..unrolled_len).step_by(8) {
+                    // SAFETY: The caller guarantees `x.len() == dimension`; each batch row also
+                    // has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                     unsafe {
                         let d = _mm256_sub_ps(
                             _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -1018,6 +1090,8 @@ mod x86 {
                     let d = x[i] - y[i];
                     tail += d * d;
                 }
+                // SAFETY: The enclosing `target_kernel!` enables the target features required by
+                // this horizontal reduction.
                 *distance = unsafe { hsum256_ps(acc) } + tail;
             }
         }
@@ -1038,9 +1112,15 @@ mod x86 {
             if dimension == 8
                 && let Ok(key) = <&[f32; 8]>::try_from(x)
             {
+                // SAFETY: `key` is an eight-element array, so this unaligned load reads exactly
+                // eight floats.
                 let key = unsafe { _mm256_loadu_ps(key.as_ptr()) };
                 for (distance, y) in output.iter_mut().zip(batch.as_chunks::<8>().0) {
+                    // SAFETY: `y` is a fixed-size array with exactly as many elements as this
+                    // unaligned load reads.
                     let diff = _mm256_sub_ps(key, unsafe { _mm256_loadu_ps(y.as_ptr()) });
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     *distance = unsafe { hsum256_ps(_mm256_mul_ps(diff, diff)) };
                 }
             } else if dimension == 16
@@ -1049,12 +1129,18 @@ mod x86 {
                 // Same sums as `l2_f32_avx_fma`, whose first FMA adds to zero,
                 // with the key loaded once per batch.
                 let (key_lo, key_hi) =
+                    // SAFETY: `key` is a sixteen-element array, so these two unaligned loads read
+                    // exactly sixteen floats.
                     unsafe { (_mm256_loadu_ps(key.as_ptr()), _mm256_loadu_ps(key.as_ptr().add(8))) };
                 for (distance, y) in output.iter_mut().zip(batch.as_chunks::<16>().0) {
                     let (y_lo, y_hi) =
+                        // SAFETY: `y` is a sixteen-element array, so these two unaligned loads read
+                        // exactly sixteen floats.
                         unsafe { (_mm256_loadu_ps(y.as_ptr()), _mm256_loadu_ps(y.as_ptr().add(8))) };
                     let (diff_lo, diff_hi) = (_mm256_sub_ps(key_lo, y_lo), _mm256_sub_ps(key_hi, y_hi));
                     let sum = _mm256_fmadd_ps(diff_hi, diff_hi, _mm256_mul_ps(diff_lo, diff_lo));
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     *distance = unsafe { hsum256_ps(sum) };
                 }
             } else if dimension <= 16 {
@@ -1081,9 +1167,15 @@ mod x86 {
             if dimension == 8
                 && let Ok(key) = <&[f32; 8]>::try_from(x)
             {
+                // SAFETY: `key` is an eight-element array, so this unaligned load reads exactly
+                // eight floats.
                 let key = unsafe { _mm256_loadu_ps(key.as_ptr()) };
                 for (distance, y) in output.iter_mut().zip(batch.as_chunks::<8>().0) {
+                    // SAFETY: `y` is a fixed-size array with exactly as many elements as this
+                    // unaligned load reads.
                     let diff = _mm256_sub_ps(key, unsafe { _mm256_loadu_ps(y.as_ptr()) });
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     *distance = unsafe { hsum256_ps(_mm256_mul_ps(diff, diff)) };
                 }
             } else {
@@ -1288,6 +1380,8 @@ mod x86 {
 
             let mut acc = _mm512_setzero_ps();
             for i in (0..unrolled_len).step_by(16) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm512_loadu_ps(x.as_ptr().add(i)),
@@ -1323,6 +1417,8 @@ mod x86 {
 
             let mut acc = _mm256_setzero_ps();
             for i in (0..unrolled_len).step_by(8) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -1342,6 +1438,8 @@ mod x86 {
                 })
                 .sum();
 
+            // SAFETY: The enclosing `target_kernel!` enables the target features required by this
+            // horizontal reduction.
             let sum = unsafe { hsum256_ps(acc) };
             sum + tail
         }
@@ -1359,6 +1457,8 @@ mod x86 {
 
             let mut acc = _mm256_setzero_ps();
             for i in (0..unrolled_len).step_by(8) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -1378,6 +1478,8 @@ mod x86 {
                 })
                 .sum();
 
+            // SAFETY: The enclosing `target_kernel!` enables the target features required by this
+            // horizontal reduction.
             let sum = unsafe { hsum256_ps(acc) };
             sum + tail
         }
@@ -2449,6 +2551,103 @@ mod tests {
         check::<f32>(dimension, false);
         check::<f64>(dimension, true);
         check::<f16>(dimension, true);
+    }
+
+    #[cfg(all(target_arch = "aarch64", kernel_support = "half"))]
+    #[test]
+    fn test_l2_f16_neon_pair_and_batch4_match_bit_for_bit_and_stock_oracle() {
+        let Some(pair_kernel) = half_c::L2_F16_NEON.kernel() else {
+            return;
+        };
+        let Some(batch_kernel) = half_c::L2_F16_BATCH_NEON.kernel() else {
+            return;
+        };
+        for &dim in &[
+            0usize, 1, 7, 8, 13, 15, 16, 17, 31, 32, 33, 63, 1024, 1027, 1536,
+        ] {
+            let x: Vec<f16> = (0..dim)
+                .map(|i| f16::from_f32((i as f32 * 0.37).sin()))
+                .collect();
+            for &num_rows in &[1usize, 2, 3, 4, 5, 6, 7, 8, 11] {
+                let batch: Vec<f16> = (0..dim * num_rows)
+                    .map(|i| f16::from_f32((i as f32 * 0.73).cos() * 2.0))
+                    .collect();
+                let mut got_batch = vec![f32::NAN; num_rows];
+                batch_kernel.call(&x, &batch, dim, &mut got_batch);
+
+                for row in 0..num_rows {
+                    let y = &batch[row * dim..(row + 1) * dim];
+                    let got_pair = pair_kernel.call(&x, y);
+                    assert_eq!(
+                        got_batch[row].to_bits(),
+                        got_pair.to_bits(),
+                        "dim={dim} num_rows={num_rows} row={row}: batch={} pair={}",
+                        got_batch[row],
+                        got_pair
+                    );
+
+                    // Independent stock C pair oracle compiled with identical compiler & flags.
+                    // SAFETY: both `kernel()` calls above verified the host
+                    // NEON/FP16 features; `x` and `y` each contain `dim` values.
+                    let stock_oracle = unsafe {
+                        half_c::ffi::l2_f16_stock_oracle_neon(x.as_ptr(), y.as_ptr(), dim as u32)
+                    };
+                    let scalar_ref: f64 = x
+                        .iter()
+                        .zip(y.iter())
+                        .map(|(a, b)| {
+                            let d = f64::from(*a) - f64::from(*b);
+                            d * d
+                        })
+                        .sum();
+                    assert!(
+                        approx::relative_eq!(
+                            got_pair,
+                            stock_oracle,
+                            epsilon = 1e-4,
+                            max_relative = 1e-5
+                        ),
+                        "dim={dim} row={row}: pair={got_pair} vs stock_oracle={stock_oracle}"
+                    );
+                    assert!(
+                        approx::relative_eq!(
+                            got_pair,
+                            scalar_ref as f32,
+                            epsilon = 1e-6,
+                            max_relative = 1e-6
+                        ),
+                        "dim={dim} row={row}: pair={got_pair} vs scalar_ref={scalar_ref}"
+                    );
+                }
+            }
+        }
+
+        // Regression probe for long constant-difference f16 vectors where naive
+        // single-precision lane accumulation drifts past the 1e-6 contract
+        // (e.g. dim=768, x=0.0, y=0.27001953125).
+        for &dim in &[768usize, 1024, 1536, 4096] {
+            let x = vec![f16::from_f32(0.0); dim];
+            let y_val = f16::from_f32(0.27001953125);
+            let batch = vec![y_val; dim * 5];
+            let mut got_batch = vec![f32::NAN; 5];
+            batch_kernel.call(&x, &batch, dim, &mut got_batch);
+
+            let y = &batch[..dim];
+            let got_pair = pair_kernel.call(&x, y);
+            let d = f64::from(y_val);
+            let scalar_ref = (d * d * dim as f64) as f32;
+            for (row, &got_row) in got_batch.iter().enumerate() {
+                assert_eq!(
+                    got_row.to_bits(),
+                    got_pair.to_bits(),
+                    "const probe dim={dim} row={row}: batch={got_row} pair={got_pair}"
+                );
+            }
+            assert!(
+                approx::relative_eq!(got_pair, scalar_ref, epsilon = 1e-6, max_relative = 1e-6),
+                "const probe dim={dim}: pair={got_pair} vs scalar_ref={scalar_ref}"
+            );
+        }
     }
 
     /// The f64 batch loops off x86 walk `batch` by pointer, sized by `output`,

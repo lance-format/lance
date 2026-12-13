@@ -61,6 +61,27 @@ impl QuantizedRefinementResult {
             vec![Arc::new(distances), Arc::new(row_ids)],
         )?))
     }
+    /// Wrap a freshly constructed, compact, independently owned result batch
+    /// without re-copying its buffers. Callers must only pass newly allocated
+    /// `VECTOR_RESULT_SCHEMA` batches backed by exact-length owned buffers
+    /// (never slices referencing a larger partition or resident column store).
+    pub fn from_owned(batch: RecordBatch) -> Self {
+        debug_assert_eq!(batch.num_columns(), 2);
+        debug_assert_eq!(batch.schema().as_ref(), VECTOR_RESULT_SCHEMA.as_ref());
+        debug_assert_eq!(batch.column(0).null_count(), 0);
+        debug_assert_eq!(batch.column(1).null_count(), 0);
+        debug_assert_eq!(batch.column(0).offset(), 0);
+        debug_assert_eq!(batch.column(1).offset(), 0);
+        debug_assert_eq!(
+            batch.column(0).to_data().buffers()[0].len(),
+            batch.num_rows() * std::mem::size_of::<f32>()
+        );
+        debug_assert_eq!(
+            batch.column(1).to_data().buffers()[0].len(),
+            batch.num_rows() * std::mem::size_of::<u64>()
+        );
+        Self(batch)
+    }
 }
 
 impl DeepSizeOf for QuantizedRefinementResult {
@@ -88,6 +109,16 @@ impl QuantizedRefinementCache {
         dataset: &crate::Dataset,
         index: &IndexMetadata,
         original_query: &Query,
+        options: QuantizedRefinementOptions,
+    ) -> crate::Result<Option<Self>> {
+        Ok(Self::segment_identity(dataset, index, options)
+            .await?
+            .and_then(|segment| segment.for_query(original_query)))
+    }
+
+    pub async fn segment_identity(
+        dataset: &crate::Dataset,
+        index: &IndexMetadata,
         options: QuantizedRefinementOptions,
     ) -> crate::Result<Option<Self>> {
         let location = dataset.manifest_location();
@@ -140,13 +171,23 @@ impl QuantizedRefinementCache {
         // The authoritative manifest generation binds both FRI contents and
         // the segment's effective coverage. Never reuse rankings across snapshots,
         // even when the native immutable-data/translation caches remain reusable.
-        if !write_query_vector(&mut builder, original_query) {
-            return Ok(None);
-        }
         Ok(Some(Self {
             cache: dataset.index_cache.0.clone(),
             identity: builder.finish(),
         }))
+    }
+
+    pub fn for_query(&self, original_query: &Query) -> Option<Self> {
+        let mut builder = KeyBuilder::new(
+            CacheNamespace::root(),
+            QuantizedRefinementKey::type_name(),
+            QuantizedRefinementKey::schema(),
+        );
+        builder.write_fixed_bytes(self.identity.as_bytes());
+        write_query_vector(&mut builder, original_query).then(|| Self {
+            cache: self.cache.clone(),
+            identity: builder.finish(),
+        })
     }
 }
 
@@ -293,7 +334,7 @@ impl CacheKey for QuantizedRefinementKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.index.quantized-refinement-key", 2)
+        CacheKeySchema::new("lance.index.quantized-refinement-key", 3)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {

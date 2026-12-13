@@ -1,0 +1,755 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use super::*;
+use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
+
+fn score_candidate(candidate: &DocCandidate<u64>, scorer: &dyn Scorer) -> f32 {
+    let mut freqs = candidate.freqs.clone();
+    freqs.sort_unstable_by_key(|(term_idx, _)| *term_idx);
+    normalize_fts_score(freqs.iter().fold(0.0_f32, |acc, (_, freq)| {
+        acc + scorer.doc_weight(*freq, candidate.doc_length)
+    }))
+}
+
+#[test]
+fn test_fts_search_after_negative_zero_and_ordering() {
+    let cursor = FtsSearchAfter::new(-0.0_f32, 10);
+    assert_eq!(cursor.score_bits, 0.0_f32.to_bits());
+    assert!(!cursor.accepts(-0.0_f32, 10));
+    assert!(!cursor.accepts(0.0_f32, 10));
+    assert!(!cursor.accepts(0.0_f32, 9));
+    assert!(cursor.accepts(-0.0_f32, 11));
+    assert!(cursor.accepts(0.0_f32, 11));
+    assert!(cursor.accepts(-0.5_f32, 0));
+    assert!(!cursor.accepts(0.5_f32, u64::MAX));
+}
+
+#[rstest]
+#[case(Operator::Or)]
+#[case(Operator::And)]
+fn test_search_after_500_way_tie_across_blocks(#[case] operator: Operator) -> Result<()> {
+    const NUM_DOCS: usize = 500;
+    const PAGE_SIZE: usize = 7;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let doc_lengths = vec![5u32; NUM_DOCS];
+
+    let posting_a = generate_impact_posting_list_with_freqs(
+        doc_ids.clone(),
+        freqs.clone(),
+        doc_lengths.clone(),
+    );
+    let posting_b = generate_impact_posting_list_with_freqs(doc_ids, freqs, doc_lengths);
+
+    // Scramble `doc_id -> row_addr` non-monotonically so later posting entries
+    // have smaller `_rowaddr`s than earlier ones (mimicking fragment reuse).
+    let row_addrs: Vec<u64> = (0..NUM_DOCS)
+        .map(|i| {
+            let frag = ((NUM_DOCS - 1 - i) % 13) as u64;
+            let off = ((i * 37) % NUM_DOCS) as u64;
+            (frag << 32) | off
+        })
+        .collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 5);
+    }
+
+    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut collected: Vec<(u64, f32)> = Vec::new();
+    let mut pages = 0usize;
+
+    loop {
+        let postings = vec![
+            PostingIterator::with_query_weight(
+                "alpha".to_owned(),
+                0,
+                0,
+                1.0,
+                posting_a.clone(),
+                NUM_DOCS,
+            ),
+            PostingIterator::with_query_weight(
+                "beta".to_owned(),
+                1,
+                1,
+                1.0,
+                posting_b.clone(),
+                NUM_DOCS,
+            ),
+        ];
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(operator, postings.into_iter(), &docs, UnitScorer)
+            .with_search_after(SearchAfterConfig {
+                after,
+                resolve_row_addr: &resolver,
+                boost: 1.0,
+            });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut scored: Vec<(u64, f32)> = hits
+            .iter()
+            .map(|hit| (hit.document, score_candidate(hit, &UnitScorer)))
+            .collect();
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pages += 1;
+        assert!(scored.len() <= PAGE_SIZE);
+        collected.extend(scored.iter().copied());
+        if scored.len() < PAGE_SIZE {
+            break;
+        }
+        let &(last_doc, last_score) = scored.last().unwrap();
+        after = Some(FtsSearchAfter::new(last_score, last_doc));
+    }
+
+    assert_eq!(pages, NUM_DOCS.div_ceil(PAGE_SIZE));
+    assert_eq!(collected.len(), NUM_DOCS);
+
+    // Every doc has identical score = 2.0, so the exact oracle is sorted by `_rowaddr ASC`.
+    let mut expected: Vec<(u64, f32)> = row_addrs.into_iter().map(|addr| (addr, 2.0)).collect();
+    expected.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    assert_eq!(collected, expected);
+    Ok(())
+}
+
+#[rstest]
+#[case(Operator::Or)]
+#[case(Operator::And)]
+fn test_search_after_evicted_tie_3_posting_counterexample(
+    #[case] operator: Operator,
+) -> Result<()> {
+    // 3 postings across 400 docs spanning 4 blocks with varied frequencies,
+    // repeated tied score plateaus, and non-monotonic `doc_id -> row_addr` mapping.
+    const NUM_DOCS: usize = 400;
+    const PAGE_SIZE: usize = 3;
+
+    let mut ids_a = Vec::new();
+    let mut freqs_a = Vec::new();
+    let mut lens_a = Vec::new();
+    let mut ids_b = Vec::new();
+    let mut freqs_b = Vec::new();
+    let mut lens_b = Vec::new();
+    let mut ids_c = Vec::new();
+    let mut freqs_c = Vec::new();
+    let mut lens_c = Vec::new();
+
+    // Reverse row_addr order relative to posting doc_id order so every tie group's
+    // winning (lowest) `_rowaddr` sits at the END of the posting block.
+    let row_addrs: Vec<u64> = (0..NUM_DOCS).map(|i| (NUM_DOCS - i) as u64).collect();
+    let mut docs = DocSet::default();
+    let mut oracle: Vec<(u64, f32)> = Vec::new();
+
+    for (i, &row_addr) in row_addrs.iter().enumerate() {
+        let len = 4u32 + (i % 3) as u32;
+        docs.append(row_addr, len);
+        let in_a = operator == Operator::And || i % 2 == 0 || i % 5 == 0;
+        let in_b = operator == Operator::And || i % 3 == 0 || i % 5 == 0;
+        let in_c = operator == Operator::And || i % 4 == 0 || i % 5 == 0;
+
+        let mut score = 0.0_f32;
+        if in_a {
+            let f = 1u32 + (i % 3) as u32;
+            ids_a.push(i as u32);
+            freqs_a.push(f);
+            lens_a.push(len);
+            score += bm25_doc_weight_with_norm(f, 0.3 + len as f32 * 0.1);
+        }
+        if in_b {
+            let f = 1u32 + ((i + 1) % 3) as u32;
+            ids_b.push(i as u32);
+            freqs_b.push(f);
+            lens_b.push(len);
+            score += bm25_doc_weight_with_norm(f, 0.3 + len as f32 * 0.1);
+        }
+        if in_c {
+            let f = 1u32 + ((i + 2) % 3) as u32;
+            ids_c.push(i as u32);
+            freqs_c.push(f);
+            lens_c.push(len);
+            score += bm25_doc_weight_with_norm(f, 0.3 + len as f32 * 0.1);
+        }
+        if in_a || in_b || in_c {
+            oracle.push((row_addr, normalize_fts_score(score)));
+        }
+    }
+    oracle.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let p_a = generate_impact_posting_list_with_freqs(ids_a, freqs_a, lens_a);
+    let p_b = generate_impact_posting_list_with_freqs(ids_b, freqs_b, lens_b);
+    let p_c = generate_impact_posting_list_with_freqs(ids_c, freqs_c, lens_c);
+
+    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut collected: Vec<(u64, f32)> = Vec::new();
+
+    loop {
+        let postings = vec![
+            PostingIterator::with_query_weight("a".to_owned(), 0, 0, 1.0, p_a.clone(), NUM_DOCS),
+            PostingIterator::with_query_weight("b".to_owned(), 1, 1, 1.0, p_b.clone(), NUM_DOCS),
+            PostingIterator::with_query_weight("c".to_owned(), 2, 2, 1.0, p_c.clone(), NUM_DOCS),
+        ];
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(operator, postings.into_iter(), &docs, VariedBm25ShapeScorer)
+            .with_search_after(SearchAfterConfig {
+                after,
+                resolve_row_addr: &resolver,
+                boost: 1.0,
+            });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut scored: Vec<(u64, f32)> = hits
+            .iter()
+            .map(|hit| (hit.document, score_candidate(hit, &VariedBm25ShapeScorer)))
+            .collect();
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        collected.extend(scored.iter().copied());
+        if scored.len() < PAGE_SIZE {
+            break;
+        }
+        let &(last_doc, last_score) = scored.last().unwrap();
+        after = Some(FtsSearchAfter::new(last_score, last_doc));
+    }
+
+    assert_eq!(collected, oracle);
+    Ok(())
+}
+
+#[rstest]
+#[case(0)]
+#[case(1)]
+fn test_search_after_phrase_ties_across_blocks(#[case] slop: u32) -> Result<()> {
+    const NUM_DOCS: usize = 300;
+    const PAGE_SIZE: usize = 5;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let pos_a: Vec<Vec<u32>> = (0..NUM_DOCS).map(|_| vec![0]).collect();
+    // Half of docs match with slop 0 (pos 1), the other half match only with slop >= 1 (pos 2).
+    let pos_b: Vec<Vec<u32>> = (0..NUM_DOCS)
+        .map(|i| if i % 2 == 0 { vec![1] } else { vec![2] })
+        .collect();
+
+    let posting_a = generate_posting_list_with_positions(doc_ids.clone(), pos_a, 1.0, true);
+    let posting_b = generate_posting_list_with_positions(doc_ids, pos_b, 1.0, true);
+
+    let row_addrs: Vec<u64> = (0..NUM_DOCS)
+        .map(|i| ((NUM_DOCS - i) as u64) * 10)
+        .collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 4);
+    }
+
+    let params = FtsSearchParams::new()
+        .with_limit(Some(PAGE_SIZE))
+        .with_phrase_slop(Some(slop));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut collected: Vec<(u64, f32)> = Vec::new();
+
+    loop {
+        let postings = vec![
+            PostingIterator::with_query_weight(
+                "quick".to_owned(),
+                0,
+                0,
+                1.0,
+                posting_a.clone(),
+                NUM_DOCS,
+            ),
+            PostingIterator::with_query_weight(
+                "brown".to_owned(),
+                1,
+                1,
+                1.0,
+                posting_b.clone(),
+                NUM_DOCS,
+            ),
+        ];
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(Operator::And, postings.into_iter(), &docs, UnitScorer)
+            .with_search_after(SearchAfterConfig {
+                after,
+                resolve_row_addr: &resolver,
+                boost: 1.0,
+            });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut scored: Vec<(u64, f32)> = hits
+            .iter()
+            .map(|hit| (hit.document, score_candidate(hit, &UnitScorer)))
+            .collect();
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        collected.extend(scored.iter().copied());
+        if scored.len() < PAGE_SIZE {
+            break;
+        }
+        let &(last_doc, last_score) = scored.last().unwrap();
+        after = Some(FtsSearchAfter::new(last_score, last_doc));
+    }
+
+    let mut expected: Vec<(u64, f32)> = (0..NUM_DOCS)
+        .filter(|i| slop >= 1 || i % 2 == 0)
+        .map(|i| (row_addrs[i], 2.0))
+        .collect();
+    expected.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    assert_eq!(collected, expected);
+    Ok(())
+}
+
+#[test]
+fn test_search_after_maxscore_two_term_f64_vs_f32_rounding_counterexample() -> Result<()> {
+    // Gate 2 R1 Finding 1: 1,024 equal-length documents, term DFs 768 and 389.
+    // With unit doc weights, f64 sum of the two IDFs is 1.255591332912445 while
+    // f32 addition rounds UP to 1.2555913925170898. Without outward f32 rounding
+    // of MaxScore's prefix bound, MaxScore skips later blocks holding equal-score
+    // winners with smaller `_rowaddr`s.
+    use crate::scalar::inverted::scorer::idf;
+
+    const NUM_DOCS: usize = 1024;
+    const PAGE_SIZE: usize = 3;
+
+    let w_a = idf(768, NUM_DOCS);
+    let w_b = idf(389, NUM_DOCS);
+    let f64_sum = f64::from(w_a) + f64::from(w_b);
+    let f32_sum = w_a + w_b;
+    assert!(
+        f64_sum < f64::from(f32_sum),
+        "counterexample requires f64_sum ({f64_sum}) < f32_sum ({f32_sum})"
+    );
+
+    // Every doc appears in both postings (equal length 1, freq 1), across 8
+    // compressed impact blocks; reverse `_rowaddr` so the true winner (smallest
+    // `_rowaddr`) lives in the LAST compressed block.
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let lengths = vec![1u32; NUM_DOCS];
+    let list_a =
+        generate_impact_posting_list_with_freqs(doc_ids.clone(), freqs.clone(), lengths.clone());
+    let list_b = generate_impact_posting_list_with_freqs(doc_ids, freqs, lengths);
+
+    let row_addrs: Vec<u64> = (0..NUM_DOCS).map(|i| (NUM_DOCS - i) as u64).collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 1);
+    }
+
+    struct FixedWeightUnitScorer {
+        w_a: f32,
+        w_b: f32,
+    }
+    impl Scorer for FixedWeightUnitScorer {
+        fn query_weight(&self, token: &str) -> f32 {
+            if token == "a" { self.w_a } else { self.w_b }
+        }
+        fn doc_weight(&self, _freq: u32, _doc_tokens: u32) -> f32 {
+            1.0
+        }
+        fn doc_weight_upper_bound(&self) -> Option<f32> {
+            Some(1.0)
+        }
+    }
+
+    let scorer = FixedWeightUnitScorer { w_a, w_b };
+    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut collected: Vec<(u64, f32)> = Vec::new();
+
+    loop {
+        let postings = vec![
+            PostingIterator::with_query_weight("a".to_owned(), 0, 0, w_a, list_a.clone(), NUM_DOCS),
+            PostingIterator::with_query_weight("b".to_owned(), 1, 1, w_b, list_b.clone(), NUM_DOCS),
+        ];
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(
+            Operator::Or,
+            postings.into_iter(),
+            &docs,
+            FixedWeightUnitScorer { w_a, w_b },
+        )
+        .with_search_after(SearchAfterConfig {
+            after,
+            resolve_row_addr: &resolver,
+            boost: 1.0,
+        });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut scored: Vec<(u64, f32)> = hits
+            .iter()
+            .map(|hit| {
+                let mut freqs = hit.freqs.clone();
+                freqs.sort_unstable_by_key(|(term_idx, _)| *term_idx);
+                let s = freqs.iter().fold(0.0_f32, |acc, (term_idx, freq)| {
+                    let qw = if *term_idx == 0 {
+                        scorer.w_a
+                    } else {
+                        scorer.w_b
+                    };
+                    acc + qw * scorer.doc_weight(*freq, hit.doc_length)
+                });
+                (hit.document, normalize_fts_score(s))
+            })
+            .collect();
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        collected.extend(scored.iter().copied());
+        if scored.len() < PAGE_SIZE {
+            break;
+        }
+        let &(last_doc, last_score) = scored.last().unwrap();
+        after = Some(FtsSearchAfter::new(last_score, last_doc));
+    }
+
+    let mut expected: Vec<(u64, f32)> = row_addrs
+        .into_iter()
+        .map(|addr| (addr, normalize_fts_score(f32_sum)))
+        .collect();
+    expected.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    assert_eq!(collected, expected);
+    Ok(())
+}
+
+#[test]
+fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after() -> Result<()> {
+    // Gate 2 R1 Finding 8: a term present in all 10M docs has `idf == 0.0_f32`.
+    // Both ordinary MaxScore and search-after MaxScore must agree on admitting
+    // valid zero-score matches when the heap is not yet full.
+    use crate::scalar::inverted::scorer::idf;
+
+    let zero_idf = idf(10_000_000, 10_000_000);
+    assert_eq!(zero_idf, 0.0_f32);
+
+    const NUM_DOCS: usize = 256;
+    const PAGE_SIZE: usize = 16;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let lengths = vec![2u32; NUM_DOCS];
+    let list = generate_impact_posting_list_with_freqs(doc_ids, freqs, lengths);
+
+    let row_addrs: Vec<u64> = (0..NUM_DOCS).map(|i| (NUM_DOCS - i) as u64).collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 2);
+    }
+
+    struct ZeroIdfScorer;
+    impl Scorer for ZeroIdfScorer {
+        fn query_weight(&self, _token: &str) -> f32 {
+            0.0
+        }
+        fn doc_weight(&self, _freq: u32, _doc_tokens: u32) -> f32 {
+            1.0
+        }
+        fn doc_weight_upper_bound(&self) -> Option<f32> {
+            Some(1.0)
+        }
+    }
+
+    let mut expected = row_addrs.clone();
+    expected.sort_unstable();
+
+    // 1 & 2. Verify BOTH MaxScore and Classic WAND (`LANCE_FTS_MAXSCORE=0`)
+    // admit every zero-score match for ordinary search AND paginated search-after.
+    for use_maxscore in [true, false] {
+        let ordinary_posting = PostingIterator::with_query_weight(
+            "common".to_owned(),
+            0,
+            0,
+            zero_idf,
+            list.clone(),
+            NUM_DOCS,
+        );
+        let mut ordinary_wand = Wand::new(
+            Operator::Or,
+            std::iter::once(ordinary_posting),
+            &docs,
+            ZeroIdfScorer,
+        )
+        .with_use_maxscore(use_maxscore);
+        let ordinary_hits = ordinary_wand.search(
+            &FtsSearchParams::new().with_limit(Some(NUM_DOCS)),
+            &NoOpMetricsCollector,
+        )?;
+        assert_eq!(
+            ordinary_hits.len(),
+            NUM_DOCS,
+            "ordinary zero-score search dropped matches with use_maxscore={use_maxscore}"
+        );
+
+        let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+        let mut after: Option<FtsSearchAfter> = None;
+        let mut paged: Vec<u64> = Vec::new();
+        loop {
+            let posting = PostingIterator::with_query_weight(
+                "common".to_owned(),
+                0,
+                0,
+                zero_idf,
+                list.clone(),
+                NUM_DOCS,
+            );
+            let resolver = |key: u64| Ok(Some(key));
+            let mut wand = Wand::new(Operator::Or, std::iter::once(posting), &docs, ZeroIdfScorer)
+                .with_use_maxscore(use_maxscore)
+                .with_search_after(SearchAfterConfig {
+                    after,
+                    resolve_row_addr: &resolver,
+                    boost: 1.0,
+                });
+            let hits = wand.search(&params, &NoOpMetricsCollector)?;
+            if hits.is_empty() {
+                break;
+            }
+            let mut page_addrs: Vec<u64> = hits.into_iter().map(|h| h.document).collect();
+            page_addrs.sort_unstable();
+            paged.extend_from_slice(&page_addrs);
+            if page_addrs.len() < PAGE_SIZE {
+                break;
+            }
+            after = Some(FtsSearchAfter::new(0.0, *page_addrs.last().unwrap()));
+        }
+        assert_eq!(
+            paged, expected,
+            "paginated zero-score search diverged with use_maxscore={use_maxscore}"
+        );
+    }
+
+    // 3. Sparse-prefilter OR (`flat_search`, runs before MaxScore selection when
+    // <= 10% of documents are selected) must also admit all selected zero-score docs.
+    struct SparsePrefilterDocs<'a> {
+        inner: &'a DocSet,
+        selected: Vec<(u64, u64)>,
+    }
+    impl WandDocuments for SparsePrefilterDocs<'_> {
+        type Candidate = u64;
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+
+        fn doc_length(&self, doc: &DocInfo) -> u32 {
+            self.inner.doc_length(doc)
+        }
+
+        fn scoring_norms(&self) -> Option<&[u8]> {
+            self.inner.scoring_norms()
+        }
+
+        fn scoring_num_tokens(&self, doc_id: u32) -> u32 {
+            self.inner.scoring_num_tokens(doc_id)
+        }
+
+        fn document_key(&self, doc: &DocInfo) -> Option<u64> {
+            self.inner.document_key(doc)
+        }
+
+        fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64> {
+            self.inner.document_key_for_doc_id(doc_id)
+        }
+
+        fn candidate_from_key(&self, key: u64) -> Self::Candidate {
+            key
+        }
+
+        fn flat_documents(&self) -> Option<FlatDocuments<'_>> {
+            Some((self.selected.len(), Box::new(self.selected.iter().copied())))
+        }
+
+        fn flat_doc_length(&self, doc_id: u64, document_key: u64, compressed: bool) -> u32 {
+            self.inner.flat_doc_length(doc_id, document_key, compressed)
+        }
+    }
+
+    let selected: Vec<(u64, u64)> = (0..12usize)
+        .map(|i| {
+            let doc_id = (i * 19) as u64;
+            (doc_id, row_addrs[doc_id as usize])
+        })
+        .collect();
+    let sparse_docs = SparsePrefilterDocs {
+        inner: &docs,
+        selected: selected.clone(),
+    };
+    let mut expected_sparse: Vec<u64> = selected.iter().map(|(_, addr)| *addr).collect();
+    expected_sparse.sort_unstable();
+
+    let ordinary_sparse_posting = PostingIterator::with_query_weight(
+        "common".to_owned(),
+        0,
+        0,
+        zero_idf,
+        list.clone(),
+        NUM_DOCS,
+    );
+    let mut ordinary_sparse_wand = Wand::new(
+        Operator::Or,
+        std::iter::once(ordinary_sparse_posting),
+        &sparse_docs,
+        ZeroIdfScorer,
+    );
+    let ordinary_sparse_hits = ordinary_sparse_wand.search(
+        &FtsSearchParams::new().with_limit(Some(selected.len())),
+        &NoOpMetricsCollector,
+    )?;
+    let mut ordinary_sparse_addrs: Vec<u64> = ordinary_sparse_hits
+        .into_iter()
+        .map(|h| h.document)
+        .collect();
+    ordinary_sparse_addrs.sort_unstable();
+    assert_eq!(ordinary_sparse_addrs, expected_sparse);
+
+    let sparse_page_size = 5;
+    let sparse_params = FtsSearchParams::new().with_limit(Some(sparse_page_size));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut paged_sparse: Vec<u64> = Vec::new();
+    loop {
+        let posting = PostingIterator::with_query_weight(
+            "common".to_owned(),
+            0,
+            0,
+            zero_idf,
+            list.clone(),
+            NUM_DOCS,
+        );
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(
+            Operator::Or,
+            std::iter::once(posting),
+            &sparse_docs,
+            ZeroIdfScorer,
+        )
+        .with_search_after(SearchAfterConfig {
+            after,
+            resolve_row_addr: &resolver,
+            boost: 1.0,
+        });
+        let hits = wand.search(&sparse_params, &NoOpMetricsCollector)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut page_addrs: Vec<u64> = hits.into_iter().map(|h| h.document).collect();
+        page_addrs.sort_unstable();
+        paged_sparse.extend_from_slice(&page_addrs);
+        if page_addrs.len() < sparse_page_size {
+            break;
+        }
+        after = Some(FtsSearchAfter::new(0.0, *page_addrs.last().unwrap()));
+    }
+    assert_eq!(paged_sparse, expected_sparse);
+    Ok(())
+}
+
+#[rstest]
+#[case(2.5_f32)]
+#[case(0.37_f32)]
+fn test_search_after_boosted_collector_peak_bounded_and_exact(#[case] boost: f32) -> Result<()> {
+    // Gate 2 R5 Finding 4: positive-boost search-after keeps TopKCollector
+    // strictly bounded at O(limit) even across 512 identical-score ties with
+    // reversed `_rowaddr` order, while producing bit-identical boosted scores.
+    use crate::scalar::inverted::wand::collector::{
+        last_search_after_collector_peak_len, reset_search_after_collector_peak_len,
+    };
+
+    const NUM_DOCS: usize = 512;
+    const PAGE_SIZE: usize = 2;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs: Vec<u32> = (0..NUM_DOCS).map(|i| if i < 400 { 1 } else { 2 }).collect();
+    let doc_lengths: Vec<u32> = vec![5u32; NUM_DOCS];
+
+    let posting = generate_impact_posting_list_with_freqs(doc_ids, freqs.clone(), doc_lengths);
+    let row_addrs: Vec<u64> = (0..NUM_DOCS).map(|i| (NUM_DOCS - i) as u64).collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 5);
+    }
+
+    let mut oracle: Vec<(u64, u32)> = row_addrs
+        .iter()
+        .enumerate()
+        .map(|(i, &addr)| {
+            let raw = VariedBm25ShapeScorer.doc_weight(freqs[i], 5);
+            let boosted = normalize_fts_score(raw * boost);
+            (addr, boosted.to_bits())
+        })
+        .collect();
+    oracle.sort_unstable_by(|a, b| {
+        f32::from_bits(b.1)
+            .total_cmp(&f32::from_bits(a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut collected: Vec<(u64, u32)> = Vec::new();
+    let mut pages = 0usize;
+
+    loop {
+        reset_search_after_collector_peak_len();
+        let posting_iter = PostingIterator::with_query_weight(
+            "common".to_owned(),
+            0,
+            0,
+            1.0,
+            posting.clone(),
+            NUM_DOCS,
+        );
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(
+            Operator::Or,
+            std::iter::once(posting_iter),
+            &docs,
+            VariedBm25ShapeScorer,
+        )
+        .with_search_after(SearchAfterConfig {
+            after,
+            resolve_row_addr: &resolver,
+            boost,
+        });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        assert!(
+            last_search_after_collector_peak_len() <= PAGE_SIZE,
+            "boosted TopKCollector peak {} exceeded PAGE_SIZE {PAGE_SIZE}",
+            last_search_after_collector_peak_len()
+        );
+        if hits.is_empty() {
+            break;
+        }
+        let mut scored: Vec<(u64, u32)> = hits
+            .iter()
+            .map(|hit| {
+                let raw = score_candidate(hit, &VariedBm25ShapeScorer);
+                (hit.document, normalize_fts_score(raw * boost).to_bits())
+            })
+            .collect();
+        scored.sort_unstable_by(|a, b| {
+            f32::from_bits(b.1)
+                .total_cmp(&f32::from_bits(a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        pages += 1;
+        assert!(scored.len() <= PAGE_SIZE);
+        collected.extend(scored.iter().copied());
+        if scored.len() < PAGE_SIZE {
+            break;
+        }
+        let &(last_doc, last_score_bits) = scored.last().unwrap();
+        after = Some(FtsSearchAfter::new(
+            f32::from_bits(last_score_bits),
+            last_doc,
+        ));
+    }
+
+    assert_eq!(pages, NUM_DOCS.div_ceil(PAGE_SIZE));
+    assert_eq!(collected, oracle);
+    Ok(())
+}

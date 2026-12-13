@@ -19,6 +19,7 @@ pub(super) mod hnsw_statistics;
 pub mod ivf;
 mod partition_artifact;
 pub mod pq;
+pub mod sq;
 pub mod utils;
 
 #[cfg(test)]
@@ -812,6 +813,18 @@ pub(crate) fn vector_quantizer_minimum_rows(stages: &[StageParams]) -> Option<us
     })
 }
 
+/// Vectors a whole-table build needs before it can train: the quantizer's
+/// floor, else one if a stage learns from vectors (IVF centroids not
+/// supplied, SQ bounds), else none.
+pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
+    let learns = stages.iter().any(|stage| match stage {
+        StageParams::Ivf(ivf) => ivf.centroids.is_none(),
+        StageParams::SQ(sq) => sq.model.is_none(),
+        _ => false,
+    });
+    vector_quantizer_minimum_rows(stages).unwrap_or(usize::from(learns))
+}
+
 /// Prepare the shared build inputs used by both direct local builds and
 /// staged shard builds.
 ///
@@ -871,9 +884,7 @@ async fn prepare_vector_segment_build(
     }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(format!(
             "{mode}: multivector type supports only cosine distance"
         )));
@@ -2074,9 +2085,7 @@ pub(crate) async fn build_vector_index_incremental(
     };
 
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(
             "Build Vector Index: multivector type supports only cosine distance".to_string(),
         ));
@@ -2422,6 +2431,11 @@ pub(crate) async fn build_empty_vector_index(
             "precomputed_partition_artifact_uri requires building an index with rows",
         ));
     }
+    if matches!(params.stages.last(), Some(StageParams::SQ(sq)) if sq.model.is_some()) {
+        return Err(Error::invalid_input(
+            "A shared SQ model requires a data build",
+        ));
+    }
     Ok(Vec::new())
 }
 
@@ -2478,6 +2492,7 @@ pub(crate) async fn open_vector_index(
     uuid: &Uuid,
     vec_idx: &lance_index::pb::VectorIndex,
     reader: Arc<dyn Reader>,
+    metadata_offset: usize,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
 ) -> Result<Arc<dyn VectorIndex>> {
     let metric_type = pb::VectorMetricType::try_from(vec_idx.metric_type)?.into();
@@ -2524,11 +2539,23 @@ pub(crate) async fn open_vector_index(
                     )));
                 };
                 let pq = ProductQuantizer::from_proto(pq_proto, metric_type)?;
-                last_stage = Some(Arc::new(PQIndex::new(
-                    pq,
-                    metric_type,
-                    frag_reuse_index.clone(),
-                )));
+                let num_rows = vec_idx
+                    .stages
+                    .iter()
+                    .filter_map(|stage| match stage.stage.as_ref() {
+                        Some(Stage::Ivf(ivf)) => Some(ivf.lengths.iter()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|len| *len as usize)
+                    .sum();
+                let is_packed = pq::stores_packed_codes(&pq, num_rows, metadata_offset);
+                let pq_index = PQIndex::new(pq, metric_type, frag_reuse_index.clone());
+                last_stage = Some(Arc::new(if is_packed {
+                    pq_index
+                } else {
+                    pq_index.with_unpacked_codes()
+                }));
             }
             Some(Stage::Diskann(_)) => {
                 return Err(Error::index(
@@ -2844,7 +2871,7 @@ pub async fn initialize_vector_index(
 
     let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
 
-    let new_idx = IndexMetadata {
+    let mut new_idx = IndexMetadata {
         uuid: new_uuid,
         name: source_index.name.clone(),
         fields: vec![field.id],
@@ -2858,7 +2885,10 @@ pub async fn initialize_vector_index(
         files: Some(summary.files),
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
+    new_idx.minor_version = crate::index::segment::written_minor_version(&new_idx);
 
     let transaction = Transaction::new(
         target_dataset.manifest.version,
@@ -2919,7 +2949,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
 fn derive_sq_params(sq_quantizer: &ScalarQuantizer) -> SQBuildParams {
     SQBuildParams {
         num_bits: sq_quantizer.num_bits(),
-        sample_rate: 256, // Default
+        ..Default::default()
     }
 }
 
@@ -3096,7 +3126,7 @@ mod tests {
     use crate::dataset::{Dataset, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-    use arrow_array::types::{Float32Type, Int32Type};
+    use arrow_array::types::{Float32Type, Int8Type, Int32Type};
     use arrow_array::{
         Array, FixedSizeListArray, Float16Array, Float32Array, Int32Array, RecordBatch,
         RecordBatchIterator,
@@ -3357,6 +3387,157 @@ mod tests {
         let err = params.validate_quantizer_params().unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(err.to_string().contains("IVF_RQ num_bits"), "{err}");
+    }
+
+    /// Reads of the dataset's store between the start and end of the
+    /// `train_quantizer` stage.
+    #[derive(Debug, Default)]
+    struct TrainQuantizerReads {
+        tracker: lance_io::utils::tracking_store::IOTracker,
+        read_iops: std::sync::Mutex<Option<u64>>,
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexBuildProgress for TrainQuantizerReads {
+        async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let _ = self.tracker.incremental_stats();
+            }
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let reads = self.tracker.incremental_stats().read_iops;
+                *self.read_iops.lock().unwrap() = Some(reads);
+            }
+            Ok(())
+        }
+    }
+
+    /// With a supplied PQ codebook, training the quantizer needs no data, so
+    /// the `train_quantizer` stage must not read the dataset to sample it.
+    #[tokio::test]
+    async fn test_pq_build_with_codebook_does_not_sample_training_data() {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1024))
+            .await
+            .unwrap();
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook = Arc::new(Float32Array::from(vec![0.0; 16 * DIM]));
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
+
+        let progress = Arc::new(TrainQuantizerReads {
+            tracker: dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_tracker()
+                .clone(),
+            ..Default::default()
+        });
+        build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*progress.read_iops.lock().unwrap(), Some(0));
+    }
+
+    /// An `Int8` column is quantized as `Float32` residuals, so a supplied
+    /// codebook must be `Float32`: the skip-sampling path has to reject any
+    /// other type, as the training path does, and still read nothing.
+    #[rstest::rstest]
+    #[case::f32_codebook_l2(MetricType::L2, DataType::Float32, None)]
+    #[case::f16_codebook_l2(
+        MetricType::L2,
+        DataType::Float16,
+        Some("does not match the vector value type")
+    )]
+    // Pins parity with the training path, not a supported feature: `normalize_fsl_owned` is
+    // float-only, so `Int8` + Cosine already fails there. Update this case if that changes.
+    #[case::f32_codebook_cosine(
+        MetricType::Cosine,
+        DataType::Float32,
+        Some("Normalize only supports float")
+    )]
+    #[tokio::test]
+    async fn test_pq_codebook_int8_column_validates_effective_type(
+        #[case] metric: MetricType,
+        #[case] codebook_type: DataType,
+        #[case] expected_err: Option<&str>,
+    ) {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Int8Type>((DIM as u32).into()))
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1024))
+            .await
+            .unwrap();
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook: Arc<dyn Array> = match codebook_type {
+            DataType::Float32 => Arc::new(Float32Array::from(vec![0.0; 16 * DIM])),
+            _ => Arc::new(Float16Array::from(vec![half::f16::ZERO; 16 * DIM])),
+        };
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
+
+        let progress = Arc::new(TrainQuantizerReads {
+            tracker: dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_tracker()
+                .clone(),
+            ..Default::default()
+        });
+        let result = build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            progress.clone(),
+        )
+        .await
+        .map(|_| ());
+
+        match expected_err {
+            // The quantizer stage completes, and it read nothing.
+            None => assert_eq!(*progress.read_iops.lock().unwrap(), Some(0), "{result:?}"),
+            // The stage fails before `stage_complete`, so read the tracker directly: it
+            // was reset when the stage started.
+            Some(msg) => {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(msg), "{err}");
+                assert_eq!(progress.tracker.incremental_stats().read_iops, 0);
+            }
+        }
     }
 
     #[rstest::rstest]
@@ -4067,6 +4248,11 @@ mod tests {
             .unwrap();
 
         // Initialize IVF_FLAT index on target
+        target_dataset
+            .start_tracking_index_minor_versions()
+            .await
+            .unwrap();
+        crate::index::segment::test_minor_version::set(1);
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
@@ -4079,6 +4265,7 @@ mod tests {
         // Verify index was created
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
+        assert_eq!(target_indices[0].minor_version, 1);
         assert_eq!(
             target_indices[0].name, "vector_ivf_flat",
             "Index name should match"
@@ -4391,7 +4578,7 @@ mod tests {
             saw_train_ivf_progress_after_complete: AtomicBool,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for RecordingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())

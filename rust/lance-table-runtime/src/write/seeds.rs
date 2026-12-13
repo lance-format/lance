@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use arrow_array::RecordBatch;
-use async_trait::async_trait;
+use lance_derive::async_trait;
 use std::collections::HashMap;
 
 use lance_core::{Result, datatypes::Schema};

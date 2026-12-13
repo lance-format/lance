@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
+use lance_derive::async_trait;
 use lance_index::{
     FtsPrewarmResult, IndexParams, IndexType, PrewarmOptions, optimize::OptimizeOptions,
 };
@@ -47,7 +48,7 @@ pub struct IndexSegmentStatistics {
 /// Each segment is stored independently and will become one manifest entry when committed.
 /// The logical index name is provided separately by the commit API, while physical field and
 /// dataset-version provenance travel with the segment.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct IndexSegment {
     /// Unique ID of the physical segment.
     uuid: Uuid,
@@ -68,6 +69,28 @@ pub struct IndexSegment {
     clustering_id: Option<u32>,
     /// Generic metadata published with the segment; see `IndexMetadata::metadata`.
     metadata: HashMap<String, String>,
+    /// The minor version of the layout its writer produced; see
+    /// `IndexMetadata::minor_version`.
+    minor_version: u32,
+    /// Optional footer-size hints carried from uncommitted index builds:
+    /// `path -> (size_bytes, file_metadata_size_bytes)`. Preserved on commit
+    /// only when the listed file on storage has the matching `size_bytes`.
+    file_metadata_sizes: HashMap<String, (u64, NonZeroU64)>,
+}
+
+impl PartialEq for IndexSegment {
+    fn eq(&self, other: &Self) -> bool {
+        self.uuid == other.uuid
+            && self.fragment_bitmap == other.fragment_bitmap
+            && self.fields == other.fields
+            && self.covering_fields == other.covering_fields
+            && self.index_details == other.index_details
+            && self.index_version == other.index_version
+            && self.dataset_version == other.dataset_version
+            && self.clustering_id == other.clustering_id
+            && self.metadata == other.metadata
+            && self.minor_version == other.minor_version
+    }
 }
 
 impl IndexSegment {
@@ -96,7 +119,21 @@ impl IndexSegment {
             dataset_version,
             clustering_id: None,
             metadata: HashMap::new(),
+            minor_version: 0,
+            file_metadata_sizes: HashMap::new(),
         }
+    }
+
+    /// Publish the segment with the minor version of the layout its writer
+    /// produced. Without it, the segment records minor version 0.
+    pub fn with_minor_version(mut self, minor_version: u32) -> Self {
+        self.minor_version = minor_version;
+        self
+    }
+
+    /// Return the minor version of the segment's layout.
+    pub fn minor_version(&self) -> u32 {
+        self.minor_version
     }
 
     /// Publish the segment with a clustering reference and generic metadata.
@@ -187,6 +224,10 @@ impl IndexSegment {
         self.dataset_version
     }
 
+    pub(crate) fn file_metadata_sizes(&self) -> &HashMap<String, (u64, NonZeroU64)> {
+        &self.file_metadata_sizes
+    }
+
     /// Consume the segment and return its component parts.
     pub fn into_parts(
         self,
@@ -219,9 +260,22 @@ pub trait IntoIndexSegment {
 
 impl IndexSegment {
     /// The segment as index metadata under `name`, for machinery that works
-    /// on manifest entries (the commit-time replay). Files are not carried:
-    /// the commit collects them from the index directory.
+    /// on manifest entries (the commit-time replay). Any known file-metadata
+    /// size hints are carried through so commit-time listing can preserve them
+    /// when on-storage file sizes still match.
     pub(crate) fn into_metadata(self, name: &str) -> IndexMetadata {
+        let files = (!self.file_metadata_sizes.is_empty()).then(|| {
+            self.file_metadata_sizes
+                .into_iter()
+                .map(
+                    |(path, (size_bytes, meta_size))| lance_table::format::IndexFile {
+                        path,
+                        size_bytes,
+                        file_metadata_size_bytes: Some(meta_size),
+                    },
+                )
+                .collect()
+        });
         IndexMetadata {
             uuid: self.uuid,
             fields: self.fields,
@@ -233,9 +287,11 @@ impl IndexSegment {
             index_version: self.index_version,
             created_at: None,
             base_id: None,
-            files: None,
+            files,
             clustering_id: self.clustering_id,
             metadata: self.metadata,
+            local_fragment_aliases: Default::default(),
+            minor_version: self.minor_version,
         }
     }
 }
@@ -248,6 +304,12 @@ impl IntoIndexSegment for IndexSegment {
 
 impl IntoIndexSegment for IndexMetadata {
     fn into_index_segment(self) -> Result<IndexSegment> {
+        if !self.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids. Rewrite the index files before committing the segment",
+                self.uuid
+            )));
+        }
         let fragment_bitmap = self.fragment_bitmap.ok_or_else(|| {
             Error::invalid_input(format!(
                 "CreateIndex: segment {} is missing fragment coverage",
@@ -261,7 +323,17 @@ impl IntoIndexSegment for IndexMetadata {
             ))
         })?;
 
-        Ok(IndexSegment::new(
+        let file_metadata_sizes = self
+            .files
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|file| {
+                file.file_metadata_size_bytes
+                    .map(|meta_size| (file.path, (file.size_bytes, meta_size)))
+            })
+            .collect();
+
+        let mut segment = IndexSegment::new(
             self.uuid,
             fragment_bitmap.iter(),
             self.fields,
@@ -270,7 +342,10 @@ impl IntoIndexSegment for IndexMetadata {
             self.dataset_version,
             self.covering_fields,
         )
-        .with_object_metadata(self.clustering_id, self.metadata))
+        .with_object_metadata(self.clustering_id, self.metadata)
+        .with_minor_version(self.minor_version);
+        segment.file_metadata_sizes = file_metadata_sizes;
+        Ok(segment)
     }
 }
 
@@ -582,6 +657,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let segment = metadata.into_index_segment().unwrap();
@@ -640,6 +717,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let segment = metadata.into_index_segment().unwrap();

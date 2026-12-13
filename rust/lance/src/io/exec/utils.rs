@@ -7,10 +7,11 @@ use crate::datatypes::Schema as LanceSchema;
 use lance_datafusion::utils::{
     BYTES_READ_METRIC, ExecutionPlanMetricsSetExt, INDEX_CACHE_HITS_METRIC,
     INDEX_CACHE_MISSES_METRIC, INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC,
-    PARTS_LOADED_METRIC, REQUESTS_METRIC,
+    PARTS_LOADED_METRIC, REQUESTS_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
 };
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
+use lance_io::read_budget::{BudgetReader, QueryId};
 use lance_io::scheduler::{IoStats, ScanScheduler, ScanStats};
 use lance_table::format::IndexMetadata;
 use pin_project::pin_project;
@@ -18,12 +19,11 @@ use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -45,6 +45,7 @@ use lance_arrow::DataTypeExt as _;
 use lance_core::error::{CloneableResult, Error};
 use lance_core::utils::futures::{Capacity, SharedStreamExt};
 use lance_core::{ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_index::prefilter::FilterLoader;
 use lance_select::{RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
 use tracing::Instrument;
@@ -54,6 +55,7 @@ use super::scalar_index::{ScalarIndexExec, prefilter_upper_to_row_ids};
 use crate::Dataset;
 use crate::dataset::rowids::row_ids_to_row_addrs;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::session::Session;
 
 /// Open fragments on cancellation-safe tasks while preserving the stream's
 /// ordering and readahead bound.
@@ -364,7 +366,7 @@ fn shared_prefilter_future(
             } else {
                 let generation = materialization
                     .next_generation
-                    .fetch_update(
+                    .try_update(
                         std::sync::atomic::Ordering::Relaxed,
                         std::sync::atomic::Ordering::Relaxed,
                         |generation| generation.checked_add(1),
@@ -556,7 +558,7 @@ pub(crate) async fn translate_treemap_to_row_addr_domain(
 /// [`SelectionVectorToPrefilter`], id -> address here) for a scalar-index
 /// prefilter source. Teaching that conversion to stop at the domain its
 /// consumer wants is a follow-up, not a correctness concern.
-async fn row_id_mask_to_row_addr_domain(
+pub(crate) async fn row_id_mask_to_row_addr_domain(
     dataset: &Dataset,
     mask: Arc<RowAddrMask>,
 ) -> Result<Arc<RowAddrMask>> {
@@ -660,34 +662,9 @@ pub(crate) async fn build_prefilter_in_domain(
 }
 
 /// Build a prefilter restricted to `fragments` rather than to the union of
-/// `index_meta`'s fragment bitmaps. See
-/// [`DatasetPreFilter::new_restricted_to_fragments`].
-pub(crate) fn build_prefilter_restricted_to_fragments(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    fragments: RoaringBitmap,
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
-) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
-        context,
-        partition,
-        prefilter_source,
-        masks.external_mask,
-        metrics,
-        ds.clone(),
-    )?;
-    let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter);
-    if let Some(overlay_block) = masks.overlay_block {
-        prefilter = prefilter.with_overlay_block(overlay_block);
-    }
-    Ok(Arc::new(prefilter))
-}
-
-/// Like [`build_prefilter_restricted_to_fragments`], with the same
-/// `address_domain` meaning as [`build_prefilter_in_domain`].
+/// `index_meta`'s fragment bitmaps, with the same `address_domain` meaning as
+/// [`build_prefilter_in_domain`]. See
+/// [`DatasetPreFilter::new_restricted_to_fragments_in_domain`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_prefilter_restricted_to_fragments_in_domain(
     context: Arc<datafusion::execution::TaskContext>,
@@ -850,6 +827,17 @@ impl FilterLoader for ScalarIndexToPrefilter {
 /// Preserve the physical input boundary: only a direct scalar-index node may
 /// hand off an owned mask. Wrappers can recheck data or restrict coverage and
 /// therefore must execute and decode their original stream.
+/// A reader of `session`'s read memory budget for the query `context` runs,
+/// `None` when the session has no budget.
+pub(crate) fn query_read_budget(
+    session: &Session,
+    context: &Arc<datafusion::execution::TaskContext>,
+) -> Option<BudgetReader> {
+    session
+        .read_budget()
+        .map(|budget| budget.reader(QueryId::of(context)))
+}
+
 pub(crate) fn scalar_index_prefilter_loader(
     source: &Arc<dyn ExecutionPlan>,
     partition: usize,
@@ -858,7 +846,7 @@ pub(crate) fn scalar_index_prefilter_loader(
 ) -> Result<Box<dyn FilterLoader>> {
     if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
         Ok(Box::new(ScalarIndexToPrefilter(
-            scalar.prefilter_mask_future(),
+            scalar.prefilter_mask_future(&context),
         )))
     } else {
         Ok(Box::new(
@@ -1306,6 +1294,10 @@ pub struct IndexMetrics {
     selected_segments: Option<Arc<Mutex<BTreeSet<String>>>>,
     timings: [Time; IndexTiming::ALL.len()],
     indices_loaded: Count,
+    /// Registered lazily, so only a plan that searched a scalar index reports it.
+    scalar_index_evaluations: Arc<OnceLock<Count>>,
+    metrics: ExecutionPlanMetricsSet,
+    partition: usize,
     parts_loaded: Count,
     index_comparisons: Count,
     index_cache_hits: Count,
@@ -1316,21 +1308,41 @@ pub struct IndexMetrics {
     /// to `io_metrics` for display via [`IndexMetrics::flush_io`].
     io_stats: IoStats,
     io_metrics: IoMetrics,
+    read_budget: Option<BudgetReader>,
 }
 
 impl IndexMetrics {
+    pub(crate) fn partitions_loaded(&self) -> usize {
+        self.parts_loaded.value()
+    }
+
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             timings: IndexTiming::ALL.map(|stage| metrics.new_time(stage.name(), partition)),
             selected_segments: None,
             indices_loaded: metrics.new_count(INDICES_LOADED_METRIC, partition),
+            scalar_index_evaluations: Default::default(),
+            metrics: metrics.clone(),
+            partition,
             parts_loaded: metrics.new_count(PARTS_LOADED_METRIC, partition),
             index_comparisons: metrics.new_count(INDEX_COMPARISONS_METRIC, partition),
             index_cache_hits: metrics.new_count(INDEX_CACHE_HITS_METRIC, partition),
             index_cache_misses: metrics.new_count(INDEX_CACHE_MISSES_METRIC, partition),
             io_stats: IoStats::new(),
             io_metrics: IoMetrics::new(metrics, partition),
+            read_budget: None,
         }
+    }
+
+    /// Loads index data under `session`'s read memory budget, if it has one,
+    /// as part of the query `context` runs.
+    pub fn with_read_budget(
+        mut self,
+        session: &Session,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> Self {
+        self.read_budget = query_read_budget(session, context);
+        self
     }
 
     /// Publish the I/O accumulated in the per-query sink to the displayed
@@ -1348,6 +1360,14 @@ impl IndexMetrics {
 }
 
 impl MetricsCollector for IndexMetrics {
+    fn record_scalar_index_evaluation(&self) {
+        let evaluations = self.scalar_index_evaluations.get_or_init(|| {
+            self.metrics
+                .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, self.partition)
+        });
+        evaluations.add(1);
+    }
+
     fn records_index_segments(&self) -> bool {
         self.selected_segments.is_some()
     }
@@ -1381,6 +1401,11 @@ impl MetricsCollector for IndexMetrics {
     }
     fn io_stats(&self) -> Option<IoStats> {
         Some(self.io_stats.clone())
+    }
+    fn read_budget(&self) -> Option<BudgetReader> {
+        // A fresh reader holds nothing, so a load never waits behind memory
+        // its own query's other loads hold.
+        self.read_budget.as_ref().map(BudgetReader::sibling)
     }
 }
 

@@ -8,6 +8,7 @@ use std::io::Write;
 use goldenfile::Mint;
 use lance_jsonb::Error;
 use lance_jsonb::Number;
+use lance_jsonb::constants::{MAX_JSON_PATH_DEPTH, MAX_JSON_PATH_LOGICAL_OPERATORS};
 use lance_jsonb::jsonpath::parse_json_path;
 use lance_jsonb::jsonpath::{Expr, Path, PathValue};
 use rstest::rstest;
@@ -90,6 +91,11 @@ fn test_json_path_display_round_trip() {
         r#"$."st\"ore"."b""#,
         r#"$["a\"b"]"#,
         r#"$.x?(@.y == "a\"b")"#,
+        r#"$.x?(@.a == 1 && @.b == 2 && @.c == 3)"#,
+        r#"$.x?(@.a == 1 || @.b == 2 && @.c == 3)"#,
+        r#"$.x?(@.a == 1 && @.b == 2 || @.c == 3)"#,
+        r#"$.x?(@.a == 1 && (@.b == 2 || @.c == 3))"#,
+        r#"$.x?(@.a == 1 && (@.b == 2 && @.c == 3))"#,
     ];
     for case in cases {
         let json_path = parse_json_path(case.as_bytes()).unwrap();
@@ -98,6 +104,22 @@ fn test_json_path_display_round_trip() {
             parse_json_path(text.as_bytes()),
             Ok(json_path),
             "{case} rendered as {text}"
+        );
+    }
+
+    // A flat logical chain renders without a parenthesis per level: with one,
+    // re-parsing would exceed the parser's nesting limit.
+    let chain = |op: &str, operators: usize| {
+        let rest = vec![format!(" {op} @.a == 1"); operators].concat();
+        format!("$.a?(@.a == 1{rest})")
+    };
+    for path in [chain("&&", 100), chain("||", 100), chain("&&", 256)] {
+        let json_path = parse_json_path(path.as_bytes()).unwrap();
+        let text = json_path.to_string();
+        assert_eq!(
+            parse_json_path(text.as_bytes()),
+            Ok(json_path),
+            "{path} rendered as {text}"
         );
     }
 }
@@ -167,12 +189,66 @@ fn test_json_path_error() {
         r#"$[*] ? (@.value > 9E-)"#,
         r#"$[*] ? (@.value > 1.2e+)"#,
         r#"$[*] ? (@.value > 0.9abc)"#,
+        // A string literal or name that is never closed.
+        r#"$."abc"#,
+        r#"$["abc"#,
+        r#"$:"abc"#,
+        r#"$.a?(@.b == "x"#,
+        r#"$."abc\"#,
     ];
 
     for case in cases {
         let res = parse_json_path(case.as_bytes());
         assert_eq!(res, Err(Error::InvalidJsonPath), "{case}");
     }
+}
+
+/// The empty string is a valid key, so an empty quoted name selects it.
+#[rstest::rstest]
+#[case::dot("$.\"\"", Path::DotField(std::borrow::Cow::Borrowed("")))]
+#[case::bracket("$[\"\"]", Path::ObjectField(std::borrow::Cow::Borrowed("")))]
+#[case::colon("$:\"\"", Path::ColonField(std::borrow::Cow::Borrowed("")))]
+fn test_json_path_empty_name(#[case] path: &str, #[case] expected: Path) {
+    let json_path = parse_json_path(path.as_bytes()).unwrap();
+    assert_eq!(json_path.paths.len(), 2);
+    assert_eq!(json_path.paths[0], Path::Root);
+    assert_eq!(json_path.paths[1], expected);
+}
+
+/// Every recursive rule of the grammar consumes a parenthesis, so the
+/// nesting depth bounds the parser's recursion; and every `&&` or `||` adds
+/// a level to the parsed tree, whose drop recurses. A path past either bound
+/// is rejected instead of overflowing the stack.
+#[test]
+fn test_json_path_past_the_recursion_limit_is_rejected() {
+    let nested = |depth: usize| format!("$.a?({}@.a == 1{})", "(".repeat(depth), ")".repeat(depth));
+    // The filter's own `$?(` is one of the levels.
+    assert!(parse_json_path(nested(MAX_JSON_PATH_DEPTH - 1).as_bytes()).is_ok());
+    assert_eq!(
+        parse_json_path(nested(MAX_JSON_PATH_DEPTH).as_bytes()),
+        Err(Error::InvalidJsonPath)
+    );
+    assert_eq!(
+        parse_json_path(format!("$.a?({}", "(".repeat(50_000)).as_bytes()),
+        Err(Error::InvalidJsonPath)
+    );
+    // Parentheses inside a string literal are not nesting.
+    let quoted = format!("$.a?(@.a == \"{}\")", "(".repeat(100));
+    assert!(parse_json_path(quoted.as_bytes()).is_ok());
+
+    let chain = |op: &str, operators: usize| {
+        let rest = vec![format!(" {op} @.a == 1"); operators].concat();
+        format!("$.a?(@.a == 1{rest})")
+    };
+    assert!(parse_json_path(chain("&&", MAX_JSON_PATH_LOGICAL_OPERATORS).as_bytes()).is_ok());
+    assert_eq!(
+        parse_json_path(chain("&&", MAX_JSON_PATH_LOGICAL_OPERATORS + 1).as_bytes()),
+        Err(Error::InvalidJsonPath)
+    );
+    assert_eq!(
+        parse_json_path(chain("||", 50_000).as_bytes()),
+        Err(Error::InvalidJsonPath)
+    );
 }
 
 /// A braced escape has no fixed width. Scanning it to its `}` keeps the walk

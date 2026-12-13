@@ -4,7 +4,7 @@
 //! Utilities for working with datafusion execution plans
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZero,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -293,7 +293,8 @@ pub fn execute_plan_with_diagnostics(
     callback: ExecutionDiagnosticsCallback,
 ) -> Result<SendableRecordBatchStream> {
     let started = Instant::now();
-    let stream = execute_plan_with_context(plan.clone(), options, context)?;
+    let plan = prepare_plan_for_execution(plan, &options)?;
+    let stream = execute_prepared_plan_with_context(plan.clone(), options, context)?;
     let schema = stream.schema();
     Ok(Box::pin(RecordBatchStreamAdapter::new(
         schema,
@@ -795,7 +796,20 @@ impl ExecutionSummaryCounts {
     }
 }
 
+/// Add the metrics of every node of a plan to `counts`. A node under several
+/// parents, such as a prefilter that full-text fields share, is added once.
 pub fn collect_execution_metrics(node: &dyn ExecutionPlan, counts: &mut ExecutionSummaryCounts) {
+    collect_unvisited_metrics(node, &mut HashSet::new(), counts);
+}
+
+fn collect_unvisited_metrics(
+    node: &dyn ExecutionPlan,
+    visited: &mut HashSet<*const ()>,
+    counts: &mut ExecutionSummaryCounts,
+) {
+    if !visited.insert(std::ptr::from_ref(node).cast()) {
+        return;
+    }
     if let Some(metrics) = node.metrics() {
         // These are specialized DataFusion variants, excluded by iter_counts().
         for metric in metrics.iter() {
@@ -852,7 +866,7 @@ pub fn collect_execution_metrics(node: &dyn ExecutionPlan, counts: &mut Executio
         }
     }
     for child in node.children() {
-        collect_execution_metrics(child.as_ref(), counts);
+        collect_unvisited_metrics(child.as_ref(), visited, counts);
     }
 }
 
@@ -962,12 +976,27 @@ pub fn into_single_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionP
     }
 }
 
-/// Executes a plan under `task_context`, reporting its metrics through `options`
-/// once the stream finishes. The report has the peak memory reservation of the
-/// execution when [`track_execution_memory`] prepared `task_context`.
-///
-/// A plan with more than one partition is merged into one.
-pub fn execute_plan_with_context(
+fn prepare_plan_for_execution(
+    plan: Arc<dyn ExecutionPlan>,
+    options: &LanceExecutionOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let plan = into_single_partition(plan);
+    let pool_bytes = options.mem_pool_size();
+    if options.use_spilling()
+        && (crate::byte_bounded_sort::MIN_CONSTRAINED_SORT_POOL_BYTES
+            ..crate::byte_bounded_sort::CONSTRAINED_SORT_POOL_THRESHOLD_BYTES)
+            .contains(&pool_bytes)
+    {
+        Ok(crate::byte_bounded_sort::rewrite_constrained_sorts(
+            plan,
+            pool_bytes as usize,
+        )?)
+    } else {
+        Ok(plan)
+    }
+}
+
+fn execute_prepared_plan_with_context(
     plan: Arc<dyn ExecutionPlan>,
     options: LanceExecutionOptions,
     task_context: Arc<TaskContext>,
@@ -978,8 +1007,6 @@ pub fn execute_plan_with_context(
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
     }
-
-    let plan = into_single_partition(plan);
 
     let memory_pool = Arc::clone(task_context.memory_pool());
     let stream = plan.execute(0, task_context)?;
@@ -993,6 +1020,20 @@ pub fn execute_plan_with_context(
         }
     });
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+}
+
+/// Executes a plan under `task_context`, reporting its metrics through `options`
+/// once the stream finishes. The report has the peak memory reservation of the
+/// execution when [`track_execution_memory`] prepared `task_context`.
+///
+/// A plan with more than one partition is merged into one.
+pub fn execute_plan_with_context(
+    plan: Arc<dyn ExecutionPlan>,
+    options: LanceExecutionOptions,
+    task_context: Arc<TaskContext>,
+) -> Result<SendableRecordBatchStream> {
+    let plan = prepare_plan_for_execution(plan, &options)?;
+    execute_prepared_plan_with_context(plan, options, task_context)
 }
 
 #[derive(Clone, Debug)]
@@ -1119,12 +1160,175 @@ impl HardCapBatchSizeExec {
     pub fn new(input: Arc<dyn ExecutionPlan>, max_bytes: usize) -> Self {
         Self { input, max_bytes }
     }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
 }
 
 impl DisplayAs for HardCapBatchSizeExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "HardCapBatchSizeExec(max_bytes={})", self.max_bytes)
     }
+}
+
+fn data_type_shares_take_buffers(dt: &arrow_schema::DataType) -> bool {
+    match dt {
+        arrow_schema::DataType::Utf8View
+        | arrow_schema::DataType::BinaryView
+        | arrow_schema::DataType::Dictionary(_, _) => true,
+        arrow_schema::DataType::List(f)
+        | arrow_schema::DataType::LargeList(f)
+        | arrow_schema::DataType::ListView(f)
+        | arrow_schema::DataType::LargeListView(f)
+        | arrow_schema::DataType::FixedSizeList(f, _)
+        | arrow_schema::DataType::Map(f, _) => data_type_shares_take_buffers(f.data_type()),
+        arrow_schema::DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_shares_take_buffers(f.data_type())),
+        arrow_schema::DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_shares_take_buffers(f.data_type())),
+        arrow_schema::DataType::RunEndEncoded(_, v) => data_type_shares_take_buffers(v.data_type()),
+        _ => false,
+    }
+}
+
+fn schema_shares_take_buffers(schema: &ArrowSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|f| data_type_shares_take_buffers(f.data_type()))
+}
+
+/// Estimate how many rows starting at `offset` (up to `max_rows`) fit in
+/// `max_bytes` after `deep_copy_batch_sliced` materializes aliased byte-view
+/// payloads.
+fn estimate_row_slice_len(
+    batch: &RecordBatch,
+    offset: usize,
+    max_rows: usize,
+    max_bytes: usize,
+) -> usize {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+
+    let end = (offset + max_rows).min(batch.num_rows());
+    let mut acc = 0usize;
+    let mut rows = 0usize;
+    for row in offset..end {
+        let mut row_bytes = 0usize;
+        for col in batch.columns() {
+            row_bytes = row_bytes.saturating_add(match col.data_type() {
+                DataType::Utf8View => {
+                    let view = col.as_string_view();
+                    let payload = if view.is_valid(row) {
+                        let len = view.value(row).len();
+                        if len > 12 { len } else { 0 }
+                    } else {
+                        0
+                    };
+                    std::mem::size_of::<u128>() + payload + 1
+                }
+                DataType::BinaryView => {
+                    let view = col.as_binary_view();
+                    let payload = if view.is_valid(row) {
+                        let len = view.value(row).len();
+                        if len > 12 { len } else { 0 }
+                    } else {
+                        0
+                    };
+                    std::mem::size_of::<u128>() + payload + 1
+                }
+                dt => dt
+                    .primitive_width()
+                    .map(|w| w + 1)
+                    .unwrap_or_else(|| col.get_array_memory_size().div_ceil(col.len().max(1))),
+            });
+        }
+        if rows > 0 && acc.saturating_add(row_bytes) > max_bytes {
+            break;
+        }
+        acc = acc.saturating_add(row_bytes);
+        rows += 1;
+    }
+    rows.max(1)
+}
+
+fn take_bounded_row_slice(
+    batch: &RecordBatch,
+    offset: usize,
+    max_rows: usize,
+    max_bytes: usize,
+) -> datafusion_common::Result<(RecordBatch, usize)> {
+    let mut len = estimate_row_slice_len(batch, offset, max_rows, max_bytes);
+    loop {
+        let slice = lance_arrow::deepcopy::deep_copy_batch_sliced(&batch.slice(offset, len))
+            .map_err(DataFusionError::from)?;
+        if len == 1 || slice.get_array_memory_size() <= max_bytes {
+            return Ok((slice, offset + len));
+        }
+        len = (len / 2).max(1);
+    }
+}
+
+/// Incrementally split any batch with `num_rows() > max_rows` into compacted
+/// slices of at most `max_rows` rows and at most `max_bytes` bytes (except
+/// single oversized rows).
+///
+/// DataFusion's `SortExec` splits each input batch into `ceil(num_rows / batch_size)`
+/// chunks via `take_record_batch` and sums `get_record_batch_memory_size` across all
+/// chunks. For `Utf8View`, `BinaryView`, and `Dictionary`, Arrow `take` shares the
+/// input backing buffer across every chunk, which multiplies the accounted memory by
+/// the chunk count unless each input batch already has `num_rows <= batch_size`.
+fn cap_batch_rows_deep_copy<S>(
+    stream: S,
+    max_rows: usize,
+    max_bytes: usize,
+) -> impl Stream<Item = datafusion_common::Result<RecordBatch>> + Send
+where
+    S: Stream<Item = datafusion_common::Result<RecordBatch>> + Send + Unpin,
+{
+    struct State<S> {
+        stream: S,
+        pending: Option<(RecordBatch, usize)>,
+        max_rows: usize,
+        max_bytes: usize,
+    }
+
+    stream::try_unfold(
+        State {
+            stream,
+            pending: None,
+            max_rows: max_rows.max(1),
+            max_bytes,
+        },
+        |mut state| async move {
+            if let Some((batch, offset)) = state.pending.take() {
+                let (slice, next_offset) =
+                    take_bounded_row_slice(&batch, offset, state.max_rows, state.max_bytes)?;
+                if next_offset < batch.num_rows() {
+                    state.pending = Some((batch, next_offset));
+                }
+                return Ok(Some((slice, state)));
+            }
+
+            let Some(batch) = state.stream.next().await.transpose()? else {
+                return Ok(None);
+            };
+            if batch.num_rows() <= state.max_rows {
+                return Ok(Some((batch, state)));
+            }
+
+            let (slice, next_offset) =
+                take_bounded_row_slice(&batch, 0, state.max_rows, state.max_bytes)?;
+            if next_offset < batch.num_rows() {
+                state.pending = Some((batch, next_offset));
+            }
+            Ok(Some((slice, state)))
+        },
+    )
 }
 
 impl ExecutionPlan for HardCapBatchSizeExec {
@@ -1162,6 +1366,7 @@ impl ExecutionPlan for HardCapBatchSizeExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        let session_batch_size = context.session_config().batch_size();
         let stream = self.input.execute(partition, context)?;
         let schema = stream.schema();
         let max_bytes = self.max_bytes;
@@ -1171,7 +1376,7 @@ impl ExecutionPlan for HardCapBatchSizeExec {
             0,
             max_bytes,
         );
-        let rechunked = rechunked.map(move |result| {
+        let warn_oversized = move |result: datafusion_common::Result<RecordBatch>| {
             if let Ok(batch) = &result {
                 let batch_bytes = batch.get_array_memory_size();
                 if batch.num_rows() == 1 && batch_bytes > max_bytes {
@@ -1181,8 +1386,16 @@ impl ExecutionPlan for HardCapBatchSizeExec {
                 }
             }
             result
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rechunked)))
+        };
+        if schema_shares_take_buffers(schema.as_ref()) {
+            let capped =
+                cap_batch_rows_deep_copy(Box::pin(rechunked), session_batch_size, max_bytes)
+                    .map(warn_oversized);
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, capped)))
+        } else {
+            let rechunked = rechunked.map(warn_oversized);
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rechunked)))
+        }
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -1224,8 +1437,11 @@ mod tests {
     use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::col};
     use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
     use datafusion_physical_plan::sorts::sort::SortExec;
+    use datafusion_physical_plan::union::UnionExec;
     use futures::TryStreamExt;
     use rstest::rstest;
+
+    use crate::utils::SCALAR_INDEX_EVALUATIONS_METRIC;
 
     #[rstest]
     #[case::complete(ExecutionOutcome::Complete, true, true)]
@@ -1420,6 +1636,41 @@ mod tests {
         assert_eq!(peaks, vec![(Some(0), 1024), (Some(1), 512)]);
     }
 
+    /// A shared node is added once; two nodes with equal metrics each add theirs.
+    #[rstest]
+    #[case::one_source_under_both_parents(true, 1)]
+    #[case::a_source_for_each_parent(false, 2)]
+    fn test_summary_adds_a_shared_node_once(#[case] is_shared: bool, #[case] expected: usize) {
+        let source = || -> Arc<dyn ExecutionPlan> {
+            let metrics = ExecutionPlanMetricsSet::new();
+            MetricBuilder::new(&metrics)
+                .counter(INDICES_LOADED_METRIC, 0)
+                .add(1);
+            MetricBuilder::new(&metrics)
+                .counter(SCALAR_INDEX_EVALUATIONS_METRIC, 0)
+                .add(1);
+            let batch = record_batch!(("x", Int32, [1])).unwrap();
+            Arc::new(MetricTestExec {
+                input: Arc::new(OneShotExec::from_batch(batch)),
+                metrics,
+            })
+        };
+        let parent = |input| -> Arc<dyn ExecutionPlan> {
+            Arc::new(MetricTestExec {
+                input,
+                metrics: ExecutionPlanMetricsSet::new(),
+            })
+        };
+        let first = source();
+        let second = if is_shared { first.clone() } else { source() };
+        let plan = UnionExec::try_new(vec![parent(first), parent(second)]).unwrap();
+
+        let mut counts = ExecutionSummaryCounts::default();
+        collect_execution_metrics(plan.as_ref(), &mut counts);
+        assert_eq!(counts.indices_loaded, expected);
+        assert_eq!(counts.all_counts[SCALAR_INDEX_EVALUATIONS_METRIC], expected);
+    }
+
     #[test]
     fn test_new_task_context() {
         let options = LanceExecutionOptions {
@@ -1511,8 +1762,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_forced_sort_spill_is_collected() {
-        let batch = record_batch!(("x", Int32, (0..128).rev().collect::<Vec<i32>>())).unwrap();
-        let batches: Vec<_> = (0..128).map(|_| Ok(batch.clone())).collect();
+        // Each batch owns its buffer: the sorter reserves a shared buffer only
+        // once, which would understate what sorting the clones needs.
+        let new_batch =
+            || record_batch!(("x", Int32, (0..128).rev().collect::<Vec<i32>>())).unwrap();
+        let batch = new_batch();
+        let batches: Vec<_> = (0..128).map(|_| Ok(new_batch())).collect();
         let input = OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
             batch.schema(),
             stream::iter(batches),
@@ -1698,6 +1953,148 @@ mod tests {
         assert_eq!(
             pool.reserved(),
             num_reservations * MAX_SORT_SPILL_RESERVATION_BYTES as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hard_cap_batch_size_aliased_utf8_view_row_split_respects_max_bytes() {
+        use arrow::buffer::{Buffer, ScalarBuffer};
+        use arrow_array::StringViewArray;
+        use arrow_schema::{DataType, Field};
+        use futures::TryStreamExt;
+
+        // 128 rows all aliasing the same 4 KiB backing buffer -> raw batch is ~6 KiB
+        // (<= max_bytes = 32 KiB), but num_rows (128) > session batch_size (64), so the
+        // row-split path deep-copies via `.gc()`. Every emitted slice must STILL obey
+        // both `num_rows <= 64` and `get_array_memory_size() <= 32 KiB`.
+        let payload = "a".repeat(4096);
+        let buf = Buffer::from(payload.as_bytes());
+        let view = arrow_array::builder::make_view(payload.as_bytes(), 0, 0);
+        let views = ScalarBuffer::from(vec![view; 128]);
+        let arr = StringViewArray::try_new(views, vec![buf], None).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap();
+        let max_bytes = 32 * 1024;
+        assert!(batch.get_array_memory_size() <= max_bytes);
+
+        let plan = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::from_batch(batch)),
+            max_bytes,
+        ));
+        let out: Vec<RecordBatch> = execute_plan(
+            plan,
+            LanceExecutionOptions {
+                batch_size: Some(64),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 128);
+        for b in &out {
+            assert!(b.num_rows() <= 64, "rows {} > 64", b.num_rows());
+            assert!(
+                b.get_array_memory_size() <= max_bytes,
+                "aliased Utf8View split exceeded max_bytes: {} > {max_bytes}",
+                b.get_array_memory_size()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_with_diagnostics_reports_rewritten_byte_bounded_sort_metrics() {
+        use arrow_array::{StringArray, UInt64Array};
+        use arrow_schema::{DataType, Field, SortOptions};
+        use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
+        use datafusion_physical_plan::sorts::sort::SortExec;
+        use futures::TryStreamExt;
+        use std::sync::Mutex;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("value", DataType::Utf8, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let mut batches = Vec::new();
+        for i in (0..6u64).rev() {
+            let mut s = format!("diag_{i:02}_");
+            s.push_str(&"z".repeat(4 * 1024 * 1024 - s.len()));
+            batches.push(Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![s.as_str()])),
+                    Arc::new(UInt64Array::from(vec![i])),
+                ],
+            )
+            .unwrap()));
+        }
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches),
+        ));
+        let capped = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::new(stream)),
+            4 * 1024 * 1024,
+        ));
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("value", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+
+        let options = LanceExecutionOptions {
+            mem_pool_size: Some(20 * 1024 * 1024),
+            use_spilling: true,
+            ..Default::default()
+        };
+        let ctx = new_task_context(&options).unwrap();
+        let captured: Arc<Mutex<Option<ExecutionDiagnostics>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured);
+        let out_stream = execute_plan_with_diagnostics(
+            plan,
+            options,
+            ctx,
+            Arc::new(move |diag| {
+                *captured_clone.lock().unwrap() = Some(diag.clone());
+            }),
+        )
+        .unwrap();
+        let out: Vec<RecordBatch> = out_stream.try_collect().await.unwrap();
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+
+        let diag = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("diagnostics callback must fire");
+        assert_eq!(diag.outcome, ExecutionOutcome::Complete);
+        assert!(
+            diag.summary.spill_count().unwrap_or(0) > 0,
+            "diagnostics summary must report spills from rewritten ByteBoundedSortExec"
+        );
+        let sort_op = diag
+            .operators
+            .iter()
+            .find(|op| op.name == "ByteBoundedSortExec")
+            .expect("diagnostics operators must include rewritten ByteBoundedSortExec");
+        let has_intermediate = sort_op.metrics.iter().any(|m| {
+            m.name == "intermediate_merge_runs_written"
+                && matches!(m.value, ExecutionMetricValue::Count(n) if n > 0)
+        });
+        assert!(
+            has_intermediate,
+            "ByteBoundedSortExec diagnostics must report positive intermediate_merge_runs_written: {:?}",
+            sort_op.metrics
         );
     }
 }

@@ -407,7 +407,7 @@ pub(super) struct FreezeBlocker {
     pub(super) blocked: std::sync::atomic::AtomicBool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl BackpressureController for FreezeBlocker {
     async fn maybe_apply_backpressure(&self, _shard: ShardMemory) -> Result<()> {
         Ok(())

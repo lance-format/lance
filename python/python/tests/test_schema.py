@@ -71,13 +71,7 @@ def test_lance_schema(tmp_path: Path):
     assert l_children[0].id() == 5
 
     # Changing column name does not change the id
-    # alter_columns is variadic, but its parameter is annotated
-    # Iterable[AlterColumn] rather than AlterColumn, so a single alteration
-    # does not type check. Unrelated to this file; suppressed rather than
-    # fixed here to keep the change focused.
-    dataset.alter_columns(
-        {"path": "s.a", "name": "new_name"}  # pyright: ignore[reportArgumentType]
-    )
+    dataset.alter_columns({"path": "s.a", "name": "new_name"})
     schema = dataset.lance_schema
     fields = schema.fields()
     s_fields = fields[1].children()

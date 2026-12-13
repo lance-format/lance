@@ -130,7 +130,7 @@ impl RabitScanFactory for PlaneScan {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl RabitScan for PlaneScan {
     fn cache_layout(&self) -> RabitCacheLayout {
         RabitCacheLayout::Planes
@@ -318,7 +318,13 @@ async fn rabit_rebuild_protects_shared_cache_and_reclaims_exclusive_cache(
     )
     .await;
     let new = open_at(dir.as_str(), None, source_session, &file_cache).await;
-    let clone = open_at(clone_dir.as_str(), None, clone_session.clone(), &file_cache).await;
+    let clone_builder = DatasetBuilder::from_uri(clone_dir.as_str())
+        .with_session(clone_session.clone())
+        .with_base_store_params(dir.as_str(), Default::default());
+    let clone = file_cache
+        .without_admission(clone_builder.load())
+        .await
+        .unwrap();
     let old_file = file_cache.without_admission(resident_file(&old)).await;
     let old_columns = ResidentColumnsKey::new(&old_file);
     old.prewarm_index_with_cache_budget(RABIT_INDEX)

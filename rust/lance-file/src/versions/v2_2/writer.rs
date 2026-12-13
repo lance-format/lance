@@ -13,7 +13,6 @@ use lance_encoding::{
 };
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
 use object_store::path::Path;
-use tokio::io::AsyncWriteExt;
 
 use crate::{
     format::{MAGIC, pbfile},
@@ -207,11 +206,16 @@ impl Writer {
         Ok(())
     }
 
-    fn ensure_usable(&self) -> Result<()> {
+    fn ensure_writer_healthy(&self) -> Result<()> {
         if self.failed || self.encoding.is_unusable() {
             return Err(unusable_writer_error());
         }
-        Ok(())
+        self.sink.check_not_poisoned()
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.sink.check_no_active_gbo_stream()
     }
 
     pub fn prepare_for_flush(&mut self) {
@@ -255,6 +259,32 @@ impl Writer {
         self.sink.add_global_buffer(buffer).await
     }
 
+    /// Queue a global buffer to be written 64B-aligned inside the metadata tail
+    /// (after `FileDescriptor` `GBO[0]` and before column metadata) and return its
+    /// deterministic one-based index.
+    pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
+        self.ensure_usable()?;
+        self.sink.add_tail_global_buffer(buffer)
+    }
+
+    /// Begin streaming a 64B-aligned global buffer directly to the underlying writer.
+    pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
+        self.flush_pending().await?;
+        self.sink.begin_global_buffer_stream().await
+    }
+
+    /// Append raw bytes to the currently open streamed global buffer.
+    pub async fn write_global_buffer_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.sink.write_global_buffer_chunk(bytes).await
+    }
+
+    /// Finish the currently open streamed global buffer and return its one-based index.
+    pub async fn finish_global_buffer_stream(&mut self) -> Result<u32> {
+        self.ensure_writer_healthy()?;
+        self.sink.finish_global_buffer_stream().await
+    }
+
     /// Finish the v2.2 file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
         Ok(self.finish_with_metadata_size().await?.summary())
@@ -282,17 +312,16 @@ impl Writer {
             .await?;
         let global_buffer_offsets_start =
             self.sink.write_offset_table(&global_buffer_offsets).await?;
-        let num_columns = self.sink.num_columns();
-
-        let output = self.sink.output_mut();
-        output.write_u64_le(column_metadata_start).await?;
-        output.write_u64_le(column_metadata_offsets_start).await?;
-        output.write_u64_le(global_buffer_offsets_start).await?;
-        output.write_u32_le(num_global_buffers).await?;
-        output.write_u32_le(num_columns).await?;
-        output.write_u16_le(2).await?;
-        output.write_u16_le(2).await?;
-        output.write_all(MAGIC).await?;
+        self.sink
+            .write_footer(
+                column_metadata_start,
+                column_metadata_offsets_start,
+                global_buffer_offsets_start,
+                num_global_buffers,
+                2,
+                2,
+            )
+            .await?;
 
         let summary = FileWriteSummary {
             num_rows: self.encoding.rows_written(),

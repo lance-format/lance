@@ -12,6 +12,7 @@
 
 mod aggregate;
 mod builder;
+mod filter_schema;
 pub(crate) mod fts;
 mod fts_metadata;
 mod fts_selection;
@@ -19,19 +20,34 @@ mod list_structure;
 mod metadata;
 mod minhash;
 mod ordered;
+pub mod pagination;
+mod pagination_exec;
+mod pagination_fts;
 mod plan;
+mod sort_view;
 mod source;
+mod split;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
 
+pub(crate) use filter_schema::TableFilterSchema;
+
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use lance_index::scalar::inverted::FtsSearchAfter;
+pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
 };
 pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
+pub use pagination::{
+    CursorState, EncodedSortKey, MAX_PAGE_TOKEN_BYTES, PageRequest, PageTokenV1, PaginationError,
+    ScanResumePoint, compute_query_fingerprint, decode_page_token,
+    decode_page_token_snapshot_version, encode_page_token,
+};
 pub use source::TakeOperation;
+pub use split::SplitOptions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -215,6 +231,7 @@ pub struct FilterPlan {
     refine_query_filter: bool,
     // Expr filter plan
     expr_filter_plan: ExprFilterPlan,
+    post_materialization_expr: Option<Expr>,
 }
 
 impl FilterPlan {
@@ -223,7 +240,17 @@ impl FilterPlan {
             query_filter,
             refine_query_filter: false,
             expr_filter_plan,
+            post_materialization_expr: None,
         }
+    }
+
+    pub fn with_post_materialization(mut self, expr: Option<Expr>) -> Self {
+        self.post_materialization_expr = expr;
+        self
+    }
+
+    pub fn post_materialization_expr(&self) -> Option<&Expr> {
+        self.post_materialization_expr.as_ref()
     }
 
     pub fn disable_refine(&mut self) {
@@ -317,6 +344,15 @@ impl FilterPlan {
             });
         }
 
+        if let Some(post_expr) = &self.post_materialization_expr {
+            plan = Arc::new(match session {
+                Some(session) => {
+                    LanceFilterExec::try_new_with_session(post_expr.clone(), plan, session)?
+                }
+                None => LanceFilterExec::try_new(post_expr.clone(), plan)?,
+            });
+        }
+
         Ok(plan)
     }
 }
@@ -360,33 +396,76 @@ impl ExprFilter {
     /// the dataset schema (`dataset_schema`).  This means that Substrait will
     /// not be able to access columns that are not in the dataset schema (e.g.
     /// _rowid, _rowaddr, etc.)
-    #[allow(unused)]
-    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion(&self, dataset_schema: &Schema, full_schema: &Schema) -> Result<Expr> {
         self.to_datafusion_with_derived_columns(dataset_schema, full_schema, &HashMap::new())
     }
 
-    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
-    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion_with_derived_columns(
         &self,
         dataset_schema: &Schema,
         full_schema: &Schema,
         derived_columns: &HashMap<String, Expr>,
     ) -> Result<Expr> {
+        self.to_datafusion_with_arrow(
+            dataset_schema,
+            || Ok(Arc::new(ArrowSchema::from(full_schema))),
+            derived_columns,
+        )
+    }
+
+    /// Like [`Self::to_datafusion_with_derived_columns`], with the full schema in Arrow form.
+    /// `full_arrow_schema` is only called for SQL filters.
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
+    pub(crate) fn to_datafusion_with_arrow(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(dataset_schema, full_arrow_schema, derived_columns, true)
+    }
+
+    /// Parse and resolve the filter expression WITHOUT running DataFusion's optimizer
+    /// (constant folding), so callers such as cursor pagination can inspect pre-folding
+    /// function volatility (e.g. SQL `now()`, `current_timestamp()`).
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    pub(crate) fn to_datafusion_with_arrow_unoptimized(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(
+            dataset_schema,
+            full_arrow_schema,
+            derived_columns,
+            false,
+        )
+    }
+
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    fn to_datafusion_with_arrow_impl(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+        optimize: bool,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
-                let schema = Arc::new(ArrowSchema::from(full_schema));
+                let schema = full_arrow_schema()?;
                 let planner = Planner::new(schema.clone());
                 let filter = if derived_columns.is_empty() {
-                    planner.parse_filter_with_schema(sql, full_schema)?
+                    planner.parse_filter_with_schema(sql, schema.as_ref())?
                 } else {
                     let parse_schema =
-                        parse_schema_with_derived_columns(full_schema, derived_columns)?;
-                    let parse_planner = Planner::new(Arc::new(ArrowSchema::from(&parse_schema)));
-                    let parsed = parse_planner.parse_filter_with_schema(sql, &parse_schema)?;
+                        Arc::new(parse_schema_with_derived_columns(&schema, derived_columns)?);
+                    let parse_planner = Planner::new(parse_schema.clone());
+                    let parsed =
+                        parse_planner.parse_filter_with_schema(sql, parse_schema.as_ref())?;
                     let inlined = inline_derived_columns(parsed, derived_columns)?;
-                    lance_datafusion::logical_expr::resolve_expr(&inlined, full_schema)?
+                    lance_datafusion::logical_expr::resolve_expr(&inlined, schema.as_ref())?
                 };
 
                 let df_schema = DFSchema::try_from(schema)?;
@@ -398,10 +477,13 @@ impl ExprFilter {
                     ));
                 }
 
-                let optimized = planner.optimize_expr(filter).map_err(|e| {
-                    Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
-                })?;
-                Ok(optimized)
+                if optimize {
+                    planner.optimize_expr(filter).map_err(|e| {
+                        Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
+                    })
+                } else {
+                    Ok(filter)
+                }
             }
             #[cfg(feature = "substrait")]
             Self::Substrait(expr) => {
@@ -412,12 +494,16 @@ impl ExprFilter {
                 let expr = parse_substrait(expr, schema.clone(), &ctx.state())
                     .now_or_never()
                     .expect("could not parse the Substrait filter in a synchronous fashion")?;
-                let planner = Planner::new(schema);
-                planner.optimize_expr(expr.clone()).map_err(|e| {
-                    Error::invalid_input(format!(
-                        "Error optimizing substrait filter: {expr:?} ({e})"
-                    ))
-                })
+                if optimize {
+                    let planner = Planner::new(schema);
+                    planner.optimize_expr(expr.clone()).map_err(|e| {
+                        Error::invalid_input(format!(
+                            "Error optimizing substrait filter: {expr:?} ({e})"
+                        ))
+                    })
+                } else {
+                    Ok(expr)
+                }
             }
             #[cfg(not(feature = "substrait"))]
             Self::Substrait(_) => Err(Error::not_supported_source(
@@ -501,6 +587,9 @@ pub struct Scanner {
     /// the smaller row count selected by either limit.
     batch_size_bytes: Option<u64>,
 
+    /// Caller estimates used by the read budget where page metadata has no width.
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
+
     /// Number of batches to decode concurrently
     batch_readahead: usize,
 
@@ -515,6 +604,7 @@ pub struct Scanner {
 
     limit: Option<i64>,
     offset: Option<i64>,
+    pagination: Option<PageRequest>,
 
     /// If Some then results will be ordered by the provided ordering
     ///
@@ -526,6 +616,14 @@ pub struct Scanner {
     /// is unordered since we are just going to reorder it anyways, unless an
     /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
+
+    /// Allow the scanner's explicit sort to use Arrow View keys.
+    use_sort_key_views: bool,
+
+    /// Optional byte cap on individual input batches handed to `SortExec`
+    /// during value-sorted index training (protects formats without byte-bounded
+    /// decode and wide/dictionary/view columns from exhausting small sort pools).
+    sort_input_batch_bytes: Option<usize>,
 
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.
@@ -1104,7 +1202,6 @@ mod tests {
         use arrow_array::types::UInt64Type;
         use arrow_array::{Int32Array, RecordBatchIterator, StringArray};
         use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
-        use async_trait::async_trait;
         use datafusion::logical_expr::Expr;
         use datafusion::scalar::ScalarValue;
         use futures::TryStreamExt;
@@ -1112,6 +1209,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
+        use lance_derive::async_trait;
         use lance_file::version::LanceFileVersion;
         use lance_index::IndexType;
         use lance_index::metrics::NoOpMetricsCollector;
@@ -1141,6 +1239,14 @@ mod tests {
 
             fn provides_exact_answer(&self) -> bool {
                 false
+            }
+
+            fn current_minor_version(
+                &self,
+                _index_version: u32,
+                _index_details: &prost_types::Any,
+            ) -> Option<u32> {
+                Some(0)
             }
 
             fn version(&self) -> u32 {
@@ -1359,7 +1465,7 @@ mod tests {
             let mut scanner = dataset.scan();
             scanner.with_row_id();
             let read = scanner
-                .filtered_read_source(&mut filter_plan, None)
+                .filtered_read_source(&mut filter_plan, false, None)
                 .await
                 .unwrap();
             let scan_plan = datafusion::physical_plan::displayable(read.plan.as_ref())
@@ -1411,5 +1517,29 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn test_only_sql_filters_build_the_full_schema() {
+        let arrow = ArrowSchema::new(vec![arrow_schema::Field::new("a", DataType::Int32, true)]);
+        let schema = Schema::try_from(&arrow).unwrap();
+        let expr = datafusion_expr::col("a").gt(datafusion_expr::lit(0));
+
+        ExprFilter::Datafusion(expr)
+            .to_datafusion_with_arrow(&schema, || panic!("built the full schema"), &HashMap::new())
+            .unwrap();
+
+        let mut built = false;
+        ExprFilter::Sql("a > 0".to_string())
+            .to_datafusion_with_arrow(
+                &schema,
+                || {
+                    built = true;
+                    Ok(Arc::new(arrow.clone()))
+                },
+                &HashMap::new(),
+            )
+            .unwrap();
+        assert!(built);
     }
 }

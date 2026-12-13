@@ -189,101 +189,73 @@ async fn test_limit_pushdown_in_physical_plan() -> Result<()> {
 
 #[tokio::test]
 async fn test_add_bases() {
-    use lance_table::format::BasePath;
-    use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
-    use std::sync::Arc;
-
-    // Create a test dataset
     let test_uri = "shared-memory://add_bases_test/primary";
-    let mut data_gen =
-        BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("id".to_owned())));
-
+    let base = |path, name: Option<&str>, is_dataset_root| {
+        BasePath::new(
+            0,
+            format!("shared-memory://add_bases_test/{path}"),
+            name.map(str::to_owned),
+            is_dataset_root,
+        )
+    };
+    let data = record_batch!(("id", Int32, [0, 1])).unwrap();
     let dataset = Dataset::write(
-        data_gen.batch(5),
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
         test_uri,
-        Some(WriteParams {
-            mode: WriteMode::Create,
-            ..Default::default()
-        }),
+        None,
     )
     .await
     .unwrap();
 
-    let dataset = Arc::new(dataset);
-
-    // Test adding new base paths
     let new_bases = vec![
-        BasePath::new(
-            0,
-            "shared-memory://add_bases_test/bucket1".to_string(),
-            Some("bucket1".to_string()),
-            false,
-        ),
-        BasePath::new(
-            0,
-            "shared-memory://add_bases_test/bucket2".to_string(),
-            Some("bucket2".to_string()),
-            true,
-        ),
+        base("bucket1", Some("bucket1"), false),
+        base("bucket2", Some("bucket2"), true),
+        base("unnamed1", None, false),
+        base("unnamed2", None, false),
     ];
+    let updated = Arc::new(dataset)
+        .add_bases(new_bases.clone(), None)
+        .await
+        .unwrap();
 
-    let updated_dataset = dataset.add_bases(new_bases, None).await.unwrap();
+    let registered = &updated.manifest().base_paths;
+    assert_eq!(registered.len(), new_bases.len());
+    for expected in new_bases {
+        let (&id, actual) = registered
+            .iter()
+            .find(|(_, actual)| actual.path == expected.path)
+            .unwrap_or_else(|| panic!("Missing base at {}", expected.path));
+        assert_ne!(id, 0);
+        assert_eq!(actual, &BasePath { id, ..expected });
+    }
 
-    // Verify the base paths were added
-    assert_eq!(updated_dataset.manifest.base_paths.len(), 2);
+    // A conflict on the second entry must leave the entire batch uncommitted.
+    let updated = Arc::new(updated);
+    for conflicting_base in [
+        base("name_conflict", Some("bucket1"), false),
+        base("unnamed1", None, false),
+    ] {
+        let conflicting_path = conflicting_base.path.clone();
+        let error = updated
+            .add_bases(vec![base("pending", None, false), conflicting_base], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("already exists") && message.contains(conflicting_path.as_str()),
+            "{error}"
+        );
+    }
 
-    let bucket1 = updated_dataset
-        .manifest
-        .base_paths
-        .values()
-        .find(|bp| bp.name == Some("bucket1".to_string()))
-        .expect("bucket1 not found");
-    let bucket2 = updated_dataset
-        .manifest
-        .base_paths
-        .values()
-        .find(|bp| bp.name == Some("bucket2".to_string()))
-        .expect("bucket2 not found");
-
-    assert_eq!(bucket1.path, "shared-memory://add_bases_test/bucket1");
-    assert!(!bucket1.is_dataset_root);
-    assert_eq!(bucket2.path, "shared-memory://add_bases_test/bucket2");
-    assert!(bucket2.is_dataset_root);
-
-    let updated_dataset = Arc::new(updated_dataset);
-
-    // Test conflict detection - try to add a base with the same name
-    let conflicting_bases = vec![BasePath::new(
-        0,
-        "shared-memory://add_bases_test/bucket3".to_string(),
-        Some("bucket1".to_string()),
-        false,
-    )];
-
-    let result = updated_dataset.add_bases(conflicting_bases, None).await;
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Conflict detected")
-    );
-
-    // Test conflict detection - try to add a base with the same path
-    let conflicting_bases = vec![BasePath::new(
-        0,
-        "shared-memory://add_bases_test/bucket1".to_string(),
-        Some("bucket3".to_string()),
-        false,
-    )];
-
-    let result = updated_dataset.add_bases(conflicting_bases, None).await;
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Conflict detected")
+    let reopened = crate::utils::test::reopen_with_base_bindings(&updated)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version().version, updated.version().version);
+    assert_eq!(
+        reopened.manifest().base_paths,
+        updated.manifest().base_paths
     );
 }
 
@@ -324,9 +296,9 @@ async fn test_add_bases_refuses_a_base_id_in_use() {
     );
     let dataset = Arc::new(dataset);
 
-    // A new name and path, so only the ID collides.
+    // Only the second entry collides, and only on its ID.
     let error = dataset
-        .add_bases(vec![base(7, "elsewhere")], None)
+        .add_bases(vec![base(0, "pending"), base(7, "elsewhere")], None)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
@@ -335,7 +307,10 @@ async fn test_add_bases_refuses_a_base_id_in_use() {
         "{error}"
     );
 
-    let reopened = Dataset::open(&uri).await.unwrap();
+    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(reopened.version().version, dataset.version().version);
     assert_eq!(reopened.manifest.base_paths, dataset.manifest.base_paths);
     assert_eq!(reopened.scan().try_into_batch().await.unwrap(), data);
@@ -362,72 +337,64 @@ async fn test_add_bases_refuses_a_base_id_in_use() {
     assert_eq!(updated.scan().try_into_batch().await.unwrap(), data);
 }
 
+#[rstest::rstest]
+#[case::named(Some("base1"), Some("base2"))]
+#[case::unnamed(None, None)]
 #[tokio::test]
-async fn test_concurrent_add_bases_conflict() {
-    use lance_table::format::BasePath;
-    use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
-    use std::sync::Arc;
-
-    // Create a test dataset
-    let test_uri = "shared-memory://concurrent_add_bases_test/primary";
-    let mut data_gen =
-        BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("id".to_owned())));
-
+async fn test_concurrent_add_bases_to_distinct_paths(
+    #[case] first_name: Option<&str>,
+    #[case] second_name: Option<&str>,
+) {
+    let data = record_batch!(("id", Int32, [0, 1])).unwrap();
     let dataset = Dataset::write(
-        data_gen.batch(5),
-        test_uri,
-        Some(WriteParams {
-            mode: WriteMode::Create,
-            ..Default::default()
-        }),
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        None,
     )
     .await
     .unwrap();
-
-    // Clone the dataset to simulate concurrent access
     let dataset = Arc::new(dataset);
-    let dataset_clone = Arc::new(dataset.clone());
 
-    // First transaction adds base1
-    let new_bases1 = vec![BasePath::new(
-        0,
-        "shared-memory://concurrent_add_bases_test/bucket1".to_string(),
-        Some("base1".to_string()),
-        false,
-    )];
+    let first_path = "memory://base1";
+    let second_path = "memory://base2";
+    let first = dataset
+        .add_bases(
+            vec![BasePath::new(
+                0,
+                first_path.to_owned(),
+                first_name.map(str::to_owned),
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
 
-    let updated_dataset = dataset.add_bases(new_bases1, None).await.unwrap();
+    // Reuse the initial snapshot so the second commit must rebase.
+    let rebased = dataset
+        .add_bases(
+            vec![BasePath::new(
+                0,
+                second_path.to_owned(),
+                second_name.map(str::to_owned),
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
 
-    // Second transaction tries to add a different base (base2)
-    // This should succeed as there's no conflict
-    let new_bases2 = vec![BasePath::new(
-        0,
-        "shared-memory://concurrent_add_bases_test/bucket2".to_string(),
-        Some("base2".to_string()),
-        false,
-    )];
-
-    let result = dataset_clone.add_bases(new_bases2, None).await;
-    assert!(result.is_ok());
-
-    // Verify both bases are present after conflict resolution
-    let mut final_dataset = updated_dataset;
-    final_dataset.checkout_latest().await.unwrap();
-    assert_eq!(final_dataset.manifest.base_paths.len(), 2);
-
-    let base1 = final_dataset
-        .manifest
-        .base_paths
+    assert_eq!(rebased.version().version, first.version().version + 1);
+    let bases = &rebased.manifest().base_paths;
+    assert_eq!(bases.len(), 2);
+    let names_by_path = bases
         .values()
-        .find(|bp| bp.name == Some("base1".to_string()));
-    let base2 = final_dataset
-        .manifest
-        .base_paths
-        .values()
-        .find(|bp| bp.name == Some("base2".to_string()));
-
-    assert!(base1.is_some());
-    assert!(base2.is_some());
+        .map(|base| (base.path.as_str(), base.name.as_deref()))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        names_by_path,
+        HashMap::from([(first_path, first_name), (second_path, second_name)])
+    );
 }
 
 #[tokio::test]
@@ -585,7 +552,10 @@ async fn test_concurrent_add_bases_assigned_id_conflict() {
         error.to_string().contains("Cannot replace base ID 1"),
         "{error}"
     );
-    let latest = Dataset::open(&uri).await.unwrap();
+    let latest = crate::utils::test::reopen_with_base_bindings(&assigned)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(latest.version().version, assigned.version().version);
     assert_eq!(latest.manifest.base_paths, assigned.manifest.base_paths);
 }

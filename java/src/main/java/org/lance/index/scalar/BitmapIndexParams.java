@@ -33,12 +33,14 @@ public final class BitmapIndexParams {
     private Integer shardId;
 
     /**
-     * Configure an explicit shard ID for distributed bitmap builds spanning multiple fragments.
+     * Set the legacy shard ID.
      *
      * @param shardId non-negative shard identifier
      * @return this builder
      * @throws IllegalArgumentException
+     * @deprecated Build independent Bitmap segments without a shard ID.
      */
+    @Deprecated
     public Builder shardId(int shardId) {
       if (shardId < 0) {
         throw new IllegalArgumentException("shardId must be non-negative");

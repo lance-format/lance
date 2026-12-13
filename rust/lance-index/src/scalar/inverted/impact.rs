@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 
@@ -14,6 +14,79 @@ use super::scorer::Scorer;
 
 pub const IMPACT_LEVEL1_BLOCKS: usize = 32;
 const SMALL_FRONTIER_FREQ_LIMIT: usize = 256;
+
+/// Maximum number of hot single-block slots cached per packed posting group.
+/// Rounded up to a power of two up to this ceiling so slot lookups use a single
+/// bitmask and stay wait-free while keeping per-group memory strictly bounded.
+pub(super) const SINGLE_BLOCK_IMPACT_CACHE_MAX_SLOTS: usize = 64;
+
+/// Bounded, lazily allocated direct-mapped cache for hot single-block
+/// [`ImpactSkipData`] entries within one [`PackedPostingListGroup`].
+#[derive(Debug)]
+pub(super) struct SingleBlockImpactCache {
+    capacity: usize,
+    buckets: OnceLock<Box<[ArcSwapOption<ImpactSkipDataInner>]>>,
+}
+
+impl SingleBlockImpactCache {
+    pub(super) fn new(single_block_count: usize) -> Self {
+        let capacity = Self::effective_capacity(single_block_count).max(1);
+        Self {
+            capacity,
+            buckets: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn effective_capacity(single_block_count: usize) -> usize {
+        if single_block_count == 0 {
+            return 0;
+        }
+        single_block_count
+            .clamp(1, SINGLE_BLOCK_IMPACT_CACHE_MAX_SLOTS)
+            .next_power_of_two()
+    }
+
+    pub(super) fn capacity_bytes(single_block_count: usize) -> usize {
+        let capacity = Self::effective_capacity(single_block_count);
+        if capacity == 0 {
+            return 0;
+        }
+        2 * size_of::<usize>()
+            + size_of::<Self>()
+            + capacity.saturating_mul(size_of::<ArcSwapOption<ImpactSkipDataInner>>())
+            + capacity.saturating_mul(ImpactSkipData::derived_cache_bytes_for_entries(2))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_initialized(&self) -> bool {
+        self.buckets.get().is_some()
+    }
+
+    #[inline]
+    pub(super) fn get_or_insert(
+        &self,
+        slot: u32,
+        build_entries: impl FnOnce() -> LargeBinaryArray,
+    ) -> ImpactSkipData {
+        let buckets = self.buckets.get_or_init(|| {
+            (0..self.capacity)
+                .map(|_| ArcSwapOption::empty())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let bucket = &buckets[(slot as usize) & (buckets.len() - 1)];
+        let guard = bucket.load();
+        if let Some(hit) = guard.as_ref()
+            && hit.cached_slot == slot
+        {
+            return ImpactSkipData(Arc::clone(hit));
+        }
+        let built = ImpactSkipData::new_with_slot(build_entries(), 1, slot)
+            .expect("packed impact entry count was validated at construction");
+        bucket.store(Some(Arc::clone(&built.0)));
+        built
+    }
+}
 
 /// On-disk encoding of one impact entry, shared by every posting block size.
 ///
@@ -32,7 +105,11 @@ pub struct ImpactSkipData(Arc<ImpactSkipDataInner>);
 #[derive(Debug)]
 struct ImpactSkipDataInner {
     entries: LargeBinaryArray,
-    level0_len: usize,
+    level0_len: u32,
+    // Slot tag when cached inside `SingleBlockImpactCache`, or `u32::MAX` for
+    // uncached / multi-block entries. Fits alongside `level0_len: u32` with
+    // zero extra struct size on 64-bit targets.
+    cached_slot: u32,
     // Last doc id covered by each entry (level0 entries then level1 entries),
     // decoded once at construction. Level1 markers are fully validated because
     // WAND may use them to skip a group; u32::MAX marks malformed entries.
@@ -112,6 +189,19 @@ impl ImpactScoreCache {
 
 impl ImpactSkipData {
     pub fn new(entries: LargeBinaryArray, level0_len: usize) -> Result<Self> {
+        Self::new_with_slot(entries, level0_len, u32::MAX)
+    }
+
+    fn new_with_slot(
+        entries: LargeBinaryArray,
+        level0_len: usize,
+        cached_slot: u32,
+    ) -> Result<Self> {
+        let level0_len_u32 = u32::try_from(level0_len).map_err(|_| {
+            Error::index(format!(
+                "impact level0 block count {level0_len} exceeds u32"
+            ))
+        })?;
         let expected_len = level0_len + level1_len(level0_len);
         if entries.len() != expected_len {
             return Err(Error::index(format!(
@@ -137,10 +227,16 @@ impl ImpactSkipData {
             .collect::<Box<[u32]>>();
         Ok(Self(Arc::new(ImpactSkipDataInner {
             entries,
-            level0_len,
+            level0_len: level0_len_u32,
+            cached_slot,
             entry_doc_up_tos,
             last_keyed_bounds: ArcSwapOption::empty(),
         })))
+    }
+
+    #[inline]
+    fn level0_count(&self) -> usize {
+        self.0.level0_len as usize
     }
 
     fn bounds_for_scorer<S: Scorer + ?Sized>(
@@ -184,8 +280,9 @@ impl ImpactSkipData {
             .collect::<Box<[f32]>>();
         // The level1 entries cover every block, so their max is the list-wide
         // max doc weight; zero-entry lists fall back to the empty level0 slab.
-        let global = if per_entry.len() > self.0.level0_len {
-            per_entry[self.0.level0_len..]
+        let level0_len = self.level0_count();
+        let global = if per_entry.len() > level0_len {
+            per_entry[level0_len..]
                 .iter()
                 .copied()
                 .fold(0.0_f32, f32::max)
@@ -213,7 +310,7 @@ impl ImpactSkipData {
         scorer: &S,
         cache: &'a mut ImpactScoreCache,
     ) -> &'a [f32] {
-        &cache.bounds(self, scorer).per_entry[..self.0.level0_len]
+        &cache.bounds(self, scorer).per_entry[..self.level0_count()]
     }
 
     pub fn entries(&self) -> &LargeBinaryArray {
@@ -229,13 +326,25 @@ impl ImpactSkipData {
         Self::derived_cache_bytes_for_entries(self.0.entries.len())
     }
 
+    // A view keeps the markers and the shared keyed slot alive even if the
+    // posting group is evicted. The slot can warm while the view is live.
+    pub(super) fn retained_allocation(&self) -> (usize, usize) {
+        (Arc::as_ptr(&self.0) as usize, self.derived_cache_bytes())
+    }
+
     pub(crate) fn derived_cache_bytes_for_entries(entry_count: usize) -> usize {
-        // The Arc header holds the strong and weak counts.
+        // Three Arc allocations can live on the heap once keyed bounds are warmed:
+        // 1. Arc<ImpactSkipDataInner> (+ entry_doc_up_tos: Box<[u32]>)
+        // 2. Arc<ImpactBounds> (+ per_entry: Box<[f32]>)
+        // 3. Arc<CachedKeyedImpactBounds> = Arc<(u64, Arc<ImpactBounds>)>
         2 * size_of::<usize>()
             + size_of::<ImpactSkipDataInner>()
             + entry_count * size_of::<u32>()
+            + 2 * size_of::<usize>()
             + size_of::<ImpactBounds>()
             + entry_count * size_of::<f32>()
+            + 2 * size_of::<usize>()
+            + size_of::<CachedKeyedImpactBounds>()
     }
 
     #[cfg(test)]
@@ -245,19 +354,20 @@ impl ImpactSkipData {
 
     #[cfg(test)]
     pub fn level0_len(&self) -> usize {
-        self.0.level0_len
+        self.level0_count()
     }
 
     #[cfg(test)]
     pub fn level1_len(&self) -> usize {
-        level1_len(self.0.level0_len)
+        level1_len(self.level0_count())
     }
 
     pub(crate) fn level1_doc_up_to(&self, group_idx: usize) -> Option<u32> {
-        if group_idx >= level1_len(self.0.level0_len) {
+        let level0_len = self.level0_count();
+        if group_idx >= level1_len(level0_len) {
             return None;
         }
-        match self.0.entry_doc_up_tos[self.0.level0_len + group_idx] {
+        match self.0.entry_doc_up_tos[level0_len + group_idx] {
             u32::MAX => None,
             doc_up_to => Some(doc_up_to),
         }
@@ -266,7 +376,7 @@ impl ImpactSkipData {
     /// Last doc id covered by the level0 entry of `block_idx`, or `None` when
     /// the entry is missing or malformed.
     pub(crate) fn level0_doc_up_to(&self, block_idx: usize) -> Option<u32> {
-        if block_idx >= self.0.level0_len {
+        if block_idx >= self.level0_count() {
             return None;
         }
         match self.0.entry_doc_up_tos[block_idx] {
@@ -282,7 +392,7 @@ impl ImpactSkipData {
         scorer: &S,
         cache: &mut ImpactScoreCache,
     ) -> f32 {
-        if block_idx >= self.0.level0_len {
+        if block_idx >= self.level0_count() {
             return 0.0;
         }
         cache.entry_score(self, block_idx, query_weight, scorer)
@@ -297,10 +407,11 @@ impl ImpactSkipData {
         scorer: &S,
         cache: &mut ImpactScoreCache,
     ) -> f32 {
-        if group_idx >= level1_len(self.0.level0_len) {
+        let level0_len = self.level0_count();
+        if group_idx >= level1_len(level0_len) {
             return 0.0;
         }
-        cache.entry_score(self, self.0.level0_len + group_idx, query_weight, scorer)
+        cache.entry_score(self, level0_len + group_idx, query_weight, scorer)
     }
 
     #[cfg(test)]
@@ -318,13 +429,14 @@ impl ImpactSkipData {
         let mut block_idx = start_block_idx;
         let mut max_score = 0.0_f32;
         let mut entries_scanned = 0usize;
+        let level0_len = self.level0_count();
 
-        while block_idx < self.0.level0_len {
+        while block_idx < level0_len {
             let group_idx = block_idx / IMPACT_LEVEL1_BLOCKS;
             let group_start = group_idx * IMPACT_LEVEL1_BLOCKS;
-            let group_end = ((group_idx + 1) * IMPACT_LEVEL1_BLOCKS).min(self.0.level0_len);
+            let group_end = ((group_idx + 1) * IMPACT_LEVEL1_BLOCKS).min(level0_len);
             if block_idx == group_start {
-                let level1_entry_idx = self.0.level0_len + group_idx;
+                let level1_entry_idx = level0_len + group_idx;
                 match self.0.entry_doc_up_tos[level1_entry_idx] {
                     u32::MAX => {
                         return ImpactScore {
@@ -1047,5 +1159,87 @@ mod tests {
                 up_to
             );
         }
+    }
+
+    #[test]
+    fn derived_cache_bytes_accounts_for_warmed_keyed_bounds_arcs() {
+        assert_eq!(size_of::<ImpactSkipData>(), size_of::<usize>());
+        let blocks = vec![
+            vec![(0, 1, 100), (3, 2, 40)],
+            vec![(128, 3, 20), (140, 5, 10)],
+        ];
+        let impacts = build_impact_skip_data(&blocks).unwrap();
+        let scorer = MemBM25Scorer::new(1000, 200, HashMap::from([(String::from("tok"), 4usize)]));
+        let mut cache = ImpactScoreCache::default();
+        let max_w = impacts.global_max_doc_weight_cached(&scorer, &mut cache);
+        assert!(max_w.is_finite() && max_w > 0.0);
+
+        let warmed = impacts
+            .0
+            .last_keyed_bounds
+            .load_full()
+            .expect("keyed scorer must populate last_keyed_bounds");
+        let entry_count = impacts.0.entries.len();
+        assert_eq!(warmed.1.per_entry.len(), entry_count);
+        assert_eq!(impacts.0.entry_doc_up_tos.len(), entry_count);
+
+        let expected = 2 * size_of::<usize>()
+            + size_of::<ImpactSkipDataInner>()
+            + entry_count * size_of::<u32>()
+            + 2 * size_of::<usize>()
+            + size_of::<ImpactBounds>()
+            + entry_count * size_of::<f32>()
+            + 2 * size_of::<usize>()
+            + size_of::<CachedKeyedImpactBounds>();
+        assert_eq!(impacts.derived_cache_bytes(), expected);
+        assert_eq!(
+            ImpactSkipData::derived_cache_bytes_for_entries(entry_count),
+            expected
+        );
+    }
+
+    #[test]
+    fn single_block_impact_cache_reuses_entries_and_bounds_capacity() {
+        let blocks_a = vec![vec![(3, 1, 100), (9, 4, 40), (20, 7, 15)]];
+        let blocks_b = vec![vec![(5, 2, 80), (11, 5, 30)]];
+        let ref_a = build_impact_skip_data(&blocks_a).unwrap();
+        let ref_b = build_impact_skip_data(&blocks_b).unwrap();
+
+        let sb_cache = SingleBlockImpactCache::new(3);
+        assert!(!sb_cache.is_initialized());
+        assert_eq!(SingleBlockImpactCache::effective_capacity(3), 4);
+        assert_eq!(SingleBlockImpactCache::effective_capacity(1000), 64);
+
+        let mut builds = 0usize;
+        let first = sb_cache.get_or_insert(5, || {
+            builds += 1;
+            ref_a.entries().clone()
+        });
+        assert!(sb_cache.is_initialized());
+        assert_eq!(builds, 1);
+
+        // Second lookup for the same slot hits without invoking build_entries
+        // and shares the exact ImpactSkipDataInner allocation (and keyed bounds).
+        let second = sb_cache.get_or_insert(5, || {
+            builds += 1;
+            ref_a.entries().clone()
+        });
+        assert_eq!(builds, 1);
+        assert!(first.shares_derived_state_with(&second));
+
+        // Colliding slot (5 + 4 = 9) replaces the bucket while keeping bucket count fixed at 4.
+        let colliding = sb_cache.get_or_insert(9, || {
+            builds += 1;
+            ref_b.entries().clone()
+        });
+        assert_eq!(builds, 2);
+        assert!(!first.shares_derived_state_with(&colliding));
+        assert_eq!(colliding, ref_b);
+
+        let expected_cap = 2 * size_of::<usize>()
+            + size_of::<SingleBlockImpactCache>()
+            + 4 * size_of::<ArcSwapOption<ImpactSkipDataInner>>()
+            + 4 * ImpactSkipData::derived_cache_bytes_for_entries(2);
+        assert_eq!(SingleBlockImpactCache::capacity_bytes(3), expected_cap);
     }
 }

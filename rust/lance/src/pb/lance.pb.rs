@@ -144,6 +144,11 @@ pub struct AnnIvfSubIndexExecProto {
     pub indices: ::prost::alloc::vec::Vec<::lance_table::format::pb::IndexMetadata>,
     #[prost(enumeration = "ann_ivf_sub_index_exec_proto::PreFilterType", tag = "4")]
     pub prefilter_type: i32,
+    /// Positive candidate overfetch factor for in-index quantized refinement
+    /// (IVF_RQ Fast-to-Accurate, IVF_SQ8, or IVF_HNSW_SQ8). Absent disables
+    /// quantized refinement and runs the standard sub-index search.
+    #[prost(uint32, optional, tag = "5")]
+    pub quantized_refine_factor: ::core::option::Option<u32>,
 }
 /// Nested message and enum types in `ANNIvfSubIndexExecProto`.
 pub mod ann_ivf_sub_index_exec_proto {
