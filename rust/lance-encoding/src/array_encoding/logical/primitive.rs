@@ -269,10 +269,11 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                             EAGER_FIXED_PAGE_THRESHOLD_BYTES
                                 .min(cfg.pool_budget / (32 * active_cols))
                         } else {
-                            EAGER_FIXED_PAGE_THRESHOLD_BYTES
+                            EAGER_FIXED_PAGE_THRESHOLD_BYTES.min((2 * 1024 * 1024) / active_cols)
                         };
                         let has_compressed_caches = !page_caches.is_empty();
                         if has_compressed_caches
+                            || ranges_in_page.len() > 1
                             || bpr.saturating_mul(num_rows_in_next) > defer_threshold
                         {
                             let state = Arc::new(DeferredFixedWidthPageState {
@@ -723,7 +724,13 @@ impl V20PageController for DeferredFixedWidthPageState {
                     return Ok(());
                 }
             }
-            let fetch_rows = if self.page_caches.is_empty()
+            let is_child_window = self
+                .admission
+                .upgrade()
+                .is_some_and(|a| a.is_child_window());
+            let fetch_rows = if !is_child_window
+                && self.page_caches.is_empty()
+                && self.ranges_in_page.len() == 1
                 && let Some(adm) = self.admission.upgrade()
                 && self.bytes_per_row > 0
                 && self.bytes_per_row <= 256
@@ -733,7 +740,9 @@ impl V20PageController for DeferredFixedWidthPageState {
                 let readahead_bytes = if cfg.pool_budget < u64::MAX {
                     (cfg.pool_budget / (32 * active_cols)).min(256 * 1024)
                 } else {
-                    cfg.batch_budget.clamp(64 * 1024, 256 * 1024)
+                    cfg.batch_budget
+                        .clamp(64 * 1024, 256 * 1024)
+                        .min((2 * 1024 * 1024) / active_cols)
                 };
                 (readahead_bytes / self.bytes_per_row)
                     .max(num_rows)
@@ -747,10 +756,6 @@ impl V20PageController for DeferredFixedWidthPageState {
                 .scheduler
                 .schedule_ranges(&sub_ranges, &self.payload_io, self.top_level_row)
                 .await?;
-            let is_child_window = self
-                .admission
-                .upgrade()
-                .is_some_and(|a| a.is_child_window());
             if !is_child_window && fetch_end >= self.num_rows {
                 self.release_page_caches();
             }
@@ -911,7 +916,7 @@ impl PrimitivePageDecoder for DeferredVariableOtherPageDecoder {
 impl PrimitivePageDecoder for DeferredFixedWidthPageDecoder {
     fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
         let end_row = rows_to_skip + num_rows;
-        let (start_row, decoder, _released_guard) = {
+        let (start_row, decoder, _released_guards) = {
             let mut chunks = self.state.chunks.lock().unwrap();
             let chunk_key = chunks
                 .range(..=rows_to_skip)
@@ -924,16 +929,23 @@ impl PrimitivePageDecoder for DeferredFixedWidthPageDecoder {
                         "V2.0 deferred fixed-width page missing loaded chunk for rows {rows_to_skip}..{end_row}"
                     ))
                 })?;
+            let stale_keys: Vec<u64> = chunks.range(..chunk_key).map(|(&k, _)| k).collect();
+            let mut released_guards = Vec::with_capacity(stale_keys.len() + 1);
+            for k in stale_keys {
+                if let Some(c) = chunks.remove(&k) {
+                    released_guards.push(c._guard);
+                }
+            }
             let chunk = chunks.get_mut(&chunk_key).unwrap();
             let start = chunk.start_row;
             let decoder = chunk.decoder.clone();
             chunk.remaining_rows = chunk.remaining_rows.saturating_sub(num_rows);
-            let removed = if chunk.remaining_rows == 0 {
-                chunks.remove(&chunk_key).map(|c| c._guard)
-            } else {
-                None
-            };
-            (start, decoder, removed)
+            if (chunk.remaining_rows == 0 || end_row >= chunk.end_row)
+                && let Some(c) = chunks.remove(&chunk_key)
+            {
+                released_guards.push(c._guard);
+            }
+            (start, decoder, released_guards)
         };
         decoder.decode(rows_to_skip - start_row, num_rows)
     }

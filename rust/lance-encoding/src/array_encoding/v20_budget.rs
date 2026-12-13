@@ -1224,17 +1224,18 @@ impl V20AdmissionController {
 
         // Phase 3: lazily load the bounded payload prefix across all active pages.
         // For uncapped plain scans with tiny `batch_size_bytes` (`< PLAIN_SCAN_PREFETCH_BYTES`)
-        // when no column is mid-chunk, prefetch a bounded multi-row I/O chunk (`<= 2 MiB`,
-        // `<= max_rows.max(32)` rows within already-loaded metadata) so sparse multi-page
-        // remote scans overlap object-store RTTs while still emitting exact `safe_rows`
-        // batches to the caller.
+        // when at least one active column needs a payload load, prefetch a bounded multi-row
+        // I/O chunk (`<= PLAIN_SCAN_PREFETCH_BYTES`, `<= PLAIN_SCAN_MAX_PREFETCH_ROWS` within
+        // already-loaded metadata and any resident column chunk) so sparse multi-page remote
+        // scans overlap object-store RTTs while still emitting exact `safe_rows` batches.
+        let any_needs_load = active
+            .iter()
+            .any(|(start_row, _, c)| !c.has_loaded_chunk_at(rows_drained - *start_row));
         let mut load_rows = safe_rows;
         if self.config.pool_budget == u64::MAX
             && safe_rows < max_rows
             && budget < PLAIN_SCAN_PREFETCH_BYTES
-            && !active
-                .iter()
-                .any(|(start_row, _, c)| c.has_loaded_chunk_at(rows_drained - *start_row))
+            && any_needs_load
         {
             let mut max_prefetch = safe_rows.max(PLAIN_SCAN_MAX_PREFETCH_ROWS);
             for (start_row, end_row, controller) in &active {
@@ -1242,6 +1243,11 @@ impl V20AdmissionController {
                 let page_rem = *end_row - rows_drained;
                 let meta_rem = controller.loaded_metadata_rows_from(skip);
                 max_prefetch = max_prefetch.min(page_rem).min(meta_rem);
+                if controller.has_loaded_chunk_at(skip)
+                    && let Some(chunk_rem) = controller.loaded_chunk_rows_from(skip)
+                {
+                    max_prefetch = max_prefetch.min(chunk_rem.max(safe_rows));
+                }
             }
             if max_prefetch > safe_rows {
                 let prefetched = if total_bytes_for(max_prefetch)? <= PLAIN_SCAN_PREFETCH_BYTES {
@@ -5502,6 +5508,186 @@ mod tests {
         assert!(
             total_read_bytes <= 256 * 1024 + 16 * 1024,
             "first-batch speculative prefetch read {total_read_bytes} B (> 256 rows + 16 KiB offsets)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_nested_uncompressed_fixed_list_boundary_crossing_releases_chunks() {
+        // Regression: inside a `List<List<UInt8>>` child window, an uncompressed `UInt8`
+        // leaf page (> 64 KiB) MUST NOT read ahead across parent-list boundaries or retain
+        // partially overlapped chunks in `DeferredFixedWidthPageState::chunks`.
+        let num_rows = 256usize;
+        let item_len = 1000usize; // 256,000 bytes total; crosses 64 KiB mid-list at row 65
+        let mut raw = vec![0u8; num_rows * item_len];
+        for r in 0..num_rows {
+            let start = r * item_len;
+            raw[start..start + item_len].fill((r & 0xFF) as u8);
+            raw[start..start + 8].copy_from_slice(&(r as u64).to_le_bytes());
+        }
+        let mut file_buf = Vec::<u8>::new();
+        let outer_lens = vec![Some(1u64); num_rows];
+        let inner_lens = vec![Some(item_len as u64); num_rows];
+        let outer_page = append_v20_list_offsets_page(&mut file_buf, &outer_lens);
+        let inner_page = append_v20_list_offsets_page(&mut file_buf, &inner_lens);
+        let leaf_page = append_v20_u8_page(&mut file_buf, &raw);
+
+        let leaf_field = Arc::new(ArrowField::new("item", DataType::UInt8, false));
+        let inner_field = Arc::new(ArrowField::new("item", DataType::List(leaf_field), true));
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "nested",
+            DataType::List(inner_field),
+            true,
+        )]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+        let columns = vec![
+            make_v20_column(0, vec![outer_page]),
+            make_v20_column(1, vec![inner_page]),
+            make_v20_column(2, vec![leaf_page]),
+        ];
+
+        let io = TrackingMemIo::new(file_buf);
+        let admission = V20AdmissionController::new(V20BudgetConfig::from_batch_and_pool(
+            4096,
+            Some(256 * 1024),
+        ));
+        let col_indices = vec![0u32, 1u32, 2u32];
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &col_indices,
+                &columns,
+                &vec![],
+                num_rows as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                None,
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            num_rows as u64,
+            16,
+            false,
+            false,
+            false,
+            rx,
+            Some(4096),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_range(
+            0..num_rows as u64,
+            &FilterExpression::no_filter(),
+            tx,
+            io.clone(),
+        );
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let mut decoded_rows = 0usize;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            let outer = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::ListArray>()
+                .unwrap();
+            for i in 0..outer.len() {
+                let inner_arr = outer.value(i);
+                let inner = inner_arr
+                    .as_any()
+                    .downcast_ref::<arrow_array::ListArray>()
+                    .unwrap();
+                let leaf_arr = inner.value(0);
+                let bytes = leaf_arr
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt8Array>()
+                    .unwrap();
+                assert_eq!(bytes.len(), item_len);
+                let tag = u64::from_le_bytes(bytes.values()[0..8].try_into().unwrap());
+                assert_eq!(tag, decoded_rows as u64);
+                decoded_rows += 1;
+            }
+        }
+        assert_eq!(decoded_rows, num_rows);
+        assert_eq!(admission.live_payload_bytes(), 0);
+        // Peak live payload MUST stay tightly bounded (never accumulating leaked 64 KiB chunks).
+        assert!(
+            admission.peak_live_payload_bytes() <= 16 * 1024,
+            "nested uncompressed List<List<UInt8>> peak live payload {} B exceeded 16 KiB",
+            admission.peak_live_payload_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_sparse_uncompressed_fixed_width_bounds_first_batch_reads() {
+        // Regression: a sparse selection of disjoint 1-byte `UInt8` rows MUST NOT trigger
+        // eager full-page scheduling or 64 KiB (65,536-row) read-ahead before batch 1.
+        let page_rows = 2048usize * 64;
+        let raw: Vec<u8> = (0..page_rows).map(|i| (i & 0xFF) as u8).collect();
+        let mut file_buf = Vec::<u8>::new();
+        let page = append_v20_u8_page(&mut file_buf, &raw);
+
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new("b", DataType::UInt8, false)]);
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap());
+        let columns = vec![make_v20_column(0, vec![page])];
+
+        // 2,048 disjoint single-byte ranges spaced 64 bytes apart (total 2 KiB <= 64 KiB).
+        let ranges: Vec<Range<u64>> = (0..2048u64).map(|i| (i * 64)..(i * 64 + 1)).collect();
+        let total_selected = ranges.len() as u64;
+
+        let io = TrackingMemIo::new(file_buf);
+        let admission = V20AdmissionController::new(V20BudgetConfig::from_batch_size_bytes(16));
+        let col_indices = vec![0u32];
+        let mut scheduler =
+            crate::decoder::DecodeBatchScheduler::try_new_with_ranges_and_v20_admission(
+                lance_schema.as_ref(),
+                &col_indices,
+                &columns,
+                &vec![],
+                page_rows as u64,
+                Arc::new(DecoderPlugins::default()),
+                io.clone(),
+                Arc::new(LanceCache::no_cache()),
+                None,
+                &FilterExpression::no_filter(),
+                &DecoderConfig::default(),
+                Some(admission.clone()),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = crate::decoder::create_decode_stream_with_options(
+            &lance_schema,
+            total_selected,
+            1024,
+            false,
+            false,
+            false,
+            rx,
+            Some(16),
+            true,
+            false,
+            Some(admission.clone()),
+        )
+        .unwrap();
+        scheduler.schedule_ranges(&ranges, &FilterExpression::no_filter(), tx, io.clone());
+        let mut stream = stream.map(|t| t.task).buffered(1);
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert!(first.num_rows() > 0 && first.num_rows() <= 16);
+        drop(stream);
+
+        let read_count = io.read_sizes().len();
+        assert!(
+            read_count <= PLAIN_SCAN_MAX_PREFETCH_ROWS as usize,
+            "sparse uncompressed fixed-width first batch issued {read_count} reads (> 256)"
         );
     }
 }
