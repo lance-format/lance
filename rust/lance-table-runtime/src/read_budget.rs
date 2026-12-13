@@ -443,7 +443,7 @@ impl DecodedRatio {
 /// Moves the ratio in `cell` toward `observed`: at once when it is larger,
 /// since under-reserving can overrun the limit, and slowly when smaller.
 fn rise_at_once_fall_slowly(cell: &AtomicU64, observed: f64) {
-    let _ = cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+    let _ = cell.try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
         let current = f64::from_bits(bits);
         let next = if current.is_nan() || observed >= current {
             observed

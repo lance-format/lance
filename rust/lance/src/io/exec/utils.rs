@@ -366,7 +366,7 @@ fn shared_prefilter_future(
             } else {
                 let generation = materialization
                     .next_generation
-                    .fetch_update(
+                    .try_update(
                         std::sync::atomic::Ordering::Relaxed,
                         std::sync::atomic::Ordering::Relaxed,
                         |generation| generation.checked_add(1),
