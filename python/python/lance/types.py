@@ -17,7 +17,6 @@ from .dependencies import (
     _check_for_polars,
     _is_pydantic_base_model,
     _validate_pydantic_list,
-    model_to_dict,
 )
 from .dependencies import pandas as pd
 from .dependencies import polars as pl
@@ -265,15 +264,11 @@ def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
         batch = pa.RecordBatch.from_pylist(data_obj, schema=schema)
         return _coerce_source(batch)
     if data_obj and _is_pydantic_base_model(data_obj[0]):
+        from .pydantic import _pydantic_to_batch
+
         model_class = type(data_obj[0])
         _validate_pydantic_list(data_obj, model_class)
-        infer_schema = schema is None
-        if infer_schema:
-            from .pydantic import pydantic_to_schema
-
-            schema = pydantic_to_schema(model_class)
-        dicts = [model_to_dict(item, use_field_names=infer_schema) for item in data_obj]
-        batch = pa.RecordBatch.from_pylist(dicts, schema=schema)
+        batch = _pydantic_to_batch(model_class, data_obj, schema)
         return _WriteSource.from_reader(
             pa.RecordBatchReader.from_batches(batch.schema, [batch])
         )

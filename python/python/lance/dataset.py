@@ -80,7 +80,6 @@ from .dependencies import (
     _check_for_torch,
     _is_pydantic_base_model_class,
     _validate_pydantic_list,
-    model_to_dict,
     torch,
 )
 from .dependencies import numpy as np
@@ -357,12 +356,10 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import pydantic_to_schema
+        from .pydantic import _pydantic_to_batch
 
-        dicts = [model_to_dict(item, use_field_names=True) for item in data]
-        schema = pydantic_to_schema(model_class)
-        table = pa.Table.from_pylist(dicts, schema=schema)
-        return write_dataset(table, uri, mode=mode, **kwargs)
+        batch = _pydantic_to_batch(model_class, data, cast_to=kwargs.get("schema"))
+        return write_dataset(batch, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
         return type(self).__deserialize__, self.__getstate__()
