@@ -1215,6 +1215,9 @@ pub(super) async fn validate_srid_merge_sources(
     if !prove_btree_coverage {
         return Ok(without_build_proof);
     }
+    let same_snapshot = sources
+        .iter()
+        .all(|source| source.dataset_version == dataset.manifest.version);
     let remaps_sources = v0
         .as_ref()
         .is_some_and(|reuse| append::fragment_reuse_affects_segments(reuse, sources.iter()));
@@ -1248,9 +1251,10 @@ pub(super) async fn validate_srid_merge_sources(
         {
             unproven -= &build.physical;
         }
-        if v0.is_none() {
-            // Receiptless builds are usable on tables without FRI. Preserve
-            // their coverage without certifying it for a later v0 rewrite.
+        if v0.is_none() && same_snapshot {
+            // Receiptless builds are usable on tables without FRI when all
+            // inputs belong to this snapshot. Preserve their coverage without
+            // certifying it for a later v0 rewrite.
             without_build_proof |= &unproven;
         } else {
             withdraw_unverified_coverage(source, &unproven);
@@ -1275,31 +1279,12 @@ async fn unverified_coverage(
     let Some(coverage) = &segment.fragment_bitmap else {
         return Ok(RoaringBitmap::new());
     };
-    if segment.dataset_version >= dataset.manifest.version || coverage.is_empty() {
-        return Ok(RoaringBitmap::new());
-    }
     let mut coverage = coverage & dataset.fragment_bitmap().as_ref();
     if coverage.is_empty() {
         return Ok(coverage);
     }
-    let table = dataset.table_view().to_table();
-    let registered = table.load_index_metadata().await?;
-    let preserve_opaque = !merging && !index_has_supported_field_dependencies(segment);
-    if let Some(stored) = registered.iter().find(|stored| {
-        same_physical_segment(stored, segment)
-            // An opaque legacy index can retain the coverage its files
-            // already had, even if this reader cannot resolve its fields.
-            || (preserve_opaque && same_index_storage(stored, segment))
-    }) && let Some(physical) = &stored.fragment_bitmap
-    {
-        coverage -= physical;
-    }
-    if coverage.is_empty() {
-        return Ok(coverage);
-    }
-
     let rebased_build = rebased_from == Some(segment.dataset_version);
-    if rebased_build
+    if (rebased_build || segment.dataset_version == dataset.manifest.version)
         && let Some(built) = LOCAL_BUILT_INDICES
             .try_with(|(uri, indices)| {
                 if uri != dataset.uri() {
@@ -1318,9 +1303,42 @@ async fn unverified_coverage(
     if coverage.is_empty() {
         return Ok(coverage);
     }
+    let table = dataset.table_view().to_table();
+    let registered = table.load_index_metadata().await?;
+    let preserve_opaque = !merging && !index_has_supported_field_dependencies(segment);
+    if let Some(stored) = registered.iter().find(|stored| {
+        same_physical_segment(stored, segment)
+            // An opaque legacy index can retain the coverage its files
+            // already had, even if this reader cannot resolve its fields.
+            || (preserve_opaque && same_index_storage(stored, segment))
+    }) && let Some(physical) = &stored.fragment_bitmap
+    {
+        coverage -= physical;
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+    let other_detached = |origin| is_detached_version(origin) && origin != dataset.manifest.version;
+    if other_detached(segment.dataset_version) {
+        return Ok(coverage);
+    }
+    let record = read_staged_coverage_record(dataset, segment).await?;
+    if record
+        .as_ref()
+        .is_some_and(|(record, _)| other_detached(record.snapshot_version))
+    {
+        return Ok(coverage);
+    }
+    if segment.dataset_version >= dataset.manifest.version
+        && record
+            .as_ref()
+            .is_none_or(|(record, _)| record.snapshot_version == segment.dataset_version)
+    {
+        return Ok(RoaringBitmap::new());
+    }
 
     let standalone_btree = !merging && segment_has_btree_details(segment);
-    if let Some(record) = read_staged_coverage_record(dataset, segment).await?
+    if let Some(record) = record
         && (record.0.snapshot_version != segment.dataset_version
             || rebased_build
             || standalone_btree)
@@ -1716,17 +1734,14 @@ pub(super) async fn record_built_coverage(
     // A later merge needs to distinguish these physical zones from a
     // projection through v0 after optimize's task-local evidence is gone.
     let scoped = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
-    let needs_persisted_proof = if scoped
+    let needs_persisted_proof = scoped
         && dataset.manifest.uses_stable_row_ids()
-        && segment_has_zonemap_details(segment)
+        && staged_v0::is_zoned_segment(segment)
         && segment.dataset_version < dataset.version_id()
-        && let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
-    {
-        staged_v0::destinations_since(&reuse, segment.dataset_version)
-            .any(|fragment| covered.contains(fragment))
-    } else {
-        false
-    };
+        && dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await?
+            .is_some();
     let local_only = scoped && !needs_persisted_proof;
     let store = dataset.object_store_for_index(segment).await?;
     let directory = dataset
@@ -1786,6 +1801,9 @@ async fn read_staged_coverage_record(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Option<(StagedCoverageRecord, Option<Arc<Dataset>>)>> {
+    if segment.base_id.is_some() || segment.files.as_deref().is_some_and(<[_]>::is_empty) {
+        return Ok(None);
+    }
     if let Some(local) = LOCAL_OPTIMIZE_COVERAGE
         .try_with(|records| records.borrow().get(&segment.uuid).cloned())
         .ok()

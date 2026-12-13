@@ -22,7 +22,8 @@ use crate::index::frag_reuse_remapping::{
 use crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse;
 use crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
 use crate::index::segment::{
-    index_is_usable, segment_has_btree_details, segment_has_zonemap_details,
+    index_is_usable, segment_has_bloomfilter_details, segment_has_btree_details,
+    segment_has_zonemap_details,
 };
 use crate::{Dataset, Error, Result};
 
@@ -66,8 +67,56 @@ pub(super) struct ValidatedBuild {
     pub(super) physical: RoaringBitmap,
 }
 
+pub(super) fn is_zoned_segment(segment: &IndexMetadata) -> bool {
+    segment_has_zonemap_details(segment) || segment_has_bloomfilter_details(segment)
+}
+
 pub(super) fn uses_build_receipt(segment: &IndexMetadata) -> bool {
-    segment_has_btree_details(segment) || segment_has_zonemap_details(segment)
+    segment_has_btree_details(segment) || is_zoned_segment(segment)
+}
+
+pub(super) async fn stored_zone_fragments(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<Option<RoaringBitmap>> {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use arrow_array::{cast::AsArray, types::UInt64Type};
+    use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexVersion};
+
+    if segment_has_zonemap_details(segment) {
+        let version = ZoneMapIndexVersion::from_metadata(segment.index_version as u32)?;
+        let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+        let zones =
+            ZoneMapIndex::load_zone_statistics(&store, version, &segment.local_fragment_aliases)
+                .await?;
+        let fragments = zones["fragment_id"]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .filter_map(|&id| u32::try_from(id).ok())
+            .collect();
+        return Ok(Some(fragments));
+    }
+    if segment_has_bloomfilter_details(segment) {
+        let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+        let mut fragments = read_bloomfilter_zone_fragments(&store).await?;
+        if !segment.local_fragment_aliases.is_empty() {
+            fragments = fragments
+                .into_iter()
+                .map(|id| {
+                    segment
+                        .local_fragment_aliases
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(id)
+                })
+                .collect();
+        }
+        return Ok(Some(fragments));
+    }
+    Ok(None)
 }
 
 pub(super) async fn validate_build(
@@ -86,9 +135,19 @@ pub(super) async fn validate_build(
     else {
         return Ok(None);
     };
+    let mut physical: RoaringBitmap = record.fragments.into_iter().collect();
+    if let Some(zones) = stored_zone_fragments(dataset, segment).await? {
+        let empty_live: RoaringBitmap = built
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.num_rows() == Some(0))
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        physical &= zones | empty_live;
+    }
     Ok(Some(ValidatedBuild {
         snapshot: Arc::new(Snapshot::new(built)),
-        physical: record.fragments.into_iter().collect(),
+        physical,
     }))
 }
 
@@ -276,13 +335,14 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
     // whose output files physically contain later fragments.
     if !was_physical
         && source.local_fragment_aliases.is_empty()
-        && let Some((record, snapshot)) = read_staged_coverage_record(dataset, source).await?
-        && record.fragments.iter().any(|id| projected.contains(*id))
-        && validate_staged_coverage_record(dataset, source, &record, snapshot, None)
-            .await?
-            .is_some()
+        && let Some(build) = validate_build(
+            dataset,
+            source,
+            read_staged_coverage_record(dataset, source).await?,
+        )
+        .await?
     {
-        projected -= record.fragments.into_iter().collect::<RoaringBitmap>();
+        projected -= build.physical;
     }
     if let Some(physical) = physical
         && source.local_fragment_aliases.is_empty()
@@ -306,6 +366,13 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
     {
         source.fragment_bitmap = Some(restored);
         return Ok(None);
+    }
+    if let Some(stored) = stored
+        && let Some((restored, physical_entry)) =
+            recover_zoned_v0_sources(dataset, source, stored, reuse, claimed, &projected).await?
+    {
+        source.fragment_bitmap = Some(restored);
+        return Ok(Some(physical_entry));
     }
     if stored.is_none() {
         // Drop and replacement remove the current entry without removing its
@@ -344,12 +411,21 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
             if let Some(original) = indices
                 .iter()
                 .find(|original| original.base_id.is_none() && matches_source(original))
-                && let Some(physical) = original.fragment_bitmap.as_ref()
-                && let Some(restored) =
-                    restore_v0_merge_sources(versions, physical, claimed, &projected)
             {
-                source.fragment_bitmap = Some(restored);
-                return Ok(Some(original.clone()));
+                if let Some(physical) = original.fragment_bitmap.as_ref()
+                    && let Some(restored) =
+                        restore_v0_merge_sources(versions, physical, claimed, &projected)
+                {
+                    source.fragment_bitmap = Some(restored);
+                    return Ok(Some(original.clone()));
+                }
+                if let Some((restored, physical_entry)) =
+                    recover_zoned_v0_sources(dataset, source, original, reuse, claimed, &projected)
+                        .await?
+                {
+                    source.fragment_bitmap = Some(restored);
+                    return Ok(Some(physical_entry));
+                }
             }
         }
     }
@@ -362,6 +438,44 @@ pub(super) async fn restore_v0_merge_coverage<'a>(
         source.uuid,
         dataset.version_id(),
     )))
+}
+
+async fn recover_zoned_v0_sources(
+    dataset: &Dataset,
+    source: &IndexMetadata,
+    registered_entry: &IndexMetadata,
+    reuse: &CompactFragReuseIndex,
+    claimed: &RoaringBitmap,
+    projected: &RoaringBitmap,
+) -> Result<Option<(RoaringBitmap, IndexMetadata)>> {
+    let Some(stored_bitmap) = registered_entry.fragment_bitmap.as_ref() else {
+        return Ok(None);
+    };
+    let Some(zones) = stored_zone_fragments(dataset, source).await? else {
+        return Ok(None);
+    };
+    let empty_live: RoaringBitmap = dataset
+        .fragments()
+        .iter()
+        .filter(|fragment| fragment.num_rows() == Some(0))
+        .map(|fragment| fragment.id as u32)
+        .collect();
+    let physical = &zones | &(stored_bitmap & &empty_live);
+    let Some(restored) =
+        restore_v0_merge_sources(&reuse.details.versions, &physical, claimed, projected)
+    else {
+        return Ok(None);
+    };
+    let mut remapped_restored = restored.clone();
+    reuse.remap_fragment_bitmap(&mut remapped_restored)?;
+    let mut remapped_stored = stored_bitmap.clone();
+    reuse.remap_fragment_bitmap(&mut remapped_stored)?;
+    if !remapped_restored.is_subset(&remapped_stored) {
+        return Ok(None);
+    }
+    let mut physical_entry = registered_entry.clone();
+    physical_entry.fragment_bitmap = Some(physical);
+    Ok(Some((restored, physical_entry)))
 }
 
 fn restore_v0_merge_sources(
