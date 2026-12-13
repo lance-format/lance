@@ -19,3 +19,14 @@ class CommitConflictError(OSError):
     def __init__(self, message: str = "", retryable: bool = True):
         super().__init__(message)
         self.retryable = retryable
+
+
+class AppendAlreadyCommittedError(Exception):
+    """A retry matched a previously committed append on this branch."""
+
+    def __init__(self, committed_version: int):
+        super().__init__(committed_version)
+        self.committed_version = committed_version
+
+    def __str__(self) -> str:
+        return f"Append already committed at version {self.committed_version}"
