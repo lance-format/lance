@@ -870,31 +870,40 @@ impl Scanner {
     }
 
     fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
-        if !Planner::column_names_in_expr(&expr)
-            .iter()
-            .any(|name| name == ROW_OFFSET)
-        {
-            return (expr, None);
-        }
-        let mut early = Vec::new();
-        let mut late = Vec::new();
-        for conjunct in split_conjunction_owned(expr.clone()) {
-            let references_row_offset = Planner::column_names_in_expr(&conjunct)
+        let references_row_offset = |expr: &Expr| {
+            Planner::column_names_in_expr(expr)
                 .iter()
-                .any(|name| name == ROW_OFFSET);
-            let fully_lowerable =
-                matches!(TakeOperation::try_from_expr(&conjunct), Some((_, None)));
-            if references_row_offset && !fully_lowerable {
-                late.push(conjunct);
-            } else {
-                early.push(conjunct);
-            }
-        }
-        let Some(late_expr) = conjunction(late) else {
-            return (expr, None);
+                .any(|name| name == ROW_OFFSET)
         };
-        let early_expr = conjunction(early).unwrap_or_else(|| lit(true));
-        (early_expr, Some(late_expr))
+        if !references_row_offset(&expr) {
+            return (expr, None);
+        }
+
+        let (early, mut late): (Vec<_>, Vec<_>) = split_conjunction_owned(expr)
+            .into_iter()
+            .partition(|conjunct| {
+                !references_row_offset(conjunct)
+                    || matches!(TakeOperation::try_from_expr(conjunct), Some((_, None)))
+            });
+
+        let mut early_expr = conjunction(early.iter().cloned()).unwrap_or_else(|| lit(true));
+        // The take must consume the offset predicates together. A second take
+        // predicate can prevent lowering or leave an offset in the remainder.
+        if references_row_offset(&early_expr)
+            && !matches!(
+                TakeOperation::try_from_expr(&early_expr),
+                Some((TakeOperation::RowOffsets(_), remainder))
+                    if !remainder.as_ref().is_some_and(references_row_offset)
+            )
+        {
+            let (non_offsets, offsets): (Vec<_>, Vec<_>) = early
+                .into_iter()
+                .partition(|expr| !references_row_offset(expr));
+            late.extend(offsets);
+            early_expr = conjunction(non_offsets).unwrap_or_else(|| lit(true));
+        }
+
+        (early_expr, conjunction(late))
     }
 
     pub(super) async fn create_filter_plan(
