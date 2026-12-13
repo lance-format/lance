@@ -1662,6 +1662,15 @@ pub(super) async fn normalize_staged_publication(
 ) -> Result<Option<Arc<CompactFragReuseIndex>>> {
     let mut recovered = None;
     for segment in segments {
+        // An unchanged snapshot proves row coverage, but the FTS files may
+        // have been removed or replaced between the build and publication.
+        if segment.dataset_version == dataset.manifest.version
+            && segment_has_inverted_details(segment)
+            && let Some((record, snapshot)) = read_staged_coverage_record(dataset, segment).await?
+        {
+            validate_staged_coverage_record(dataset, segment, &record, snapshot, Some(dataset))
+                .await?;
+        }
         let mut unverified = unverified_staged_coverage(dataset, segment).await?;
         if unverified.is_empty() {
             continue;

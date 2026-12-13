@@ -714,11 +714,13 @@ impl InvertedIndexPlugin {
     /// value, so an older reader can still be served -- passes
     /// [`Self::legacy_index_version`] to
     /// [`Self::train_inverted_index_at_version`] instead.
-    /// Fragment selection is applied by the caller when preparing the stream.
+    /// The fragment IDs are retained for API compatibility and ignored.
+    /// The caller selects fragments when preparing the stream.
     pub async fn train_inverted_index(
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
+        _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         Self::train_inverted_index_at_version(

@@ -59,7 +59,47 @@ async fn stage_fts_fragment(dataset: &mut Dataset, fragment: u32) -> IndexMetada
 }
 
 #[tokio::test]
-async fn test_proven_fts_rejects_same_size_file_replacement() {
+async fn test_fts_rejects_missing_posting_at_build_version() {
+    let mut dataset = write_staged_publication_fixture("memory://").await;
+    let segment = stage_fts_fragment(&mut dataset, 0).await;
+    let version = dataset.version_id();
+    let posting = segment
+        .files
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|file| {
+            file.path
+                .ends_with(lance_index::scalar::inverted::INVERT_LIST_FILE)
+        })
+        .unwrap();
+    let directory = dataset.indices_dir().join(segment.uuid.to_string());
+    dataset
+        .table_state
+        .object_store
+        .delete(&directory.join(posting.path.as_str()))
+        .await
+        .unwrap();
+
+    let error = dataset
+        .commit_existing_index_segments("text_idx", "text", vec![segment])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("changed since the recorded build"),
+        "{error}"
+    );
+    assert_eq!(dataset.version_id(), version);
+}
+
+#[rstest]
+#[case::build_version(false)]
+#[case::newer_version(true)]
+#[tokio::test]
+async fn test_proven_fts_rejects_same_size_file_replacement(#[case] advance_version: bool) {
     let dir = TempStrDir::default();
     let mut build = write_staged_publication_fixture(dir.as_str()).await;
     let segment = stage_fts_fragment(&mut build, 0).await;
@@ -71,10 +111,12 @@ async fn test_proven_fts_rejects_same_size_file_replacement() {
     store.put(&path, &bytes).await.unwrap();
 
     // Keep every version, so contiguous history cannot mask a known file change.
-    build
-        .update_config([("test_proven_fts", "retained")])
-        .await
-        .unwrap();
+    if advance_version {
+        build
+            .update_config([("test_proven_fts", "retained")])
+            .await
+            .unwrap();
+    }
     let error = build
         .commit_existing_index_segments("text_idx", "text", vec![segment])
         .await

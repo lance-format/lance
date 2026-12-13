@@ -793,6 +793,7 @@ async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -
                 identity_training_stream(),
                 store.as_ref(),
                 params,
+                None,
                 Arc::new(NoopIndexBuildProgress),
             )
             .await?
