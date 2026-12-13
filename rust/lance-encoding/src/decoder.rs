@@ -3026,11 +3026,6 @@ impl StructuralBatchDecodeStream {
                         to_take = lo;
                     }
                 }
-                Err(Error::NotSupported { .. }) if self.has_variable_width => {
-                    // Unknown-width variable chunk (e.g., raw multi-frame Zstd stream):
-                    // fall back conservatively to a single row so decode stays bounded.
-                    to_take = 1;
-                }
                 Err(Error::NotSupported { .. }) => {}
                 Err(err) => return Err(err),
             }
