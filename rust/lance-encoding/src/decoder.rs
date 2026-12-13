@@ -2968,6 +2968,27 @@ impl StructuralBatchDecodeStream {
         } else {
             row_limit
         };
+        let queued_rows = self.rows_scheduled.saturating_sub(self.rows_drained);
+        if self.has_variable_width
+            && queued_rows > 0
+            && queued_rows < to_take
+            && let Some(byte_target) = self.batch_size_bytes
+        {
+            match self.root_decoder.decoded_bytes(queued_rows) {
+                Ok(bytes) if bytes >= byte_target => {
+                    // Already-queued rows satisfy `byte_target`; drain them without
+                    // pulling additional pages from the scheduler.
+                    to_take = queued_rows;
+                }
+                Err(Error::NotSupported { .. }) => {
+                    // Already-queued rows have unknown decoded size; drain one queued
+                    // row without polling another page until the queue empties.
+                    to_take = 1;
+                }
+                Ok(_) => {}
+                Err(err) => return Err(err),
+            }
+        }
         let scheduled_need = (self.rows_drained + to_take).saturating_sub(self.rows_scheduled);
         trace!(
             "scheduled_need = {} because rows_drained = {} and to_take = {} and rows_scheduled = {}",
@@ -6783,35 +6804,65 @@ mod tests {
         let fields = Fields::from(vec![ArrowField::new("text", DataType::LargeUtf8, false)]);
         let root = StructuralStructDecoder::new(fields, false, true, false).unwrap();
         let (tx, rx) = unbounded_channel();
-        let page = LoadedPageShard {
-            decoder: Box::new(UnknownWidthPageDecoder(512)),
-            path: VecDeque::from([0]),
-        };
-        tx.send(Ok(DecoderMessage {
-            scheduled_so_far: 512,
-            decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(
-                async move { Ok(page) }.boxed(),
-            ))],
-        }))
-        .unwrap();
+        // Multi-page unknown-width stream: 4 rows on page 0 followed by 5 pages of 2 rows
+        // each. Even after narrow feedback arrives from row 0 (making feedback-derived
+        // `to_take` far larger than the remaining queued rows), the stream MUST NOT load
+        // page N+1 while any rows remain queued in page N.
+        let pages_loaded = Arc::new(AtomicUsize::new(0));
+        let page_row_counts = [4_u64, 2, 2, 2, 2, 2];
+        let mut scheduled_so_far = 0_u64;
+        for page_rows in page_row_counts {
+            scheduled_so_far += page_rows;
+            let pages_loaded = pages_loaded.clone();
+            tx.send(Ok(DecoderMessage {
+                scheduled_so_far,
+                decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(
+                    async move {
+                        pages_loaded.fetch_add(1, Ordering::SeqCst);
+                        Ok(LoadedPageShard {
+                            decoder: Box::new(UnknownWidthPageDecoder(page_rows)),
+                            path: VecDeque::from([0]),
+                        })
+                    }
+                    .boxed(),
+                ))],
+            }))
+            .unwrap();
+        }
         drop(tx);
-        let mut tasks =
-            StructuralBatchDecodeStream::new(rx, 8192, 512, root, false, Some(16 << 20))
-                .into_stream_with_probe(true);
-        let first = tasks.next().await.unwrap();
-        assert_eq!(
-            first.num_rows, 1,
-            "unknown-width variable page must admit 1 row conservatively, not 128"
-        );
-        // Await the first narrow batch so `bytes_per_row_feedback` is populated with a
-        // small width before polling the second task.
-        let first_batch = first.task.await.unwrap();
-        assert_eq!(first_batch.num_rows(), 1);
-        let second = tasks.next().await.unwrap();
-        assert_eq!(
-            second.num_rows, 1,
-            "unknown-width variable page must stay bounded to 1 row even after narrow feedback arrives"
-        );
+        let mut tasks = StructuralBatchDecodeStream::new(
+            rx,
+            8192,
+            scheduled_so_far,
+            root,
+            false,
+            Some(16 << 20),
+        )
+        .into_stream_with_probe(true);
+        let mut total_emitted = 0_u64;
+        for (page_idx, &page_rows) in page_row_counts.iter().enumerate() {
+            let expected_loaded = page_idx + 1;
+            for row_in_page in 0..page_rows {
+                let task = tasks.next().await.unwrap();
+                assert_eq!(
+                    task.num_rows, 1,
+                    "unknown-width page {page_idx} row {row_in_page} must admit 1 row"
+                );
+                assert_eq!(
+                    pages_loaded.load(Ordering::SeqCst),
+                    expected_loaded,
+                    "page {page_idx} row {row_in_page} must not load page {} while earlier rows remain queued",
+                    expected_loaded
+                );
+                // Await each decoded batch so narrow `bytes_per_row_feedback` is populated.
+                let batch = task.task.await.unwrap();
+                assert_eq!(batch.num_rows(), 1);
+                total_emitted += 1;
+            }
+        }
+        assert!(tasks.next().await.is_none());
+        assert_eq!(total_emitted, scheduled_so_far);
+        assert_eq!(pages_loaded.load(Ordering::SeqCst), page_row_counts.len());
 
         // 2) FullZip `List<LargeBinary>` (wide repeated values, forced full-zip layout)
         // MUST bound each decoded batch via `VariableFullZipDecoder::decoded_repeated_bytes`
