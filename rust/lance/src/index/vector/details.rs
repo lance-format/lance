@@ -274,6 +274,7 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
     });
 
     let mut params = match (hnsw, d.compression) {
+        (_, Some(Compression::Turboquant(_))) => return None,
         (None, Some(Compression::Pq(pq))) => VectorIndexParams::with_ivf_pq_params(
             metric,
             ivf,
@@ -966,6 +967,7 @@ mod tests {
             })),
         );
         assert_eq!(derive_vector_index_type(&details), "IVF_TURBOQUANT");
+        assert!(vector_params_from_details(&details).is_none());
         assert_eq!(
             vector_details_as_json(&details).unwrap(),
             r#"{"metric_type":"COSINE","compression":{"type":"turboquant","num_bits":3}}"#
