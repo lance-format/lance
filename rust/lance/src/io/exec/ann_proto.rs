@@ -15,6 +15,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
 use lance_core::{Error, Result};
+use lance_datafusion::pb::TableIdentifier;
 use lance_index::pb as index_pb;
 use lance_index::vector::segment_ef::{SegmentEfParams, SegmentEfPolicy};
 use lance_index::vector::{ApproxMode, DEFAULT_QUERY_PARALLELISM, Query, RqGraphScoring};
@@ -230,7 +231,7 @@ pub fn query_from_proto(proto: pb::VectorQueryProto) -> Result<Query> {
 
 async fn resolve_ann_dataset(
     dataset: Option<Arc<Dataset>>,
-    table: Option<&pb::TableIdentifier>,
+    table: Option<&TableIdentifier>,
 ) -> Result<Arc<Dataset>> {
     if let (Some(dataset), Some(table)) = (&dataset, table)
         && (dataset.uri() != table.uri || dataset.version_id() != table.version)
