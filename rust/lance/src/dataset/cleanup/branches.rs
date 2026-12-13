@@ -4,7 +4,7 @@
 //! Branch retention and cascaded cleanup.
 
 use super::expiry::VersionExpiry;
-use super::inspection::{is_removed_detached_version, read_listed_manifest};
+use super::inspection::{ManifestBudget, is_removed_detached_version, read_listed_manifest};
 use super::locations::remove_prefix;
 use super::policy::build_cleanup_operation;
 use super::{
@@ -35,6 +35,7 @@ pub(super) fn cascade_branch_task<'a>(
     ignored_manifests: HashSet<Path>,
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
+    manifest_budget: Option<Arc<ManifestBudget>>,
 ) -> Result<CleanupTask<'a>> {
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
@@ -49,6 +50,7 @@ pub(super) fn cascade_branch_task<'a>(
         false,
         delete_execution,
         managed_scan_permits,
+        manifest_budget,
     )
 }
 
@@ -159,6 +161,7 @@ impl<'a> CleanupTask<'a> {
                                 ignored_manifests,
                                 self.delete_execution.clone(),
                                 Some(self.managed_scan_permits.clone()),
+                                Some(self.manifest_budget.clone()),
                             )?
                             .run_with_tags(self.tags.clone())
                             .await?;
@@ -296,9 +299,10 @@ impl<'a> CleanupTask<'a> {
             location,
             branch_root,
             inspect_lineage,
+            None,
         )
         .await;
-        let (manifest, indexes) = match manifest_and_indexes {
+        let (manifest, indexes, _) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error) if is_removed_detached_version(&location, branch_root, &error) => {
                 debug!(target: "lance::dataset::cleanup",

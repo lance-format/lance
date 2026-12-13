@@ -6,20 +6,24 @@
 use super::expiry::{
     ThinningAnchor, ThinningCandidate, ThinningSurvivors, Verdict as ExpiryVerdict, VersionExpiry,
 };
-use super::locations::remove_prefix;
-use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest};
+use super::locations::{DataFileSink, remove_prefix};
+use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
 use crate::dataset::TRANSACTIONS_DIR;
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{read_encoded_manifest, read_manifest, read_manifest_indexes};
 use object_store::path::Path;
+use std::collections::HashSet;
 use std::future;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, instrument, warn};
 
 /// Whether `error` reading the manifest at `location` under `base` means a
@@ -36,12 +40,284 @@ pub(super) fn is_removed_detached_version(
         && error.is_not_found()
 }
 
-async fn read_cleanup_manifest(
+/// Below this a manifest decodes faster than a hop to the CPU pool.
+pub(super) const MIN_MANIFEST_BYTES_ON_CPU: usize = 64 * 1024;
+/// Below this a manifest's references are collected faster than a hop to the CPU pool.
+pub(super) const MIN_FRAGMENTS_ON_CPU: usize = 256;
+/// Below this a shard's references merge faster than a hop to the CPU pool.
+const MIN_PATHS_ON_CPU: usize = 1024;
+/// Encoded manifest bytes held decoded per compute thread. A decoded manifest
+/// takes several times its encoded size.
+const MANIFEST_BYTES_PER_CPU: usize = 64 * 1024 * 1024;
+const REFERENCE_SHARDS: usize = 64;
+
+async fn on_cpu_if<R: Send + 'static>(
+    heavy: bool,
+    work: impl FnOnce() -> Result<R> + Send + 'static,
+) -> Result<R> {
+    if heavy { spawn_cpu(work).await } else { work() }
+}
+
+/// Bounds the encoded bytes of the manifests a cleanup run holds decoded at once.
+/// A manifest takes a share proportional to its size, so small manifests are read
+/// as concurrently as the object store allows while only a few large ones are
+/// decoded at a time.
+#[derive(Debug)]
+pub(super) struct ManifestBudget {
+    permits: Semaphore,
+    capacity_kib: u32,
+}
+
+impl ManifestBudget {
+    pub(super) fn new(compute_threads: usize) -> Self {
+        let capacity_kib = u32::try_from(
+            compute_threads
+                .max(1)
+                .saturating_mul(MANIFEST_BYTES_PER_CPU / 1024),
+        )
+        .unwrap_or(u32::MAX);
+        Self {
+            permits: Semaphore::new(capacity_kib as usize),
+            capacity_kib,
+        }
+    }
+
+    async fn acquire(&self, message_len: usize) -> Result<SemaphorePermit<'_>> {
+        let kib = u32::try_from(message_len.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.capacity_kib);
+        self.permits
+            .acquire_many(kib)
+            .await
+            .map_err(|e| Error::internal(format!("cleanup manifest budget closed: {e}")))
+    }
+}
+
+/// The data, sidecar owner, deletion and transaction files `manifest` references,
+/// split by shard. Duplicates are left for the shards to drop.
+fn manifest_references(
+    manifest: &Manifest,
+    base_data: &BaseDataReferences,
+    base: &Path,
+    store: &ObjectStore,
+) -> Result<Vec<ShardFiles>> {
+    let mut files = ShardedFiles::default();
+    let primary_data_dir = Path::from("data");
+    for fragment in manifest.fragments.iter() {
+        for file in fragment.referenced_lance_files() {
+            let directory = match file.base_id {
+                None => Some(&primary_data_dir),
+                Some(id) => base_data.directories.get(&id),
+            };
+            if let Some(directory) = directory {
+                base_data.record_data_file(&mut files, file, directory, store)?;
+            }
+        }
+        let delpath = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|delfile| !delfile.is_inline())
+            .map(|delfile| deletion_file_path(base, fragment.id, delfile));
+        if let Some(delpath) = delpath {
+            let path = remove_prefix(&delpath, base);
+            files.shard(&path).delete_paths.push(path);
+        }
+    }
+    if let Some(relative_tx_path) = &manifest.transaction_file {
+        let path = Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str());
+        files.shard(&path).tx_paths.push(path);
+    }
+    Ok(files.shards)
+}
+
+/// One manifest's references that hash to the same shard.
+#[derive(Default)]
+struct ShardFiles {
+    data_paths: Vec<Path>,
+    sidecar_owners: Vec<Path>,
+    delete_paths: Vec<Path>,
+    tx_paths: Vec<Path>,
+}
+
+impl ShardFiles {
+    fn len(&self) -> usize {
+        self.data_paths.len()
+            + self.sidecar_owners.len()
+            + self.delete_paths.len()
+            + self.tx_paths.len()
+    }
+
+    fn merge_into(self, files: &mut ReferencedFiles) {
+        files.data_paths.extend(self.data_paths);
+        files.sidecar_owners.extend(self.sidecar_owners);
+        files.delete_paths.extend(self.delete_paths);
+        files.tx_paths.extend(self.tx_paths);
+    }
+}
+
+struct ShardedFiles {
+    shards: Vec<ShardFiles>,
+}
+
+impl Default for ShardedFiles {
+    fn default() -> Self {
+        Self {
+            shards: (0..REFERENCE_SHARDS)
+                .map(|_| ShardFiles::default())
+                .collect(),
+        }
+    }
+}
+
+impl ShardedFiles {
+    fn shard(&mut self, path: &Path) -> &mut ShardFiles {
+        &mut self.shards[shard_of(path)]
+    }
+}
+
+impl DataFileSink for ShardedFiles {
+    fn data_path(&mut self, path: Path) {
+        self.shard(&path).data_paths.push(path);
+    }
+
+    fn sidecar_owner(&mut self, path: Path) {
+        self.shard(&path).sidecar_owners.push(path);
+    }
+}
+
+fn shard_of(path: &Path) -> usize {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    (hasher.finish() % REFERENCE_SHARDS as u64) as usize
+}
+
+/// The files referenced by the manifests of one verdict, split by hash so that
+/// manifests merge into different shards at the same time and the union is held
+/// once. A shard is taken out while it merges on the CPU pool, so a merge that
+/// never finished leaves it empty.
+pub(super) struct ReferenceShards {
+    shards: Vec<tokio::sync::Mutex<Option<ReferencedFiles>>>,
+}
+
+impl Default for ReferenceShards {
+    fn default() -> Self {
+        Self {
+            shards: (0..REFERENCE_SHARDS)
+                .map(|_| tokio::sync::Mutex::new(Some(ReferencedFiles::default())))
+                .collect(),
+        }
+    }
+}
+
+impl ReferenceShards {
+    /// Merges one manifest's references, starting at shard `first` so that
+    /// concurrent merges start apart.
+    async fn merge(&self, parts: Vec<ShardFiles>, first: usize) -> Result<()> {
+        let mut parts: Vec<Option<ShardFiles>> = parts.into_iter().map(Some).collect();
+        for offset in 0..REFERENCE_SHARDS {
+            let index = (first + offset) % REFERENCE_SHARDS;
+            let Some(part) = parts[index].take().filter(|part| part.len() > 0) else {
+                continue;
+            };
+            let mut slot = self.shards[index].lock().await;
+            let mut files = slot.take().ok_or_else(lost_shard)?;
+            let files = on_cpu_if(part.len() >= MIN_PATHS_ON_CPU, move || {
+                part.merge_into(&mut files);
+                Ok(files)
+            })
+            .await?;
+            *slot = Some(files);
+        }
+        Ok(())
+    }
+
+    fn fold_into(self, into: &mut ReferencedFiles) -> Result<()> {
+        for shard in self.shards {
+            into.extend(shard.into_inner().ok_or_else(lost_shard)?);
+        }
+        Ok(())
+    }
+}
+
+fn lost_shard() -> Error {
+    Error::internal("a cleanup reference shard was lost by an interrupted merge")
+}
+
+/// References recorded outside the inspection lock. They are only in the
+/// inspection once folded into it.
+#[derive(Default)]
+pub(super) struct RecordedReferences {
+    referenced: ReferenceShards,
+    verified: ReferenceShards,
+}
+
+impl RecordedReferences {
+    fn shards(&self, in_working_set: bool) -> &ReferenceShards {
+        if in_working_set {
+            &self.referenced
+        } else {
+            &self.verified
+        }
+    }
+
+    fn fold_into(self, inspection: &mut CleanupInspection) -> Result<()> {
+        self.referenced
+            .fold_into(&mut inspection.referenced_files)?;
+        self.verified.fold_into(&mut inspection.verified_files)
+    }
+}
+
+fn union<T: Eq + Hash>(into: &mut HashSet<T>, mut other: HashSet<T>) {
+    if into.len() < other.len() {
+        std::mem::swap(into, &mut other);
+    }
+    into.extend(other);
+}
+
+impl ReferencedFiles {
+    fn extend(&mut self, other: Self) {
+        let Self {
+            data_paths,
+            sidecar_owners,
+            managed_blob_paths,
+            delete_paths,
+            tx_paths,
+            index_uuids,
+            frag_reuse_map_ids,
+        } = other;
+        union(&mut self.data_paths, data_paths);
+        union(&mut self.sidecar_owners, sidecar_owners);
+        union(&mut self.managed_blob_paths, managed_blob_paths);
+        union(&mut self.delete_paths, delete_paths);
+        union(&mut self.tx_paths, tx_paths);
+        union(&mut self.index_uuids, index_uuids);
+        union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
+    }
+}
+
+/// A manifest read for cleanup, with its share of the manifest budget if one
+/// was requested.
+pub(super) type CleanupManifest<'p> = (Manifest, Vec<IndexMetadata>, Option<SemaphorePermit<'p>>);
+
+async fn read_cleanup_manifest<'p>(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     include_indexes: bool,
-) -> Result<(Manifest, Vec<IndexMetadata>)> {
-    let manifest = read_manifest(object_store, &location.path, location.size).await?;
+    budget: Option<&'p ManifestBudget>,
+) -> Result<CleanupManifest<'p>> {
+    let encoded = read_encoded_manifest(object_store, &location.path, location.size).await?;
+    let (manifest, permit) = match budget {
+        Some(budget) => {
+            let message_len = encoded.message_len();
+            let permit = budget.acquire(message_len).await?;
+            let heavy = message_len >= MIN_MANIFEST_BYTES_ON_CPU;
+            (
+                on_cpu_if(heavy, move || encoded.decode()).await?,
+                Some(permit),
+            )
+        }
+        None => (encoded.decode()?, None),
+    };
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
@@ -49,21 +325,25 @@ async fn read_cleanup_manifest(
     } else {
         Vec::new()
     };
-    Ok((manifest, indexes))
+    Ok((manifest, indexes, permit))
 }
 
 /// Reads the manifest listed at `location` under `base` and its index section,
 /// returning the location actually read. A detached version's staging copy is
 /// deleted once the commit is finalized, after it is copied to the canonical path,
 /// so a staging copy that is gone when read is retried at the canonical path.
-pub(super) async fn read_listed_manifest(
+///
+/// With a `budget`, a large manifest is decoded on the CPU pool once fetched,
+/// holding its share of the budget until the caller drops the permit.
+pub(super) async fn read_listed_manifest<'p>(
     object_store: &ObjectStore,
     location: ManifestLocation,
     base: &Path,
     include_indexes: bool,
-) -> (ManifestLocation, Result<(Manifest, Vec<IndexMetadata>)>) {
+    budget: Option<&'p ManifestBudget>,
+) -> (ManifestLocation, Result<CleanupManifest<'p>>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_cleanup_manifest(object_store, &location, include_indexes).await {
+    match read_cleanup_manifest(object_store, &location, include_indexes, budget).await {
         Err(error)
             if is_detached_version(location.version)
                 && location.path.extension() != Some("manifest")
@@ -75,7 +355,8 @@ pub(super) async fn read_listed_manifest(
                 e_tag: None,
                 ..location
             };
-            let read = read_cleanup_manifest(object_store, &location, include_indexes).await;
+            let read =
+                read_cleanup_manifest(object_store, &location, include_indexes, budget).await;
             (location, read)
         }
         read => (location, read),
@@ -147,16 +428,23 @@ impl<'a> CleanupTask<'a> {
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
         let survivors = Mutex::new(ThinningSurvivors::default());
+        let recorded = RecordedReferences::default();
         let branch = self.dataset.manifest.branch.as_deref();
         self.manifest_locations(&self.dataset.table_state.base, branch)
             .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
             .try_for_each_concurrent(
                 self.dataset.table_state.object_store.io_parallelism(),
                 |location| {
-                    let (inspection, survivors) = (&inspection, &survivors);
+                    let (inspection, survivors, recorded) = (&inspection, &survivors, &recorded);
                     async move {
                         if let Some(candidate) = self
-                            .process_manifest_file(location.clone(), inspection, expiry, false)
+                            .process_manifest_file_into(
+                                location.clone(),
+                                inspection,
+                                expiry,
+                                false,
+                                recorded,
+                            )
                             .await?
                         {
                             survivors.lock().unwrap().offer(candidate, location);
@@ -173,16 +461,20 @@ impl<'a> CleanupTask<'a> {
             .try_for_each_concurrent(
                 self.dataset.table_state.object_store.io_parallelism(),
                 |location| {
-                    let inspection = &inspection;
+                    let (inspection, recorded) = (&inspection, &recorded);
                     async move {
-                        self.process_manifest_file(location, inspection, expiry, true)
-                            .await
-                            .map(|_| ())
+                        self.process_manifest_file_into(
+                            location, inspection, expiry, true, recorded,
+                        )
+                        .await
+                        .map(|_| ())
                     }
                 },
             )
             .await?;
-        Ok(inspection.into_inner().unwrap())
+        let mut inspection = inspection.into_inner().unwrap();
+        recorded.fold_into(&mut inspection)?;
+        Ok(inspection)
     }
 
     /// The manifests under `base`, detached ones included. A detached version is
@@ -234,14 +526,39 @@ impl<'a> CleanupTask<'a> {
         self.tags.include_manifests(branch, listed)
     }
 
-    /// Returns the thinning candidate when the manifest expires unless it
-    /// survives its bucket.
+    /// Processes one manifest and folds its files into `inspection` right away.
+    #[cfg(test)]
     pub(super) async fn process_manifest_file(
         &self,
         location: ManifestLocation,
         inspection: &Mutex<CleanupInspection>,
         expiry: &VersionExpiry,
         retain_bucket_survivor: bool,
+    ) -> Result<Option<ThinningCandidate>> {
+        let recorded = RecordedReferences::default();
+        let candidate = self
+            .process_manifest_file_into(
+                location,
+                inspection,
+                expiry,
+                retain_bucket_survivor,
+                &recorded,
+            )
+            .await?;
+        recorded.fold_into(&mut inspection.lock().unwrap())?;
+        Ok(candidate)
+    }
+
+    /// Returns the thinning candidate when the manifest expires unless it
+    /// survives its bucket. The files the manifest references go to `recorded`,
+    /// and are only in `inspection` once `recorded` is folded into it.
+    async fn process_manifest_file_into(
+        &self,
+        location: ManifestLocation,
+        inspection: &Mutex<CleanupInspection>,
+        expiry: &VersionExpiry,
+        retain_bucket_survivor: bool,
+        recorded: &RecordedReferences,
     ) -> Result<Option<ThinningCandidate>> {
         // Reading an expired manifest only ever produced `verified_files`, the evidence
         // that a file came from a version we are deleting. `delete_unverified` says that
@@ -284,9 +601,10 @@ impl<'a> CleanupTask<'a> {
             location,
             &self.dataset.table_state.base,
             true,
+            Some(&self.manifest_budget),
         )
         .await;
-        let (manifest, indexes) = match manifest_and_indexes {
+        let (manifest, indexes, _permit) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error)
                 if is_removed_detached_version(
@@ -346,36 +664,46 @@ impl<'a> CleanupTask<'a> {
             self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
                 .await?;
         }
-        let base_data = self.base_data_references(&manifest, in_working_set).await?;
+        let mut base_data = self.base_data_references(&manifest, in_working_set).await?;
+        let skip_local_data_gc = base_data.skip_local_data_gc;
+        let local_external_data = std::mem::take(&mut base_data.local_external_data);
+        let version = manifest.version;
+        let commit_ts = manifest.timestamp();
+        let base = self.dataset.table_state.base.clone();
+        let store = Arc::clone(&self.dataset.table_state.object_store);
+        // The closure holds the last reference, so the CPU pool also pays for
+        // dropping the manifest, which is not cheap for a large one.
+        let parts = on_cpu_if(
+            manifest.fragments.len() >= MIN_FRAGMENTS_ON_CPU,
+            move || manifest_references(&manifest, &base_data, &base, &store),
+        )
+        .await?;
+        recorded
+            .shards(in_working_set)
+            .merge(parts, version as usize % REFERENCE_SHARDS)
+            .await?;
         let mut inspection = inspection.lock().unwrap();
 
         // Track tagged old versions in case we want to return a `CleanupError` later.
         if verdict == ExpiryVerdict::TaggedOld {
-            inspection.tagged_old_versions.insert(manifest.version);
+            inspection.tagged_old_versions.insert(version);
         }
 
-        self.process_manifest(
-            &manifest,
-            &indexes,
-            in_working_set,
-            base_data,
-            &mut inspection,
-        )?;
-        let commit_ts = manifest.timestamp();
+        inspection.skip_local_data_gc |= skip_local_data_gc;
+        inspection.retain_external_local_data(local_external_data);
+        Self::process_manifest(version, &indexes, in_working_set, &mut inspection);
         if !in_working_set {
             inspection.old_manifests.insert(
                 location.path.clone(),
                 ExpiredManifest {
-                    version: manifest.version,
+                    version,
                     // Carried from the listing so the delete phase need not HEAD
                     // every manifest just to report bytes removed.
                     size_bytes: location.size,
                 },
             );
             if let Some(identity) = location.identity.clone() {
-                inspection
-                    .retired_records
-                    .insert(manifest.version, identity);
+                inspection.retired_records.insert(version, identity);
             }
             match inspection.latest_deleted_manifest_time {
                 Some(ts) if commit_ts <= ts => {}
@@ -384,7 +712,7 @@ impl<'a> CleanupTask<'a> {
         } else {
             if retain_bucket_survivor {
                 inspection.old_manifests.remove(&location.path);
-                inspection.retired_records.remove(&manifest.version);
+                inspection.retired_records.remove(&version);
             }
             // Detached versions do not move the retained-manifest cutoff; their own
             // files are referenced either way.
@@ -402,56 +730,18 @@ impl<'a> CleanupTask<'a> {
     }
 
     fn process_manifest(
-        &self,
-        manifest: &Manifest,
-        indexes: &Vec<IndexMetadata>,
+        version: u64,
+        indexes: &[IndexMetadata],
         in_working_set: bool,
-        mut base_data: BaseDataReferences,
-        inspection: &mut MutexGuard<CleanupInspection>,
-    ) -> Result<()> {
+        inspection: &mut CleanupInspection,
+    ) {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
-        inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
-        inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files
         } else {
             &mut inspection.verified_files
         };
-
-        let primary_data_dir = Path::from("data");
-        for fragment in manifest.fragments.iter() {
-            for file in fragment.referenced_lance_files() {
-                let directory = match file.base_id {
-                    None => Some(&primary_data_dir),
-                    Some(id) => base_data.directories.get(&id),
-                };
-                if let Some(directory) = directory {
-                    base_data.record_data_file(
-                        referenced_files,
-                        file,
-                        directory,
-                        &self.dataset.table_state.object_store,
-                    )?;
-                }
-            }
-            let delpath = fragment
-                .deletion_file
-                .as_ref()
-                .filter(|delfile| !delfile.is_inline())
-                .map(|delfile| {
-                    deletion_file_path(&self.dataset.table_state.base, fragment.id, delfile)
-                });
-            if let Some(delpath) = delpath {
-                let relative_path = remove_prefix(&delpath, &self.dataset.table_state.base);
-                referenced_files.delete_paths.insert(relative_path);
-            }
-        }
-        if let Some(relative_tx_path) = &manifest.transaction_file {
-            referenced_files
-                .tx_paths
-                .insert(Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str()));
-        }
 
         for index in indexes {
             let uuid_str = index.uuid.to_string();
@@ -470,12 +760,11 @@ impl<'a> CleanupTask<'a> {
                     .entry(index.uuid)
                     .or_insert_with(|| (index.clone(), false));
                 entry.1 |= in_working_set;
-                if !is_detached_version(manifest.version) {
+                if !is_detached_version(version) {
                     inspection.attached_frag_reuse_entries.insert(index.uuid);
                 }
             }
         }
-        Ok(())
     }
 
     #[instrument(
@@ -567,5 +856,190 @@ impl<'a> CleanupTask<'a> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_core::datatypes::Schema;
+    use lance_table::format::{
+        DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment,
+    };
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    fn data_path(prefix: &str, i: usize) -> Path {
+        Path::from(format!("data/{prefix}-{i}.lance"))
+    }
+
+    // Enough paths in shard 0 to merge on the CPU pool, a few inline in the others.
+    fn data_paths(prefix: &str) -> HashSet<Path> {
+        let shard_zero = (0..)
+            .map(|i| data_path(prefix, i))
+            .filter(|path| shard_of(path) == 0)
+            .take(MIN_PATHS_ON_CPU * 2);
+        (0..REFERENCE_SHARDS * 4)
+            .map(|i| data_path(prefix, i))
+            .chain(shard_zero)
+            .collect()
+    }
+
+    fn split(files: ReferencedFiles) -> Vec<ShardFiles> {
+        let mut sharded = ShardedFiles::default();
+        files
+            .data_paths
+            .into_iter()
+            .for_each(|path| sharded.data_path(path));
+        for path in files.delete_paths {
+            sharded.shard(&path).delete_paths.push(path);
+        }
+        for path in files.tx_paths {
+            sharded.shard(&path).tx_paths.push(path);
+        }
+        sharded.shards
+    }
+
+    #[test]
+    fn manifest_references_cover_every_kind() {
+        let mut fragment = Fragment::new(0);
+        fragment.files.push(DataFile::new_legacy_from_fields(
+            "nested/a.lance",
+            vec![0],
+            None,
+        ));
+        let deletion = DeletionFile {
+            read_version: 1,
+            id: 2,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: None,
+            base_id: None,
+            path: None,
+            inline: None,
+        };
+        fragment.deletion_file = Some(deletion.clone());
+        let mut manifest = Manifest::new(
+            Schema::default(),
+            Arc::new(vec![fragment]),
+            DataStorageFormat::default(),
+            Default::default(),
+        );
+        manifest.transaction_file = Some("1-a.txn".to_string());
+        let base = Path::from("table");
+        let store = ObjectStore::memory();
+
+        let mut files = ReferencedFiles::default();
+        let shards =
+            manifest_references(&manifest, &BaseDataReferences::default(), &base, &store).unwrap();
+        for shard in shards {
+            shard.merge_into(&mut files);
+        }
+        assert_eq!(
+            files.data_paths,
+            HashSet::from([DataFile::resolve_path(
+                Path::from("data"),
+                "nested/a.lance",
+                &store
+            )])
+        );
+        assert_eq!(
+            files.sidecar_owners,
+            HashSet::from([Path::from("data/a.lance")])
+        );
+        assert_eq!(
+            files.delete_paths,
+            HashSet::from([remove_prefix(
+                &deletion_file_path(&base, 0, &deletion),
+                &base
+            )])
+        );
+        assert_eq!(
+            files.tx_paths,
+            HashSet::from([Path::from("_transactions/1-a.txn")])
+        );
+    }
+
+    #[tokio::test]
+    async fn shards_hold_the_union_of_concurrent_merges() {
+        let shards = ReferenceShards::default();
+        let a = data_paths("a");
+        let b = data_paths("b");
+        let first = ReferencedFiles {
+            data_paths: a.clone(),
+            delete_paths: HashSet::from([Path::from("_deletions/1.arrow")]),
+            ..Default::default()
+        };
+        let second = ReferencedFiles {
+            data_paths: a.iter().step_by(2).cloned().chain(b.clone()).collect(),
+            tx_paths: HashSet::from([Path::from("_transactions/2.txn")]),
+            ..Default::default()
+        };
+        futures::try_join!(
+            shards.merge(split(first), 0),
+            shards.merge(split(second), 0),
+        )
+        .unwrap();
+
+        let existing = Path::from("data/existing.lance");
+        let mut files = ReferencedFiles {
+            data_paths: HashSet::from([existing.clone()]),
+            ..Default::default()
+        };
+        shards.fold_into(&mut files).unwrap();
+        let mut expected = a;
+        expected.extend(b);
+        expected.insert(existing);
+        assert_eq!(files.data_paths, expected);
+        assert_eq!(
+            files.delete_paths,
+            HashSet::from([Path::from("_deletions/1.arrow")])
+        );
+        assert_eq!(
+            files.tx_paths,
+            HashSet::from([Path::from("_transactions/2.txn")])
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_budget_admits_oversized_manifests_and_returns_permits() {
+        let budget = ManifestBudget::new(1);
+        let oversized = MANIFEST_BYTES_PER_CPU * 4;
+        let wait = Duration::from_secs(5);
+        let held = timeout(wait, budget.acquire(oversized))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), budget.acquire(1))
+                .await
+                .is_err()
+        );
+        drop(held);
+        for _ in 0..2 {
+            drop(
+                timeout(wait, budget.acquire(oversized))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_shard_fails_instead_of_dropping_references() {
+        let shards = ReferenceShards::default();
+        let path = data_path("a", 0);
+        shards.shards[shard_of(&path)].lock().await.take();
+        let parts = split(ReferencedFiles {
+            data_paths: HashSet::from([path]),
+            ..Default::default()
+        });
+        let lost = lost_shard().to_string();
+        let err = shards.merge(parts, 0).await.unwrap_err();
+        assert_eq!(err.to_string(), lost);
+        let err = shards
+            .fold_into(&mut ReferencedFiles::default())
+            .unwrap_err();
+        assert_eq!(err.to_string(), lost);
     }
 }

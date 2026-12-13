@@ -61,8 +61,9 @@ pub async fn read_manifest_proto(
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<pb::Manifest> {
-    let (proto, _, _) = read_manifest_proto_with_length(object_store, path, known_size).await?;
-    Ok(proto)
+    read_encoded_manifest(object_store, path, known_size)
+        .await?
+        .decode_proto()
 }
 
 async fn read_manifest_tail(
@@ -123,11 +124,74 @@ async fn read_manifest_tail(
     }
 }
 
-async fn read_manifest_proto_with_length(
+/// A manifest's protobuf message, fetched but not yet decoded.
+///
+/// Decoding a large manifest is CPU-bound. A caller that reads many manifests
+/// can fetch them concurrently and decode them on a CPU pool. See
+/// [`read_encoded_manifest`] for an example.
+pub struct EncodedManifest {
+    message: EncodedMessage,
+    recorded_length: usize,
+    file_size: u64,
+}
+
+enum EncodedMessage {
+    Contiguous(Bytes),
+    Chunked(ChunkedBuf),
+}
+
+impl EncodedManifest {
+    /// Length of the encoded protobuf message. See [`read_encoded_manifest`]
+    /// for an example.
+    pub fn message_len(&self) -> usize {
+        self.recorded_length
+    }
+
+    fn decode_proto(self) -> Result<pb::Manifest> {
+        match self.message {
+            EncodedMessage::Contiguous(buf) => decode_manifest(buf, self.recorded_length),
+            EncodedMessage::Chunked(buf) => decode_manifest(buf, self.recorded_length),
+        }
+    }
+
+    /// Decode the semantic [`Manifest`]. See [`read_encoded_manifest`] for an
+    /// example.
+    pub fn decode(self) -> Result<Manifest> {
+        let recorded_length = self.recorded_length;
+        let mut manifest = Manifest::try_from(self.decode_proto()?)?;
+        manifest.detach_sparse_inline_row_ids(recorded_length);
+        Ok(manifest)
+    }
+}
+
+/// Fetch a manifest without decoding it.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> lance_core::Result<()> {
+/// use lance_core::utils::tokio::spawn_cpu;
+/// use lance_io::object_store::ObjectStore;
+/// use lance_table::io::manifest::read_encoded_manifest;
+/// use object_store::path::Path;
+///
+/// let store = ObjectStore::local();
+/// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
+/// let encoded = read_encoded_manifest(&store, &path, None).await?;
+/// // Keep large decodes off the async runtime.
+/// let manifest = if encoded.message_len() < 64 * 1024 {
+///     encoded.decode()?
+/// } else {
+///     spawn_cpu(move || encoded.decode()).await?
+/// };
+/// # Ok(())
+/// # }
+/// ```
+pub async fn read_encoded_manifest(
     object_store: &ObjectStore,
     path: &Path,
     known_size: Option<u64>,
-) -> Result<(pb::Manifest, usize, u64)> {
+) -> Result<EncodedManifest> {
     let (buf, initial_start, file_size) =
         read_manifest_tail(object_store, path, known_size).await?;
     let manifest_pos = LittleEndian::read_u64(&buf[buf.len() - 16..buf.len() - 8]);
@@ -172,21 +236,21 @@ async fn read_manifest_proto_with_length(
         }
         let recorded_length = chunked.get_u32_le() as usize;
         chunked.truncate(chunked.remaining() - 16);
-        return Ok((
-            decode_manifest(chunked, recorded_length)?,
+        return Ok(EncodedManifest {
+            message: EncodedMessage::Chunked(chunked),
             recorded_length,
             file_size,
-        ));
+        });
     };
 
     let recorded_length = LittleEndian::read_u32(&buf[0..4]) as usize;
     // Need to trim the magic number at end and message length at beginning
     let buf = buf.slice(4..buf.len() - 16);
-    Ok((
-        decode_manifest(buf, recorded_length)?,
+    Ok(EncodedManifest {
+        message: EncodedMessage::Contiguous(buf),
         recorded_length,
         file_size,
-    ))
+    })
 }
 
 fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<pb::Manifest> {
@@ -258,11 +322,9 @@ pub async fn read_manifest_with_size(
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<(Manifest, u64)> {
-    let (proto, recorded_length, file_size) =
-        read_manifest_proto_with_length(object_store, path, known_size).await?;
-    let mut manifest = Manifest::try_from(proto)?;
-    manifest.detach_sparse_inline_row_ids(recorded_length);
-    Ok((manifest, file_size))
+    let encoded = read_encoded_manifest(object_store, path, known_size).await?;
+    let file_size = encoded.file_size;
+    Ok((encoded.decode()?, file_size))
 }
 
 #[instrument(level = "debug", skip(object_store, manifest))]

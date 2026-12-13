@@ -48,6 +48,81 @@ async fn cleanup_ignores_old_manifest_removed_after_listing() {
         .unwrap();
 }
 
+/// Large manifests decode and collect their references on the CPU pool. Every
+/// file they reference must still reach the inspection.
+#[tokio::test]
+async fn large_manifests_record_every_reference() {
+    use super::super::inspection::{MIN_FRAGMENTS_ON_CPU, MIN_MANIFEST_BYTES_ON_CPU};
+    use lance_table::io::manifest::read_encoded_manifest;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let mut dataset = fixture.open().await.unwrap();
+    let template = dataset.get_fragments()[0].metadata().clone();
+    let data_paths = |fragments: &[Fragment]| -> Vec<Path> {
+        fragments
+            .iter()
+            .flat_map(|fragment| &fragment.files)
+            .map(|file| Path::from(format!("data/{}", file.path)))
+            .collect()
+    };
+    // Two versions referencing disjoint files: the older one expires, so its
+    // files are recorded as verified and the latest one's as referenced.
+    let mut expected: Vec<HashSet<Path>> = Vec::new();
+    for version in 0..2 {
+        let fragments: Vec<Fragment> = (0..1000_u64)
+            .map(|id| {
+                let mut fragment = template.clone();
+                fragment.id = id;
+                for (i, file) in fragment.files.iter_mut().enumerate() {
+                    file.path = format!("synthetic-{version}-{id:04}-{i}-{}.lance", "x".repeat(40));
+                }
+                fragment
+            })
+            .collect();
+        expected.push(data_paths(&fragments).into_iter().collect());
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::Overwrite {
+                fragments,
+                schema: dataset.schema().clone(),
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        );
+        dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+    }
+    let location = &dataset.table_state.manifest_location;
+    let encoded = read_encoded_manifest(
+        &dataset.table_state.object_store,
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap();
+    assert!(encoded.message_len() >= MIN_MANIFEST_BYTES_ON_CPU);
+    assert!(dataset.manifest.fragments.len() >= MIN_FRAGMENTS_ON_CPU);
+
+    let task = CleanupTask::new(
+        &dataset.cleanup(CleanupPolicyBuilder::default().build()),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let inspection = task
+        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .await
+        .unwrap();
+    assert_eq!(inspection.referenced_files.data_paths, expected[1]);
+    assert!(
+        expected[0].is_subset(&inspection.verified_files.data_paths),
+        "unrecorded references of the expired version"
+    );
+}
+
 #[rstest]
 #[case::plain(false)]
 #[case::wrapped(true)]
