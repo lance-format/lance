@@ -1482,6 +1482,76 @@ async fn test_row_lineage_spill_read_budget_accounting() {
     assert_eq!(budget.reserved_bytes(), 0);
 }
 
+#[rstest]
+#[case::buffered(None, None, 1)]
+#[case::tiny_batch(Some(1), None, 2)]
+#[case::constrained(None, Some(1 << 30), 2)]
+#[tokio::test]
+async fn test_binary_copy_reuses_buffered_inputs(
+    #[case] batch_bytes: Option<usize>,
+    #[case] memory_limit: Option<u64>,
+    #[case] expected_reads: usize,
+) {
+    let dir = TempStrDir::default();
+    // A ranged input between two small files must not consume the next buffered reader.
+    let batches = vec![
+        make_wide_binary_batch(0, 4, 16),
+        make_wide_binary_batch(4, 4096, 32),
+        make_wide_binary_batch(4100, 4, 16),
+    ];
+    let uri = lance_io::object_store::uri_to_url(dir.as_str())
+        .unwrap()
+        .as_str()
+        .replacen("file:", "file-object-store:", 1);
+    let mut table = write_fragments_table(&uri, batches, LanceFileVersion::V2_3, false).await;
+    let expected = read_ordered_id_payloads(&table).await;
+    let task = TaskData::rewrite_fragments(table.fragments().as_ref().clone());
+    let options = CompactionOptions {
+        compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+        binary_copy_read_batch_bytes: batch_bytes,
+        ..Default::default()
+    };
+
+    let store = table.object_store(None).await.unwrap();
+    let _ = store.io_stats_incremental();
+    let result = rewrite_files_with_policy(
+        &table,
+        &task,
+        &options,
+        &CompactionHooks::default(),
+        None,
+        None,
+        ConstrainedCompactionPolicy::from_cgroup_limit(memory_limit),
+    )
+    .await
+    .unwrap();
+    let stats = store.io_stats_incremental();
+    for (i, file) in task.fragments.iter().flat_map(|f| &f.files).enumerate() {
+        let size = u64::from(file.file_size_bytes.get().unwrap());
+        assert_eq!(size > store.block_size() as u64, i == 1);
+        let reads = stats
+            .requests
+            .iter()
+            .filter(|r| {
+                r.range.as_ref().is_some_and(|range| range.end == size)
+                    && r.path.as_ref().ends_with(file.path.as_str())
+            })
+            .count();
+        assert_eq!(
+            reads,
+            if i == 1 { 2 } else { expected_reads },
+            "source {}",
+            file.path
+        );
+    }
+
+    commit_compaction(&mut table, vec![result], &options)
+        .await
+        .unwrap();
+    assert_eq!(table.count_fragments(), 1);
+    assert_eq!(read_ordered_id_payloads(&table).await, expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_binary_copy_batched_column_buffers_and_oversized_page_parity() {
     let dir = TempStrDir::default();
