@@ -651,15 +651,12 @@ async fn opendal_version_lookup_preserves_reopenable_path() {
     assert_eq!(listed[0].manifest_path, record.manifest_path);
     assert_eq!(record.manifest_path, path.as_ref());
     let reopened = object_store::path::Path::parse(&record.manifest_path).unwrap();
-    assert_eq!(
-        namespace
-            .object_store
-            .read_one_all(&reopened)
-            .await
-            .unwrap()
-            .as_ref(),
-        b"first"
-    );
+    let bytes = namespace
+        .object_store
+        .read_one_all(&reopened)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), b"first");
 }
 
 async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, branch: &str) {

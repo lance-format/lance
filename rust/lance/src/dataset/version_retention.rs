@@ -14,7 +14,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_io::object_store::ObjectStore;
-use lance_table::io::commit::{ManifestLocation, VersionTag, read_version_hint};
+use lance_table::io::commit::{ManifestLocation, VersionTags, read_version_hint};
 use object_store::path::Path;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -42,9 +42,9 @@ async fn local_manifest_id(store: &ObjectStore, path: &Path) -> Result<Option<Lo
 }
 
 /// A table-wide inventory, shared by every branch in one maintenance operation.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct RetentionTags {
-    by_branch: HashMap<String, HashSet<(String, u64)>>,
+    by_branch: VersionTags,
     manifests: HashMap<String, HashMap<Path, ManifestLocation>>,
     manifest_keys: HashSet<String>,
     local_manifests: HashSet<LocalManifestId>,
@@ -53,58 +53,48 @@ pub(super) struct RetentionTags {
 
 impl RetentionTags {
     pub(super) async fn resolve(dataset: &Dataset) -> Result<Self> {
-        let storage = dataset
-            .tags()
-            .fetch_tags()
-            .await?
-            .into_iter()
-            .map(|(name, tag)| VersionTag {
-                name,
-                branch: tag.branch,
-                version: tag.version,
-                manifest: None,
-            })
-            .collect();
+        let mut tags = Self::default();
+        for (name, tag) in dataset.tags().fetch_tags().await? {
+            let branch = tag.branch.unwrap_or_else(|| MAIN_BRANCH.into());
+            let versions = tags.by_branch.entry(branch).or_default();
+            versions.entry(tag.version).or_default().insert(name);
+        }
         let state = &dataset.table_state;
-        let resolved = match state.commit_handler.version_tag_resolver() {
-            Some(catalog) => {
-                catalog
-                    .resolve_version_tags(
-                        &dataset.branch_location().find_main()?.uri,
-                        &state.object_store,
-                        &dataset.session().store_registry(),
-                        state.store_params.as_deref(),
-                        storage,
-                    )
-                    .await?
-            }
-            None => storage,
-        };
-        Self::from_tags(&state.object_store, resolved).await
+        if let Some(catalog) = state.commit_handler.version_tag_resolver() {
+            let manifests = catalog
+                .resolve_version_tags(
+                    &dataset.branch_location().find_main()?.uri,
+                    &state.object_store,
+                    &dataset.session().store_registry(),
+                    state.store_params.as_deref(),
+                    &mut tags.by_branch,
+                )
+                .await?;
+            tags.protect_manifests(&state.object_store, manifests)
+                .await?;
+        }
+        Ok(tags)
     }
 
-    async fn from_tags(store: &ObjectStore, resolved: Vec<VersionTag>) -> Result<Self> {
-        let mut tags = Self::default();
+    async fn protect_manifests(
+        &mut self,
+        store: &ObjectStore,
+        manifests: Vec<(String, ManifestLocation)>,
+    ) -> Result<()> {
         let is_local = store.is_local() || store.scheme() == "file-object-store";
         let mut local_roots = Vec::new();
-        for tag in resolved {
-            let branch = tag.branch.unwrap_or_else(|| MAIN_BRANCH.into());
-            let target = (tag.name, tag.version);
-            let targets = tags.by_branch.entry(branch.clone()).or_default();
-            targets.insert(target);
-            if let Some(location) = tag.manifest {
-                if tags
-                    .manifest_keys
-                    .insert(store.object_key(&location.path).into_owned())
-                    && is_local
-                {
-                    local_roots.push((location.path.clone(), location.size));
-                }
-                tags.manifests
-                    .entry(branch)
-                    .or_default()
-                    .insert(location.path.clone(), location);
+        for (branch, location) in manifests {
+            if self
+                .manifest_keys
+                .insert(store.object_key(&location.path).into_owned())
+                && is_local
+            {
+                local_roots.push((location.path.clone(), location.size));
             }
+            self.manifests
+                .entry(branch)
+                .or_default()
+                .insert(location.path.clone(), location);
         }
         let mut identities = stream::iter(local_roots)
             .map(|(path, size)| async move {
@@ -117,10 +107,10 @@ impl RetentionTags {
             })
             .buffer_unordered(store.io_parallelism());
         while let Some((id, size)) = identities.try_next().await? {
-            tags.local_manifests.insert(id);
-            tags.local_manifest_sizes.insert(size);
+            self.local_manifests.insert(id);
+            self.local_manifest_sizes.insert(size);
         }
-        Ok(tags)
+        Ok(())
     }
 
     pub(super) async fn protects_file(
@@ -165,7 +155,16 @@ impl RetentionTags {
             .boxed()
     }
 
-    pub(super) fn on_branch(&self, branch: Option<&str>) -> impl Iterator<Item = &(String, u64)> {
+    pub(super) fn is_tagged(&self, branch: Option<&str>, version: u64) -> bool {
+        self.by_branch
+            .get(branch.unwrap_or(MAIN_BRANCH))
+            .is_some_and(|versions| versions.contains_key(&version))
+    }
+
+    pub(super) fn on_branch(
+        &self,
+        branch: Option<&str>,
+    ) -> impl Iterator<Item = (&u64, &HashSet<String>)> {
         self.by_branch
             .get(branch.unwrap_or(MAIN_BRANCH))
             .into_iter()
@@ -209,7 +208,7 @@ impl ProtectedVersions {
     pub(super) async fn from_tags(dataset: &Dataset, tags: &RetentionTags) -> Result<Self> {
         let tagged = tags
             .on_branch(dataset.manifest.branch.as_deref())
-            .map(|(_, version)| *version)
+            .map(|(&version, _)| version)
             .collect();
 
         let branch_identifier = dataset.branch_identifier().await?;
@@ -312,17 +311,10 @@ mod tests {
         }
         let mut manifest = ManifestLocation::from_external_path(1, stored.as_ref()).unwrap();
         manifest.size = Some(8);
-        let tags = RetentionTags::from_tags(
-            &store,
-            vec![VersionTag {
-                name: "snapshot".into(),
-                branch: None,
-                version: 1,
-                manifest: Some(manifest),
-            }],
-        )
-        .await
-        .unwrap();
+        let mut tags = RetentionTags::default();
+        tags.protect_manifests(&store, vec![(MAIN_BRANCH.into(), manifest)])
+            .await
+            .unwrap();
         assert!(tags.protects_file(&store, &stored, Some(8)).await.unwrap());
         assert_eq!(
             tags.protects_file(&store, &alternate, Some(8))
@@ -342,17 +334,10 @@ mod tests {
         let other = Path::parse("archive%257E1/1.manifest").unwrap();
         store.put(&pinned, b"pinned").await.unwrap();
         store.put(&other, b"second").await.unwrap();
-        let tags = RetentionTags::from_tags(
-            &store,
-            vec![VersionTag {
-                name: "release".into(),
-                branch: None,
-                version: 1,
-                manifest: Some(manifest),
-            }],
-        )
-        .await
-        .unwrap();
+        let mut tags = RetentionTags::default();
+        tags.protect_manifests(&store, vec![(MAIN_BRANCH.into(), manifest)])
+            .await
+            .unwrap();
         let listed = store
             .list_objects(None)
             .try_collect::<Vec<_>>()

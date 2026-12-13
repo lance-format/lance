@@ -346,6 +346,13 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
         }))
     };
     for error in [
+        DatasetBuilder::from_namespace(ns.clone(), table_id.clone())
+            .await
+            .unwrap()
+            .with_commit_handler(Arc::new(RenameCommitHandler))
+            .load()
+            .await
+            .unwrap_err(),
         direct.unwrap_err(),
         insert.unwrap_err(),
         reconfigure(storage).await.unwrap_err(),
@@ -859,15 +866,9 @@ async fn managed_cleanup_reads_tags_before_cascading() {
         "{error}"
     );
     assert!(error.to_string().contains("tag inventory unavailable"));
-    let versions = |branch: Option<&str>| {
-        catalog.list_table_versions(ListTableVersionsRequest {
-            id: Some(id.clone()),
-            branch: branch.map(str::to_owned),
-            ..Default::default()
-        })
-    };
-    assert_eq!(versions(Some("dev")).await.unwrap().versions.len(), 4);
-    assert_eq!(versions(None).await.unwrap().versions.len(), 3);
+    let versions = |branch| list_versions(&catalog.inner, "t", branch);
+    assert_eq!(versions(Some("dev")).await.unwrap().len(), 4);
+    assert_eq!(versions(None).await.unwrap().len(), 3);
 
     // The pinned child snapshot is registered outside its versions directory.
     // Parent cleanup also visits the index directory that holds the manifest.
@@ -897,25 +898,12 @@ async fn managed_cleanup_reads_tags_before_cascading() {
 
     let preview = cleanup.explain().await.unwrap();
     assert_eq!(preview.stats, cleanup.execute().await.unwrap());
-    assert!(
-        catalog
-            .tag_responses
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .is_empty()
-    );
-    let remaining = versions(Some("dev")).await.unwrap().versions;
-    assert!(!remaining.iter().any(|v| v.version == 3));
-    assert!(
-        !versions(None)
-            .await
-            .unwrap()
-            .versions
-            .iter()
-            .any(|v| v.version == 2)
-    );
+    let responses = catalog.tag_responses.lock().unwrap().take().unwrap();
+    assert!(responses.is_empty());
+    let child = versions(Some("dev")).await.unwrap();
+    let parent = versions(None).await.unwrap();
+    assert!(!child.iter().any(|v| v.version == 3));
+    assert!(!parent.iter().any(|v| v.version == 2));
     let kept = DatasetBuilder::from_namespace(catalog, id)
         .await
         .unwrap()

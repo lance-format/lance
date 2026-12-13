@@ -21,7 +21,7 @@ use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
 use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR},
+    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR, VersionTagResolver},
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
@@ -73,6 +73,22 @@ pub struct SnapshotIndexMetadata {
     pub(crate) backend_epoch: u64,
     pub(crate) store_ptr: usize,
     pub(crate) indices: Arc<Vec<IndexMetadata>>,
+}
+
+/// Check that an explicit handler preserves the catalog consulted at deletion.
+pub fn validate_commit_handler(
+    catalog: &dyn VersionTagResolver,
+    handler: &dyn CommitHandler,
+) -> Result<()> {
+    if handler
+        .version_tag_resolver()
+        .is_none_or(|other| other.table_identity() != catalog.table_identity())
+    {
+        return Err(Error::invalid_input(
+            "commit_handler must preserve the managed table's namespace and table identity",
+        ));
+    }
+    Ok(())
 }
 
 /// Runtime state of a checked-out table snapshot, shared between embedders.
@@ -166,13 +182,8 @@ impl TableState {
         let handler = handler.unwrap_or(&self.commit_handler);
         if !Arc::ptr_eq(handler, &self.commit_handler)
             && let Some(current) = self.commit_handler.version_tag_resolver()
-            && handler
-                .version_tag_resolver()
-                .is_none_or(|other| other.table_identity() != current.table_identity())
         {
-            return Err(Error::invalid_input(
-                "commit_handler must preserve the managed table's namespace and table identity",
-            ));
+            validate_commit_handler(current, handler.as_ref())?;
         }
         Ok(handler.clone())
     }

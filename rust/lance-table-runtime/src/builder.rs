@@ -448,23 +448,25 @@ impl TableBuilder {
 
         let object_store = object_store.scoped_to(&base_path)?;
 
-        // Resolve the commit handler: an explicitly set one wins; otherwise a
-        // namespace-managed table builds a manifest store rooted at the resolved
-        // table path (the branch a request targets is derived per call from the
-        // base path the handler is handed); otherwise use the resolved store's
-        // default. Resolving here (not in load) keeps this pub method
-        // consistent for every caller.
+        // A managed open must retain access to the catalog's tags, even when
+        // the caller supplies a commit handler through read parameters.
         let commit_handler: Arc<dyn CommitHandler> =
-            if let Some(commit_handler) = self.commit_handler.take() {
+            if let Some((namespace_client, table_id)) = self.namespace_managed.take() {
+                let catalog = LanceNamespaceExternalManifestStore::new(
+                    namespace_client,
+                    table_id,
+                    base_path.clone(),
+                );
+                if let Some(handler) = self.commit_handler.take() {
+                    crate::table::validate_commit_handler(&catalog, handler.as_ref())?;
+                    handler
+                } else {
+                    Arc::new(ExternalManifestCommitHandler {
+                        external_manifest_store: Arc::new(catalog),
+                    })
+                }
+            } else if let Some(commit_handler) = self.commit_handler.take() {
                 commit_handler
-            } else if let Some((namespace_client, table_id)) = self.namespace_managed.take() {
-                Arc::new(ExternalManifestCommitHandler {
-                    external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
-                        namespace_client,
-                        table_id,
-                        base_path.clone(),
-                    )),
-                })
             } else {
                 commit_handler_from_url_and_store(
                     &self.table_uri,
@@ -672,8 +674,7 @@ impl TableBuilder {
             }
         }
         self.apply_storage_options_override();
-        let managed_store_active =
-            self.namespace_managed.is_some() && self.commit_handler.is_none();
+        let managed_store_active = self.namespace_managed.is_some();
         let (object_store, base_path, commit_handler) = self.resolve_object_store().await?;
         let has_branch_selector = matches!(self.version, Some(Ref::Version(..)));
         let (branch, version_number) = match self.version.take() {

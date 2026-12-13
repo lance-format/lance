@@ -7,7 +7,7 @@ use super::expiry::{
     ThinningAnchor, ThinningCandidate, ThinningSurvivors, Verdict as ExpiryVerdict, VersionExpiry,
 };
 use super::locations::remove_prefix;
-use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, RetentionTags};
+use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest};
 use crate::dataset::TRANSACTIONS_DIR;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
@@ -144,31 +144,28 @@ impl<'a> CleanupTask<'a> {
         &'a self,
         expiry: &VersionExpiry,
         inspection: CleanupInspection,
-        tags: &RetentionTags,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
         let survivors = Mutex::new(ThinningSurvivors::default());
-        tags.include_manifests(
-            self.dataset.manifest.branch.as_deref(),
-            self.manifest_locations(&self.dataset.table_state.base),
-        )
-        .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
-        .try_for_each_concurrent(
-            self.dataset.table_state.object_store.io_parallelism(),
-            |location| {
-                let (inspection, survivors) = (&inspection, &survivors);
-                async move {
-                    if let Some(candidate) = self
-                        .process_manifest_file(location.clone(), inspection, expiry, false)
-                        .await?
-                    {
-                        survivors.lock().unwrap().offer(candidate, location);
+        let branch = self.dataset.manifest.branch.as_deref();
+        self.manifest_locations(&self.dataset.table_state.base, branch)
+            .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
+            .try_for_each_concurrent(
+                self.dataset.table_state.object_store.io_parallelism(),
+                |location| {
+                    let (inspection, survivors) = (&inspection, &survivors);
+                    async move {
+                        if let Some(candidate) = self
+                            .process_manifest_file(location.clone(), inspection, expiry, false)
+                            .await?
+                        {
+                            survivors.lock().unwrap().offer(candidate, location);
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-            },
-        )
-        .await?;
+                },
+            )
+            .await?;
         // Survivors are only known once every manifest has been seen. Re-read
         // one manifest per occupied bucket, keeping the planning pass bounded by
         // bucket count rather than retaining large manifests in memory.
@@ -194,6 +191,7 @@ impl<'a> CleanupTask<'a> {
     pub(super) fn manifest_locations<'b>(
         &'b self,
         base: &'b Path,
+        branch: Option<&str>,
     ) -> stream::BoxStream<'b, Result<ManifestLocation>> {
         let commit_handler = &self.dataset.table_state.commit_handler;
         let object_store = &self.dataset.table_state.object_store;
@@ -229,10 +227,11 @@ impl<'a> CleanupTask<'a> {
                         ..location
                     }))
             });
-        commit_handler
+        let listed = commit_handler
             .list_manifest_locations(base, object_store, false)
             .chain(detached)
-            .boxed()
+            .boxed();
+        self.tags.include_manifests(branch, listed)
     }
 
     /// Returns the thinning candidate when the manifest expires unless it
@@ -277,6 +276,9 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
+        let tagged = self
+            .tags
+            .is_tagged(self.dataset.manifest.branch.as_deref(), location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -301,9 +303,7 @@ impl<'a> CleanupTask<'a> {
                 return Ok(None);
             }
             Err(error)
-                if location.version < self.read_version
-                    && !expiry.is_tagged(location.version)
-                    && error.is_not_found() =>
+                if location.version < self.read_version && !tagged && error.is_not_found() =>
             {
                 // Another cleanup may remove an old manifest after this cleanup lists it.
                 // The current manifest is never safe to skip because it anchors our snapshot.
@@ -326,7 +326,7 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
-        if expiry.is_tagged(location.version)
+        if tagged
             && (manifest.version != location.version
                 || manifest.branch != self.dataset.manifest.branch)
         {

@@ -293,7 +293,6 @@ pub async fn plan_expire_versions(
             .into_iter()
             .collect();
         v.sort_unstable();
-        v.dedup();
         v
     };
 

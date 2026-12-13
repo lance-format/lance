@@ -22,6 +22,7 @@ import sys
 import tempfile
 import uuid
 from collections import UserDict
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from threading import Lock
@@ -1162,6 +1163,45 @@ def managed_tag_history(tmp_path):
     return namespace, table, lance.dataset(**table)
 
 
+@pytest.mark.parametrize("mode", ["append", "overwrite", "commit"])
+def test_managed_write_rejects_storage_lock(managed_tag_history, mode, tmp_path):
+    _, table, dataset = managed_tag_history
+    before = set(tmp_path.rglob("*"))
+    with pytest.raises(ValueError, match="commit_lock"):
+        if mode == "commit":
+            dataset.commit(
+                dataset.uri,
+                lance.LanceOperation.Append([]),
+                read_version=dataset.version,
+                commit_lock=nullcontext,
+                namespace_client_managed_versioning=True,
+                **table,
+            )
+        else:
+            lance.write_dataset(
+                pa.table({"id": [5]}), mode=mode, commit_lock=nullcontext, **table
+            )
+    assert set(tmp_path.rglob("*")) == before
+    assert lance.dataset(**table).version == lance.dataset(dataset.uri).version == 4
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_namespace_create_lock(tmp_path, managed):
+    ns = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path), table_version_tracking_enabled=str(managed).lower()
+    )
+    table = {"namespace_client": ns, "table_id": ["history"]}
+    calls = []
+
+    def lock(version):
+        calls.append(version)
+        return nullcontext()
+
+    lance.write_dataset(pa.table({"id": [1]}), commit_lock=lock, **table)
+    assert calls == ([] if managed else [1])
+    assert lance.dataset(**table).to_table()["id"].to_pylist() == [1]
+
+
 @pytest.mark.parametrize("operation", ["cleanup_old_versions", "expire_versions"])
 def test_managed_tag_retention(managed_tag_history, monkeypatch, operation):
     namespace, table, dataset = managed_tag_history
@@ -1271,6 +1311,21 @@ def test_managed_tag_retention_rebound_table(
     managed_tag_history, tmp_path, monkeypatch
 ):
     namespace, table, stale = managed_tag_history
+
+    # Changing only a routing option must stop maintenance before listing tags.
+    def moved(request):
+        response = namespace._inner.describe_table(request)
+        response.storage_options = {"aws_endpoint": "https://other.example"}
+        return response
+
+    with monkeypatch.context() as patch:
+        patch.setattr(namespace, "describe_table", moved)
+        patch.setattr(
+            namespace, "list_table_tags", lambda _: pytest.fail("listed tags")
+        )
+        with pytest.raises(OSError, match="no longer refers to the opened location"):
+            stale.expire_versions(before_version=2)
+
     replacement = lance.namespace.DirectoryNamespace(
         root=str(tmp_path / "replacement"), table_version_tracking_enabled="true"
     )
@@ -1287,6 +1342,39 @@ def test_managed_tag_retention_rebound_table(
     assert fresh.to_table()["id"].to_pylist() == [99]
 
 
+def _register_manifest(namespace, table, monkeypatch, version):
+    # Detached versions have no directory catalog record. Locate their
+    # manifest next to the latest attached one.
+    detached = version >= 2**63
+    request = DescribeTableVersionRequest(
+        id=table["table_id"], version=4 if detached else version
+    )
+    record = namespace._inner.describe_table_version(request)
+    canonical = Path("/") / record.version.manifest_path
+    if detached:
+        canonical = canonical.with_name(f"d{version}.manifest")
+    registered = canonical.parent.parent / "registry" / canonical.name
+    registered.parent.mkdir()
+    canonical.rename(registered)
+    record = DescribeTableVersionResponse.from_dict(
+        {
+            "version": {
+                "version": version,
+                "manifest_path": registered.as_posix().lstrip("/"),
+                "manifest_size": registered.stat().st_size,
+            }
+        }
+    )
+
+    def describe_version(request):
+        if request.version == version:
+            return record
+        return namespace._inner.describe_table_version(request)
+
+    monkeypatch.setattr(namespace, "describe_table_version", describe_version)
+    return canonical
+
+
 @pytest.mark.parametrize("shadow", [False, True])
 @pytest.mark.parametrize("catalog_tag", [True, False], ids=["catalog", "storage"])
 def test_managed_tag_off_directory_manifest(
@@ -1295,13 +1383,7 @@ def test_managed_tag_off_directory_manifest(
     namespace, table, dataset = managed_tag_history
     if not catalog_tag:
         dataset.tags.create("pin", 1)
-    request = DescribeTableVersionRequest(id=table["table_id"], version=1)
-    record = namespace._inner.describe_table_version(request)
-    canonical = Path("/") / record.version.manifest_path
-    registered = canonical.parent.parent / "registry" / canonical.name
-    registered.parent.mkdir()
-    canonical.rename(registered)
-    record.version.manifest_path = registered.as_posix().lstrip("/")
+    canonical = _register_manifest(namespace, table, monkeypatch, 1)
     if shadow:
         decoy = tmp_path / "decoy"
         lance.write_dataset(pa.table({"id": [99]}), decoy)
@@ -1310,12 +1392,6 @@ def test_managed_tag_off_directory_manifest(
             decoy / "data", canonical.parent.parent / "data", dirs_exist_ok=True
         )
 
-    def describe_version(request):
-        if request.model_dump()["version"] == 1:
-            return record
-        return namespace._inner.describe_table_version(request)
-
-    monkeypatch.setattr(namespace, "describe_table_version", describe_version)
     monkeypatch.setattr(
         namespace,
         "list_table_tags",
@@ -1362,30 +1438,7 @@ def test_managed_tag_retention_detached(
     )
     raw.tags.create("staged", detached.version)
     if registered:
-        attached = namespace._inner.describe_table_version(
-            DescribeTableVersionRequest(id=table["table_id"], version=4)
-        )
-        version_dir = (Path("/") / attached.version.manifest_path).parent
-        canonical = version_dir / f"d{detached.version}.manifest"
-        registered_path = version_dir.parent / "registry" / canonical.name
-        registered_path.parent.mkdir()
-        canonical.rename(registered_path)
-        record = DescribeTableVersionResponse.from_dict(
-            {
-                "version": {
-                    "version": detached.version,
-                    "manifest_path": registered_path.as_posix().lstrip("/"),
-                    "manifest_size": registered_path.stat().st_size,
-                }
-            }
-        )
-
-        def describe_version(request):
-            if request.version == detached.version:
-                return record
-            return namespace._inner.describe_table_version(request)
-
-        monkeypatch.setattr(namespace, "describe_table_version", describe_version)
+        _register_manifest(namespace, table, monkeypatch, detached.version)
 
     def staged_rows():
         return lance.dataset(**table, version="staged").to_table()["id"].to_pylist()

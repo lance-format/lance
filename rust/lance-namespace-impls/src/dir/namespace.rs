@@ -952,32 +952,23 @@ impl LanceNamespace for DirectoryNamespace {
             Some(b) => self.resolve_branch_location(&table_uri, b).await?,
             None => table_uri,
         };
-        let table_version = if let Some(requested_version) = request.version {
-            self.find_stored_version(&table_uri, requested_version)
-                .await?
-                .ok_or_else(|| {
-                    lance_core::Error::from(NamespaceError::TableVersionNotFound {
-                        message: format!(
-                            "version {} for table {}",
-                            requested_version,
-                            Self::format_table_id_from_request(&request.id)
-                        ),
-                    })
-                })?
-        } else {
-            self.list_table_versions_from_storage(&table_uri, true, None)
+        let table_version = match request.version {
+            Some(version) => self.find_stored_version(&table_uri, version).await?,
+            None => self
+                .list_table_versions_from_storage(&table_uri, true, None)
                 .await?
                 .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    lance_core::Error::from(NamespaceError::TableVersionNotFound {
-                        message: format!(
-                            "latest version for table {}",
-                            Self::format_table_id_from_request(&request.id)
-                        ),
-                    })
-                })?
-        };
+                .next(),
+        }
+        .ok_or_else(|| {
+            let version = request
+                .version
+                .map_or_else(|| "latest version".into(), |v| format!("version {v}"));
+            let id = Self::format_table_id_from_request(&request.id);
+            lance_core::Error::from(NamespaceError::TableVersionNotFound {
+                message: format!("{version} for table {id}"),
+            })
+        })?;
 
         Ok(DescribeTableVersionResponse {
             version: Box::new(table_version),

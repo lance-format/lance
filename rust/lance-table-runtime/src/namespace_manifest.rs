@@ -18,7 +18,7 @@ use lance_namespace::models::{
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
 use lance_table::io::commit::{
-    ManifestLocation, ManifestNamingScheme, VersionTag, VersionTagResolver,
+    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags,
 };
 use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
@@ -28,6 +28,7 @@ use url::{Position, Url};
 use lance_namespace::error::NamespaceError;
 
 use crate::branch_location::BranchLocation;
+use crate::refs::MAIN_BRANCH;
 
 /// Whether `e` says the requested chain (table or branch) does not exist, as
 /// opposed to a failure talking to the namespace.
@@ -289,8 +290,8 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         object_store: &ObjectStore,
         registry: &ObjectStoreRegistry,
         store_params: Option<&ObjectStoreParams>,
-        storage_tags: Vec<VersionTag>,
-    ) -> Result<Vec<VersionTag>> {
+        tags: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>> {
         // Reject a visible relocation before consulting the catalog for retention roots.
         let table = self
             .namespace_client
@@ -331,14 +332,11 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
             )));
         }
 
-        let mut targets = HashMap::<_, (HashSet<String>, bool)>::new();
-        for tag in storage_tags {
-            let branch = tag.branch.filter(|b| b != crate::refs::MAIN_BRANCH);
-            targets
-                .entry((branch, tag.version as i64))
-                .or_default()
-                .0
-                .insert(tag.name);
+        // A storage tag may predate catalog registration. Only a catalog pin
+        // requires a corresponding version record.
+        let mut targets = HashMap::new();
+        for (branch, versions) in tags.iter() {
+            targets.extend(versions.keys().map(|&v| ((branch.clone(), v), false)));
         }
         let mut page_token = None;
         let mut seen = HashSet::new();
@@ -366,18 +364,21 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                     }
                 })?;
             for (name, tag) in page.tags {
-                let branch = tag
-                    .branch
-                    .filter(|branch| branch != crate::refs::MAIN_BRANCH);
-                let target = targets.entry((branch, tag.version)).or_default();
-                if tag.version < -1 && !target.0.contains(&name) {
+                let branch = tag.branch.unwrap_or_else(|| MAIN_BRANCH.into());
+                let version = tag.version as u64;
+                let names = tags
+                    .entry(branch.clone())
+                    .or_default()
+                    .entry(version)
+                    .or_default();
+                if tag.version < -1 && !names.contains(&name) {
                     return Err(Error::invalid_input(format!(
                         "Namespace tag {name:?} has an unverified negative version {}",
                         tag.version
                     )));
                 }
-                target.0.insert(name);
-                target.1 = true;
+                names.insert(name);
+                targets.insert((branch, version), true);
             }
             let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
                 break;
@@ -395,33 +396,21 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
             uri: table_uri.into(),
             branch: None,
         };
-        let mut resolved = stream::iter(targets)
-            .map(|((branch, version), (names, catalog_tag))| {
+        stream::iter(targets)
+            .map(|((branch, version), in_catalog)| {
                 let root = &root;
                 async move {
-                    let location = self
-                        .tagged_manifest(
-                            root,
-                            branch.as_deref(),
-                            version,
-                            catalog_tag,
-                            object_store,
-                        )
+                    let name = (branch != MAIN_BRANCH).then_some(branch.as_str());
+                    let manifest = self
+                        .tagged_manifest(root, name, version as i64, in_catalog, object_store)
                         .await?;
-                    Ok::<_, Error>((branch, version as u64, names, location))
+                    Ok(manifest.map(|location| (branch, location)))
                 }
             })
-            .buffer_unordered(object_store.io_parallelism());
-        let mut tags = Vec::new();
-        while let Some((branch, version, names, manifest)) = resolved.try_next().await? {
-            tags.extend(names.into_iter().map(|name| VersionTag {
-                name,
-                branch: branch.clone(),
-                version,
-                manifest: manifest.clone(),
-            }));
-        }
-        Ok(tags)
+            .buffer_unordered(object_store.io_parallelism())
+            .try_filter_map(|manifest| std::future::ready(Ok(manifest)))
+            .try_collect()
+            .await
     }
 }
 
@@ -551,7 +540,16 @@ mod tests {
 
     #[rstest::rstest]
     #[case::s3("s3", "root", "aws_session_token")]
+    #[case::s3_endpoint("s3", "aws_endpoint", "aws_secret_access_key")]
+    #[case::s3_service("s3", "aws_endpoint_url_s3", "aws_access_key_id")]
+    #[case::s3_profile("s3", "aws_profile", "aws_session_token")]
+    #[case::s3_adapter("s3", "use_opendal", "aws_session_token")]
+    #[case::s3_addressing("s3", "virtual_hosted_style_request", "aws_session_token")]
     #[case::azure("az", "root", "azure_storage_sas_token")]
+    #[case::azure_account("az", "account_name", "account_key")]
+    #[case::azure_endpoint("az", "endpoint", "azure_storage_account_key")]
+    #[case::azure_emulator("az", "use_emulator", "account_key")]
+    #[case::azure_fabric("az", "use_fabric_endpoint", "account_key")]
     #[case::oss("oss", "oss_endpoint", "oss_security_token")]
     #[case::cos("cos", "cos_endpoint", "cos_security_token")]
     #[case::tos("tos", "tos_endpoint", "tos_security_token")]
@@ -579,163 +577,16 @@ mod tests {
         assert!(!retention_options_match(scheme, &current, &opened));
     }
 
-    #[cfg(any(feature = "aws", feature = "azure"))]
-    const FIRST: &str = "https://first.example";
-    #[cfg(any(feature = "aws", feature = "azure"))]
-    const SECOND: &str = "https://second.example";
-
-    #[cfg(feature = "azure")]
-    #[rstest::rstest]
-    #[case::account(&[], &[("account_name", "second")])]
-    #[case::emulator(&[], &[("use_emulator", "true")])]
-    #[case::fabric(&[], &[("use_fabric_endpoint", "true")])]
-    #[case::opendal(
-        &[("use_opendal", "true"), ("azure_storage_endpoint", FIRST)],
-        &[("use_opendal", "true"), ("azure_storage_endpoint", FIRST), ("endpoint", SECOND)]
-    )]
-    #[tokio::test]
-    async fn retention_checks_the_namespace_storage_account(
-        #[case] opened: &[(&str, &str)],
-        #[case] moved: &[(&str, &str)],
-    ) {
-        check_namespace_route(
-            "az://tables/history",
-            &[("account_name", "first"), ("account_key", "b2xk")],
-            ("account_key", "bmV3"),
-            opened,
-            moved,
-        )
-        .await;
-    }
-
-    #[cfg(feature = "aws")]
-    #[rstest::rstest]
-    #[case::default(&[], &[("aws_endpoint", SECOND)])]
-    #[case::withdrawn(&[("aws_endpoint", FIRST)], &[])]
-    #[case::alias(&[("aws_endpoint", FIRST)], &[("endpoint", SECOND)])]
-    #[case::service(&[], &[("aws_endpoint_url_s3", SECOND)])]
-    #[case::profile(&[], &[("aws_profile", "other")])]
-    #[case::adapter(
-        &[("aws_endpoint_url_s3", FIRST), ("endpoint", SECOND)],
-        &[("aws_endpoint_url_s3", FIRST), ("endpoint", SECOND), ("use_opendal", "true")]
-    )]
-    #[case::addressing(
-        &[("endpoint", FIRST)],
-        &[("endpoint", FIRST), ("virtual_hosted_style_request", "true")]
-    )]
-    #[tokio::test]
-    async fn retention_checks_the_namespace_s3_endpoint(
-        #[case] opened: &[(&str, &str)],
-        #[case] moved: &[(&str, &str)],
-    ) {
-        check_namespace_route(
-            "s3://tables/history",
-            &[
-                ("aws_region", "us-east-1"),
-                ("aws_access_key_id", "id"),
-                ("aws_secret_access_key", "old"),
-            ],
-            ("aws_secret_access_key", "new"),
-            opened,
-            moved,
-        )
-        .await;
-    }
-
-    #[cfg(any(feature = "aws", feature = "azure"))]
-    async fn check_namespace_route(
-        uri: &str,
-        defaults: &[(&str, &str)],
-        credential: (&str, &str),
-        opened: &[(&str, &str)],
-        moved: &[(&str, &str)],
-    ) {
-        use lance_io::object_store::StorageOptionsAccessor;
-        use lance_namespace::models::{DescribeTableResponse, ListTableTagsResponse};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[derive(Debug)]
-        struct Catalog {
-            uri: String,
-            options: HashMap<String, String>,
-            lists: AtomicUsize,
-        }
-        #[async_trait]
-        impl LanceNamespace for Catalog {
-            fn namespace_id(&self) -> String {
-                "test".into()
-            }
-            async fn describe_table(
-                &self,
-                request: DescribeTableRequest,
-            ) -> Result<DescribeTableResponse> {
-                assert_eq!(request.vend_credentials, Some(true));
-                Ok(DescribeTableResponse {
-                    location: Some(self.uri.clone()),
-                    storage_options: Some(self.options.clone()),
-                    ..Default::default()
-                })
-            }
-            async fn list_table_tags(
-                &self,
-                _: ListTableTagsRequest,
-            ) -> Result<ListTableTagsResponse> {
-                self.lists.fetch_add(1, Ordering::Relaxed);
-                Ok(ListTableTagsResponse::new(HashMap::new()))
-            }
-        }
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let options = |route: &[(&str, &str)]| {
-            defaults
-                .iter()
-                .chain(route)
-                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-                .collect::<HashMap<_, _>>()
-        };
-        let params = ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                options(opened),
-            ))),
-            ..Default::default()
-        };
-        let (opened_store, root) =
-            ObjectStore::from_uri_and_params_for_table(registry.clone(), uri, &params)
-                .await
-                .unwrap();
-        for (location, route, can_list) in [
-            (uri.to_owned(), opened, true),
-            (format!("{uri}/"), opened, true),
-            (uri.to_owned(), moved, false),
-            (uri.replace("history", "%68istory"), opened, false),
-            (format!("{uri}?revision=other"), opened, false),
-        ] {
-            let mut options = options(route);
-            options.insert(credential.0.to_owned(), credential.1.to_owned());
-            let catalog = Arc::new(Catalog {
-                uri: location,
-                options,
-                lists: AtomicUsize::new(0),
-            });
-            let store = LanceNamespaceExternalManifestStore::new(
-                catalog.clone(),
-                vec!["history".into()],
-                root.clone(),
-            );
-            let result = store
-                .resolve_version_tags(uri, &opened_store, &registry, Some(&params), vec![])
-                .await;
-            if can_list {
-                assert!(result.unwrap().is_empty());
-                assert_eq!(catalog.lists.load(Ordering::Relaxed), 1);
-            } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("no longer refers to the opened location")
-                );
-                assert_eq!(catalog.lists.load(Ordering::Relaxed), 0);
-            }
+    #[test]
+    fn retention_checks_the_namespace_location() {
+        let url = |path: &str| Url::parse(&format!("az://tables/{path}")).unwrap();
+        let opened = url("history");
+        assert_eq!(
+            retention_location(&opened),
+            retention_location(&url("history/"))
+        );
+        for moved in ["%68istory", "history?revision=other", "history//"] {
+            assert_ne!(retention_location(&opened), retention_location(&url(moved)));
         }
     }
 

@@ -361,6 +361,7 @@ struct DeleteExecution {
 #[derive(Clone, Debug)]
 struct CleanupTask<'a> {
     // Shared by every manifest and cascaded branch in this run, including previews.
+    tags: Arc<RetentionTags>,
     managed_scan_permits: Arc<Semaphore>,
     delete_execution: Option<Arc<DeleteExecution>>,
     dataset: &'a Dataset,
@@ -688,6 +689,7 @@ impl<'a> CleanupTask<'a> {
             ))
         });
         Ok(Self {
+            tags: Arc::default(),
             managed_scan_permits,
             delete_execution,
             dataset: operation.dataset,
@@ -705,10 +707,11 @@ impl<'a> CleanupTask<'a> {
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
-        self.run_with_tags(&tags).await
+        self.run_with_tags(Arc::new(tags)).await
     }
 
-    async fn run_with_tags(self, tags: &RetentionTags) -> Result<CleanupRunResult> {
+    async fn run_with_tags(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {
+        self.tags = tags;
         let now = utc_now();
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.
@@ -756,17 +759,17 @@ impl<'a> CleanupTask<'a> {
             }
             if self.policy.clean_referenced_branches {
                 final_result.merge(
-                    self.clean_referenced_branches(&cascade_candidates, tags)
-                        .await?,
+                    self.clean_referenced_branches(&cascade_candidates).await?,
                     candidate_file_limit,
                 );
             }
         }
 
         let current_branch = self.dataset.manifest.branch.as_deref();
-        let tagged_versions = tags
+        let tagged_versions = self
+            .tags
             .on_branch(current_branch)
-            .map(|(_, version)| *version)
+            .map(|(&version, _)| version)
             .collect();
 
         // Discover retained branch roots before classifying their files. A source
@@ -787,7 +790,6 @@ impl<'a> CleanupTask<'a> {
                     &referenced_branches,
                     &expiring_sources,
                     &ignored_manifests,
-                    tags,
                 )
                 .await?
         };
@@ -795,17 +797,17 @@ impl<'a> CleanupTask<'a> {
         let expiry = expiry
             .with_tagged(tagged_versions)
             .with_branch_held(branch_held);
-        let inspection = self.process_manifests(&expiry, inspection, tags).await?;
+        let inspection = self.process_manifests(&expiry, inspection).await?;
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
             return Err(tagged_old_versions_cleanup_error(
-                tags.on_branch(current_branch),
+                self.tags.on_branch(current_branch),
                 &inspection.tagged_old_versions,
             ));
         }
 
         final_result.merge(
-            self.delete_unreferenced_files(inspection, verification_threshold, tags)
+            self.delete_unreferenced_files(inspection, verification_threshold)
                 .await?,
             candidate_file_limit,
         );
@@ -939,11 +941,12 @@ pub async fn build_cleanup_policy(
 }
 
 fn tagged_old_versions_cleanup_error<'a>(
-    tags: impl Iterator<Item = &'a (String, u64)>,
+    tags: impl Iterator<Item = (&'a u64, &'a HashSet<String>)>,
     tagged_old_versions: &HashSet<u64>,
 ) -> Error {
     let unreferenced_tags: std::collections::BTreeSet<_> = tags
-        .filter(|(_, version)| tagged_old_versions.contains(version))
+        .filter(|(version, _)| tagged_old_versions.contains(version))
+        .flat_map(|(version, names)| names.iter().map(move |name| (name, version)))
         .collect();
 
     Error::Cleanup {

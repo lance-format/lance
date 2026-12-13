@@ -9,7 +9,7 @@ use super::locations::remove_prefix;
 use super::policy::build_cleanup_operation;
 use super::{
     CleanupAction, CleanupInspection, CleanupOperation, CleanupRunResult, CleanupTask,
-    DeleteExecution, RetentionTags,
+    DeleteExecution,
 };
 use crate::Dataset;
 use futures::TryStreamExt;
@@ -108,7 +108,6 @@ impl<'a> CleanupTask<'a> {
     pub(super) async fn clean_referenced_branches(
         &self,
         referenced_branches: &[(String, u64)],
-        tags: &RetentionTags,
     ) -> Result<CleanupRunResult> {
         let final_result = Mutex::new(CleanupRunResult::default());
 
@@ -150,7 +149,7 @@ impl<'a> CleanupTask<'a> {
                                 self.delete_execution.clone(),
                                 Some(self.managed_scan_permits.clone()),
                             )?
-                            .run_with_tags(tags)
+                            .run_with_tags(self.tags.clone())
                             .await?;
                             final_result
                                 .lock()
@@ -174,7 +173,6 @@ impl<'a> CleanupTask<'a> {
         referenced_branches: &[(String, u64)],
         expiring_sources: &HashSet<u64>,
         removed_branch_manifests: &HashSet<Path>,
-        tags: &RetentionTags,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
         for (branch, root_version_number) in referenced_branches {
@@ -183,11 +181,7 @@ impl<'a> CleanupTask<'a> {
             // during the retain operation.
             let branch_location = self.dataset.branch_location().find_branch(Some(branch))?;
             let expiring_source = expiring_sources.contains(root_version_number);
-            let tagged_versions: HashSet<_> = tags
-                .on_branch(Some(branch))
-                .map(|(_, version)| *version)
-                .collect();
-            tags.include_manifests(Some(branch), self.manifest_locations(&branch_location.path))
+            self.manifest_locations(&branch_location.path, Some(branch))
                 .try_filter(|location| {
                     future::ready(!removed_branch_manifests.contains(&location.path))
                 })
@@ -197,7 +191,7 @@ impl<'a> CleanupTask<'a> {
                         // A tag can retain files owned by the parent even when
                         // this cleanup has no reason to inspect the fork version.
                         let inspect_lineage =
-                            expiring_source || tagged_versions.contains(&location.version);
+                            expiring_source || self.tags.is_tagged(Some(branch), location.version);
                         self.process_branch_referenced_manifests(
                             &branch_location.path,
                             location,

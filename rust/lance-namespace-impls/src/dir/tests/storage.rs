@@ -685,17 +685,17 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         ..Default::default()
     };
     let before = entries_listed.load(Ordering::SeqCst);
-    for v in [37, interleaved] {
-        let record = ns
-            .describe_table_version(lance_namespace::models::DescribeTableVersionRequest {
-                id: request.id.clone(),
-                version: Some(v as i64),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(record.version.version, v as i64);
-        assert_eq!(record.version.manifest_size, Some(1));
+    let describe = |version| {
+        ns.describe_table_version(lance_namespace::models::DescribeTableVersionRequest {
+            id: request.id.clone(),
+            version: Some(version),
+            ..Default::default()
+        })
+    };
+    for v in [37, interleaved as i64] {
+        let record = describe(v).await.unwrap().version;
+        assert_eq!(record.version, v);
+        assert_eq!(record.manifest_size, Some(1));
     }
     assert_eq!(
         entries_listed.load(Ordering::SeqCst),
@@ -748,15 +748,7 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         .into_iter()
         .find(|record| record.version == 37)
         .unwrap();
-    let described = ns
-        .describe_table_version(lance_namespace::models::DescribeTableVersionRequest {
-            id: request.id.clone(),
-            version: Some(37),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(*described.version, expected);
+    assert_eq!(*describe(37).await.unwrap().version, expected);
     let err = ns.list_table_versions(request.clone()).await.unwrap_err();
     assert!(
         err.to_string()

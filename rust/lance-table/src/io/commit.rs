@@ -22,6 +22,7 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io;
 use std::num::NonZeroUsize;
@@ -248,19 +249,9 @@ pub fn write_manifest_file_to_path<'a>(
     })
 }
 
-/// A snapshot protected by a storage or catalog tag during retention planning.
-#[derive(Debug)]
-pub struct VersionTag {
-    /// Name used to identify the tag in cleanup diagnostics.
-    pub name: String,
-    /// Branch containing the snapshot. Absence denotes the main branch.
-    pub branch: Option<String>,
-    /// Snapshot that must remain readable.
-    pub version: u64,
-    /// Catalog-selected manifest, including when stored outside the versions
-    /// directory. Storage-backed detached tags have no catalog manifest.
-    pub manifest: Option<ManifestLocation>,
-}
+/// Tag names grouped by branch and version. The same name can protect
+/// different snapshots in storage and in the catalog.
+pub type VersionTags = HashMap<String, HashMap<u64, HashSet<String>>>;
 
 #[derive(Debug, Clone)]
 pub struct ManifestLocation {
@@ -991,15 +982,16 @@ pub trait VersionTagResolver: Send + Sync {
     /// Namespace identity, table identifier and storage root used for commits.
     fn table_identity(&self) -> (String, &[String], &Path);
 
-    /// Combine storage and catalog tags. An incomplete inventory must fail maintenance.
+    /// Merge catalog tags into the storage inventory and resolve each pinned
+    /// snapshot once. An incomplete inventory must fail maintenance.
     async fn resolve_version_tags(
         &self,
         table_uri: &str,
         object_store: &ObjectStore,
         registry: &ObjectStoreRegistry,
         store_params: Option<&ObjectStoreParams>,
-        storage_tags: Vec<VersionTag>,
-    ) -> Result<Vec<VersionTag>>;
+        tags: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>>;
 }
 
 /// Handle commits that prevent conflicting writes.
