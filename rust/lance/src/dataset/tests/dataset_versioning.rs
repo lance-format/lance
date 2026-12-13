@@ -2597,7 +2597,12 @@ async fn test_deleted_branch_rejects_stale_writes(
             .await
             .unwrap_err();
         assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
-        assert_contains!(error.to_string(), "branch exp was deleted and recreated");
+        assert!(
+            error
+                .to_string()
+                .contains("branch exp was deleted and recreated"),
+            "{error}"
+        );
         assert!(matches!(
             Dataset::open(&clone_target).await,
             Err(Error::NotFound { .. } | Error::DatasetNotFound { .. })
