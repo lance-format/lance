@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use datafusion_execution::memory_pool::MemoryReservation;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use lance_core::Result;
 use lance_core::utils::cpu::{Dispatch, Kernel};
 use smallvec::SmallVec;
@@ -875,20 +875,27 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return Ok(vec![]);
         }
 
-        // Posting iterators are forward-only, so selected DocIds are sorted
-        // before driving the sparse executor.
+        // Modern bitmap selections already match the forward posting order.
+        // Legacy address projections still need a sort in the DocId domain.
         self.prepare_disjunction()?;
-        let selected_memory = self.memory.map(FtsSearchMemory::reservation);
-        let documents = if selected_memory.is_some() {
+        let ordered = self.documents.flat_doc_ids_ordered();
+        let selected_memory = if ordered {
+            None
+        } else {
+            self.memory.map(FtsSearchMemory::reservation)
+        };
+        let documents = if ordered {
+            Either::Left(documents)
+        } else if selected_memory.is_some() {
             let mut selected = Vec::new();
             for document in documents {
                 reserve_vec(&mut selected, 1, selected_memory.as_ref())?;
                 selected.push(document);
             }
             selected.sort_unstable();
-            selected
+            Either::Right(selected.into_iter())
         } else {
-            documents.sorted_unstable().collect::<Vec<_>>()
+            Either::Right(documents.sorted_unstable())
         };
         let is_compressed = self
             .head
@@ -910,7 +917,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             self.memory,
             self.candidate_memory,
         );
-        for (doc_id, document_key) in documents {
+        let mut documents = documents.peekable();
+        while let Some((doc_id, document_key)) = documents.next() {
+            let next_target = if ordered {
+                documents.peek().map_or(doc_id + 1, |&(next, _)| next)
+            } else {
+                doc_id + 1
+            };
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);
             self.move_head_doc_to_lead(doc_id);
@@ -920,14 +933,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
 
             if !self.can_target_beat_threshold(doc_id) {
-                self.advance_tail_and_lead_to_head(doc_id + 1);
+                self.advance_tail_and_lead_to_head(next_target);
                 continue;
             }
 
             self.collect_tail_matches(doc_id);
 
             if self.operator == Operator::And && self.lead.len() < self.num_terms {
-                self.advance_lead_to_head(doc_id + 1);
+                self.advance_lead_to_head(next_target);
                 continue;
             }
 
@@ -936,11 +949,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 .documents
                 .flat_doc_length(doc_id, document_key, is_compressed);
             if self.operator == Operator::Or && !self.refine_or_candidate(doc_id, doc_length) {
-                // `flat_search` evaluates an explicit allow-list of doc ids. Unlike the
-                // regular WAND path, skipping to the next block boundary is unsafe here
-                // because later doc ids from the same block may still be present in the
-                // allow-list and need to be evaluated individually.
-                self.advance_tail_and_lead_to_head(doc_id + 1);
+                self.advance_tail_and_lead_to_head(next_target);
                 continue;
             }
 
@@ -952,11 +961,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let early_score = (self.threshold > 0.0).then(|| self.score_in_query_order(doc_length));
             if let Some(slop) = params.phrase_slop {
                 if early_score.is_some_and(|score| self.exclusive_score_cannot_beat_floor(score)) {
-                    self.advance_lead_to_head(doc_id + 1);
+                    self.advance_lead_to_head(next_target);
                     continue;
                 }
                 if !self.check_positions(slop as i32)? {
-                    self.advance_lead_to_head(doc_id + 1);
+                    self.advance_lead_to_head(next_target);
                     continue;
                 }
             }
@@ -972,7 +981,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 self.update_threshold(kth, params.wand_factor);
             }
 
-            self.advance_lead_to_head(doc_id + 1);
+            self.advance_lead_to_head(next_target);
         }
         metrics.record_comparisons(num_comparisons);
 

@@ -47,6 +47,10 @@ pub(in crate::scalar::inverted) trait WandDocuments {
     fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64>;
     fn candidate_from_key(&self, key: u64) -> Self::Candidate;
     fn flat_documents(&self) -> Option<FlatDocuments<'_>>;
+    /// Whether the flat iterator returns strictly ascending, unique DocIds.
+    fn flat_doc_ids_ordered(&self) -> bool {
+        false
+    }
     fn flat_doc_length(&self, doc_id: u64, document_key: u64, compressed: bool) -> u32;
 }
 
@@ -186,6 +190,10 @@ impl<V: ModernVisibility> WandDocuments for ModernWandDocuments<'_, V> {
             });
             (len, Box::new(docs) as Box<dyn Iterator<Item = (u64, u64)>>)
         })
+    }
+
+    fn flat_doc_ids_ordered(&self) -> bool {
+        true
     }
 
     fn flat_doc_length(&self, doc_id: u64, _document_key: u64, _compressed: bool) -> u32 {
