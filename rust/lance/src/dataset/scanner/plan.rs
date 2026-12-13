@@ -530,8 +530,11 @@ impl Scanner {
         let refine = filter_projection(filter_plan.refine_expr.as_ref())?;
 
         let mut late_ids = HashSet::new();
-        // Deleted rows have null identities and cannot be fetched by a later take.
-        if !self.include_deleted_rows {
+        // The heuristic keeps deleted rows' payloads early because their null identities
+        // cannot drive a take. Explicit materialization styles still reach take validation.
+        let use_eager_deleted_rows = self.include_deleted_rows
+            && matches!(self.materialization_style, MaterializationStyle::Heuristic);
+        if !use_eager_deleted_rows {
             for field in self.dataset.schema().fields.iter() {
                 self.collect_late_field_ids(field, false, &mut late_ids);
             }
