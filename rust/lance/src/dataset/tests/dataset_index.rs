@@ -63,6 +63,7 @@ use lance_index::scalar::inverted::{
     query::{BooleanQuery, BoostQuery, MatchQuery, Occur, Operator, PhraseQuery},
     tokenizer::InvertedIndexParams,
 };
+use lance_index::scalar::json::JsonIndexParameters;
 use lance_index::scalar::registry::StoreBoundScalarIndexCacheEntry;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndex};
 use lance_index::{FtsPrewarmOptions, PrewarmOptions};
@@ -9575,10 +9576,7 @@ async fn stable_row_id_json_dataset(uri: &str) -> Dataset {
 }
 
 fn json_index_params(target_index_type: &str) -> ScalarIndexParams {
-    ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
-        "target_index_type": target_index_type,
-        "path": "val",
-    }))
+    JsonIndexParameters::new("val", ScalarIndexParams::new(target_index_type.to_string())).into()
 }
 
 /// Asserts the JSON index answers `json_get_int(json, 'val') = {val}` for each
@@ -11379,11 +11377,12 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
         zone_size: Some(2),
         range_id: None,
     };
-    let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
-        "path": "val",
-        "target_index_type": "btree",
-        "target_index_parameters": serde_json::to_string(&target_params).unwrap(),
-    }));
+    let params: ScalarIndexParams = JsonIndexParameters::new(
+        "val",
+        ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree)
+            .with_params(&target_params),
+    )
+    .into();
     dataset
         .create_index(
             &["json"],

@@ -426,6 +426,69 @@ def test_sharded_batch_sampler_filter_no_match(tmp_path: Path, randomize):
     assert list(sampler(ds, columns=["id"], filter="id > 100")) == []
 
 
+@pytest.mark.parametrize("stable_ids", [False, True])
+def test_filtered_shuffle_before_sharding(tmp_path, stable_ids):
+    ds = lance.write_dataset(
+        pa.table({"id": range(32), "keep": [True, True, False, None] * 8}),
+        tmp_path,
+        max_rows_per_file=5,
+        enable_stable_row_ids=stable_ids,
+    )
+    ds.delete("id = 4")
+    columns = {"value": "id * 10"}
+    expected = ds.to_table(columns=columns, filter="keep", with_row_id=True)
+
+    def sample(rank, world_size, epoch):
+        sampler = ShardedBatchSampler(
+            rank, world_size, randomize=True, seed=7, materialize_row_ids=True
+        )
+        sampler.set_epoch(epoch)
+        batches = list(
+            sampler(ds, columns=columns, filter="keep", batch_size=3, with_row_id=True)
+        )
+        assert all(batch.num_rows == 3 for batch in batches[:-1])
+        return pa.Table.from_batches(batches)
+
+    numpy_state = _copy_numpy_state()
+    full = sample(0, 1, 0)
+    assert full.sort_by("_rowid").equals(expected.sort_by("_rowid"))
+    assert full.equals(sample(0, 1, 0))
+    for rank in range(2):
+        shard = sample(rank, 2, 0)
+        assert shard.equals(full.take(list(range(rank, len(full), 2))))
+        # Shuffling batches after sharding would leave each rank with the
+        # same set of examples every epoch.
+        assert set(shard["_rowid"].to_pylist()) != set(
+            sample(rank, 2, 1)["_rowid"].to_pylist()
+        )
+    _assert_numpy_state(_copy_numpy_state(), numpy_state)
+    assert columns == {"value": "id * 10"}
+
+
+def test_filtered_materialized_ids_pin_version(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=3)
+    sampler = ShardedBatchSampler(0, 2, materialize_row_ids=True)
+    batches = sampler(ds, columns=["id"], filter="id >= 1", batch_size=2)
+    assert next(batches).to_pydict() == {"id": [1, 3]}
+    ds.delete("id = 5")
+    assert next(batches).to_pydict() == {"id": [5, 7]}
+    assert list(batches) == []
+
+
+def test_filtered_materialized_ids_sparse_shards(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(4)}), tmp_path)
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank, 2, randomize=True, materialize_row_ids=True)
+        assert list(sampler(ds, filter="id > 10")) == []
+        batches = list(sampler(ds, columns=[], filter="id = 2", with_row_id=True))
+        if rank == 0:
+            assert pa.Table.from_batches(batches).equals(
+                ds.to_table(columns=[], filter="id = 2", with_row_id=True)
+            )
+        else:
+            assert batches == []
+
+
 def test_filtered_sharded_iterators_keep_seeded_order(
     tmp_path: Path, preserve_random_state
 ):

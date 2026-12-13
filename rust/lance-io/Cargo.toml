@@ -38,7 +38,7 @@ metrics = { workspace = true, optional = true }
 moka.workspace = true
 pin-project.workspace = true
 prost.workspace = true
-quick-xml = { workspace = true, optional = true }
+quick-xml = { workspace = true, features = ["serialize"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time"] }

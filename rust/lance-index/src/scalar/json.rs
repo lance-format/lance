@@ -63,7 +63,7 @@ use crate::{
     registry::IndexPluginRegistry,
     scalar::{
         AnyQuery, BloomFilterQuery, CreatedIndex, IndexStore, RowIdRemapper, SargableQuery,
-        ScalarIndex, SearchOptions, SearchResult, TextQuery, UpdateCriteria,
+        ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult, TextQuery, UpdateCriteria,
         expression::{IndexedExpression, ScalarIndexExpr, ScalarIndexSearch, ScalarQueryParser},
         registry::{
             BasicTrainer, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
@@ -486,16 +486,13 @@ impl ScalarIndex for JsonIndex {
         }
     }
 
-    fn derive_index_params(&self) -> Result<super::ScalarIndexParams> {
+    fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let target_params = self.target_index.derive_index_params()?;
-        let target_data_type = self.resolve_target_data_type()?;
         let params = JsonIndexParameters {
-            target_index_type: target_params.index_type,
-            target_index_parameters: target_params.params,
-            target_data_type,
-            path: self.path.clone(),
+            target_data_type: self.resolve_target_data_type()?,
+            ..JsonIndexParameters::new(self.path.clone(), target_params)
         };
-        Ok(super::ScalarIndexParams::new("json".to_string()).with_params(&params))
+        Ok(params.into())
     }
 
     fn training_data_type(&self) -> Option<DataType> {
@@ -517,6 +514,36 @@ pub struct JsonIndexParameters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_data_type: Option<JsonIndexTargetType>,
     path: String,
+}
+
+impl JsonIndexParameters {
+    /// Index the scalar values at `path` with the specified target index and its options.
+    /// The initial build infers the scalar type from the data. Use the same path literal
+    /// in query predicates.
+    ///
+    /// Convert the result to [`ScalarIndexParams`] for use with [`IndexType::Scalar`].
+    ///
+    /// ```
+    /// use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams, json::JsonIndexParameters};
+    ///
+    /// let target = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
+    /// let params: ScalarIndexParams = JsonIndexParameters::new("status", target).into();
+    /// assert_eq!(params.index_type, "json");
+    /// ```
+    pub fn new(path: impl Into<String>, target: ScalarIndexParams) -> Self {
+        Self {
+            target_index_type: target.index_type,
+            target_index_parameters: target.params,
+            target_data_type: None,
+            path: path.into(),
+        }
+    }
+}
+
+impl From<JsonIndexParameters> for ScalarIndexParams {
+    fn from(params: JsonIndexParameters) -> Self {
+        Self::new("json".to_string()).with_params(&params)
+    }
 }
 
 /// The target index type named by a JSON index's own serialized parameters
