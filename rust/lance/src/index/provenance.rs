@@ -1181,6 +1181,7 @@ pub(super) async fn validate_srid_fri_merge_sources(
 ) -> Result<()> {
     let v0 = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let mut history = None;
+    let mut historical_sources = Vec::with_capacity(sources.len());
     for source in sources.iter_mut() {
         let historical = match &v0 {
             Some(reuse) => {
@@ -1202,6 +1203,7 @@ pub(super) async fn validate_srid_fri_merge_sources(
             .map(std::slice::from_ref)
             .unwrap_or(registered);
         validate_srid_fri_staged_coverage(dataset, source, known, None).await?;
+        historical_sources.push(historical);
     }
     if v0.is_some() {
         // The caller's bitmaps can be disjoint in different fragment spaces
@@ -1212,13 +1214,45 @@ pub(super) async fn validate_srid_fri_merge_sources(
         .as_ref()
         .is_some_and(|reuse| append::fragment_reuse_affects_segments(reuse, sources.iter()))
     {
-        for source in sources
+        for (source, historical) in sources
             .iter_mut()
-            .filter(|source| segment_has_btree_details(source))
+            .zip(historical_sources)
+            .filter(|(source, _)| segment_has_btree_details(source))
         {
             // A sibling's v0 rewrite can advance the output's watermark
-            // even when this source still covers live fragments. Check those
-            // stored postings before fixing the merge's physical input bounds.
+            // while this source still covers live fragments. An attached
+            // history walk cannot prove where a staged merge's files came
+            // from, since a receiptless merge can hide a detached build.
+            let Some(coverage) = &source.fragment_bitmap else {
+                continue;
+            };
+            let mut unproven = coverage & dataset.fragment_bitmap().as_ref();
+            if unproven.is_empty() {
+                continue;
+            }
+            let registered = historical.as_ref().or_else(|| {
+                registered.iter().find(|stored| {
+                    same_physical_segment(stored, source)
+                        && stored.local_fragment_aliases == source.local_fragment_aliases
+                        && stored.minor_version == source.minor_version
+                })
+            });
+            if let Some(physical) = registered.and_then(|stored| stored.fragment_bitmap.as_ref()) {
+                unproven -= physical;
+            }
+            if !unproven.is_empty()
+                && let Some(build) = staged_v0::validate_build(
+                    dataset,
+                    source,
+                    read_staged_coverage_record(dataset, source).await?,
+                )
+                .await?
+            {
+                unproven -= &build.physical;
+            }
+            withdraw_unverified_coverage(source, &unproven);
+            // Proof of the files' origin still leaves the freshness check
+            // for any physical live fragments that can enter the merge.
             let unverified = unverified_coverage(dataset, source, None, None, true).await?;
             withdraw_unverified_coverage(source, &unverified);
         }

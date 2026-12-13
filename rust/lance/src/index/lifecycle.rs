@@ -644,10 +644,10 @@ impl Dataset {
         }
         if !source_ids.contains(&merged_segment.uuid) {
             super::fts_covering::record_population(&mut merged_segment, self);
-            if all_zonemap && has_srid_fri {
-                // Merged zones can retain prior boundaries within a live
-                // fragment, including when merging an earlier remap again.
-                // Bind the verified output to the snapshot for publication.
+            if has_srid_fri && (all_zonemap || (all_btree && v0_remapped)) {
+                // Merged zones can retain earlier zone boundaries. A BTree
+                // rewritten through v0 advances its watermark and still
+                // needs file-bound proof when used as a staged input again.
                 record_built_coverage(self, &merged_segment).await?;
             } else {
                 record_written_coverage(self, &merged_segment).await?;

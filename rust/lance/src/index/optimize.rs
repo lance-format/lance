@@ -3975,8 +3975,15 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::attached_restore(false, false)]
+    #[case::attached_restore_with_receipt(false, true)]
+    #[case::detached_rewrite(true, false)]
     #[tokio::test]
-    async fn test_srid_fri_mixed_btree_merge_checks_live_source_after_restore() {
+    async fn test_srid_fri_mixed_btree_merge_checks_live_source_origin(
+        #[case] detached: bool,
+        #[case] with_receipt: bool,
+    ) {
         let dir = TempStrDir::default();
         let mut restored = write_srid_dataset(dir.as_str(), 200).await;
         let index_type = IndexType::BTree;
@@ -3991,8 +3998,16 @@ mod tests {
             .await
             .unwrap();
         let first = staged_value_index(&mut restored, index_type, vec![0]).await;
-        let mut updated =
-            rewrite_values(restored.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await;
+        let mut updated = if detached {
+            let rewrite = rewrite_values_operation(&restored, 1, &[3], &[Some(555)]).await;
+            CommitBuilder::new(Arc::new(restored.clone()))
+                .with_detached(true)
+                .execute(Transaction::new(restored.version_id(), rewrite, None))
+                .await
+                .unwrap()
+        } else {
+            rewrite_values(restored.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
+        };
         let second = staged_value_index(&mut updated, index_type, vec![1]).await;
         let stale = updated
             .merge_existing_index_segments(vec![first, second])
@@ -4001,9 +4016,13 @@ mod tests {
         assert_eq!(stale.dataset_version, restored.version_id());
         let stale_sources = RoaringBitmap::from_iter([0, 1]);
         assert_eq!(stale.fragment_bitmap.as_ref(), Some(&stale_sources));
-        remove_staged_coverage_receipt(&updated, &stale).await;
+        if !with_receipt {
+            remove_staged_coverage_receipt(&updated, &stale).await;
+        }
 
-        restored.restore().await.unwrap();
+        if !detached {
+            restored.restore().await.unwrap();
+        }
         let fresh = staged_value_index(&mut restored, index_type, vec![2, 3]).await;
         compact_files(
             &mut restored,
@@ -4027,7 +4046,9 @@ mod tests {
             .await
             .unwrap();
         let mut expected = compacted;
-        expected.insert(0);
+        if with_receipt {
+            expected.insert(0);
+        }
         assert_eq!(merged.fragment_bitmap.as_ref(), Some(&expected));
         let published = CommitBuilder::new(Arc::new(restored.clone()))
             .execute(Transaction::new(
