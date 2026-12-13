@@ -33,6 +33,7 @@ use lance_table::format::{
     IndexDetailsType, IndexMetadata, ManifestBuildConfig, list_index_files_with_sizes,
 };
 use lance_table::io::commit::CommitConfig;
+use lance_table::system_index::frag_reuse::metadata::uses_tagged_fri;
 use prost::Message;
 use roaring::RoaringBitmap;
 use tracing::instrument;
@@ -55,7 +56,7 @@ use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments
 use crate::index::provenance::{
     normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
     record_built_coverage, record_written_coverage, remap_merged_segment_coverage,
-    replay_staged_segments, restore_staged_v0_sources, validate_srid_fri_merge_sources,
+    replay_staged_segments, restore_staged_v0_sources, validate_srid_merge_sources,
     with_local_optimize_coverage,
 };
 use crate::index::scalar::{
@@ -355,15 +356,28 @@ impl Dataset {
                 segment.uuid, segment.dataset_version, self.manifest.version
             )));
         }
-        let has_srid_fri = if self.manifest.uses_stable_row_ids() {
+        let all_btree = source_segments.iter().all(segment_has_btree_details);
+        let (has_srid_fri, prove_btree_coverage) = if self.manifest.uses_stable_row_ids() {
             let registered = self.table_view().to_table().load_index_metadata().await?;
             let has_srid_fri = has_frag_reuse_with_stable_row_ids(&self.manifest, &registered);
-            if has_srid_fri {
-                validate_srid_fri_merge_sources(self, &mut source_segments, &registered).await?;
+            let fri_entry = registered
+                .iter()
+                .find(|index| index.name == FRAG_REUSE_INDEX_NAME);
+            // The first v0 compaction can retire the output of a merge made
+            // before FRI exists. Validate its inputs before certifying it.
+            let prove_btree_coverage = all_btree && !uses_tagged_fri(&self.manifest, fri_entry);
+            if has_srid_fri || prove_btree_coverage {
+                validate_srid_merge_sources(
+                    self,
+                    &mut source_segments,
+                    &registered,
+                    prove_btree_coverage,
+                )
+                .await?;
             }
-            has_srid_fri
+            (has_srid_fri, prove_btree_coverage)
         } else {
-            false
+            (false, false)
         };
         let source_ids: HashSet<_> = source_segments.iter().map(|segment| segment.uuid).collect();
         // On a tagged table the staged segments are validated against this
@@ -423,7 +437,6 @@ impl Dataset {
         let all_inverted = source_segments.iter().all(segment_has_inverted_details);
         let all_bitmap = source_segments.iter().all(segment_has_bitmap_details);
         let all_bloomfilter = source_segments.iter().all(segment_has_bloomfilter_details);
-        let all_btree = source_segments.iter().all(segment_has_btree_details);
         let all_fmindex = source_segments.iter().all(segment_has_fmindex_details);
         let all_zonemap = source_segments.iter().all(segment_has_zonemap_details);
         let all_label_list = source_segments.iter().all(segment_has_label_list_details);
@@ -644,10 +657,10 @@ impl Dataset {
         }
         if !source_ids.contains(&merged_segment.uuid) {
             super::fts_covering::record_population(&mut merged_segment, self);
-            if has_srid_fri && (all_zonemap || (all_btree && v0_remapped)) {
-                // Merged zones can retain earlier zone boundaries. A BTree
-                // rewritten through v0 advances its watermark and still
-                // needs file-bound proof when used as a staged input again.
+            if prove_btree_coverage || (has_srid_fri && all_zonemap) {
+                // Merged zones can retain earlier boundaries. A merged BTree
+                // needs its own build proof if a later compaction retires its
+                // sources, even when both inputs use the same snapshot.
                 record_built_coverage(self, &merged_segment).await?;
             } else {
                 record_written_coverage(self, &merged_segment).await?;

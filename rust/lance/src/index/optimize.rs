@@ -3858,13 +3858,15 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::zonemap_after_compact(IndexType::ZoneMap, false, true)]
-    #[case::btree_after_compact(IndexType::BTree, false, true)]
-    #[case::btree_after_restore_and_compact(IndexType::BTree, true, true)]
-    #[case::btree_without_receipt_after_restore(IndexType::BTree, true, false)]
+    #[case::zonemap_after_compact(IndexType::ZoneMap, true, false, true)]
+    #[case::btree_after_compact(IndexType::BTree, true, false, true)]
+    #[case::btree_same_snapshot(IndexType::BTree, false, false, true)]
+    #[case::btree_after_restore_and_compact(IndexType::BTree, true, true, true)]
+    #[case::btree_without_receipt_after_restore(IndexType::BTree, true, true, false)]
     #[tokio::test]
     async fn test_srid_fri_raw_publication_checks_merge_build_snapshot(
         #[case] index_type: IndexType,
+        #[case] rewrite: bool,
         #[case] restore: bool,
         #[case] with_receipt: bool,
     ) {
@@ -3880,7 +3882,11 @@ mod tests {
         .await
         .unwrap();
         let first = staged_value_index(&mut base, index_type, vec![0]).await;
-        let mut current = rewrite_values(base.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await;
+        let mut current = if rewrite {
+            rewrite_values(base.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
+        } else {
+            base.clone()
+        };
         let second = staged_value_index(&mut current, index_type, vec![1]).await;
         let merged = current
             .merge_existing_index_segments(vec![first, second])
@@ -3970,19 +3976,23 @@ mod tests {
         let nulls: Vec<_> = (0..100).filter(|&id| value_is_null(id)).collect();
         assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
         if index_type == IndexType::BTree {
-            assert_srid_index_ids(&published, index_type, "value = 53", &[]).await;
-            assert_srid_index_ids(&published, index_type, "value = 555", &[53]).await;
+            let (original, updated): (&[i32], &[i32]) =
+                if rewrite { (&[], &[53]) } else { (&[53], &[]) };
+            assert_srid_index_ids(&published, index_type, "value = 53", original).await;
+            assert_srid_index_ids(&published, index_type, "value = 555", updated).await;
         }
     }
 
     #[rstest::rstest]
-    #[case::attached_restore(false, false)]
-    #[case::attached_restore_with_receipt(false, true)]
-    #[case::detached_rewrite(true, false)]
+    #[case::attached_restore(false, false, false)]
+    #[case::attached_restore_with_receipt(false, true, false)]
+    #[case::detached_rewrite(true, false, false)]
+    #[case::detached_rewrite_via_intermediate_merge(true, false, true)]
     #[tokio::test]
     async fn test_srid_fri_mixed_btree_merge_checks_live_source_origin(
         #[case] detached: bool,
         #[case] with_receipt: bool,
+        #[case] intermediate_merge: bool,
     ) {
         let dir = TempStrDir::default();
         let mut restored = write_srid_dataset(dir.as_str(), 200).await;
@@ -4041,6 +4051,16 @@ mod tests {
         assert_eq!(compacted.len(), 1);
         assert!(stale_sources.is_subset(live));
         assert!(live.is_disjoint(fresh.fragment_bitmap.as_ref().unwrap()));
+        let stale = if intermediate_merge {
+            let merged = restored
+                .merge_existing_index_segments(vec![stale])
+                .await
+                .unwrap();
+            assert_eq!(merged.fragment_bitmap.as_ref(), Some(&RoaringBitmap::new()));
+            merged
+        } else {
+            stale
+        };
         let merged = restored
             .merge_existing_index_segments(vec![stale, fresh])
             .await
