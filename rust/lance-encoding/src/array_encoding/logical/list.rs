@@ -716,26 +716,30 @@ impl V20PageController for DeferredListPageState {
                         let rel_required_end =
                             offsets.offsets[(required_parent_end - offsets.start_row) as usize]
                                 - w.item_base;
-                        let is_nested_list =
-                            matches!(self.items_type, DataType::List(_) | DataType::LargeList(_));
                         let req_items = rel_required_end.saturating_sub(rel_start);
-                        let load_items = if !is_nested_list
-                            && child_admission.config().pool_budget == u64::MAX
-                        {
-                            let window_end_item = offsets.offsets
-                                [(w.parent_end - offsets.start_row) as usize]
-                                - w.item_base;
-                            let rem_items = window_end_item.saturating_sub(rel_start);
-                            req_items.max(rem_items.min(256))
-                        } else {
-                            req_items
-                        };
-                        // For nested lists, pass ONLY the mandatory item span (`req_items`),
-                        // never optional lookahead rows, so nested lists never reject
-                        // individually affordable rows due to lookahead metadata totals.
-                        child_admission
-                            .ensure_offsets_loaded_for_range(rel_start, load_items)
-                            .await?;
+                        if child_admission.loaded_metadata_rows_from(rel_start) < req_items {
+                            let is_nested_list = matches!(
+                                self.items_type,
+                                DataType::List(_) | DataType::LargeList(_)
+                            );
+                            let load_items = if !is_nested_list
+                                && child_admission.config().pool_budget == u64::MAX
+                            {
+                                let window_end_item = offsets.offsets
+                                    [(w.parent_end - offsets.start_row) as usize]
+                                    - w.item_base;
+                                let rem_items = window_end_item.saturating_sub(rel_start);
+                                req_items.max(rem_items.min(256))
+                            } else {
+                                req_items
+                            };
+                            // For nested lists, pass ONLY the mandatory item span (`req_items`),
+                            // never optional lookahead rows, so nested lists never reject
+                            // individually affordable rows due to lookahead metadata totals.
+                            child_admission
+                                .ensure_offsets_loaded_for_range(rel_start, load_items)
+                                .await?;
+                        }
                     }
                     return Ok(());
                 }

@@ -268,15 +268,15 @@ const MAX_CONCURRENT_V20_PAGE_LOADS: usize = 4;
 /// Bounded sliding-window concurrency for uncapped plain scans (`pool_budget == u64::MAX`)
 /// so multi-page remote scans overlap object-store RTTs while releasing each finished
 /// page's decompression cache immediately on completion.
-const MAX_CONCURRENT_V20_PLAIN_SCAN_PAGE_LOADS: usize = 8;
+const MAX_CONCURRENT_V20_PLAIN_SCAN_PAGE_LOADS: usize = 16;
 
 /// Bounded concurrency for Phase-1 child offset metadata reads across sparse pages.
-const MAX_CONCURRENT_V20_OFFSET_LOADS: usize = 16;
+const MAX_CONCURRENT_V20_OFFSET_LOADS: usize = 32;
 
 /// Bounded decoded output prefetch budget for plain scans with tiny `batch_size_bytes`
 /// (e.g. `4 KiB` on remote object storage) so sparse multi-page scans overlap S3 RTTs
 /// across multiple rows while still emitting exact `batch_size_bytes`-bounded output batches.
-const PLAIN_SCAN_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
+const PLAIN_SCAN_PREFETCH_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Cached decompressed LZ4 page buffer retained for multi-batch reuse when memory permits.
 ///
@@ -1141,13 +1141,17 @@ impl V20AdmissionController {
             return Ok(max_rows);
         }
 
-        // Phase 1: load offsets/metadata only across all active column pages.
-        let mut offset_futs = Vec::with_capacity(active.len());
+        // Phase 1: load offsets/metadata only for active column pages not already loaded.
+        let mut offset_futs = Vec::new();
         for (start_row, _, controller) in &active {
             let skip = rows_drained - *start_row;
-            offset_futs.push(controller.ensure_offsets_loaded(skip, 1));
+            if controller.loaded_metadata_rows_from(skip) == 0 {
+                offset_futs.push(controller.ensure_offsets_loaded(skip, 1));
+            }
         }
-        futures::future::try_join_all(offset_futs).await?;
+        if !offset_futs.is_empty() {
+            futures::future::try_join_all(offset_futs).await?;
+        }
 
         // Phase 2: compute contiguous available rows within currently loaded front pages
         // (stopping at the earliest page boundary or partially-consumed chunk boundary).
@@ -1227,7 +1231,7 @@ impl V20AdmissionController {
                 .iter()
                 .any(|(start_row, _, c)| c.has_loaded_chunk_at(rows_drained - *start_row))
         {
-            let mut max_prefetch = max_rows.max(32);
+            let mut max_prefetch = max_rows.max(256);
             for (start_row, end_row, controller) in &active {
                 let skip = rows_drained - *start_row;
                 let page_rem = *end_row - rows_drained;
@@ -1254,12 +1258,16 @@ impl V20AdmissionController {
             }
         }
 
-        let mut load_futs = Vec::with_capacity(active.len());
+        let mut load_futs = Vec::new();
         for (start_row, _, controller) in &active {
             let skip = rows_drained - *start_row;
-            load_futs.push(controller.load_payload_prefix(skip, load_rows));
+            if !controller.has_loaded_chunk_at(skip) {
+                load_futs.push(controller.load_payload_prefix(skip, load_rows));
+            }
         }
-        futures::future::try_join_all(load_futs).await?;
+        if !load_futs.is_empty() {
+            futures::future::try_join_all(load_futs).await?;
+        }
 
         Ok(safe_rows)
     }
