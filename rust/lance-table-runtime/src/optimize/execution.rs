@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::ops::AddAssign;
 use std::sync::Arc;
 
-use super::binary_copy;
+use super::binary_copy::{self, BinaryCopyInput, BinaryCopyInputs};
 use super::budget::{
     ActiveBatchReservation, ConstrainedCompactionPolicy, acquire_compaction_permit,
     estimate_metadata_batch_size,
@@ -43,9 +43,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Field as LanceField;
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, Result};
-use lance_file::reader::FileReader as LFReader;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::feature_flags::managed_blobs_enabled;
 use lance_table::format::{Fragment, RowDatasetVersionSequence};
@@ -95,6 +93,18 @@ pub async fn can_use_binary_copy(
     options: &CompactionOptions,
     fragments: &[Fragment],
 ) -> bool {
+    prepare_binary_copy(dataset, options, fragments, 0)
+        .await
+        .is_some()
+}
+
+async fn prepare_binary_copy<'a>(
+    dataset: &Table,
+    options: &CompactionOptions,
+    fragments: &'a [Fragment],
+    budget: usize,
+) -> Option<BinaryCopyInputs<'a>> {
+    let mut inputs = BinaryCopyInputs::new(fragments, budget);
     let version = options.write_version(dataset);
     let check = async {
         if version == ConcreteFileVersion::V1
@@ -102,12 +112,15 @@ pub async fn can_use_binary_copy(
         {
             return Ok(false);
         }
-        can_use_binary_copy_current(dataset, options, fragments).await
+        can_use_binary_copy_current(dataset, options, &mut inputs).await
     };
-    check.await.unwrap_or_else(|err| {
-        log::warn!("Binary copy disabled due to error: {}", err);
-        false
-    })
+    check
+        .await
+        .unwrap_or_else(|err| {
+            log::warn!("Binary copy disabled due to error: {}", err);
+            false
+        })
+        .then_some(inputs)
 }
 
 fn first_binary_copy_version_mismatch(
@@ -128,8 +141,9 @@ fn first_binary_copy_version_mismatch(
 async fn can_use_binary_copy_current(
     dataset: &Table,
     options: &CompactionOptions,
-    fragments: &[Fragment],
+    inputs: &mut BinaryCopyInputs<'_>,
 ) -> Result<bool> {
+    let fragments = inputs.fragments;
     if matches!(options.compaction_mode(), CompactionMode::Reencode) {
         log::debug!("Binary copy disabled: compaction mode is Reencode");
         return Ok(false);
@@ -197,17 +211,8 @@ async fn can_use_binary_copy_current(
                 return Ok(false);
             }
 
-            // check file global buffer
-            let (object_store, full_path) =
-                dataset.view().resolve_data_file_location(data_file).await?;
-            let scan_scheduler = ScanScheduler::new(
-                object_store.clone(),
-                SchedulerConfig::max_bandwidth(&object_store),
-            );
-            let file_scheduler = scan_scheduler
-                .open_file_with_priority(&full_path, 0, &data_file.file_size_bytes)
-                .await?;
-            let file_meta = LFReader::read_all_metadata(&file_scheduler).await?;
+            let input = BinaryCopyInput::open(dataset, data_file).await?;
+            let file_meta = &input.metadata;
             if file_meta.column_infos.len() != expected_column_count {
                 log::debug!(
                     "Binary copy disabled: data file '{}' in fragment {} has {} physical columns, expected {} for the current schema",
@@ -227,8 +232,8 @@ async fn can_use_binary_copy_current(
             // dropped.
             if file_meta.file_buffers.len() > 1
                 && let Err(e) = binary_copy::seed_carry::extract_source_seeds(
-                    &file_meta,
-                    &file_scheduler,
+                    file_meta,
+                    &input.scheduler,
                     data_file,
                 )
                 .await
@@ -239,6 +244,7 @@ async fn can_use_binary_copy_current(
                 );
                 return Ok(false);
             }
+            inputs.retain(data_file, input);
         }
     }
 
@@ -691,9 +697,17 @@ pub(crate) async fn rewrite_files_with_policy(
         fragments.len()
     );
     let mode = options.compaction_mode();
-    let can_binary_copy =
-        target_base.is_none() && can_use_binary_copy(dataset, options, &fragments).await;
-    if !can_binary_copy && matches!(mode, CompactionMode::ForceBinaryCopy) {
+    let binary_inputs = if target_base.is_none() {
+        let budget = if constrained_policy.is_some() {
+            0
+        } else {
+            options.binary_copy_read_batch_bytes.unwrap_or(usize::MAX)
+        };
+        prepare_binary_copy(dataset, options, &fragments, budget).await
+    } else {
+        None
+    };
+    if binary_inputs.is_none() && matches!(mode, CompactionMode::ForceBinaryCopy) {
         if let Some((path, actual)) = first_binary_copy_version_mismatch(&fragments, write_version)?
         {
             return Err(Error::not_supported_source(
@@ -713,7 +727,7 @@ pub(crate) async fn rewrite_files_with_policy(
     let mut v1_buffer_accounting = None;
 
     let mut sidecars = None;
-    if !can_binary_copy {
+    if binary_inputs.is_none() {
         let RewriteReader {
             batches,
             row_ids,
@@ -875,7 +889,7 @@ pub(crate) async fn rewrite_files_with_policy(
         params.enable_stable_row_ids = true;
     }
 
-    let lineage_plan = if can_binary_copy {
+    let lineage_plan = if let Some(inputs) = binary_inputs {
         let constrained_binary_copy_cap = constrained_policy.map(|policy| {
             options
                 .binary_copy_read_batch_bytes
@@ -887,7 +901,7 @@ pub(crate) async fn rewrite_files_with_policy(
         new_fragments = binary_copy::rewrite_files_binary_copy(
             write_version,
             dataset,
-            &fragments,
+            inputs,
             &params,
             binary_copy_read_batch_bytes,
             constrained_binary_copy_cap,
