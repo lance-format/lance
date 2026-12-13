@@ -1314,12 +1314,19 @@ async fn unverified_coverage(
     {
         return Ok(coverage);
     }
-    if segment.dataset_version >= dataset.manifest.version
-        && record
-            .as_ref()
-            .is_none_or(|(record, _)| record.snapshot_version <= dataset.manifest.version)
-    {
-        return Ok(RoaringBitmap::new());
+    if segment.dataset_version >= dataset.manifest.version {
+        let matches_snapshot = match &record {
+            None => true,
+            Some((record, _)) if record.snapshot_version == segment.dataset_version => true,
+            Some((record, _)) if merging => {
+                staged_v0::tagged_zoned_merge_will_refuse(dataset, segment, &coverage, record)
+                    .await?
+            }
+            Some(_) => false,
+        };
+        if matches_snapshot {
+            return Ok(RoaringBitmap::new());
+        }
     }
 
     let standalone_btree = !merging && segment_has_btree_details(segment);

@@ -16,6 +16,7 @@ use super::{
     fresh_fragments_in_history, has_overlay_newer_than, read_staged_coverage_record,
     same_physical_segment, validate_staged_coverage_record,
 };
+use crate::index::frag_reuse::{self, SegmentRemappingPlan};
 use crate::index::frag_reuse_remapping::{
     inverted_supports_batch_remapping, vector_supports_batch_remapping,
 };
@@ -73,6 +74,33 @@ pub(super) fn is_zoned_segment(segment: &IndexMetadata) -> bool {
 
 pub(super) fn uses_build_receipt(segment: &IndexMetadata) -> bool {
     segment_has_btree_details(segment) || is_zoned_segment(segment)
+}
+
+/// Whether a tagged ZoneMap/BloomFilter merge should defer an older receipt on
+/// retired fragments to the merge kernel's own translation refusal.
+pub(super) async fn tagged_zoned_merge_will_refuse(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    record: &StagedCoverageRecord,
+) -> Result<bool> {
+    if !is_zoned_segment(segment)
+        || record.snapshot_version > dataset.manifest.version
+        || record
+            .fragments
+            .iter()
+            .any(|id| dataset.fragment_bitmap().contains(*id))
+    {
+        return Ok(false);
+    }
+    let mut candidate = segment.clone();
+    candidate.fragment_bitmap = Some(coverage.clone());
+    Ok(matches!(
+        frag_reuse::plan_staged_segments(dataset, std::slice::from_ref(&candidate))
+            .await?
+            .and_then(|mut plans| plans.remove(&segment.uuid)),
+        Some(SegmentRemappingPlan::Translate { .. })
+    ))
 }
 
 pub(super) async fn stored_zone_fragments(

@@ -2154,3 +2154,234 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
         history.peak_snapshots
     );
 }
+
+#[rstest::rstest]
+#[case::row_addrs(false)]
+#[case::stable_row_ids(true)]
+#[tokio::test]
+async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
+    #[case] stable_row_ids: bool,
+) {
+    use arrow_array::cast::AsArray;
+    use lance_file::writer::FileWriterOptions;
+    use lance_io::utils::CachedFileSize;
+
+    use crate::dataset::WriteDestination;
+    use crate::dataset::transaction::DataOverlayGroup;
+    use crate::index::CreateIndexBuilder;
+
+    let build_fixture = || async {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("age", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..12)),
+                Arc::new(Int32Array::from_iter_values((0..12).map(|v| v * 10))),
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 6,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let staged = CreateIndexBuilder::new(
+            &mut dataset,
+            &["age"],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name("age_idx".to_string())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        assert_eq!(staged.dataset_version, 1);
+        assert_eq!(
+            staged.fragment_bitmap,
+            Some(RoaringBitmap::from_iter([0, 1]))
+        );
+
+        // Commit an overlay at V+1 changing fragment 0 offset 1 (`id = 1`) from `10` to `999`.
+        let read_version = dataset.version().version;
+        let overlay_schema = dataset.schema().project_by_ids(&[1], true);
+        let filename = "overlay_age_999.lance".to_string();
+        let path = dataset
+            .table_state
+            .base
+            .clone()
+            .join("data")
+            .join(filename.as_str());
+        let obj_writer = dataset
+            .table_state
+            .object_store
+            .create(&path)
+            .await
+            .unwrap();
+        let file_version = dataset.manifest.data_storage_format.lance_file_format();
+        let mut writer = lance_file::versions::create_writer(
+            file_version,
+            obj_writer,
+            overlay_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer
+            .write_column(0, Arc::new(Int32Array::from(vec![Some(999)])))
+            .await
+            .unwrap();
+        let summary = writer.finish().await.unwrap();
+        let mut data_file = DataFile::new_unstarted(filename, file_version);
+        data_file.fields = writer
+            .field_id_to_column_indices()
+            .iter()
+            .map(|(field_id, _)| *field_id as i32)
+            .collect::<Vec<_>>()
+            .into();
+        data_file.column_indices = writer
+            .field_id_to_column_indices()
+            .iter()
+            .map(|(_, column_index)| *column_index as i32)
+            .collect::<Vec<_>>()
+            .into();
+        data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
+        let overlay = DataOverlayFile {
+            data_file,
+            coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+            committed_version: 0,
+        };
+        let dataset = Dataset::commit(
+            WriteDestination::Dataset(Arc::new(dataset)),
+            Operation::DataOverlay {
+                groups: vec![DataOverlayGroup {
+                    fragment_id: 0,
+                    overlays: vec![overlay],
+                }],
+            },
+            Some(read_version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.manifest.version, 2);
+
+        // Reconstruct/restamp the staged BTree at the refreshed dataset version (V+1 = 2).
+        let mut restamped = staged;
+        restamped.dataset_version = dataset.manifest.version;
+        (dataset, restamped)
+    };
+
+    let (dataset, restamped) = build_fixture().await;
+
+    // Raw CreateIndex publication must compare the V receipt against V+1 and reject fragment 0.
+    let raw_err = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset.clone())),
+        Operation::CreateIndex {
+            new_indices: vec![restamped.clone()],
+            removed_indices: Vec::new(),
+        },
+        Some(dataset.version_id()),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&raw_err, Error::InvalidInput { source, .. } if source.to_string().contains("unverified coverage")),
+        "expected raw CreateIndex to reject stale restamped BTree coverage, got: {raw_err:?}"
+    );
+
+    let scan_ids = |ds: &Dataset, age: i32, use_index: bool| {
+        let ds = ds.clone();
+        async move {
+            let batches = ds
+                .scan()
+                .filter(&format!("age = {age}"))
+                .unwrap()
+                .project(&["id"])
+                .unwrap()
+                .use_scalar_index(use_index)
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch["id"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+
+    // Public staged publication withdraws fragment 0 and keeps verified fragment 1.
+    let mut published_ds = dataset;
+    published_ds
+        .commit_existing_index_segments("age_idx", "age", vec![restamped])
+        .await
+        .unwrap();
+    let published = published_ds
+        .load_index_by_name("age_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        published.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([1])),
+        "staged publication must withdraw overlaid fragment 0 and retain verified fragment 1"
+    );
+    for (age, expected) in [(999, vec![1]), (10, vec![]), (60, vec![6])] {
+        let indexed = scan_ids(&published_ds, age, true).await;
+        let flat = scan_ids(&published_ds, age, false).await;
+        assert_eq!(
+            indexed, flat,
+            "published indexed vs flat mismatch for {age}"
+        );
+        assert_eq!(indexed, expected, "unexpected rows for {age}");
+    }
+
+    // Merging the restamped BTree on a fresh V+1 snapshot must also withdraw fragment 0.
+    let (mut merged_ds, restamped) = build_fixture().await;
+    let merged = merged_ds
+        .merge_existing_index_segments(vec![restamped])
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([1])),
+        "merge must withdraw overlaid fragment 0 and retain verified fragment 1"
+    );
+    merged_ds
+        .commit_existing_index_segments("age_idx", "age", vec![merged])
+        .await
+        .unwrap();
+    for (age, expected) in [(999, vec![1]), (10, vec![]), (60, vec![6])] {
+        let indexed = scan_ids(&merged_ds, age, true).await;
+        let flat = scan_ids(&merged_ds, age, false).await;
+        assert_eq!(indexed, flat, "merged indexed vs flat mismatch for {age}");
+        assert_eq!(indexed, expected, "unexpected rows for {age}");
+    }
+}
