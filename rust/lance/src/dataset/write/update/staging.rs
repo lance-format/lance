@@ -13,21 +13,32 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::{RowDatasetVersionRun, RowDatasetVersionSequence};
-use lance_table::rowids::RowIdSequence;
 use lance_table::rowids::segment::{SegmentCursor, U64Segment};
+use lance_table::rowids::{RowIdSequence, write_row_ids};
 use roaring::{RoaringBitmap, RoaringTreemap};
 
 use crate::Dataset;
 use crate::dataset::rowids::{RowVersionKind, load_row_id_sequence, load_row_version_sequence};
 
 /// Minimum contiguous `Range` slice length emitted directly into a
-/// [`RowIdSequence`] without buffering into `pending`. Shorter runs stay in
-/// `pending` so scattered selections compact into a single bitmap/hole/array
-/// segment instead of one `Range` per row.
-const DIRECT_RANGE_MIN_LEN: usize = 64;
+/// [`RowIdSequence`] without buffering into `pending`.
+const DIRECT_RANGE_MIN_LEN: usize = 8 * 1024;
 
-/// Maximum buffered row IDs flushed at once through `U64Segment::from_slice`.
-const PENDING_ROW_ID_FLUSH_LEN: usize = 64 * 1024;
+/// Maximum buffered row IDs flushed at once through `flush_pending_row_ids`,
+/// matching Lance's default 8,192-row batch size so moderate-density chunks
+/// keep hole spans within `u16` offsets.
+const PENDING_ROW_ID_FLUSH_LEN: usize = 8 * 1024;
+
+/// Minimum contiguous run length that flushes `pending` on an order reversal
+/// so out-of-order multi-row ranges stay compact `Range` segments instead of
+/// turning `pending` into an unsorted `Array`.
+const OUT_OF_ORDER_FLUSH_MIN_RUN_LEN: usize = 8;
+
+/// Gap threshold (in missing row IDs) used to split a sorted `pending` flush
+/// into proximity pieces when comparing exact wire encodings. Splitting at
+/// gaps > 128 avoids forcing a compact gapped cluster and a distant contiguous
+/// run into one huge bitmap or hundreds of small `Range` segments.
+const PIECE_SPLIT_GAP: u64 = 128;
 
 /// A contiguous inclusive run of physical row offsets within one fragment,
 /// preserved in exact stream emission order.
@@ -304,6 +315,7 @@ impl<'a> IndexedRowIdSequence<'a> {
         run: FragmentOffsetRun,
         out: &mut RowIdSequence,
         pending: &mut Vec<u64>,
+        pending_is_sorted: &mut bool,
         seen_row_ids: &mut RoaringTreemap,
     ) -> Result<()> {
         let start = run.start as usize;
@@ -338,12 +350,27 @@ impl<'a> IndexedRowIdSequence<'a> {
                     )));
                 }
                 if take >= DIRECT_RANGE_MIN_LEN {
-                    flush_pending_row_ids(out, pending);
+                    flush_pending_row_ids(out, pending, pending_is_sorted);
                     out.extend(RowIdSequence::from(r_start..r_end));
                 } else {
+                    if let Some(&prev) = pending.last() {
+                        if !*pending_is_sorted {
+                            if take >= OUT_OF_ORDER_FLUSH_MIN_RUN_LEN {
+                                flush_pending_row_ids(out, pending, pending_is_sorted);
+                            }
+                        } else if r_start <= prev {
+                            if pending.len() >= OUT_OF_ORDER_FLUSH_MIN_RUN_LEN
+                                || take >= OUT_OF_ORDER_FLUSH_MIN_RUN_LEN
+                            {
+                                flush_pending_row_ids(out, pending, pending_is_sorted);
+                            } else {
+                                *pending_is_sorted = false;
+                            }
+                        }
+                    }
                     pending.extend(r_start..r_end);
                     if pending.len() >= PENDING_ROW_ID_FLUSH_LEN {
-                        flush_pending_row_ids(out, pending);
+                        flush_pending_row_ids(out, pending, pending_is_sorted);
                     }
                 }
             } else {
@@ -359,9 +386,19 @@ impl<'a> IndexedRowIdSequence<'a> {
                             "Duplicate live stable row ID {row_id} encountered while staging update (fragment {fragment_id})"
                         )));
                     }
+                    if let Some(&prev) = pending.last()
+                        && *pending_is_sorted
+                        && row_id <= prev
+                    {
+                        if pending.len() >= OUT_OF_ORDER_FLUSH_MIN_RUN_LEN {
+                            flush_pending_row_ids(out, pending, pending_is_sorted);
+                        } else {
+                            *pending_is_sorted = false;
+                        }
+                    }
                     pending.push(row_id);
                     if pending.len() >= PENDING_ROW_ID_FLUSH_LEN {
-                        flush_pending_row_ids(out, pending);
+                        flush_pending_row_ids(out, pending, pending_is_sorted);
                     }
                 }
             }
@@ -373,11 +410,102 @@ impl<'a> IndexedRowIdSequence<'a> {
     }
 }
 
-fn flush_pending_row_ids(out: &mut RowIdSequence, pending: &mut Vec<u64>) {
-    if !pending.is_empty() {
-        out.extend(RowIdSequence::from(pending.as_slice()));
-        pending.clear();
+/// Encode a sorted slice (with `*slice.last() < u64::MAX`) as whichever exact
+/// wire encoding is smaller: a single `U64Segment::from_slice` segment or one
+/// `U64Segment::Range` per maximal contiguous run.
+fn encode_sorted_piece(slice: &[u64]) -> RowIdSequence {
+    let single_seq = RowIdSequence::from(slice);
+    if matches!(
+        single_seq.segments(),
+        [U64Segment::Range(_)] | [U64Segment::Array(_)]
+    ) {
+        return single_seq;
     }
+
+    let num_runs = slice.windows(2).filter(|w| w[1] != w[0] + 1).count() + 1;
+    // Quick lower-bound filter: a `Range` costs ~14-16 bytes on the wire,
+    // while a `SortedArray` / bitmap costs <= 8 bytes per row ID.
+    if num_runs * 12 < slice.len() * 8 {
+        let mut runs_seq = RowIdSequence::new();
+        let mut run_start = slice[0];
+        let mut prev = run_start;
+        for &id in &slice[1..] {
+            if id != prev + 1 {
+                runs_seq.extend(RowIdSequence::from(run_start..(prev + 1)));
+                run_start = id;
+            }
+            prev = id;
+        }
+        runs_seq.extend(RowIdSequence::from(run_start..(prev + 1)));
+        if write_row_ids(&runs_seq).len() < write_row_ids(&single_seq).len() {
+            return runs_seq;
+        }
+    }
+
+    single_seq
+}
+
+/// Flush buffered row IDs into `out` using whichever exact wire encoding is
+/// smallest among:
+/// 1. a single `U64Segment::from_slice` segment (`RangeWithHoles` /
+///    `RangeWithBitmap` / `SortedArray`),
+/// 2. one `U64Segment::Range` per maximal contiguous run, and
+/// 3. splitting at gaps > `PIECE_SPLIT_GAP` and encoding each piece with the
+///    smaller of (1) and (2).
+///
+/// This guarantees optimal inline wire size across uniform closely spaced runs
+/// (64-of-65), medium-stride runs (128-of-256), wide-gap runs (4,096-of-16,384),
+/// mixed gapped + distant contiguous runs, and sparse isolated rows (1-of-10,000).
+fn flush_pending_row_ids(
+    out: &mut RowIdSequence,
+    pending: &mut Vec<u64>,
+    pending_is_sorted: &mut bool,
+) {
+    if pending.is_empty() {
+        *pending_is_sorted = true;
+        return;
+    }
+
+    let single_seq = RowIdSequence::from(pending.as_slice());
+    let can_optimize_sorted = !matches!(
+        single_seq.segments(),
+        [U64Segment::Range(_)] | [U64Segment::Array(_)]
+    ) && pending.last().is_some_and(|&last| last < u64::MAX);
+
+    if !can_optimize_sorted {
+        out.extend(single_seq);
+        pending.clear();
+        *pending_is_sorted = true;
+        return;
+    }
+
+    let mut best = encode_sorted_piece(pending.as_slice());
+    let best_len = write_row_ids(&best).len();
+
+    // Candidate 3: split at gaps > PIECE_SPLIT_GAP when pieces average >= 8 rows.
+    let num_pieces = pending
+        .windows(2)
+        .filter(|w| w[1] - w[0] - 1 > PIECE_SPLIT_GAP)
+        .count()
+        + 1;
+    if num_pieces > 1 && num_pieces * 8 <= pending.len() {
+        let mut split_seq = RowIdSequence::new();
+        let mut start = 0usize;
+        for idx in 1..pending.len() {
+            if pending[idx] - pending[idx - 1] - 1 > PIECE_SPLIT_GAP {
+                split_seq.extend(encode_sorted_piece(&pending[start..idx]));
+                start = idx;
+            }
+        }
+        split_seq.extend(encode_sorted_piece(&pending[start..]));
+        if write_row_ids(&split_seq).len() < best_len {
+            best = split_seq;
+        }
+    }
+
+    out.extend(best);
+    pending.clear();
+    *pending_is_sorted = true;
 }
 
 /// Prefix-indexed view of one fragment's [`RowDatasetVersionSequence`]
@@ -503,6 +631,7 @@ pub(super) fn gather_carried_lineage(
 
     let mut row_ids = RowIdSequence::new();
     let mut pending_row_ids = Vec::new();
+    let mut pending_is_sorted = true;
     let mut seen_row_ids = RoaringTreemap::new();
     let mut created_at = include_created_at.then(RowDatasetVersionSequence::new);
     let mut created_at_offset = 0u64;
@@ -519,6 +648,7 @@ pub(super) fn gather_carried_lineage(
             run,
             &mut row_ids,
             &mut pending_row_ids,
+            &mut pending_is_sorted,
             &mut seen_row_ids,
         )?;
 
@@ -547,7 +677,7 @@ pub(super) fn gather_carried_lineage(
         }
     }
 
-    flush_pending_row_ids(&mut row_ids, &mut pending_row_ids);
+    flush_pending_row_ids(&mut row_ids, &mut pending_row_ids, &mut pending_is_sorted);
     Ok((row_ids, created_at))
 }
 

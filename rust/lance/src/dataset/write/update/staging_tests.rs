@@ -383,10 +383,11 @@ fn gather_carried_lineage_covers_all_segments_backward_seeks_and_truncated_metad
 }
 
 #[test]
-fn gather_carried_lineage_flushes_pending_across_64k_boundary() {
-    // Construct a RangeWithBitmap segment larger than PENDING_ROW_ID_FLUSH_LEN (65,536)
-    // so pending buffering flushes across the 64K boundary in both forward and backward seeks.
-    let total_rows = PENDING_ROW_ID_FLUSH_LEN + 257;
+fn gather_carried_lineage_flushes_pending_across_flush_and_64k_boundaries() {
+    // Construct a RangeWithBitmap segment larger than both PENDING_ROW_ID_FLUSH_LEN (8,192)
+    // and 64K (65,536) so pending buffering flushes repeatedly across forward and backward seeks.
+    let total_rows = 64 * 1024 + 257;
+    assert!(total_rows > PENDING_ROW_ID_FLUSH_LEN);
     let bitmap_ids: Vec<u64> = (0..(total_rows as u64)).map(|i| i * 2).collect();
     let seq = RowIdSequence::from(bitmap_ids.as_slice());
     assert!(
@@ -417,7 +418,7 @@ fn gather_carried_lineage_flushes_pending_across_64k_boundary() {
     );
 
     // Reverse the final 100 rows first, then take the remaining 65,693 rows in order
-    // (forcing a backward bitmap seek from tail to 0 plus a 64K pending flush).
+    // (forcing a backward bitmap seek from tail to 0 plus repeated pending flushes).
     let mut selected_offsets: Vec<u32> = ((total_rows - 100)..total_rows)
         .rev()
         .map(|o| o as u32)
@@ -1943,26 +1944,30 @@ fn gather_carried_lineage_rejects_duplicate_stable_row_ids_across_paths() {
     );
 
     // 3. Duplicate across direct Range (>= DIRECT_RANGE_MIN_LEN) runs and Range vs pending.
+    let direct_len = (DIRECT_RANGE_MIN_LEN + 100) as u64;
+    let overlap_start = direct_len - 50;
     let mut loaded_direct = HashMap::new();
     loaded_direct.insert(
         0,
         LoadedFragmentLineage {
-            row_ids: Arc::new(RowIdSequence::from(100..300)),
+            row_ids: Arc::new(RowIdSequence::from(100..(100 + direct_len + 100))),
             created_at: None,
         },
     );
     loaded_direct.insert(
         1,
         LoadedFragmentLineage {
-            row_ids: Arc::new(RowIdSequence::from(250..450)),
+            row_ids: Arc::new(RowIdSequence::from(
+                (100 + overlap_start)..(100 + overlap_start + direct_len + 100),
+            )),
             created_at: None,
         },
     );
-    // Direct range [100..280) followed by overlapping direct range [250..350).
+    // Direct range followed by overlapping direct range.
     let mut cap_direct_direct = CapturedRowAddrs::default();
-    let dd_addrs: Vec<u64> = (0..180)
+    let dd_addrs: Vec<u64> = (0..direct_len as u32)
         .map(|o| addr(0, o))
-        .chain((0..100).map(|o| addr(1, o)))
+        .chain((0..direct_len as u32).map(|o| addr(1, o)))
         .collect();
     cap_direct_direct.capture(&dd_addrs);
     let err_dd = gather_carried_lineage(&cap_direct_direct, &loaded_direct, false)
@@ -1973,11 +1978,11 @@ fn gather_carried_lineage_rejects_duplicate_stable_row_ids_across_paths() {
         "expected direct-range overlap error, got: {err_dd}"
     );
 
-    // Pending short range [250..255) followed by direct range [100..260).
+    // Pending short range (5 rows) followed by overlapping direct range (>= DIRECT_RANGE_MIN_LEN).
     let mut cap_pending_direct = CapturedRowAddrs::default();
     let pd_addrs: Vec<u64> = (0..5)
         .map(|o| addr(1, o))
-        .chain((0..160).map(|o| addr(0, o)))
+        .chain((0..direct_len as u32).map(|o| addr(0, o)))
         .collect();
     cap_pending_direct.capture(&pd_addrs);
     let err_pd = gather_carried_lineage(&cap_pending_direct, &loaded_direct, false)
@@ -1986,6 +1991,289 @@ fn gather_carried_lineage_rejects_duplicate_stable_row_ids_across_paths() {
     assert!(
         err_pd.contains("Duplicate live stable row ID"),
         "expected pending-then-direct overlap error, got: {err_pd}"
+    );
+}
+
+#[test]
+fn gather_carried_lineage_keeps_gapped_and_widely_separated_runs_under_inline_limit() {
+    let base: u64 = 1 << 21;
+
+    // 1. Closely spaced runs (Xuanwo's 64 of every 65 rows across 1,048,576 selected rows):
+    // small 1-ID gaps stay buffered in pending so holes compact to ~36 KiB (< 200 KiB limit).
+    let num_groups_64: u32 = 16_384; // 16,384 * 64 = 1,048,576 selected rows
+    let total_frag_64 = u64::from(num_groups_64) * 65;
+    let mut loaded_64 = HashMap::new();
+    loaded_64.insert(
+        0,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from(base..(base + total_frag_64))),
+            created_at: None,
+        },
+    );
+    let mut captured_64 = CapturedRowAddrs::default();
+    let mut batch = Vec::with_capacity(64);
+    for g in 0..num_groups_64 {
+        batch.clear();
+        let start = g * 65;
+        for off in start..(start + 64) {
+            batch.push(addr(0, off));
+        }
+        captured_64.capture(&batch);
+    }
+    assert_eq!(captured_64.row_count(), 1_048_576);
+    let (gathered_64, _) = gather_carried_lineage(&captured_64, &loaded_64, false).unwrap();
+    assert_eq!(gathered_64.len(), 1_048_576);
+    let bytes_64 = write_row_ids(&gathered_64).len();
+    assert!(
+        bytes_64 < 64 * 1024,
+        "expected compact hole encoding for 64-of-65 (< 64 KiB), got {bytes_64} bytes"
+    );
+    assert_eq!(gathered_64.iter().next(), Some(base));
+    assert_eq!(gathered_64.iter().nth(63), Some(base + 63));
+    assert_eq!(gathered_64.iter().nth(64), Some(base + 65));
+    assert_eq!(
+        gathered_64.iter().last(),
+        Some(base + u64::from(num_groups_64 - 1) * 65 + 63)
+    );
+
+    // 2. Widely separated runs (4,096 of every 16,384 rows across 1,048,576 selected rows):
+    // wide 12,288-ID gaps flush pending so each 4,096-row run stays a 14-byte Range (~3.5 KiB
+    // instead of ~330 KiB of bitmaps).
+    let num_groups_4k: u32 = 256; // 256 * 4,096 = 1,048,576 selected rows
+    let total_frag_4k = u64::from(num_groups_4k) * 16_384;
+    let mut loaded_4k = HashMap::new();
+    loaded_4k.insert(
+        0,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from(base..(base + total_frag_4k))),
+            created_at: None,
+        },
+    );
+    let mut captured_4k = CapturedRowAddrs::default();
+    for g in 0..num_groups_4k {
+        let start = g * 16_384;
+        let run_addrs: Vec<u64> = (start..(start + 4_096)).map(|o| addr(0, o)).collect();
+        captured_4k.capture(&run_addrs);
+    }
+    assert_eq!(captured_4k.row_count(), 1_048_576);
+    let (gathered_4k, _) = gather_carried_lineage(&captured_4k, &loaded_4k, false).unwrap();
+    assert_eq!(gathered_4k.len(), 1_048_576);
+    let bytes_4k = write_row_ids(&gathered_4k).len();
+    assert!(
+        bytes_4k < 8 * 1024,
+        "expected compact Range encoding for 4096-of-16384 (< 8 KiB), got {bytes_4k} bytes"
+    );
+    assert!(
+        gathered_4k
+            .segments()
+            .iter()
+            .all(|s| matches!(s, U64Segment::Range(_))),
+        "expected all Range segments for widely separated 4K runs"
+    );
+    assert_eq!(gathered_4k.iter().next(), Some(base));
+    assert_eq!(gathered_4k.iter().nth(4_095), Some(base + 4_095));
+    assert_eq!(gathered_4k.iter().nth(4_096), Some(base + 16_384));
+    assert_eq!(
+        gathered_4k.iter().last(),
+        Some(base + u64::from(num_groups_4k - 1) * 16_384 + 4_095)
+    );
+
+    // 3. Medium-stride runs (128 of every 256 rows across 1,048,576 selected rows):
+    // bitmap cost includes both selected and gap bits (~262 KiB > 200 KiB), so exact wire-size
+    // selection picks disjoint Range segments (~114 KiB < 200 KiB inline limit).
+    let num_groups_128: u32 = 8_192; // 8,192 * 128 = 1,048,576 selected rows
+    let total_frag_128 = u64::from(num_groups_128) * 256;
+    let mut loaded_128 = HashMap::new();
+    loaded_128.insert(
+        0,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from(base..(base + total_frag_128))),
+            created_at: None,
+        },
+    );
+    let mut captured_128 = CapturedRowAddrs::default();
+    let mut batch_128 = Vec::with_capacity(128);
+    for g in 0..num_groups_128 {
+        batch_128.clear();
+        let start = g * 256;
+        for off in start..(start + 128) {
+            batch_128.push(addr(0, off));
+        }
+        captured_128.capture(&batch_128);
+    }
+    assert_eq!(captured_128.row_count(), 1_048_576);
+    let (gathered_128, _) = gather_carried_lineage(&captured_128, &loaded_128, false).unwrap();
+    assert_eq!(gathered_128.len(), 1_048_576);
+    let bytes_128 = write_row_ids(&gathered_128).len();
+    assert!(
+        bytes_128 < 128 * 1024,
+        "expected compact Range encoding for 128-of-256 (< 128 KiB, below 200 KiB inline limit), got {bytes_128} bytes"
+    );
+    assert_eq!(gathered_128.iter().next(), Some(base));
+    assert_eq!(gathered_128.iter().nth(127), Some(base + 127));
+    assert_eq!(gathered_128.iter().nth(128), Some(base + 256));
+    assert_eq!(
+        gathered_128.iter().last(),
+        Some(base + u64::from(num_groups_128 - 1) * 256 + 127)
+    );
+
+    // 4. Mixed shifted-boundary pattern (initial 8,192 consecutive IDs followed by 127 groups
+    // spaced 65,536 apart, each having 4,096 consecutive IDs + 128 runs of 32-of-33 = 1,048,576
+    // selected rows): splitting at large gaps keeps each gapped half-batch compact (~36 KiB << 200 KiB).
+    let num_mixed_groups: u32 = 127;
+    let total_frag_mixed = 8_192 + u64::from(num_mixed_groups) * 65_536;
+    let mut loaded_mixed = HashMap::new();
+    loaded_mixed.insert(
+        0,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from(base..(base + total_frag_mixed))),
+            created_at: None,
+        },
+    );
+    let mut captured_mixed = CapturedRowAddrs::default();
+    let initial_8k: Vec<u64> = (0..8_192u32).map(|o| addr(0, o)).collect();
+    captured_mixed.capture(&initial_8k);
+    for i in 0..num_mixed_groups {
+        let a = 8_192 + i * 65_536;
+        let contig: Vec<u64> = (a..(a + 4_096)).map(|o| addr(0, o)).collect();
+        captured_mixed.capture(&contig);
+        let mut gapped = Vec::with_capacity(4_096);
+        for k in 0..128u32 {
+            let start = a + 4_097 + 33 * k;
+            for off in start..(start + 32) {
+                gapped.push(addr(0, off));
+            }
+        }
+        captured_mixed.capture(&gapped);
+    }
+    assert_eq!(captured_mixed.row_count(), 1_048_576);
+    let (gathered_mixed, _) =
+        gather_carried_lineage(&captured_mixed, &loaded_mixed, false).unwrap();
+    assert_eq!(gathered_mixed.len(), 1_048_576);
+    let bytes_mixed = write_row_ids(&gathered_mixed).len();
+    assert!(
+        bytes_mixed < 64 * 1024,
+        "expected gap-split compact encoding for mixed shifted-boundary pattern (< 64 KiB, well below 200 KiB), got {bytes_mixed} bytes"
+    );
+    assert_eq!(gathered_mixed.iter().next(), Some(base));
+    assert_eq!(gathered_mixed.iter().nth(12_287), Some(base + 12_287));
+    assert_eq!(
+        gathered_mixed.iter().nth(12_288),
+        Some(base + 8_192 + 4_097)
+    );
+    assert_eq!(
+        gathered_mixed.iter().last(),
+        Some(base + 8_192 + (u64::from(num_mixed_groups) - 1) * 65_536 + 4_097 + 33 * 127 + 31)
+    );
+
+    // 5. Sparse isolated rows (1 of every 10,000 rows, 1,000 rows): stays buffered in a single
+    // SortedArray instead of emitting 1,000 individual 14-byte Range segments.
+    let mut loaded_sparse = HashMap::new();
+    loaded_sparse.insert(
+        0,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from(base..(base + 10_000_000))),
+            created_at: None,
+        },
+    );
+    let mut captured_sparse = CapturedRowAddrs::default();
+    let sparse_addrs: Vec<u64> = (0..1_000u32).map(|k| addr(0, k * 10_000)).collect();
+    captured_sparse.capture(&sparse_addrs);
+    let (gathered_sparse, _) =
+        gather_carried_lineage(&captured_sparse, &loaded_sparse, false).unwrap();
+    assert_eq!(gathered_sparse.len(), 1_000);
+    assert!(
+        matches!(gathered_sparse.segments(), [U64Segment::SortedArray(_)]),
+        "expected single SortedArray for 1-of-10000 sparse selection, got {:?}",
+        gathered_sparse.segments()
+    );
+
+    // 4. Out-of-order 4,096-row runs across two fragments stay two compact Ranges (~28 B)
+    // instead of falling back to an unsorted Array (~32 KiB).
+    let mut loaded_ooo = HashMap::new();
+    loaded_ooo.insert(
+        0,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from(base..(base + 4_096))),
+            created_at: None,
+        },
+    );
+    loaded_ooo.insert(
+        1,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from((base + 1_000_000)..(base + 1_004_096))),
+            created_at: None,
+        },
+    );
+    let mut captured_ooo = CapturedRowAddrs::default();
+    let ooo_addrs: Vec<u64> = (0..4_096u32)
+        .map(|o| addr(1, o))
+        .chain((0..4_096u32).map(|o| addr(0, o)))
+        .collect();
+    captured_ooo.capture(&ooo_addrs);
+    let (gathered_ooo, _) = gather_carried_lineage(&captured_ooo, &loaded_ooo, false).unwrap();
+    assert_eq!(gathered_ooo.len(), 8_192);
+    assert!(
+        matches!(
+            gathered_ooo.segments(),
+            [U64Segment::Range(_), U64Segment::Range(_)]
+        ),
+        "expected two Range segments for out-of-order 4K runs, got {:?}",
+        gathered_ooo.segments()
+    );
+    assert!(write_row_ids(&gathered_ooo).len() < 64);
+
+    // 7. Out-of-order gapped fragments with singleton reversal boundaries (256 fragments,
+    // fragment f assigned IDs starting at 2^21 + (f ^ 1) * 8,192, selecting offset 0 then
+    // 2..4,097 = 1,048,576 rows): flushing sorted `pending` on reversal keeps each fragment
+    // a compact RangeWithHoles (~7 KiB total vs ~2.1 MB unsorted Array).
+    let mut loaded_ooo_gapped = HashMap::new();
+    let mut captured_ooo_gapped = CapturedRowAddrs::default();
+    for f in 0..256u32 {
+        let frag_base = base + u64::from(f ^ 1) * 8_192;
+        loaded_ooo_gapped.insert(
+            f,
+            LoadedFragmentLineage {
+                row_ids: Arc::new(RowIdSequence::from(frag_base..(frag_base + 4_097))),
+                created_at: None,
+            },
+        );
+        let mut addrs = Vec::with_capacity(4_096);
+        addrs.push(addr(f, 0));
+        addrs.extend((2..4_097u32).map(|o| addr(f, o)));
+        captured_ooo_gapped.capture(&addrs);
+    }
+    assert_eq!(captured_ooo_gapped.row_count(), 1_048_576);
+    let (gathered_ooo_gapped, _) =
+        gather_carried_lineage(&captured_ooo_gapped, &loaded_ooo_gapped, false).unwrap();
+    assert_eq!(gathered_ooo_gapped.len(), 1_048_576);
+    let bytes_ooo_gapped = write_row_ids(&gathered_ooo_gapped).len();
+    assert!(
+        bytes_ooo_gapped < 16 * 1024,
+        "expected compact sorted segments across singleton reversals (< 16 KiB), got {bytes_ooo_gapped} bytes"
+    );
+    assert_eq!(gathered_ooo_gapped.iter().next(), Some(base + 8_192));
+    assert_eq!(gathered_ooo_gapped.iter().nth(1), Some(base + 8_194));
+    assert_eq!(gathered_ooo_gapped.iter().nth(4_096), Some(base));
+
+    // 8. Genuinely unordered IDs (descending singletons, 1,000 rows) batch into a single Array.
+    let mut loaded_desc = HashMap::new();
+    loaded_desc.insert(
+        0,
+        LoadedFragmentLineage {
+            row_ids: Arc::new(RowIdSequence::from(base..(base + 1_000))),
+            created_at: None,
+        },
+    );
+    let mut captured_desc = CapturedRowAddrs::default();
+    let desc_addrs: Vec<u64> = (0..1_000u32).rev().map(|o| addr(0, o)).collect();
+    captured_desc.capture(&desc_addrs);
+    let (gathered_desc, _) = gather_carried_lineage(&captured_desc, &loaded_desc, false).unwrap();
+    assert_eq!(gathered_desc.len(), 1_000);
+    assert!(
+        matches!(gathered_desc.segments(), [U64Segment::Array(_)]),
+        "expected single Array segment for genuinely unordered IDs, got {:?}",
+        gathered_desc.segments()
     );
 }
 
