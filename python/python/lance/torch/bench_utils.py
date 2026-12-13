@@ -42,6 +42,17 @@ def sort_tensors(
     The sorted source tensor and the sorted other tensor.
 
     """
+    # Avoid sorting a full CPU batch when only a small prefix is needed.
+    # Merging two sets of k neighbors still uses the full sort below.
+    if (
+        type(k) is int
+        and 0 < k < source.size(1) // 2
+        and source.device.type == "cpu"
+        and source.dtype in (torch.float32, torch.float64)
+    ):
+        values, indices = torch.topk(source, k, dim=1, largest=False)
+        return values, torch.gather(other, 1, indices)
+
     sorted_values, indices = torch.sort(source, dim=1)
     indices = indices[:, :k]
     sorted_others = torch.gather(other, 1, indices)
@@ -77,6 +88,7 @@ def ground_truth(
     Returns
     -------
     A 2-D tensor of row IDs for the nearest non-null vectors per query.
+    The choice and order of row IDs at equal distances are unspecified.
     If no vectors are available, the result has shape [N, 0].
     """
     device = preferred_device(device=device)
