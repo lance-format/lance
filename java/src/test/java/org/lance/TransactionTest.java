@@ -42,6 +42,8 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.beans.Introspector;
 import java.nio.file.Path;
@@ -199,6 +201,51 @@ public class TransactionTest {
             assertTrue(operation.getInitialBases().isEmpty());
             assertTrue(operation.configUpsertValues().isEmpty());
           }
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testAppendIdempotency(boolean useUri, @TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("append_idempotency").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset = new TestUtils.SimpleTestDataset(allocator, path);
+      try (Dataset base = testDataset.createEmptyDataset();
+          Transaction first =
+              new Transaction.Builder()
+                  .readVersion(base.version())
+                  .operation(
+                      Append.builder().fragments(List.of(testDataset.createNewFragment(2))).build())
+                  .transactionProperties(Map.of("job_id", "a"))
+                  .build();
+          Transaction second =
+              new Transaction.Builder()
+                  .readVersion(base.version())
+                  .operation(
+                      Append.builder().fragments(List.of(testDataset.createNewFragment(3))).build())
+                  .transactionProperties(Map.of("job_id", "b"))
+                  .build()) {
+        CommitBuilder builder =
+            useUri ? new CommitBuilder(path, allocator) : new CommitBuilder(base);
+        builder.appendIdempotencyProperty("missing");
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> builder.execute(first));
+        assertTrue(error.getMessage().contains("missing"));
+
+        builder.appendIdempotencyProperty("job_id");
+        try (Dataset a = builder.execute(first);
+            Dataset b = builder.execute(second)) {
+          assertEquals(2, a.version());
+          assertEquals(3, b.version());
+        }
+        AppendAlreadyCommittedException replay =
+            assertThrows(AppendAlreadyCommittedException.class, () -> builder.execute(first));
+        assertEquals(2, replay.getCommittedVersion());
+        try (Dataset latest = Dataset.open(path, allocator)) {
+          assertEquals(3, latest.version());
+          assertEquals(5, latest.countRows());
         }
       }
     }

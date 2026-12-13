@@ -1445,6 +1445,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
     namespace_client_managed_versioning: jboolean,
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
+    append_idempotency_property_obj: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -1464,6 +1465,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
             namespace_client_managed_versioning != 0,
             commit_timeout_nanos,
             clustering_definitions_obj,
+            append_idempotency_property_obj,
         )
     )
 }
@@ -1485,7 +1487,9 @@ fn inner_commit_to_dataset<'local>(
     namespace_client_managed_versioning: bool,
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
+    append_idempotency_property_obj: JObject,
 ) -> Result<JObject<'local>> {
+    let append_idempotency_property = env.get_string_opt(&append_idempotency_property_obj)?;
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
     let clustering_definitions = import_clustering_definitions(env, &clustering_definitions_obj)?;
     let write_param = if write_params_obj.is_null() {
@@ -1614,6 +1618,7 @@ fn inner_commit_to_dataset<'local>(
             commit_handler,
             commit_timeout,
             clustering_definitions,
+            append_idempotency_property,
         )?
     };
     new_blocking_ds.into_java(env)
@@ -2475,6 +2480,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToUri<'local>(
     namespace_client_managed_versioning: jboolean,
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
+    append_idempotency_property_obj: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -2495,6 +2501,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToUri<'local>(
             namespace_client_managed_versioning != 0,
             commit_timeout_nanos,
             clustering_definitions_obj,
+            append_idempotency_property_obj,
         )
     )
 }
@@ -2517,7 +2524,9 @@ fn inner_commit_to_uri<'local>(
     namespace_client_managed_versioning: bool,
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
+    append_idempotency_property_obj: JObject,
 ) -> Result<JObject<'local>> {
+    let append_idempotency_property = env.get_string_opt(&append_idempotency_property_obj)?;
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
     let clustering_definitions = import_clustering_definitions(env, &clustering_definitions_obj)?;
     let uri_str: String = uri.extract(env)?;
@@ -2647,6 +2656,9 @@ fn inner_commit_to_uri<'local>(
         builder = builder.with_commit_handler(commit_handler);
     }
 
+    if let Some(property) = append_idempotency_property {
+        builder = builder.with_append_idempotency_property(property);
+    }
     let builder = commit_metadata.configure_builder(builder);
     let dataset = block_on(builder.execute(transaction))?;
     let blocking_ds = BlockingDataset { inner: dataset };

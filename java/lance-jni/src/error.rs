@@ -20,6 +20,7 @@ pub enum JavaExceptionClass {
     AlreadyInException,
     LanceNamespaceException,
     LanceTimeoutException,
+    AppendAlreadyCommittedException(i64),
     DatasetNotFoundException,
     DatasetAlreadyExistsException,
 }
@@ -35,6 +36,7 @@ impl JavaExceptionClass {
             // Included for display purposes.  This is not a real exception.
             Self::AlreadyInException => "AlreadyInException",
             Self::LanceNamespaceException => "org/lance/namespace/errors/LanceNamespaceException",
+            Self::AppendAlreadyCommittedException(_) => "org/lance/AppendAlreadyCommittedException",
             Self::LanceTimeoutException => "org/lance/LanceTimeoutException",
             Self::DatasetNotFoundException => "org/lance/DatasetNotFoundException",
             Self::DatasetAlreadyExistsException => "org/lance/DatasetAlreadyExistsException",
@@ -109,6 +111,20 @@ impl Error {
     pub fn throw(&self, env: &mut JNIEnv) {
         if self.java_class == JavaExceptionClass::AlreadyInException {
             // An exception is already in progress, so we don't need to throw another one.
+            return;
+        }
+
+        if let JavaExceptionClass::AppendAlreadyCommittedException(version) = self.java_class {
+            if let Err(error) = env
+                .new_object(
+                    self.java_class.as_str(),
+                    "(J)V",
+                    &[jni::objects::JValue::Long(version)],
+                )
+                .and_then(|exception| env.throw(jni::objects::JThrowable::from(exception)))
+            {
+                Self::from(error).throw(env);
+            }
             return;
         }
 
@@ -210,6 +226,17 @@ impl std::fmt::Display for Error {
 
 impl From<LanceError> for Error {
     fn from(err: LanceError) -> Self {
+        if let Some(version) = err.append_already_committed_version() {
+            return match i64::try_from(version) {
+                Ok(version) => Self::new(
+                    err.to_string(),
+                    JavaExceptionClass::AppendAlreadyCommittedException(version),
+                ),
+                Err(_) => Self::runtime_error(format!(
+                    "Committed version {version} exceeds the Java long range"
+                )),
+            };
+        }
         let backtrace_suffix = err
             .backtrace()
             .map(|bt| format!("\n\nRust backtrace:\n{}", bt))
