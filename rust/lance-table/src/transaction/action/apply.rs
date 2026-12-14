@@ -350,6 +350,9 @@ pub struct WorkingManifest {
     fragment_tokens: Arc<HashMap<u32, u64>>,
     field_tokens: Arc<HashMap<u32, i32>>,
     base_tokens: Arc<HashMap<u32, u32>>,
+    /// Legacy blob field ids already promoted to blob v2 by earlier steps
+    /// in this working manifest.
+    promoted_blob_fields: Arc<BTreeSet<i32>>,
 
     /// Ids of the fragments this operation added, whether minted from the
     /// counter or claimed out of a reservation.
@@ -423,6 +426,26 @@ struct UnvalidatedScope {
     dirty_fragments: Vec<u64>,
     changed_schema: bool,
     changed_config: bool,
+    pins_base_version: bool,
+}
+
+/// Results reported by [`WorkingManifest`] after applying and validating a [`UserStep`].
+#[derive(Debug, Clone, Default)]
+pub struct StepOutcome {
+    /// Whether the step changed the effective manifest schema (via schema
+    /// actions or first-time legacy blob promotion in this working manifest).
+    pub schema_changed: bool,
+    /// Whether the step promoted one or more legacy blob fields to blob v2 for
+    /// the first time in this working manifest.
+    pub promoted_legacy_blob: bool,
+    /// Whether the step relies on the read version's row-id watermark or
+    /// provisional row-id assignment and therefore cannot rebase onto a newer
+    /// version.
+    pub pins_base_version: bool,
+    /// Assembled `(Manifest, Vec<IndexMetadata>)` built during validation when
+    /// incremental checks could not run, so callers can reuse it instead of
+    /// calling [`WorkingManifest::build_manifest`] again.
+    pub built_manifest: Option<(Manifest, Vec<IndexMetadata>)>,
 }
 
 /// One fragment this operation added, in the order it was added.
@@ -508,6 +531,7 @@ impl WorkingManifest {
             fragment_tokens: Default::default(),
             field_tokens: Default::default(),
             base_tokens: Default::default(),
+            promoted_blob_fields: Default::default(),
             new_fragments: Default::default(),
             rearranged_fragments: Default::default(),
             reserved_fragment_ids: 0,
@@ -586,10 +610,17 @@ impl WorkingManifest {
     /// Clone this state, apply `step`, and validate all pending invariants
     /// before returning the new state. Leaves `self` unchanged on failure.
     pub fn apply_step_checked(&self, step: &UserStep) -> Result<Self> {
+        self.apply_step_checked_with_outcome(step)
+            .map(|(next, _)| next)
+    }
+
+    /// Clone this working manifest, apply `step`, validate pending invariants,
+    /// and return the updated state with [`StepOutcome`]. Leaves `self` unchanged on failure.
+    pub fn apply_step_checked_with_outcome(&self, step: &UserStep) -> Result<(Self, StepOutcome)> {
         let mut next = self.clone();
         next.apply_step(step)?;
-        next.validate_step_invariants()?;
-        Ok(next)
+        let outcome = next.validate_step_invariants()?;
+        Ok((next, outcome))
     }
 
     /// Build the manifest and index list that the steps applied so far produce
@@ -616,19 +647,47 @@ impl WorkingManifest {
     /// Steps touching only fragments, index segments, or id reservations are
     /// validated against the pending dirty fragments without assembling a full
     /// manifest. Unvalidated schema, config, fragment reuse history, MemWAL,
-    /// legacy unpromoted blob, or uncounted row-id changes fall back to
-    /// [`Self::build_manifest`], as does any state the incremental check
+    /// legacy unpromoted blob promotion, or uncounted row-id changes fall back
+    /// to [`Self::build_manifest`], as does any state the incremental check
     /// refuses so the returned error matches commit-time validation. Clears
     /// the pending validation scope only on success.
-    pub(crate) fn validate_step_invariants(&mut self) -> Result<()> {
+    pub(crate) fn validate_step_invariants(&mut self) -> Result<StepOutcome> {
         let dirty_fragments = self.unvalidated_dirty_fragments()?;
-        if self.needs_manifest_build_for_validation(&dirty_fragments)
-            || self.check_step_incrementally(dirty_fragments).is_err()
-        {
-            self.build_manifest()?;
-        }
+        let newly_promoted_blobs = self.newly_promoted_blobs(&dirty_fragments);
+        let needs_build =
+            self.needs_manifest_build_for_validation(newly_promoted_blobs.as_ref().ok());
+        let built_manifest =
+            if needs_build || self.check_step_incrementally(dirty_fragments).is_err() {
+                Some(self.build_manifest()?)
+            } else {
+                None
+            };
+        let promoted_legacy_blob = match newly_promoted_blobs {
+            Ok(promoted) if !promoted.is_empty() => {
+                Arc::make_mut(&mut self.promoted_blob_fields).extend(promoted);
+                true
+            }
+            _ => false,
+        };
+        let outcome = StepOutcome {
+            schema_changed: self.unvalidated.changed_schema || promoted_legacy_blob,
+            promoted_legacy_blob,
+            pins_base_version: self.unvalidated.pins_base_version,
+            built_manifest,
+        };
         self.unvalidated = UnvalidatedScope::default();
-        Ok(())
+        Ok(outcome)
+    }
+
+    fn newly_promoted_blobs(&self, dirty_fragments: &[Fragment]) -> Result<BTreeSet<i32>> {
+        if dirty_fragments.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut promoted = Transaction::legacy_blobs_written_as_v2(&self.schema, dirty_fragments)?;
+        for already_promoted in self.promoted_blob_fields.iter() {
+            promoted.remove(already_promoted);
+        }
+        Ok(promoted)
     }
 
     fn unvalidated_dirty_fragments(&self) -> ApplyResult<Vec<Fragment>> {
@@ -644,12 +703,11 @@ impl WorkingManifest {
         Ok(fragments)
     }
 
-    fn needs_manifest_build_for_validation(&self, dirty_fragments: &[Fragment]) -> bool {
-        let may_promote_a_blob = !dirty_fragments.is_empty()
-            && self
-                .schema
-                .fields_pre_order()
-                .any(|field| field.is_blob() && !field.is_blob_v2());
+    fn needs_manifest_build_for_validation(
+        &self,
+        newly_promoted_blobs: Option<&BTreeSet<i32>>,
+    ) -> bool {
+        let may_promote_a_blob = newly_promoted_blobs.is_none_or(|blobs| !blobs.is_empty());
         let rewrote_the_mem_wal_entry = self.mem_wal_segments_before.is_some()
             && self.touched_index_names.contains(MEM_WAL_INDEX_NAME);
         self.unvalidated.changed_schema
@@ -897,6 +955,21 @@ impl WorkingManifest {
 
     pub(super) fn uses_stable_row_ids(&self) -> bool {
         self.current_manifest.uses_stable_row_ids()
+    }
+
+    /// The base version this working manifest started from.
+    pub fn base_version(&self) -> u64 {
+        self.read_version
+    }
+
+    pub(super) fn row_id_pins_base(&self, max_row_id: u64) -> bool {
+        self.read_marks
+            .next_row_id
+            .is_some_and(|next_row_id| max_row_id >= next_row_id)
+    }
+
+    pub(super) fn note_pins_base_version(&mut self) {
+        self.unvalidated.pins_base_version = true;
     }
 
     /// The version the transaction read, which is the newest data an index
@@ -1256,6 +1329,7 @@ impl WorkingManifest {
         self.schema.metadata.clear();
         self.added_row_ids_without_counter = false;
         self.unvalidated.changed_schema = true;
+        Arc::make_mut(&mut self.promoted_blob_fields).clear();
         self.fragments.clear();
         self.added_fragment_order = Arc::new(burned);
         Arc::make_mut(&mut self.indices).clear();
@@ -4625,6 +4699,7 @@ mod tests {
 
         let validation = stepped
             .validate_step_invariants()
+            .map(|_| ())
             .map_err(|error| error.to_string());
         let snapshot = stepped
             .build_manifest()
@@ -4673,6 +4748,25 @@ mod tests {
         )]
     }
 
+    fn whole_fragment_v2_2(token: u32) -> Vec<Action> {
+        vec![
+            mint_fragment(token),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(token),
+                    DataFile {
+                        column_indices: Arc::from([0]),
+                        ..DataFile::new_unstarted("data/new_v22.lance", ConcreteFileVersion::V2_2)
+                    },
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
+        ]
+    }
+
     #[rstest]
     #[case::whole_fragment(frag_reuse::table(2, true), Vec::new(), whole_fragment(0), false)]
     #[case::removed_fragment(
@@ -4712,10 +4806,16 @@ mod tests {
         ),
         true
     )]
-    #[case::fragment_on_a_legacy_blob_schema(
+    #[case::v2_0_fragment_on_a_legacy_blob_schema(
         table_with_a_legacy_blob_field(),
         Vec::new(),
         whole_fragment(0),
+        false
+    )]
+    #[case::v2_2_fragment_on_a_legacy_blob_schema(
+        table_with_a_legacy_blob_field(),
+        Vec::new(),
+        whole_fragment_v2_2(0),
         true
     )]
     #[case::supplied_row_ids_without_a_counter(
@@ -4742,13 +4842,46 @@ mod tests {
         stepped.apply_step(&UserStep::new("step", step)).unwrap();
 
         let dirty = stepped.unvalidated_dirty_fragments().unwrap();
+        let promoted = stepped.newly_promoted_blobs(&dirty);
         assert_eq!(
-            stepped.needs_manifest_build_for_validation(&dirty),
+            stepped.needs_manifest_build_for_validation(promoted.as_ref().ok()),
             needs_build
         );
         if !needs_build {
             stepped.check_step_incrementally(dirty).unwrap();
         }
+    }
+
+    #[test]
+    fn test_legacy_blob_promotion_outcome_builds_once_and_skips_subsequent_steps() {
+        let config = default_build_config();
+        let base = Arc::new(table_with_a_legacy_blob_field());
+        let working = WorkingManifest::at_read_version(base, Vec::new(), &config).unwrap();
+
+        // A V2_0 file does not promote the legacy blob field or trigger a manifest build.
+        let (working, outcome_v20) = working
+            .apply_step_checked_with_outcome(&UserStep::new("v20", whole_fragment(0)))
+            .unwrap();
+        assert!(!outcome_v20.promoted_legacy_blob);
+        assert!(!outcome_v20.schema_changed);
+        assert!(outcome_v20.built_manifest.is_none());
+
+        // First V2_2 file promotes the legacy blob field once and returns the built manifest.
+        let (working, outcome_first_v22) = working
+            .apply_step_checked_with_outcome(&UserStep::new("v22_1", whole_fragment_v2_2(1)))
+            .unwrap();
+        assert!(outcome_first_v22.promoted_legacy_blob);
+        assert!(outcome_first_v22.schema_changed);
+        let (built_manifest, _) = outcome_first_v22.built_manifest.unwrap();
+        assert!(built_manifest.schema.fields[0].is_blob_v2());
+
+        // Second V2_2 file sees the field was already promoted and skips rebuilding.
+        let (_, outcome_second_v22) = working
+            .apply_step_checked_with_outcome(&UserStep::new("v22_2", whole_fragment_v2_2(2)))
+            .unwrap();
+        assert!(!outcome_second_v22.promoted_legacy_blob);
+        assert!(!outcome_second_v22.schema_changed);
+        assert!(outcome_second_v22.built_manifest.is_none());
     }
 
     #[test]
