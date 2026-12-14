@@ -13,8 +13,8 @@ use rstest::rstest;
 use super::invariants;
 use super::oracle;
 use super::scenarios::{
-    OVERLAY_VALUE, Placement, Scenario, Staged, as_action_set, fixture, stage_data_overlay,
-    stage_delete_row, stage_update_row,
+    OVERLAY_VALUE, Placement, Scenario, Staged, as_action_set, fixture, fixture_for,
+    stage_data_overlay, stage_delete_row, stage_update_row,
 };
 use super::{Isolation, Outcome};
 use crate::dataset::DeleteBuilder;
@@ -25,16 +25,22 @@ use crate::{Dataset, Error};
 ///
 /// Rows are `ours` — the transaction that has to rebase. Columns are `theirs`,
 /// the one that landed underneath it, keyed by [`Scenario::code`]. Cells are
-/// `L` lands, `R` retryable, `X` incompatible, and `!` excluded because what
-/// the code does today is wrong (see [`KNOWN_BUGS`]).
+/// `L` lands, `R` retryable, `X` incompatible, `!` excluded because what
+/// the code does today is wrong (see [`KNOWN_BUGS`]), and `-` not applicable,
+/// because one side cannot run on the table the other needs (see
+/// [`Scenario::applicable`]).
 ///
 /// The `action_*` rows and `v*` columns hold Transaction V2 action sets to
 /// legacy parity: each cell must be at least as permissive as the strictest
 /// cell among its legacy analogues' pairs (see [`Scenario::analogues`] and
 /// [`legacy_bar`]). A cell suffixed `*` is a known parity gap, stricter than
 /// that bar, and must have a reason in [`PARITY_GAPS`]; the suffix is checked,
-/// so closing a gap means dropping it. A pair involving an action set is
-/// settled by checking what the pending side read and writes against the
+/// so closing a gap means dropping it. The safety direction is the mirror
+/// image: a cell suffixed `+` lands where no pair of its legacy analogues does
+/// (see [`legacy_ceiling`]), and must have a reason in [`LOOSER_THAN_LEGACY`]
+/// saying why landing there is sound, or flagging it as a suspected bug. That
+/// suffix is checked the same way. A pair involving an action set is settled
+/// by checking what the pending side read and writes against the
 /// manifests either side of the commit, plus the committed side's facts.
 ///
 /// This grid is the expectation table, not a rendering of one: it is parsed at
@@ -46,35 +52,40 @@ use crate::{Dataset, Error};
 /// change; do not hand-edit a cell to make a failing test pass. When isolation
 /// levels become configurable this grows a grid per level.
 const MATRIX: &str = "\
-                             | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf va vc v+ vn vr vm vi vj vd vf vu vw
-append                       | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  L  L  L  L  L  L  L  L  L  L  L  L
-delete                       | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  R  R  L  R
-delete_whole_fragment        | L  R  R  R  R  R  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  R  R  R  R
-update_rewrite_rows          | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  L  R  R  R
-update_rewrite_columns       | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  R  R  R  R
-data_overlay                 | L  L  R  R  L  L  L  R  R  R  R  L  R  X  X  L  L  L  L  L  R* L  L  L  L  R  R  R
-data_replacement             | L  L  X  R  R  L  R  X  R  R  R  L  R  X  X  L  L  L  L  L  R  L  L  L  L  R  R  R
-project                      | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  R  L  R  R  R  L  R  L  L  L  L  L  L
-project_alter_nullability    | R  L  L  R  R  R  R  R  R  R  R  L  L  X  X  R  L  R  R  R  L  R  L  L  L  L  L  L
-merge                        | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R  R  R  R  R  R  R  L  R  R  R  R  R
-merge_alter_nullability      | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R  R  R  R  R  R  R  L  R  R  R  R  R
-create_index                 | L  L  L  L  L  L  L  L  L  L  L  R  R  X  X  L  L  L  L  L  L  L  R  R  L  L  L  L
-rewrite                      | L  R  R  R  R  R  R  L  L  R  R  R  R  X  X  L  L  L  L  R  R  L  R  R  R  R  R  R
-overwrite                    | L  L  L  L  L  L  L  L  L  L  L  L  L  R  L  L  L  L  L  L  L  L  L  L  L  L  L  L
-restore                      | L  L  L  L  L  L  L  L  L  L  L  L  L  L  L  X  L  R  R  L  L  L  L  L  L  L  L  L
-update_config                | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  X  L  R  R  L  L  L  L  L  L  L  L  L
-action_append                | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  L  L  L  L  L  L  L  L  L  L  L  L  L
-action_update_config         | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  R  L  R  R  L  L  L  L  L  L  L  L  L
-action_append_and_config     | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  R  L  R  R  L  L  L  L  L  L  L  L  L
-action_add_column            | L  L  R  R  L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  R  L  L  L  L  L  R  R  R
-action_replace_column        | L  L  R  R  R  R* R  R  R  R  R  L  R  R  R  L  L  L  L  L  R  L  L  L  L  R  R  R
-action_rename_column         | L  L  L  L  L  L  L  R  R  R  R  L  L  R  R  L  L  L  L  L  L  R  L  L  L  L  L  L
-action_create_index          | L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  L  L  L  L  L  L  L  R  R  L  L  L  L
-action_append_and_index      | L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  L  L  L  L  L  L  L  R  R  L  L  L  L
-action_delete                | L  R  R  R* L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  L  L  L  L  L  R  R  R* R
-action_delete_whole_fragment | L  R  R  R  R  L  R  L  L  L  L  L  R  R  R  L  L  L  L  R  R  L  L  L  R  R  R  R
-action_update                | L  L  R  R  R  R  R  L  L  L  L  L  R  R  R  L  L  L  L  R  R  L  L  L  L  R  R  R
-action_rewrite               | L  R  R  R  R  R  R  L  L  R  R  L  R  R  R  L  L  L  L  R  R  L  L  L  R  R  R  R
+                             | ap dl df ur uc ov dr pj pa mg ma ct ci rw ow rs cf wa wu va vc v+ vn vr vm vi vj vd vf vu vw vl vt
+append                       | L  L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  L  L  X  L  L  L  L+ L  L  L  L  L  L  L  L  L  L+
+delete                       | L  R  R  L  R  L  R  L  L  R  R  R  L  R  X  X  L  L  X  L  L  L  R  R  L  L  L  R  R  L  R  L  L+
+delete_whole_fragment        | L  R  R  R  R  R  R  L  L  R  R  R  L  R  X  X  L  L  X  L  L  L  R  R  L  L  L  R  R  R  R  L  L+
+update_rewrite_rows          | L  L  R  R  R  R  R  L  R  R  R  R  L  R  X  X  L  L  L  L  L  L  R  R  L  L  L  L  R  R  R  L  L
+update_rewrite_columns       | L  R  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  L  L  L  L  L  R  R  L+ L  L  R  R  R  R  L  L
+data_overlay                 | L  L  R  R  L  L  L  R  R  R  R  R  L  R  X  X  L  L  X  L  L  L  L+ R* L+ L  L  L  R  R  R  L  L+
+data_replacement             | L  L  X  R  R  L  R  X  R  R  R  R  L  R  X  X  L  L  X  L  L  L  L+ R  L+ L  L  L  R  R  R  L  L+
+project                      | L  L  L  L  L  L  L  R  R  R  R  R  L  L  X  X  R  L  X  L  R  R  R  L  R  L  L  L  L  L  L  L  L+
+project_alter_nullability    | R  L  L  R  R  R  R  R  R  R  R  R  L  L  X  X  R  L  X  L+ R  R  R  L+ R  L  L  L  L  L+ L  L  L+
+merge                        | R  R  R  R  R  R  R  X  X  R  R  R  L  R  X  X  R  R  X  R  R  R  R  R  R  L  R  R  R  R  R  L+ L+
+merge_alter_nullability      | R  R  R  R  R  R  R  X  X  R  R  R  L  R  X  X  R  R  X  R  R  R  R  R  R  L  R  R  R  R  R  L+ L+
+cast                         | R  R  R  R  R  R  R  X  X  R  R  R  L  R  X  X  R  R  X  R  R  R  R  R  R  L  R  R  R  R  R  !  !
+create_index                 | L  L  L  L  L  L  L  L  L  L  L  L  R  R  X  X  L  L  X  L  L  L  L  L  L  R  R  L  L  L  L+ L  L+
+rewrite                      | L  R  R  R  R  R  R  L  L  R  R  R  R  R  X  X  L  R  L  L  L  L  R  R  L  R  R  R  R  R  R  R  L
+overwrite                    | L  L  L  L  L  L  L  L  L  L  L  L  L  L  R  L  L  L  X  L  L  L  L  L  L  L  L  L  L  L  L  R* R
+restore                      | L  L  L  L  L  L  L  L  L  L  L  L  L  L  L  L  X  -  -  L  R  R  L  L  L  L  L  L  L  L  L  -  -
+update_config                | L  L  L  L  L  L  L  R  R  R  R  R  L  L  X  X  X  L  L  L  R  R  L+ L  L+ L  L  L  L  L  L  L  L
+mem_wal_attach               | L  L  L  L  L  L  L  L  L  R  R  R  L  R  X  X  L  R  -  L  L  L  L+ L  L  L  L  L  L  L  L+ R  -
+mem_wal_advance              | X  X  X  L  L  X  X  X  X  X  X  X  L  L  X  -  L  -  L  R  R* R  R  R  R  R* R  R  R  R* R* -  R*
+action_append                | L  L  L  L  L  L  L  L  L+ L+ L+ R  L  L  R  R  L  L  R  L  L  L  L+ L  L  L  L  L  L  L  L  L  L+
+action_update_config         | L  L  L  L  L  L  L  L+ L+ L+ L+ L+ L  L  R  R  R  L  R* L  R  R  L+ L  L+ L  L  L  L  L  L  L  L
+action_append_and_config     | L  L  L  L  L  L  L  L  L+ L+ L+ R  L  L  R  R  R  L  R  L  R  R  L+ L  L  L  L  L  L  L  L  L  L
+action_add_column            | L+ L+ R  R  L+ L+ L+ L+ L+ L+ L+ L+ L  R  R  R  L+ L+ R  L+ L+ L+ R  L+ L+ L  L  L+ R  R  R  L+ L+
+action_replace_column        | L  L  R  R  R  R* R  R  R  R  R  R  L  R  R  R  L  L  R  L  L  L  L+ R  L+ L  L  L  R  R  R  L  L+
+action_rename_column         | L  L  L  L  L  L  L  R  R  R  R  R  L  L  R  R  L+ L  R  L  L+ L  L+ L  R  L  L  L  L  L  L  L  L+
+action_create_index          | L  L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  L  L  R  L  L  L  L  L  L  R  R  L  L  L  L+ L  L+
+action_append_and_index      | L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  R  L  L  R  L  L  L  L  L  L  R  R  L  L  L  L  L  L+
+action_delete                | L  R  R  R* L+ L  L+ L  L  L+ L+ L+ L  R  R  R  L  L  R  L  L  L  L+ L+ L  L  L  R  R  R* R  L  L+
+action_delete_whole_fragment | L  R  R  R  R  L+ R  L  L  L+ L+ R  L  R  R  R  L  L  R  L  L  L  R  R  L  L  L  R  R  R  R  L  L+
+action_update                | L  L  R  R  R  R  R  L  L+ L+ L+ R  L  R  R  R  L  L  R* L  L  L  R  R  L  L  L  L  R  R  R  L  L
+action_rewrite               | L  R  R  R  R  R  R  L  L  R  R  R  L+ R  R  R  L  L+ R* L  L  L  R  R  L  L+ L  R  R  R  R  L+ L
+action_mem_wal_attach        | L  L  L  L  L  L  L  L  L  L+ L+ L+ L  L+ R  R  L  R  -  L  L  L  L+ L  L  L  L  L  L  L  L+ R  -
+action_mem_wal_advance       | L+ L+ L+ L  L  L+ L+ L+ L+ L+ L+ !  L  L  R  -  L  -  R* L+ L  L  L+ L+ L+ L  L  L+ L+ L  L  -  R*
 ";
 
 /// The level [`MATRIX`] was observed under.
@@ -86,13 +97,34 @@ struct Expected {
     outcome: Outcome,
     /// Marked `*`: stricter than [`legacy_bar`] allows, as a known gap.
     parity_gap: bool,
+    /// Marked `+`: more permissive than [`legacy_ceiling`], with a reason in
+    /// [`LOOSER_THAN_LEGACY`].
+    looser: bool,
 }
 
-/// Parsed form of [`MATRIX`]. `None` marks a cell excluded as a known bug.
-static MATRIX_CELLS: LazyLock<HashMap<(Scenario, Scenario), Option<Expected>>> =
-    LazyLock::new(parse_matrix);
+/// One cell of [`MATRIX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cell {
+    Expected(Expected),
+    /// `!`: excluded as a known bug.
+    KnownBug,
+    /// `-`: the pair cannot run.
+    NotApplicable,
+}
 
-fn parse_matrix() -> HashMap<(Scenario, Scenario), Option<Expected>> {
+impl Cell {
+    fn expected(self) -> Option<Expected> {
+        match self {
+            Self::Expected(expected) => Some(expected),
+            Self::KnownBug | Self::NotApplicable => None,
+        }
+    }
+}
+
+/// Parsed form of [`MATRIX`].
+static MATRIX_CELLS: LazyLock<HashMap<(Scenario, Scenario), Cell>> = LazyLock::new(parse_matrix);
+
+fn parse_matrix() -> HashMap<(Scenario, Scenario), Cell> {
     let scenario_by = |field: fn(Scenario) -> &'static str, value: &str| {
         Scenario::ALL
             .into_iter()
@@ -133,16 +165,23 @@ fn parse_matrix() -> HashMap<(Scenario, Scenario), Option<Expected>> {
             columns.len(),
         );
         for (theirs, symbol) in columns.iter().zip(symbols) {
-            let cell = (symbol != "!").then(|| match symbol.strip_suffix('*') {
-                Some(outcome) => Expected {
-                    outcome: Outcome::from_symbol(outcome),
-                    parity_gap: true,
-                },
-                None => Expected {
-                    outcome: Outcome::from_symbol(symbol),
-                    parity_gap: false,
-                },
-            });
+            let cell = match symbol {
+                "!" => Cell::KnownBug,
+                "-" => Cell::NotApplicable,
+                _ => {
+                    let (outcome, parity_gap, looser) =
+                        match (symbol.strip_suffix('*'), symbol.strip_suffix('+')) {
+                            (Some(outcome), _) => (outcome, true, false),
+                            (_, Some(outcome)) => (outcome, false, true),
+                            _ => (symbol, false, false),
+                        };
+                    Cell::Expected(Expected {
+                        outcome: Outcome::from_symbol(outcome),
+                        parity_gap,
+                        looser,
+                    })
+                }
+            };
             assert!(
                 cells.insert((ours, *theirs), cell).is_none(),
                 "the matrix has two rows for {}",
@@ -187,7 +226,29 @@ fn render_matrix(cell: impl Fn(Scenario, Scenario) -> String) -> String {
 ///
 /// When a fix lands, remove the pair from here, un-`#[ignore]` its test, which
 /// stays as a regression test, and re-run `discover` to pick the cell back up.
-const KNOWN_BUGS: &[(Scenario, Scenario, &str)] = &[];
+const KNOWN_BUGS: &[(Scenario, Scenario, &str)] = &[
+    (
+        Scenario::Cast,
+        Scenario::ActionMemWalAttach,
+        CAST_UNDER_A_MEM_WAL,
+    ),
+    (
+        Scenario::Cast,
+        Scenario::ActionMemWalAdvance,
+        CAST_UNDER_A_MEM_WAL,
+    ),
+    (
+        Scenario::ActionMemWalAdvance,
+        Scenario::Cast,
+        CAST_UNDER_A_MEM_WAL,
+    ),
+];
+
+const CAST_UNDER_A_MEM_WAL: &str = "a cast retires the field id that rows still in the WAL were \
+     written against, and nothing on this base refuses it on a table with a MemWAL, whether the \
+     MemWAL was attached concurrently or advanced around the cast; flushing those rows would \
+     write to a field that no longer exists. Review of #10474, finding 2: \
+     https://github.com/lance-format/lance/pull/10474#pullrequestreview-6292666654";
 
 pub(super) fn known_bug(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
     KNOWN_BUGS
@@ -205,7 +266,25 @@ pub(super) fn known_bug(ours: Scenario, theirs: Scenario) -> Option<&'static str
 const PARITY_GAPS: &[(Scenario, &str)] = &[
     (Scenario::ActionReplaceColumn, REWRITE_DROPS_NEWER_OVERLAY),
     (Scenario::ActionDelete, READ_FORBIDS_ANY_RELOCATION),
+    (Scenario::Overwrite, OVERWRITE_CLAIMS_THE_MEM_WAL),
+    (Scenario::MemWalAdvance, LEGACY_MEM_WAL_PROGRESS_IS_OPAQUE),
+    (
+        Scenario::ActionMemWalAdvance,
+        MEM_WAL_PROGRESS_REWRITES_THE_WHOLE_ENTRY,
+    ),
 ];
+
+const OVERWRITE_CLAIMS_THE_MEM_WAL: &str = "an overwrite claims the MemWAL index, since unlike an \
+     ordinary index its compaction progress cannot be rebuilt, so it retries over an action \
+     attach; legacy Overwrite over the attach's CreateIndex lands";
+
+const LEGACY_MEM_WAL_PROGRESS_IS_OPAQUE: &str = "legacy UpdateMemWalState has an opaque \
+     footprint, since what it compacted is not described by any part, so it retries against \
+     every action set on either side; legacy against legacy lands where the arms allow";
+
+const MEM_WAL_PROGRESS_REWRITES_THE_WHOLE_ENTRY: &str = "UpdateCompactedSsTables rewrites the \
+     whole MemWAL index entry, so two advances conflict even when they record different \
+     shards; legacy lands two UpdateMemWalState commits of different shards";
 
 const REWRITE_DROPS_NEWER_OVERLAY: &str = "an action column replacement's AddDataFile tombstones \
      every overlay on the column, including one committed after it read, so it is kept from \
@@ -214,6 +293,303 @@ const REWRITE_DROPS_NEWER_OVERLAY: &str = "an action column replacement's AddDat
 const READ_FORBIDS_ANY_RELOCATION: &str = "an action delete asserts the predicate column it read, \
      and that assertion forbids rows moving out of the fragment at all, since the footprint does \
      not record which rows moved; legacy compares the moved rows with the deleted ones and lands";
+
+/// Why each `+` cell in [`MATRIX`] lands where every legacy analogue pair is
+/// stricter: each reason with the cells it explains.
+///
+/// Lists cells rather than scenarios, unlike [`PARITY_GAPS`]: a looser cell
+/// is a soundness claim about one pairing, and a scenario-wide reason would
+/// silently vouch for the next pairing that loosens. A reason starting with
+/// "suspected bug:" is a cell nobody has shown to be sound; it is recorded so
+/// the grid stays honest, not because the behaviour is intended.
+const LOOSER_THAN_LEGACY: &[(&str, &[(Scenario, Scenario)])] = &[
+    (
+        ACTION_DELETE_ONLY_ADDS_A_DELETION_FILE,
+        &[
+            (Scenario::ActionDelete, Scenario::UpdateRewriteColumns),
+            (Scenario::ActionDelete, Scenario::DataReplacement),
+            (Scenario::ActionDelete, Scenario::Merge),
+            (Scenario::ActionDelete, Scenario::MergeAlterNullability),
+            (Scenario::ActionDelete, Scenario::Cast),
+            (Scenario::ActionDelete, Scenario::ActionAddColumn),
+            (Scenario::ActionDelete, Scenario::ActionReplaceColumn),
+        ],
+    ),
+    (
+        WHOLE_FRAGMENT_DELETE_CHECKS_ITS_COLUMN,
+        &[
+            (Scenario::ActionDeleteWholeFragment, Scenario::DataOverlay),
+            (Scenario::ActionDeleteWholeFragment, Scenario::Merge),
+            (
+                Scenario::ActionDeleteWholeFragment,
+                Scenario::MergeAlterNullability,
+            ),
+        ],
+    ),
+    (
+        TIGHTENING_IS_CHECKED,
+        &[
+            (Scenario::ProjectAlterNullability, Scenario::ActionAppend),
+            (
+                Scenario::ProjectAlterNullability,
+                Scenario::ActionReplaceColumn,
+            ),
+            (Scenario::ProjectAlterNullability, Scenario::ActionUpdate),
+            (Scenario::ActionAppend, Scenario::ProjectAlterNullability),
+            (
+                Scenario::ActionAppendAndConfig,
+                Scenario::ProjectAlterNullability,
+            ),
+            (Scenario::ActionUpdate, Scenario::ProjectAlterNullability),
+        ],
+    ),
+    (
+        APPEND_ADAPTS_TO_A_DROP,
+        &[
+            (Scenario::ActionAppend, Scenario::Merge),
+            (Scenario::ActionAppend, Scenario::MergeAlterNullability),
+            (Scenario::ActionAppendAndConfig, Scenario::Merge),
+            (
+                Scenario::ActionAppendAndConfig,
+                Scenario::MergeAlterNullability,
+            ),
+            (Scenario::ActionUpdate, Scenario::Merge),
+            (Scenario::ActionUpdate, Scenario::MergeAlterNullability),
+        ],
+    ),
+    (
+        NULLABLE_ADD_COMMUTES_WITH_APPEND,
+        &[
+            (Scenario::Append, Scenario::ActionAddColumn),
+            (Scenario::ActionAppend, Scenario::ActionAddColumn),
+            (Scenario::ActionAppendAndConfig, Scenario::ActionAddColumn),
+            (Scenario::ActionAddColumn, Scenario::Append),
+            (Scenario::ActionAddColumn, Scenario::ActionAppend),
+            (Scenario::ActionAddColumn, Scenario::ActionAppendAndConfig),
+        ],
+    ),
+    (
+        SCHEMA_METADATA_COMMUTES_WITH_FIELDS,
+        &[
+            (Scenario::UpdateConfig, Scenario::ActionAddColumn),
+            (Scenario::UpdateConfig, Scenario::ActionRenameColumn),
+            (Scenario::ActionUpdateConfig, Scenario::Project),
+            (
+                Scenario::ActionUpdateConfig,
+                Scenario::ProjectAlterNullability,
+            ),
+            (Scenario::ActionUpdateConfig, Scenario::Merge),
+            (
+                Scenario::ActionUpdateConfig,
+                Scenario::MergeAlterNullability,
+            ),
+            (Scenario::ActionUpdateConfig, Scenario::Cast),
+            (Scenario::ActionUpdateConfig, Scenario::ActionAddColumn),
+            (Scenario::ActionUpdateConfig, Scenario::ActionRenameColumn),
+            (Scenario::ActionAddColumn, Scenario::UpdateConfig),
+            (Scenario::ActionAddColumn, Scenario::ActionUpdateConfig),
+            (Scenario::ActionRenameColumn, Scenario::UpdateConfig),
+            (Scenario::ActionRenameColumn, Scenario::ActionUpdateConfig),
+        ],
+    ),
+    (
+        NEW_FIELD_WRITES_ONLY_ITS_OWN_FILE,
+        &[
+            (Scenario::ActionAddColumn, Scenario::Delete),
+            (Scenario::ActionAddColumn, Scenario::UpdateRewriteColumns),
+            (Scenario::ActionAddColumn, Scenario::DataOverlay),
+            (Scenario::ActionAddColumn, Scenario::DataReplacement),
+            (Scenario::ActionAddColumn, Scenario::Project),
+            (Scenario::ActionAddColumn, Scenario::ProjectAlterNullability),
+            (Scenario::ActionAddColumn, Scenario::Merge),
+            (Scenario::ActionAddColumn, Scenario::MergeAlterNullability),
+            (Scenario::ActionAddColumn, Scenario::Cast),
+            (Scenario::ActionAddColumn, Scenario::ActionReplaceColumn),
+            (Scenario::ActionAddColumn, Scenario::ActionRenameColumn),
+            (Scenario::ActionAddColumn, Scenario::ActionDelete),
+        ],
+    ),
+    (
+        FIELD_ID_SCOPED_WRITE_KEEPS_ITS_FIELD,
+        &[
+            (Scenario::UpdateRewriteColumns, Scenario::ActionRenameColumn),
+            (Scenario::DataOverlay, Scenario::ActionAddColumn),
+            (Scenario::DataOverlay, Scenario::ActionRenameColumn),
+            (Scenario::DataReplacement, Scenario::ActionAddColumn),
+            (Scenario::DataReplacement, Scenario::ActionRenameColumn),
+            (Scenario::ActionReplaceColumn, Scenario::ActionAddColumn),
+            (Scenario::ActionReplaceColumn, Scenario::ActionRenameColumn),
+            (Scenario::ActionRenameColumn, Scenario::ActionAddColumn),
+        ],
+    ),
+    (
+        COMPACTION_COMMUTES_WITH_AN_INDEX_BUILD,
+        &[
+            (Scenario::CreateIndex, Scenario::ActionRewrite),
+            (Scenario::MemWalAttach, Scenario::ActionRewrite),
+            (Scenario::ActionCreateIndex, Scenario::ActionRewrite),
+            (Scenario::ActionRewrite, Scenario::CreateIndex),
+            (Scenario::ActionRewrite, Scenario::MemWalAttach),
+            (Scenario::ActionRewrite, Scenario::ActionCreateIndex),
+            (Scenario::ActionRewrite, Scenario::ActionMemWalAttach),
+        ],
+    ),
+    (
+        MEM_WAL_INDEX_COVERS_NO_DATA,
+        &[
+            (Scenario::MemWalAttach, Scenario::ActionAddColumn),
+            (Scenario::ActionAddColumn, Scenario::MemWalAttach),
+            (Scenario::ActionAddColumn, Scenario::ActionMemWalAttach),
+            (Scenario::ActionMemWalAttach, Scenario::Rewrite),
+            (Scenario::ActionMemWalAttach, Scenario::ActionAddColumn),
+            (Scenario::ActionMemWalAttach, Scenario::ActionRewrite),
+        ],
+    ),
+    (
+        MEM_WAL_PROGRESS_CLAIMS_ONLY_ITS_INDEX,
+        &[
+            (Scenario::Append, Scenario::ActionMemWalAdvance),
+            (Scenario::Delete, Scenario::ActionMemWalAdvance),
+            (Scenario::DeleteWholeFragment, Scenario::ActionMemWalAdvance),
+            (Scenario::DataOverlay, Scenario::ActionMemWalAdvance),
+            (Scenario::DataReplacement, Scenario::ActionMemWalAdvance),
+            (Scenario::CreateIndex, Scenario::ActionMemWalAdvance),
+            (Scenario::ActionAppend, Scenario::ActionMemWalAdvance),
+            (Scenario::ActionAddColumn, Scenario::ActionMemWalAdvance),
+            (Scenario::ActionReplaceColumn, Scenario::ActionMemWalAdvance),
+            (Scenario::ActionCreateIndex, Scenario::ActionMemWalAdvance),
+            (
+                Scenario::ActionAppendAndIndex,
+                Scenario::ActionMemWalAdvance,
+            ),
+            (Scenario::ActionDelete, Scenario::ActionMemWalAdvance),
+            (
+                Scenario::ActionDeleteWholeFragment,
+                Scenario::ActionMemWalAdvance,
+            ),
+            (Scenario::ActionMemWalAdvance, Scenario::Append),
+            (Scenario::ActionMemWalAdvance, Scenario::Delete),
+            (Scenario::ActionMemWalAdvance, Scenario::DeleteWholeFragment),
+            (Scenario::ActionMemWalAdvance, Scenario::DataOverlay),
+            (Scenario::ActionMemWalAdvance, Scenario::DataReplacement),
+            (Scenario::ActionMemWalAdvance, Scenario::ActionAppend),
+            (Scenario::ActionMemWalAdvance, Scenario::ActionAddColumn),
+            (Scenario::ActionMemWalAdvance, Scenario::ActionReplaceColumn),
+            (Scenario::ActionMemWalAdvance, Scenario::ActionDelete),
+            (
+                Scenario::ActionMemWalAdvance,
+                Scenario::ActionDeleteWholeFragment,
+            ),
+        ],
+    ),
+    (
+        MEM_WAL_TAKES_A_NON_KEY_CHANGE,
+        &[
+            (Scenario::Project, Scenario::ActionMemWalAdvance),
+            (
+                Scenario::ProjectAlterNullability,
+                Scenario::ActionMemWalAdvance,
+            ),
+            (Scenario::Merge, Scenario::ActionMemWalAttach),
+            (Scenario::Merge, Scenario::ActionMemWalAdvance),
+            (
+                Scenario::MergeAlterNullability,
+                Scenario::ActionMemWalAttach,
+            ),
+            (
+                Scenario::MergeAlterNullability,
+                Scenario::ActionMemWalAdvance,
+            ),
+            (Scenario::ActionRenameColumn, Scenario::ActionMemWalAdvance),
+        ],
+    ),
+    (
+        SUSPECTED_MEM_WAL_OVER_A_REDEFINED_FIELD,
+        &[
+            (Scenario::ActionMemWalAttach, Scenario::Merge),
+            (
+                Scenario::ActionMemWalAttach,
+                Scenario::MergeAlterNullability,
+            ),
+            (Scenario::ActionMemWalAttach, Scenario::Cast),
+            (Scenario::ActionMemWalAdvance, Scenario::Project),
+            (
+                Scenario::ActionMemWalAdvance,
+                Scenario::ProjectAlterNullability,
+            ),
+            (Scenario::ActionMemWalAdvance, Scenario::Merge),
+            (
+                Scenario::ActionMemWalAdvance,
+                Scenario::MergeAlterNullability,
+            ),
+            (Scenario::ActionMemWalAdvance, Scenario::ActionRenameColumn),
+        ],
+    ),
+];
+
+const ACTION_DELETE_ONLY_ADDS_A_DELETION_FILE: &str = "an action delete adds a deletion file \
+     and asserts the column its predicate read, so a concurrent rewrite of another column, or \
+     a schema change that leaves that column's values alone, commutes with it; legacy Delete \
+     conflicts with them by operation kind (#10479)";
+
+const WHOLE_FRAGMENT_DELETE_CHECKS_ITS_COLUMN: &str = "an action whole-fragment delete asserts \
+     only the column its predicate read, so a write or drop of another column commutes with it; \
+     legacy Delete removing the fragment conflicts by operation kind (#10479)";
+
+const TIGHTENING_IS_CHECKED: &str = "a nullability tightening is checked against the values \
+     written since it read (`Footprint::tightenings`), not assumed broken by every write; \
+     a write of other fields or of non-null values commutes with it (#10474, #10479)";
+
+const APPEND_ADAPTS_TO_A_DROP: &str = "rows minted over a committed drop leave the dropped field \
+     out of their files (`forget_dropped_fields`), as legacy Append over Project does (#10474)";
+
+const NULLABLE_ADD_COMMUTES_WITH_APPEND: &str = "a nullable column added beside a concurrent \
+     append reads null for the appended rows, which is what an add over those rows would \
+     write; the oracle exempts exactly that difference (#10474)";
+
+const SCHEMA_METADATA_COMMUTES_WITH_FIELDS: &str = "a schema metadata edit and a change to \
+     fields touch disjoint parts of the schema, so they commute (#10474 footprint test \
+     \"a projection and a schema metadata edit\")";
+
+const NEW_FIELD_WRITES_ONLY_ITS_OWN_FILE: &str = "an added field writes a file binding only its \
+     freshly minted id, which nothing concurrent can reference, so it commutes with writes and \
+     schema changes to other fields (#10474, `add_field.rs`)";
+
+const FIELD_ID_SCOPED_WRITE_KEEPS_ITS_FIELD: &str = "the write names its field by id, and a \
+     concurrent rename or nullable add keeps that id and its values, so the write still lands \
+     on the field it read; legacy pending operations are resolved through footprints here \
+     (#10474)";
+
+const COMPACTION_COMMUTES_WITH_AN_INDEX_BUILD: &str = "an action compaction and an index build \
+     land over each other in either order; the index keeps naming the compacted fragments, \
+     which readers drop, unless a reuse index records the move (#10486)";
+
+const MEM_WAL_INDEX_COVERS_NO_DATA: &str = "the MemWAL index entry binds no field and covers no \
+     fragment (`AddIndexSegment` lets it alone omit coverage), so a compaction or a nullable \
+     add commutes with attaching it (#10474 `test_a_memwal_over_a_schema_change`: over an \
+     add lands)";
+
+const MEM_WAL_PROGRESS_CLAIMS_ONLY_ITS_INDEX: &str = "`UpdateCompactedSsTables` claims only the \
+     MemWAL index entry it rewrites, so a write that leaves that entry alone and redefines no \
+     field commutes with it; legacy treats `UpdateMemWalState` as opaque, since what it \
+     compacted is not described by any footprint part";
+
+const MEM_WAL_TAKES_A_NON_KEY_CHANGE: &str = "a drop or rename of a non-key field leaves every \
+     surviving field's id and type alone, which a MemWAL can take; #10474 refuses only a cast, \
+     a tightening, and a key rename or drop when building the manifest";
+
+const SUSPECTED_MEM_WAL_OVER_A_REDEFINED_FIELD: &str = "suspected bug: a MemWAL attach or \
+     advance staged before a concurrent drop, rename or cast of a field lands over it, so the \
+     WAL holds rows written against a field the table no longer has; #10474 says a MemWAL \
+     attach or advance must not land over a committed drop or alteration \
+     (`Forbid::FieldsRedefined`), not yet restacked under this branch";
+
+fn looser_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
+    LOOSER_THAN_LEGACY
+        .iter()
+        .find(|(_, cells)| cells.contains(&(ours, theirs)))
+        .map(|(reason, _)| *reason)
+}
 
 fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
     [ours, theirs].into_iter().find_map(|scenario| {
@@ -227,8 +603,7 @@ fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
 fn expectation(ours: Scenario, theirs: Scenario) -> Option<Outcome> {
     MATRIX_CELLS
         .get(&(ours, theirs))
-        .copied()
-        .flatten()
+        .and_then(|cell| cell.expected())
         .map(|cell| cell.outcome)
 }
 
@@ -266,6 +641,44 @@ fn stricter_than_legacy(
         .is_some_and(|bar| outcome.permissiveness() < bar.permissiveness())
 }
 
+/// The most permissive outcome among the pairs of a cell's legacy analogues:
+/// the mirror of [`legacy_bar`].
+///
+/// A cell above this lands, or retries, where no legacy commit sequence that
+/// does the same work would, so whatever made legacy refuse is no longer being
+/// checked. `None` when an analogue pair is excluded as a known bug.
+fn legacy_ceiling(
+    ours: Scenario,
+    theirs: Scenario,
+    outcome: impl Fn(Scenario, Scenario) -> Option<Outcome>,
+) -> Option<Outcome> {
+    let mut ceiling: Option<Outcome> = None;
+    for ours in ours.analogues() {
+        for theirs in theirs.analogues() {
+            let analogue = outcome(ours, theirs)?;
+            if ceiling.is_none_or(|ceiling| analogue.permissiveness() > ceiling.permissiveness()) {
+                ceiling = Some(analogue);
+            }
+        }
+    }
+    ceiling
+}
+
+/// Whether `ours` lands over `theirs` where its [`legacy_ceiling`] does not.
+///
+/// Only landing counts. A retryable conflict where legacy is incompatible
+/// changes how a writer is told no, not what ends up in the table: a retry
+/// rebuilds against the new version, so it cannot commit anything unsound.
+fn looser_than_legacy(
+    ours: Scenario,
+    theirs: Scenario,
+    outcome: Outcome,
+    legacy: impl Fn(Scenario, Scenario) -> Option<Outcome>,
+) -> bool {
+    outcome == Outcome::Lands
+        && legacy_ceiling(ours, theirs, legacy).is_some_and(|ceiling| ceiling != Outcome::Lands)
+}
+
 /// What one cell produces: the verdict, and — when `ours` landed — the dataset
 /// `theirs` committed alongside the one `ours` committed.
 type Landing = (Outcome, Option<(Arc<Dataset>, Dataset)>);
@@ -289,7 +702,7 @@ pub(super) fn run(
     placement: Placement,
 ) -> BoxFuture<'static, Landing> {
     Box::pin(async move {
-        let base = fixture().await;
+        let base = fixture_for([ours, theirs]).await;
 
         let staged: Staged = ours
             .stage(&base)
@@ -332,11 +745,14 @@ pub(super) fn run(
 #[case::project_alter_nullability(Scenario::ProjectAlterNullability)]
 #[case::merge(Scenario::Merge)]
 #[case::merge_alter_nullability(Scenario::MergeAlterNullability)]
+#[case::cast(Scenario::Cast)]
 #[case::create_index(Scenario::CreateIndex)]
 #[case::rewrite(Scenario::Rewrite)]
 #[case::overwrite(Scenario::Overwrite)]
 #[case::restore(Scenario::Restore)]
 #[case::update_config(Scenario::UpdateConfig)]
+#[case::mem_wal_attach(Scenario::MemWalAttach)]
+#[case::mem_wal_advance(Scenario::MemWalAdvance)]
 #[case::action_append(Scenario::ActionAppend)]
 #[case::action_update_config(Scenario::ActionUpdateConfig)]
 #[case::action_append_and_config(Scenario::ActionAppendAndConfig)]
@@ -349,10 +765,12 @@ pub(super) fn run(
 #[case::action_delete_whole_fragment(Scenario::ActionDeleteWholeFragment)]
 #[case::action_update(Scenario::ActionUpdate)]
 #[case::action_rewrite(Scenario::ActionRewrite)]
+#[case::action_mem_wal_attach(Scenario::ActionMemWalAttach)]
+#[case::action_mem_wal_advance(Scenario::ActionMemWalAdvance)]
 #[tokio::test]
 async fn matrix_row(#[case] ours: Scenario) {
     for theirs in Scenario::ALL {
-        if known_bug(ours, theirs).is_some() {
+        if known_bug(ours, theirs).is_some() || !Scenario::applicable(ours, theirs) {
             continue;
         }
         let expected = expectation(ours, theirs).unwrap_or_else(|| {
@@ -365,6 +783,7 @@ async fn matrix_row(#[case] ours: Scenario) {
         let context = format!("({} over {})", ours.name(), theirs.name());
         let (outcome, landed) = run(ours, theirs, Placement::Same).await;
         let gap = MATRIX_CELLS[&(ours, theirs)]
+            .expected()
             .filter(|cell| cell.parity_gap)
             .and_then(|_| parity_gap_reason(ours, theirs))
             .map(|reason| format!(" (a known parity gap: {reason})"))
@@ -390,6 +809,25 @@ async fn matrix_row(#[case] ours: Scenario) {
     }
 }
 
+/// The pairs in [`KNOWN_BUGS`], asserting what they should do: a field must not
+/// be redefined underneath a MemWAL, so the cast or the advance must not land.
+#[rstest]
+#[case::cast_over_action_mem_wal_attach(Scenario::Cast, Scenario::ActionMemWalAttach)]
+#[case::cast_over_action_mem_wal_advance(Scenario::Cast, Scenario::ActionMemWalAdvance)]
+#[case::action_mem_wal_advance_over_cast(Scenario::ActionMemWalAdvance, Scenario::Cast)]
+#[tokio::test]
+#[ignore = "known bug: https://github.com/lance-format/lance/pull/10474#pullrequestreview-6292666654"]
+async fn no_field_is_redefined_under_a_mem_wal(#[case] ours: Scenario, #[case] theirs: Scenario) {
+    let (outcome, _) = run(ours, theirs, Placement::Same).await;
+    assert_ne!(
+        outcome,
+        Outcome::Lands,
+        "{} landed over {}, redefining a field underneath the MemWAL",
+        ours.name(),
+        theirs.name(),
+    );
+}
+
 /// Every scenario must land and read back correctly with nothing to rebase
 /// over.
 ///
@@ -407,11 +845,14 @@ async fn matrix_row(#[case] ours: Scenario) {
 #[case::project_alter_nullability(Scenario::ProjectAlterNullability)]
 #[case::merge(Scenario::Merge)]
 #[case::merge_alter_nullability(Scenario::MergeAlterNullability)]
+#[case::cast(Scenario::Cast)]
 #[case::create_index(Scenario::CreateIndex)]
 #[case::rewrite(Scenario::Rewrite)]
 #[case::overwrite(Scenario::Overwrite)]
 #[case::restore(Scenario::Restore)]
 #[case::update_config(Scenario::UpdateConfig)]
+#[case::mem_wal_attach(Scenario::MemWalAttach)]
+#[case::mem_wal_advance(Scenario::MemWalAdvance)]
 #[case::action_append(Scenario::ActionAppend)]
 #[case::action_update_config(Scenario::ActionUpdateConfig)]
 #[case::action_append_and_config(Scenario::ActionAppendAndConfig)]
@@ -424,9 +865,11 @@ async fn matrix_row(#[case] ours: Scenario) {
 #[case::action_delete_whole_fragment(Scenario::ActionDeleteWholeFragment)]
 #[case::action_update(Scenario::ActionUpdate)]
 #[case::action_rewrite(Scenario::ActionRewrite)]
+#[case::action_mem_wal_attach(Scenario::ActionMemWalAttach)]
+#[case::action_mem_wal_advance(Scenario::ActionMemWalAdvance)]
 #[tokio::test]
 async fn scenario_lands_uncontended(#[case] scenario: Scenario) {
-    let base = fixture().await;
+    let base = fixture_for([scenario, scenario]).await;
     let staged = scenario
         .stage(&base)
         .await
@@ -463,17 +906,22 @@ fn matrix_is_total() {
             });
             let bug = known_bug(ours, theirs);
             assert_eq!(
-                cell.is_none(),
+                *cell == Cell::KnownBug,
                 bug.is_some(),
-                "({}, {}) is marked {} in the matrix but {} in KNOWN_BUGS",
+                "({}, {}) is {:?} in the matrix but {} in KNOWN_BUGS",
                 ours.name(),
                 theirs.name(),
-                if cell.is_none() {
-                    "excluded"
-                } else {
-                    "expected"
-                },
+                cell,
                 if bug.is_some() { "listed" } else { "absent" },
+            );
+            assert_eq!(
+                *cell == Cell::NotApplicable,
+                !Scenario::applicable(ours, theirs),
+                "({}, {}) is {:?} in the matrix, but Scenario::applicable says {}",
+                ours.name(),
+                theirs.name(),
+                cell,
+                Scenario::applicable(ours, theirs),
             );
         }
     }
@@ -490,7 +938,7 @@ fn matrix_is_at_legacy_parity() {
     let mut explained = HashSet::new();
     for ours in Scenario::ALL {
         for theirs in Scenario::ALL {
-            let Some(Some(cell)) = MATRIX_CELLS.get(&(ours, theirs)).copied() else {
+            let Some(cell) = MATRIX_CELLS[&(ours, theirs)].expected() else {
                 continue;
             };
             if cell.parity_gap {
@@ -528,6 +976,66 @@ fn matrix_is_at_legacy_parity() {
             "PARITY_GAPS explains {} but no `*` cell involves it any more; drop the entry",
             scenario.name(),
         );
+    }
+}
+
+/// No cell may land where its [`legacy_ceiling`] does not, unless it is marked
+/// `+` with a reason in [`LOOSER_THAN_LEGACY`], and every `+` cell and entry
+/// must still be looser.
+///
+/// The safety half of [`matrix_is_at_legacy_parity`]: that test stops an action
+/// set from conflicting where legacy lands, this one stops it from landing
+/// where legacy conflicts without someone having said why that is sound.
+#[test]
+fn matrix_is_no_looser_than_legacy() {
+    for ours in Scenario::ALL {
+        for theirs in Scenario::ALL {
+            let Some(cell) = MATRIX_CELLS[&(ours, theirs)].expected() else {
+                continue;
+            };
+            let looser = looser_than_legacy(ours, theirs, cell.outcome, expectation);
+            let ceiling = legacy_ceiling(ours, theirs, expectation);
+            assert!(
+                !looser || cell.looser,
+                "({} over {}) is {:?}, but its legacy analogues are at most {ceiling:?}. Make it \
+                 conflict, or mark the cell `+` with a reason in LOOSER_THAN_LEGACY",
+                ours.name(),
+                theirs.name(),
+                cell.outcome,
+            );
+            assert!(
+                looser || !cell.looser,
+                "({} over {}) is marked `+` but {:?} is no looser than its legacy analogues' \
+                 {ceiling:?}; drop the marker and its LOOSER_THAN_LEGACY entry",
+                ours.name(),
+                theirs.name(),
+                cell.outcome,
+            );
+            assert_eq!(
+                cell.looser,
+                looser_reason(ours, theirs).is_some(),
+                "({} over {}) is {} `+` but {} in LOOSER_THAN_LEGACY",
+                ours.name(),
+                theirs.name(),
+                if cell.looser { "marked" } else { "not marked" },
+                if cell.looser {
+                    "has no reason"
+                } else {
+                    "has a stale entry"
+                },
+            );
+        }
+    }
+    for (_, cells) in LOOSER_THAN_LEGACY {
+        for (ours, theirs) in *cells {
+            assert!(
+                MATRIX_CELLS[&(*ours, *theirs)].expected().is_some(),
+                "LOOSER_THAN_LEGACY explains ({} over {}), which the matrix no longer asserts; \
+                 drop the entry",
+                ours.name(),
+                theirs.name(),
+            );
+        }
     }
 }
 
@@ -952,7 +1460,8 @@ fn int_column(batch: &arrow_array::RecordBatch, name: &str) -> Vec<i32> {
 /// Cells that are excluded in the current matrix are re-emitted as `!` rather
 /// than as whatever they do, so regenerating never silently turns a known bug
 /// back into an expectation. Cells stricter than their [`legacy_bar`] are
-/// emitted with the `*` gap marker.
+/// emitted with the `*` gap marker, and cells looser than their
+/// [`legacy_ceiling`] with the `+` marker.
 #[tokio::test]
 #[ignore = "discovery tool, not an assertion; regenerates the MATRIX grid"]
 // Stdout is the output format here: this test's job is to emit a grid to paste
@@ -962,11 +1471,12 @@ async fn discover() {
     let mut observed = HashMap::new();
     for ours in Scenario::ALL {
         for theirs in Scenario::ALL {
-            let outcome = if known_bug(ours, theirs).is_some() {
-                None
-            } else {
-                Some(run(ours, theirs, Placement::Same).await.0)
-            };
+            let outcome =
+                if known_bug(ours, theirs).is_some() || !Scenario::applicable(ours, theirs) {
+                    None
+                } else {
+                    Some(run(ours, theirs, Placement::Same).await.0)
+                };
             observed.insert((ours, theirs), outcome);
         }
     }
@@ -974,9 +1484,13 @@ async fn discover() {
     println!(
         "{}",
         render_matrix(|ours, theirs| match observed_outcome(ours, theirs) {
+            None if !Scenario::applicable(ours, theirs) => "-".to_string(),
             None => "!".to_string(),
             Some(outcome) if stricter_than_legacy(ours, theirs, outcome, observed_outcome) => {
                 format!("{}*", outcome.symbol())
+            }
+            Some(outcome) if looser_than_legacy(ours, theirs, outcome, observed_outcome) => {
+                format!("{}+", outcome.symbol())
             }
             Some(outcome) => outcome.symbol().to_string(),
         })
