@@ -424,9 +424,10 @@ impl LateSearchProgress {
 /// queries under a shared probe cap; deltas share each query's found count, so
 /// a query stops as soon as its budget is met.
 ///
-/// `vector_column` names the dataset and column the indexed vectors come from;
-/// the unseen prefilter rows are read from it to drop rows without a vector.
-/// `None` skips that check, for indices with no backing dataset.
+/// `vector_column` names the dataset and column the indexed vectors come from,
+/// and whether the deltas store row addresses; the unseen prefilter rows are
+/// read from it, in that domain, to drop rows without a vector. `None` skips
+/// that check, for indices with no backing dataset.
 pub(super) async fn late_search(
     deltas: &[BatchDelta],
     dim: usize,
@@ -434,7 +435,7 @@ pub(super) async fn late_search(
     pre_filter: Arc<DatasetPreFilter>,
     candidates: &mut [TopHits],
     metrics: &AnnIndexMetrics,
-    vector_column: Option<(&Dataset, &str)>,
+    vector_column: Option<(&Arc<Dataset>, &str, bool)>,
 ) -> DataFusionResult<()> {
     let query_count = candidates.len();
     let needs_late: Vec<bool> = (0..query_count)
@@ -468,7 +469,7 @@ pub(super) async fn late_search(
         }
         if stop.emits_unseen_rows(found[query_index])
             && allowed_with_vectors.is_none()
-            && let Some((dataset, column)) = vector_column
+            && let Some((dataset, column, address_domain)) = vector_column
         {
             // The shortcut below returns at most k allowed rows; read them once.
             let rows = prefilter_mask
@@ -478,7 +479,7 @@ pub(super) async fn late_search(
                 .map(u64::from)
                 .collect();
             allowed_with_vectors = Some(
-                retain_rows_with_vectors(dataset, column, rows)
+                retain_rows_with_vectors(dataset, column, rows, address_domain)
                     .await?
                     .into_iter()
                     .collect(),

@@ -1885,3 +1885,126 @@ async fn vector_hits_cross_fragments_are_reported_as_row_ids() {
         hits.row_ids
     );
 }
+
+/// A predicate reaches an address-domain segment in whichever domain its
+/// caller built it in, and must select the same row either way.
+#[tokio::test]
+async fn vector_predicate_selects_the_same_row_in_either_domain() {
+    let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        None,
+        &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+        true,
+    )
+    .await
+    .unwrap();
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            index_segments: None,
+            requested_fragments: None,
+            fast_search: false,
+        })
+        .await
+        .unwrap();
+    assert!(target.address_domain);
+    let mut query = make_vector_query(
+        vec![40.0, 5.25, 6.25, 0.25, 1.25, 2.25, 3.25, 4.25],
+        5,
+        DistanceType::L2,
+    );
+    // Probe both partitions, so the result does not depend on ANN recall.
+    query.minimum_nprobes = 2;
+    // Row 39 sits in the last fragment, where its id and address differ most.
+    for (domain, selected) in [
+        (MaskDomain::RowAddress, (3u64 << 32) | 9),
+        (MaskDomain::RowId, 39u64),
+    ] {
+        let mask = Arc::new(RowAddrMask::from_allowed(
+            lance_select::RowAddrTreeMap::from_iter([selected]),
+        ));
+        let filter = target
+            .query_prefilter(Some(futures::future::ready(Ok(mask)).boxed()), domain)
+            .await
+            .unwrap();
+        let hits = search_vector_segment(
+            &target.segments()[0],
+            &query,
+            false,
+            1,
+            None,
+            &filter,
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.row_ids, vec![39], "predicate domain {domain:?}");
+    }
+}
+
+/// The fewer-than-k shortcut reads the unseen prefilter rows to drop those
+/// without a vector. An address-domain index hands it addresses, which must be
+/// read as addresses, or every allowed row past fragment 0 looks vectorless.
+#[rstest]
+#[tokio::test]
+async fn vector_late_search_shortcut_keeps_rows_past_the_first_fragment(
+    #[values(false, true)] is_batch: bool,
+) {
+    let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    let batch = vector_batch(0, 40, 8);
+    let vectors = batch["vec"].as_fixed_size_list();
+    // One centroid at row 0 and one at row 39, so the query at row 0 probes
+    // the partition holding row 39 only in late search.
+    let centers = arrow::compute::concat(&[&vectors.slice(0, 1), &vectors.slice(39, 1)]).unwrap();
+    let mut params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    let crate::index::vector::StageParams::Ivf(ivf) = &mut params.stages[0] else {
+        unreachable!()
+    };
+    ivf.centroids = Some(Arc::new(centers.as_fixed_size_list().clone()));
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let key: ArrayRef = if is_batch {
+        Arc::new(vectors.slice(0, 2))
+    } else {
+        vectors.value(0)
+    };
+    let run = async |max_nprobes| {
+        ds.scan()
+            .nearest("vec", key.as_ref(), 10)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(max_nprobes)
+            .search_effort(0.0)
+            .unwrap()
+            .prefilter(true)
+            .filter("id = 39")
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap()
+    };
+    let initial = run(1).await;
+    assert_eq!(
+        initial.num_rows(),
+        0,
+        "row 39 must be outside the first partition"
+    );
+    let result = run(2).await;
+    assert_eq!(
+        result.num_rows(),
+        if is_batch { 2 } else { 1 },
+        "late search must return the one allowed row per query"
+    );
+    assert!(
+        result[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .all(|id| *id == 39)
+    );
+}
