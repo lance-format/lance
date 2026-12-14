@@ -236,25 +236,30 @@ def _is_pydantic_base_model_class(obj: Any) -> bool:
     return isinstance(obj, type) and issubclass(obj, BaseModel)
 
 
+def _dump_model(obj: Any, *, use_field_names: bool) -> dict[str, Any]:
+    dump = obj.model_dump if hasattr(obj, "model_dump") else obj.dict
+    return dump(by_alias=False) if use_field_names else dump()
+
+
 def model_to_dict(obj: Any, *, use_field_names: bool = False) -> dict[str, Any]:
     """Dump a model using its serialization settings or its declared field names."""
-    dump = obj.model_dump if hasattr(obj, "model_dump") else obj.dict
-    data = dump(by_alias=False) if use_field_names else dump()
-    return _enum_values(data)
+    return _enum_values(_dump_model(obj, use_field_names=use_field_names))
 
 
-def _enum_values(value: Any) -> Any:
+def _enum_values(value: Any, preserve_tuples: bool = False) -> Any:
     # Arrow cannot convert Enum members unless they also subclass str or int, and
     # the schema stores an Enum field as the type of its values.
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, dict):
-        return {key: _enum_values(item) for key, item in value.items()}
+        return {key: _enum_values(item, preserve_tuples) for key, item in value.items()}
+    if preserve_tuples and isinstance(value, tuple):
+        return tuple(_enum_values(item, preserve_tuples) for item in value)
     if isinstance(value, (list, tuple)) and value:
         # Skip lists of plain scalars, such as vectors, without walking them.
         if isinstance(value[0], (int, float, str, bytes)):
             return value
-        return [_enum_values(item) for item in value]
+        return [_enum_values(item, preserve_tuples) for item in value]
     return value
 
 
