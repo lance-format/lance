@@ -2147,6 +2147,13 @@ fn projections_match(a: &ReaderProjection, b: &ReaderProjection) -> bool {
             || (a.schema == b.schema && a.schema.metadata == b.schema.metadata))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Default,
+    PreferInline,
+    ByteViews,
+}
+
 impl DecodeEngine {
     /// What reading `ranges` of `projection` loads. A page that a range covers
     /// only in part is read only in part, so each overlapping page counts in
@@ -2464,12 +2471,25 @@ impl DecodeEngine {
         batch_readahead: u32,
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
-        prefer_inline_decode: bool,
+        mode: StreamMode,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        if batch_size == 0 || batch_readahead == 0 {
+            return Err(Error::invalid_input(format!(
+                "batch_size ({batch_size}) and batch_readahead ({batch_readahead}) must both be positive"
+            )));
+        }
+        let prefer_inline_decode = mode == StreamMode::PreferInline;
         let plan = self.resolve_plan(projection, true).await?;
         if plan.output_schema.is_none()
             && let Some(scheduler) = &plan.scheduler
         {
+            let projected;
+            let scheduler = if mode == StreamMode::ByteViews {
+                projected = scheduler.with_byte_views();
+                &projected
+            } else {
+                scheduler.as_ref()
+            };
             let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
             let effective_filter = if matches!(params, ReadBatchParams::Indices(_)) {
                 FilterExpression::no_filter()
@@ -2533,7 +2553,7 @@ impl DecodeEngine {
                     )
                     .await?;
                 return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                    plan.arrow_schema.clone(),
+                    scheduler.arrow_schema().clone(),
                     batches,
                 )));
             }
@@ -2547,9 +2567,14 @@ impl DecodeEngine {
                 )
                 .await?;
             return Ok(tasks_to_record_batch_stream_with_schema(
-                plan.arrow_schema.clone(),
+                scheduler.arrow_schema().clone(),
                 tasks,
                 batch_readahead,
+            ));
+        }
+        if mode == StreamMode::ByteViews {
+            return Err(Error::not_supported(
+                "Byte views require a structural projection without blob descriptor expansion",
             ));
         }
         let tasks = self
@@ -2990,7 +3015,7 @@ impl FileReader {
             batch_readahead,
             Some(projection),
             filter,
-            false,
+            StreamMode::Default,
         ))
         .await
     }
@@ -2999,7 +3024,8 @@ impl FileReader {
     /// LargeUtf8 as Utf8View. Nested fields retain their declared types.
     /// Use the stored types in the projection. The stream reports the view
     /// schema even when no rows match. Requires structural encoding (2.1+)
-    /// without blob descriptor expansion. Individual values must fit in u32.
+    /// without blob descriptor expansion. Each value must be shorter than
+    /// `u32::MAX` bytes. Both batch_size and batch_readahead must be positive.
     ///
     /// ```
     /// # use lance_file::reader::{FileReader, FilterExpression};
@@ -3019,36 +3045,15 @@ impl FileReader {
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
-        let plan = self.core.resolve_plan(projection, true).await?;
-        let scheduler = plan
-            .scheduler
-            .as_ref()
-            .filter(|_| plan.output_schema.is_none())
-            .ok_or_else(|| {
-                Error::not_supported(
-                    "Byte views require a structural projection without blob descriptor expansion",
-                )
-            })?;
-        let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
-        let filter = if matches!(params, ReadBatchParams::Indices(_)) {
-            FilterExpression::no_filter()
-        } else {
-            filter
-        };
-        let (schema, tasks) = scheduler
-            .schedule_and_decode_with_byte_views(
-                requested_rows,
-                filter,
-                batch_size,
-                self.core.options.batch_size_bytes,
-                self.core.scheduler.clone(),
-            )
-            .await?;
-        Ok(tasks_to_record_batch_stream_with_schema(
-            schema,
-            tasks,
+        Box::pin(self.core.read_stream_for_projection(
+            params,
+            batch_size,
             batch_readahead,
+            projection,
+            filter,
+            StreamMode::ByteViews,
         ))
+        .await
     }
 
     /// Prefer inline decode for a small structural read, even when it spans
@@ -3069,7 +3074,7 @@ impl FileReader {
             batch_readahead,
             Some(projection),
             filter,
-            true,
+            StreamMode::PreferInline,
         ))
         .await
     }
@@ -3122,7 +3127,7 @@ impl FileReader {
             batch_readahead,
             None,
             filter,
-            false,
+            StreamMode::Default,
         ))
         .await
     }
