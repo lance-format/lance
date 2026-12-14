@@ -909,6 +909,66 @@ impl FullZipScheduler {
         }
     }
 
+    // If the I/O layer would already read a single span, gather small fixed-width
+    // records directly from it. Otherwise it splits the span into one buffer per
+    // range and the decoder has to unzip and decompress each buffer separately.
+    fn read_fixed_ranges(
+        &self,
+        io: &Arc<dyn EncodingsIo>,
+        ranges: Vec<Range<u64>>,
+        rows: u64,
+        stride: u64,
+    ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+        let gap = io.coalesce_gap();
+        if let [first, .., last] = ranges.as_slice()
+            && let Some(limit) = io.max_single_prefetch_size()
+            && let Some(span_len) = last.end.checked_sub(first.start)
+            && span_len <= limit
+            && let Some(selected) = rows
+                .checked_mul(stride)
+                .and_then(|n| usize::try_from(n).ok())
+            // Bound the extra copy by the space already used by range metadata.
+            && selected <= std::mem::size_of_val(ranges.as_slice())
+            && ranges.windows(2).all(|pair| {
+                pair[1]
+                    .start
+                    .checked_sub(pair[0].end)
+                    .is_some_and(|distance| distance <= gap)
+            })
+        {
+            let start = first.start;
+            let span = start..last.end;
+            let read = io.submit_request(vec![span], self.priority);
+            return async move {
+                let buffers = read.await?;
+                let [data] = buffers.as_slice() else {
+                    return Err(Error::internal(format!(
+                        "Expected one full-zip buffer, received {}",
+                        buffers.len()
+                    )));
+                };
+                if data.len() as u64 != span_len {
+                    return Err(Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!(
+                            "Expected {span_len} bytes for full-zip selection, received {}",
+                            data.len()
+                        ),
+                    ));
+                }
+                let mut packed = Vec::with_capacity(selected);
+                for range in ranges {
+                    packed.extend_from_slice(
+                        &data[(range.start - start) as usize..(range.end - start) as usize],
+                    );
+                }
+                Ok(vec![Bytes::from(packed)])
+            }
+            .boxed();
+        }
+        io.submit_request(ranges, self.priority)
+    }
+
     // In the simple case there is no repetition and we just have large fixed-width
     // rows of data.  We can just map row ranges to byte ranges directly using the
     // fixed-width of the data type.
@@ -1027,7 +1087,8 @@ impl FullZipScheduler {
             )? {
                 return Ok(vec![task]);
             }
-            let io_future = io.submit_request(byte_ranges, self.priority);
+            let io_future =
+                self.read_fixed_ranges(io, byte_ranges, group_rows, total_bytes_per_value);
             return Ok(vec![Self::create_page_load_task(
                 io_future,
                 group_rows,
@@ -3863,6 +3924,14 @@ pub(super) mod tests {
     }
 
     impl crate::EncodingsIo for RecordingScheduler {
+        fn coalesce_gap(&self) -> u64 {
+            40
+        }
+
+        fn max_single_prefetch_size(&self) -> Option<u64> {
+            Some(512)
+        }
+
         fn submit_request(
             &self,
             ranges: Vec<std::ops::Range<u64>>,
@@ -5004,7 +5073,12 @@ pub(super) mod tests {
             rows_in_page,
             bits_per_offset: 32,
             details: Arc::new(FullZipDecodeDetails {
-                value_decompressor: PerValueDecompressor::Fixed(Arc::new(UnusedFixedDecompressor)),
+                value_decompressor: PerValueDecompressor::Fixed(Arc::new(
+                    ValueDecompressor::from_flat(&crate::format::metadata::Flat {
+                        bits_per_value: 32,
+                        data: None,
+                    }),
+                )),
                 def_meaning: Arc::new([crate::repdef::DefinitionInterpretation::AllValidItem]),
                 ctrl_word_parser: crate::repdef::ControlWordParser::new(0, 0),
                 is_padded: false,
@@ -5045,6 +5119,40 @@ pub(super) mod tests {
             let _ = tasks.into_iter().next().unwrap().decoder_fut.await.unwrap();
         }
         assert_eq!(io.requests().len(), expected_point_reads);
+
+        // A take with small gaps fits one physical read. Tile hits should
+        // continue to serve these same rows without another read.
+        io.requests.lock().unwrap().clear();
+        let rows = [2_u64, 12, 22, 32, 42, 52, 62];
+        let ranges = rows.map(|row| row..row + 1);
+        let task = scheduler
+            .schedule_ranges(&ranges, &io_dyn)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut decoder = task.decoder_fut.await.unwrap();
+        let mut actual = Vec::new();
+        for count in [4, 3] {
+            let page = decoder.drain(count).unwrap().decode().unwrap();
+            let values = page.data.as_fixed_width_ref().unwrap();
+            actual.extend_from_slice(values.data.borrow_to_typed_view::<u32>().as_ref());
+        }
+        assert_eq!(actual, rows.map(|row| row as u32));
+        if policy.caches_value_tiles() {
+            assert!(io.requests().is_empty());
+        } else {
+            assert_eq!(
+                io.requests(),
+                vec![vec![data_start + 8..data_start + 63 * row_bytes]]
+            );
+            // Keep separate ranges for a wide gap or a copy larger than
+            // the range descriptors, even when the span fits in one read.
+            for ranges in [&[2..3, 62..63], &[2..7, 9..14]] {
+                io.requests.lock().unwrap().clear();
+                scheduler.schedule_ranges(ranges, &io_dyn).unwrap();
+                assert_eq!(io.requests()[0].len(), ranges.len());
+            }
+        }
     }
 
     #[tokio::test]
