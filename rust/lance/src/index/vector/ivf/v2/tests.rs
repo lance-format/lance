@@ -50,6 +50,7 @@ use crate::index::vector::ivf::search_memory::{
 use crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout;
 use crate::index::vector::ivf::v2::{
     IVFPartitionKey, IvfFlatIndex, IvfHnswSqIndex, IvfPq, IvfStateEntryBox, PartitionEntry,
+    pq_cache::{PqPartitionData, PqPartitionKey},
 };
 use crate::session::Session;
 use crate::session::index_caches::{DerivedIndexListingKey, QueryIndexListingKey};
@@ -130,6 +131,8 @@ const LIGHTWEIGHT_IVF_SAMPLE_RATE: usize = 16;
 // runtime cases.
 const LIGHTWEIGHT_PQ_ROWS: usize = 256;
 const LIGHTWEIGHT_PQ_SUB_VECTORS: usize = 4;
+
+mod pq_cache_tests;
 
 /// How many partitions `rows` supports when each one is trained on
 /// `sample_rate` vectors. At least 1, and never more than `requested`.
@@ -9902,9 +9905,7 @@ async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexPara
                 .unwrap();
             let cached = pq
                 .index_cache
-                .get_with_key(&IVFPartitionKey::<FlatIndex, ProductQuantizer>::new(
-                    partition_id,
-                ))
+                .get_with_key(&PqPartitionKey::<FlatIndex>::new(partition_id))
                 .await
                 .is_some();
             assert_eq!(cached, selected, "partition {partition_id}");
@@ -10049,7 +10050,7 @@ impl PartitionBypassCacheBackend {
 /// Derive the internal cache keys of the IVF partition entries for an
 /// index, replicating the namespace path
 /// `dataset URI -> index UUID -> frag-reuse UUID` used when opening the
-/// index. V3 partitions use [`IVFPartitionKey`]; legacy (v0.1/v0.2)
+/// index. V3 PQ partitions use `PqPartitionKey`; legacy (v0.1/v0.2)
 /// indices use `LegacyIVFPartitionKey`.
 pub fn ivf_partition_cache_keys(
     dataset_uri: &str,
@@ -10069,11 +10070,11 @@ pub fn ivf_partition_cache_keys(
     (0..num_partitions)
         .map(|partition_id| {
             if matches!(index_version, IndexFileVersion::V3) {
-                let cache_key = IVFPartitionKey::<FlatIndex, ProductQuantizer>::new(partition_id);
+                let cache_key = PqPartitionKey::<FlatIndex>::new(partition_id);
                 let mut builder = KeyBuilder::new(
                     namespace,
-                    IVFPartitionKey::<FlatIndex, ProductQuantizer>::stable_type_id(),
-                    IVFPartitionKey::<FlatIndex, ProductQuantizer>::schema(),
+                    PqPartitionKey::<FlatIndex>::stable_type_id(),
+                    PqPartitionKey::<FlatIndex>::schema(),
                 );
                 cache_key.write_key(&mut builder);
                 builder.finish()
@@ -10179,7 +10180,7 @@ impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
             IvfBuildParams::new(4),
             PQBuildParams::default(),
         ),
-        <PartitionEntry<FlatIndex, ProductQuantizer> as CacheCodecImpl>::TYPE_ID
+        <PqPartitionData<FlatIndex> as CacheCodecImpl>::TYPE_ID
     )]
 #[case::ivf_hnsw_sq(
         VectorIndexParams::with_ivf_hnsw_sq_params(
@@ -10206,7 +10207,7 @@ impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
             HnswBuildParams::default(),
             PQBuildParams::default(),
         ),
-        <PartitionEntry<HNSW, ProductQuantizer> as CacheCodecImpl>::TYPE_ID
+        <PqPartitionData<HNSW> as CacheCodecImpl>::TYPE_ID
     )]
 #[case::ivf_hnsw_flat(
         VectorIndexParams::ivf_hnsw(
