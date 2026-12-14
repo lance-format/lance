@@ -1626,6 +1626,37 @@ def test_fts_stats(dataset):
     assert "num_workers" not in params
 
 
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_fts_rewrite_columns_invalidates_only_updated_rows(tmp_path, stable_row_ids):
+    ds = lance.write_dataset(
+        pa.table({"id": range(20), "text": ["oldtoken"] * 20, "untouched": range(20)}),
+        tmp_path,
+        max_rows_per_file=10,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    ds.create_scalar_index("text", index_type="INVERTED")
+    before = ds.to_table(with_row_address=True)
+    (
+        ds.merge_insert("id")
+        .when_matched_update_all()
+        .write_mode("rewrite_columns")
+        .execute(pa.table({"id": [1], "text": ["newtoken"]}))
+    )
+    ds = lance.dataset(tmp_path)
+    after = ds.to_table(with_row_address=True)
+    assert after["_rowaddr"] == before["_rowaddr"]
+    assert after["untouched"] == before["untouched"]
+    assert ds.to_table(full_text_query="oldtoken", fast_search=True).num_rows == 19
+    assert ds.to_table(full_text_query="newtoken")["id"].to_pylist() == [1]
+    assert ds.to_table(full_text_query="newtoken", fast_search=True).num_rows == 0
+    ds.optimize.optimize_indices()
+    ds = lance.dataset(tmp_path)
+    assert ds.to_table(full_text_query="newtoken", fast_search=True)[
+        "id"
+    ].to_pylist() == [1]
+    assert ds.to_table(full_text_query="oldtoken", fast_search=True).num_rows == 19
+
+
 def test_fts_optimize_num_indices_to_merge(tmp_path):
     def append_rows(rows):
         return lance.write_dataset(pa.table(rows), tmp_path, mode="append")

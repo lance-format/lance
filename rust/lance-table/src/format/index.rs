@@ -358,9 +358,18 @@ impl TryFrom<pb::IndexMetadata> for IndexMetadata {
         // treat the declaration as a trailing slice of `fields`. A manifest
         // that fails this was written by something that did not follow the
         // format contract; refuse it rather than let each use site quietly
-        // ignore the index.
+        // ignore the index. FTS row masks are intentionally excluded from the
+        // bitmap check here: tagged fragment-reuse segments keep source
+        // provenance in `fragment_bitmap` while their masks use current live
+        // physical addresses. The manifest transaction path validates ordinary
+        // coverage and the paired feature gate protects readers that cannot
+        // interpret this distinction.
         metadata.validate_covering_fields()?;
-
+        if !metadata.fts_invalidation()?.is_empty() && metadata.fragment_bitmap.is_none() {
+            return Err(Error::invalid_input(
+                "FTS invalidation requires known fragment coverage",
+            ));
+        }
         Ok(metadata)
     }
 }

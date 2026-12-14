@@ -763,8 +763,8 @@ pub(super) struct PatchedFragments {
     /// first, making the real commit version later. Handing these offsets to
     /// `Operation::Update`'s `updated_fragment_offsets` lets `build_manifest`
     /// re-stamp exactly the patched rows with the version the commit actually
-    /// got. Empty when the dataset does not use stable row ids, since nothing
-    /// reads the metadata then.
+    /// got. Address-style datasets also retain these offsets so downstream
+    /// index invalidation can distinguish changed rows from untouched rows.
     pub matched_offsets: UpdatedFragmentOffsets,
 }
 
@@ -1971,10 +1971,10 @@ impl MergeInsertJob {
                         .map(|(row_addr, _)| row_addr)
                         .eq(RowAddress::address_range(metadata.id as u32).take(updated_rows));
 
-                // Record which offsets this fragment patched before the write
-                // paths below consume `_rowaddr`. Only stable row ids read the
-                // row-version metadata these drive, so skip the work otherwise.
-                if dataset.manifest.uses_stable_row_ids() {
+                // Preserve exact patched offsets for both row-id modes. Besides
+                // stable row-version stamping, row-level index invalidation
+                // needs this information after the joined stream is consumed.
+                {
                     let offsets: RoaringBitmap = get_row_addr_iter(&batches)
                         .map(|(row_addr, _)| RowAddress::from(row_addr).row_offset())
                         .collect();

@@ -22,6 +22,7 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 impl Transaction {
@@ -155,28 +156,105 @@ impl Transaction {
     pub fn withdraw_in_place_rewrites(
         indices: &mut Vec<IndexMetadata>,
         rewrites: Vec<(u64, Vec<u32>)>,
+        updated_fragment_offsets: Option<&HashMap<u64, RoaringBitmap>>,
         schema: &Schema,
         live: &RoaringBitmap,
         lineage: Option<&TaggedLineage>,
-    ) {
+    ) -> lance_core::Result<()> {
         if rewrites.is_empty() {
-            return;
+            return Ok(());
         }
-        match lineage {
-            Some(lineage) => {
-                let rewrites = Self::expand_rewritten_fields(schema, rewrites);
-                Self::withdraw_rewritten_coverage(indices, Some(lineage), live, &rewrites);
-            }
-            None => {
-                for (fragment, fields) in rewrites {
-                    Self::prune_updated_fields_from_indices(
-                        indices,
-                        &[Fragment::new(fragment)],
-                        &fields,
-                    );
+        let rewrites = Self::expand_rewritten_fields(schema, rewrites);
+        if let Some(offsets) = updated_fragment_offsets {
+            for index in indices.iter_mut() {
+                if !index
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("InvertedIndexDetails"))
+                {
+                    continue;
+                }
+                let mut invalidation = index.fts_invalidation()?;
+                for (fragment, fields) in &rewrites {
+                    if !index.fields.iter().any(|field| {
+                        u32::try_from(*field).is_ok_and(|field| fields.contains(&field))
+                    }) {
+                        continue;
+                    }
+                    let fragment_id = u32::try_from(*fragment).map_err(|_| {
+                        lance_core::Error::invalid_input("FTS fragment id exceeds u32")
+                    })?;
+                    let covers_live_fragment =
+                        index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+                            bitmap.contains(fragment_id)
+                                || bitmap.iter().any(|source| {
+                                    lineage
+                                        .and_then(|history| history.destinations_of(source))
+                                        .is_some_and(|destinations| {
+                                            destinations.contains(&fragment_id)
+                                        })
+                                })
+                        });
+                    if covers_live_fragment && let Some(rows) = offsets.get(fragment) {
+                        invalidation.invalidate(fragment_id, rows);
+                    }
+                }
+                if !invalidation.is_empty() {
+                    if !crate::feature_flags::can_write_dataset(
+                        crate::feature_flags::FLAG_FTS_ROW_INVALIDATION,
+                    ) {
+                        return Err(lance_core::Error::not_supported_source(
+                            "FTS row invalidation is experimental and disabled in this build"
+                                .into(),
+                        ));
+                    }
+                    if lineage.is_some() {
+                        index.set_fts_invalidation_after_remap(&invalidation)?;
+                    } else {
+                        index.set_fts_invalidation(&invalidation)?;
+                    }
                 }
             }
         }
+        match lineage {
+            Some(lineage) => {
+                Self::withdraw_rewritten_coverage_with_rows(
+                    indices,
+                    Some(lineage),
+                    live,
+                    &rewrites,
+                    updated_fragment_offsets,
+                );
+            }
+            None => {
+                for (fragment, fields) in rewrites {
+                    let indexed_fields: HashSet<u32> = fields.iter().copied().collect();
+                    for index in indices.iter_mut() {
+                        let is_fts = index.index_details.as_ref().is_some_and(|details| {
+                            details.type_url.ends_with("InvertedIndexDetails")
+                        });
+                        let has_exact_rows = updated_fragment_offsets
+                            .and_then(|offsets| offsets.get(&fragment))
+                            .is_some_and(|offsets| !offsets.is_empty());
+                        if is_fts
+                            && has_exact_rows
+                            && index.fields.iter().any(|field| {
+                                u32::try_from(*field)
+                                    .is_ok_and(|field| indexed_fields.contains(&field))
+                            })
+                        {
+                            continue;
+                        }
+                        Self::prune_updated_fields_from_indices(
+                            std::slice::from_mut(index),
+                            &[Fragment::new(fragment)],
+                            &fields,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Expand every rewritten field id in `rewrites` to the field and all
@@ -262,6 +340,19 @@ impl Transaction {
         live: &RoaringBitmap,
         rewrites: &[(u64, Vec<u32>)],
     ) {
+        Self::withdraw_rewritten_coverage_with_rows(indices, lineage, live, rewrites, None);
+    }
+
+    /// Variant used by RewriteColumns commits that retain the exact matched row
+    /// offsets. FTS keeps fragment coverage and query planning masks only those
+    /// offsets; other indexes retain their fragment-level invalidation.
+    fn withdraw_rewritten_coverage_with_rows(
+        indices: &mut Vec<IndexMetadata>,
+        lineage: Option<&TaggedLineage>,
+        live: &RoaringBitmap,
+        rewrites: &[(u64, Vec<u32>)],
+        updated_fragment_offsets: Option<&HashMap<u64, RoaringBitmap>>,
+    ) {
         let mut emptied = Vec::new();
         for index in indices.iter_mut().filter(|index| !is_system_index(index)) {
             let indexed: HashSet<u32> = index
@@ -281,7 +372,17 @@ impl Transaction {
                 let Ok(rewritten) = u32::try_from(*fragment) else {
                     continue;
                 };
-                if bitmap.contains(rewritten) {
+                let exact_fts_rows = index
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("InvertedIndexDetails"))
+                    && updated_fragment_offsets
+                        .and_then(|offsets| offsets.get(fragment))
+                        .is_some_and(|offsets| !offsets.is_empty());
+                if exact_fts_rows && lineage.is_some_and(TaggedLineage::has_ledger) {
+                    continue;
+                }
+                if bitmap.contains(rewritten) && !exact_fts_rows {
                     withdrawn.insert(rewritten);
                 }
                 // Every retired source whose rows reach the rewritten
@@ -746,6 +847,7 @@ impl Transaction {
                 continue;
             };
 
+            let current_invalidation = index.fts_invalidation()?;
             index.fragment_bitmap = Some(Self::recalculate_fragment_bitmap(
                 index.fragment_bitmap.as_ref().ok_or_else(|| {
                     Error::invalid_input(format!(
@@ -756,6 +858,21 @@ impl Transaction {
                 groups,
             )?);
             index.uuid = rewritten_index.new_id;
+            if !current_invalidation.is_empty() {
+                index.index_details = Some(Arc::new(rewritten_index.new_index_details.clone()));
+                index.index_version = rewritten_index.new_index_version as i32;
+                let rewritten_fragments: HashSet<u64> = groups
+                    .iter()
+                    .flat_map(|group| group.old_fragments.iter().map(|fragment| fragment.id))
+                    .collect();
+                let mut invalidation = index.fts_invalidation()?;
+                for (&fragment, offsets) in current_invalidation.rows() {
+                    if !rewritten_fragments.contains(&u64::from(fragment)) {
+                        invalidation.invalidate(fragment, offsets);
+                    }
+                }
+                index.set_fts_invalidation(&invalidation)?;
+            }
             // Update file sizes to match the new index files. When not available
             // (e.g., from older writers), clear the old file sizes to avoid
             // using stale sizes from the pre-remap index.
@@ -1533,6 +1650,78 @@ mod tests {
         let result = Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &[]);
         assert!(result.is_ok());
         assert!(indices.is_empty());
+    }
+
+    #[test]
+    fn rewrite_without_fts_masks_preserves_existing_details_and_version() {
+        let index = create_test_index("scalar", 1, 1, Some(RoaringBitmap::from_iter([0])), false);
+        let mut expected = index.clone();
+        let rewritten = RewrittenIndex {
+            old_id: index.uuid,
+            new_id: Uuid::new_v4(),
+            new_index_details: prost_types::Any {
+                type_url: "unused-by-existing-rewrite-behavior".to_owned(),
+                value: vec![1],
+            },
+            new_index_version: 99,
+            new_index_files: None,
+        };
+        expected.uuid = rewritten.new_id;
+        expected.fragment_bitmap = Some(RoaringBitmap::from_iter([2]));
+        expected.files = None;
+        let mut indices = vec![index];
+        Transaction::handle_rewrite_indices(
+            &mut indices,
+            &[rewritten],
+            &[RewriteGroup {
+                old_fragments: vec![Fragment::new(0)],
+                new_fragments: vec![Fragment::new(2)],
+            }],
+        )
+        .unwrap();
+        assert_eq!(indices, vec![expected]);
+    }
+
+    #[test]
+    fn rewrite_keeps_masks_added_on_unaffected_fragments_after_remap() {
+        use crate::format::fts_invalidation::FtsInvalidation;
+
+        let mut index =
+            create_test_index("fts", 1, 1, Some(RoaringBitmap::from_iter([0, 1])), false);
+        index.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "/lance.table.InvertedIndexDetails".to_owned(),
+            value: Vec::new(),
+        }));
+        let mut current_mask = FtsInvalidation::default();
+        current_mask.invalidate(0, &RoaringBitmap::from_iter([1]));
+        current_mask.invalidate(1, &RoaringBitmap::from_iter([3]));
+        index.set_fts_invalidation(&current_mask).unwrap();
+        let mut built = index.clone();
+        let mut built_mask = FtsInvalidation::default();
+        built_mask.invalidate(2, &RoaringBitmap::from_iter([0]));
+        built.set_fts_invalidation_after_remap(&built_mask).unwrap();
+        let rewritten = RewrittenIndex {
+            old_id: index.uuid,
+            new_id: Uuid::new_v4(),
+            new_index_details: built.index_details.as_ref().unwrap().as_ref().clone(),
+            new_index_version: index.index_version as u32,
+            new_index_files: None,
+        };
+        let mut indices = vec![index];
+        Transaction::handle_rewrite_indices(
+            &mut indices,
+            &[rewritten],
+            &[RewriteGroup {
+                old_fragments: vec![Fragment::new(0)],
+                new_fragments: vec![Fragment::new(2)],
+            }],
+        )
+        .unwrap();
+        let mask = indices[0].fts_invalidation().unwrap();
+        assert_eq!(mask.len(), 2);
+        assert_eq!(mask.rows().get(&1), current_mask.rows().get(&1));
+        assert_eq!(mask.rows().get(&2), built_mask.rows().get(&2));
+        assert!(!mask.rows().contains_key(&0));
     }
 
     #[test]

@@ -477,7 +477,10 @@ impl Transaction {
     /// prepares the list unchanged; `Restore` never reaches the builder and
     /// restores its snapshot's list whole.
     ///
-    /// `frag_reuse_ledger` is the decoded history of the current entry when
+    /// For a physical `Rewrite` carrying FTS row masks, `frag_reuse_ledger`
+    /// instead supplies the history of the assembled entry being published,
+    /// so external mappings can be read asynchronously before preparation.
+    /// For in-place rewrites, `frag_reuse_ledger` is the decoded current entry when
     /// the caller read it (the commit path decodes it once per attempt for
     /// the operations above); without it an inline history is decoded from
     /// the entry and an external one is refused, so a commit never guesses
@@ -500,6 +503,96 @@ impl Transaction {
             config.migration_next_row_id,
         )?;
         let mut prepared = current_indices.clone();
+        if let Operation::Rewrite {
+            groups,
+            rewritten_indices,
+            frag_reuse_index,
+        } = &self.operation
+        {
+            for index in &mut prepared {
+                let invalidation = index.fts_invalidation()?;
+                let touches_mask =
+                    groups
+                        .iter()
+                        .flat_map(|group| &group.old_fragments)
+                        .any(|fragment| {
+                            u32::try_from(fragment.id)
+                                .is_ok_and(|id| invalidation.rows().contains_key(&id))
+                        });
+                if touches_mask
+                    && !rewritten_indices
+                        .iter()
+                        .any(|entry| entry.old_id == index.uuid)
+                {
+                    let reuse = match &frag_reuse {
+                        FragReuseUpdate::Rewrite(assembly) => Some(&assembly.entry),
+                        _ => frag_reuse_index.as_ref(),
+                    }.ok_or_else(|| Error::not_supported_source(
+                        format!("Rewrite of FTS-invalidated rows requires remapped metadata for segment {}", index.uuid).into(),
+                    ))?;
+                    let details = reuse.index_details.as_ref().ok_or_else(|| {
+                        Error::invalid_input(
+                            "Deferred FTS mask remap requires fragment reuse details",
+                        )
+                    })?;
+                    let ledger = if let Some(ledger) = &frag_reuse_ledger {
+                        ledger.clone()
+                    } else {
+                        Arc::new(
+                        crate::system_index::frag_reuse::ledger::FragReuseLedger::decode_inline(
+                            reuse.index_version,
+                            details,
+                        )?
+                        .ok_or_else(|| {
+                            Error::not_supported_source(
+                                "Deferred FTS mask remap requires inline fragment reuse mappings"
+                                    .into(),
+                            )
+                        })?)
+                    };
+                    if ledger.has_unsupported_transitions() {
+                        return Err(Error::not_supported_source(
+                            "Deferred FTS mask remap requires interpretable fragment reuse mappings".into(),
+                        ));
+                    }
+                    let rewritten: HashSet<u64> = groups
+                        .iter()
+                        .flat_map(|group| group.old_fragments.iter().map(|fragment| fragment.id))
+                        .collect();
+                    let mut remapped = crate::format::fts_invalidation::FtsInvalidation::default();
+                    for (&fragment, offsets) in invalidation.rows() {
+                        if !rewritten.contains(&u64::from(fragment)) {
+                            remapped.invalidate(fragment, offsets);
+                            continue;
+                        }
+                        let transition = ledger.consumer(fragment).ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "Deferred FTS mask remap has no mapping for fragment {fragment}"
+                            ))
+                        })?;
+                        let crate::system_index::frag_reuse::ledger::Mapping::OrderedCompaction(
+                            mapping,
+                        ) = ledger.transitions()[transition].mapping()
+                        else {
+                            return Err(Error::not_supported_source(
+                                "Deferred FTS mask remap requires ordered compaction".into(),
+                            ));
+                        };
+                        for offset in offsets.iter() {
+                            let address = (u64::from(fragment) << 32) | u64::from(offset);
+                            if let Some(destination) = mapping.get(address).ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "Deferred FTS mask address {address} is outside its mapping"
+                                ))
+                            })? {
+                                remapped.invalidate_address(destination);
+                            }
+                        }
+                    }
+                    index.set_fts_invalidation_after_remap(&remapped)?;
+                }
+            }
+        }
         if let Some(manifest) = current_manifest {
             let rewrites = Self::rewritten_physical_columns(
                 &self.operation,
@@ -517,13 +610,21 @@ impl Transaction {
                     .iter()
                     .filter_map(|fragment| u32::try_from(fragment.id).ok())
                     .collect();
+                let updated_fragment_offsets = match &self.operation {
+                    Operation::Update {
+                        updated_fragment_offsets: Some(offsets),
+                        ..
+                    } => Some(&offsets.0),
+                    _ => None,
+                };
                 Self::withdraw_in_place_rewrites(
                     &mut prepared,
                     rewrites,
+                    updated_fragment_offsets,
                     &manifest.schema,
                     &live,
                     lineage.as_ref(),
-                );
+                )?;
             }
         }
         Ok(PreparedIndices::new(
@@ -1829,6 +1930,26 @@ impl Transaction {
         {
             manifest.reader_feature_flags |= FLAG_COVERED_INDEX_METADATA;
             manifest.writer_feature_flags |= FLAG_COVERED_INDEX_METADATA;
+        }
+
+        let has_fragment_reuse = final_indices
+            .iter()
+            .any(crate::system_index::frag_reuse::is_frag_reuse_index_entry);
+        let live_mask_fragments: RoaringBitmap = manifest
+            .fragments
+            .iter()
+            .filter_map(|fragment| u32::try_from(fragment.id).ok())
+            .collect();
+        for index in &mut final_indices {
+            if has_fragment_reuse {
+                index.retain_fts_invalidation_live_rows(&live_mask_fragments)?;
+            } else {
+                index.retain_fts_invalidation_coverage()?;
+            }
+            if !index.fts_invalidation()?.is_empty() {
+                manifest.reader_feature_flags |= crate::feature_flags::FLAG_FTS_ROW_INVALIDATION;
+                manifest.writer_feature_flags |= crate::feature_flags::FLAG_FTS_ROW_INVALIDATION;
+            }
         }
 
         if let Some(current_manifest) = current_manifest {

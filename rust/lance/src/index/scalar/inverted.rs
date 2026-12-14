@@ -26,8 +26,9 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_index::scalar::{IndexFile, IndexStore, index_files_to_table};
-use lance_table::format::IndexMetadata;
+use lance_index::scalar::{IndexFile, IndexStore, OldIndexDataFilter, index_files_to_table};
+use lance_select::RowAddrTreeMap;
+use lance_table::format::{Fragment, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -35,7 +36,7 @@ use uuid::Uuid;
 use crate::{
     Dataset, Error, Result,
     dataset::index::LanceIndexStoreExt,
-    index::{DatasetIndexExt, scalar::fetch_index_details},
+    index::{DatasetIndexExt, DatasetIndexInternalExt, scalar::fetch_index_details},
 };
 
 #[derive(Debug, Clone)]
@@ -1082,6 +1083,149 @@ pub(crate) async fn merge_segments(
         base_id: None,
         files: Some(index_files_to_table(created_index.files)),
         ..segments[0].clone()
+    })
+}
+
+/// Repair exact invalidated rows, merging all old segments so no stale posting
+/// survives publication. Unindexed fragments are read once in the same scan.
+pub(crate) async fn repair_invalidated_rows<'a>(
+    dataset: &Dataset,
+    segments: &[&'a IndexMetadata],
+    unindexed: &[Fragment],
+    options: &lance_index::optimize::OptimizeOptions,
+    repair_fragment_scope: Option<&RoaringBitmap>,
+) -> Result<crate::index::append::IndexMergeResults<'a>> {
+    let reference = segments
+        .first()
+        .ok_or_else(|| Error::invalid_input("No FTS segments to repair"))?;
+    let field = *reference
+        .fields
+        .first()
+        .ok_or_else(|| Error::invalid_input("FTS segment has no field"))?;
+    let details = reference
+        .index_details
+        .as_ref()
+        .ok_or_else(|| Error::invalid_input("FTS details missing"))?;
+    let details = InvertedIndexDetails::decode(details.value.as_slice())
+        .map_err(|error| Error::invalid_input(format!("Invalid FTS details: {error}")))?;
+    let resolved = resolve_fts_field_by_id(
+        dataset.schema(),
+        field,
+        DocumentGranularity::try_from(details.document_granularity)?,
+    )?;
+    let field_path = resolved.canonical_path.clone();
+    let mut stale = RowAddrTreeMap::new();
+    let mut coverage = RoaringBitmap::new();
+    let query_segments = dataset.load_indices_by_name(&reference.name).await?;
+    for segment in segments {
+        let query_segment = query_segments
+            .iter()
+            .find(|candidate| candidate.uuid == segment.uuid)
+            .ok_or_else(|| Error::not_supported("FTS repair requires derivable query coverage"))?;
+        coverage |= query_segment
+            .fragment_bitmap
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("FTS repair requires known segment coverage"))?;
+        let invalidation = segment.fts_invalidation()?;
+        let mut rows = RowAddrTreeMap::new();
+        for (&fragment, offsets) in invalidation.rows() {
+            if repair_fragment_scope.is_none_or(|scope| scope.contains(fragment)) {
+                rows.insert_bitmap(fragment, offsets.clone());
+            }
+        }
+        stale |= rows;
+    }
+    let live_coverage = &coverage & dataset.fragment_bitmap.as_ref();
+    // Maintenance readers translate postings through FRI. Their derived
+    // coverage must be entirely live before applying current-address masks.
+    if coverage != live_coverage {
+        return Err(Error::not_supported_source(
+            "FTS row repair requires query coverage in current live fragments".into(),
+        ));
+    }
+    let mut selected = stale.clone();
+    let mut repair_coverage = live_coverage.clone();
+    if let Some(scope) = repair_fragment_scope {
+        repair_coverage &= scope;
+    }
+    for fragment in unindexed {
+        let id = u32::try_from(fragment.id)
+            .map_err(|_| Error::invalid_input("FTS fragment id exceeds u32"))?;
+        selected.insert_fragment(id);
+        repair_coverage.insert(id);
+    }
+    let index = dataset
+        .open_scalar_index_for_maintenance(
+            &resolved.canonical_path,
+            &reference.uuid,
+            &NoOpMetricsCollector,
+        )
+        .await?;
+    let criteria = index.update_criteria().data_criteria;
+    let column = if resolved.has_lists() {
+        &resolved.root_column
+    } else {
+        &resolved.canonical_path
+    };
+    let mut scan = dataset.scan();
+    scan.project_with_transform(&[(VALUE_COLUMN_NAME, column.as_str())])?;
+    if criteria.needs_row_ids {
+        scan.with_row_id();
+    }
+    if criteria.needs_row_addrs {
+        scan.with_row_address();
+    }
+    scan.with_physical_row_addr_prefilter(selected);
+    let stream = scan.try_into_dfstream(Default::default()).await?;
+    let stream = if resolved.has_lists() {
+        transform_fts_document_stream(stream, resolved)?
+    } else {
+        stream
+    };
+    let stale_ids = if dataset.manifest.uses_stable_row_ids() {
+        crate::dataset::rowids::translate_addr_treemap_to_row_ids(dataset, &stale).await?
+    } else {
+        stale
+    };
+    let mut valid_old = if dataset.manifest.uses_stable_row_ids() {
+        crate::index::append::build_stable_row_id_filter(dataset, &repair_coverage).await?
+    } else {
+        let mut rows = RowAddrTreeMap::new();
+        for fragment in repair_coverage.iter() {
+            rows.insert_fragment(fragment);
+        }
+        rows
+    };
+    valid_old -= &stale_ids;
+    let mut old_indices = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let index = dataset
+            .open_scalar_index_for_maintenance(&field_path, &segment.uuid, &NoOpMetricsCollector)
+            .await?;
+        let inverted = index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or_else(|| Error::invalid_input("FTS repair opened non-inverted segment"))?;
+        old_indices.push(Arc::new(inverted.clone()));
+    }
+    let uuid = Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let created = InvertedIndex::merge_segments(
+        &old_indices,
+        stream,
+        &store,
+        Some(OldIndexDataFilter::RowIds(valid_old)),
+        options.progress.clone(),
+    )
+    .await?;
+    Ok(crate::index::append::IndexMergeResults {
+        new_uuid: uuid,
+        removed_indices: segments.to_vec(),
+        new_fragment_bitmap: repair_coverage,
+        new_dataset_version: dataset.manifest.version,
+        new_index_version: created.index_version as i32,
+        new_index_details: created.index_details,
+        files: index_files_to_table(created.files),
     })
 }
 

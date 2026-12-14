@@ -60,6 +60,7 @@ prost-build.workspace = true
 protobuf-src = { workspace = true, optional = true }
 
 [features]
+fts-row-invalidation = []
 dynamodb = ["dep:aws-sdk-dynamodb", "dep:aws-credential-types", "lance-io/aws"]
 protoc = ["dep:protobuf-src"]
 

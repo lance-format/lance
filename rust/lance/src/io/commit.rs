@@ -1597,6 +1597,9 @@ async fn build_config_for_attempt(
 /// history a newer writer recorded through untouched. `frag_reuse` is what
 /// the rebase settled about the entry for this attempt. Nothing flows back
 /// into `transaction`.
+/// A deferred physical rewrite carrying row masks reads its assembled FRI
+/// entry here as well; preparation must map masks with the history being
+/// published, including when that history is stored externally.
 async fn prepare_attempt(
     dataset: &Dataset,
     transaction: &Transaction,
@@ -1611,7 +1614,32 @@ async fn prepare_attempt(
         &dataset.manifest.fragments,
     )
     .is_empty();
-    let ledger = if rewrites_in_place {
+    let deferred_entry = if matches!(&transaction.operation, Operation::Rewrite { .. }) {
+        let mut has_masks = false;
+        for index in indices.iter() {
+            has_masks |= !index.fts_invalidation()?.is_empty();
+        }
+        if has_masks {
+            match &frag_reuse {
+                FragReuseUpdate::Rewrite(assembly) => Some(&assembly.entry),
+                _ => match &transaction.operation {
+                    Operation::Rewrite {
+                        frag_reuse_index, ..
+                    } => frag_reuse_index.as_ref(),
+                    _ => None,
+                },
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ledger = if let Some(entry) = deferred_entry {
+        Some(Arc::new(
+            crate::index::frag_reuse::decode_frag_reuse_ledger(dataset, entry).await?,
+        ))
+    } else if rewrites_in_place {
         match indices
             .iter()
             .find(|index| lance_table::system_index::frag_reuse::metadata::is_tagged(index))

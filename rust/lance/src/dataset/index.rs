@@ -87,7 +87,8 @@ impl IndexRemapper for DatasetIndexRemapper {
         let affected_frag_ids = HashSet::<u64>::from_iter(affected_fragment_ids.iter().copied());
         // The compaction remap is fully materialized: one shared synchronous
         // translator serves every index.
-        let mapping = RowAddrTranslator::sync(mapping);
+        let physical_mapping = Arc::new(mapping);
+        let mapping = RowAddrTranslator::Sync(physical_mapping.clone());
         // On a stable-row-id table a row-id-domain index's ids survive the
         // rewrite untouched; translating them through an address map would
         // corrupt them. Of the address-domain indices, only a type that
@@ -99,8 +100,10 @@ impl IndexRemapper for DatasetIndexRemapper {
         let uses_stable_row_ids = self.dataset.manifest.uses_stable_row_ids();
         let mut remapped = Vec::with_capacity(self.indices.len());
         for index in self.indices.iter() {
+            let has_fts_invalidations = !index.fts_invalidation()?.is_empty();
             let needs_remapped = !is_system_index(index)
-                && (!uses_stable_row_ids || index.supports_eager_remap())
+                && ((!uses_stable_row_ids || index.supports_eager_remap())
+                    || has_fts_invalidations)
                 && match &index.fragment_bitmap {
                     None => true,
                     Some(fragment_bitmap) => fragment_bitmap
@@ -113,39 +116,69 @@ impl IndexRemapper for DatasetIndexRemapper {
                 // boxed here, not inside `remap_index` — boxing internally turns the
                 // future's `Send` check into a `Box<Future>: Send` trait obligation that
                 // overflows the solver through the cache types (E0275 downstream).
-                let remap_result = Box::pin(self.remap_index(index, &mapping)).await?;
+                let remap_result = if uses_stable_row_ids
+                    && has_fts_invalidations
+                    && !index.supports_eager_remap()
+                {
+                    RemapResult::Keep(index.uuid)
+                } else {
+                    Box::pin(self.remap_index(index, &mapping)).await?
+                };
+                let mut remapped_fts = index.clone();
+                if has_fts_invalidations {
+                    let invalidation = index.fts_invalidation()?.remap(&physical_mapping);
+                    remapped_fts.set_fts_invalidation_after_remap(&invalidation)?;
+                }
                 match remap_result {
                     RemapResult::Drop => continue,
                     RemapResult::Keep(id) => {
-                        let index_details = match &index.index_details {
-                            Some(index_details) => index_details.as_ref().clone(),
-                            None => {
-                                // Migration path, if we didn't store details before then use the
-                                // default details. This only supports a single keyed field, not a
-                                // composite index.
-                                let Some(field) = index.keyed_field() else {
-                                    return Err(Error::index(format!(
-                                        "Index {} has fields {:?} (carried fields {:?}); the \
+                        let index_details = if has_fts_invalidations {
+                            remapped_fts
+                                .index_details
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Error::internal("FTS invalidation remap omitted index details")
+                                })?
+                                .as_ref()
+                                .clone()
+                        } else {
+                            match &index.index_details {
+                                Some(index_details) => index_details.as_ref().clone(),
+                                None => {
+                                    // Migration path, if we didn't store details before then use the
+                                    // default details. This only supports a single keyed field, not a
+                                    // composite index.
+                                    let Some(field) = index.keyed_field() else {
+                                        return Err(Error::index(format!(
+                                            "Index {} has fields {:?} (carried fields {:?}); the \
                                          legacy index-details migration path only supports a \
                                          single keyed field",
-                                        index.uuid, index.fields, index.covering_fields
-                                    )));
-                                };
-                                let field =
-                                    self.dataset.schema().field_by_id(field).ok_or_else(|| {
-                                        Error::internal(format!(
-                                            "Index {} references field {} which does not exist",
-                                            index.uuid, field
-                                        ))
-                                    })?;
+                                            index.uuid, index.fields, index.covering_fields
+                                        )));
+                                    };
+                                    let field = self
+                                        .dataset
+                                        .schema()
+                                        .field_by_id(field)
+                                        .ok_or_else(|| {
+                                            Error::internal(format!(
+                                                "Index {} references field {} which does not exist",
+                                                index.uuid, field
+                                            ))
+                                        })?;
 
-                                if matches!(field.data_type(), DataType::FixedSizeList(..)) {
-                                    prost_types::Any::from_msg(&VectorIndexDetails::default())?
-                                } else {
-                                    infer_scalar_index_details(&self.dataset, &field.name, index)
+                                    if matches!(field.data_type(), DataType::FixedSizeList(..)) {
+                                        prost_types::Any::from_msg(&VectorIndexDetails::default())?
+                                    } else {
+                                        infer_scalar_index_details(
+                                            &self.dataset,
+                                            &field.name,
+                                            index,
+                                        )
                                         .await?
                                         .as_ref()
                                         .clone()
+                                    }
                                 }
                             }
                         };
@@ -158,7 +191,29 @@ impl IndexRemapper for DatasetIndexRemapper {
                         });
                     }
                     RemapResult::Remapped(remapped_index) => {
-                        remapped.push(remapped_index);
+                        if has_fts_invalidations {
+                            let mut metadata = index.clone();
+                            metadata.index_details =
+                                Some(Arc::new(remapped_index.index_details.clone()));
+                            metadata.set_fts_invalidation_after_remap(
+                                &index.fts_invalidation()?.remap(&physical_mapping),
+                            )?;
+                            remapped.push(RemappedIndex {
+                                index_details: metadata
+                                    .index_details
+                                    .as_ref()
+                                    .ok_or_else(|| {
+                                        Error::internal(
+                                            "FTS remap omitted newly created index details",
+                                        )
+                                    })?
+                                    .as_ref()
+                                    .clone(),
+                                ..remapped_index
+                            });
+                        } else {
+                            remapped.push(remapped_index);
+                        }
                     }
                 }
             }

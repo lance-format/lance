@@ -546,6 +546,10 @@ impl<'a> TransactionRebase<'a> {
         if !matches!(self.transaction.operation, Operation::CreateIndex { .. }) {
             return Ok(());
         }
+        // Exact RewriteColumns invalidation also applies without fragment
+        // reuse. Retain the latest schema/live set for that rebase path.
+        self.current_live = Some(dataset.fragment_bitmap.as_ref().clone());
+        self.current_schema = Some(dataset.schema().clone());
         let indices = crate::index::load_all_indices(dataset).await?;
         let Some(entry) = indices
             .iter()
@@ -1196,6 +1200,7 @@ impl<'a> TransactionRebase<'a> {
                 Operation::Update {
                     updated_fragments,
                     fields_modified,
+                    updated_fragment_offsets,
                     ..
                 } => {
                     // An in-place column rewrite is withdrawn from an index by
@@ -1219,11 +1224,14 @@ impl<'a> TransactionRebase<'a> {
                         Transaction::withdraw_in_place_rewrites(
                             new_indices,
                             rewrites,
+                            updated_fragment_offsets.as_ref().map(|offsets| &offsets.0),
                             schema,
                             live,
                             Some(lineage),
-                        );
-                    } else if let Some(reuse) = &self.untagged_reuse {
+                        )?;
+                    } else if let Some(reuse) = &self.untagged_reuse
+                        && !reuse.sources.is_empty()
+                    {
                         // An index built before a compaction covers its output's
                         // rows under the fragments the output was compacted from,
                         // and an index on a packed struct's child depends on the
@@ -1241,6 +1249,17 @@ impl<'a> TransactionRebase<'a> {
                             &updated,
                             &fields,
                         );
+                    } else if let (Some(schema), Some(live), Some(offsets)) = (
+                        self.current_schema.as_ref(),
+                        self.current_live.as_ref(),
+                        updated_fragment_offsets.as_ref(),
+                    ) {
+                        let rewrites = Transaction::rewritten_physical_columns(
+                            &other_transaction.operation, schema, &[],
+                        );
+                        Transaction::withdraw_in_place_rewrites(
+                            new_indices, rewrites, Some(&offsets.0), schema, live, None,
+                        )?;
                     } else {
                         Transaction::prune_updated_fields_from_indices(
                             new_indices,
@@ -1326,10 +1345,11 @@ impl<'a> TransactionRebase<'a> {
                         Transaction::withdraw_in_place_rewrites(
                             new_indices,
                             rewrites,
+                            None,
                             schema,
                             live,
                             Some(lineage),
-                        );
+                        )?;
                     }
                     Ok(())
                 }
@@ -1496,10 +1516,11 @@ impl<'a> TransactionRebase<'a> {
                         Transaction::withdraw_in_place_rewrites(
                             new_indices,
                             rewrites,
+                            None,
                             schema,
                             live,
                             Some(lineage),
-                        );
+                        )?;
                         return Ok(());
                     }
                     let newly_depended_fields = new_indices

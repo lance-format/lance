@@ -5,6 +5,7 @@ use arrow_buffer::ToByteSlice;
 use uuid::Uuid;
 
 mod fragment;
+pub mod fts_invalidation;
 mod index;
 pub mod key_existence;
 mod manifest;

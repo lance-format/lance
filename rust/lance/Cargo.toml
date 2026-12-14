@@ -153,6 +153,7 @@ name = "arrow_ordering"
 test = false
 
 [features]
+fts-row-invalidation = ["lance-table/fts-row-invalidation"]
 default = ["aws", "azure", "gcp", "oss", "huggingface", "tencent", "tos", "goosefs", "geo"]
 backtrace = ["lance-core/backtrace"]
 fp16kernels = ["lance-linalg/fp16kernels"]

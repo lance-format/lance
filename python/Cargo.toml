@@ -86,6 +86,7 @@ tracing = { version = "0.1" }
 bytes = "1.11.1"
 
 [features]
+fts-row-invalidation = ["lance/fts-row-invalidation"]
 default = ["extension-module"]
 datagen = ["lance-datagen"]
 extension-module = ["pyo3/extension-module"]

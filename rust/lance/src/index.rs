@@ -3477,7 +3477,12 @@ pub(crate) fn optimizable_indices<'a>(
         // asked for retrain or an explicit delta merge. Vector indices
         // fall through and use a rebalance-aware no-op check inside
         // merge_indices_with_unindexed_frags.
-        if !options.retrain
+        let mut has_invalidated_fts_rows = false;
+        for segment in &deltas {
+            has_invalidated_fts_rows |= !segment.fts_invalidation()?.is_empty();
+        }
+        if !has_invalidated_fts_rows
+            && !options.retrain
             && options.num_indices_to_merge.is_none_or(|n| n == 0)
             && index_group_is_scalar(dataset, &deltas)
             && index_group_has_no_unindexed(dataset, &deltas)
@@ -3714,16 +3719,16 @@ async fn gather_fragment_statistics(
 ) -> Result<Option<(Vec<usize>, usize, usize, usize, usize)>> {
     let indexed_fragments_per_delta = ds.indexed_fragments(index_name).await?;
 
-    let num_indexed_rows_per_delta = match sum_indexed_rows_per_delta(&indexed_fragments_per_delta)
-    {
-        Ok(rows) => rows,
-        Err(Error::Internal { message, .. })
-            if auto_migrate_corruption() && message.contains("trigger a single write") =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
+    let mut num_indexed_rows_per_delta =
+        match sum_indexed_rows_per_delta(&indexed_fragments_per_delta) {
+            Ok(rows) => rows,
+            Err(Error::Internal { message, .. })
+                if auto_migrate_corruption() && message.contains("trigger a single write") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
 
     let Some(num_indexed_fragments) = unique_indexed_fragment_count(&indexed_fragments_per_delta)
     else {
@@ -3738,6 +3743,29 @@ async fn gather_fragment_statistics(
     };
 
     let num_unindexed_fragments = ds.fragments().len() - num_indexed_fragments;
+    // Fragment ownership above is disjoint. Subtract only live invalidated
+    // rows, not updates or tombstoned addresses, from each segment's coverage.
+    let segments = ds.load_indices_by_name(index_name).await?;
+    for (position, segment) in segments.iter().enumerate() {
+        let invalidation = segment.fts_invalidation()?;
+        if invalidation.is_empty() {
+            continue;
+        }
+        let mut rows = lance_select::RowAddrTreeMap::new();
+        for (&fragment, offsets) in invalidation.rows() {
+            if ds.fragment_bitmap.contains(fragment) {
+                rows.insert_bitmap(fragment, offsets.clone());
+            }
+        }
+        let mut scan = ds.scan();
+        scan.project::<&str>(&[])?;
+        scan.with_physical_row_addr_prefilter(rows);
+        let invalidated_live_rows = usize::try_from(scan.count_rows().await?)
+            .map_err(|_| Error::internal("FTS invalidated row count exceeds usize"))?;
+        num_indexed_rows_per_delta[position] = num_indexed_rows_per_delta[position]
+            .checked_sub(invalidated_live_rows)
+            .ok_or_else(|| Error::internal("FTS invalidation exceeds indexed live rows"))?;
+    }
     let num_indexed_rows: usize = num_indexed_rows_per_delta.iter().sum();
 
     drop(indexed_fragments_per_delta);

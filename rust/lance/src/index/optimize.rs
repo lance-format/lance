@@ -58,7 +58,7 @@
 //! scalar index that must be rebuilt from the whole column. Naming such an
 //! index in `OptimizeOptions::index_names` refuses instead.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -404,6 +404,99 @@ pub(crate) async fn plan_optimize_indices_or_skip(
     for (name, segments) in optimizable_indices(dataset, indices, options)? {
         let last = *segments.last().expect("an index has at least one segment");
         let unindexed = dataset.unindexed_fragments(&name).await?;
+        let mut has_fts_invalidations = false;
+        for segment in &segments {
+            has_fts_invalidations |= !segment.fts_invalidation()?.is_empty();
+        }
+        if bounded && has_fts_invalidations {
+            let task_limit = [options.max_rows_per_task, options.max_rows_per_segment]
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("bounded optimization has a row limit");
+            let mut repair_coverage = RoaringBitmap::new();
+            let query_segments = dataset.load_indices_by_name(&name).await?;
+            for segment in &segments {
+                let query_segment = query_segments
+                    .iter()
+                    .find(|candidate| candidate.uuid == segment.uuid)
+                    .ok_or_else(|| {
+                        Error::invalid_input("FTS repair requires derivable query coverage")
+                    })?;
+                repair_coverage |= query_segment.fragment_bitmap.as_ref().ok_or_else(|| {
+                    Error::invalid_input("FTS repair requires known query coverage")
+                })?;
+            }
+            for fragment in &unindexed {
+                repair_coverage.insert(fragment.id as u32);
+            }
+            repair_coverage &= dataset.fragment_bitmap.as_ref();
+            let fragments =
+                dataset.get_fragments_from_ids(&repair_coverage.iter().collect::<Vec<_>>())?;
+            let mut fragment_work = Vec::with_capacity(fragments.len());
+            for fragment in fragments {
+                let rows = fragment_row_count(dataset, fragment.metadata()).await?;
+                fragment_work.push((fragment, rows));
+            }
+            if fragment_work.iter().any(|(_, rows)| *rows > task_limit) {
+                skip_unless_named(
+                    &name,
+                    named,
+                    "an FTS repair fragment exceeds the configured row limit; \
+                     splitting one fragment across tasks is unsupported",
+                )?;
+                log::warn!(
+                    "Skipping bounded FTS optimization for '{name}': at least one fragment's \
+                     repair rows exceed the configured task/segment limit of {task_limit}; \
+                     splitting a fragment's row mask across tasks is not implemented"
+                );
+                continue;
+            }
+            let bins = pack_next_fit(fragment_work, Some(task_limit));
+            let (plan_id, read_version) = (plan.plan_id, plan.read_version);
+            let shared_group = plan.merges.len() as u32;
+            for bin in bins {
+                let group = if options.max_rows_per_segment.is_some() {
+                    plan.merges.len() as u32
+                } else {
+                    shared_group
+                };
+                let fragment_scope = bin
+                    .iter()
+                    .map(|fragment| fragment.id() as u32)
+                    .collect::<Vec<_>>();
+                plan.tasks.push(OptimizeIndexTask {
+                    plan_id,
+                    read_version,
+                    group,
+                    fragments: fragment_scope,
+                    reference: last.clone(),
+                    old_segments: segments.iter().map(|segment| (*segment).clone()).collect(),
+                    num_indices_to_merge: Some(segments.len()),
+                    enable_partition_rebalancing: false,
+                    retrain: false,
+                });
+                if options.max_rows_per_segment.is_some() {
+                    plan.merges.push(OptimizeIndexMerge {
+                        plan_id,
+                        read_version,
+                        group,
+                        old_segments: Vec::new(),
+                        replaces: Vec::new(),
+                    });
+                }
+            }
+            if options.max_rows_per_segment.is_none() {
+                plan.merges.push(OptimizeIndexMerge {
+                    plan_id,
+                    read_version,
+                    group: shared_group,
+                    old_segments: Vec::new(),
+                    replaces: Vec::new(),
+                });
+            }
+            continue;
+        }
         // Without an N:1 merge the single-process optimize rebuilds the
         // absorbed segments from scratch, and the only split that reproduces
         // it is none. Inverted stays unsplit under stable row ids until its
@@ -477,14 +570,31 @@ async fn plan_unsplit_index(
     let (plan_id, read_version) = (plan.plan_id, plan.read_version);
     let group = plan.merges.len() as u32;
     let last = *segments.last().expect("an index has at least one segment");
+    let mut has_invalidations = false;
+    for segment in segments {
+        has_invalidations |= !segment.fts_invalidation()?.is_empty();
+    }
+    let fragments = if has_invalidations {
+        let mut repair_fragments = BTreeSet::new();
+        let query_segments = dataset.load_indices_by_name(name).await?;
+        for segment in query_segments.iter() {
+            if let Some(coverage) = &segment.fragment_bitmap {
+                repair_fragments.extend(coverage.iter());
+            }
+        }
+        repair_fragments.extend(unindexed.iter().map(|fragment| fragment.id as u32));
+        repair_fragments.into_iter().collect()
+    } else {
+        unindexed
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect()
+    };
     plan.tasks.push(OptimizeIndexTask {
         plan_id,
         read_version,
         group,
-        fragments: unindexed
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
+        fragments,
         reference: last.clone(),
         old_segments: segments.iter().map(|segment| (*segment).clone()).collect(),
         num_indices_to_merge: options.num_indices_to_merge,
@@ -516,8 +626,15 @@ async fn unsplit_index_needs_rewrite(
     if !unindexed.is_empty() {
         return Ok(true);
     }
+    let mut has_invalidated_rows = false;
+    for segment in segments {
+        has_invalidated_rows |= !segment.fts_invalidation()?.is_empty();
+    }
     let last = *segments.last().expect("an index has at least one segment");
     if !segment_has_vector_details(last) {
+        if has_invalidated_rows {
+            return Ok(true);
+        }
         return Ok(select_segments_to_merge(dataset, segments, options).len() >= 2);
     }
     if segments
@@ -945,8 +1062,39 @@ impl OptimizeIndexTask {
             .into_iter()
             .map(|fragment| fragment.metadata().clone())
             .collect::<Vec<_>>();
-        let results = if self.old_segments.is_empty() && segment_has_vector_details(&self.reference)
-        {
+        let has_fts_invalidations =
+            self.old_segments.iter().try_fold(false, |found, segment| {
+                Ok::<_, Error>(found || !segment.fts_invalidation()?.is_empty())
+            })?;
+        let results = if has_fts_invalidations {
+            let candidates = self.old_segments.iter().collect::<Vec<_>>();
+            let mut indexed = RoaringBitmap::new();
+            let query_segments = dataset.load_indices_by_name(&self.reference.name).await?;
+            for segment in query_segments
+                .iter()
+                .filter(|segment| self.old_segments.iter().any(|old| old.uuid == segment.uuid))
+            {
+                if let Some(bitmap) = &segment.fragment_bitmap {
+                    indexed |= bitmap;
+                }
+            }
+            let unindexed = fragments
+                .iter()
+                .filter(|fragment| !indexed.contains(fragment.id as u32))
+                .cloned()
+                .collect::<Vec<_>>();
+            let scope = RoaringBitmap::from_iter(self.fragments.iter().copied());
+            Some(
+                super::scalar::inverted::repair_invalidated_rows(
+                    dataset.as_ref(),
+                    &candidates,
+                    &unindexed,
+                    &options,
+                    Some(&scope),
+                )
+                .await?,
+            )
+        } else if self.old_segments.is_empty() && segment_has_vector_details(&self.reference) {
             let field = keyed_field(&dataset, &self.reference)?;
             let field_path = dataset.schema().field_path(field.id)?;
             let index = dataset
@@ -1224,6 +1372,33 @@ pub async fn commit_optimize_indices(
             .iter()
             .filter_map(|segment| segment.fragment_bitmap.clone())
             .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
+        let replaced_segments = committed_segments
+            .iter()
+            .filter(|old| old.name == name && replaced.contains(&old.uuid))
+            .collect::<Vec<_>>();
+        let mut is_fts_repair = false;
+        for old in &replaced_segments {
+            is_fts_repair |= !old.fts_invalidation()?.is_empty();
+        }
+        if is_fts_repair {
+            let query_segments = planned.load_indices_by_name(&name).await?;
+            for old in replaced_segments {
+                let query_segment = query_segments
+                    .iter()
+                    .find(|candidate| candidate.uuid == old.uuid)
+                    .ok_or_else(|| {
+                        Error::invalid_input("FTS repair requires derivable query coverage")
+                    })?;
+                let required = query_segment
+                    .effective_fragment_bitmap(&planned.fragment_bitmap)
+                    .ok_or_else(|| Error::invalid_input("FTS repair requires known coverage"))?;
+                if !required.is_subset(&incoming) {
+                    return Err(Error::invalid_input(format!(
+                        "Incomplete FTS repair for '{name}': replacement omits source fragment coverage"
+                    )));
+                }
+            }
+        }
         // A retained segment and a new one must not both answer for a fragment.
         for old in committed_segments
             .iter()
