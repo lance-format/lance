@@ -72,19 +72,24 @@ struct LoadedProvider {
     provider: ForeignProvider,
 }
 
-fn load_provider() -> LoadedProvider {
-    let dir = tempfile::tempdir().unwrap();
-    // The fixture writes to these for as long as it runs, so they live as long as the process.
-    let counters: &'static FixtureCounters = Box::leak(Box::default());
+/// A provider exported by the fixture library, serving `dir`. It holds one reference.
+fn export_provider(dir: &tempfile::TempDir, counters: &'static FixtureCounters) -> FfiProvider {
     let root = dir.path().to_str().unwrap();
     // SAFETY: the fixture exports this symbol with this signature, and the arguments outlive
     // the call.
-    let raw = unsafe {
+    unsafe {
         let new_provider = fixture_library()
             .get::<NewProviderFn>(b"lance_io_ffi_fixture_provider")
             .unwrap();
         new_provider(FfiStr::new(root), counters)
-    };
+    }
+}
+
+fn load_provider() -> LoadedProvider {
+    let dir = tempfile::tempdir().unwrap();
+    // The fixture writes to these for as long as it runs, so they live as long as the process.
+    let counters: &'static FixtureCounters = Box::leak(Box::default());
+    let raw = export_provider(&dir, counters);
     // SAFETY: `raw` is a valid provider.
     let provider = unsafe { ForeignProvider::import(&raw) }.unwrap();
     // The import holds its own reference, so give back the one the fixture handed over.
@@ -275,6 +280,50 @@ async fn test_registry_instruments_foreign_stores_once(#[values(false, true)] un
     let stats = store.io_stats_snapshot();
     assert_eq!(stats.read_iops, 6);
     assert_eq!(stats.read_bytes, 8);
+}
+
+/// A host may import one provider several times, for example into several registries. Each
+/// import holds its own reference, so dropping either one first leaves the other serving.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_one_provider_imported_twice(#[values(false, true)] drop_first_import_first: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("item"), b"hello").unwrap();
+    let counters: &'static FixtureCounters = Box::leak(Box::default());
+    let raw = export_provider(&dir, counters);
+    // SAFETY: `raw` is a valid provider for both calls.
+    let first = unsafe { ForeignProvider::import(&raw) }.unwrap();
+    let second = unsafe { ForeignProvider::import(&raw) }.unwrap();
+    // SAFETY: `raw` holds one reference, released once.
+    unsafe { (raw.release.unwrap())(raw.data) };
+
+    let (dropped, kept) = if drop_first_import_first {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    drop(dropped);
+    let (store, _) = ObjectStore::from_uri_and_params(
+        registry(kept),
+        "fixture://bucket",
+        &ObjectStoreParams::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .read_one_all(&Path::from("item"))
+            .await
+            .unwrap()
+            .as_ref(),
+        b"hello"
+    );
+    assert_eq!(counters.dropped_providers.load(Ordering::SeqCst), 0);
+
+    drop(store);
+    wait_until("the fixture dropped its provider", || {
+        counters.dropped_providers.load(Ordering::SeqCst) == 1
+    });
 }
 
 #[tokio::test]

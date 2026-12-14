@@ -35,6 +35,10 @@ use crate::rt;
 /// metadata_cache_backend : str or dict, optional
 ///     Custom metadata cache backend with the same format as
 ///     ``index_cache_backend``.
+/// store_registry : lance.ObjectStoreRegistry, optional
+///     Registry that resolves the URIs of datasets opened with this session.
+///     Defaults to a registry with only the built-in schemes. Register a
+///     provider on it to open URIs under a scheme Lance does not ship.
 ///
 /// ``index_cache_backend`` is mutually exclusive with
 /// ``index_cache_size_bytes``. ``metadata_cache_backend`` is mutually
