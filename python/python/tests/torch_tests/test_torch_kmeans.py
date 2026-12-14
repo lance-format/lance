@@ -35,11 +35,21 @@ def test_kmeans():
     assert len(cnts) == 4  # all cluster has data
 
 
-def test_kmeans_fit_reversed_numpy_vectors():
-    data = np.array([[0, 0], [0, 2]], dtype="f")[::-1]
-    model = KMeans(1, seed=1, max_iters=1, device="cpu")
+@pytest.mark.parametrize(
+    "centroids,expected",
+    [
+        (None, [[4.5, 0.5]]),
+        (torch.tensor([[0.0, 2.0], [8.0, 0.0]]), [[0, 1], [9, 0]]),
+    ],
+    ids=["random", "preset"],
+)
+def test_kmeans_fit_reversed_numpy_vectors(centroids, expected):
+    data = np.array([[0, 0], [0, 2], [8, 0], [10, 0]], dtype="f")[::-1]
+    model = KMeans(
+        len(expected), centroids=centroids, seed=1, max_iters=1, device="cpu"
+    )
     model.fit(data)
-    assert model.centroids.tolist() == [[0, 1]]
+    assert model.centroids.tolist() == expected
 
 
 def test_kmeans_transform_reversed_numpy_vectors():
