@@ -732,15 +732,14 @@ impl DecodeMiniBlockTask {
 
         // A partial range can omit nearly all payload bytes. Reserve only
         // complete chunks, once each, without pre-decoding compressed offsets.
-        let mut previous = None;
+        let mut last_reserved = None;
         let mut bytes = 0_u64;
         for (inst, chunk) in &self.instructions {
-            if previous.is_some_and(|idx| idx >= chunk.chunk_idx) {
-                continue;
-            }
-            previous = Some(chunk.chunk_idx);
-            if inst.rows_to_take == chunk.items_in_chunk {
+            if inst.rows_to_take == chunk.items_in_chunk
+                && last_reserved.is_none_or(|idx| idx < chunk.chunk_idx)
+            {
                 bytes = bytes.checked_add(chunk.data.len() as u64)?;
+                last_reserved = Some(chunk.chunk_idx);
             }
         }
         // Stored headers and offsets can push a hint beyond the payload limit
@@ -3921,9 +3920,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::single_chunk(false, false)]
+    #[case::partial_only(true, false)]
+    #[case::partial_then_complete_twice(true, true)]
     fn test_sparse_binary_builder_capacity(
+        #[case] cross_chunk: bool,
+        #[case] repeat_complete: bool,
         #[values(32, 64)] bits: u8,
-        #[values(false, true)] cross_chunk: bool,
     ) {
         let payload = binary_value_buffer(&[b"a", &[0; 8192], b"xyz", b""], bits);
         let mut task = sparse_task(
@@ -3932,30 +3935,63 @@ mod tests {
             Arc::new(BinaryMiniBlockDecompressor::new(bits).unwrap()),
         );
         if cross_chunk {
+            let second =
+                miniblock_chunk(&binary_value_buffer(&[b"a", b"", b"xyz", b""], bits), false);
             for (inst, chunk) in &mut task.instructions[1..] {
                 inst.chunk_instructions.chunk_idx = 1;
                 chunk.chunk_idx = 1;
+                chunk.data = second.clone();
             }
+            if repeat_complete {
+                // The first read of chunk 1 is partial. Both later reads are complete.
+                for (inst, _) in &mut task.instructions[2..] {
+                    inst.chunk_instructions.rows_to_skip = 0;
+                    inst.chunk_instructions.rows_to_take = 4;
+                    inst.rows_to_take = 4;
+                }
+            }
+            let first = task
+                .value_decompressor
+                .decompress_range(vec![LanceBuffer::from(payload)], 4, 2..4)
+                .unwrap();
+            let expected = if repeat_complete {
+                second.len() as u64
+            } else {
+                0
+            };
+            assert_eq!(
+                task.builder_capacity(&first, std::iter::once(0..2)),
+                Some(expected)
+            );
         }
         let decoded = Box::new(task).decode().unwrap();
         let values = decoded.data.as_variable_width_ref().unwrap();
-        assert_eq!(values.data.as_ref(), b"xyzaxyzxyz");
-        let capacity = values.data.clone().into_buffer().capacity();
-        if cross_chunk {
-            assert!(capacity <= 2 * values.data.len());
+        let (expected, offsets): (&[u8], &[i64]) = if repeat_complete {
+            (b"xyzaaxyzaxyz", &[0, 3, 3, 4, 5, 5, 8, 8, 9, 9, 12, 12])
         } else {
-            assert_eq!(capacity, values.data.len());
+            (b"xyzaxyzxyz", &[0, 3, 3, 4, 7, 10, 10])
+        };
+        assert_eq!(values.data.as_ref(), expected);
+        if !cross_chunk {
+            assert_eq!(
+                values.data.clone().into_buffer().capacity(),
+                values.data.len()
+            );
         }
         assert_eq!(values.bits_per_offset, bits);
         if bits == 32 {
-            assert_eq!(
-                values.offsets.borrow_to_typed_view::<i32>().as_ref(),
-                &[0, 3, 3, 4, 7, 10, 10]
-            );
+            let actual = values
+                .offsets
+                .borrow_to_typed_view::<i32>()
+                .iter()
+                .copied()
+                .map(i64::from)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, offsets);
         } else {
             assert_eq!(
                 values.offsets.borrow_to_typed_view::<i64>().as_ref(),
-                &[0, 3, 3, 4, 7, 10, 10]
+                offsets
             );
         }
     }
