@@ -1861,6 +1861,47 @@ impl StructuralCompositeDecodeArrayTask {
         unraveler: &mut CompositeRepDefUnraveler,
     ) -> Result<Arc<dyn Array>> {
         let validity = unraveler.unravel_validity(array.len())?;
+        if let Some(validity) = &validity
+            && validity.len() != array.len()
+        {
+            return Err(Error::invalid_input_source(
+                format!(
+                    "Structural validity has {} entries for an array with {} values",
+                    validity.len(),
+                    array.len()
+                )
+                .into(),
+            ));
+        }
+        // A sparse page masked entirely by an ancestor contributes null keys and
+        // no entries. Only now can we reuse a merged value without consuming an
+        // extra dictionary key. Null key bytes from concat need not be in bounds.
+        if let DataType::Dictionary(key_type, _) = array.data_type()
+            && let Some(keys) = array.nulls()
+            && keys.null_count() != 0
+            && unraveler.has_sparse()
+            && !validity
+                .as_ref()
+                .is_some_and(|validity| validity.contains(keys))
+        {
+            let data = array.to_data();
+            let width = key_type.byte_width();
+            let mut indices = arrow_buffer::MutableBuffer::from_len_zeroed(array.len() * width);
+            let source = &data.buffers()[0].as_slice()[data.offset() * width..];
+            for (start, end) in keys.valid_slices() {
+                let range = start * width..end * width;
+                indices.as_slice_mut()[range.clone()].copy_from_slice(&source[range]);
+            }
+            let mut builder = data.into_builder().offset(0).buffers(vec![indices.into()]);
+            if array.as_any_dictionary().values().is_empty() {
+                let value = super::structure::valid_placeholder(arrow_data::ArrayData::new_null(
+                    array.as_any_dictionary().values().data_type(),
+                    1,
+                ))?;
+                builder = builder.child_data(vec![value]);
+            }
+            return Ok(make_array(builder.nulls(validity).build()?));
+        }
         let Some(validity) = validity else {
             if matches!(array.data_type(), DataType::Struct(fields) if fields.is_empty()) {
                 return Ok(Arc::new(arrow_array::StructArray::new_empty_fields(
@@ -1873,16 +1914,6 @@ impl StructuralCompositeDecodeArrayTask {
         if array.data_type() == &DataType::Null {
             // We unravel from a null array but we don't add the null buffer because arrow-rs doesn't like it
             return Ok(array);
-        }
-        if validity.len() != array.len() {
-            return Err(Error::invalid_input_source(
-                format!(
-                    "Structural validity has {} entries for an array with {} values",
-                    validity.len(),
-                    array.len()
-                )
-                .into(),
-            ));
         }
         // SAFETY: The array buffers have already been validated and the null buffer length
         // matches the array. We are only attaching the null buffer here.

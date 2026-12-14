@@ -338,6 +338,58 @@ fn intersect_ranges(left: &[Range<u64>], right: &[Range<u64>]) -> Vec<Range<u64>
 pub(in crate::encodings::logical::primitive) enum LeafPositions {
     Set(SparsePositionPlan),
     Runs(Vec<(Range<u64>, u64)>),
+    Masked(Vec<MaskedRun>),
+}
+
+// Each null in an arithmetic progression masks one leaf or a whole FSL group.
+// Keep source coordinates when slicing so a selection may cut through a group.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::encodings::logical::primitive) struct MaskedRun {
+    output: Range<u64>,
+    source: u64,
+    ordinal: u64,
+    nulls: SparsePositionPlan,
+    width: u64,
+}
+
+impl MaskedRun {
+    fn rank(&self, slot: u64) -> u64 {
+        let group = slot / self.width;
+        let masked = self.nulls.rank(group) * self.width
+            + if self.nulls.contains(group) {
+                slot % self.width
+            } else {
+                0
+            };
+        slot - masked
+    }
+
+    fn ordinal_at(&self, output: u64) -> u64 {
+        self.ordinal
+            + (self.rank(self.source + (output - self.output.start)) - self.rank(self.source))
+    }
+
+    fn ranges(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        let (start, step, _) = self.nulls.progression().unwrap();
+        let end = self.source + (self.output.end - self.output.start);
+        let first = self.nulls.rank(self.source / self.width);
+        let last = self.nulls.rank(end.div_ceil(self.width));
+        let mut cursor = self.source;
+        (first..=last).filter_map(move |i| {
+            let stop = if i == last {
+                end
+            } else {
+                (start + i * step) * self.width
+            };
+            let begin = cursor;
+            if i != last {
+                cursor = stop + self.width;
+            }
+            (begin < stop).then(|| {
+                self.output.start + (begin - self.source)..self.output.start + (stop - self.source)
+            })
+        })
+    }
 }
 
 struct LeafSelection {
@@ -372,6 +424,7 @@ impl LeafPositions {
     pub(in crate::encodings::logical::primitive) fn len(&self) -> u64 {
         match self {
             Self::Set(set) => set.len(),
+            Self::Masked(runs) => runs.last().map_or(0, |run| run.ordinal_at(run.output.end)),
             Self::Runs(runs) => runs
                 .last()
                 .map_or(0, |(run, ordinal)| ordinal + (run.end - run.start)),
@@ -385,6 +438,7 @@ impl LeafPositions {
     fn deep_size(&self) -> usize {
         match self {
             Self::Set(set) => set.deep_size(),
+            Self::Masked(runs) => runs.capacity() * std::mem::size_of::<MaskedRun>(),
             Self::Runs(runs) => runs.capacity() * std::mem::size_of::<(Range<u64>, u64)>(),
         }
     }
@@ -392,6 +446,14 @@ impl LeafPositions {
     fn contains(&self, slot: u64) -> bool {
         match self {
             Self::Set(set) => set.contains(slot),
+            Self::Masked(runs) => runs
+                .get(runs.partition_point(|run| run.output.end <= slot))
+                .is_some_and(|run| {
+                    run.output.contains(&slot)
+                        && !run
+                            .nulls
+                            .contains((run.source + (slot - run.output.start)) / run.width)
+                }),
             Self::Runs(runs) => runs
                 .get(runs.partition_point(|(run, _)| run.end <= slot))
                 .is_some_and(|(run, _)| run.contains(&slot)),
@@ -401,9 +463,12 @@ impl LeafPositions {
     fn ranges(&self) -> impl Iterator<Item = Range<u64>> + '_ {
         match self {
             Self::Set(set) => itertools::Either::Left(positions_as_ranges(set)),
-            Self::Runs(runs) => {
-                itertools::Either::Right(runs.iter().map(|(range, _)| range.clone()))
-            }
+            Self::Runs(runs) => itertools::Either::Right(itertools::Either::Left(
+                runs.iter().map(|(range, _)| range.clone()),
+            )),
+            Self::Masked(runs) => itertools::Either::Right(itertools::Either::Right(
+                runs.iter().flat_map(MaskedRun::ranges),
+            )),
         }
     }
 
@@ -414,6 +479,41 @@ impl LeafPositions {
                 return Ok(LeafSelection {
                     positions: Self::Set(selected.positions),
                     ordinal_ranges: selected.ordinal_ranges,
+                });
+            }
+            Self::Masked(runs) => {
+                validate_slice_ranges(ranges, slots, label)?;
+                let mut selected = Vec::new();
+                let mut ordinal_ranges = Vec::new();
+                let mut output_base = 0;
+                let mut ordinal = 0;
+                for range in ranges {
+                    let first = runs.partition_point(|run| run.output.end <= range.start);
+                    for run in runs[first..]
+                        .iter()
+                        .take_while(|run| run.output.start < range.end)
+                    {
+                        let start = run.output.start.max(range.start);
+                        let end = run.output.end.min(range.end);
+                        let stored = run.ordinal_at(start)..run.ordinal_at(end);
+                        if stored.is_empty() {
+                            continue;
+                        }
+                        let output = output_base + (start - range.start);
+                        selected.push(MaskedRun {
+                            output: output..output + (end - start),
+                            source: run.source + (start - run.output.start),
+                            ordinal,
+                            ..run.clone()
+                        });
+                        ordinal += stored.end - stored.start;
+                        push_coalesced_range(&mut ordinal_ranges, stored);
+                    }
+                    output_base += range.end - range.start;
+                }
+                return Ok(LeafSelection {
+                    positions: Self::Masked(selected),
+                    ordinal_ranges,
                 });
             }
             Self::Runs(runs) => runs,
@@ -449,6 +549,7 @@ impl LeafPositions {
 /// only after the requested values have been decoded.
 fn materialized_positions(plan: &SparseStructuralPlan, rows: u64) -> Result<LeafPositions> {
     let mut ranges = vec![0..rows];
+    let mut mask = None;
     for (layer_index, layer) in plan.layers.iter().enumerate() {
         let (slots, validity) = match layer {
             SparseStructuralLayerPlan::Validity {
@@ -472,11 +573,25 @@ fn materialized_positions(plan: &SparseStructuralPlan, rows: u64) -> Result<Leaf
         if layer_index + 1 == plan.layers.len()
             && matches!(layer, SparseStructuralLayerPlan::Validity { .. })
             && ranges.as_slice() == [0..slots]
+            && mask.is_none()
             && validity.meaning == SparseValidityMeaning::ValidPositions
         {
             return Ok(LeafPositions::Set(validity.positions.clone()));
         }
-        ranges = intersect_ranges(&ranges, &valid_ranges(validity, slots));
+        // Below the last variable list the mapping to leaf slots is linear.
+        // Defer the arithmetic complement instead of building one run per null.
+        if mask.is_none()
+            && slots != 0
+            && validity.meaning == SparseValidityMeaning::NullPositions
+            && matches!(validity.positions, SparsePositionPlan::Arithmetic { .. })
+            && !plan.layers[layer_index..]
+                .iter()
+                .any(|layer| matches!(layer, SparseStructuralLayerPlan::List { .. }))
+        {
+            mask = Some((&validity.positions, plan.num_visible_items / slots));
+        } else {
+            ranges = intersect_ranges(&ranges, &valid_ranges(validity, slots));
+        }
         match layer {
             SparseStructuralLayerPlan::Validity { .. } => {}
             SparseStructuralLayerPlan::List {
@@ -503,6 +618,24 @@ fn materialized_positions(plan: &SparseStructuralPlan, rows: u64) -> Result<Leaf
                 }
             }
         }
+    }
+    if let Some((nulls, width)) = mask {
+        let mut ordinal = 0;
+        let runs = ranges
+            .into_iter()
+            .map(|output| {
+                let run = MaskedRun {
+                    source: output.start,
+                    output,
+                    ordinal,
+                    nulls: nulls.clone(),
+                    width,
+                };
+                ordinal = run.ordinal_at(run.output.end);
+                run
+            })
+            .collect();
+        return Ok(LeafPositions::Masked(runs));
     }
     LeafPositions::from_ranges(ranges, plan.num_visible_items)
 }
@@ -2063,7 +2196,11 @@ impl PlanarSparseTask {
                 repdef: RepDefUnraveler::new_sparse(self.plan),
             });
         } else if self.tasks.is_empty() {
-            if needs_valid_placeholder(&self.plan) {
+            // Empty dictionary selections must contribute no entries to a cross-page
+            // merge. Restore valid masked keys after concatenation in the field decoder.
+            if !matches!(self.data_type, DataType::Dictionary(..))
+                && needs_valid_placeholder(&self.plan)
+            {
                 return Ok(DecodedPage {
                     data: super::super::structure::placeholder_values(
                         &self.data_type,
@@ -2823,7 +2960,7 @@ mod tests {
         let mut reader = scheduler(&page, &field).unwrap();
         initialize(&mut reader, &io).await.unwrap();
         recorder.requests.lock().unwrap().clear();
-        let mut decoder = reader
+        let decoder = reader
             .schedule_ranges(&[0..2], &io)
             .unwrap()
             .remove(0)
@@ -2833,14 +2970,21 @@ mod tests {
         let estimate = decoder.decoded_dictionary_bytes(2).unwrap();
         assert_eq!(estimate.dictionary_items, u64::from(valid_leaf));
         let empty = decoder.all_null_size(2).unwrap().unwrap();
-        let data = decoder
+        let field = Arc::new(ArrowField::new("values", array.data_type().clone(), true));
+        let mut field_decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        field_decoder
+            .accept_page(LoadedPageShard {
+                decoder,
+                path: VecDeque::new(),
+            })
+            .unwrap();
+        let data = field_decoder
             .drain(2)
             .unwrap()
             .decode()
             .unwrap()
-            .data
-            .into_arrow(array.data_type().clone(), true)
-            .unwrap();
+            .array
+            .to_data();
         data.validate_full().unwrap();
         assert_eq!(data.child_data()[0].len(), usize::from(valid_leaf));
         assert_eq!(data.null_count(), if valid_leaf { 0 } else { 2 });
@@ -3506,16 +3650,15 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    #[case::leaf(1)]
-    #[case::ancestor(3)]
-    fn sparse_null_runs_preserve_ordinals(#[case] dimension: u64) {
-        let rows = 10_000_000;
+    fn positions_with_null_groups(
+        rows: u64,
+        dimension: u64,
+        positions: SparsePositionPlan,
+    ) -> LeafPositions {
         let slots = rows * dimension;
-        let hole = slots / 2;
         let validity = SparseValiditySet {
             meaning: SparseValidityMeaning::NullPositions,
-            positions: SparsePositionPlan::range(rows / 2, 1),
+            positions,
         };
         let layers = if dimension == 1 {
             vec![SparseStructuralLayerPlan::Validity {
@@ -3538,14 +3681,114 @@ mod tests {
                 },
             ]
         };
-        let positions = materialized_positions(
+        materialized_positions(
             &SparseStructuralPlan {
                 layers,
                 num_visible_items: slots,
             },
             rows,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::leaf(1)]
+    #[case::ancestor(2)]
+    fn arithmetic_nulls_preserve_compact_ordinals(#[case] dimension: u64) {
+        let rows = 30_000_000;
+        let slots = rows * dimension;
+        let positions = positions_with_null_groups(
+            rows,
+            dimension,
+            SparsePositionPlan::Arithmetic {
+                start: 1,
+                step: 3,
+                len: rows / 3,
+            },
+        );
+        assert!(
+            positions.deep_size() < 1024,
+            "retained {} bytes",
+            positions.deep_size()
+        );
+        let full = positions.select(&[0..slots], slots, "full").unwrap();
+        assert_eq!(full.ordinal_ranges, [0..slots / 3 * 2]);
+        assert!(full.positions.deep_size() < 1024);
+        assert_eq!(
+            full.positions.ranges().take(2).collect::<Vec<_>>(),
+            [0..dimension, 2 * dimension..4 * dimension]
+        );
+        let hole = (rows - 2) * dimension;
+        let selected = positions
+            .select(&[hole - 1..hole + dimension + 1], slots, "partial")
+            .unwrap();
+        let before = slots / 3 * 2 - dimension;
+        assert_eq!(selected.ordinal_ranges, [before - 1..before + 1]);
+        assert_eq!(
+            selected.positions.ranges().collect::<Vec<_>>(),
+            [0..1, dimension + 1..dimension + 2]
+        );
+        assert!(
+            positions
+                .select(&[hole..hole + 1], slots, "null")
+                .unwrap()
+                .ordinal_ranges
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn arithmetic_nulls_intersect_ancestor_ranges() {
+        let plan = SparseStructuralPlan {
+            layers: vec![
+                SparseStructuralLayerPlan::FixedSizeList {
+                    num_slots: 6,
+                    dimension: 2,
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::NullPositions,
+                        positions: SparsePositionPlan::range(2, 1),
+                    },
+                },
+                SparseStructuralLayerPlan::Validity {
+                    num_slots: 12,
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::NullPositions,
+                        positions: SparsePositionPlan::Arithmetic {
+                            start: 1,
+                            step: 3,
+                            len: 4,
+                        },
+                    },
+                },
+            ],
+            num_visible_items: 12,
+        };
+        let positions = materialized_positions(&plan, 6).unwrap();
+        let expected = [0, 2, 3, 6, 8, 9, 11];
+        assert_eq!(positions.ranges().flatten().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            (0..12)
+                .filter(|&i| positions.contains(i))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let selected = positions.select(&[1..7, 9..12], 12, "partial").unwrap();
+        assert_eq!(selected.ordinal_ranges, [1..4, 5..7]);
+        assert_eq!(
+            selected.positions.ranges().flatten().collect::<Vec<_>>(),
+            [1, 2, 5, 6, 8]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::leaf(1)]
+    #[case::ancestor(3)]
+    fn sparse_null_runs_preserve_ordinals(#[case] dimension: u64) {
+        let rows = 10_000_000;
+        let slots = rows * dimension;
+        let hole = slots / 2;
+        let positions =
+            positions_with_null_groups(rows, dimension, SparsePositionPlan::range(rows / 2, 1));
         assert_eq!(positions.len(), slots - dimension);
         assert!(positions.deep_size() < 1024);
         let selected = positions

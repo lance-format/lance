@@ -3026,6 +3026,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn masked_fsl_dictionary_does_not_consume_a_key_across_pages() {
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..128).map(|i| format!("value-{i}")),
+        ));
+        let keys = Int8Array::from_iter_values(0..=127);
+        let dictionary = DictionaryArray::new(keys, values);
+        let child = StructArray::from(vec![(
+            Arc::new(Field::new("x", dictionary.data_type().clone(), false)),
+            Arc::new(dictionary) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", child.data_type().clone(), false));
+        let field = Field::new("vectors", DataType::FixedSizeList(item.clone(), 2), true)
+            .with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            )]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mut decoder =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        for masked in [true, false] {
+            let vectors = FixedSizeListArray::new(
+                item.clone(),
+                2,
+                Arc::new(child.clone()),
+                masked.then(|| NullBuffer::from_iter((0..64).map(|i| i != 0))),
+            );
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap();
+            let encoded = encode_batch(
+                &batch,
+                Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+                test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap();
+            load_struct_pages(&mut decoder, &encoded, &[0..if masked { 1 } else { 64 }]).await;
+        }
+        let decoded = decoder.drain(65).unwrap().decode().unwrap().array;
+        decoded.to_data().validate_full().unwrap();
+        let vectors = decoded.as_struct().column(0).as_fixed_size_list();
+        assert!(vectors.is_null(0));
+        assert_eq!(vectors.null_count(), 1);
+        assert_eq!(vectors.values().null_count(), 0);
+        assert_eq!(vectors.values().as_struct().column(0).null_count(), 0);
+        assert_eq!(vectors.values().slice(2, 128).as_struct(), &child);
+    }
+
+    #[tokio::test]
     async fn sparse_null_fsl_with_valid_struct_children() {
         let child = StructArray::from(vec![(
             Arc::new(Field::new("x", DataType::Int32, false)),
