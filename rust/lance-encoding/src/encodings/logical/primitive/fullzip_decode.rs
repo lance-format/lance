@@ -3067,6 +3067,8 @@ pub(super) mod tests {
     };
     use crate::encodings::physical::constant::ConstantDecompressor;
     use crate::encodings::physical::fsst::FsstPerValueEncoder;
+    #[cfg(feature = "zstd")]
+    use crate::encodings::physical::general::FixedWidthGeneralPerValueCompressor;
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::metadata::compressive_encoding::Compression;
     use crate::repdef::{ControlWordParser, DefinitionInterpretation};
@@ -4288,10 +4290,15 @@ pub(super) mod tests {
         compressor: &dyn PerValueCompressor,
         values: &[&str],
     ) -> VariableFullZipDecoder {
-        use crate::repdef::{ControlWordParser, DefinitionInterpretation};
-
         let array = StringArray::from_iter_values(values.iter().copied());
-        let (encoded, encoding) = compressor.compress(DataBlock::from_array(array)).unwrap();
+        compressed_full_zip_page(compressor, DataBlock::from_array(array))
+    }
+
+    fn compressed_full_zip_page(
+        compressor: &dyn PerValueCompressor,
+        values: DataBlock,
+    ) -> VariableFullZipDecoder {
+        let (encoded, encoding) = compressor.compress(values).unwrap();
         let PerValueDataBlock::Variable(encoded) = encoded else {
             panic!("variable-width compressor returned a fixed-width block");
         };
@@ -4346,11 +4353,46 @@ pub(super) mod tests {
         VariableFullZipDecoder::new(
             details,
             std::collections::VecDeque::from([LanceBuffer::from(zipped)]),
-            values.len() as u64,
+            encoded.num_values,
             32,
             32,
         )
         .unwrap()
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_fullzip_general_rows_share_page_only_until_decode() {
+        let rows = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+            4,
+            Arc::new(UInt8Array::from_iter_values(0..12)),
+            None,
+        );
+        let compressor = FixedWidthGeneralPerValueCompressor::new(CompressionConfig::new(
+            CompressionScheme::Zstd,
+            Some(0),
+        ));
+        let mut decoder =
+            compressed_full_zip_page(&compressor, DataBlock::from_array(rows.clone()));
+        let page = decoder.data.clone().into_buffer();
+        let task = decoder.drain(2).unwrap();
+        drop(decoder);
+        assert!(page.strong_count() > 1, "partial drain copied the frames");
+
+        let decoded = task.decode().unwrap();
+        assert_eq!(
+            page.strong_count(),
+            1,
+            "output retained the compressed page"
+        );
+        let actual = make_array(
+            decoded
+                .data
+                .into_arrow(rows.data_type().clone(), true)
+                .unwrap(),
+        );
+        assert_eq!(actual.as_ref(), &rows.slice(0, 2));
     }
 
     #[cfg(feature = "zstd")]

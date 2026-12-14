@@ -11,6 +11,12 @@ pub(super) struct PauseNewHistory {
     barrier: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
+pub(super) fn fixed_clock() -> impl CommitLifecycleHook {
+    PauseNewHistory {
+        barrier: Mutex::new(None),
+    }
+}
+
 impl PauseNewHistory {
     pub(super) fn new() -> (Arc<Self>, oneshot::Receiver<()>, mpsc::Sender<()>) {
         let (reached, wait_for_create) = oneshot::channel();
