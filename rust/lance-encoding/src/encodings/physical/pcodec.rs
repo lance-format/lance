@@ -663,8 +663,23 @@ mod tests {
             .with_item_type(&item_type)
             .compress(MiniBlockCompressionContext::new(0, true, true), page)
             .unwrap();
-        let columns = pco::standalone::simple_decompress::<i64>(&compressed.data[0]).unwrap();
-        assert_eq!(columns, [1, 5, -2, 6, 3, 7, 4, -8]);
+        let (file, mut src) = FileDecompressor::new(compressed.data[0].as_ref()).unwrap();
+        for limb in [[1, 5], [-2, 6], [3, 7], [4, -8]] {
+            let DecompressorItem::Chunk(mut chunk) =
+                file.chunk_decompressor::<i64, _>(src).unwrap()
+            else {
+                panic!("missing decimal limb {limb:?}");
+            };
+            assert_eq!(chunk.n(), 2);
+            let mut values = [0; 2];
+            chunk.read(&mut values).unwrap();
+            assert_eq!(values, limb);
+            src = chunk.into_src();
+        }
+        assert!(matches!(
+            file.chunk_decompressor::<i64, _>(src).unwrap(),
+            DecompressorItem::EndOfData([])
+        ));
         assert_eq!(decompress_chunks(&compressed, &encoding), expected);
     }
 
