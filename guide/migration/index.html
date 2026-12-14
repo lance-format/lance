@@ -159,6 +159,15 @@ increments the shared major version number.</p>
   need no rebuild. See <a href="../full_text_search/#maintain-full-text-indexes">Maintain full-text indexes</a>.</p>
 </li>
 <li>
+<p>The code analyzer also keeps plural acronyms together when splitting
+  identifiers. A query for <code>user_ids</code> now matches <code>userIDs</code>, and both <code>URL</code>
+  and <code>URLs</code> match <code>parseURLs</code>. It also keeps <code>IPv</code> together in <code>IPv6Address</code>.
+  Rebuild existing code indices with <code>split_identifiers=True</code> and the same
+  options as above. With either value of <code>preserve_original</code>, AND and phrase
+  queries can miss older rows until the rebuild because their stored subwords
+  and positions differ.</p>
+</li>
+<li>
 <p>Full-text dataset searches previously treated Python's <code>fuzziness=None</code> and
   Java's <code>Optional.empty()</code> as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact
