@@ -978,7 +978,7 @@
     stats(card);
     var url = cardUrl(card);
     // the link sits inside the text, so X gets no separate url= to append
-    $("[data-lc-share]").href = "https://x.com/intent/post?text=" + encodeURIComponent(shareText(card, url, true));
+    $("[data-lc-share]").href = "https://x.com/intent/post?text=" + encodeURIComponent(shareText(card, url, "@lancedb"));
     $("[data-lc-save-card]").hidden = !card.collectible;
     // LinkedIn's share link takes only a URL (it attaches the card as the link
     // preview); the post itself is copied on click for the person to paste
@@ -1083,13 +1083,14 @@
     axis.appendChild(el("span", null, rs[rs.length - 1].tag + " · " + rs[rs.length - 1].date.slice(0, 7)));
   }
   // Written for the person sharing their own card; they can edit it before posting.
-  // Only X turns a typed @handle into a mention, so LinkedIn gets the hashtag alone.
+  // Only X turns a pasted @handle into a real mention; on LinkedIn it stays text
+  // until the person retypes it, which the note under the buttons asks for.
   function shareText(card, url, mention) {
     var no = "contributor No. " + pad(card.no);
     var who = card.tier === "pmc" ? ["I'm on the Lance PMC, and " + no, "#LancePMC"]
       : card.tier === "maintainer" ? ["I'm a Lance Maintainer, and " + no, "#LanceMaintainer"]
       : ["I'm Lance " + no, "#LanceContributor"];
-    return who[0] + ". Check out my card!" + (url ? " " + url : "") + "\n\n" + (mention ? "@lancedb " : "") + who[1];
+    return who[0] + ". Check out my card!" + (url ? " " + url : "") + "\n\n" + mention + " " + who[1];
   }
   function collectibleUrl(card) {
     return (window.LC_ASSETS && window.LC_ASSETS[card.collectible]) ||
@@ -1181,7 +1182,7 @@
     });
     $("[data-lc-linkedin]").addEventListener("click", function () {
       if (!current || !navigator.clipboard) return;
-      navigator.clipboard.writeText(shareText(current, "", false))
+      navigator.clipboard.writeText(shareText(current, "", "@LanceDB"))
         .then(function () { toast("Post copied. Paste it into LinkedIn"); }, function () {});
     });
     $("[data-lc-next]").addEventListener("click", function () { showCollectible(true); });
