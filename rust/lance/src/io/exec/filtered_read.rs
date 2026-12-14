@@ -105,7 +105,7 @@ use super::read_budget::{
     self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
     UnitSplitter,
 };
-use super::scalar_index::ScalarIndexExec;
+use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };
@@ -2711,7 +2711,7 @@ impl FilteredReadExec {
             IndexExprResultWireFormat::ThreeVariant,
         ]
         .iter()
-        .any(|format| schema.fields() == format.schema().fields())
+        .any(|format| format.matches_schema(schema))
     }
 
     /// The input columns that carry through to the output: identity columns
@@ -3075,6 +3075,7 @@ impl FilteredReadExec {
                         Error::internal("Index search did not yield any results".to_string())
                     })??;
                     let mut idx = EvaluatedIndex::try_from_arrow(&index_search_result)?;
+                    idx.index_result = finalize_to_row_addrs(&dataset, idx.index_result).await?;
                     // `overlay_block` is always constructed as a block list (see
                     // `Scanner::stale_rows_block_mask`), so `block_list()` is always `Some`.
                     if let Some(block_list) =
@@ -4555,7 +4556,7 @@ mod tests {
         scalar::{ScalarIndexParams, expression::create_filter_plan},
     };
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
     use tracing_subscriber::{
         Layer,
@@ -5263,10 +5264,14 @@ mod tests {
     /// Pruning must use the upper bound of an inexact result. The lower bound alone contains row
     /// 3, while row 13 is only a possible match in the upper bound and must still be read.
     #[rstest]
-    #[case::address(false)]
-    #[case::stable(true)]
+    #[case::address(false, MaskDomain::RowAddress)]
+    #[case::stable(true, MaskDomain::RowAddress)]
+    #[case::stable_ids(true, MaskDomain::RowId)]
     #[tokio::test]
-    async fn test_refined_index_prunes_from_upper_bound(#[case] uses_stable_row_ids: bool) {
+    async fn test_refined_index_prunes_from_upper_bound(
+        #[case] uses_stable_row_ids: bool,
+        #[case] domain: MaskDomain,
+    ) {
         let (_tmp_path, dataset) = metadata_pruning_dataset(uses_stable_row_ids).await;
 
         let mut fragments = dataset.fragments().as_ref().clone();
@@ -5274,17 +5279,16 @@ mod tests {
             fragment.physical_rows = None;
             fragment.files[0].path = "must-not-open.lance".to_string();
         }
-        // The index mask is always address-domain, regardless of whether the
-        // dataset uses stable row ids — only the physical read underneath cares
-        // about that distinction.
-        let candidate =
-            |fragment_id, offset| -> u64 { RowAddress::new_from_parts(fragment_id, offset).into() };
-        let definite_row = candidate(0, 3);
-        let possible_row = candidate(1, 3);
+        // Row 13 is at offset 3 in fragment 1.
+        let possible_row = match domain {
+            MaskDomain::RowAddress => RowAddress::new_from_parts(1, 3).into(),
+            MaskDomain::RowId => 13,
+        };
         let result = IndexExprResult::new(
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row])),
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row, possible_row])),
-        );
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3])),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3, possible_row])),
+        )
+        .with_domain(domain);
         let index_input = index_result_input(result, &fragments);
 
         let options =
