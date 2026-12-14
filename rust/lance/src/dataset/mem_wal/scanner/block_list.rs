@@ -210,6 +210,12 @@ pub async fn compute_source_block_lists(
     for (shard, mut gens) in by_shard {
         // Newest-first: a gen's blocked list is its own shard's newer gens.
         gens.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
+        if let Some(pair) = gens.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::invalid_input(format!(
+                "duplicate LSM sources for shard {} generation {:?}",
+                shard, pair[0].0
+            )));
+        }
         let mut newer: Vec<GenMembership> = Vec::new();
         for (generation, membership) in gens {
             if !newer.is_empty() {
@@ -877,5 +883,21 @@ mod tests {
             .await
             .unwrap();
         assert!(blocks(&sets, 5).await);
+    }
+
+    #[tokio::test]
+    async fn compute_source_block_lists_rejects_duplicate_shard_generation() {
+        let shard = Uuid::new_v4();
+        let sources = vec![
+            active_source(shard, 5, &[1, 2]),
+            active_source(shard, 5, &[2, 3]),
+        ];
+        let err = compute_source_block_lists(&sources, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate LSM sources"),
+            "unexpected error: {err}"
+        );
     }
 }

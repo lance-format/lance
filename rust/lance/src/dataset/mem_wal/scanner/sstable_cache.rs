@@ -26,16 +26,16 @@ use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::ObjectStoreParams;
 
-use crate::dataset::mem_wal::util::{derived_store_params, sstable_shard_uri_prefix};
+use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::{Dataset, DatasetBuilder};
 use crate::session::Session;
 
 /// Build a [`DatasetBuilder`] configured to open an SSTable at `uri`.
 ///
-/// Adapts `store_params` with [`derived_store_params`] and grants the SSTable's
-/// parent shard URI prefix via `base_store_params`, so managed Blob v2 payloads
-/// stored in `{shard_uri}/blobs_{generation}` are authorized and read with the
-/// same credentials, storage options, and object-store wrappers as the SSTable.
+/// Adapts `store_params` with [`derived_store_params`] so path-bound bindings
+/// from the base table do not redirect the SSTable open. Managed Blob v2 bases
+/// under `{shard_uri}/blobs_{generation}` share the same storage authority as
+/// the SSTable and reuse its store configuration automatically.
 pub fn sstable_dataset_builder(
     uri: &str,
     session: Option<Arc<Session>>,
@@ -46,11 +46,8 @@ pub fn sstable_dataset_builder(
     if let Some(session) = session {
         builder = builder.with_session(session);
     }
-    if let Some(params) = derived.clone() {
+    if let Some(params) = derived {
         builder = builder.with_store_params(params);
-    }
-    if let Some(shard_prefix) = sstable_shard_uri_prefix(uri) {
-        builder = builder.with_base_store_params(shard_prefix, derived.unwrap_or_default());
     }
     builder
 }

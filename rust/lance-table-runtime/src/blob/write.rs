@@ -656,6 +656,11 @@ impl BlobPreprocessor {
                             )
                             .await?;
                         output.push(descriptor)?;
+                    } else if self.managed_base.is_some() {
+                        return Err(Error::invalid_input(format!(
+                            "Blob field '{}' row {row} carries a Packed sidecar descriptor (blob_id={id}), which cannot be written into a managed-blob output without registered write sources",
+                            field.name()
+                        )));
                     } else {
                         output.push_packed(id, BlobRange { offset, size })?;
                     }
@@ -665,6 +670,13 @@ impl BlobPreprocessor {
                         return Err(Error::invalid_input(format!(
                             "Blob field '{}' row {row} must register existing Dedicated payloads as a write source",
                             field.name()
+                        )));
+                    }
+                    if self.managed_base.is_some() {
+                        return Err(Error::invalid_input(format!(
+                            "Blob field '{}' row {row} carries a Dedicated sidecar descriptor (blob_id={}), which cannot be written into a managed-blob output without registered write sources",
+                            field.name(),
+                            blob_ids.value(row)
                         )));
                     }
                     output.push_dedicated(blob_ids.value(row), sizes.value(row))?;

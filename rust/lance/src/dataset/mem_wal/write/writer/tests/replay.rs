@@ -1359,7 +1359,11 @@ async fn test_replay_rejects_backwards_generation() {
         0,
         WalRetryConfig::default(),
     );
-    for (start_id, generation) in [(0, base_generation + 1), (10, base_generation)] {
+    for (start_id, generation) in [
+        (0, base_generation),
+        (10, base_generation + 1),
+        (20, base_generation),
+    ] {
         appender
             .append_for_generation(
                 vec![create_test_batch(&schema, start_id, 2)],

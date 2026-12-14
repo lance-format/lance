@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::schema::conform_to_storage_schema;
 use super::writer::{memtable_cannot_take, memtable_reached_flush_threshold};
+use crate::dataset::blob::prepared_blob_ids;
 use crate::dataset::mem_wal::index::MemIndexSpec;
 use crate::dataset::mem_wal::memtable::MemTable;
 use crate::dataset::mem_wal::memtable::batch_store::StoredBatch;
@@ -135,10 +136,24 @@ pub(super) async fn replay_memtable_from_wal(
                 if !entry.batches.is_empty() && !already_flushed {
                     // Start a new memtable where the entry's recorded generation
                     // changes. Entries with no generation use the size rule below.
+                    // Reject any gap (`generation > expected_generation`) rather
+                    // than silently folding a later generation's managed blobs
+                    // into an earlier generation's `blobs_{generation}` base.
                     if let Some(generation) = entry.generation
                         && generation > active.generation()
-                        && !active.batch_store().is_empty()
                     {
+                        let expected_generation = if active.batch_store().is_empty() {
+                            active.generation()
+                        } else {
+                            active.generation() + 1
+                        };
+                        if generation != expected_generation {
+                            return Err(Error::io(format!(
+                                "WAL entry at position {} has generation {} ahead of expected \
+                                 generation {} for shard {}",
+                                position, generation, expected_generation, shard_id
+                            )));
+                        }
                         let global_end = active.batch_store().global_end();
                         wal_flusher.advance_durable(global_end);
                         flush_replayed_memtable(
@@ -161,6 +176,20 @@ pub(super) async fn replay_memtable_from_wal(
                         .into_iter()
                         .map(|b| conform_to_storage_schema(b, &storage_schema, pk_columns))
                         .collect::<Result<Vec<_>>>()?;
+                    // Refuse legacy preassigned sidecar descriptors (`Packed`/`Dedicated`):
+                    // managed-blob flushes write to fresh generation directories and random
+                    // data file names, so sidecar IDs tied to an old data file would point
+                    // at missing objects if emitted silently.
+                    for batch in &batches {
+                        if !prepared_blob_ids(batch)?.is_empty() {
+                            return Err(Error::invalid_input(format!(
+                                "WAL entry at position {} for shard {} contains legacy Packed/Dedicated \
+                                 prepared Blob v2 sidecar descriptors that are incompatible with \
+                                 managed-blob MemWAL flushes; drain and flush the shard before upgrading",
+                                position, shard_id
+                            )));
+                        }
+                    }
 
                     let entry_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
                     // Replay cannot split a recorded generation: the rest would

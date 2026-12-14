@@ -214,6 +214,9 @@ pub fn generation_blobs_path(
 
 /// URI of a generation's managed Blob v2 base directory.
 ///
+/// Strips any query string from `base_uri` (e.g. external manifest parameters)
+/// before appending the shard-relative `blobs_{generation}` path.
+///
 /// Returns: `{base_uri}/{mem_wal_dir}/{shard_id}/blobs_{generation}`
 pub fn generation_blobs_uri(
     base_uri: &str,
@@ -221,32 +224,18 @@ pub fn generation_blobs_uri(
     shard_id: &Uuid,
     generation: u64,
 ) -> String {
+    let clean_base = base_uri
+        .split('?')
+        .next()
+        .unwrap_or(base_uri)
+        .trim_end_matches('/');
     format!(
         "{}/{}/{}/blobs_{}",
-        base_uri.trim_end_matches('/'),
+        clean_base,
         mem_wal_dir_name(dir_id),
         shard_id,
         generation
     )
-}
-
-/// Parent shard URI prefix for an SSTable URI (`{shard_uri}/{folder_name}` -> `{shard_uri}/`).
-///
-/// Used as the `base_store_params` prefix grant when opening an SSTable so
-/// managed Blob v2 payloads stored under `{shard_uri}/blobs_{generation}` are
-/// authorized outside the SSTable's own root.
-pub fn sstable_shard_uri_prefix(sstable_uri: &str) -> Option<String> {
-    let trimmed = sstable_uri.trim_end_matches('/');
-    let idx = trimmed.rfind('/')?;
-    let parent = &trimmed[..idx];
-    if parent.is_empty()
-        || parent.ends_with(':')
-        || parent.ends_with(":/")
-        || parent.ends_with("://")
-    {
-        return None;
-    }
-    Some(format!("{parent}/"))
 }
 
 /// Path to an SSTable directory.
@@ -408,22 +397,15 @@ mod tests {
             generation_blobs_uri("s3://bucket/my/dataset/", "abcd1234", &shard_id, 5),
             "s3://bucket/my/dataset/_abcd1234_mem_wal/550e8400-e29b-41d4-a716-446655440000/blobs_5"
         );
-
         assert_eq!(
-            sstable_shard_uri_prefix(
-                "s3://bucket/my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4_gen_5"
+            generation_blobs_uri(
+                "s3+ddb://bucket/my/dataset/?ddbTableName=meta",
+                "abcd1234",
+                &shard_id,
+                5
             ),
-            Some(
-                "s3://bucket/my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/".to_string()
-            )
+            "s3+ddb://bucket/my/dataset/_abcd1234_mem_wal/550e8400-e29b-41d4-a716-446655440000/blobs_5"
         );
-        assert_eq!(
-            sstable_shard_uri_prefix("file:///tmp/t/_mem_wal/shard/abc_gen_1/"),
-            Some("file:///tmp/t/_mem_wal/shard/".to_string())
-        );
-        assert_eq!(sstable_shard_uri_prefix("s3://bucket"), None);
-        assert_eq!(sstable_shard_uri_prefix("file:///only_one"), None);
-        assert_eq!(sstable_shard_uri_prefix("/only_one"), None);
 
         // Test with empty base path
         let empty_base = Path::from("");

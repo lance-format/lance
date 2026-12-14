@@ -396,11 +396,31 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
         "{}/_mem_wal/{}/{}",
         base_uri, config.shard_id, manifest.sstables[0].path
     );
-    // Opening a managed-blob SSTable without the shard prefix grant fails loudly.
-    let ungranted = Dataset::open(&generation_uri).await.unwrap_err();
-    assert!(
-        ungranted.to_string().contains("base_store_params"),
-        "{ungranted}"
+    // Same-authority sibling managed bases reuse the SSTable's store config
+    // automatically, so plain `Dataset::open` succeeds without base_store_params.
+    let direct = Arc::new(Dataset::open(&generation_uri).await.unwrap());
+    assert!(direct.manifest().has_managed_blobs());
+    assert_eq!(direct.version().version, 1);
+    let direct_blobs = direct.take_blobs_by_indices(&[0, 1], "blob").await.unwrap();
+    assert_eq!(
+        direct_blobs[0]
+            .as_ref()
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .as_ref(),
+        vec![7; 1024 * 1024].as_slice()
+    );
+    assert_eq!(
+        direct_blobs[1]
+            .as_ref()
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"abc"
     );
     let generation = sstable_dataset_builder(&generation_uri, None, None)
         .load()
@@ -1877,4 +1897,217 @@ fn test_view_slices_copy_only_their_rows() {
             );
         }
     }
+}
+
+/// Replaying an un-drained legacy WAL entry that carries `Packed` or `Dedicated`
+/// prepared sidecar descriptors must fail fast rather than emitting descriptors
+/// bound to a fresh random data file name whose sidecars do not exist.
+#[rstest]
+#[case::packed(BlobKind::Packed)]
+#[case::dedicated(BlobKind::Dedicated)]
+#[tokio::test]
+async fn test_replay_rejects_legacy_sidecar_prepared_blobs(#[case] legacy_kind: BlobKind) {
+    use crate::blob::{BlobDescriptor, BlobDescriptorArrayBuilder};
+    use crate::dataset::mem_wal::wal::WalRetryConfig;
+    use crate::dataset::mem_wal::{
+        TOMBSTONE, WalAppender, arrow_schema_with_field_ids, relax_non_pk_nullability,
+        schema_with_tombstone,
+    };
+    use arrow_array::{BooleanArray, Int32Array};
+    use lance_core::datatypes::Schema as LanceSchema;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let logical = create_blob_v2_batch(0, &[BlobTestValue::Bytes(b"seed".to_vec())]);
+    let schema = logical.schema();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        shard_id,
+        durable_write: true,
+        ..Default::default()
+    };
+
+    // Initialize shard at epoch 1 and close without writing any rows.
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri.clone(),
+        config.clone(),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let manifest_store = writer.manifest_store();
+    let epoch = writer.epoch();
+    writer.abort().await.unwrap();
+    drop(writer);
+
+    // Build a prepared batch with a legacy Packed/Dedicated sidecar descriptor.
+    let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+    let storage_schema = schema_with_tombstone(&relax_non_pk_nullability(
+        &arrow_schema_with_field_ids(&lance_schema),
+        &["id".to_string()],
+    ));
+    let mut blobs = BlobDescriptorArrayBuilder::new("blob")
+        .with_field_ids_of(storage_schema.field_with_name("blob").unwrap())
+        .unwrap();
+    match legacy_kind {
+        BlobKind::Packed => blobs
+            .push(BlobDescriptor::Packed {
+                blob_id: 1,
+                offset: 0,
+                size: 5,
+            })
+            .unwrap(),
+        BlobKind::Dedicated => blobs
+            .push(BlobDescriptor::Dedicated {
+                blob_id: 1,
+                size: 1024,
+            })
+            .unwrap(),
+        _ => unreachable!(),
+    }
+    let (blob_field, blob_array) = blobs.finish().unwrap().into_parts();
+    let prepared_schema = Arc::new(arrow_schema::Schema::new(vec![
+        storage_schema.field_with_name("id").unwrap().clone(),
+        blob_field,
+        storage_schema.field_with_name(TOMBSTONE).unwrap().clone(),
+    ]));
+    let legacy_batch = RecordBatch::try_new(
+        prepared_schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            blob_array,
+            Arc::new(BooleanArray::from(vec![false])),
+        ],
+    )
+    .unwrap();
+
+    let appender = WalAppender::with_claimed_epoch(
+        store.clone(),
+        base_path.clone(),
+        "",
+        shard_id,
+        manifest_store,
+        epoch,
+        0,
+        WalRetryConfig::default(),
+    );
+    appender
+        .append_for_generation(vec![legacy_batch], Some(1))
+        .await
+        .unwrap();
+
+    let err = match ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await {
+        Ok(_) => panic!("expected replay of legacy Packed/Dedicated blobs to fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("legacy Packed/Dedicated prepared Blob v2 sidecar descriptors"),
+        "unexpected error: {err}"
+    );
+}
+
+/// If the first replayed WAL entry carries a generation strictly above
+/// `manifest.current_generation` while the active memtable is empty, replay
+/// must reject the generation gap instead of silently writing its managed
+/// blobs under `blobs_{current_generation}`.
+#[tokio::test]
+async fn test_replay_rejects_generation_gap_on_empty_active() {
+    use crate::blob::{BlobDescriptor, BlobDescriptorArrayBuilder};
+    use crate::dataset::mem_wal::wal::WalRetryConfig;
+    use crate::dataset::mem_wal::{
+        TOMBSTONE, WalAppender, arrow_schema_with_field_ids, relax_non_pk_nullability,
+        schema_with_tombstone,
+    };
+    use arrow_array::{BooleanArray, Int32Array};
+    use lance_core::datatypes::Schema as LanceSchema;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let logical = create_blob_v2_batch(0, &[BlobTestValue::Bytes(b"seed".to_vec())]);
+    let schema = logical.schema();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        shard_id,
+        durable_write: true,
+        ..Default::default()
+    };
+
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri.clone(),
+        config.clone(),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let manifest_store = writer.manifest_store();
+    let epoch = writer.epoch();
+    writer.abort().await.unwrap();
+    drop(writer);
+
+    // Plant a managed payload under `blobs_2/_blobs/gen2.blob` while the
+    // shard manifest is still at `current_generation = 1`.
+    let blobs_2_path = generation_blobs_path(&base_path, "", &shard_id, 2).join("_blobs/gen2.blob");
+    store.put(&blobs_2_path, b"from-gen-2").await.unwrap();
+
+    let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+    let storage_schema = schema_with_tombstone(&relax_non_pk_nullability(
+        &arrow_schema_with_field_ids(&lance_schema),
+        &["id".to_string()],
+    ));
+    let mut blobs = BlobDescriptorArrayBuilder::new("blob")
+        .with_field_ids_of(storage_schema.field_with_name("blob").unwrap())
+        .unwrap();
+    blobs
+        .push(BlobDescriptor::Managed {
+            base_id: Some(MEM_WAL_BLOB_BASE_ID),
+            uri: "_blobs/gen2.blob".to_string(),
+            offset: 0,
+            size: 10,
+        })
+        .unwrap();
+    let (blob_field, blob_array) = blobs.finish().unwrap().into_parts();
+    let prepared_schema = Arc::new(arrow_schema::Schema::new(vec![
+        storage_schema.field_with_name("id").unwrap().clone(),
+        blob_field,
+        storage_schema.field_with_name(TOMBSTONE).unwrap().clone(),
+    ]));
+    let batch = RecordBatch::try_new(
+        prepared_schema,
+        vec![
+            Arc::new(Int32Array::from(vec![42])),
+            blob_array,
+            Arc::new(BooleanArray::from(vec![false])),
+        ],
+    )
+    .unwrap();
+
+    let appender = WalAppender::with_claimed_epoch(
+        store.clone(),
+        base_path.clone(),
+        "",
+        shard_id,
+        manifest_store,
+        epoch,
+        0,
+        WalRetryConfig::default(),
+    );
+    appender
+        .append_for_generation(vec![batch], Some(2))
+        .await
+        .unwrap();
+
+    let err = match ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await {
+        Ok(_) => panic!("expected replay of skipped generation 2 on empty active gen 1 to fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("has generation 2 ahead of expected generation 1"),
+        "unexpected error: {err}"
+    );
 }

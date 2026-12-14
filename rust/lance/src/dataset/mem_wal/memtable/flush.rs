@@ -40,7 +40,7 @@ use crate::dataset::mem_wal::scanner::SsTableWarmer;
 use crate::dataset::mem_wal::scanner::exec::{compute_pk_hash, validate_pk_types};
 use crate::dataset::mem_wal::util::{
     MEM_WAL_BLOB_BASE_ID, derived_store_params, generate_random_hash, generation_blobs_uri,
-    sstable_path, sstable_shard_uri_prefix,
+    sstable_path,
 };
 use crate::dataset::write::InsertBuilder;
 use crate::index::CreateIndexBuilder;
@@ -493,23 +493,17 @@ impl MemTableFlusher {
         use crate::dataset::WriteParams;
 
         let derived = self.store_params.as_ref().map(derived_store_params);
-        let (initial_bases, base_store_params) = if has_blob_v2 {
+        let initial_bases = if has_blob_v2 {
             let blobs_uri =
                 generation_blobs_uri(&self.base_uri, &self.dir_id, &self.shard_id, generation);
-            let grant = sstable_shard_uri_prefix(uri).map(|shard_prefix| {
-                HashMap::from([(shard_prefix, derived.clone().unwrap_or_default())])
-            });
-            (
-                Some(vec![BasePath::new(
-                    MEM_WAL_BLOB_BASE_ID,
-                    blobs_uri,
-                    None,
-                    false,
-                )]),
-                grant,
-            )
+            Some(vec![BasePath::new(
+                MEM_WAL_BLOB_BASE_ID,
+                blobs_uri,
+                None,
+                false,
+            )])
         } else {
-            (None, None)
+            None
         };
 
         // A fragment stores its physical row count as u32, so this is the
@@ -527,7 +521,6 @@ impl MemTableFlusher {
             store_params: derived,
             session: self.session.clone(),
             initial_bases,
-            base_store_params,
             ..Default::default()
         };
         // The batches carry the base table's field ids and the new table keeps
