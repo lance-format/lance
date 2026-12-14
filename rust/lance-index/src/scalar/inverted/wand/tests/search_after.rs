@@ -417,8 +417,12 @@ fn test_search_after_maxscore_two_term_f64_vs_f32_rounding_counterexample() -> R
     Ok(())
 }
 
-#[test]
-fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after() -> Result<()> {
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after(
+    #[case] ordered_flat: bool,
+) -> Result<()> {
     // Gate 2 R1 Finding 8: a term present in all 10M docs has `idf == 0.0_f32`.
     // Both ordinary MaxScore and search-after MaxScore must agree on admitting
     // valid zero-score matches when the heap is not yet full.
@@ -528,6 +532,7 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
     struct SparsePrefilterDocs<'a> {
         inner: &'a DocSet,
         selected: Vec<(u64, u64)>,
+        ordered: bool,
     }
     impl WandDocuments for SparsePrefilterDocs<'_> {
         type Candidate = u64;
@@ -564,6 +569,10 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
             Some((self.selected.len(), Box::new(self.selected.iter().copied())))
         }
 
+        fn flat_doc_ids_ordered(&self) -> bool {
+            self.ordered
+        }
+
         fn flat_doc_length(&self, doc_id: u64, document_key: u64, compressed: bool) -> u32 {
             self.inner.flat_doc_length(doc_id, document_key, compressed)
         }
@@ -577,7 +586,12 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
         .collect();
     let sparse_docs = SparsePrefilterDocs {
         inner: &docs,
-        selected: selected.clone(),
+        selected: if ordered_flat {
+            selected.clone()
+        } else {
+            selected.iter().rev().copied().collect()
+        },
+        ordered: ordered_flat,
     };
     let mut expected_sparse: Vec<u64> = selected.iter().map(|(_, addr)| *addr).collect();
     expected_sparse.sort_unstable();
