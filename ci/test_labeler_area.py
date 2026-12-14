@@ -12,6 +12,7 @@ EXECUTION_PROTO_PATHS = {
     "protos/filtered_read.proto",
     "protos/fts.proto",
     "protos/merge_analysis.proto",
+    "protos/scan_task.proto",
     "protos/table_identifier.proto",
 }
 

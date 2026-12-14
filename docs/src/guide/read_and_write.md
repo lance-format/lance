@@ -721,6 +721,37 @@ not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
 
+### Send scan tasks to workers in Rust
+
+The experimental `plan_scan_tasks` and `execute_scan_task`, behind the
+`substrait` feature, carry the splits together with their scan as bytes.
+The descriptor goes to every worker, and each assignment, holding one task,
+to the worker that runs it. The planner and the workers must run the same
+Lance build.
+
+```rust
+use lance::dataset::scanner::{
+    ExprFilter, SplitOptions, TaskPlanOptions, execute_scan_task, plan_scan_tasks,
+};
+
+let plan = plan_scan_tasks(&ds, &TaskPlanOptions {
+    columns: vec!["image".into()],
+    predicates: vec![ExprFilter::Sql("label = 2".into())],
+    split: SplitOptions { max_rows: Some(1_000_000), max_bytes: Some(256 << 20) },
+    ..Default::default()
+}).await?;
+// On a worker, with its own handle opened at the planned version:
+let stream = execute_scan_task(&worker_ds, &plan.descriptor, &plan.assignments[0]).await?;
+```
+
+The descriptor carries no storage options. A worker's dataset must have
+the planned URI, version and manifest ETag, so a table recreated at the
+same path is refused. A handle without a manifest ETag cannot plan or run
+tasks. Workers also refuse an assignment from another plan and an altered
+task before reading. Predicates are optimized once on the coordinator,
+which binds values such as `now()`. They must return a Boolean, call no
+volatile function and reference no system column.
+
 ### Aggregate scan splits in Rust
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,

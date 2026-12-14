@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Reader side: check one assigned task against the reader's dataset and scan it.
+
+use std::sync::Arc;
+
+use arrow_schema::Schema as ArrowSchema;
+use datafusion_expr::utils::conjunction;
+use lance_core::{Error, Result};
+use lance_datafusion::exec::{LanceExecutionOptions, get_session_context};
+use lance_datafusion::pb::TableIdentifier;
+use lance_datafusion::substrait::{parse_substrait, prune_schema_for_substrait};
+
+use super::ScanDescriptor;
+use crate::Dataset;
+use crate::dataset::scanner::DatasetRecordBatchStream;
+
+/// Stream the rows of the task in `assignment`, one of the assignments that
+/// [`plan_scan_tasks`](crate::dataset::scanner::plan_scan_tasks) encoded with
+/// `descriptor`.
+///
+/// Experimental: the planner and the readers must run the same Lance build.
+///
+/// `dataset` is the reader's own handle, opened with its own storage options
+/// at the planned version. It must have the URI, version and manifest ETag the
+/// plan names, and a handle without an ETag is refused with
+/// [`Error::NotSupported`]. The assignment must hold one unaltered task of the
+/// descriptor's task set. These checks run before any data is read. Dropping
+/// the stream cancels the scan.
+///
+/// ```
+/// # use futures::TryStreamExt;
+/// # use lance::dataset::scanner::execute_scan_task;
+/// # use lance::{Dataset, Result};
+/// # async fn example(worker: &Dataset, descriptor: &[u8], assignment: &[u8]) -> Result<()> {
+/// let stream = execute_scan_task(worker, descriptor, assignment).await?;
+/// let batches = stream.try_collect::<Vec<_>>().await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn execute_scan_task(
+    dataset: &Dataset,
+    descriptor: &[u8],
+    assignment: &[u8],
+) -> Result<DatasetRecordBatchStream> {
+    let descriptor = ScanDescriptor::decode(descriptor)?;
+    let slices = descriptor.decode_assignment(assignment)?;
+    let table = &descriptor.table;
+    check_table(table, dataset)?;
+
+    let schema = Arc::new(prune_schema_for_substrait(&ArrowSchema::from(
+        dataset.schema(),
+    )));
+    let state = get_session_context(&LanceExecutionOptions::default()).state();
+    let mut filters = Vec::with_capacity(descriptor.predicates.len());
+    for (index, predicate) in descriptor.predicates.iter().enumerate() {
+        let filter = parse_substrait(predicate, schema.clone(), &state)
+            .await
+            .map_err(|err| {
+                Error::invalid_input(format!(
+                    "cannot decode predicate {index} of the scan of version {} of dataset {}: \
+                     {err}",
+                    table.version, table.uri
+                ))
+            })?;
+        filters.push(filter);
+    }
+    let mut scanner = dataset.scan();
+    scanner.project(&descriptor.columns)?;
+    if let Some(filter) = conjunction(filters) {
+        scanner.filter_expr(filter);
+    }
+    scanner.with_fragment_slices(&slices).await?;
+    scanner.try_into_stream().await
+}
+
+/// Check that `dataset` is the table version `table` names.
+fn check_table(table: &TableIdentifier, dataset: &Dataset) -> Result<()> {
+    if dataset.uri() != table.uri || dataset.version_id() != table.version {
+        return Err(Error::invalid_input(format!(
+            "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
+             it is version {} of dataset {}",
+            table.version,
+            table.uri,
+            dataset.version_id(),
+            dataset.uri()
+        )));
+    }
+    // URI and version alone do not tell apart two tables written at one path.
+    match (&table.manifest_etag, &dataset.manifest_location().e_tag) {
+        (Some(planned), Some(supplied)) if planned == supplied => Ok(()),
+        (Some(planned), Some(supplied)) => Err(Error::invalid_input(format!(
+            "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
+             its manifest ETag is {supplied}, the planned one is {planned}",
+            table.version, table.uri
+        ))),
+        (planned, supplied) => Err(Error::not_supported(format!(
+            "cannot check that the supplied dataset is version {} of dataset {} that the scan \
+             was planned on: the planned manifest ETag is {planned:?}, the supplied one is \
+             {supplied:?}",
+            table.version, table.uri
+        ))),
+    }
+}

@@ -29,6 +29,9 @@ mod plan;
 mod sort_view;
 mod source;
 mod split;
+// Tasks carry their predicates as Substrait, like the filtered-read codec.
+#[cfg(feature = "substrait")]
+mod task;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
@@ -53,6 +56,8 @@ pub use pagination::{
 };
 pub use source::TakeOperation;
 pub use split::SplitOptions;
+#[cfg(feature = "substrait")]
+pub use task::{FragmentScope, ScanTaskPlan, TaskPlanOptions, execute_scan_task, plan_scan_tasks};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

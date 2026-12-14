@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+syntax = "proto3";
+
+package lance.scan_task;
+
+import "table_identifier.proto";
+
+/* Experimental wire contract for distributed ordinary scans.
+ *
+ * A coordinator divides one scan of a table version into numbered tasks.
+ * Every reader receives the same ScanDescriptorProto and a ScanAssignmentProto
+ * that carries its own task. These messages are not a persisted format: the
+ * planner and the readers must run the same Lance build.
+ */
+
+// What the scan reads, independent of how it is divided into tasks.
+message ScanRequestProto {
+  /* The table version every task reads. manifest_etag is required,
+   * storage_options is empty and serialized_manifest is unset.
+   */
+  lance.datafusion.TableIdentifier table = 1;
+  // Output columns in stream order, as accepted by the scanner projection.
+  repeated string columns = 2;
+  /* Conditions joined by AND. Each is a Substrait ExtendedExpression whose
+   * base schema is the table schema without the columns Substrait cannot type.
+   */
+  repeated bytes predicates = 3;
+}
+
+// Shared description of a planned scan, sent unchanged to every reader.
+message ScanDescriptorProto {
+  uint32 protocol_version = 1;
+  /* Encoded ScanRequestProto. Readers derive the task-set ID from exactly
+   * these bytes and task_digests.
+   */
+  bytes request = 2;
+  /* BLAKE3 digest of each encoded ScanTaskProto in task ID order. Task IDs
+   * are 0 through the number of digests minus one.
+   */
+  repeated bytes task_digests = 3;
+}
+
+// Physical row offsets [row_offset, row_offset + row_count) of one fragment.
+message FragmentSliceProto {
+  uint32 fragment_id = 1;
+  // Deleted rows still occupy offsets.
+  uint64 row_offset = 2;
+  uint64 row_count = 3;
+}
+
+// The rows of one task, disjoint from those of every other task of the plan.
+message ScanTaskProto {
+  repeated FragmentSliceProto slices = 1;
+}
+
+message AssignedScanTaskProto {
+  uint32 task_id = 1;
+  // Encoded ScanTaskProto, the bytes the descriptor's digest for task_id covers.
+  bytes task = 2;
+}
+
+// The tasks of one plan that a single destination executes.
+message ScanAssignmentProto {
+  uint32 protocol_version = 1;
+  // ID of the task set the tasks belong to.
+  bytes task_set_id = 2;
+  repeated AssignedScanTaskProto tasks = 3;
+}
