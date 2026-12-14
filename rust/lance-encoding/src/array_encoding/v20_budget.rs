@@ -6446,18 +6446,29 @@ mod tests {
         )
         .await
         .expect("1,016 KiB binary + 8 B UInt64 row must succeed under 1 MiB explicit pool");
-        let total_decoded: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total_decoded, total_rows);
+        let mut expected_row = 0usize;
         assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(
-            batches[0]
+        for batch in &batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::UInt64Array>()
+                .unwrap();
+            let blobs = batch
                 .column(1)
                 .as_any()
                 .downcast_ref::<arrow_array::LargeBinaryArray>()
-                .unwrap()
-                .value(0)
-                .len(),
-            wide_len
-        );
+                .unwrap();
+            for row_idx in 0..batch.num_rows() {
+                assert_eq!(ids.value(row_idx), expected_row as u64);
+                if expected_row == 0 {
+                    assert_eq!(blobs.value(row_idx), wide_payload.as_slice());
+                } else {
+                    assert_eq!(blobs.value(row_idx), &narrow_payload);
+                }
+                expected_row += 1;
+            }
+        }
+        assert_eq!(expected_row, total_rows);
     }
 }
