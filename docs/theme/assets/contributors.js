@@ -980,8 +980,9 @@
     // the link sits inside the text, so X gets no separate url= to append
     $("[data-lc-share]").href = "https://x.com/intent/post?text=" + encodeURIComponent(shareText(card, url, true));
     $("[data-lc-save-card]").hidden = !card.collectible;
-    // LinkedIn's share-offsite link takes only a URL; the feed composer takes the text too
-    $("[data-lc-linkedin]").href = "https://www.linkedin.com/feed/?shareActive=true&text=" + encodeURIComponent(shareText(card, url, false));
+    // LinkedIn's share link takes only a URL (it attaches the card as the link
+    // preview); the post itself is copied on click for the person to paste
+    $("[data-lc-linkedin]").href = "https://www.linkedin.com/sharing/share-offsite/?url=" + encodeURIComponent(url);
     // their GitHub profile; without a known account, a jump to their changes below
     var link = $("[data-lc-changes-link]");
     link.hidden = !card.login && !card.commits;
@@ -1088,7 +1089,7 @@
     var who = card.tier === "pmc" ? ["I'm on the Lance PMC, and " + no, "#LancePMC"]
       : card.tier === "maintainer" ? ["I'm a Lance Maintainer, and " + no, "#LanceMaintainer"]
       : ["I'm Lance " + no, "#LanceContributor"];
-    return who[0] + ". Check out my card! " + url + "\n\n" + (mention ? "@lancedb " : "") + who[1];
+    return who[0] + ". Check out my card!" + (url ? " " + url : "") + "\n\n" + (mention ? "@lancedb " : "") + who[1];
   }
   function collectibleUrl(card) {
     return (window.LC_ASSETS && window.LC_ASSETS[card.collectible]) ||
@@ -1177,6 +1178,11 @@
       } catch (err) {
         toast("Couldn't copy the image in this browser");
       }
+    });
+    $("[data-lc-linkedin]").addEventListener("click", function () {
+      if (!current || !navigator.clipboard) return;
+      navigator.clipboard.writeText(shareText(current, "", false))
+        .then(function () { toast("Post copied. Paste it into LinkedIn"); }, function () {});
     });
     $("[data-lc-next]").addEventListener("click", function () { showCollectible(true); });
     $("[data-lc-prev]").addEventListener("click", function () { showCollectible(false); });
