@@ -108,11 +108,7 @@ struct BaseDataReferences {
 struct LocalExternalData {
     store: Arc<ObjectStore>,
     paths: HashSet<Path>,
-}
-
-struct LocalDataReferences {
-    canonical_dir: PathBuf,
-    retained: HashSet<PathBuf>,
+    sidecar_dirs: HashSet<Path>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -428,7 +424,11 @@ impl CleanupInspection {
     fn retain_external_local_data(&mut self, data: Vec<((String, u32), LocalExternalData)>) {
         for (binding, files) in data {
             match self.local_external_data.entry(binding) {
-                Entry::Occupied(mut entry) => entry.get_mut().paths.extend(files.paths),
+                Entry::Occupied(mut entry) => {
+                    let retained = entry.get_mut();
+                    retained.paths.extend(files.paths);
+                    retained.sidecar_dirs.extend(files.sidecar_dirs);
+                }
                 Entry::Vacant(entry) => {
                     entry.insert(files);
                 }
