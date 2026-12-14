@@ -44,6 +44,7 @@ import org.lance.operation.ReserveFragments;
 import org.lance.operation.Update;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
+import org.lance.schema.BatchUdf;
 import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
@@ -1074,6 +1075,54 @@ public class DatasetTest {
       assertFalse(fieldNames.contains("id"));
       assertTrue(fieldNames.contains("id_long"));
       assertEquals(new ArrowType.Int(64, true), dataset.getSchema().findField("id_long").getType());
+    }
+  }
+
+  @Test
+  void testAddColumnsByBatchUdf(@TempDir Path tempDir) throws Exception {
+    String datasetPath = tempDir.resolve("testAddColumnsByBatchUdf").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      try (Dataset dataset = testDataset.write(1, 5)) {
+        Schema outputSchema =
+            new Schema(
+                Collections.singletonList(
+                    Field.nullable("double_id", new ArrowType.Int(32, true))));
+        BatchUdf udf =
+            input -> {
+              IntVector id = (IntVector) input.getVector("id");
+              VectorSchemaRoot output = VectorSchemaRoot.create(outputSchema, allocator);
+              IntVector doubled = (IntVector) output.getVector("double_id");
+              doubled.allocateNew(input.getRowCount());
+              for (int i = 0; i < input.getRowCount(); i++) {
+                doubled.set(i, id.get(i) * 2);
+              }
+              output.setRowCount(input.getRowCount());
+              return output;
+            };
+        dataset.addColumns(
+            udf,
+            outputSchema,
+            Optional.of(Collections.singletonList("id")),
+            Optional.empty());
+
+        try (LanceScanner scanner = dataset.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          int rows = 0;
+          while (reader.loadNextBatch()) {
+            VectorSchemaRoot root = reader.getVectorSchemaRoot();
+            IntVector id = (IntVector) root.getVector("id");
+            IntVector doubled = (IntVector) root.getVector("double_id");
+            for (int i = 0; i < root.getRowCount(); i++) {
+              assertEquals(id.get(i) * 2, doubled.get(i));
+            }
+            rows += root.getRowCount();
+          }
+          assertEquals(5, rows);
+        }
+      }
     }
   }
 

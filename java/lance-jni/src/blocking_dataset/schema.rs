@@ -2,18 +2,20 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET};
-use crate::arrow_compat::reject_java_narrow_decimals;
+use crate::arrow_compat::{reject_java_narrow_decimals, reject_java_narrow_decimals_in_type};
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
-use arrow::ffi::FFI_ArrowSchema;
+use crate::index_progress::take_pending_java_exception;
+use arrow::array::{Array, RecordBatch, StructArray};
+use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type, to_ffi};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{DataType, Schema as ArrowSchema};
 use jni::JNIEnv;
-use jni::objects::{JObject, JString};
+use jni::objects::{JObject, JString, JValue};
 use jni::sys::jlong;
-use lance::dataset::{ColumnAlteration, NewColumnTransform};
+use lance::dataset::{BatchUDF, ColumnAlteration, NewColumnTransform};
 use std::sync::Arc;
 
 //////////////////////////////
@@ -259,6 +261,105 @@ fn inner_add_columns_by_reader(
 
     block_on(dataset_guard.inner.add_columns(transform, None, batch_size))?;
 
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsByBatchUdf(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    bridge: JObject,           // BatchUdfBridge
+    output_schema_addr: jlong, // Output schema pointer
+    read_columns: JObject,     // Optional<List<String>>
+    batch_size: JObject,       // Optional<Long>
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_add_columns_by_batch_udf(
+            &mut env,
+            java_dataset,
+            bridge,
+            output_schema_addr,
+            read_columns,
+            batch_size
+        )
+    )
+}
+
+fn inner_add_columns_by_batch_udf(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    bridge: JObject,
+    output_schema_addr: jlong,
+    read_columns: JObject,
+    batch_size: JObject,
+) -> Result<()> {
+    let c_schema = unsafe { FFI_ArrowSchema::from_raw(output_schema_addr as *mut _) };
+    let output_schema = ArrowSchema::try_from(&c_schema)
+        .map_err(|_| Error::input_error("ArrowSchema conversion error".to_string()))?;
+    let read_columns = env.get_strings_opt(&read_columns)?;
+    let batch_size = match env.get_long_opt(&batch_size)? {
+        Some(value) => Some(
+            value
+                .try_into()
+                .map_err(|_| Error::input_error("Batch size conversion error".to_string()))?,
+        ),
+        None => None,
+    };
+
+    let jvm = env.get_java_vm()?;
+    let bridge = env.new_global_ref(bridge)?;
+
+    let mapper = move |batch: &RecordBatch| -> lance_core::Result<RecordBatch> {
+        let mut env = jvm.attach_current_thread().map_err(|e| {
+            lance_core::Error::internal(format!("BatchUdf failed to attach JVM thread: {e}"))
+        })?;
+        let data = StructArray::from(batch.clone()).into_data();
+        let (mut in_array, mut in_schema) = to_ffi(&data)
+            .map_err(|e| lance_core::Error::internal(format!("BatchUdf export failed: {e}")))?;
+        let mut out_array = FFI_ArrowArray::empty();
+        let mut out_schema = FFI_ArrowSchema::empty();
+
+        let result = env.call_method(
+            &bridge,
+            "apply",
+            "(JJJJ)V",
+            &[
+                JValue::Long(&mut in_array as *mut _ as jlong),
+                JValue::Long(&mut in_schema as *mut _ as jlong),
+                JValue::Long(&mut out_array as *mut _ as jlong),
+                JValue::Long(&mut out_schema as *mut _ as jlong),
+            ],
+        );
+        if let Err(e) = result {
+            let detail = take_pending_java_exception(&mut env).unwrap_or_else(|| e.to_string());
+            return Err(lance_core::Error::invalid_input(format!(
+                "BatchUdf failed: {detail}"
+            )));
+        }
+
+        let data_type = DataType::try_from(&out_schema)
+            .map_err(|e| lance_core::Error::internal(format!("BatchUdf import failed: {e}")))?;
+        reject_java_narrow_decimals_in_type(&data_type)
+            .map_err(|e| lance_core::Error::invalid_input(e.to_string()))?;
+        let array_data = unsafe { from_ffi_and_data_type(out_array, data_type) }
+            .map_err(|e| lance_core::Error::internal(format!("BatchUdf import failed: {e}")))?;
+        Ok(RecordBatch::from(StructArray::from(array_data)))
+    };
+
+    let transform = NewColumnTransform::BatchUDF(BatchUDF {
+        mapper: Box::new(mapper),
+        output_schema: Arc::new(output_schema),
+        result_checkpoint: None,
+    });
+
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(
+        dataset_guard
+            .inner
+            .add_columns(transform, read_columns, batch_size),
+    )?;
     Ok(())
 }
 
