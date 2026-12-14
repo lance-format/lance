@@ -92,7 +92,7 @@ use tracing::{Instrument, instrument};
 use crate::Dataset;
 use crate::dataset::blob::{BlobMaterializationContext, MaterializedBlobBatch};
 use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
-use crate::dataset::fragment_slice::validate_physical_rows;
+use crate::dataset::fragment_slice::{has_repeated_fragment_ids, validate_physical_rows};
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size,
 };
@@ -109,13 +109,6 @@ use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };
-
-pub(crate) fn has_repeated_fragment_ids(fragments: &[Fragment]) -> bool {
-    let mut ids = HashSet::with_capacity(fragments.len());
-    fragments
-        .iter()
-        .any(|fragment| !ids.insert(fragment.id as u32))
-}
 
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
@@ -3318,15 +3311,10 @@ impl FilteredReadExec {
             || options.physical_row_addr_prefilter.is_some()
             || options.overlay_block.is_some()
             || options.with_deleted_rows
-        {
-            return Ok(None);
-        }
-        // Ranges are keyed by fragment ID. Two occurrences of the same fragment
-        // can require different slices, so leave that page to the outer limit.
-        if options
-            .fragments
-            .as_ref()
-            .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
+            || options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
         {
             return Ok(None);
         }
@@ -4471,12 +4459,13 @@ impl ExecutionPlan for FilteredReadExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let options = &self.options;
         if self.row_stream_input().is_some() {
             return None;
         }
         // TODO: Support multiple partitions in the future by coordinating limits across partitions
         if matches!(
-            self.options.threading_mode,
+            options.threading_mode,
             FilteredReadThreadingMode::MultiplePartitions(_)
         ) {
             return None;
@@ -4484,8 +4473,7 @@ impl ExecutionPlan for FilteredReadExec {
         let limit = limit?;
 
         if self.dataset.manifest.uses_stable_row_ids()
-            || self
-                .options
+            || options
                 .fragments
                 .as_ref()
                 .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
@@ -4493,23 +4481,23 @@ impl ExecutionPlan for FilteredReadExec {
             return None;
         }
 
-        let mut updated_options = self.options.clone();
+        let mut updated_options = options.clone();
 
-        if self.options.full_filter.is_none() && self.options.refine_filter.is_none() {
+        if options.full_filter.is_none() && options.refine_filter.is_none() {
             // A before-filter range trims raw scan positions, which is only valid for
             // an unindexed full scan. With an index_input (e.g. an external row mask or
             // a scalar-index result) the rows are selected by that input, so a pre-range
             // would apply before selection and keep the wrong rows; leave the limit to a
             // node above the read instead.
-            if self.options.scan_range_before_filter.is_some()
-                || self.options.physical_row_addr_prefilter.is_some()
+            if options.scan_range_before_filter.is_some()
+                || options.physical_row_addr_prefilter.is_some()
                 || self.index_input().is_some()
             {
                 return None;
             }
             updated_options.scan_range_before_filter = Some(0..(limit as u64));
         } else {
-            if self.options.scan_range_after_filter.is_some() {
+            if options.scan_range_after_filter.is_some() {
                 return None;
             }
             updated_options.scan_range_after_filter = Some(0..(limit as u64));
