@@ -144,11 +144,11 @@ use super::provenance::{
 };
 use super::scalar;
 use super::segment::{
-    index_is_usable, index_type_is_known, merged_minor_version, rebuild_changes_index_version,
-    segment_has_bloomfilter_details, segment_has_inverted_details, segment_has_label_list_details,
-    segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
-    segment_has_zonemap_details, segment_is_behind, unsupported_index_version,
-    validate_segment_metadata,
+    index_is_usable, index_type_is_known, merged_minor_version, needs_deletion_cleanup,
+    rebuild_changes_index_version, segment_has_bloomfilter_details, segment_has_inverted_details,
+    segment_has_label_list_details, segment_has_merge_primitive, segment_has_minhashlsh_details,
+    segment_has_vector_details, segment_has_zonemap_details, segment_is_behind,
+    unsupported_index_version, validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
@@ -526,13 +526,11 @@ fn keyed_field<'a>(
         .ok_or_else(|| Error::index(format!("column {field_id} does not exist")))
 }
 
-/// Whether rewriting `segment` may shed stale postings. Under stable row ids
-/// an update deletes a row's old copy and keeps its row id, so a scalar
-/// segment keeps the old value's postings until a rewrite filters them out;
-/// a deletion file on a covered fragment gives that away, conservatively.
+/// Whether a scalar segment may need a standalone rewrite to clean up deletions.
 fn may_hold_stale_postings(dataset: &Dataset, segment: &IndexMetadata) -> bool {
     // BloomFilter and ZoneMap keep whole zones when merging a live fragment.
     if !dataset.manifest.uses_stable_row_ids()
+        || !needs_deletion_cleanup(segment)
         || segment_has_vector_details(segment)
         || segment_has_bloomfilter_details(segment)
         || segment_has_zonemap_details(segment)
