@@ -87,7 +87,7 @@ datagen = ["lance-datagen"]
 extension-module = ["pyo3/extension-module"]
 # Free-threaded CPython cannot load abi3 extensions, so its wheels (e.g.
 # cp315t) are built with `--no-default-features --features free-threaded`.
-stable-abi = ["pyo3/abi3-py310"]
+stable-abi = ["pyo3/abi3-py311"]
 free-threaded = ["extension-module"]
 fp16kernels = ["lance/fp16kernels"]
 
