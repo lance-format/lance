@@ -14,6 +14,7 @@
 package org.lance;
 
 import org.lance.fragment.DataFile;
+import org.lance.operation.Append;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
