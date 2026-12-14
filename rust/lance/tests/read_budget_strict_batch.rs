@@ -29,7 +29,7 @@ use futures::TryStreamExt;
 use lance::{
     Dataset,
     dataset::{
-        WriteParams,
+        ReadParams, WriteParams,
         builder::DatasetBuilder,
         scanner::{DecodedColumnWidths, MetadataRequest, PageRequest},
     },
@@ -63,6 +63,7 @@ use rstest::rstest;
 const ROWS: usize = 32 * 1024;
 const LOCAL_READ_STAGE: &str = "local read buffer and task";
 const REASSEMBLY_STAGE: &str = "scheduler read reassembly";
+const ENCODING_REASSEMBLY_STAGE: &str = "encoding I/O reassembly";
 
 #[derive(Debug, Clone)]
 struct Admission {
@@ -112,7 +113,7 @@ impl RecordingPool {
         if result.is_ok()
             && matches!(
                 reservation.consumer().name(),
-                LOCAL_READ_STAGE | REASSEMBLY_STAGE
+                LOCAL_READ_STAGE | REASSEMBLY_STAGE | ENCODING_REASSEMBLY_STAGE
             )
         {
             activity.io_backing_bytes += additional;
@@ -143,7 +144,7 @@ impl MemoryPool for RecordingPool {
         self.inner.shrink(reservation, shrink);
         if matches!(
             reservation.consumer().name(),
-            LOCAL_READ_STAGE | REASSEMBLY_STAGE
+            LOCAL_READ_STAGE | REASSEMBLY_STAGE | ENCODING_REASSEMBLY_STAGE
         ) {
             activity.io_backing_bytes -= shrink;
         }
@@ -756,14 +757,16 @@ async fn scan_config_accepts_an_exhaustive_downstream_literal() {
 }
 
 #[rstest]
-#[case::full_zip_without_levels(STRUCTURAL_ENCODING_FULLZIP, false)]
-#[case::full_zip_with_validity(STRUCTURAL_ENCODING_FULLZIP, true)]
-#[case::miniblock(STRUCTURAL_ENCODING_MINIBLOCK, false)]
-#[case::miniblock_with_validity(STRUCTURAL_ENCODING_MINIBLOCK, true)]
+#[case::full_zip_without_levels(STRUCTURAL_ENCODING_FULLZIP, false, None)]
+#[case::full_zip_with_validity(STRUCTURAL_ENCODING_FULLZIP, true, None)]
+#[case::full_zip_with_split_io(STRUCTURAL_ENCODING_FULLZIP, false, Some(256))]
+#[case::miniblock(STRUCTURAL_ENCODING_MINIBLOCK, false, None)]
+#[case::miniblock_with_validity(STRUCTURAL_ENCODING_MINIBLOCK, true, None)]
 #[tokio::test]
 async fn flat_integer_pages_release_io_backing_before_the_output_slice(
     #[case] layout: &str,
     #[case] has_nulls: bool,
+    #[case] read_chunk_size: Option<u64>,
 ) {
     const PAGE_ROWS: usize = 512;
     let directory = TempStrDir::default();
@@ -811,9 +814,16 @@ async fn flat_integer_pages_release_io_backing_before_the_output_slice(
     .unwrap();
     let policy = Arc::new(ReadMemoryBudget::new(1));
     let dataset = DatasetBuilder::from_uri(directory.as_str())
-        .with_session(Arc::new(
-            Session::default().with_read_memory_budget(policy.clone()),
-        ))
+        .with_read_params(ReadParams {
+            session: Some(Arc::new(
+                Session::default().with_read_memory_budget(policy.clone()),
+            )),
+            file_reader_options: read_chunk_size.map(|read_chunk_size| FileReaderOptions {
+                read_chunk_size,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
         .load()
         .await
         .unwrap();
@@ -905,6 +915,13 @@ async fn flat_integer_pages_release_io_backing_before_the_output_slice(
                 .admissions
                 .iter()
                 .any(|entry| entry.stage == LOCAL_READ_STAGE && entry.accepted)
+        );
+        assert_eq!(
+            activity
+                .admissions
+                .iter()
+                .any(|entry| entry.stage == ENCODING_REASSEMBLY_STAGE && entry.accepted),
+            read_chunk_size.is_some()
         );
         // A surviving I/O-backed values or validity view would retain an
         // I/O reservation even after draining the reader and task group.
