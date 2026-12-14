@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -604,6 +605,7 @@ async fn check_commit_window<'a>(
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&lance_core::datatypes::Schema>,
+    verify_base_manifest: bool,
 ) -> Result<CommitWindow<'a>> {
     let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
@@ -611,8 +613,13 @@ async fn check_commit_window<'a>(
     } else {
         TransactionReadSource::SessionCache
     };
-    let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source).await?;
+    let (loaded_dataset, other_transactions, latest_location, base_location) =
+        load_and_sort_new_transactions_with_location(dataset, source, verify_base_manifest).await?;
+    if verify_base_manifest {
+        ensure_base_manifest_unchanged(dataset, latest_location.as_ref(), base_location.as_ref())
+            .await?;
+    }
+    let dataset = loaded_dataset;
 
     ensure_can_write_manifest(&dataset.manifest)?;
 
@@ -729,6 +736,7 @@ pub async fn check_versions_since_read(
         None,
         None,
         identity_fence.as_ref(),
+        false,
     )
     .await?;
     Ok(window.dataset)
@@ -797,34 +805,74 @@ pub(super) fn ensure_prepared_on_published(transaction: &Transaction) -> Result<
     Ok(())
 }
 
-/// Refuse to publish on a read version whose manifest was replaced at its
-/// path: the dataset was deleted and recreated at this URI since the read, and
-/// the next version would land in the new one. A write-once handler never
-/// rewrites a manifest, so a changed generation at the same path is another
-/// dataset.
+/// Refuse to publish on a base version whose manifest disappeared or was
+/// replaced at its path: the dataset was deleted (or deleted and recreated at
+/// this URI) since the read, and the next version would land in a different or
+/// deleted dataset. A write-once handler never rewrites a manifest, so a
+/// changed generation at the same path is another dataset.
 ///
-/// A manifest no longer at its path (pruned, or renamed by a naming-scheme
-/// migration) has nothing to compare against and is not refused.
-async fn ensure_read_manifest_unchanged(read: &Table) -> Result<()> {
-    let location = &read.state.manifest_location;
-    let Some(observed) = location.e_tag.as_deref().filter(|etag| strong_etag(etag)) else {
+/// A manifest pruned by cleanup while newer versions remain, or renamed in
+/// place by a V1->V2 naming-scheme migration, is allowed.
+async fn ensure_base_manifest_unchanged(
+    base: &Table,
+    observed_latest: Option<&ManifestLocation>,
+    observed_base: Option<&ManifestLocation>,
+) -> Result<()> {
+    let expected = &base.state.manifest_location;
+    let Some(observed_base) = observed_base else {
+        // The listing covered every version >= expected.version. If no version
+        // >= expected.version exists at all, the dataset was deleted or
+        // recreated at a lower version; cleanup never prunes the latest
+        // manifest.
+        if observed_latest.is_none() {
+            return Err(Error::prerequisite_failed(format!(
+                "the manifest of version {} is no longer present and no newer version exists: \
+                 the dataset was deleted or recreated at this location",
+                expected.version
+            )));
+        }
+        // Newer versions exist, so `expected.version` was pruned by cleanup.
         return Ok(());
     };
-    let current = match object_store::ObjectStoreExt::head(
-        read.state.object_store.inner.as_ref(),
-        &location.path,
-    )
-    .await
-    {
-        Ok(meta) => meta.e_tag,
-        Err(object_store::Error::NotFound { .. }) => return Ok(()),
-        Err(error) => return Err(error.into()),
+
+    // A V1 -> V2 naming-scheme migration renames the manifest in place without
+    // recreating the dataset.
+    if observed_base.path != expected.path {
+        return Ok(());
+    }
+
+    let Some(expected_etag) = expected.e_tag.as_deref().filter(|etag| strong_etag(etag)) else {
+        return Ok(());
     };
-    match current.as_deref().filter(|etag| strong_etag(etag)) {
-        Some(current) if current != observed => Err(Error::prerequisite_failed(format!(
+
+    // Prefer the ETag already returned by the commit-window listing so the
+    // check costs no extra HEAD or round trip. Fall back to HEAD only when the
+    // listing omitted a strong ETag.
+    let current_etag = match observed_base
+        .e_tag
+        .as_deref()
+        .filter(|etag| strong_etag(etag))
+    {
+        Some(etag) => Some(Cow::Borrowed(etag)),
+        None => {
+            match object_store::ObjectStoreExt::head(
+                base.state.object_store.inner.as_ref(),
+                &expected.path,
+            )
+            .await
+            {
+                Ok(meta) => meta.e_tag.filter(|etag| strong_etag(etag)).map(Cow::Owned),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    };
+
+    match current_etag.as_deref() {
+        Some(current) if current != expected_etag => Err(Error::prerequisite_failed(format!(
             "the manifest of version {} was replaced since this transaction read it: the \
              dataset was recreated at this location",
-            location.version
+            expected.version
         ))),
         _ => Ok(()),
     }
@@ -958,6 +1006,11 @@ async fn commit_transaction_inner(
     // action set the latest version rejects can say what landed in between.
     let mut committed_since_read: Vec<(u64, Arc<Transaction>)> = Vec::new();
 
+    let verify_base_manifest = reuse_read_location
+        && commit_handler.is_manifest_write_once()
+        && read_version != 0
+        && !matches!(transaction.operation, Operation::Overwrite { .. });
+
     while backoff.attempt() < num_attempts {
         let mut latest_location = None;
         // We are pessimistic here and assume there may be other transactions
@@ -969,7 +1022,6 @@ async fn commit_transaction_inner(
         if let Some(expected_version) = expected_latest_version {
             ensure_can_write_manifest(&dataset.manifest)?;
             let (latest_manifest, location) = dataset.latest_manifest().await?;
-            latest_location = Some(location);
             if latest_manifest.version != expected_version {
                 return Err(ConcurrentVersion::conflict(
                     expected_version,
@@ -980,6 +1032,10 @@ async fn commit_transaction_inner(
                     ),
                 ));
             }
+            if verify_base_manifest {
+                ensure_base_manifest_unchanged(&dataset, Some(&location), Some(&location)).await?;
+            }
+            latest_location = Some(location);
         } else if !strict_overwrite {
             let checked_since = dataset.manifest.version;
             let CommitWindow {
@@ -997,6 +1053,7 @@ async fn commit_transaction_inner(
                 inserted_row_count,
                 append_idempotency_key,
                 identity_fence.as_ref(),
+                verify_base_manifest,
             )
             .await?;
             dataset = loaded_dataset;
@@ -1243,13 +1300,6 @@ async fn commit_transaction_inner(
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
-        if reuse_read_location
-            && commit_handler.is_manifest_write_once()
-            && read_version != 0
-            && !matches!(transaction.operation, Operation::Overwrite { .. })
-        {
-            ensure_read_manifest_unchanged(&read_version_dataset).await?;
-        }
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;

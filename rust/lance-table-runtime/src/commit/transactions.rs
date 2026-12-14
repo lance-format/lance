@@ -22,8 +22,13 @@ use crate::Table;
 use crate::manifest::{ManifestSections, decode_index_metadata};
 use crate::table::CatchUpSnapshot;
 
+struct ListedLocations {
+    latest: Option<ManifestLocation>,
+    base: Option<ManifestLocation>,
+}
+
 struct NewTransactionResult<'a> {
-    dataset: BoxFuture<'a, Result<(Table, Option<ManifestLocation>)>>,
+    dataset: BoxFuture<'a, Result<(Table, ListedLocations)>>,
     new_transactions: BoxStream<'a, Result<(u64, Arc<Transaction>)>>,
 }
 
@@ -424,21 +429,27 @@ async fn finish_transaction(
 fn load_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
+    include_current: bool,
 ) -> NewTransactionResult<'_> {
-    // Include the current V1 version so even an up-to-date writer can observe
-    // migration without a second listing. Only newer transactions are loaded.
+    // Include the current version when checking for V1->V2 migration or
+    // verifying the base manifest's generation without an extra HEAD.
+    // Only newer transactions are loaded.
     // On non-lexically-ordered stores the hint still avoids an O(n) listing.
     let io_parallelism = dataset.state.object_store.as_ref().io_parallelism();
     // Both stages must poll their input even when the store permits only one I/O.
     let stage_parallelism = (io_parallelism / 2).max(1);
-    let since_version = if dataset.state.manifest_location.naming_scheme == ManifestNamingScheme::V1
+    let base_version = dataset.manifest.version;
+    let since_version = if include_current
+        || dataset.state.manifest_location.naming_scheme == ManifestNamingScheme::V1
     {
-        dataset.manifest.version.saturating_sub(1)
+        base_version.saturating_sub(1)
     } else {
-        dataset.manifest.version
+        base_version
     };
     let (location_tx, location_rx) = tokio::sync::oneshot::channel();
     let mut location_tx = Some(location_tx);
+    let (base_location_tx, base_location_rx) = tokio::sync::oneshot::channel();
+    let mut base_location_tx = Some(base_location_tx);
     let locations = dataset
         .state
         .commit_handler
@@ -451,8 +462,13 @@ fn load_new_transactions(
             if let Some(tx) = location_tx.take() {
                 let _ = tx.send(location.clone());
             }
+            if location.version == base_version
+                && let Some(tx) = base_location_tx.take()
+            {
+                let _ = tx.send(location.clone());
+            }
         })
-        .try_filter(|location| futures::future::ready(location.version > dataset.manifest.version));
+        .try_filter(move |location| futures::future::ready(location.version > base_version));
 
     // Will send the latest manifest via a channel.
     let (latest_tx, latest_rx) = tokio::sync::oneshot::channel();
@@ -481,6 +497,7 @@ fn load_new_transactions(
 
     let dataset = async move {
         let latest_location = location_rx.await.ok();
+        let base_location = base_location_rx.await.ok();
         let latest = if let Ok(snapshot) = latest_rx.await {
             // Advancing a retry must preserve the handle's branch incarnation.
             let mut latest = dataset.clone();
@@ -492,7 +509,13 @@ fn load_new_transactions(
             // with the current manifest.
             dataset.clone()
         };
-        Ok((latest, latest_location))
+        Ok((
+            latest,
+            ListedLocations {
+                latest: latest_location,
+                base: base_location,
+            },
+        ))
     }
     .boxed();
 
@@ -508,29 +531,32 @@ pub async fn load_and_sort_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
 ) -> Result<(Table, Vec<(u64, Arc<Transaction>)>)> {
-    let (dataset, transactions, _) =
-        load_and_sort_new_transactions_with_location(dataset, source).await?;
+    let (dataset, transactions, _, _) =
+        load_and_sort_new_transactions_with_location(dataset, source, false).await?;
     Ok((dataset, transactions))
 }
 
-/// Also return the first authoritative location observed by the listing.
-/// It can be the current version after migration; it is absent if no retained
-/// manifest satisfies the listing bound, so a commit must use its resolver.
+/// Also return the first authoritative location observed by the listing, and
+/// (when `include_current` or V1) the observed location for `dataset`'s current
+/// version. Both are absent if no retained manifest satisfies the listing bound,
+/// so a commit must use its resolver or fail its base-manifest check.
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
+    include_current: bool,
 ) -> Result<(
     Table,
     Vec<(u64, Arc<Transaction>)>,
+    Option<ManifestLocation>,
     Option<ManifestLocation>,
 )> {
     let NewTransactionResult {
         dataset: new_ds,
         new_transactions,
-    } = load_new_transactions(dataset, source);
+    } = load_new_transactions(dataset, source, include_current);
     let new_transactions = new_transactions.try_collect::<Vec<_>>();
-    let ((new_ds, location), mut txns) =
+    let ((new_ds, locations), mut txns) =
         futures::future::try_join(new_ds, new_transactions).await?;
     txns.sort_by_key(|(version, _)| *version);
-    Ok((new_ds, txns, location))
+    Ok((new_ds, txns, locations.latest, locations.base))
 }

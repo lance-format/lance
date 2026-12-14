@@ -3766,22 +3766,22 @@ fn id_batch(start: i32) -> impl arrow_array::RecordBatchReader + Send + 'static 
     RecordBatchIterator::new(vec![Ok(batch)], schema)
 }
 
-/// Create a dataset at `uri` and append twice, leaving it at version 3.
-async fn dataset_at_version_three(uri: &str, start: i32) -> Dataset {
+/// Create a dataset at `uri` and append `versions - 1` times, leaving it at `versions`.
+async fn dataset_at_version(uri: &str, versions: u64, start: i32) -> Dataset {
+    assert!(versions >= 1);
     let append = || {
         Some(WriteParams {
             mode: WriteMode::Append,
             ..Default::default()
         })
     };
-    Dataset::write(id_batch(start), uri, None).await.unwrap();
-    Dataset::write(id_batch(start + 10), uri, append())
-        .await
-        .unwrap();
-    let dataset = Dataset::write(id_batch(start + 20), uri, append())
-        .await
-        .unwrap();
-    assert_eq!(dataset.version_id(), 3);
+    let mut dataset = Dataset::write(id_batch(start), uri, None).await.unwrap();
+    for step in 1..versions {
+        dataset = Dataset::write(id_batch(start + (step as i32) * 10), uri, append())
+            .await
+            .unwrap();
+    }
+    assert_eq!(dataset.version_id(), versions);
     dataset
 }
 
@@ -3791,23 +3791,167 @@ async fn dataset_at_version_three(uri: &str, start: i32) -> Dataset {
 #[tokio::test]
 async fn test_commit_refuses_a_dataset_recreated_at_its_read_version() {
     let dir = TempStrDir::default();
-    let mut stale = dataset_at_version_three(&dir, 0).await;
+    let mut stale = dataset_at_version(&dir, 3, 0).await;
 
     std::fs::remove_dir_all(dir.as_str()).unwrap();
-    dataset_at_version_three(&dir, 100).await;
+    dataset_at_version(&dir, 3, 100).await;
+
+    let txns_dir = std::path::Path::new(dir.as_str()).join("_transactions");
+    let txns_before: HashSet<_> = std::fs::read_dir(&txns_dir)
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+        .unwrap_or_default();
 
     let error = stale.append(id_batch(1000), None).await.unwrap_err();
     assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
     let recreated = Dataset::open(&dir).await.unwrap();
     assert_eq!(recreated.version_id(), 3);
     assert_eq!(recreated.count_rows(None).await.unwrap(), 30);
+
+    // Refusal happens before staging a transaction file in the recreated dataset.
+    let txns_after: HashSet<_> = std::fs::read_dir(&txns_dir)
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert_eq!(txns_after, txns_before);
+}
+
+/// A writer holding a handle from a higher version must not publish into a
+/// dataset that was deleted and recreated at a lower version.
+#[tokio::test]
+async fn test_commit_refuses_a_dataset_recreated_at_a_lower_version() {
+    let dir = TempStrDir::default();
+    let mut stale = dataset_at_version(&dir, 3, 0).await;
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    dataset_at_version(&dir, 1, 100).await;
+
+    let error = stale.append(id_batch(1000), None).await.unwrap_err();
+    assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    let recreated = Dataset::open(&dir).await.unwrap();
+    assert_eq!(recreated.version_id(), 1);
+    assert_eq!(recreated.count_rows(None).await.unwrap(), 10);
+}
+
+/// A writer holding a handle from before recreation must not rebase onto and
+/// publish into a recreated dataset that has already advanced past its read
+/// version.
+#[tokio::test]
+async fn test_commit_refuses_a_dataset_recreated_at_a_higher_version() {
+    let dir = TempStrDir::default();
+    let mut stale = dataset_at_version(&dir, 3, 0).await;
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    dataset_at_version(&dir, 4, 100).await;
+
+    let error = stale.append(id_batch(1000), None).await.unwrap_err();
+    assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    let recreated = Dataset::open(&dir).await.unwrap();
+    assert_eq!(recreated.version_id(), 4);
+    assert_eq!(recreated.count_rows(None).await.unwrap(), 40);
+}
+
+/// A writer holding a handle from before deletion must not resurrect a deleted
+/// dataset by publishing the next manifest into the empty path.
+#[tokio::test]
+async fn test_commit_refuses_a_deleted_dataset() {
+    let dir = TempStrDir::default();
+    let mut stale = dataset_at_version(&dir, 3, 0).await;
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+
+    let error = stale.append(id_batch(1000), None).await.unwrap_err();
+    assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    assert!(
+        !std::path::Path::new(dir.as_str())
+            .join("_versions")
+            .exists()
+    );
+}
+
+/// A conditional commit (`expected_latest_version`) must also refuse a dataset
+/// recreated at the same version.
+#[tokio::test]
+async fn test_conditional_commit_refuses_a_recreated_dataset() {
+    let dir = TempStrDir::default();
+    let stale = Arc::new(dataset_at_version(&dir, 3, 0).await);
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    dataset_at_version(&dir, 3, 100).await;
+
+    let txn = Transaction::new(
+        stale.version_id(),
+        Operation::UpdateConfig {
+            config_updates: Some(lance_table::transaction::UpdateMap {
+                update_entries: vec![("k".to_string(), Some("v".to_string())).into()],
+                replace: false,
+            }),
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        },
+        None,
+    );
+    let error = CommitBuilder::new(stale.clone())
+        .with_expected_latest_version(stale.version_id())
+        .execute(txn)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    let recreated = Dataset::open(&dir).await.unwrap();
+    assert_eq!(recreated.version_id(), 3);
+    assert_eq!(recreated.count_rows(None).await.unwrap(), 30);
+}
+
+/// On a lexically-ordered store (`ConditionalPutCommitHandler`, `memory://`),
+/// the commit-window listing itself detects a recreated dataset without an
+/// extra HEAD request.
+#[tokio::test]
+async fn test_commit_refuses_recreated_dataset_on_memory_store() {
+    let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
+    let session = Arc::new(crate::session::Session::new(0, 0, registry));
+    let uri = "memory://recreated-test";
+    let params = |mode| WriteParams {
+        mode,
+        session: Some(session.clone()),
+        ..Default::default()
+    };
+
+    // Hold onto one handle while writing so the registry keeps the Weak ref to
+    // the in-memory store alive across independent writes.
+    let mut stale = Dataset::write(id_batch(0), uri, Some(params(WriteMode::Create)))
+        .await
+        .unwrap();
+    stale.append(id_batch(10), None).await.unwrap();
+    stale.append(id_batch(20), None).await.unwrap();
+    assert_eq!(stale.version_id(), 3);
+
+    // Delete all objects under the dataset prefix and recreate it at v3.
+    let store = stale.object_store(None).await.unwrap();
+    let prefix = stale.table_state.base.clone();
+    store.remove_dir_all(prefix).await.unwrap();
+
+    let mut recreated = Dataset::write(id_batch(100), uri, Some(params(WriteMode::Create)))
+        .await
+        .unwrap();
+    recreated.append(id_batch(110), None).await.unwrap();
+    recreated.append(id_batch(120), None).await.unwrap();
+    assert_eq!(recreated.version_id(), 3);
+
+    let error = stale.append(id_batch(1000), None).await.unwrap_err();
+    assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    let reloaded = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reloaded.version_id(), 3);
+    assert_eq!(reloaded.count_rows(None).await.unwrap(), 30);
 }
 
 /// A writer whose dataset was not recreated still commits on a read version.
 #[tokio::test]
 async fn test_commit_on_an_unchanged_read_version_succeeds() {
     let dir = TempStrDir::default();
-    let mut dataset = dataset_at_version_three(&dir, 0).await;
+    let mut dataset = dataset_at_version(&dir, 3, 0).await;
     dataset.append(id_batch(1000), None).await.unwrap();
     assert_eq!(dataset.version_id(), 4);
 }
