@@ -839,7 +839,7 @@ on a per-value basis. We use ☑️ to mark a technique that is applied on a per
 | MonotonicDelta  | ✅ (2.3)              | ❌                       | ❌                         |
 | Dictionary      | ✅ (2.3)              | ❌                       | ❌                         |
 | Bitpacking      | ✅ (2.1)              | ❓                       | ✅ (2.1)                   |
-| Fsst            | ❓                    | ✅ (2.1)                 | ✅ (2.1)                   |
+| Fsst            | ✅ (2.3)              | ✅ (2.1)                 | ✅ (2.1)                   |
 | Rle             | ✅ (2.2)              | ❌                       | ✅ (2.1)                   |
 | ByteStreamSplit | ❓                    | ❌                       | ✅ (2.1)                   |
 | ALP             | ❓                    | ❌                       | ✅ (2.3)                   |
@@ -1156,6 +1156,22 @@ This is for historical reasons and is not ideal and will likely change in future
 When FSST is applied in a mini-block context we simply compress the data and let the underlying compressor (always
 `Variable` at the moment) handle the chunking.
 
+In Lance 2.3, a chunked page can store its variable-width dictionary items as one `Fsst` block.
+`Fsst.values` is `Variable` with uncompressed `Flat` offsets and no values compression. The single
+payload starts with two little-endian integers of the offset width (32 or 64 bits). The first
+records that width in bits and the second is the byte position of the data region, measured from
+the start of the block. Between the header and data are exactly `num_items + 1` nondecreasing
+signed little-endian offsets into the encoded data, starting at zero and ending at its byte length. Equal offsets
+represent an empty item. Page levels carry nulls separately from dictionary items.
+
+The 2,312-byte `Fsst.symbol_table` starts with a little-endian 64-bit header. From low to high
+it contains the symbol count N, terminator, suffix limit and enabled flag (0 or 1, one byte each), then
+`0x46535354` (32 bits). Next come N eight-byte symbol slots and N one-byte lengths (1–8),
+followed by unused space. When enabled, decode each item independently. For a code i below N,
+emit the first length[i] bytes of slot i. Code 255 emits the next byte literally
+within the same item. Other codes and incomplete escapes are invalid. When disabled, copy each
+item verbatim. The writer disables substitution for fewer than 32 KiB of dictionary data.
+
 ### Run Length Encoding (RLE)
 
 Run length encoding is a compression technique that compresses large runs of identical values into an array
@@ -1418,7 +1434,7 @@ options. However, they can also be set in the field metadata in the schema.
 | `lance-encoding:bss`                 | `off`, `on`, `auto`                  | `auto`           | See below                                                                               |
 | `lance-encoding:dict-divisor`        | Integers greater than 1              | `2`              | See below                                                                               |
 | `lance-encoding:dict-size-ratio`     | `0.0-1.0`                            | `0.8`            | See below                                                                               |
-| `lance-encoding:dict-values-compression` | `lz4`, `zstd`, `none`             | `lz4`            | Select general compression scheme for dictionary values                                 |
+| `lance-encoding:dict-values-compression` | `lz4`, `zstd`, `none`, `fsst` | `lz4` | Select dictionary item compression (`fsst` for variable-width blocks in 2.3) |
 | `lance-encoding:dict-values-compression-level` | Integers (scheme dependent) | Varies by scheme | Compression level for dictionary values general compression                             |
 | `lance-encoding:general`             | `off`, `on`                          | `off`            | Whether to apply general compression.                                                   |
 | `lance-encoding:alp`                 | `off`, `on`, `auto`                  | `auto`           | Whether to apply ALP for floating point data (unstable 2.3 format only).                |
@@ -1589,7 +1605,7 @@ Dictionary encoding is effective when values repeat frequently and the number of
 
 Dictionary values are compressed through the block-compression path and have their own configuration:
 
-- `lance-encoding:dict-values-compression`: `lz4`, `zstd`, `none`
+- `lance-encoding:dict-values-compression`: `lz4`, `zstd`, `none`, or `fsst` for variable-width dictionary blocks in 2.3
 - `lance-encoding:dict-values-compression-level`: optional scheme-specific level
 
 Environment-variable fallbacks:
@@ -1602,6 +1618,9 @@ Priority order is:
 1. Field metadata (`dict-values-*`)
 2. Environment variables (`LANCE_ENCODING_DICT_VALUES_*`)
 3. Default (`lz4`)
+
+`fsst` selects the [FSST block](#fsst) when a chunked page uses a variable-width dictionary. It has no
+compression level and does not force dictionary encoding.
 
 `none` disables general (opaque) compression for dictionary values. For fixed-width dictionary values, structural
 encodings such as RLE or bitpacking may still be selected when beneficial.

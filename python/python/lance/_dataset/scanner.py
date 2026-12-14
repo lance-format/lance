@@ -2006,9 +2006,10 @@ class LanceScanner(pa.dataset.Scanner):
         max_bytes : int, optional
             Cap on each split's share, prorated by physical rows, of the
             sizes of the base data files holding a column the scan projects
-            or filters on. Overlay and deletion files are not counted, and
-            sizes come from the manifest without file IO. A split holds at
-            least one row, so its estimate can exceed this cap.
+            or filters on. The estimate excludes overlay files, deletion
+            files and separately stored Blob V2 payloads. Sizes come from
+            the manifest without file IO. A split holds at least one row,
+            so its estimate can exceed this cap.
 
         Returns
         -------

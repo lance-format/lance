@@ -100,7 +100,7 @@ Memory events are emitted while memory observation is on, which works on Linux o
 | `lance::memory` | `event`              | The event type (operation_start, operation_complete, stage_start, stage_complete)                  |
 | `lance::memory` | `pid`                | The id of the process that emitted the event                                                       |
 | `lance::memory` | `operation_id`       | An id unique within the process, shared by every event of one operation                            |
-| `lance::memory` | `operation`          | The observed operation (create_index, merge_index_metadata, compaction, optimize_indices, mem_wal_flush, write, merge_insert, update, delete) |
+| `lance::memory` | `operation`          | The observed operation (create_index, compaction, optimize_indices, mem_wal_flush, write, merge_insert, update, delete) |
 | `lance::memory` | `index_type`         | The lowercase type of the index being built (btree, inverted, ivf_pq, ...), on index builds only   |
 | `lance::memory` | `stage`              | The stage of the operation, on stage events                                                        |
 | `lance::memory` | `peak_bytes`         | The peak resident set size of the process while the stage or operation ran, on completion events   |

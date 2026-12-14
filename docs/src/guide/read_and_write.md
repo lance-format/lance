@@ -660,7 +660,9 @@ slices. Consecutive fragments share a split while they fit the caps, and a
 larger fragment is cut into ranges. `max_rows` counts physical rows,
 deleted ones included. `max_bytes` caps each split's share, prorated by
 physical rows, of the sizes of the base data files that hold a column the
-scan projects or filters on. Overlay and deletion files are not counted.
+scan projects or filters on. The estimate excludes overlay files, deletion
+files and separately stored Blob V2 payloads. A scan that reads such
+payloads as binary should be capped with `max_rows`.
 Sizes come from the manifest without file IO, and a file with no known
 size is an error. A split holds at least one row, so its estimate can
 exceed the cap.
@@ -815,6 +817,10 @@ date_col = date '2021-01-01'
 and timestamp_col = timestamp '2021-01-01 00:00:00'
 and decimal_col = decimal(8,3) '1.000'
 ```
+
+A plain string compared with a date or timestamp column, such as
+`timestamp_col > '2021-01-01'`, is read as a date or a timestamp to match the
+column.
 
 A plain number in a comparison, `BETWEEN` or `IN` with a decimal column, such as
 `decimal_col < 0.055`, is compared exactly with the digits as written; it is not

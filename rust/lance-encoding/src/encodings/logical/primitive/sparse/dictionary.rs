@@ -394,7 +394,7 @@ impl StructuralPageScheduler for IndexedScheduler {
                 Ok(Box::new(IndexedDecoder {
                     indices,
                     offset: 0,
-                    items: Arc::new(items),
+                    items: items.into_shared_dictionary(),
                     max_value_length: OnceLock::new(),
                 }) as Box<dyn StructuralPageDecoder>)
             }
