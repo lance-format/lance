@@ -1591,16 +1591,19 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("partitioning not yet supported")
 
+    # Calling the inherited PyArrow implementation on a LanceDataset can segfault.
     def replace_schema(self, schema: Schema):
-        """
-        Not implemented (just override pyarrow dataset to prevent segfault)
+        """Replacing the dataset schema is unsupported.
 
-        See :py:method:`replace_schema_metadata` or :py:method:`replace_field_metadata`
+        Use :meth:`update_schema_metadata` or :meth:`update_field_metadata`
+        to change metadata. By default, only the supplied keys are updated.
+        Pass ``replace=True`` to replace all metadata on the schema or on
+        each specified field.
         """
         raise NotImplementedError(
-            "Cannot replace the schema of a dataset.  This method exists for backwards"
-            " compatibility with pyarrow.  Use replace_schema_metadata or "
-            "replace_field_metadata to change the metadata"
+            "Cannot replace the schema of a dataset. Use update_schema_metadata "
+            "or update_field_metadata to change metadata. Pass replace=True to "
+            "replace all metadata on the schema or each specified field."
         )
 
     def replace_schema_metadata(self, new_metadata: Dict[str, str]):
