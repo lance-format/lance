@@ -1136,19 +1136,6 @@
       e.preventDefault();
       $("#changes").scrollIntoView({ behavior: "smooth" });
     });
-    function download(c, name) {
-      try {
-        c.toBlob(function (blob) {
-          var a = document.createElement("a");
-          a.href = URL.createObjectURL(blob);
-          a.download = name;
-          a.click();
-          setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
-        }, "image/png");
-      } catch (err) {
-        toast("Couldn't save the image in this browser");
-      }
-    }
     // the collectible card from their PMC announcement, as it was made
     $("[data-lc-save-card]").addEventListener("click", function () {
       if (!current || !current.collectible) return;
