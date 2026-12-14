@@ -824,11 +824,23 @@ async fn ensure_base_manifest_unchanged(
         // >= expected.version exists at all, the dataset was deleted or
         // recreated at a lower version; cleanup never prunes the latest
         // manifest.
-        if observed_latest.is_none() {
+        let Some(observed_latest) = observed_latest else {
             return Err(Error::prerequisite_failed(format!(
                 "the manifest of version {} is no longer present and no newer version exists: \
                  the dataset was deleted or recreated at this location",
                 expected.version
+            )));
+        };
+        // Only V1 -> V2 is a supported one-way naming-scheme migration; a V2
+        // handle observing a V1 latest manifest means the dataset was recreated
+        // with V1 naming (even if `expected.version` was already pruned).
+        if expected.naming_scheme == ManifestNamingScheme::V2
+            && observed_latest.naming_scheme == ManifestNamingScheme::V1
+        {
+            return Err(Error::prerequisite_failed(format!(
+                "the latest manifest at version {} uses V1 naming while version {} was read with \
+                 V2 naming: the dataset was recreated at this location",
+                observed_latest.version, expected.version
             )));
         }
         // Newer versions exist, so `expected.version` was pruned by cleanup.
