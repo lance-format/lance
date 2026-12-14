@@ -721,6 +721,9 @@ where
             .with_managed_base(base_id, base_dir.clone())
             .with_created_payloads(created_blob_payloads);
     }
+    if preassigned_data_file_name.is_some() {
+        preprocessor = preprocessor.with_preassigned_data_file();
+    }
     Ok(Box::new(V2WriterAdapter::new(
         file_writer,
         Some(data_file),

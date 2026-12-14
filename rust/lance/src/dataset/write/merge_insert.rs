@@ -81,7 +81,7 @@ use futures::{
 };
 use lance_core::{
     Error, Result,
-    datatypes::{BlobV2Layout, SchemaCompareOptions},
+    datatypes::SchemaCompareOptions,
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
@@ -90,7 +90,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
-use lance_table_runtime::blob::blob_v2_layout;
+use lance_table_runtime::blob::{blob_v2_layout, prepared_to_logical_blob_schema};
 use lance_table_runtime::write::representation::TableRepresentation;
 use roaring::RoaringTreemap;
 use snafu::ResultExt;
@@ -118,16 +118,18 @@ mod row_ids;
 mod update_fragments;
 
 /// Check a merge source against the target schema. As on append, a legacy
-/// blob input matches a Blob v2 target column; the writer converts it.
+/// blob input matches a Blob v2 target column, and a writer-prepared one is
+/// compared as the logical columns it writes; the writer converts both.
 fn check_source_schema(
     source: &lance_core::datatypes::Schema,
     target: &lance_core::datatypes::Schema,
     options: &SchemaCompareOptions,
     version: ConcreteFileVersion,
 ) -> Result<()> {
+    let source = prepared_to_logical_blob_schema(source)?;
     source.check_compatible(target, options).or_else(|err| {
         let (source, target) =
-            lance_table_runtime::write::blob_write_comparison_schemas(source, target, version)?;
+            lance_table_runtime::write::blob_write_comparison_schemas(&source, target, version)?;
         source.check_compatible(&target, options).map_err(|_| err)
     })
 }
@@ -140,14 +142,13 @@ pub(crate) fn canonical_source_schema(
     target: &Schema,
 ) -> std::result::Result<Schema, ArrowError> {
     fn canonical_field(source: &Field, target: &Field) -> std::result::Result<Field, ArrowError> {
+        // A blob carries what the writer needs beyond the target's columns: a
+        // prepared blob's reference, a logical blob's byte range.
+        if blob_v2_layout(source).is_some() {
+            return Ok(source.clone());
+        }
         let data_type = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-                if blob_v2_layout(source) == Some(BlobV2Layout::Logical)
-                    && blob_v2_layout(target) == Some(BlobV2Layout::Logical)
-                {
-                    // The source may carry an external range absent from the target schema.
-                    return Ok(source.clone());
-                }
                 let fields = target_fields
                     .iter()
                     .map(|target_field| {

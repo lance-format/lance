@@ -156,7 +156,7 @@ use crate::{Error, Result};
 pub use blob::{
     BlobFile, BlobRangeRequest, BlobReadRange, BlobV2BatchRewritePlan, ReadBlob, ReadBlobRange,
     ReadBlobRangesBuilder, ReadBlobRangesStream, ReadBlobsBuilder, ReadBlobsStream,
-    preserve_managed_descriptors,
+    prepare_blob_descriptors_for_target, preserve_managed_descriptors,
 };
 pub use lance_core::ROW_ID;
 use lance_namespace::models::{DeclareTableRequest, DescribeTableRequest};

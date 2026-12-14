@@ -30,7 +30,7 @@ use lance_core::datatypes::{
 };
 use lance_core::{Error, Result};
 
-use super::managed::preserve_managed_descriptors_with_reservation;
+use super::managed::{TargetBaseMapping, preserve_managed_descriptors_with_reservation};
 use super::{collect_blob_v2_descriptor_files, read_blob_files};
 use crate::Table;
 use crate::optimize::budget::ActiveBatchReservation;
@@ -420,7 +420,10 @@ impl BlobV2FieldRewritePlan {
                 )));
             };
             let output_field = match BlobV2Layout::classify(input_children) {
-                Some(BlobV2Layout::Logical) => Arc::new(input_field.clone()),
+                // The writer takes both as they are.
+                Some(BlobV2Layout::Logical | BlobV2Layout::Prepared) => {
+                    Arc::new(input_field.clone())
+                }
                 Some(BlobV2Layout::Descriptor) => transformed_arrow_field(
                     field,
                     if preserve_managed {
@@ -431,13 +434,13 @@ impl BlobV2FieldRewritePlan {
                 ),
                 Some(actual) => {
                     return Err(Error::invalid_input(format!(
-                        "Blob v2 field '{}' has {actual} input layout; expected logical or descriptor layout during rewrite",
+                        "Blob v2 field '{}' has {actual} input layout; expected logical, prepared or descriptor layout during rewrite",
                         field.name
                     )));
                 }
                 None => {
                     return Err(Error::invalid_input(format!(
-                        "Blob v2 field '{}' has unrecognized input layout {:?}; expected logical or descriptor layout during rewrite",
+                        "Blob v2 field '{}' has unrecognized input layout {:?}; expected logical, prepared or descriptor layout during rewrite",
                         field.name, input_children
                     )));
                 }
@@ -547,6 +550,7 @@ impl BlobV2FieldRewritePlan {
         array: ArrayRef,
         row_addrs: Arc<[u64]>,
         batch_reservation: Option<&'a ActiveBatchReservation>,
+        target_mapping: Option<&'a TargetBaseMapping>,
     ) -> BoxFuture<'a, Result<ArrayRef>> {
         async move {
             match self {
@@ -559,7 +563,7 @@ impl BlobV2FieldRewritePlan {
                 } => {
                     let struct_arr = array.as_struct();
                     match BlobV2Layout::classify(struct_arr.fields()) {
-                        Some(BlobV2Layout::Logical) => Ok(array),
+                        Some(BlobV2Layout::Logical | BlobV2Layout::Prepared) => Ok(array),
                         Some(BlobV2Layout::Descriptor) => {
                             if matches!(output_field.data_type(), ArrowDataType::Struct(fields) if BlobV2Layout::classify(fields) == Some(BlobV2Layout::Prepared)) {
                                 if let Some(sidecars) = sidecars {
@@ -582,6 +586,7 @@ impl BlobV2FieldRewritePlan {
                                     output_field,
                                     None,
                                     batch_reservation,
+                                    target_mapping,
                                 )
                                 .await;
                             }
@@ -603,11 +608,11 @@ impl BlobV2FieldRewritePlan {
                             Ok(Arc::new(logical) as ArrayRef)
                         }
                         Some(actual) => Err(Error::invalid_input(format!(
-                            "Blob v2 field '{}' has {actual} layout; expected logical or descriptor layout during rewrite",
+                            "Blob v2 field '{}' has {actual} layout; expected logical, prepared or descriptor layout during rewrite",
                             field_name
                         ))),
                         None => Err(Error::invalid_input(format!(
-                            "Blob v2 field '{}' has unrecognized layout {:?}; expected logical or descriptor layout during rewrite",
+                            "Blob v2 field '{}' has unrecognized layout {:?}; expected logical, prepared or descriptor layout during rewrite",
                             field_name,
                             struct_arr.fields()
                         ))),
@@ -638,6 +643,7 @@ impl BlobV2FieldRewritePlan {
                                     child_array.clone(),
                                     row_addrs.clone(),
                                     batch_reservation,
+                                    target_mapping,
                                 )
                                 .await?,
                         );
@@ -665,6 +671,7 @@ impl BlobV2FieldRewritePlan {
                         array.as_list::<i32>(),
                         row_addrs,
                         batch_reservation,
+                        target_mapping,
                     )
                     .await
                 }
@@ -678,6 +685,7 @@ impl BlobV2FieldRewritePlan {
                         array.as_list::<i64>(),
                         row_addrs,
                         batch_reservation,
+                        target_mapping,
                     )
                     .await
                 }
@@ -687,6 +695,7 @@ impl BlobV2FieldRewritePlan {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     dataset: &Table,
     field_name: &str,
@@ -694,6 +703,7 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     list_array: &GenericListArray<O>,
     row_addrs: Arc<[u64]>,
     batch_reservation: Option<&ActiveBatchReservation>,
+    target_mapping: Option<&TargetBaseMapping>,
 ) -> Result<ArrayRef> {
     let list_array = if list_array.null_count() > 0 {
         list_array.filter_garbage_nulls()
@@ -742,6 +752,7 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
             values,
             Arc::<[u64]>::from(child_row_addrs),
             batch_reservation,
+            target_mapping,
         )
         .await?;
     let list_array = GenericListArray::<O>::try_new(
@@ -753,14 +764,17 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     Ok(Arc::new(list_array))
 }
 
-/// Reusable Blob v2 rewrite plan for new fragments of the same dataset.
+/// Reusable Blob v2 rewrite plan for new fragments of the same dataset or a
+/// target dataset adopting managed blob references.
 ///
-/// Used by compaction to preserve payload references or materialize payload bytes.
+/// Used by compaction and cross-dataset merges (such as MemWAL SSTable
+/// compaction) to preserve payload references or materialize payload bytes.
 pub struct BlobV2BatchRewritePlan {
     row_addr_idx: usize,
     columns: Vec<(usize, BlobV2FieldRewritePlan)>,
     output_schema: SchemaRef,
     batch_reservation: Option<ActiveBatchReservation>,
+    target_mapping: Option<TargetBaseMapping>,
 }
 
 impl BlobV2BatchRewritePlan {
@@ -816,7 +830,28 @@ impl BlobV2BatchRewritePlan {
                 input_schema.metadata().clone(),
             )),
             batch_reservation: None,
+            target_mapping: None,
         })
+    }
+
+    /// Build a reusable rewrite plan that converts scanned Blob v2 descriptor
+    /// batches from `source` (which must include `_rowaddr`) into
+    /// writer-prepared batches targeting `target`.
+    ///
+    /// Managed references whose resolved storage root matches `target`'s
+    /// primary root are rebound to `BlobKind::Managed` (`base_id = None`) and
+    /// references matching a registered base of `target` are rebound to that
+    /// `base_id`, without reading out-of-line payloads. Only inline payloads
+    /// are read from `source`.
+    pub fn try_new_for_target(
+        source: &Table,
+        target: &Table,
+        input_schema: &ArrowSchema,
+        keep_row_addr: bool,
+    ) -> Result<Self> {
+        let mut plan = Self::try_new(source.schema(), input_schema, keep_row_addr, true)?;
+        plan.target_mapping = Some(TargetBaseMapping::new(source, target)?);
+        Ok(plan)
     }
 
     pub(crate) fn with_batch_reservation(mut self, reservation: ActiveBatchReservation) -> Self {
@@ -882,6 +917,7 @@ impl BlobV2BatchRewritePlan {
                         batch.column(*column_idx).clone(),
                         row_addrs.clone(),
                         self.batch_reservation.as_ref(),
+                        self.target_mapping.as_ref(),
                     )
                     .await?,
             );

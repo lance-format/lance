@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
@@ -10,7 +11,11 @@ use lance_core::{
     Error, ROW_ADDR, Result,
     datatypes::{BlobV2Layout, Field as LanceField, Schema},
 };
+use lance_io::object_store::{ObjectStoreRegistry, uri_to_url};
 use lance_io::stream::SendableRecordBatchStream;
+use lance_table::feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled};
+use lance_table::format::BasePath;
+use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
@@ -207,6 +212,94 @@ async fn collect_managed_references(
 /// # let _ = prepared;
 /// # Ok(()) }
 /// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BaseLocationKey {
+    store_key: String,
+    path: Path,
+}
+
+fn is_local_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "file" | "file-object-store" | "file+uring" | "file+direct"
+    )
+}
+
+fn table_primary_location_key(table: &Table) -> BaseLocationKey {
+    let store = &table.state.object_store;
+    let store_key = if is_local_scheme(store.scheme()) {
+        "local".to_string()
+    } else {
+        store.store_prefix.clone()
+    };
+    BaseLocationKey {
+        store_key,
+        path: table.state.base.clone(),
+    }
+}
+
+fn registered_base_location_key(
+    table: &Table,
+    registry: &Arc<ObjectStoreRegistry>,
+    base: &BasePath,
+) -> Option<BaseLocationKey> {
+    let url = uri_to_url(&base.path).ok()?;
+    let path = base.extract_path(Arc::clone(registry)).ok()?;
+    let store_key = if is_local_scheme(url.scheme()) {
+        "local".to_string()
+    } else {
+        let params = table.store_params_for_base(Some(base));
+        registry
+            .calculate_object_store_prefix(&base.path, params.storage_options())
+            .ok()?
+    };
+    Some(BaseLocationKey { store_key, path })
+}
+
+/// Maps a source table's storage bases (`None` for source primary, `Some(id)`
+/// for registered bases) onto a target table's storage bases (`None` for target
+/// primary, `Some(id)` for target registered bases) so managed blob descriptors
+/// can be adopted into `target` without copying payloads.
+#[derive(Clone, Debug)]
+pub(super) struct TargetBaseMapping {
+    source_to_target: HashMap<Option<u32>, Option<u32>>,
+    target_allows_managed: bool,
+    target_uri: String,
+}
+
+impl TargetBaseMapping {
+    pub(super) fn new(source: &Table, target: &Table) -> Result<Self> {
+        let target_registry = target.session().store_registry();
+        let source_registry = source.session().store_registry();
+
+        let mut target_by_location: HashMap<BaseLocationKey, Option<u32>> = HashMap::new();
+        target_by_location.insert(table_primary_location_key(target), None);
+        for (&id, base) in target.base_paths() {
+            if let Some(key) = registered_base_location_key(target, &target_registry, base) {
+                target_by_location.entry(key).or_insert(Some(id));
+            }
+        }
+
+        let mut source_to_target = HashMap::new();
+        if let Some(&mapped) = target_by_location.get(&table_primary_location_key(source)) {
+            source_to_target.insert(None, mapped);
+        }
+        for (&id, base) in source.base_paths() {
+            if let Some(key) = registered_base_location_key(source, &source_registry, base)
+                && let Some(&mapped) = target_by_location.get(&key)
+            {
+                source_to_target.insert(Some(id), mapped);
+            }
+        }
+
+        Ok(Self {
+            source_to_target,
+            target_allows_managed: managed_blobs_enabled(target.schema())?,
+            target_uri: target.uri().to_string(),
+        })
+    }
+}
+
 pub async fn preserve_managed_descriptors(
     dataset: &Table,
     field_id: u32,
@@ -223,10 +316,12 @@ pub async fn preserve_managed_descriptors(
         field,
         target_base_id,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn preserve_managed_descriptors_with_reservation(
     dataset: &Table,
     field_id: u32,
@@ -235,6 +330,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     field: &ArrowField,
     target_base_id: Option<u32>,
     batch_reservation: Option<&ActiveBatchReservation>,
+    target_mapping: Option<&TargetBaseMapping>,
 ) -> Result<ArrayRef> {
     if values.len() != row_addrs.len() {
         return Err(Error::invalid_input(format!(
@@ -257,7 +353,9 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
             "Source field {field_id} is not a Blob v2 field"
         )));
     }
-    dataset.view().blob_base_path(target_base_id)?;
+    if target_mapping.is_none() {
+        dataset.view().blob_base_path(target_base_id)?;
+    }
     let primary_base_id = dataset
         .manifest
         .base_paths
@@ -265,6 +363,30 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         .find(|base| base.path == dataset.uri())
         .map(|base| base.id);
     let preserve_base = |source_base_id: Option<u32>| -> Result<Option<u32>> {
+        if let Some(mapping) = target_mapping {
+            if !mapping.target_allows_managed {
+                return Err(Error::invalid_input(format!(
+                    "Cannot adopt managed blob field '{}' into target '{}' without schema \
+                     metadata {}=true",
+                    field.name(),
+                    mapping.target_uri,
+                    MANAGED_BLOBS_META_KEY,
+                )));
+            }
+            return mapping
+                .source_to_target
+                .get(&source_base_id)
+                .copied()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Cannot adopt blob field '{}' referencing source base {:?} into target \
+                         '{}': base is not owned by or registered on the target dataset",
+                        field.name(),
+                        source_base_id,
+                        mapping.target_uri,
+                    ))
+                });
+        }
         match (source_base_id, target_base_id) {
             (None, Some(target)) => primary_base_id.map(Some).ok_or_else(|| {
                 Error::invalid_input(format!(
@@ -350,12 +472,31 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
                 uri,
                 position,
                 size,
-            } => builder.push(BlobDescriptor::External {
-                base_id,
-                uri: uri.to_string(),
-                offset: position,
-                size,
-            })?,
+            } => {
+                let target_ext_base_id = if base_id == 0 {
+                    0
+                } else if let Some(mapping) = target_mapping {
+                    match mapping.source_to_target.get(&Some(base_id)) {
+                        Some(Some(id)) => *id,
+                        _ => {
+                            return Err(Error::invalid_input(format!(
+                                "Cannot adopt external blob field '{}' referencing source base_id \
+                                 {base_id}: target '{}' has no matching registered base",
+                                field.name(),
+                                mapping.target_uri,
+                            )));
+                        }
+                    }
+                } else {
+                    base_id
+                };
+                builder.push(BlobDescriptor::External {
+                    base_id: target_ext_base_id,
+                    uri: uri.to_string(),
+                    offset: position,
+                    size,
+                })?;
+            }
             StoredBlob::Empty | StoredBlob::Inline { .. } => {
                 let payload = inline_payloads
                     .try_next()

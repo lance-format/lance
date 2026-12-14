@@ -253,6 +253,24 @@ pub async fn preserve_managed_descriptors(
     .await
 }
 
+/// Convert a single scanned descriptor `RecordBatch` from `source` (which must
+/// include `_rowaddr`) into a writer-prepared `RecordBatch` targeting `target`
+/// without downloading out-of-line managed payloads.
+pub async fn prepare_blob_descriptors_for_target(
+    source: &Arc<Dataset>,
+    target: &Dataset,
+    batch: arrow_array::RecordBatch,
+    keep_row_addr: bool,
+) -> Result<arrow_array::RecordBatch> {
+    let plan = super::BlobV2BatchRewritePlan::try_new_for_target(
+        source,
+        target,
+        batch.schema().as_ref(),
+        keep_row_addr,
+    )?;
+    plan.transform_batch(source, batch).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

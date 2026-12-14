@@ -185,7 +185,9 @@ impl MergeInsertJob {
     }
 
     fn check_compatible_schema(&self, schema: &Schema) -> Result<SchemaComparison> {
-        let lance_schema: lance_core::datatypes::Schema = schema.try_into()?;
+        let lance_schema = lance_table_runtime::blob::prepared_to_logical_blob_schema(
+            &lance_core::datatypes::Schema::try_from(schema)?,
+        )?;
         let target_schema = self.dataset.schema();
 
         let version = self.params.write_version(&self.dataset);
@@ -1544,8 +1546,10 @@ impl MergeInsertJob {
     /// `InvalidInput` error, because inserted rows would otherwise attempt to
     /// write a non-nullable NULL downstream.
     async fn can_use_create_plan(&self, source_schema: &Schema) -> Result<bool> {
-        // Convert to lance schema for comparison
-        let lance_schema = lance_core::datatypes::Schema::try_from(source_schema)?;
+        // Convert to lance schema for comparison; prepared blobs compare as logical.
+        let lance_schema = lance_table_runtime::blob::prepared_to_logical_blob_schema(
+            &lance_core::datatypes::Schema::try_from(source_schema)?,
+        )?;
         let full_schema = self.dataset.schema();
         let version = self.params.write_version(&self.dataset);
         let options = SchemaCompareOptions {
