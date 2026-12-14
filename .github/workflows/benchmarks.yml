@@ -29,7 +29,7 @@ jobs:
       working-directory: python
       run: |
         pip install $(ls target/wheels/*.whl)
-        pip install pandas
+        pip install -r ../benchmarks/sift/requirements.txt
     - name: Run test
       working-directory: benchmarks/${{ matrix.dataset }}
       run: |

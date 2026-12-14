@@ -2,13 +2,12 @@
 
 Dataset URI: http://corpus-texmex.irisa.fr/
 
-The SIFT/GIST-1M benchmarks make use of the [LanceDB](https://github.com/lancedb/lancedb) API to index, manage and query the datasets. Ensure the dependencies are installed. LanceDB is built on top of Lance and stores everything as Lance datasets.
+Run the scripts from this directory with PyLance and the benchmark dependencies installed:
 
 ```sh
-# Pin the lancedb version to the latest one available on your own benchmark
-pip lancedb==0.3.6
-pip install pandas~=2.1.0
-pip duckdb~=0.9.0
+python3 -m venv venv
+. ./venv/bin/activate
+pip install -r requirements.txt
 ```
 
 ## SIFT-1M
@@ -22,26 +21,18 @@ tar -xzf sift.tar.gz
 
 ### Generate datasets
 
-Generate Lance datasets using the `datagen.py` script:
+Run `./run_all.sh` to benchmark 512, 1024 and 2048 IVF partitions and write
+`lance_sift1m_stats.csv`. The CI entry point `./test_dataset.sh` downloads the
+archive and runs a single 256-partition benchmark, writing `benchmark.csv`.
 
-Prepare a python virtual environment first.
-
-```
-python3 -m venv venv
-. ./venv/bin/activate
-pip install -r requirements.txt
-```
+For a manual run, prepare separate base and query datasets. The benchmark
+samples 1,000 queries by default and computes their exact neighbors in the
+base dataset before timing IVF_PQ searches.
 
 #### Database vectors
 
 ```sh
 ./datagen.py ./sift/sift_base.fvecs ./.lancedb/sift1m.lance -d 128
-```
-
-#### Generate Ground Truth
-
-```sh
-./gt.py ./.lancedb/sift1m.lance -o ./.lancedb/ground_truth.lance
 ```
 
 #### Query vectors
