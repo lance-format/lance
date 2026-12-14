@@ -430,6 +430,7 @@ fn load_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
     include_current: bool,
+    bypass_version_hint: bool,
 ) -> NewTransactionResult<'_> {
     // Include the current version when checking for V1->V2 migration or
     // verifying the base manifest's generation without an extra HEAD.
@@ -450,14 +451,27 @@ fn load_new_transactions(
     let mut location_tx = Some(location_tx);
     let (base_location_tx, base_location_rx) = tokio::sync::oneshot::channel();
     let mut base_location_tx = Some(base_location_tx);
-    let locations = dataset
-        .state
-        .commit_handler
-        .list_manifest_locations_since(
+    let listed = if bypass_version_hint {
+        dataset
+            .state
+            .commit_handler
+            .list_manifest_locations(
+                &dataset.state.base,
+                dataset.state.object_store.as_ref(),
+                true,
+            )
+            .try_take_while(move |location| {
+                futures::future::ready(Ok(location.version > since_version))
+            })
+            .boxed()
+    } else {
+        dataset.state.commit_handler.list_manifest_locations_since(
             &dataset.state.base,
             dataset.state.object_store.as_ref(),
             since_version,
         )
+    };
+    let locations = listed
         .inspect_ok(move |location| {
             if let Some(tx) = location_tx.take() {
                 let _ = tx.send(location.clone());
@@ -553,10 +567,28 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     let NewTransactionResult {
         dataset: new_ds,
         new_transactions,
-    } = load_new_transactions(dataset, source, include_current);
+    } = load_new_transactions(dataset, source, include_current, false);
     let new_transactions = new_transactions.try_collect::<Vec<_>>();
     let ((new_ds, locations), mut txns) =
         futures::future::try_join(new_ds, new_transactions).await?;
+    if include_current
+        && locations.latest.is_none()
+        && lance_table::io::commit::uses_version_hint(&dataset.state.object_store)
+    {
+        // A lagging version hint equal to `base_version - 1` can take the
+        // empty-result shortcut if `base_version` was pruned while newer
+        // versions remain. Confirm via an authoritative listing before
+        // treating the dataset as deleted.
+        let NewTransactionResult {
+            dataset: new_ds,
+            new_transactions,
+        } = load_new_transactions(dataset, source, true, true);
+        let new_transactions = new_transactions.try_collect::<Vec<_>>();
+        let ((new_ds, locations), mut txns) =
+            futures::future::try_join(new_ds, new_transactions).await?;
+        txns.sort_by_key(|(version, _)| *version);
+        return Ok((new_ds, txns, locations.latest, locations.base));
+    }
     txns.sort_by_key(|(version, _)| *version);
     Ok((new_ds, txns, locations.latest, locations.base))
 }

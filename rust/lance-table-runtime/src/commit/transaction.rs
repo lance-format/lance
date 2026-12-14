@@ -835,10 +835,20 @@ async fn ensure_base_manifest_unchanged(
         return Ok(());
     };
 
-    // A V1 -> V2 naming-scheme migration renames the manifest in place without
-    // recreating the dataset.
+    // Only V1 -> V2 is a supported one-way naming-scheme migration. Any other
+    // path change at the same version (for example a V2 handle observing a V1
+    // manifest) means the dataset was recreated.
     if observed_base.path != expected.path {
-        return Ok(());
+        if expected.naming_scheme == ManifestNamingScheme::V1
+            && observed_base.naming_scheme == ManifestNamingScheme::V2
+        {
+            return Ok(());
+        }
+        return Err(Error::prerequisite_failed(format!(
+            "the manifest of version {} changed path from {} to {} since this transaction read \
+             it: the dataset was recreated at this location",
+            expected.version, expected.path, observed_base.path
+        )));
     }
 
     let Some(expected_etag) = expected.e_tag.as_deref().filter(|etag| strong_etag(etag)) else {

@@ -3947,6 +3947,39 @@ async fn test_commit_refuses_recreated_dataset_on_memory_store() {
     assert_eq!(reloaded.count_rows(None).await.unwrap(), 30);
 }
 
+/// A V2 writer must not publish into a dataset that was deleted and recreated
+/// with V1 manifest paths (only V1 -> V2 is a supported migration).
+#[tokio::test]
+async fn test_commit_refuses_v2_dataset_recreated_as_v1() {
+    let dir = TempStrDir::default();
+    let mut stale = dataset_at_version(&dir, 3, 0).await;
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    let v1_params = |mode| {
+        Some(WriteParams {
+            mode,
+            enable_v2_manifest_paths: false,
+            ..Default::default()
+        })
+    };
+    Dataset::write(id_batch(100), &dir, v1_params(WriteMode::Create))
+        .await
+        .unwrap();
+    Dataset::write(id_batch(110), &dir, v1_params(WriteMode::Append))
+        .await
+        .unwrap();
+    let recreated = Dataset::write(id_batch(120), &dir, v1_params(WriteMode::Append))
+        .await
+        .unwrap();
+    assert_eq!(recreated.version_id(), 3);
+
+    let error = stale.append(id_batch(1000), None).await.unwrap_err();
+    assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    let reloaded = Dataset::open(&dir).await.unwrap();
+    assert_eq!(reloaded.version_id(), 3);
+    assert_eq!(reloaded.count_rows(None).await.unwrap(), 30);
+}
+
 /// A writer whose dataset was not recreated still commits on a read version.
 #[tokio::test]
 async fn test_commit_on_an_unchanged_read_version_succeeds() {
