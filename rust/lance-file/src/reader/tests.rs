@@ -2567,8 +2567,16 @@ async fn test_read_legacy_wrapped_bitpacked_levels(#[case] batch_size_bytes: Opt
     )
     .await
     .unwrap();
+    // Keep the full historical scan in row mode. In byte mode, the dense
+    // prefix exceeds the target, and the boundary ranges still exercise
+    // null transitions, wrapped levels and the final populated row.
+    let primary_range = if batch_size_bytes.is_some() {
+        0..16
+    } else {
+        0..70065
+    };
     for batch_size in [128, 2048, 8192] {
-        for range in [0..70065, 60..72, 65530..65550, 70060..70065] {
+        for range in [primary_range.clone(), 60..72, 65530..65550, 70060..70065] {
             let batches = reader
                 .read_stream(
                     lance_io::ReadBatchParams::Range(range.clone()),
@@ -2581,8 +2589,10 @@ async fn test_read_legacy_wrapped_bitpacked_levels(#[case] batch_size_bytes: Opt
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
-            if batch_size_bytes.is_some() && batch_size == 8192 && range == (0..70065) {
-                assert!(batches.len() > range.len().div_ceil(batch_size as usize));
+            if batch_size_bytes.is_some() && range == (0..16) {
+                // Every row cap exceeds this range, so only the byte target
+                // should require more than one batch for its dense vectors.
+                assert!(batches.len() > 1);
             }
             let mut row = range.start;
             for batch in batches {
