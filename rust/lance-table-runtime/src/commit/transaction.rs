@@ -1049,167 +1049,168 @@ async fn commit_transaction_inner(
         let transaction_file = current_transaction_file.as_str();
 
         target_version = dataset.manifest.version + 1;
-        if is_detached_version(target_version) {
-            return Err(Error::internal(
-                "more than 2^63 versions have been created and so regular version numbers are appearing as 'detached' versions.",
-            ));
-        }
-        // Build an up-to-date manifest from the transaction and current
-        // manifest: prepare the index list against this attempt's manifest
-        // first, then build from the prepared result.
-        let attempt_build_config =
-            build_config_for_attempt(&dataset, &attempt_transaction, build_config, hooks).await?;
-        let (mut manifest, mut indices) = match attempt_transaction.operation {
-            Operation::Restore { version } => {
-                // A restore reinstates its snapshot's index list and entry
-                // whole; nothing is prepared or withdrawn a second time.
-                Transaction::restore_old_manifest(
-                    object_store,
-                    commit_handler,
-                    &dataset.state.base,
-                    version,
-                    &attempt_build_config,
-                    transaction_file,
-                    &dataset.manifest,
-                )
-                .await?
+        let staged = Box::pin(async {
+            if is_detached_version(target_version) {
+                return Err(Error::internal(
+                    "more than 2^63 versions have been created and so regular version numbers are appearing as 'detached' versions.",
+                ));
             }
-            _ => {
-                let frag_reuse = match tagged_rewrite.take() {
-                    Some(assembly) => FragReuseUpdate::Rewrite(assembly),
-                    None if tagged_frag_reuse_trim => FragReuseUpdate::Trim,
-                    None => FragReuseUpdate::None,
-                };
-                let prepared = prepare_attempt(
-                    &dataset,
-                    &attempt_transaction,
-                    &attempt_build_config,
-                    frag_reuse,
-                    hooks.index,
-                )
-                .await?;
-                let built = attempt_transaction.build_manifest_prepared_or_apply_error(
-                    Some(dataset.manifest.as_ref()),
-                    prepared,
-                    transaction_file,
-                    &attempt_build_config,
-                    read_version_state,
-                )?;
-                // Only a rejection can come from a concurrent commit; Unsupported
-                // and Internal would recur on retry. At the read version the
-                // replay would repeat this apply.
-                //
-                // Boxed with the failed build's error so neither is held in the
-                // commit future across the await.
-                let built = match built {
-                    Err(ApplyError::Rejected { error, step })
-                        if dataset.manifest.version != read_version_dataset.manifest.version =>
-                    {
-                        Err(Box::pin(async {
-                            let replay = replay_at_read_version(
-                                &read_version_dataset,
-                                // Judge the set as written, not as rebased
-                                // for this attempt.
-                                submitted_transaction,
-                                build_config,
-                                transaction_file,
-                                read_version_state,
-                                hooks,
-                            )
-                            .await;
-                            classify_failed_apply(
-                                error,
-                                step,
-                                replay,
-                                submitted_transaction,
-                                &committed_since_read,
-                                dataset.manifest.version,
-                            )
-                        })
-                        .await)
-                    }
-                    built => built.map_err(Error::from),
-                };
-                let (manifest, mut indices) = built?;
-                finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
-                (manifest, indices)
-            }
-        };
+            // Build an up-to-date manifest from the transaction and current
+            // manifest: prepare the index list against this attempt's manifest
+            // first, then build from the prepared result.
+            let attempt_build_config =
+                build_config_for_attempt(&dataset, &attempt_transaction, build_config, hooks).await?;
+            let (mut manifest, mut indices) = match attempt_transaction.operation {
+                Operation::Restore { version } => {
+                    // A restore reinstates its snapshot's index list and entry
+                    // whole; nothing is prepared or withdrawn a second time.
+                    Transaction::restore_old_manifest(
+                        object_store,
+                        commit_handler,
+                        &dataset.state.base,
+                        version,
+                        &attempt_build_config,
+                        transaction_file,
+                        &dataset.manifest,
+                    )
+                    .await?
+                }
+                _ => {
+                    let frag_reuse = match tagged_rewrite.take() {
+                        Some(assembly) => FragReuseUpdate::Rewrite(assembly),
+                        None if tagged_frag_reuse_trim => FragReuseUpdate::Trim,
+                        None => FragReuseUpdate::None,
+                    };
+                    let prepared = prepare_attempt(
+                        &dataset,
+                        &attempt_transaction,
+                        &attempt_build_config,
+                        frag_reuse,
+                        hooks.index,
+                    )
+                    .await?;
+                    let built = attempt_transaction.build_manifest_prepared_or_apply_error(
+                        Some(dataset.manifest.as_ref()),
+                        prepared,
+                        transaction_file,
+                        &attempt_build_config,
+                        read_version_state,
+                    )?;
+                    // Only a rejection can come from a concurrent commit; Unsupported
+                    // and Internal would recur on retry. At the read version the
+                    // replay would repeat this apply.
+                    //
+                    // Boxed with the failed build's error so neither is held in the
+                    // commit future across the await.
+                    let built = match built {
+                        Err(ApplyError::Rejected { error, step })
+                            if dataset.manifest.version != read_version_dataset.manifest.version =>
+                        {
+                            Err(Box::pin(async {
+                                let replay = replay_at_read_version(
+                                    &read_version_dataset,
+                                    // Judge the set as written, not as rebased
+                                    // for this attempt.
+                                    submitted_transaction,
+                                    build_config,
+                                    transaction_file,
+                                    read_version_state,
+                                    hooks,
+                                )
+                                .await;
+                                classify_failed_apply(
+                                    error,
+                                    step,
+                                    replay,
+                                    submitted_transaction,
+                                    &committed_since_read,
+                                    dataset.manifest.version,
+                                )
+                            })
+                            .await)
+                        }
+                        built => built.map_err(Error::from),
+                    };
+                    let (manifest, mut indices) = built?;
+                    finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
+                    (manifest, indices)
+                }
+            };
 
-        manifest.version = target_version;
+            manifest.version = target_version;
 
-        let previous_writer_version = &dataset.manifest.writer_version;
-        // The versions of Lance prior to when we started writing the writer version
-        // sometimes wrote incorrect `Fragment.physical_rows` values, so we should
-        // make sure to recompute them.
-        // See: https://github.com/lance-format/lance/issues/1531
-        let recompute_stats = previous_writer_version.is_none();
+            let previous_writer_version = &dataset.manifest.writer_version;
+            // The versions of Lance prior to when we started writing the writer version
+            // sometimes wrote incorrect `Fragment.physical_rows` values, so we should
+            // make sure to recompute them.
+            // See: https://github.com/lance-format/lance/issues/1531
+            let recompute_stats = previous_writer_version.is_none();
 
-        migrate_manifest(&dataset, &mut manifest, recompute_stats).await?;
+            migrate_manifest(&dataset, &mut manifest, recompute_stats).await?;
 
-        fix_schema(&mut manifest)?;
-        validate_non_reusable_field_id_transition(
-            &dataset.manifest,
-            &manifest,
-            &attempt_transaction.operation,
-        )?;
+            fix_schema(&mut manifest)?;
+            validate_non_reusable_field_id_transition(
+                &dataset.manifest,
+                &manifest,
+                &attempt_transaction.operation,
+            )?;
 
-        lance_table::format::storage_contract::check_manifest_storage_version_for_commit(
-            &mut manifest,
-        )?;
-        check_fragment_ids(&manifest)?;
+            lance_table::format::storage_contract::check_manifest_storage_version_for_commit(
+                &mut manifest,
+            )?;
+            check_fragment_ids(&manifest)?;
 
-        // Runs after the coverage derivation and can replace a fragment bitmap
-        // while keeping its UUID, so anything it narrowed loses its position.
-        Box::pin(async {
-            let checked = async {
-                let recovered = finalize_index_coverage(
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &mut indices,
-                    hooks.index,
-                )
-                .await?;
-                Transaction::withdraw_coverage_invalidated_after_build(
-                    &mut indices,
-                    &recovered,
-                    target_version,
-                )?;
-                validate_frag_reuse_history(
-                    &transaction.operation,
-                    &dataset,
-                    ReadSnapshot::Loaded {
-                        dataset: &read_version_dataset,
-                        indices: read_version_indices.as_slice(),
-                    },
-                    &manifest,
-                    &indices,
-                )
-                .await?;
-                validate_new_segments(
-                    hooks.index,
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &manifest,
-                    &indices,
-                )
-                .await
-            }
-            .await;
-            if checked.is_err() {
+            // Runs after the coverage derivation and can replace a fragment bitmap
+            // while keeping its UUID, so anything it narrowed loses its position.
+            let recovered = finalize_index_coverage(
+                &dataset,
+                &attempt_transaction.operation,
+                &mut indices,
+                hooks.index,
+            )
+            .await?;
+            Transaction::withdraw_coverage_invalidated_after_build(
+                &mut indices,
+                &recovered,
+                target_version,
+            )?;
+            validate_frag_reuse_history(
+                &transaction.operation,
+                &dataset,
+                ReadSnapshot::Loaded {
+                    dataset: &read_version_dataset,
+                    indices: read_version_indices.as_slice(),
+                },
+                &manifest,
+                &indices,
+            )
+            .await?;
+            validate_new_segments(
+                hooks.index,
+                &dataset,
+                &attempt_transaction.operation,
+                &manifest,
+                &indices,
+            )
+            .await?;
+            original_dataset.view().ensure_branch_exists().await?;
+            Ok((attempt_build_config, manifest, indices))
+        })
+        .await;
+        let (attempt_build_config, mut manifest, indices) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
                 cleanup_transaction_file(
                     object_store,
                     &dataset.state.base,
                     &current_transaction_file,
                 )
                 .await;
+                return Err(error);
             }
-            checked
-        })
-        .await?;
+        };
 
         // Try to commit the manifest
-        original_dataset.view().ensure_branch_exists().await?;
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;

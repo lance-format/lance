@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::commit::{CommitLifecycleHook, ManifestPublication};
+use crate::paths::TRANSACTIONS_DIR;
 use crate::{InsertBuilder, WriteParams};
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+use lance_table::io::commit::VERSIONS_DIR;
 use std::sync::{Mutex, mpsc};
 use tokio::sync::oneshot;
 
@@ -178,4 +181,108 @@ async fn commit_timeout_reports_unknown_publication() {
         .expect_err("the commit must time out");
     assert!(matches!(error, Error::Timeout { .. }), "{error}");
     assert_eq!(publication, ManifestPublication::Unknown);
+}
+
+struct FailManagedBlobCopy;
+
+#[lance_derive::async_trait]
+impl CommitLifecycleHook for FailManagedBlobCopy {
+    async fn copy_managed_blobs(
+        &self,
+        _source: Table,
+        destination_store: &ObjectStore,
+        destination_base: &Path,
+        _destination_uri: &str,
+        _manifest: &mut Manifest,
+    ) -> lance_core::Result<()> {
+        let transactions = destination_base.clone().join(TRANSACTIONS_DIR);
+        let files = destination_store
+            .inner
+            .list(Some(&transactions))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(files.len(), 1, "the transaction file must already exist");
+        Err(Error::io("injected managed blob copy failure"))
+    }
+
+    async fn after_commit(&self, _table: &Table, _manifest: &Manifest) {}
+}
+
+#[tokio::test]
+async fn failed_managed_blob_copy_reclaims_clone_transaction() {
+    let session = Arc::new(crate::TableSession::default());
+    let (store, base) = ObjectStore::from_uri_and_params(
+        session.store_registry(),
+        "memory:///",
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let arrow_schema = ArrowSchema::new_with_metadata(
+        vec![ArrowField::new("a", DataType::Int32, false)],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned())]),
+    );
+    let source = CommitBuilder::new("memory:///source")
+        .with_session(session.clone())
+        .with_object_store(store.clone())
+        .execute(Transaction::new_from_version(
+            0,
+            Operation::Overwrite {
+                schema: Schema::try_from(&arrow_schema).unwrap(),
+                fragments: vec![],
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(source.manifest.has_managed_blobs());
+
+    let clone = Transaction::new_from_version(
+        source.version_id(),
+        Operation::Clone {
+            is_shallow: false,
+            ref_name: None,
+            ref_version: source.version_id(),
+            ref_path: source.uri().to_owned(),
+            branch_name: None,
+        },
+    );
+    let mut publication = ManifestPublication::NotPublished;
+    let error = CommitBuilder::new("memory:///target")
+        .with_session(session)
+        .with_object_store(store.clone())
+        .with_clone_source(source)
+        .with_deep_clone_files_copied()
+        .execute_with_publication(clone, Some(&FailManagedBlobCopy), Some(&mut publication))
+        .await
+        .expect_err("the managed blob copy must fail");
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("injected managed blob copy failure"),
+        "{error}"
+    );
+    assert_eq!(publication, ManifestPublication::NotPublished);
+
+    let target = base.join("target");
+    let versions = target.clone().join(VERSIONS_DIR);
+    assert!(
+        store
+            .inner
+            .list(Some(&versions))
+            .try_next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let transactions = target.join(TRANSACTIONS_DIR);
+    let leaked = store
+        .inner
+        .list(Some(&transactions))
+        .try_next()
+        .await
+        .unwrap();
+    assert!(leaked.is_none(), "unexpected transaction file: {leaked:?}");
 }

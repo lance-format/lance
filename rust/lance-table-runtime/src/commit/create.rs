@@ -287,76 +287,89 @@ pub(super) async fn commit_new_dataset_with_source(
         String::new()
     };
 
-    let (mut manifest, indices) = if let (
-        Operation::Clone {
-            is_shallow,
-            ref_name,
-            ref_path,
-            branch_name,
-            ..
-        },
-        Some((source, new_base_id, updated_indices)),
-    ) = (&transaction.operation, clone_source)
-    {
-        let source_manifest = &source.manifest;
-        if *is_shallow {
-            let new_manifest = source_manifest.shallow_clone(
-                ref_name.clone(),
-                ref_path.clone(),
-                new_base_id,
-                branch_name.clone(),
-                transaction_file.clone(),
-            );
-            (new_manifest, updated_indices)
+    let staged = async {
+        let (mut manifest, indices) = if let (
+            Operation::Clone {
+                is_shallow,
+                ref_name,
+                ref_path,
+                branch_name,
+                ..
+            },
+            Some((source, new_base_id, updated_indices)),
+        ) = (&transaction.operation, clone_source)
+        {
+            let source_manifest = &source.manifest;
+            if *is_shallow {
+                let new_manifest = source_manifest.shallow_clone(
+                    ref_name.clone(),
+                    ref_path.clone(),
+                    new_base_id,
+                    branch_name.clone(),
+                    transaction_file.clone(),
+                );
+                (new_manifest, updated_indices)
+            } else {
+                let mut new_manifest = source_manifest.as_ref().clone();
+                if !source_manifest.has_managed_blobs() {
+                    let has_blob_v2 = source_manifest
+                        .schema
+                        .fields_pre_order()
+                        .any(|field| field.is_blob_v2());
+                    // External Blob v2 descriptors keep their registered base IDs,
+                    // while copied dataset files use the clone's root.
+                    new_manifest
+                        .base_paths
+                        .retain(|_, base| has_blob_v2 && !base.is_dataset_root);
+                }
+                new_manifest.branch = None;
+                new_manifest.tag = None;
+                new_manifest.index_section = None; // will be rewritten below
+                new_manifest.transaction_file =
+                    (!transaction_file.is_empty()).then_some(transaction_file.clone());
+                let mut new_frags = new_manifest.fragments.as_ref().clone();
+                for f in &mut new_frags {
+                    for df in f.referenced_lance_files_mut() {
+                        df.base_id = None;
+                    }
+                    if let Some(d) = f.deletion_file.as_mut() {
+                        d.base_id = None;
+                    }
+                }
+                new_manifest.fragments = Arc::new(new_frags);
+
+                if source_manifest.has_managed_blobs() {
+                    let lifecycle = hooks.lifecycle.ok_or_else(|| Error::not_supported(
+                        "A deep clone with managed blobs requires copying their payloads and descriptors",
+                    ))?;
+                    lifecycle
+                        .copy_managed_blobs(source, object_store, base_path, uri, &mut new_manifest)
+                        .await?;
+                }
+
+                (new_manifest, updated_indices)
+            }
         } else {
-            let mut new_manifest = source_manifest.as_ref().clone();
-            if !source_manifest.has_managed_blobs() {
-                let has_blob_v2 = source_manifest
-                    .schema
-                    .fields_pre_order()
-                    .any(|field| field.is_blob_v2());
-                // External Blob v2 descriptors keep their registered base IDs,
-                // while copied dataset files use the clone's root.
-                new_manifest
-                    .base_paths
-                    .retain(|_, base| has_blob_v2 && !base.is_dataset_root);
-            }
-            new_manifest.branch = None;
-            new_manifest.tag = None;
-            new_manifest.index_section = None; // will be rewritten below
-            new_manifest.transaction_file =
-                (!transaction_file.is_empty()).then_some(transaction_file.clone());
-            let mut new_frags = new_manifest.fragments.as_ref().clone();
-            for f in &mut new_frags {
-                for df in f.referenced_lance_files_mut() {
-                    df.base_id = None;
-                }
-                if let Some(d) = f.deletion_file.as_mut() {
-                    d.base_id = None;
-                }
-            }
-            new_manifest.fragments = Arc::new(new_frags);
+            let (manifest, indices) =
+                transaction.build_manifest(None, vec![], &transaction_file, &build_config)?;
+            (manifest, indices)
+        };
 
-            if source_manifest.has_managed_blobs() {
-                let lifecycle = hooks.lifecycle.ok_or_else(|| Error::not_supported(
-                    "A deep clone with managed blobs requires copying their payloads and descriptors",
-                ))?;
-                lifecycle
-                    .copy_managed_blobs(source, object_store, base_path, uri, &mut new_manifest)
-                    .await?;
-            }
-
-            (new_manifest, updated_indices)
+        if !manifest.uses_non_reusable_field_ids() {
+            fix_schema(&mut manifest)?;
         }
-    } else {
-        let (manifest, indices) =
-            transaction.build_manifest(None, vec![], &transaction_file, &build_config)?;
-        (manifest, indices)
-    };
-
-    if !manifest.uses_non_reusable_field_ids() {
-        fix_schema(&mut manifest)?;
+        Ok((manifest, indices))
     }
+    .await;
+    let (mut manifest, indices) = match staged {
+        Ok(staged) => staged,
+        Err(error) => {
+            // No manifest write can have referenced these staged files yet.
+            cleanup_transaction_file(object_store, base_path, &transaction_file).await;
+            cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            return Err(error);
+        }
+    };
 
     // Unknown until the attempt either returns its location or is read back
     // from the store: a custom handler may report failure after the manifest

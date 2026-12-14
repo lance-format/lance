@@ -1304,6 +1304,38 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
 }
 
 mod initial_history;
+#[rstest::rstest]
+#[case::attached(false)]
+#[case::detached(true)]
+#[tokio::test]
+async fn failed_preparation_reclaims_only_its_transaction_file(#[case] detached: bool) {
+    let initial = Arc::new(test_commit_table(2, 1).await);
+    let transaction_files = || async {
+        initial
+            .state
+            .object_store
+            .list(Some(initial.transactions_dir()))
+            .map_ok(|meta| meta.location)
+            .try_collect::<std::collections::BTreeSet<_>>()
+            .await
+            .unwrap()
+    };
+    let files_before = transaction_files().await;
+
+    // Restoring an unavailable version fails while preparing the manifest,
+    // after the attempt's transaction file has been written.
+    let restore =
+        Transaction::new_from_version(initial.version_id(), Operation::Restore { version: 999 });
+    let error = CommitBuilder::new(initial.clone())
+        .with_detached(detached)
+        .execute(restore)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound { .. }), "{error}");
+    assert!(error.to_string().contains("999"), "{error}");
+    assert_eq!(transaction_files().await, files_before);
+}
+
 mod publication;
 
 fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
