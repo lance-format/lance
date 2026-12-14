@@ -1245,6 +1245,8 @@ mod tests {
     use super::*;
     use crate::encodings::physical::block::{CompressionScheme, PARALLEL_MIN_BYTES};
     use crate::encodings::physical::general::GeneralMiniBlockDecompressor;
+    use crate::encodings::physical::value::ValueDecompressor;
+    use crate::format::metadata::Flat;
     use rstest::rstest;
 
     #[test]
@@ -1686,27 +1688,29 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::zstd_compressible(CompressionScheme::Zstd, true)]
-    #[case::lz4_compressible(CompressionScheme::Lz4, true)]
-    #[case::lz4_incompressible(CompressionScheme::Lz4, false)]
+    #[case::zstd_compressible(CompressionScheme::Zstd, true, 32)]
+    #[case::lz4_compressible(CompressionScheme::Lz4, true, 32)]
+    #[case::lz4_incompressible(CompressionScheme::Lz4, false, 32)]
+    #[case::lz4_flat8(CompressionScheme::Lz4, true, 8)]
     #[test_log::test(tokio::test)]
     async fn test_bss_fsl_general_parallel_matches_sequential(
         #[case] scheme: CompressionScheme,
         #[case] compressible: bool,
+        #[case] bits_per_value: usize,
     ) {
-        // Cohere-like FSL<f32>[1024]: 2304 rows * 1024 * 4 = 9 MiB (> PARALLEL_MIN_BYTES),
-        // 2 rows per chunk = 1152 independent 8 KiB chunks.
+        // Reuse the same 9 MiB of input for BSS and Flat8, with 1152 independent 8 KiB chunks.
         let rows = 2304usize;
-        let items_per_row = 1024usize;
+        let bytes_per_row = 4096usize;
+        let items_per_row = bytes_per_row / (bits_per_value / 8);
         let rows_per_chunk = 2usize;
-        let num_values = rows * items_per_row;
+        let num_floats = rows * bytes_per_row / size_of::<f32>();
         let floats: Vec<f32> = if compressible {
-            (0..num_values)
+            (0..num_floats)
                 .map(|i| 0.5 + ((i % 32) as f32) * 0.0005)
                 .collect()
         } else {
             let mut state = 0xfeed_face_cafe_beef_u64;
-            (0..num_values)
+            (0..num_floats)
                 .map(|_| {
                     state ^= state << 13;
                     state ^= state >> 7;
@@ -1718,11 +1722,11 @@ mod tests {
         let raw_bytes: Vec<u8> = bytemuck::cast_slice(&floats).to_vec();
         let block = FixedWidthDataBlock {
             data: LanceBuffer::from(raw_bytes.clone()),
-            bits_per_value: 32,
-            num_values: num_values as u64,
+            bits_per_value: bits_per_value as u64,
+            num_values: (rows * items_per_row) as u64,
             block_info: BlockInfo::new(),
         };
-        let encoder = ListGeneralEncoder::new(32);
+        let encoder = ListGeneralEncoder::new(bits_per_value);
         let config = CompressionConfig::new(scheme, None);
 
         let seq = encoder
@@ -1738,8 +1742,8 @@ mod tests {
             assert!(par.is_none());
             return;
         }
-        let (seq_compressed, seq_encoding) = seq.expect("compressible BSS+general should compress");
-        let (par_compressed, par_encoding) = par.expect("async BSS+general should compress");
+        let (seq_compressed, seq_encoding) = seq.expect("sequential encoding should compress");
+        let (par_compressed, par_encoding) = par.expect("async encoding should compress");
         assert_eq!(seq_encoding, par_encoding);
         assert_eq!(seq_compressed.num_values, par_compressed.num_values);
         assert_eq!(seq_compressed.data.len(), 1);
@@ -1754,11 +1758,15 @@ mod tests {
             assert_eq!(a.log_num_values, b.log_num_values);
         }
 
-        // Round-trip every chunk back to raw f32 bytes.
-        let decompressor = GeneralMiniBlockDecompressor::new(
-            Box::new(ByteStreamSplitDecompressor::new(32)),
-            config,
-        );
+        let inner: Box<dyn MiniBlockDecompressor> = if bits_per_value == 8 {
+            Box::new(ValueDecompressor::from_flat(&Flat {
+                bits_per_value: 8,
+                data: None,
+            }))
+        } else {
+            Box::new(ByteStreamSplitDecompressor::new(bits_per_value))
+        };
+        let decompressor = GeneralMiniBlockDecompressor::new(inner, config);
         let mut rebuilt = Vec::with_capacity(raw_bytes.len());
         let mut byte_offset = 0usize;
         let mut row_offset = 0u64;
