@@ -546,8 +546,7 @@ pub(super) mod tests {
                 .unwrap()
                 .execute()
                 .await
-                .err()
-                .expect("the manifest write is unconfirmed")
+                .expect_err("the manifest write is unconfirmed")
         };
         assert!(error.is_commit_status_unknown(), "{error:?}");
         assert_eq!(
