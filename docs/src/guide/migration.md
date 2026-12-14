@@ -12,6 +12,16 @@ increments the shared major version number.
 
 ## Unreleased
 
+* With `analyzer="code"` and `split_identifiers=True`, full-text search now
+  finds `__init__` by its subword `init`. Rebuild existing indices that use
+  identifier splitting after upgrading so searches for `init` include older
+  rows. If the index also uses `preserve_original=False`, even a query for
+  `__init__` can miss older rows until the rebuild. With the default
+  `preserve_original=True`, the original spelling still matches. Call
+  `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)`
+  with the original options. Indices with the default `split_identifiers=False`
+  need no rebuild. See [Maintain full-text indexes](full_text_search.md#maintain-full-text-indexes).
+
 * Full-text dataset searches previously treated Python's `fuzziness=None` and
   Java's `Optional.empty()` as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact

@@ -8,8 +8,9 @@ use crate::{Token, TokenFilter, TokenStream, Tokenizer};
 
 /// Splits code identifiers into subword tokens.
 ///
-/// The original identifier can be preserved at the first subword position. If
-/// a token is not a compound identifier then it is passed through unchanged.
+/// Leading and trailing underscores are removed from subwords. The original
+/// identifier can be preserved at the first subword position. Plain identifiers
+/// and tokens containing only underscores pass through unchanged.
 ///
 /// # Examples
 ///
@@ -170,7 +171,8 @@ impl<T: TokenStream> WordDelimiterTokenStream<T> {
 
         split_identifier(&token.text, self.split_on_numerics, &mut self.parts);
         let parts = &self.parts;
-        if parts.len() <= 1 {
+        // A single subword can still be shorter than the identifier (e.g. `__init__`).
+        if parts.is_empty() || (parts.len() == 1 && parts[0] == (0, token.text.len())) {
             load_token(
                 &mut self.current,
                 token,
@@ -235,10 +237,11 @@ impl<T: TokenStream> TokenStream for WordDelimiterTokenStream<T> {
 #[cfg(test)]
 mod tests {
     use crate::{CodeLexTokenizer, TextAnalyzer, Token, WordDelimiterFilter};
+    use rstest::rstest;
 
-    fn collect_tokens(text: &str) -> Vec<Token> {
+    fn collect_tokens(text: &str, preserve_original: bool) -> Vec<Token> {
         let mut analyzer = TextAnalyzer::builder(CodeLexTokenizer::new(false))
-            .filter(WordDelimiterFilter::new(true, true))
+            .filter(WordDelimiterFilter::new(preserve_original, true))
             .build();
         let mut stream = analyzer.token_stream(text);
         let mut tokens = Vec::new();
@@ -248,7 +251,10 @@ mod tests {
 
     #[test]
     fn test_word_delimiter_code_identifiers() {
-        let tokens = collect_tokens("getUserName XMLHttpRequest parseHTML2JSON utf8_reader");
+        let tokens = collect_tokens(
+            "getUserName XMLHttpRequest parseHTML2JSON utf8_reader",
+            true,
+        );
         let texts = tokens
             .iter()
             .map(|token| token.text.as_str())
@@ -279,7 +285,7 @@ mod tests {
 
     #[test]
     fn test_word_delimiter_positions_span_compounds() {
-        let tokens = collect_tokens("getUserName next");
+        let tokens = collect_tokens("getUserName next", true);
         let positions = tokens
             .iter()
             .map(|token| (token.text.as_str(), token.position, token.position_length))
@@ -294,5 +300,59 @@ mod tests {
                 ("next", 3, 1),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::dunder("__init__ next", "__init__", "init", 2, 6, 0)]
+    #[case::leading("_id next", "_id", "id", 1, 3, 0)]
+    #[case::trailing("foo_ next", "foo_", "foo", 0, 3, 0)]
+    #[case::attribute("self._cache next", "_cache", "cache", 6, 11, 1)]
+    #[case::unicode("_naïve_ next", "_naïve_", "naïve", 1, 7, 0)]
+    #[case::cjk("_名_ next", "_名_", "名", 1, 4, 0)]
+    #[case::number("_123_ next", "_123_", "123", 1, 4, 0)]
+    fn test_word_delimiter_single_subword(
+        #[case] text: &str,
+        #[case] original: &str,
+        #[case] subword: &str,
+        #[case] offset_from: usize,
+        #[case] offset_to: usize,
+        #[case] position: usize,
+        #[values(true, false)] preserve_original: bool,
+    ) {
+        let tokens = collect_tokens(text, preserve_original);
+        let token = tokens
+            .iter()
+            .find(|token| token.text == subword)
+            .expect("a single subword with surrounding underscores must be emitted");
+        assert_eq!(token.offset_from, offset_from);
+        assert_eq!(token.offset_to, offset_to);
+        assert_eq!(token.position, position);
+        assert_eq!(token.position_length, 1);
+        assert_eq!(
+            tokens.iter().any(|token| token.text == original),
+            preserve_original
+        );
+        let next = tokens.last().unwrap();
+        assert_eq!(next.text, "next");
+        assert_eq!(next.position, position + 1);
+        assert_eq!(tokens.len(), position + 2 + usize::from(preserve_original));
+    }
+
+    #[rstest]
+    #[case::plain("init", "init")]
+    #[case::placeholder("_", "_")]
+    #[case::underscores("___", "___")]
+    fn test_word_delimiter_unsplit_identifier(
+        #[case] text: &str,
+        #[case] expected: &str,
+        #[values(true, false)] preserve_original: bool,
+    ) {
+        let tokens = collect_tokens(text, preserve_original);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].text, expected);
+        assert_eq!(tokens[0].offset_from, 0);
+        assert_eq!(tokens[0].offset_to, text.len());
+        assert_eq!(tokens[0].position, 0);
+        assert_eq!(tokens[0].position_length, 1);
     }
 }

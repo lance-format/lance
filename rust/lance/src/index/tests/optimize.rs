@@ -895,6 +895,68 @@ async fn test_optimize_ivf_pq_up_to_date() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_rebuild_code_index_with_trimmed_subwords(
+    #[values(true, false)] preserve_original: bool,
+) {
+    async fn matching_ids(dataset: &Dataset, term: &str) -> Vec<i64> {
+        let rows = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new(term.into()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = rows["id"].as_primitive::<Int64Type>().values().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    let fixture = format!("v15.0.0/code_tokenizer/released-15-preserve-{preserve_original}.lance");
+    let dir = copy_test_data_to_tmp(&fixture).unwrap();
+    let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    let batch =
+        arrow_array::record_batch!(("id", Int64, [6]), ("code", Utf8, [Some("__init__ next")]))
+            .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    // Optimization indexes the appended row. The released postings only contain `__init__`.
+    assert_eq!(matching_ids(&dataset, "init").await, [6]);
+    let original_ids = if preserve_original {
+        vec![0, 6]
+    } else {
+        vec![6]
+    };
+    assert_eq!(matching_ids(&dataset, "__init__").await, original_ids);
+
+    let params = InvertedIndexParams::code()
+        .split_identifiers(true)
+        .preserve_original(preserve_original)
+        .with_position(true);
+    dataset
+        .create_index_builder(&["code"], IndexType::Inverted, &params)
+        .name("code_idx".into())
+        .replace(true)
+        .await
+        .unwrap();
+    for query in ["init", "__init__"] {
+        assert_eq!(matching_ids(&dataset, query).await, [0, 6]);
+    }
+}
+
+#[rstest]
 #[case::block_size_128(128)]
 #[case::block_size_256(256)]
 #[tokio::test]
