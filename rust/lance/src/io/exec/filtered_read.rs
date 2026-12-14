@@ -110,6 +110,13 @@ use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };
 
+pub(crate) fn has_repeated_fragment_ids(fragments: &[Fragment]) -> bool {
+    let mut ids = HashSet::with_capacity(fragments.len());
+    fragments
+        .iter()
+        .any(|fragment| !ids.insert(fragment.id as u32))
+}
+
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
     futures::future::BoxFuture<'static, Result<Vec<MaterializedBlobBatch>>>;
@@ -3316,14 +3323,12 @@ impl FilteredReadExec {
         }
         // Ranges are keyed by fragment ID. Two occurrences of the same fragment
         // can require different slices, so leave that page to the outer limit.
-        if let Some(fragments) = &options.fragments {
-            let mut ids = HashSet::with_capacity(fragments.len());
-            if !fragments
-                .iter()
-                .all(|fragment| ids.insert(fragment.id as u32))
-            {
-                return Ok(None);
-            }
+        if options
+            .fragments
+            .as_ref()
+            .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
+        {
+            return Ok(None);
         }
 
         let options = options.clone().with_scan_range_after_filter(range)?;
@@ -4478,7 +4483,13 @@ impl ExecutionPlan for FilteredReadExec {
         }
         let limit = limit?;
 
-        if self.dataset.manifest.uses_stable_row_ids() {
+        if self.dataset.manifest.uses_stable_row_ids()
+            || self
+                .options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
+        {
             return None;
         }
 
