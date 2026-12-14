@@ -1306,7 +1306,7 @@ async fn stream_and_transpose_slab(
                             ))
                         })?;
                 check_entry_weight_admissible(actual_weight, admission, weak_cache)?;
-                let mut reconstructed = reconstruct_zones_from_transposed(
+                let reconstructed = reconstruct_zones_from_transposed(
                     &bounds,
                     &has_null_bits,
                     &prev_slab,
@@ -1314,7 +1314,6 @@ async fn stream_and_transpose_slab(
                     global_z,
                     prev_blocks,
                 )?;
-                reconstructed.reserve(total_rows.saturating_sub(global_z));
                 cumulative_row_major_bytes = prev_payload_bytes;
                 row_major = Some(reconstructed);
             }
@@ -1573,7 +1572,7 @@ fn reconstruct_zones_from_transposed(
     num_blocks: usize,
 ) -> Result<Vec<BloomFilterStatistics>> {
     let slice_bytes = slab_zone_stride * 32;
-    let mut zones = Vec::with_capacity(populated_zones);
+    let mut zones = Vec::with_capacity(slab_zone_stride.max(populated_zones));
     let mut filter_buf = vec![0_u8; num_blocks * 32];
     for (z, bound) in bounds.iter().take(populated_zones).enumerate() {
         let z_off = z * 32;

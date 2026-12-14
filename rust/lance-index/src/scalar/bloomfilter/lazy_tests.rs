@@ -1878,3 +1878,66 @@ async fn test_plugin_get_from_cache_rebinds_deferred_reads_to_current_request_st
         "get_from_cache must rebind lazy deferred I/O to the current request's IndexStore"
     );
 }
+
+#[tokio::test]
+async fn test_heterogeneous_reconstruction_exact_capacity_stays_resident_in_512k_cache() {
+    let dir = TempObjDir::default();
+    let os = Arc::new(ObjectStore::local());
+    let store = make_local_store(os.clone(), &dir, Arc::new(LanceCache::no_cache()));
+
+    // Exact Step 2A r2 boundary case: 4096 rows of 32 B SBBFs + 256 rows of 64 B SBBFs
+    // (total_rows = 4352). Pre-allocating exact `total_rows` capacity keeps the row-major
+    // entry (~382 KiB + 64 KiB reserve) strictly within a 512 KiB shared QuickCache,
+    // whereas `Vec::reserve` doubling 4096 -> 8192 would bloat DeepSizeOf to ~592 KiB
+    // and fail retention!
+    let mut rows: Vec<RawBloomFilterRow> = Vec::with_capacity(4352);
+    let mut base_32 = Sbbf::with_ndv_fpp(1, 0.25).unwrap();
+    base_32.insert(&10_i64);
+    let bytes_32 = base_32.to_bytes();
+    assert_eq!(bytes_32.len(), 32);
+
+    let mut base_64 = Sbbf::new(&[0_u8; 64]).unwrap();
+    base_64.insert(&20_i64);
+    let bytes_64 = base_64.to_bytes();
+    assert_eq!(bytes_64.len(), 64);
+
+    for i in 0..4352_u64 {
+        let payload = if i < 4096 {
+            bytes_32.clone()
+        } else {
+            bytes_64.clone()
+        };
+        rows.push((0, i * 2, 2, false, Some(payload)));
+    }
+
+    let params = BloomFilterIndexBuilderParams::new(1, 0.25);
+    write_raw_bloomfilter_file(store.as_ref(), &params, rows, Some(RowAddrTreeMap::new())).await;
+
+    let eager = load_eager_reference(store.clone()).await;
+    let cache = shared_quick_cache(512 * 1024);
+    let idx = BloomFilterIndex::load(store, None, &cache).await.unwrap();
+    let metrics = &NoOpMetricsCollector;
+
+    let q1 = BloomFilterQuery::Equals(ScalarValue::Int64(Some(10)));
+    let q2 = BloomFilterQuery::Equals(ScalarValue::Int64(Some(20)));
+    assert_eq!(
+        idx.search(&q1, metrics).await.unwrap(),
+        eager.search(&q1, metrics).await.unwrap()
+    );
+    assert!(
+        idx.lazy.as_ref().unwrap().is_slab_resident_for_test().await,
+        "exact-capacity reconstructed heterogeneous entry (~382 KiB) must stay resident in 512 KiB shared QuickCache"
+    );
+
+    // Subsequent search must hit cache with 0 storage GETs.
+    let _ = os.io_stats_incremental();
+    assert_eq!(
+        idx.search(&q2, metrics).await.unwrap(),
+        eager.search(&q2, metrics).await.unwrap()
+    );
+    let io = os.io_stats_incremental();
+    assert_eq!(
+        io.read_iops, 0,
+        "warm search on resident exact-capacity heterogeneous entry must issue 0 GETs, got {io:?}"
+    );
+}
