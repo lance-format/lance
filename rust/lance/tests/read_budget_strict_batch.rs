@@ -12,6 +12,7 @@ use arrow_array::{
     cast::AsArray,
     types::{Int32Type, Int64Type},
 };
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::{
     common::{DataFusionError, Result as DataFusionResult},
     execution::{
@@ -28,13 +29,33 @@ use lance::{
     io::exec::{LanceScanConfig, LanceScanExec},
     session::Session,
 };
-use lance_core::utils::{memory::MemoryReserver, tempfile::TempStrDir};
+use lance_core::{
+    cache::LanceCache,
+    utils::{memory::MemoryReserver, tempfile::TempStrDir},
+};
 use lance_datafusion::{exec::StrictBatchSizeExec, resources::DataFusionMemoryReserver};
-use lance_file::version::LanceFileVersion;
+use lance_encoding::{
+    constants::{
+        COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        STRUCTURAL_ENCODING_MINIBLOCK,
+    },
+    decoder::PageEncoding,
+    format::metadata::{compressive_encoding::Compression, page_layout::Layout},
+};
+use lance_file::{
+    reader::{FileReader, FileReaderOptions},
+    version::{ConcreteFileVersion, LanceFileVersion},
+};
 use lance_io::read_budget::ReadMemoryBudget;
+use lance_io::{
+    object_store::ObjectStore,
+    scheduler::{ScanScheduler, SchedulerConfig},
+};
 use rstest::rstest;
 
 const ROWS: usize = 32 * 1024;
+const LOCAL_READ_STAGE: &str = "local read buffer and task";
+const REASSEMBLY_STAGE: &str = "scheduler read reassembly";
 
 #[derive(Debug, Clone)]
 struct Admission {
@@ -48,6 +69,7 @@ struct Admission {
 struct Activity {
     admissions: Vec<Admission>,
     peak: usize,
+    io_backing_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -80,6 +102,14 @@ impl RecordingPool {
             accepted: result.is_ok(),
         });
         activity.peak = activity.peak.max(self.inner.reserved());
+        if result.is_ok()
+            && matches!(
+                reservation.consumer().name(),
+                LOCAL_READ_STAGE | REASSEMBLY_STAGE
+            )
+        {
+            activity.io_backing_bytes += additional;
+        }
         result
     }
 }
@@ -102,8 +132,14 @@ impl MemoryPool for RecordingPool {
         .unwrap();
     }
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-        let _activity = self.activity.lock().unwrap();
+        let mut activity = self.activity.lock().unwrap();
         self.inner.shrink(reservation, shrink);
+        if matches!(
+            reservation.consumer().name(),
+            LOCAL_READ_STAGE | REASSEMBLY_STAGE
+        ) {
+            activity.io_backing_bytes -= shrink;
+        }
     }
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
         self.record(reservation, additional, || {
@@ -162,14 +198,16 @@ async fn fixture(
     (dataset, session)
 }
 
-fn context(pool: Arc<dyn MemoryPool>) -> Arc<TaskContext> {
+fn plain_context(pool: Arc<dyn MemoryPool>) -> TaskContext {
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(pool)
         .build_arc()
         .unwrap();
-    Arc::new(
-        DataFusionMemoryReserver::configure(TaskContext::default().with_runtime(runtime)).unwrap(),
-    )
+    TaskContext::default().with_runtime(runtime)
+}
+
+fn context(pool: Arc<dyn MemoryPool>) -> Arc<TaskContext> {
+    Arc::new(DataFusionMemoryReserver::configure(plain_context(pool)).unwrap())
 }
 
 async fn plan(dataset: &Dataset, rows: usize, fragment: Option<usize>) -> Arc<dyn ExecutionPlan> {
@@ -202,6 +240,52 @@ fn verify(batch: &RecordBatch, start: usize, rows: usize) {
 }
 
 #[tokio::test]
+async fn ordinary_budgeted_scan_ignores_a_full_execution_pool() {
+    const CAP: usize = 4096;
+    let directory = TempStrDir::default();
+    let (dataset, session) = fixture(&directory, ROWS, false).await;
+    let policy = session.read_budget().unwrap();
+    let pool = Arc::new(RecordingPool::new(CAP));
+    let context = Arc::new(plain_context(pool.clone()));
+    assert!(
+        DataFusionMemoryReserver::from_context(&context)
+            .unwrap()
+            .is_none()
+    );
+    let competing =
+        MemoryConsumer::new("downstream materialization").register(context.memory_pool());
+    competing.try_grow(CAP).unwrap();
+
+    let mut scanner = dataset.scan();
+    scanner
+        .batch_size(ROWS)
+        .batch_readahead(1)
+        .fragment_readahead(1);
+    let plan = scanner.create_plan().await.unwrap();
+    let mut stream = plan.execute(0, context).unwrap();
+    let mut rows = 0;
+    while let Some(batch) = tokio::time::timeout(Duration::from_secs(5), stream.try_next())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        verify(&batch, rows, batch.num_rows());
+        rows += batch.num_rows();
+    }
+    assert_eq!(rows, 2 * ROWS);
+    drop((stream, plan));
+    assert!(policy.stats().overdrawn_bytes > 0);
+    assert_eq!(policy.reserved_bytes(), 0);
+    assert_eq!(pool.reserved(), CAP);
+    let activity = pool.activity.lock().unwrap();
+    assert_eq!(activity.admissions.len(), 1);
+    assert_eq!(activity.admissions[0].stage, "downstream materialization");
+    drop(activity);
+    drop(competing);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
 async fn strict_batch_read_overdraft_obeys_hard_pool_and_retries_after_release() {
     const CAP: usize = 256 * 1024;
     let directory = TempStrDir::default();
@@ -224,6 +308,23 @@ async fn strict_batch_read_overdraft_obeys_hard_pool_and_retries_after_release()
         .await
         .unwrap()
         .unwrap_err();
+    let mut source: &(dyn std::error::Error + 'static) = &error;
+    loop {
+        if matches!(
+            source.downcast_ref::<DataFusionError>(),
+            Some(DataFusionError::ResourcesExhausted(_))
+        ) {
+            break;
+        }
+        // Lance's transparent external wrapper skips the immediate inner error
+        // in source(). Inspect its payload to keep the capacity type visible.
+        source = source
+            .downcast_ref::<lance_core::Error>()
+            .and_then(lance_core::Error::external_source)
+            .map(|inner| inner.as_ref() as &(dyn std::error::Error + 'static))
+            .or_else(|| source.source())
+            .unwrap_or_else(|| panic!("expected ResourcesExhausted, got {error:?}"));
+    }
     assert!(
         error.to_string().contains("strict scan decoded backing"),
         "{error}"
@@ -257,6 +358,7 @@ async fn strict_batch_read_overdraft_obeys_hard_pool_and_retries_after_release()
     tasks.wait().await;
     assert_eq!(policy.reserved_bytes(), 0);
     assert_eq!(pool.reserved(), baseline);
+    assert_eq!(pool.activity.lock().unwrap().io_backing_bytes, 0);
     let retry_start = pool.activity.lock().unwrap().admissions.len();
     let retry = plan(&dataset, ROWS + 1, Some(1)).await;
     let mut output = retry.execute(0, context.clone()).unwrap();
@@ -421,6 +523,176 @@ async fn scan_config_accepts_an_exhaustive_downstream_literal() {
         config,
     );
     assert_eq!(plan.config().batch_size, 16);
+}
+
+#[rstest]
+#[case::full_zip_without_levels(STRUCTURAL_ENCODING_FULLZIP, false)]
+#[case::full_zip_with_validity(STRUCTURAL_ENCODING_FULLZIP, true)]
+#[case::miniblock(STRUCTURAL_ENCODING_MINIBLOCK, false)]
+#[case::miniblock_with_validity(STRUCTURAL_ENCODING_MINIBLOCK, true)]
+#[tokio::test]
+async fn flat_integer_pages_release_io_backing_before_the_output_slice(
+    #[case] layout: &str,
+    #[case] has_nulls: bool,
+) {
+    const PAGE_ROWS: usize = 512;
+    let directory = TempStrDir::default();
+    let field = |name, data_type, nullable| {
+        Field::new(name, data_type, nullable).with_metadata(
+            [
+                (STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned()),
+                (COMPRESSION_META_KEY.to_owned(), "none".to_owned()),
+            ]
+            .into(),
+        )
+    };
+    let schema = Arc::new(Schema::new(vec![
+        field("id", DataType::Int32, has_nulls),
+        field("wide", DataType::Int64, false),
+    ]));
+    let expected_id = |row: usize| {
+        if has_nulls {
+            value(row)
+        } else {
+            Some(row as i32)
+        }
+    };
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter((0..PAGE_ROWS).map(expected_id))),
+            Arc::new(Int64Array::from(
+                (0..PAGE_ROWS)
+                    .map(|row| row as i64 * 101)
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    Dataset::write(
+        arrow_array::RecordBatchIterator::new([Ok(batch)], schema),
+        directory.as_str(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let policy = Arc::new(ReadMemoryBudget::new(1));
+    let dataset = DatasetBuilder::from_uri(directory.as_str())
+        .with_session(Arc::new(
+            Session::default().with_read_memory_budget(policy.clone()),
+        ))
+        .load()
+        .await
+        .unwrap();
+
+    let fragments = dataset.fragments();
+    let [fragment] = fragments.as_slice() else {
+        panic!("expected one fragment")
+    };
+    let [file] = fragment.files.as_slice() else {
+        panic!("expected one data file")
+    };
+    let scheduler = ScanScheduler::new(
+        Arc::new(ObjectStore::local()),
+        SchedulerConfig::new(64 * 1024),
+    );
+    let file = scheduler
+        .open_file_for_ranges(&dataset.data_dir().join(file.path.as_str()))
+        .await
+        .unwrap();
+    let reader = FileReader::try_open(
+        file,
+        None,
+        Arc::default(),
+        &LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reader.version(), ConcreteFileVersion::V2_2);
+    let columns = &reader.metadata().column_infos;
+    assert_eq!(columns.len(), 2);
+    for (column, width) in columns.iter().zip([32, 64]) {
+        let [page] = column.page_infos.as_ref() else {
+            panic!("expected one page per column")
+        };
+        assert_eq!(page.num_rows, PAGE_ROWS as u64);
+        let PageEncoding::Structural(physical) = &page.encoding else {
+            panic!("expected a structural page")
+        };
+        let compression = match physical.layout.as_ref().unwrap() {
+            Layout::FullZipLayout(page) if layout == STRUCTURAL_ENCODING_FULLZIP => {
+                assert_eq!(page.bits_rep, 0);
+                assert_eq!(page.bits_def > 0, has_nulls && width == 32);
+                &page.value_compression
+            }
+            Layout::MiniBlockLayout(page) if layout == STRUCTURAL_ENCODING_MINIBLOCK => {
+                assert!(page.dictionary.is_none());
+                &page.value_compression
+            }
+            actual => panic!("unexpected page layout {actual:?}"),
+        };
+        assert!(
+            matches!(
+                compression.as_ref().unwrap().compression.as_ref(),
+                Some(Compression::Flat(flat)) if flat.bits_per_value == width
+            ),
+            "{compression:?}"
+        );
+    }
+    drop((reader, scheduler));
+
+    let cap = 1024 * 1024;
+    let pool = Arc::new(RecordingPool::new(cap));
+    let context = context(pool.clone());
+    let tasks = DataFusionMemoryReserver::from_context(&context)
+        .unwrap()
+        .unwrap()
+        .task_group()
+        .unwrap();
+    let plan = plan(&dataset, PAGE_ROWS, Some(0)).await;
+    let mut output = plan.execute(0, context.clone()).unwrap();
+    let batch = output.try_next().await.unwrap().unwrap();
+    assert_eq!(batch.num_rows(), PAGE_ROWS);
+    assert!(
+        batch["id"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .eq((0..PAGE_ROWS).map(expected_id))
+    );
+    let slice = batch.slice(PAGE_ROWS - 2, 1);
+    assert!(output.try_next().await.unwrap().is_none());
+    drop((output, plan, batch, context, dataset));
+    tasks.wait().await;
+    assert_eq!(policy.reserved_bytes(), 0);
+    {
+        let activity = pool.activity.lock().unwrap();
+        assert!(
+            activity
+                .admissions
+                .iter()
+                .any(|entry| entry.stage == LOCAL_READ_STAGE && entry.accepted)
+        );
+        // A surviving I/O-backed values or validity view would retain an
+        // I/O reservation even after draining the reader and task group.
+        assert_eq!(activity.io_backing_bytes, 0);
+    }
+    let expected = PAGE_ROWS * (size_of::<i32>() + size_of::<i64>())
+        + 2 * 512
+        + usize::from(has_nulls) * (PAGE_ROWS.div_ceil(8) + 512);
+    assert_eq!(pool.reserved(), expected);
+    assert_eq!(
+        slice["wide"].as_primitive::<Int64Type>().value(0),
+        (PAGE_ROWS as i64 - 2) * 101
+    );
+    drop(slice);
+    assert_eq!(pool.reserved(), 0);
+    let pool: Arc<dyn MemoryPool> = pool;
+    let reused = MemoryConsumer::new("reuse after slice").register(&pool);
+    reused.try_grow(cap).unwrap();
 }
 
 #[tokio::test]
