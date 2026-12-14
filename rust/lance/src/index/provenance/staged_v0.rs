@@ -139,7 +139,7 @@ async fn supports_v0_translation(dataset: &Dataset, segment: &IndexMetadata) -> 
         Some(IndexDetailsType::Inverted) => {
             // The partitioned loader translates row addresses and keeps document
             // metadata aligned. The unpartitioned loader cannot do so.
-            Ok(inverted_supports_batch_remapping(dataset, segment).await? == Some(true))
+            inverted_supports_batch_remapping(dataset, segment).await
         }
         Some(IndexDetailsType::Vector) => {
             // The modern vector-file dispatch only opens native IVF types and
