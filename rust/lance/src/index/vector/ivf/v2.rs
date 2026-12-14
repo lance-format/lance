@@ -4107,42 +4107,50 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         Self::preloads_partitions(self)
     }
 
-    fn count_cold_partitions(&self, partition_ids: &[u32]) -> usize {
+    async fn count_cold_partitions(&self, partition_ids: &[u32], stop_at: usize) -> usize {
+        if stop_at == 0 || partition_ids.is_empty() {
+            return 0;
+        }
         let index_enabled = self.index_cache.is_enabled();
         let raw_enabled = self.raw_cache.is_enabled();
         if !index_enabled && !raw_enabled {
-            return partition_ids.len();
+            return partition_ids.len().min(stop_at);
         }
         let mut cold = 0usize;
         for &part_id in partition_ids {
             let part_id = part_id as usize;
-            let index_probe = if index_enabled {
-                self.index_cache
-                    .probe_immediate_with_key(&IVFPartitionKey::<S, Q>::new(part_id))
-            } else {
-                lance_core::cache::ImmediateCacheLookup::Miss
-            };
-            if !matches!(index_probe, lance_core::cache::ImmediateCacheLookup::Miss) {
-                // Either confirmed Hit or Deferred (async/tiered backend -> conservatively warm).
+            if index_enabled
+                && self
+                    .index_cache
+                    .peek_tier_with_key(&IVFPartitionKey::<S, Q>::new(part_id))
+                    .await
+                    != CacheTier::Absent
+            {
                 continue;
             }
             if raw_enabled {
-                let codes_probe = self
+                if self
                     .raw_cache
-                    .probe_immediate_with_key(&PartitionCodesKey { partition: part_id });
-                if !matches!(codes_probe, lance_core::cache::ImmediateCacheLookup::Miss) {
+                    .peek_tier_with_key(&PartitionCodesKey { partition: part_id })
+                    .await
+                    != CacheTier::Absent
+                {
                     continue;
                 }
-                if self.storage.supports_rabit_planes() {
-                    let plane_probe = self
+                if self.storage.supports_rabit_planes()
+                    && self
                         .raw_cache
-                        .probe_immediate_with_key(&self.storage.plane_key(part_id, 0));
-                    if !matches!(plane_probe, lance_core::cache::ImmediateCacheLookup::Miss) {
-                        continue;
-                    }
+                        .peek_tier_with_key(&self.storage.plane_key(part_id, 0))
+                        .await
+                        != CacheTier::Absent
+                {
+                    continue;
                 }
             }
             cold += 1;
+            if cold >= stop_at {
+                break;
+            }
         }
         cold
     }

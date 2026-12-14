@@ -4051,7 +4051,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 }
                                 let cold_probes = seg
                                     .raw_index
-                                    .count_cold_partitions(&seg.part_ids.values()[..min_probes]);
+                                    .count_cold_partitions(
+                                        &seg.part_ids.values()[..min_probes],
+                                        min_probes,
+                                    )
+                                    .await;
                                 let warm_probes = min_probes.saturating_sub(cold_probes);
                                 ivf_work.total_min_probes += min_probes;
                                 ivf_work.cold_min_probes += cold_probes;
@@ -4098,7 +4102,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     m,
                                     &take_io,
                                     &ivf_work,
-                                ) {
+                                ) && let Some(reservation) =
+                                    direct_take::try_reserve_direct_take_memory(
+                                        &memory_pool,
+                                        take_io.take_bytes,
+                                    )
+                                {
                                     let opened_pairs: Vec<(Uuid, Arc<dyn VectorIndex>)> = prepared
                                         .iter()
                                         .map(|s| (s.index_uuid, s.raw_index.clone()))
@@ -4109,9 +4118,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                         &opened_pairs,
                                         &original_query,
                                         mask.as_ref(),
-                                        vector_byte_width,
                                         &metrics,
-                                        &memory_pool,
+                                        reservation,
                                     )
                                     .await?;
                                     return DataFusionResult::Ok(
@@ -4123,25 +4131,41 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 // Only buffers tiny Wave-1 output when the exact mask is tightly
                                 // clustered (<= 4 frags, <= 16 MiB), actual remaining probe budget
                                 // exists, the <= k shortcut will not handle it, and at least one
-                                // remaining late-wave partition is cold (0% overhead on warm-IVF,
+                                // near-horizon late-wave partition is cold (0% overhead on warm-IVF,
                                 // scattered, unfiltered, or fixed-probe queries).
+                                const TIER2_COLD_PROBE_WINDOW: usize = 256;
                                 let budget = LateSearchBudget::new(&mask, original_query.k)
                                     .with_distance_range_of(&original_query);
-                                let has_cold_late_budget = take_io.distinct_fragments <= 4
+                                let mut has_cold_late_budget = false;
+                                if take_io.distinct_fragments <= 4
                                     && take_io.take_bytes <= direct_take::MAX_DIRECT_TAKE_BYTES
                                     && !budget.emits_unseen_rows(0)
-                                    && prepared.iter().any(|seg| {
+                                {
+                                    for seg in &prepared {
                                         let max_p = seg
                                             .query
                                             .maximum_nprobes
                                             .unwrap_or(seg.part_ids.len())
                                             .min(seg.part_ids.len());
                                         let min_p = seg.query.minimum_nprobes.min(max_p);
-                                        max_p > min_p
-                                            && seg.raw_index.count_cold_partitions(
-                                                &seg.part_ids.values()[min_p..max_p],
-                                            ) > 0
-                                    });
+                                        if max_p <= min_p {
+                                            continue;
+                                        }
+                                        let probe_end = (min_p + TIER2_COLD_PROBE_WINDOW).min(max_p);
+                                        if seg
+                                            .raw_index
+                                            .count_cold_partitions(
+                                                &seg.part_ids.values()[min_p..probe_end],
+                                                1,
+                                            )
+                                            .await
+                                            > 0
+                                        {
+                                            has_cold_late_budget = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 if has_cold_late_budget {
                                     struct Wave1SegmentState {
                                         seg: PreparedSegment,
@@ -4270,14 +4294,21 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                             if rem_p == 0 {
                                                 continue;
                                             }
-                                            let horizon = ((needed as u64)
+                                            let horizon = (((needed as u64)
                                                 .saturating_mul(ws.seg.part_ids.len() as u64)
                                                 / (rem_matching as u64))
                                                 .clamp(1, rem_p as u64)
-                                                as usize;
-                                            let cold_h = ws.seg.raw_index.count_cold_partitions(
-                                                &ws.seg.part_ids.values()[min_p..min_p + horizon],
-                                            );
+                                                as usize)
+                                                .min(TIER2_COLD_PROBE_WINDOW);
+                                            let cold_h = ws
+                                                .seg
+                                                .raw_index
+                                                .count_cold_partitions(
+                                                    &ws.seg.part_ids.values()
+                                                        [min_p..min_p + horizon],
+                                                    horizon,
+                                                )
+                                                .await;
                                             exp_cold_probes += cold_h;
                                             if cold_h > 0
                                                 && let Ok(Some(payload_bytes)) =
@@ -4304,9 +4335,14 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 exp_cold_probes,
                                                 exp_cold_bytes,
                                             )
+                                            && let Some(reservation) =
+                                                direct_take::try_reserve_direct_take_memory(
+                                                    &memory_pool,
+                                                    take_io.take_bytes,
+                                                )
                                         {
-                                            // Discard ALL approximate Wave-1 batches so exact and
-                                            // approximate distances never mix!
+                                            // Reserve memory BEFORE discarding Wave-1 batches so a
+                                            // tight DataFusion pool falls back cleanly to late search!
                                             drop(wave1_batches);
                                             let opened_pairs: Vec<(Uuid, Arc<dyn VectorIndex>)> =
                                                 wave1_states
@@ -4324,9 +4360,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 &opened_pairs,
                                                 &original_query,
                                                 mask.as_ref(),
-                                                vector_byte_width,
                                                 &metrics,
-                                                &memory_pool,
+                                                reservation,
                                             )
                                             .await?;
                                             return DataFusionResult::Ok(

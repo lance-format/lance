@@ -542,11 +542,12 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         false
     }
 
-    /// Count how many of `partition_ids` are provably NOT cached in memory right now
-    /// (zero-I/O synchronous probe). Partitions with uncertain or deferred cache
-    /// residency are conservatively treated as warm (not counted as cold).
+    /// Count how many of `partition_ids` are provably absent from all cache tiers
+    /// right now using side-effect-free residency peeks (no hit/miss accounting, no
+    /// eviction recency updates), stopping early once `stop_at` cold partitions are
+    /// found. Partitions with uncertain residency are conservatively treated as warm.
     #[doc(hidden)]
-    fn count_cold_partitions(&self, _partition_ids: &[u32]) -> usize {
+    async fn count_cold_partitions(&self, _partition_ids: &[u32], _stop_at: usize) -> usize {
         0
     }
 

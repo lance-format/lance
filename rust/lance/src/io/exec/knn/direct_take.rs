@@ -17,7 +17,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use lance_arrow::RecordBatchExt;
 use lance_core::ROW_ID;
 use lance_index::IndexType;
@@ -202,8 +202,16 @@ pub(super) fn plan_eligible_vector_byte_width(
     if indices.is_empty() || !indices.iter().all(|idx| idx.fragment_bitmap.is_some()) {
         return None;
     }
-    // Restrict strictly to single-vector `FixedSizeList` columns (excludes multivector `List`).
-    let field = dataset.schema().field(&query.column)?;
+    // Restrict strictly to top-level single-vector `FixedSizeList` columns
+    // (excludes nested dotted paths like `data.embedding` and multivector `List`).
+    if query.column.contains('.') {
+        return None;
+    }
+    let field = dataset
+        .schema()
+        .fields
+        .iter()
+        .find(|f| f.name == query.column)?;
     let DataType::FixedSizeList(_, dim) = field.data_type() else {
         return None;
     };
@@ -343,6 +351,18 @@ fn keep_finite_vectors(batch: &RecordBatch, column: &str) -> DataFusionResult<Re
     }
 }
 
+/// Attempt to reserve memory for a direct exact take in DataFusion's `MemoryPool`
+/// before committing to direct take. Returning `None` lets callers cleanly fall back
+/// to partition-by-partition IVF search without aborting the query under tight pools.
+pub(super) fn try_reserve_direct_take_memory(
+    memory_pool: &Arc<dyn MemoryPool>,
+    take_bytes: usize,
+) -> Option<MemoryReservation> {
+    let reservation = MemoryConsumer::new("ANNDirectTake").register(memory_pool);
+    reservation.try_grow(take_bytes).ok()?;
+    Some(reservation)
+}
+
 /// Execute exact direct take + distance scoring for all rows in `mask`, returning
 /// one `KNN_INDEX_SCHEMA` batch with distances on the index's native scale.
 #[allow(clippy::too_many_arguments)]
@@ -352,9 +372,8 @@ pub(super) async fn execute_direct_take(
     opened_segments: &[(Uuid, Arc<dyn VectorIndex>)],
     query: &Query,
     mask: &RowAddrMask,
-    vector_byte_width: usize,
     metrics: &AnnIndexMetrics,
-    memory_pool: &Arc<dyn MemoryPool>,
+    reservation: MemoryReservation,
 ) -> DataFusionResult<RecordBatch> {
     // Verify all opened segments share one VectorQueryContract and resolve metric + scale.
     let mut contract: Option<(Uuid, VectorQueryContract)> = None;
@@ -384,9 +403,8 @@ pub(super) async fn execute_direct_take(
         return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
     }
 
-    let reserve_bytes = row_ids.len().saturating_mul(vector_byte_width);
-    let reservation = MemoryConsumer::new("ANNDirectTake").register(memory_pool);
-    reservation.try_grow(reserve_bytes)?;
+    // Keep the caller's upfront DataFusion memory reservation live until scoring completes.
+    let _reservation = reservation;
 
     let projection =
         ProjectionRequest::try_from_columns([query.column.as_str(), ROW_ID], dataset.schema())

@@ -1082,11 +1082,15 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     .await
     .unwrap();
 
-    let cold_session = Arc::new(Session::new(0, 0, Default::default()));
-    let cold_ds = Arc::new(
+    let warm_wave1_session = Arc::new(Session::new(
+        64 * 1024 * 1024,
+        64 * 1024 * 1024,
+        Default::default(),
+    ));
+    let ds_tier2 = Arc::new(
         DatasetBuilder::from_uri(uri)
             .with_read_params(ReadParams {
-                session: Some(cold_session),
+                session: Some(warm_wave1_session),
                 ..Default::default()
             })
             .load()
@@ -1098,11 +1102,31 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     q_vals[0] = 1.0;
     let q_arr = Float32Array::from(q_vals);
 
-    // k=10 gives small min_probes (may trigger Pre-Wave-1 or Post-Wave-1 Tier 2 depending on
-    // k-means geometry); either way direct take MUST fire on all 24 rows, avoid late-wave storms,
-    // and match exact flat Cosine distances with zero approximate/exact mixing!
+    // Pre-warm ONLY Wave-1's top partitions around +e_0 with an unfiltered query so
+    // `cold_min_probes == 0` on the filtered query below: this GUARANTEES Tier 1 declines,
+    // Wave 1 genuinely executes (`parts == warm_parts > 0`) and finds < k matches, and
+    // Post-Wave-1 Tier 2 alone fires (`direct_rows == 24`), discards Wave 1, and returns
+    // exact flat top-10!
+    let mut warm_scan = ds_tier2.scan();
+    warm_scan
+        .nearest("vec", &q_arr, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine);
+    let warm_plan = warm_scan.create_plan().await.unwrap();
+    let _ = collect(
+        warm_plan.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    let warm_parts = sum_metric_by_name(&warm_plan, "partitions_searched");
+    assert!(
+        warm_parts > 0 && warm_parts < 128,
+        "Unfiltered warm-up must search Wave-1 subset of 128 partitions (got {warm_parts})"
+    );
+
     let (ann, flat, direct_rows, parts) = run_ann_and_flat_parity(
-        &cold_ds,
+        &ds_tier2,
         &q_arr,
         "tenant = 77",
         10,
@@ -1112,12 +1136,12 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     )
     .await;
     assert_eq!(
-        direct_rows, 24,
-        "direct take (Tier 1 or Tier 2) must score all 24 rows"
+        parts, warm_parts,
+        "Wave 1 must execute (Tier 1 declines when Wave 1 is warm) and Tier 2 must bypass late-wave storm (searched {parts} vs wave1 {warm_parts}, direct_rows {direct_rows})"
     );
-    assert!(
-        parts <= 16,
-        "must not scan late-wave partitions (searched {parts})"
+    assert_eq!(
+        direct_rows, 24,
+        "Post-Wave-1 Tier 2 must score all 24 surviving rows"
     );
     assert_eq!(ann.len(), 10);
     assert_eq!(ann.len(), flat.len());
@@ -1208,4 +1232,151 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
         "standard late search must complete without deadlock"
     );
     assert_eq!(ann2.len(), 10);
+}
+
+#[tokio::test]
+async fn test_direct_take_falls_back_on_nested_vector_and_tight_memory_pool() {
+    use arrow_array::StructArray;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    // 1. Tight DataFusion MemoryPool must return `None` from upfront reservation rather than
+    //    aborting the query with an OOM error.
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512));
+    assert!(
+        crate::io::exec::knn::direct_take::try_reserve_direct_take_memory(&tiny_pool, 4096)
+            .is_none(),
+        "tight memory pool must cleanly decline direct take reservation so IVF fallback runs"
+    );
+    let ample_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    assert!(
+        crate::io::exec::knn::direct_take::try_reserve_direct_take_memory(&ample_pool, 4096)
+            .is_some()
+    );
+
+    // 2. Nested struct vector column (`data.embedding`) must cleanly fall back to standard IVF
+    //    instead of failing inside direct take's top-level `column_by_name`.
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim = 16usize;
+    let vec_field = Arc::new(Field::new(
+        "embedding",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, false)),
+            dim as i32,
+        ),
+        false,
+    ));
+    let struct_field = Field::new(
+        "data",
+        DataType::Struct(vec![vec_field.clone()].into()),
+        false,
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tenant", DataType::Int32, false),
+        struct_field,
+    ]));
+
+    let ids: Vec<i32> = (0..512).collect();
+    let tenants: Vec<i32> = (0..512).map(|i| if i < 20 { 42 } else { 100 }).collect();
+    let mut vals = Vec::with_capacity(512 * dim);
+    for i in 0..512usize {
+        for d in 0..dim {
+            vals.push((((i * 23 + d * 11) % 79) as f32) / 79.0 + 0.05);
+        }
+    }
+    let fsl = Arc::new(
+        FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, false)),
+            dim as i32,
+            Arc::new(Float32Array::from(vals)),
+            None,
+        )
+        .unwrap(),
+    );
+    let data_arr = Arc::new(StructArray::from(vec![(vec_field, fsl as ArrayRef)]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(Int32Array::from(tenants)),
+            data_arr,
+        ],
+    )
+    .unwrap();
+
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["tenant"],
+        IndexType::BTree,
+        Some("tenant_btree".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let ivf_params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(64),
+        RQBuildParams::new(5),
+    );
+    ds.create_index(
+        &["data.embedding"],
+        IndexType::Vector,
+        Some("nested_vec_idx".to_string()),
+        &ivf_params,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let cold_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let q_arr = Float32Array::from(vec![0.4f32; dim]);
+    let mut scan = cold_ds.scan();
+    scan.with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .filter("tenant = 42")
+        .unwrap()
+        .prefilter(true)
+        .nearest("data.embedding", &q_arr, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine);
+    let plan = scan.create_plan().await.unwrap();
+    let batches = datafusion::physical_plan::collect(
+        plan.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .expect("nested vector column query must fall back to IVF without error");
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 10);
+    let direct_rows = sum_metric_by_name(&plan, DIRECT_TAKE_ROWS_METRIC);
+    let parts = sum_metric_by_name(&plan, "partitions_searched");
+    assert_eq!(
+        direct_rows, 0,
+        "nested dotted vector column must bypass O6A"
+    );
+    assert!(
+        parts > 0,
+        "nested dotted vector column must run standard IVF"
+    );
 }
