@@ -2995,6 +2995,62 @@ impl FileReader {
         .await
     }
 
+    /// Read top-level Binary and LargeBinary as BinaryView, and Utf8 and
+    /// LargeUtf8 as Utf8View. Nested fields retain their declared types.
+    /// Use the stored types in the projection. The stream reports the view
+    /// schema even when no rows match. Requires structural encoding (2.1+)
+    /// without blob descriptor expansion. Individual values must fit in u32.
+    ///
+    /// ```
+    /// # use lance_file::reader::{FileReader, FilterExpression};
+    /// # use lance_io::ReadBatchParams;
+    /// # async fn example(reader: &FileReader) -> lance_core::Result<()> {
+    /// let stream = reader.read_stream_with_byte_views(
+    ///     ReadBatchParams::RangeFull, 1024, 2, None, FilterExpression::no_filter(),
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn read_stream_with_byte_views(
+        &self,
+        params: ReadBatchParams,
+        batch_size: u32,
+        batch_readahead: u32,
+        projection: Option<ReaderProjection>,
+        filter: FilterExpression,
+    ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        let plan = self.core.resolve_plan(projection, true).await?;
+        let scheduler = plan
+            .scheduler
+            .as_ref()
+            .filter(|_| plan.output_schema.is_none())
+            .ok_or_else(|| {
+                Error::not_supported(
+                    "Byte views require a structural projection without blob descriptor expansion",
+                )
+            })?;
+        let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
+        let filter = if matches!(params, ReadBatchParams::Indices(_)) {
+            FilterExpression::no_filter()
+        } else {
+            filter
+        };
+        let (schema, tasks) = scheduler
+            .schedule_and_decode_with_byte_views(
+                requested_rows,
+                filter,
+                batch_size,
+                self.core.options.batch_size_bytes,
+                self.core.scheduler.clone(),
+            )
+            .await?;
+        Ok(tasks_to_record_batch_stream_with_schema(
+            schema,
+            tasks,
+            batch_readahead,
+        ))
+    }
+
     /// Prefer inline decode for a small structural read, even when it spans
     /// multiple output batches. The regular batch limits and decoder options
     /// still apply. Larger requests use the normal parallel decode path.

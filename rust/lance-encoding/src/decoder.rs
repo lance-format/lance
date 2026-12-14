@@ -271,6 +271,7 @@ use crate::format::pb::{self, column_encoding};
 use crate::repdef::{CompositeRepDefUnraveler, RepDefUnraveler};
 use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 
+mod byte_views;
 mod late_reads;
 
 pub(crate) use late_reads::LateReadGuard;
@@ -2754,6 +2755,7 @@ pub struct StructuralBatchDecodeStream {
     /// Post-decode feedback: actual bytes-per-row measured from the most
     /// recently decoded batch.  Zero means no feedback yet (use schema estimate).
     bytes_per_row_feedback: Arc<AtomicU64>,
+    view_schema: Option<Arc<ArrowSchema>>,
     /// Driven by either the consumer or the next pull from a task-first reader.
     pending_probe: Option<Shared<BoxFuture<'static, ()>>>,
     /// Optional I/O handle kept alive until this decode stream finishes or drops.
@@ -2818,6 +2820,7 @@ impl StructuralBatchDecodeStream {
             batch_size_bytes,
             schema_bytes_per_row,
             has_variable_width,
+            view_schema: None,
             bytes_per_row_feedback: Arc::new(AtomicU64::new(0)),
             pending_probe: None,
             _io_keepalive: io_keepalive,
@@ -3020,13 +3023,30 @@ impl StructuralBatchDecodeStream {
         if let Some(byte_target) = self.batch_size_bytes
             && to_take > 1
         {
-            match self.root_decoder.decoded_bytes(to_take) {
+            // View descriptors are allocated while the decoded offsets and values
+            // are still live. Keep the physical decoder's estimate intact.
+            let view_bytes_per_row = self.view_schema.as_ref().map_or(0, |schema| {
+                schema
+                    .fields()
+                    .iter()
+                    .filter(|field| {
+                        matches!(field.data_type(), DataType::BinaryView | DataType::Utf8View)
+                    })
+                    .count() as u64
+                    * 16
+            });
+            let decoded_bytes = |rows: u64| {
+                self.root_decoder
+                    .decoded_bytes(rows)
+                    .map(|bytes| bytes.saturating_add(rows.saturating_mul(view_bytes_per_row)))
+            };
+            match decoded_bytes(to_take) {
                 Ok(bytes) if bytes <= byte_target => {}
                 Ok(_) => {
                     // Narrow-to-wide transition or clustered widths: binary-search the
                     // largest prefix that fits `byte_target` before allocating output
                     // arrays (always keeping at least 1 row for forward progress).
-                    let first_row_bytes = self.root_decoder.decoded_bytes(1).unwrap_or(u64::MAX);
+                    let first_row_bytes = decoded_bytes(1).unwrap_or(u64::MAX);
                     if first_row_bytes > byte_target {
                         to_take = 1;
                     } else {
@@ -3034,7 +3054,7 @@ impl StructuralBatchDecodeStream {
                         let mut hi = to_take;
                         while lo + 1 < hi {
                             let mid = lo + (hi - lo) / 2;
-                            match self.root_decoder.decoded_bytes(mid) {
+                            match decoded_bytes(mid) {
                                 Ok(mid_bytes) if mid_bytes <= byte_target => lo = mid,
                                 Ok(_) => hi = mid,
                                 Err(Error::NotSupported { .. }) => {
@@ -3072,6 +3092,11 @@ impl StructuralBatchDecodeStream {
         self.into_stream_with_probe(false)
     }
 
+    fn with_view_schema(mut self, schema: Option<Arc<ArrowSchema>>) -> Self {
+        self.view_schema = schema;
+        self
+    }
+
     fn into_stream_with_probe(self, probe_width: bool) -> BoxStream<'static, ReadBatchTask> {
         let stream = futures::stream::unfold(self, move |mut slf| async move {
             if let Some(probe) = slf.pending_probe.take() {
@@ -3098,15 +3123,22 @@ impl StructuralBatchDecodeStream {
             // same throughput-vs-overhead choice made by the scheduler.
             let spawn_batch_decode_tasks = slf.spawn_batch_decode_tasks;
             let has_variable_width = slf.has_variable_width;
+            let view_schema = slf.view_schema.clone();
             let task = async move {
+                let decode = move || -> Result<_> {
+                    let (batch, data_size) = next_task.into_batch(emitted_batch_size_warning)?;
+                    let batch = match view_schema {
+                        Some(schema) => byte_views::project(batch, schema)?,
+                        None => batch,
+                    };
+                    Ok((batch, data_size))
+                };
                 let (batch, data_size) = if spawn_batch_decode_tasks {
-                    lance_core::utils::tokio::spawn(async move {
-                        next_task.into_batch(emitted_batch_size_warning)
-                    })
-                    .await
-                    .map_err(|err| Error::wrapped(err.into()))??
+                    lance_core::utils::tokio::spawn(async move { decode() })
+                        .await
+                        .map_err(|err| Error::wrapped(err.into()))??
                 } else {
-                    next_task.into_batch(emitted_batch_size_warning)?
+                    decode()?
                 };
                 // Dictionary blocks can expand when materialized as Arrow
                 // strings. Budget the buffers handed to the consumer instead
@@ -3680,6 +3712,52 @@ impl ReusableStructuralScheduler {
         batch_size_bytes: Option<u64>,
         io: Arc<dyn EncodingsIo>,
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
+        self.schedule_output(
+            requested_rows,
+            filter,
+            batch_size,
+            batch_size_bytes,
+            io,
+            None,
+        )
+        .await
+    }
+
+    /// Like [Self::schedule_and_decode], returning the output schema and tasks
+    /// with top-level strings and binary values projected as Arrow views.
+    /// For example, a LargeBinary field becomes BinaryView. Layout selection
+    /// and page scheduling still use the stored type.
+    pub async fn schedule_and_decode_with_byte_views(
+        &self,
+        requested_rows: RequestedRows,
+        filter: FilterExpression,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+        io: Arc<dyn EncodingsIo>,
+    ) -> Result<(Arc<ArrowSchema>, BoxStream<'static, ReadBatchTask>)> {
+        let schema = byte_views::schema(&self.arrow_schema);
+        let tasks = self
+            .schedule_output(
+                requested_rows,
+                filter,
+                batch_size,
+                batch_size_bytes,
+                io,
+                Some(schema.clone()),
+            )
+            .await?;
+        Ok((schema, tasks))
+    }
+
+    async fn schedule_output(
+        &self,
+        requested_rows: RequestedRows,
+        filter: FilterExpression,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+        io: Arc<dyn EncodingsIo>,
+        view_schema: Option<Arc<ArrowSchema>>,
+    ) -> Result<BoxStream<'static, ReadBatchTask>> {
         if requested_rows.num_rows() == 0 {
             return Ok(stream::empty().boxed());
         }
@@ -3727,6 +3805,7 @@ impl ReusableStructuralScheduler {
                 batch_size_bytes,
                 Some(io),
             )
+            .with_view_schema(view_schema)
             .into_stream_with_probe(probe_width))
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
@@ -3739,6 +3818,7 @@ impl ReusableStructuralScheduler {
                 batch_size_bytes,
                 Some(io.clone()),
             )
+            .with_view_schema(view_schema)
             .into_stream_with_probe(probe_width);
             let root_scheduler = self.root_scheduler.clone();
             let cache = self.cache.clone();
@@ -6520,12 +6600,9 @@ mod tests {
             .unwrap()
     }
 
-    async fn byte_limited_decode_tasks(
-        batch: &RecordBatch,
-        batch_size: u32,
-        batch_size_bytes: Option<u64>,
-    ) -> BoxStream<'static, ReadBatchTask> {
-        let encoded = encode_structural_batch(batch).await;
+    async fn schedule_test_batch(
+        encoded: &EncodedBatch,
+    ) -> mpsc::UnboundedReceiver<Result<DecoderMessage>> {
         let io_scheduler =
             Arc::new(BufferScheduler::new(encoded.data.clone())) as Arc<dyn EncodingsIo>;
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
@@ -6555,7 +6632,49 @@ mod tests {
             tx,
             io_scheduler,
         );
+        rx
+    }
 
+    #[tokio::test]
+    async fn byte_view_feedback_counts_retained_buffers() {
+        let input = RecordBatch::try_from_iter([(
+            "text",
+            Arc::new(StringArray::from_iter_values(
+                (0..128).map(|i| format!("long string number {i}")),
+            )) as ArrayRef,
+        )])
+        .unwrap();
+        let encoded = encode_structural_batch(&input).await;
+        let rx = schedule_test_batch(&encoded).await;
+        let root =
+            StructuralStructDecoder::new(input.schema().fields.clone(), true, true, false).unwrap();
+        let stream =
+            StructuralBatchDecodeStream::new(rx, 128, encoded.num_rows, root, true, Some(4096))
+                .with_view_schema(Some(byte_views::schema(&input.schema())));
+        let feedback = stream.bytes_per_row_feedback.clone();
+        let batch = stream
+            .into_stream()
+            .next()
+            .await
+            .unwrap()
+            .task
+            .await
+            .unwrap();
+        let views = batch["text"].as_string_view();
+        assert!(!views.data_buffers().is_empty());
+        assert_eq!(
+            feedback.load(Ordering::Relaxed),
+            (batch["text"].get_buffer_memory_size() / batch.num_rows()) as u64
+        );
+    }
+
+    async fn byte_limited_decode_tasks(
+        batch: &RecordBatch,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+    ) -> BoxStream<'static, ReadBatchTask> {
+        let encoded = encode_structural_batch(batch).await;
+        let rx = schedule_test_batch(&encoded).await;
         create_decode_stream(
             &encoded.schema,
             encoded.num_rows,

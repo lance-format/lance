@@ -25,7 +25,7 @@ use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use futures::{StreamExt, prelude::stream::TryStreamExt};
-use lance_arrow::RecordBatchExt;
+use lance_arrow::{BLOB_META_KEY, RecordBatchExt};
 use lance_core::{ArrowResult, cache::LanceCache, datatypes::Schema};
 use lance_datagen::{ArrayGeneratorExt, BatchCount, ByteCount, RowCount, array, gen_batch};
 use lance_encoding::decoder::DecoderConfig;
@@ -4075,6 +4075,109 @@ async fn test_byte_budget_feedback_across_variable_pages(
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].columns(), input.slice(WIDE_START, 1).columns());
     }
+}
+
+#[tokio::test]
+async fn byte_views_are_scoped_to_the_read() {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("text", DataType::Utf8, true).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_MINIBLOCK.into(),
+        )])),
+        Field::new("bytes", DataType::Binary, true).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        )])),
+        Field::new("blob", DataType::LargeBinary, true)
+            .with_metadata(HashMap::from([(BLOB_META_KEY.into(), "true".into())])),
+        Field::new("id", DataType::UInt32, false),
+    ]));
+    let text = StringArray::from(vec![
+        Some(""),
+        Some("skip"),
+        None,
+        Some("a long string with λ"),
+    ]);
+    let bytes = LargeBinaryArray::from(vec![
+        Some(b"".as_slice()),
+        Some(b"skip"),
+        None,
+        Some(b"a long binary value\xff"),
+    ]);
+    let input = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(text),
+            arrow_cast::cast(&bytes, &DataType::Binary).unwrap(),
+            Arc::new(bytes),
+            Arc::new(UInt32Array::from(vec![0, 1, 2, 3])),
+        ],
+    )
+    .unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(input.clone())], schema),
+        &fs,
+        ConcreteFileVersion::V2_1,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(
+        &fs,
+        Arc::<DecoderPlugins>::default(),
+        FileReaderOptions::default(),
+    )
+    .await;
+    let stream = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::Indices(UInt32Array::from(vec![0, 2, 3])),
+            2,
+            2,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let output = stream.schema();
+    assert_eq!(output.field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(output.field(1).data_type(), &DataType::BinaryView);
+    assert_eq!(output.field(2).data_type(), &DataType::BinaryView);
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert!(batches.iter().all(|batch| batch.schema() == output));
+    let actual = concat_batches(&output, &batches).unwrap();
+    assert_eq!(
+        actual["text"].as_string_view().iter().collect::<Vec<_>>(),
+        [Some(""), None, Some("a long string with λ")]
+    );
+    for name in ["bytes", "blob"] {
+        assert_eq!(
+            actual[name].as_binary_view().iter().collect::<Vec<_>>(),
+            [
+                Some(b"".as_slice()),
+                None,
+                Some(b"a long binary value\xff".as_slice())
+            ]
+        );
+    }
+    assert_eq!(
+        actual["id"].as_primitive::<UInt32Type>().values().as_ref(),
+        &[0, 2, 3]
+    );
+    let ordinary = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            4,
+            1,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let schema = ordinary.schema();
+    let batches = ordinary.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(
+        concat_batches(&schema, &batches).unwrap().columns(),
+        input.columns()
+    );
 }
 
 #[rstest]
