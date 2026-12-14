@@ -108,10 +108,12 @@ fn make_multi_frag_i64_stream(fragments: &[(u64, Vec<Option<i64>>)]) -> Sendable
     Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
 }
 
+type RawBloomFilterRow = (u64, u64, u64, bool, Option<Vec<u8>>);
+
 async fn write_raw_bloomfilter_file(
     store: &dyn IndexStore,
     params: &BloomFilterIndexBuilderParams,
-    rows: Vec<(u64, u64, u64, bool, Option<Vec<u8>>)>,
+    rows: Vec<RawBloomFilterRow>,
     null_rows: Option<RowAddrTreeMap>,
 ) {
     let has_null_binary = rows.iter().any(|r| r.4.is_none());
@@ -336,7 +338,7 @@ async fn load_eager_reference(store: Arc<dyn IndexStore>) -> BloomFilterIndex {
     )
     .await
     .unwrap();
-    index.into_eager_for_test().await;
+    index.convert_to_eager_for_test().await;
     index
 }
 

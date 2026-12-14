@@ -283,7 +283,7 @@ impl BloomFilterIndex {
     }
 
     #[cfg(test)]
-    async fn into_eager_for_test(&mut self) {
+    async fn convert_to_eager_for_test(&mut self) {
         if self.lazy.is_some() {
             let (zones, null_rows) = self.materialize_for_test().await;
             self.zones = zones;
@@ -3029,7 +3029,7 @@ mod tests {
 
         // The first zone has a null, the second does not. Once the first
         // matches, the fragment path skips the second zone.
-        index.into_eager_for_test().await;
+        index.convert_to_eager_for_test().await;
         index.zones.truncate(2);
         index.zones[1].has_null = false;
         let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::BooleanArray::from(vec![
@@ -4232,19 +4232,19 @@ mod tests {
 
         // Every block is vouched for, a null-row key is not.
         let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
-        source.into_eager_for_test().await;
+        source.convert_to_eager_for_test().await;
         source.null_rows.as_mut().unwrap().insert(13u64 << 32);
         refused(&source, RoaringBitmap::from_iter([10, 12])).await;
 
         // A null-row entry selecting a whole fragment has no explicit addresses.
         let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
-        source.into_eager_for_test().await;
+        source.convert_to_eager_for_test().await;
         source.null_rows.as_mut().unwrap().insert_fragment(10);
         refused(&source, RoaringBitmap::from_iter([10, 12])).await;
 
         // Nothing stored vouches for an empty source.
         let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
-        source.into_eager_for_test().await;
+        source.convert_to_eager_for_test().await;
         source.zones.clear();
         source.null_rows = Some(RowAddrTreeMap::new());
         refused(&source, RoaringBitmap::from_iter([10, 12])).await;
