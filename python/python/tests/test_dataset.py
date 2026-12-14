@@ -14971,6 +14971,7 @@ def test_commit_lock_conflict_error_keeps_type(tmp_path: Path, retryable):
     # internal OSError. A retryable one is retried; one that is not fails at once.
     commit_module = importlib.import_module("lance.commit")
     lock_calls = []
+    max_retries = 3
 
     @contextlib.contextmanager
     def conflicting_lock(version: int):
@@ -14986,10 +14987,10 @@ def test_commit_lock_conflict_error_keeps_type(tmp_path: Path, retryable):
             lance.LanceOperation.Append([fragment.metadata]),
             read_version=dataset.version,
             commit_lock=conflicting_lock,
-            max_retries=3,
+            max_retries=max_retries,
         )
     assert exc_info.value.retryable is retryable
-    assert len(lock_calls) == (3 if retryable else 1)
+    assert len(lock_calls) == (1 + max_retries if retryable else 1)
     assert lance.dataset(tmp_path / "data").version == 1
 
 
