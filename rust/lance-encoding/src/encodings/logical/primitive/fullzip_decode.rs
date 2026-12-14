@@ -3489,7 +3489,11 @@ pub(super) mod tests {
                 bytes.resize(expected_size + 4096, 0);
                 let backing: Arc<[u8]> = bytes.into();
                 owner = Some(Arc::downgrade(&backing));
-                LanceBuffer::reinterpret_slice(backing).slice_with_length(0, expected_size)
+                // Slice before wrapping so Arrow cannot see the owner's extra capacity.
+                let visible = bytes::Bytes::from_owner(backing).slice(..expected_size);
+                let input = LanceBuffer::from_bytes(visible, 1);
+                assert_eq!(input.clone().into_buffer().capacity(), expected_size);
+                input
             }
             "prefix" | "suffix" => {
                 let start = if ownership == "prefix" { 0 } else { 4096 };
