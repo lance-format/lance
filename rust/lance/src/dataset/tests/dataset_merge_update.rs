@@ -3066,7 +3066,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     let object_writer = dataset
         .table_state
         .object_store
-        .create(&dataset.table_state.data_dir().join("replacement.lance"))
+        .create(&Path::from("data/replacement.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -3302,6 +3302,8 @@ async fn test_merge_rewriting_indexed_column_keeps_index_consistent() {
 /// stale index entries are blocked at query time.
 #[tokio::test]
 async fn test_data_replacement_populates_invalidated_bitmap() {
+    use object_store::path::Path;
+
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("value", DataType::Int32, true),
@@ -3353,7 +3355,7 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
     let object_writer = dataset
         .table_state
         .object_store
-        .create(&dataset.table_state.data_dir().join("replacement_inv.lance"))
+        .create(&Path::from("data/replacement_inv.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -4652,10 +4654,7 @@ async fn test_merge_insert_on_multi_base_table(#[values(false, true)] indexed: b
 
     // Re-open from scratch to make sure the result is readable without any
     // cached state.
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -4742,10 +4741,7 @@ async fn test_merge_insert_route_to_target_bases(#[values(false, true)] indexed:
     expected.sort_unstable();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -4828,10 +4824,7 @@ async fn test_merge_insert_partial_schema_multi_base() {
     expected.sort_unstable();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -5153,10 +5146,7 @@ async fn test_merge_insert_target_bases_include_primary() {
     expected.sort_unstable();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -5206,10 +5196,7 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files() {
         total_attempts
     );
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(
         dataset.count_rows(None).await.unwrap(),
         9 + concurrency as usize

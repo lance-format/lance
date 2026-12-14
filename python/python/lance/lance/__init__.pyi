@@ -834,7 +834,6 @@ class _Dataset:
         max_retries: Optional[int] = None,
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
-        *,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> _Dataset: ...
@@ -852,8 +851,8 @@ class _Dataset:
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
         commit_timeout: Optional[timedelta] = None,
-        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         append_idempotency_property: Optional[str] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
