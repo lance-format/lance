@@ -159,6 +159,8 @@ struct Did {
     /// The ids of the fields it added, when it names them (a legacy schema
     /// change does; an action-set add mints its id as it lands).
     added_fields: HashSet<i32>,
+    /// Removed or redefined a committed field.
+    redefines_fields: bool,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
     /// itself, so it wins over what landed since it read.
@@ -204,6 +206,9 @@ enum Forbid {
     /// it mints: the new field would read those values back as null.
     /// A plain drop is adapted to after the check instead.
     FieldReplaced(i32),
+    /// No committed field was removed or redefined: a MemWAL write holds rows
+    /// written against the fields as they were.
+    FieldsRedefined,
     /// No new base values were written for this field in this fragment: they
     /// tombstone every overlay on it as they land, this transaction's
     /// included, so its values would be lost without a trace.
@@ -262,6 +267,7 @@ impl Forbid {
             Self::FieldReplaced(field) => {
                 theirs.adds_field && theirs.removed_fields.contains(field)
             }
+            Self::FieldsRedefined => theirs.redefines_fields,
         }
     }
 
@@ -288,6 +294,7 @@ impl Forbid {
                 field: *field,
             },
             Self::FieldReplaced(field) => Collision::FieldReplaced(*field),
+            Self::FieldsRedefined => Collision::FieldsRedefined,
         }
     }
 }
@@ -471,6 +478,8 @@ pub enum Collision {
     /// This field, which the pending transaction writes into a fragment of
     /// its own, was replaced by a new field.
     FieldReplaced(i32),
+    /// A committed field was removed or redefined.
+    FieldsRedefined,
 }
 
 impl Footprint {
@@ -528,6 +537,28 @@ impl Footprint {
     pub(super) fn write_field_definition(&mut self, field: FieldRef) {
         if let Some(field) = committed_field(field) {
             self.touch(Part::FieldDefinition(field));
+            self.redefine_fields();
+        }
+    }
+
+    /// Record that it removed or redefined a committed field. A MemWAL holds
+    /// rows written against the fields as they were, and the checks that keep
+    /// a schema change safe beside one ran when the change read, so it cannot
+    /// land over a MemWAL write, nor one over it (see [`Self::write_index`]).
+    ///
+    /// It forbids the write without recording one: an index write would be
+    /// preempted by an overwrite, which wins over any schema change. The
+    /// forbid covers no fragment and replaces nothing, so two schema changes
+    /// still land together.
+    fn redefine_fields(&mut self) {
+        if !self.did.redefines_fields {
+            self.did.redefines_fields = true;
+            self.forbid(Forbid::IndexWrite(IndexWrite {
+                name: MEM_WAL_INDEX_NAME.to_string(),
+                identity: None,
+                adds: Some(HashSet::new()),
+                replaces: false,
+            }));
         }
     }
 
@@ -830,6 +861,11 @@ impl Footprint {
     /// Record a write into a logical index, which no concurrent write it
     /// conflicts with may have landed before.
     fn write_index(&mut self, write: IndexWrite) {
+        // A reset wins over any schema change, so only a MemWAL write that
+        // keeps the rows it holds is held to the fields it read.
+        if write.name == MEM_WAL_INDEX_NAME && !self.did.reset_table {
+            self.forbid(Forbid::FieldsRedefined);
+        }
         self.did.index_writes.push(write.clone());
         self.forbid(Forbid::IndexWrite(write));
     }

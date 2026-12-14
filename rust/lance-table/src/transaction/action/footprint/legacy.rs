@@ -13,6 +13,7 @@
 //! Of a committed operation only what it did is read (see [`Footprint`]),
 //! and a named operation states that as an action set does.
 
+use super::window::definition;
 use super::{ConfigMap, FieldRef, Footprint, IndexWrite, Part, Ref, field_refs};
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::{Fragment, IndexMetadata, Manifest, RowIdMeta};
@@ -263,9 +264,16 @@ impl Footprint {
         }
     }
 
-    /// The fields `installed` removes from `read` and whether it adds any.
-    /// A merge that does both is taken for a cast, which may rename too.
+    /// The fields `installed` removes from `read` or redefines, and those it
+    /// adds. A merge that removes and adds is taken for a cast, which may
+    /// rename too.
     fn schema_installed(&mut self, read: &Schema, installed: &Schema) {
+        let redefines = read.fields_pre_order().any(|field| {
+            installed.field_by_id(field.id).map(definition) != Some(definition(field))
+        });
+        if redefines {
+            self.redefine_fields();
+        }
         let read_ids: HashSet<i32> = read.fields_pre_order().map(|field| field.id).collect();
         let installed_ids: HashSet<i32> =
             installed.fields_pre_order().map(|field| field.id).collect();

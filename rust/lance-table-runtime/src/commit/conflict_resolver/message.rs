@@ -248,6 +248,7 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             Collision::FieldReplaced(id) => {
                 format!("{} was replaced by a new field", field(schema, *id))
             }
+            Collision::FieldsRedefined => "a column was dropped or altered".to_string(),
         },
         ConflictCause::Unstated => {
             "the changes of this step cannot be checked against concurrent commits".to_string()

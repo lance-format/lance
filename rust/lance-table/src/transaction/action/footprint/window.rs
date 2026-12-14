@@ -403,7 +403,7 @@ fn overlays_over(fragment: &Fragment, field: i32) -> Vec<(&str, u64)> {
 }
 
 /// What a field's definition is, as [`Part::FieldDefinition`] compares it.
-fn definition(field: &Field) -> (&str, bool, &LogicalType, Vec<i32>) {
+pub(super) fn definition(field: &Field) -> (&str, bool, &LogicalType, Vec<i32>) {
     (
         field.name.as_str(),
         field.nullable,
