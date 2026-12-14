@@ -80,6 +80,7 @@ from .dependencies import (
     _check_for_torch,
     _is_pydantic_base_model_class,
     _validate_pydantic_list,
+    model_to_dict,
     torch,
 )
 from .dependencies import numpy as np
@@ -326,9 +327,9 @@ class LanceDataset(pa.dataset.Dataset):
         """Create a LanceDataset from a Pydantic model class and a list of instances.
 
         The table name is inferred from the model class name converted to snake_case.
-        The schema is inferred from the model class's field annotations, not from
-        the data, so optional fields are typed correctly even if every value in a
-        given batch happens to be None.
+        Unless you pass an Arrow schema, Lance infers the schema from the model's
+        field annotations, so optional fields keep their type even when all values
+        in a batch are None.
 
         Parameters
         ----------
@@ -342,7 +343,8 @@ class LanceDataset(pa.dataset.Dataset):
         mode : str, optional
             The write mode. One of "create", "overwrite", or "append".
         **kwargs
-            Additional arguments passed to write_dataset().
+            Additional arguments for write_dataset(). Pass ``schema=dataset.schema``
+            to append a mixed tuple whose values fit the existing column.
         """
         if not _is_pydantic_base_model_class(model_class):
             raise TypeError(
@@ -356,10 +358,15 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import _pydantic_to_batch
+        from .pydantic import _pydantic_table_with_schema, pydantic_to_schema
 
-        batch = _pydantic_to_batch(model_class, data, cast_to=kwargs.get("schema"))
-        return write_dataset(batch, uri, mode=mode, **kwargs)
+        schema = kwargs.pop("schema", None)
+        if schema is None:
+            dicts = [model_to_dict(item, use_field_names=True) for item in data]
+            table = pa.Table.from_pylist(dicts, schema=pydantic_to_schema(model_class))
+        else:
+            table = _pydantic_table_with_schema(model_class, data, schema)
+        return write_dataset(table, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
         return type(self).__deserialize__, self.__getstate__()

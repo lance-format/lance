@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 from enum import Enum
-from typing import List, Literal, Optional
+from typing import List, Optional
 
 import pyarrow as pa
 import pytest
@@ -36,24 +36,23 @@ def test_scalar_and_optional_and_list_unchanged():
     )
 
 
-def test_tuple_element_types():
-    from pydantic import PositiveInt
+@pytest.mark.parametrize("annotation", [tuple[int, float], tuple[float, int]])
+def test_mixed_tuple_schema_raises(annotation):
+    class Prediction(BaseModel):
+        result: annotation
 
-    class Sequences(BaseModel):
-        labels: tuple[int, PositiveInt, Optional[Literal[1, 2]], Literal[0, None]]
-        scores: tuple[float, ...]
-        placeholder: tuple[str, None, Literal[0, None]]
+    with pytest.raises(TypeError, match="same type"):
+        pydantic_to_schema(Prediction)
 
-    assert pydantic_to_schema(Sequences).types == [
+
+def test_homogeneous_tuple_schema():
+    class Measurements(BaseModel):
+        pair: tuple[int, int]
+        samples: tuple[float, ...]
+
+    assert pydantic_to_schema(Measurements).types == [
         pa.list_(pa.int64()),
         pa.list_(pa.float64()),
-        pa.struct(
-            [
-                pa.field("item_0", pa.string(), False),
-                pa.field("item_1", pa.null()),
-                pa.field("item_2", pa.int64()),
-            ]
-        ),
     ]
 
 

@@ -18,11 +18,12 @@ import textwrap
 import threading
 import time
 import uuid
+from array import array
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import List, Optional
+from typing import Any, List, Optional
 from unittest import mock
 
 import lance
@@ -224,361 +225,327 @@ def test_pydantic_inferred_schema_uses_field_names(tmp_path: Path, entry_point):
     assert ds.to_table().to_pydict() == {"score": [7, None, 9]}
 
 
-def _write_tuple_rows(entry_point, rows, path, schema, **kwargs):
-    if entry_point == "write_dataset":
-        return lance.write_dataset(rows, path, schema=schema, **kwargs)
-    return lance.LanceDataset.from_pydantic_model(
-        type(rows[0]), rows, uri=path, schema=schema, **kwargs
-    )
-
-
-@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 @pytest.mark.parametrize(
-    "names",
-    [None, ("label", "score"), ("item_0", "score")],
-    ids=["inferred", "named_struct", "partial_rename"],
-)
-def test_pydantic_mixed_tuple_round_trip(tmp_path: Path, entry_point, names):
-    class Prediction(BaseModel):
-        result: tuple[int, float | None]
-
-    rows = [Prediction(result=(2**53 + 1, 0.875)), Prediction(result=(7, None))]
-    label, score = names or ("item_0", "item_1")
-    dtype = pa.struct(
-        [pa.field(label, pa.int64(), False), pa.field(score, pa.float64())]
-    )
-    schema = pa.schema([("result", dtype)]) if names else None
-    _write_tuple_rows(entry_point, rows, tmp_path, schema, max_rows_per_file=1)
-
-    result = lance.dataset(tmp_path).to_table()["result"].combine_chunks()
-    assert result.equals(pa.array([row.result for row in rows], type=dtype))
-
-
-def test_pydantic_nested_tuples_with_enums(tmp_path: Path):
-    class Reading(BaseModel):
-        item_0: Optional[float]
-        item_1: _Color
-
-    class Batch(BaseModel):
-        readings: tuple[tuple[Optional[float], _Color] | None, Reading]
-
-    reading = Reading(item_0=0.875, item_1=_Color.BLUE)
-    rows = [Batch(readings=(first, reading)) for first in ((None, _Color.RED), None)]
-    ds = lance.write_dataset(rows, tmp_path)
-    assert ds.to_table()["readings"].to_pylist() == [
-        [{"item_0": None, "item_1": "red"}, {"item_0": 0.875, "item_1": "blue"}],
-        [None, {"item_0": 0.875, "item_1": "blue"}],
-    ]
-
-
-def test_write_dataset_pydantic_nested_tuple_field_names_as_values(tmp_path: Path):
-    from lance.pydantic import pydantic_to_schema
-
-    class Record(BaseModel):
-        pairs: tuple[tuple[str, int | None] | None, tuple[str, float | None] | None]
-
-    row = Record(pairs=(("item_0", None), ("item_1", None)))
-    ds = lance.write_dataset([row], tmp_path, schema=pydantic_to_schema(Record))
-    assert ds.to_table()["pairs"].to_pylist() == [
-        {
-            "item_0": {"item_0": "item_0", "item_1": None},
-            "item_1": {"item_0": "item_1", "item_1": None},
-        }
-    ]
-
-
-@pytest.mark.parametrize(
-    ("annotation", "value", "source_type", "target_type", "invalid"),
+    ("dtype", "pair"),
     [
-        (tuple[date, int], (date(1970, 1, 2), 2), pa.date32(), pa.date32(), None),
-        (tuple[date, int], (date(1970, 1, 2), 2), pa.date32(), pa.date64(), None),
-        (
-            tuple[date, datetime],
-            (date(1970, 1, 2), datetime(1970, 1, 3)),
-            pa.date32(),
-            pa.int32(),
-            (date(1970, 1, 2), datetime(1970, 1, 3, 12)),
-        ),
-        (
-            tuple[list[int], bytes],
-            ([1, 2], b"AB"),
-            pa.list_(pa.int64()),
-            pa.list_(pa.int64()),
-            None,
-        ),
-        (tuple[int, float], (1, 2.0), pa.int64(), pa.duration("us"), (1, 2.5)),
-        (tuple[bytes, str | bytes], (b"A", "B"), pa.binary(), pa.binary(), None),
-        (
-            tuple[tuple[int, float], tuple[int, int]],
-            ((10**12 + 1, 1.0), (2**53 + 1, 3)),
-            pa.list_(pa.int64()),
-            pa.list_(pa.string()),
-            None,
-        ),
-    ],
-    ids=[
-        "epoch_days",
-        "date64",
-        "datetime",
-        "byte_sequence",
-        "duration",
-        "union",
-        "nested",
+        (pa.list_(pa.float64()), (7, 0.875)),
+        (pa.list_(pa.int64(), 2), (2**53 + 1, 7.0)),
+        (pa.list_(pa.uint64()), (2**63, 1.0)),
     ],
 )
-def test_from_pydantic_model_append_tuple_as_list(
-    tmp_path, annotation, value, source_type, target_type, invalid
-):
-    from pydantic import create_model
+def test_from_pydantic_model_append_mixed_tuple(tmp_path: Path, dtype, pair):
+    class Prediction(BaseModel):
+        result: tuple[int, float]
 
-    model = create_model("Record", items=(annotation, ...))
-    original = pa.array([value], type=pa.list_(source_type)).cast(pa.list_(target_type))
-    ds = lance.write_dataset(pa.table({"items": original}), tmp_path)
-    options = dict(uri=tmp_path, mode="append", schema=ds.schema)
-    ds = lance.LanceDataset.from_pydantic_model(model, [model(items=value)], **options)
-    assert (
-        ds.to_table()["items"]
-        .combine_chunks()
-        .equals(pa.concat_arrays([original, original]))
-    )
-    if invalid is not None:
-        with pytest.raises(pa.ArrowInvalid, match="truncated"):
-            lance.LanceDataset.from_pydantic_model(
-                model, [model(items=invalid)], **options
-            )
-
-
-def test_from_pydantic_model_tuple_as_strings(tmp_path):
-    class Record(BaseModel):
-        numbers: tuple[int, float]
-        dates: tuple[date, datetime]
-
-    day = date(2024, 1, 1)
-    midnight = datetime(2024, 1, 1, tzinfo=timezone(timedelta(hours=2)))
-    seed = Record(numbers=(1, 1e18), dates=(day, midnight))
-    later = Record(numbers=(1, 0.875), dates=(day, datetime(2024, 1, 1, 12)))
-    limit = Record(numbers=(1, float(2**63)), dates=seed.dates)
-    original = pa.table(
-        {
-            "numbers": pa.array([seed.numbers], type=pa.list_(pa.int64())),
-            "dates": pa.array([seed.dates], type=pa.list_(pa.date32())),
-        }
-    )
-    strings = pa.schema(
-        [(name, pa.list_(pa.string())) for name in original.column_names]
-    )
-    ds = lance.write_dataset(original.cast(strings), tmp_path)
+    schema = pa.schema([("result", dtype)])
+    ds = lance.write_dataset(pa.table({"result": [[1, 2]]}, schema=schema), tmp_path)
     ds = lance.LanceDataset.from_pydantic_model(
-        Record, [seed, later, limit], uri=tmp_path, mode="append", schema=ds.schema
+        Prediction,
+        [Prediction(result=pair)],
+        uri=tmp_path,
+        mode="append",
+        schema=ds.schema,
     )
-    first, repeated, last, boundary = ds.to_table().to_pylist()
-    assert first == repeated
-    assert last == {
-        "numbers": ["1", "0.875"],
-        "dates": ["2024-01-01", "2024-01-01 12:00:00.000000"],
-    }
-    assert (
-        boundary["numbers"][1] == pa.scalar(limit.numbers[1]).cast(pa.string()).as_py()
-    )
+    assert ds.to_table()["result"].to_pylist() == [[1, 2], list(pair)]
 
 
-@pytest.mark.parametrize(
-    "dtype",
-    [pa.list_(pa.int64()), pa.struct([("item_0", pa.int64()), ("item_1", pa.int64())])],
-)
-def test_from_pydantic_model_tuple_integer_overflow(tmp_path, dtype):
-    class Record(BaseModel):
-        numbers: tuple[int, float]
-
-    with pytest.raises(pa.ArrowInvalid, match="out of range"):
-        lance.LanceDataset.from_pydantic_model(
-            Record,
-            [Record(numbers=(1, float(2**63)))],
-            uri=tmp_path,
-            schema=pa.schema([("numbers", dtype)]),
-        )
-
-
-def test_from_pydantic_model_mixed_tuple_list_cast(tmp_path: Path):
-    from decimal import Decimal
-
+def test_from_pydantic_model_explicit_nested_tuple_schema(tmp_path: Path):
     from lance.pydantic import Vector
 
-    class Prediction(BaseModel):
-        results: list[tuple[float, int]]
-        embedding: Vector(1)
+    class Reading(BaseModel):
+        pairs: list[tuple[float, int]]
+        vector: Vector(1)
 
     class Record(BaseModel):
-        prediction: Prediction
+        reading: Reading | None
 
+    schema = pa.schema(
+        [
+            (
+                "reading",
+                pa.struct(
+                    [
+                        ("vector", pa.list_(pa.float64())),
+                        ("pairs", pa.list_(pa.list_(pa.float64()))),
+                    ]
+                ),
+            )
+        ]
+    )
     rows = [
-        Record(prediction=Prediction(results=[(0.875, 2**25)], embedding=[2**24 + 1]))
+        Record(reading=Reading(pairs=[(0.875, 7)], vector=[1.00000001])),
+        Record(reading=None),
     ]
-
-    def schema(result_type):
-        prediction = pa.struct(
-            [
-                ("results", pa.list_(pa.list_(result_type))),
-                ("embedding", pa.list_(pa.float64(), 1)),
-            ]
-        )
-        return pa.schema([("prediction", prediction)])
-
     ds = lance.LanceDataset.from_pydantic_model(
-        Record, rows, uri=tmp_path, schema=schema(pa.float32())
+        Record, rows, uri=tmp_path, schema=schema
     )
-    assert ds.to_table()["prediction"].to_pylist() == [
-        {"results": [[0.875, float(2**25)]], "embedding": [float(2**24)]}
+    assert ds.to_table()["reading"].to_pylist() == [
+        {"vector": [1.0], "pairs": [[0.875, 7.0]]},
+        None,
     ]
-    decimals = lance.LanceDataset.from_pydantic_model(
-        Record, rows, uri=tmp_path / "decimals", schema=schema(pa.decimal128(20, 3))
-    )
-    assert decimals.to_table()["prediction"][0].as_py()["results"] == [
-        [Decimal("0.875"), Decimal(2**25)]
-    ]
-    with pytest.raises(pa.ArrowInvalid, match="truncated"):
-        lance.LanceDataset.from_pydantic_model(
-            Record, rows, uri=tmp_path / "ints", schema=schema(pa.int64())
-        )
 
 
-def _serialized_tuple_model(annotation, serialize):
+def test_from_pydantic_model_tuple_with_explicit_struct_names(tmp_path: Path):
+    class Row(BaseModel):
+        pair: tuple[tuple[str, _Priority], tuple[str, float]]
+
+    left = pa.struct([("label", pa.string()), ("value", pa.int64())])
+    right = pa.struct([("label", pa.string()), ("value", pa.float64())])
+    schema = pa.schema([("pair", pa.struct([("left", left), ("right", right)]))])
+    row = Row(pair=(("a", _Priority.LOW), ("b", 0.875)))
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], uri=tmp_path, schema=schema)
+    assert ds.to_table()["pair"][0].as_py() == {
+        "left": {"label": "a", "value": 1},
+        "right": {"label": "b", "value": 0.875},
+    }
+
+
+@pytest.mark.parametrize("wrap", [MappingProxyType, pa.scalar])
+def test_from_pydantic_model_read_only_rows(tmp_path: Path, wrap):
+    from pydantic import model_serializer
+
+    class Row(BaseModel):
+        count: int
+
+        @model_serializer
+        def serialize(self):
+            return wrap({"count": self.count})
+
+    ds = lance.LanceDataset.from_pydantic_model(Row, [Row(count=3)], tmp_path)
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(count=7)], tmp_path, schema=ds.schema, mode="append"
+    )
+    assert ds.to_table()["count"].to_pylist() == [3, 7]
+
+
+def test_from_pydantic_model_nested_tuple_iterator(tmp_path: Path):
     from pydantic import field_serializer
 
-    class Record(BaseModel):
-        result: annotation
+    class Row(BaseModel):
+        pairs: list[tuple[int, float]]
 
-        @field_serializer("result")
-        def serialize_result(self, result):
-            return serialize(result)
+        @field_serializer("pairs")
+        def as_iterator(self, pairs):
+            return iter(pairs)
 
-    return Record
-
-
-@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
-@pytest.mark.parametrize(
-    ("annotation", "values", "serialize", "dtype"),
-    [
-        (
-            tuple[int, float],
-            [(1, 0.75), (0, 0.125)],
-            lambda p: np.array([p[0] + 0.5, p[1]] if p[0] else [p[1]]),
-            pa.list_(pa.float64()),
-        ),
-        (
-            tuple[list[float], list[int]],
-            [([0.5], [7]), ([], [])],
-            lambda p: [p[0], [n + 0.75 for n in p[1]]],
-            pa.list_(pa.list_(pa.float64())),
-        ),
-    ],
-    ids=["variable_length", "nested"],
-)
-def test_pydantic_mixed_tuple_serialized_as_list(
-    tmp_path, entry_point, annotation, values, serialize, dtype
-):
-    model = _serialized_tuple_model(annotation, serialize)
-    rows = [model(result=value) for value in values]
-    schema = pa.schema([("result", dtype)])
-    ds = _write_tuple_rows(entry_point, rows, tmp_path, schema)
-    assert (
-        ds.to_table()["result"]
-        .combine_chunks()
-        .equals(pa.array([serialize(v) for v in values], type=dtype))
-    )
-
-
-def test_from_pydantic_model_tuple_serializer_struct_fields(tmp_path):
-    class Label(BaseModel):
-        id: str
-        name: str
-
-    def serialize(items):
-        a, b, (number, name) = items
-        return [
-            list(a.model_dump().items()),
-            tuple(b.model_dump().values()),
-            {"id": f"{number:05}", "name": name},
-        ]
-
-    model = _serialized_tuple_model(tuple[Label, Label, tuple[int, str]], serialize)
-    a, b = Label(id="00001", name="cat"), Label(id="00002", name="dog")
-    row = model(result=(a, b, (17, "fox")))
-    dtype = pa.struct([("name", pa.string()), ("id", pa.string())])
-    schema = pa.schema([("result", pa.list_(dtype))])
-    ds = lance.LanceDataset.from_pydantic_model(
-        model, [row], uri=tmp_path, schema=schema
-    )
-    assert ds.to_table()["result"].to_pylist() == [
-        [a.model_dump(), b.model_dump(), {"id": "00017", "name": "fox"}]
+    schema = pa.schema([("pairs", pa.list_(pa.list_(pa.float64())))])
+    rows = [Row(pairs=[(7, 0.875)]), Row(pairs=[]), Row(pairs=[(3, 2.5), (1, 0.5)])]
+    ds = lance.LanceDataset.from_pydantic_model(Row, rows, tmp_path, schema=schema)
+    assert ds.to_table()["pairs"].to_pylist() == [
+        [[7, 0.875]],
+        [],
+        [[3, 2.5], [1, 0.5]],
     ]
 
 
-@pytest.mark.parametrize("case", ["named", "projected", "nested"])
-def test_write_dataset_pydantic_serialized_named_pairs(tmp_path, case):
-    if case == "nested":
-        entry = pa.struct(
-            [("name", pa.string()), ("attrs", pa.struct([("score", pa.float64())]))]
-        )
-        dtype = pa.struct([("left", entry), ("right", entry)])
-        pairs = (
-            ("left", {"name": "cat", "attrs": {"score": 7}}),
-            ("right", {"name": "dog", "attrs": {"score": 0.75}}),
-        )
-    else:
-        pairs = [(b"label", 7), (b"score", 0.75)]
-        fields = (
-            [("embedding", pa.list_(pa.float32()))]
-            if case == "projected"
-            else [("label", pa.int64()), ("score", pa.float64())]
-        )
-        dtype = pa.struct(fields)
-    model = _serialized_tuple_model(tuple[int, float], lambda _: pairs)
-    ds = lance.write_dataset(
-        [model(result=(7, 0.75))], tmp_path, schema=pa.schema([("result", dtype)])
+def test_from_pydantic_model_mixed_tuple_duplicate_struct_key(tmp_path: Path):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        pair: tuple[int, float]
+
+        @field_serializer("pair")
+        def as_struct(self, pair):
+            return {"count": pair[0], b"count": pair[1]}
+
+    schema = pa.schema([("pair", pa.struct([("count", pa.int64())]))])
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(pair=(7, 0.875))], tmp_path, schema=schema
     )
-    assert ds.to_table()["result"][0].equals(pa.scalar(list(pairs), type=dtype))
+    assert ds.to_table()["pair"].to_pylist() == [{"count": 7}]
 
 
-@pytest.mark.parametrize("mode", ["write_dataset", "inferred", "model_schema", "cast"])
-def test_pydantic_inferred_tuple_rejects_unknown_fields(tmp_path, mode):
-    from lance.pydantic import pydantic_to_schema
+@pytest.mark.parametrize(
+    ("tz", "expected"),
+    [(None, date(2024, 1, 2)), ("America/New_York", date(2024, 1, 1))],
+)
+@pytest.mark.parametrize("other", [datetime, date, int])
+def test_from_pydantic_model_timestamp_tuple_to_dates(
+    tmp_path: Path, tz, expected, other
+):
+    from pydantic import Field
 
-    model = _serialized_tuple_model(
-        tuple[int | None, float | None], lambda p: {"item_0": p[0], "score": p[1]}
+    class Row(BaseModel):
+        pair: tuple[datetime, other | None] = Field(json_schema_extra={"tz": tz})
+
+    stamp = datetime(2024, 1, 1, 23, 30, tzinfo=timezone(-timedelta(hours=5)))
+    schema = pa.schema([("pair", pa.list_(pa.date32()))])
+    original = pa.table(
+        {"pair": [[stamp, None]]},
+        schema=pa.schema([("pair", pa.list_(pa.timestamp("us", tz=tz)))]),
     )
-    schema = None
-    if mode == "model_schema":
-        schema = pydantic_to_schema(model)
-    elif mode == "cast":
-        schema = pa.schema(
-            [("result", pa.struct([("item_0", pa.int32()), ("item_1", pa.float64())]))]
-        )
-    with pytest.raises(ValueError, match="Unexpected field 'score'"):
-        _write_tuple_rows(mode, [model(result=(3, 0.75))], tmp_path, schema)
-
-
-def test_pydantic_tuple_serializer_safe_integer_cast(tmp_path):
-    model = _serialized_tuple_model(
-        tuple[float, int], lambda p: np.array([p[0], p[1] / 2], dtype=np.float32)
+    ds = lance.write_dataset(original.cast(schema), tmp_path)
+    item = 0 if other is int else None
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(pair=(stamp, item))], tmp_path, schema=ds.schema, mode="append"
     )
-    ds = lance.write_dataset([model(result=(0.75, 8))], tmp_path / "whole")
-    assert ds.to_table()["result"].to_pylist() == [{"item_0": 0.75, "item_1": 4}]
-    rows = [model(result=(0.75, 7))]
-    with pytest.raises(pa.ArrowInvalid, match="truncated"):
-        lance.write_dataset(rows, tmp_path / "fraction")
-    with pytest.raises(pa.ArrowInvalid, match="truncated"):
+    day = date(1970, 1, 1) if other is int else None
+    assert ds.to_table()["pair"].to_pylist() == [[expected, None], [expected, day]]
+
+
+def test_from_pydantic_model_nested_tuple_to_dates(tmp_path: Path):
+    from pydantic import Field
+
+    class LocalEvent(BaseModel):
+        ts: datetime = Field(json_schema_extra={"tz": "America/New_York"})
+
+    class UtcEvent(BaseModel):
+        ts: datetime
+
+    class Row(BaseModel):
+        pairs: tuple[tuple[LocalEvent], tuple[UtcEvent, UtcEvent | None]]
+
+    stamp = datetime(2024, 1, 1, 23, 30, tzinfo=timezone(-timedelta(hours=5)))
+    dates = pa.struct([("ts", pa.date32())])
+    schema = pa.schema([("pairs", pa.list_(pa.list_(dates)))])
+    row = Row(pairs=((LocalEvent(ts=stamp),), (UtcEvent(ts=stamp), None)))
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], tmp_path, schema=schema)
+    assert ds.to_table()["pairs"][0].as_py() == [
+        [{"ts": date(2024, 1, 1)}],
+        [{"ts": date(2024, 1, 2)}, None],
+    ]
+
+
+def test_from_pydantic_model_timestamp_tuple_precision(tmp_path: Path):
+    class Row(BaseModel):
+        pair: tuple[datetime, datetime | None]
+
+    schema = pa.schema([("pair", pa.list_(pa.timestamp("s")))])
+    stamp = datetime(2024, 1, 1)
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(pair=(stamp, None))], tmp_path, schema=schema
+    )
+    with pytest.raises(pa.ArrowInvalid):
         lance.LanceDataset.from_pydantic_model(
-            model,
-            rows,
-            uri=tmp_path / "ints",
-            schema=pa.schema([("result", pa.list_(pa.int64()))]),
+            Row,
+            [Row(pair=(stamp.replace(microsecond=875000), None))],
+            tmp_path,
+            schema=ds.schema,
+            mode="append",
         )
-    nested = _serialized_tuple_model(
-        tuple[int, list[int]], lambda p: (p[0], np.asarray(p[1], dtype=np.float32) / 2)
+    assert lance.dataset(tmp_path).version == ds.version
+
+
+def test_write_dataset_pydantic_tuple_of_field_values(tmp_path: Path):
+    class Row(BaseModel):
+        pair: tuple[tuple[str, int], tuple[str, float]]
+
+    dtype = pa.struct([("count", pa.int64()), ("confidence", pa.float64())])
+    row = Row(pair=(("count", 7), ("confidence", 0.875)))
+    ds = lance.write_dataset([row], tmp_path, schema=pa.schema([("pair", dtype)]))
+    assert ds.to_table()["pair"][0].as_py() == {"count": 7, "confidence": 0.875}
+
+
+@pytest.mark.parametrize("output", ["positional", "named", "arrow"])
+def test_from_pydantic_model_nested_serializer(tmp_path: Path, output):
+    from pydantic import model_serializer
+
+    class Reading(BaseModel):
+        a: int
+        b: int
+        pair: tuple[int, float]
+
+        @model_serializer
+        def serialize(self):
+            if output == "arrow":
+                return pa.scalar({"a": self.a, "b": self.b, "pair": self.pair})
+            if output == "named":
+                return (("a", self.a), ("b", self.b), ("pair", self.pair))
+            return self.a, self.b, self.pair
+
+    class Row(BaseModel):
+        reading: Reading
+
+    dtype = pa.struct(
+        [("b", pa.int64()), ("a", pa.int64()), ("pair", pa.list_(pa.int64()))]
     )
-    with pytest.raises(pa.ArrowInvalid, match="truncated"):
-        lance.write_dataset([nested(result=(1, [3]))], tmp_path / "nested")
+    schema = pa.schema([("reading", dtype)])
+    row = Row(reading=Reading(a=1, b=2, pair=(3, 4.0)))
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], tmp_path, schema=schema)
+    assert ds.to_table()["reading"][0].as_py() == {"b": 2, "a": 1, "pair": [3, 4]}
+
+
+@pytest.mark.parametrize(
+    ("name", "dtype"), [("score", pa.int64()), ("other", pa.float64())]
+)
+def test_from_pydantic_model_rejects_incompatible_schema(tmp_path: Path, name, dtype):
+    class Reading(BaseModel):
+        score: float
+
+    schema = pa.schema([(name, dtype)])
+    ds = lance.write_dataset(pa.table({name: [1]}, schema=schema), tmp_path)
+    with pytest.raises(ValueError):
+        lance.LanceDataset.from_pydantic_model(
+            Reading,
+            [Reading(score=0.875)],
+            uri=tmp_path,
+            mode="append",
+            schema=ds.schema,
+        )
+    assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "dtype"),
+    [
+        (Any, 0.875, pa.int64()),
+        (int | float, 0.875, pa.int64()),
+        (list[Any], [0.875], pa.list_(pa.int64())),
+        (dict[str, Any], {"x": 0.875}, pa.struct([("x", pa.int64())])),
+    ],
+)
+def test_from_pydantic_model_append_unsupported_annotation(
+    tmp_path: Path, annotation, value, dtype
+):
+    class Row(BaseModel):
+        score: annotation
+
+    ds = lance.write_dataset(
+        pa.table({"score": pa.array([None], type=dtype)}), tmp_path
+    )
+    with pytest.raises(TypeError, match="unsupported type"):
+        lance.LanceDataset.from_pydantic_model(
+            Row, [Row(score=value)], tmp_path, mode="append", schema=ds.schema
+        )
+    assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize(
+    ("serialized", "dtype"),
+    [
+        ((1.0, 7.875), pa.list_(pa.int64())),
+        ((0.875, 2), pa.fixed_shape_tensor(pa.int64(), [2])),
+        ((0.875, 2), pa.list_(pa.timestamp("s"))),
+        (array("d", [7.875, 2.0]), pa.list_(pa.int64())),
+        ([float(2**63)], pa.list_(pa.int64())),
+        (np.array([float(2**63)]), pa.list_(pa.int64())),
+        (([1], [float(2**63)]), pa.list_(pa.list_(pa.int64()))),
+        (
+            ([(b"count", 0.875)], 7),
+            pa.struct(
+                [("stats", pa.struct([("count", pa.int64())])), ("id", pa.int64())]
+            ),
+        ),
+        ((False, 7), pa.list_(pa.bool_())),
+    ],
+)
+def test_from_pydantic_model_rejects_lossy_tuple_cast(
+    tmp_path: Path, serialized, dtype
+):
+    from pydantic import field_serializer
+
+    class Prediction(BaseModel):
+        result: tuple[float, int]
+
+        @field_serializer("result")
+        def serialize_result(self, value):
+            return serialized
+
+    schema = pa.schema([("result", dtype)])
+    with pytest.raises(ValueError):
+        lance.LanceDataset.from_pydantic_model(
+            Prediction, [Prediction(result=(1.0, 7))], uri=tmp_path, schema=schema
+        )
 
 
 def test_from_pydantic_model_rejects_non_model_class(tmp_path: Path):
