@@ -299,6 +299,7 @@ impl GcsStoreProvider {
         // Keep credential refresh on the files transport. The directory transport
         // only accepts object DELETE requests.
         let directory_store = builder
+            .with_disable_bulk_delete(true)
             .with_credentials(files_store.credentials().clone())
             .with_signing_credentials(files_store.signing_credentials().clone())
             .with_http_connector(MarkerConnector::gcs_directories(cloud_http_connector(

@@ -2181,18 +2181,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::same_size(1024, None)]
-    #[case::stale_hint(1023, None)]
-    #[case::partial_metadata_range(1024, Some(0..512))]
+    #[case::same_size(1024, false)]
+    #[case::stale_hint(1023, false)]
+    #[case::partial_metadata_range(1024, true)]
     #[tokio::test]
     async fn known_size_open_preserves_body_collection_and_shared_bytes(
         #[case] known_size: usize,
-        #[case] returned_range: Option<Range<u64>>,
+        #[case] mismatched_range: bool,
     ) {
         let body = Bytes::from(vec![7; 1024]);
         let inner = Arc::new(PartialBodyStore {
             body: vec![body.clone()],
-            returned_range,
+            returned_range: mismatched_range.then_some(0..512),
             failed_downloads: 0,
             ..Default::default()
         });
@@ -2204,6 +2204,20 @@ mod tests {
             .unwrap();
         assert_eq!(inner.requests.load(Ordering::SeqCst), 0);
         let (first, second) = tokio::join!(reader.get_all(), reader.get_range_u64(8..16));
+        if mismatched_range {
+            for result in [first, second] {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, object_store::Error::Generic { .. }),
+                    "{error}"
+                );
+                assert!(
+                    error.to_string().contains("expected 512 bytes, got 1024"),
+                    "{error}"
+                );
+            }
+            return;
+        }
         let first = first.unwrap();
         let second = second.unwrap();
         assert_eq!(first, body);
