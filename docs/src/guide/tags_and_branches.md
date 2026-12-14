@@ -220,6 +220,23 @@ The `reference` parameter works the same as for Tags (see above).
     List<Branch> branches = ds.branches().list();
     ```
 
+### Replace branch metadata
+
+Use `ds.branches.replace_metadata(branch, metadata)` in Python or
+`ds.branches().replaceMetadata(branch, metadata)` in Java to replace the branch's
+metadata map.
+
+With the native GCS or Azure backend and the default HTTP transport, Lance uses
+a conditional single PUT to replace the branch reference. The entire serialized
+reference, including its metadata, must fit within 5 MiB by default. Set
+`LANCE_INITIAL_UPLOAD_SIZE` in bytes before starting the process to configure the
+threshold.
+
+If the reference exceeds the threshold, Python raises `NotImplementedError` and
+Java throws `UnsupportedOperationException`. The message includes the threshold
+in bytes. Retry with smaller metadata, or store large values separately and keep
+references to them in the metadata map.
+
 ### Delete a branch
 
 === "Python"
