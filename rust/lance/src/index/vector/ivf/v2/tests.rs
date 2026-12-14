@@ -6291,20 +6291,32 @@ async fn test_multivector_xtr_ivf_hnsw_sq_cosine_distance_scale() {
     assert!(!plan.contains("Warp:"), "{plan}");
 
     let results = scanner.try_into_batch().await.unwrap();
-    let ground_truth = multivec_ground_truth(&vectors, query.as_ref(), k, DistanceType::Cosine);
+    let ground_truth = multivec_ground_truth(
+        &vectors,
+        query.as_ref(),
+        vectors.len(),
+        DistanceType::Cosine,
+    );
     let expected_by_id: HashMap<u64, f32> = ground_truth.iter().map(|&(d, id)| (id, d)).collect();
 
     let ids = results["id"].as_primitive::<UInt64Type>().values();
     let distances = results[DIST_COL].as_primitive::<Float32Type>().values();
     assert_eq!(ids.len(), k);
+    let mut checked_non_zero = false;
     for (&id, &dist) in ids.iter().zip(distances.iter()) {
-        if let Some(&expected) = expected_by_id.get(&id) {
-            assert!(
-                (dist - expected).abs() < 0.15,
-                "row {id}: XTR distance {dist} diverged from exact cosine distance {expected}"
-            );
+        let expected = expected_by_id[&id];
+        if expected > 0.1 {
+            checked_non_zero = true;
         }
+        assert!(
+            (dist - expected).abs() < 0.15,
+            "row {id}: XTR distance {dist} diverged from exact cosine distance {expected}"
+        );
     }
+    assert!(
+        checked_non_zero,
+        "expected at least one non-zero-distance row in results"
+    );
 }
 
 /// XTR multivector search must apply `distance_range` to the combined
