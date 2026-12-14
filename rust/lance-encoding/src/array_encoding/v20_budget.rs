@@ -6431,11 +6431,15 @@ mod tests {
             make_v20_column(1, vec![bin_page]),
         ];
         let io = TrackingMemIo::new(file_buf);
+        // Request all 20,000 rows (160 KiB > 16 KiB defer threshold) so the UInt64
+        // column is scheduled through `DeferredFixedWidthPageState` rather than the
+        // eager small-selection fast path, then verify row 0 (1,016 KiB binary + 8 B u64)
+        // succeeds under the 1 MiB explicit pool without readahead pushing past 1 MiB.
         let batches = decode_v20_with_pool(
             &schema,
             columns,
             io,
-            RequestedRows::Ranges(vec![0..4]),
+            RequestedRows::Ranges(vec![0..total_rows as u64]),
             16,
             Some(512 * 1024),
             Some(1024 * 1024),
@@ -6443,7 +6447,8 @@ mod tests {
         .await
         .expect("1,016 KiB binary + 8 B UInt64 row must succeed under 1 MiB explicit pool");
         let total_decoded: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total_decoded, 4);
+        assert_eq!(total_decoded, total_rows);
+        assert_eq!(batches[0].num_rows(), 1);
         assert_eq!(
             batches[0]
                 .column(1)
