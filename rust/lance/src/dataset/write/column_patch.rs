@@ -12,6 +12,13 @@ use crate::dataset::transaction::{Operation, Transaction};
 use crate::io::commit::ConcurrentVersion;
 use crate::{Dataset, Error, Result};
 
+pub(super) const FRAGMENT_GROUP_COLUMN: &str = "_fragment_id";
+
+/// The patch writer groups on a temporary column and projects top-level names.
+pub(super) fn can_patch_field_name(name: &str) -> bool {
+    !name.eq_ignore_ascii_case(FRAGMENT_GROUP_COLUMN) && !name.contains('.')
+}
+
 /// Only stage narrow, fixed-size scalar columns on a table where the
 /// omitted data is likely to repay the cost of finding the matched rows.
 pub(super) fn narrow_scalar_width(data_type: &DataType) -> Option<usize> {
@@ -166,6 +173,10 @@ pub(super) mod tests {
         stable_ids: bool,
         scalar_indices: bool,
     ) -> Dataset {
+        dataset_with_scalar("flag", stable_ids, scalar_indices).await
+    }
+
+    async fn dataset_with_scalar(scalar: &str, stable_ids: bool, scalar_indices: bool) -> Dataset {
         let vector = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
             (0..ROWS).map(|id| Some((0..DIMS).map(move |i| Some(flag(id * DIMS + i) as f32)))),
             DIMS,
@@ -176,7 +187,7 @@ pub(super) mod tests {
                 Arc::new(Int32Array::from_iter_values(0..ROWS)) as ArrayRef,
             ),
             (
-                "flag",
+                scalar,
                 Arc::new(Int32Array::from_iter_values((0..ROWS).map(flag))) as ArrayRef,
             ),
             ("vector", Arc::new(vector) as ArrayRef),
@@ -196,7 +207,7 @@ pub(super) mod tests {
         .unwrap();
         dataset.delete("id < 7").await.unwrap();
         if scalar_indices {
-            for column in ["id", "flag"] {
+            for column in ["id", scalar] {
                 dataset
                     .create_index(
                         &[column],
@@ -242,6 +253,167 @@ pub(super) mod tests {
             } => mode,
             other => panic!("unexpected operation {other:?}"),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::fragment("_fragment_id")]
+    #[case::fragment_upper("_FRAGMENT_ID")]
+    #[case::dotted("a.b")]
+    #[tokio::test]
+    async fn narrow_update_preserves_literal_column_names(#[case] name: &str) {
+        let old = Arc::new(dataset_with_scalar(name, false, false).await);
+        let result = UpdateBuilder::new(old)
+            .set(format!("`{name}`"), "23")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, (ROWS - 7) as u64);
+        let batch = result.new_dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), (ROWS - 7) as usize);
+        assert!(
+            batch[name]
+                .as_primitive::<Int32Type>()
+                .iter()
+                .all(|value| value == Some(23))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::fragment("_fragment_id", 7..1500)]
+    #[case::fragment_sparse("_fragment_id", 9..10)]
+    #[case::dotted("a.b", 7..1500)]
+    #[tokio::test]
+    async fn unindexed_merge_preserves_literal_column_names(
+        #[case] name: &str,
+        #[case] ids: std::ops::Range<i32>,
+    ) {
+        let old = Arc::new(dataset_with_scalar(name, false, false).await);
+        let merge = MergeInsertBuilder::try_new(old, vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .try_build()
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(ids.clone())) as ArrayRef,
+            ),
+            (
+                name,
+                Arc::new(Int32Array::from_iter_values(ids.clone().map(|id| id * 5))) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let (updated, stats) = merge.execute_batches(vec![batch]).await.unwrap();
+        assert_eq!(stats.num_updated_rows, ids.len() as u64);
+        let batch = updated.scan().try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), (ROWS - 7) as usize);
+        for (id, value) in batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .zip(batch[name].as_primitive::<Int32Type>().values())
+        {
+            assert_eq!(*value, if ids.contains(id) { id * 5 } else { flag(*id) });
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::action("__action")]
+    #[case::sentinel("__merge_source_sentinel")]
+    #[tokio::test]
+    async fn unindexed_auto_does_not_silently_drop_merge_columns(#[case] name: &str) {
+        let old = Arc::new(dataset_with_scalar(name, false, false).await);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(7..1500)) as ArrayRef,
+            ),
+            (
+                name,
+                Arc::new(Int32Array::from_iter_values(7..1500)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut builder = MergeInsertBuilder::try_new(old, vec!["id".into()]).unwrap();
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing);
+        let auto = builder
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![batch.clone()])
+            .await;
+        let rows = builder
+            .write_mode(crate::dataset::MergeInsertWriteMode::RewriteRows)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![batch])
+            .await;
+        assert_eq!(auto.unwrap_err().to_string(), rows.unwrap_err().to_string());
+    }
+
+    #[tokio::test]
+    async fn narrow_update_reads_blob_v2_in_logical_layout() {
+        use crate::{BlobArrayBuilder, blob_field};
+        use arrow_schema::{Field, Schema};
+
+        let mut blobs = BlobArrayBuilder::new(ROWS as usize);
+        for id in 0..ROWS {
+            blobs.push_bytes(id.to_le_bytes()).unwrap();
+        }
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..ROWS).map(|id| Some((0..DIMS).map(move |i| Some(flag(id * DIMS + i) as f32)))),
+            DIMS,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Int32, false),
+            blob_field("payload", true),
+            Field::new("vector", vectors.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values((0..ROWS).map(flag))),
+                blobs.finish().unwrap(),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let old = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let result = UpdateBuilder::new(Arc::new(old))
+            .set("flag", "CASE WHEN payload.uri IS NULL THEN 9 ELSE 4 END")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, ROWS as u64);
+        let mut scanner = result.new_dataset.scan();
+        scanner.project(&["flag"]).unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        assert!(
+            batch["flag"]
+                .as_primitive::<Int32Type>()
+                .iter()
+                .all(|value| value == Some(9))
+        );
     }
 
     #[tokio::test]

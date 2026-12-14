@@ -20,7 +20,7 @@ use super::{analysis, row_ids};
 use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::column_patch::{
-    PatchReplay, can_patch, narrow_scalar_width, wide_omitted_field,
+    PatchReplay, can_patch, can_patch_field_name, narrow_scalar_width, wide_omitted_field,
 };
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{
@@ -1235,6 +1235,11 @@ impl MergeInsertJob {
             || !self.params.compacted_sstables.is_empty()
             || self.params.primary_key_field_ids(table).is_some()
             || self.dataset.manifest.uses_stable_row_ids()
+            || table.fields.iter().any(|field| {
+                !can_patch_field_name(&field.name)
+                    || field.name.eq_ignore_ascii_case(MERGE_ACTION_COLUMN)
+                    || field.name.eq_ignore_ascii_case(MERGE_SOURCE_SENTINEL)
+            })
             || table
                 .fields_pre_order()
                 .any(|field| field.is_blob() || field.is_blob_v2())

@@ -8,6 +8,7 @@ use super::{MergeInsertJob, PatchedFragments};
 use crate::dataset::rowids::load_spilled_row_lineage;
 use crate::dataset::utils::SchemaAdapter;
 use crate::dataset::write::cleanup_data_fragments;
+use crate::dataset::write::column_patch::FRAGMENT_GROUP_COLUMN;
 use crate::dataset::write::seeds::collect_write_seeds;
 use crate::dataset::write::{
     TargetBaseInfo, WriteParams, write_fragments_internal, write_fragments_internal_impl,
@@ -210,7 +211,7 @@ impl MergeInsertJob {
         // a warning.
         let sorted = session_ctx
             .read_one_shot(source)?
-            .with_column("_fragment_id", col(ROW_ADDR) >> lit(32))?
+            .with_column(FRAGMENT_GROUP_COLUMN, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
         let sorted_plan = sorted.create_physical_plan().await?;
         // Walk the physical plan and insert HardCapBatchSizeExec below every
@@ -243,7 +244,7 @@ impl MergeInsertJob {
         } else {
             capped_plan.execute(0, session_ctx.task_ctx())?
         };
-        let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
+        let mut group_stream = BatchStreamGrouper::new(capped_stream, FRAGMENT_GROUP_COLUMN.into());
 
         if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
             return adaptive::move_rows(

@@ -686,11 +686,13 @@ impl UpdateJob {
                 column_patch::Strategy::NoMatches => return Ok(UpdateData::empty()),
                 column_patch::Strategy::Rows(selection) => selection,
                 column_patch::Strategy::Columns {
+                    plan,
                     selection,
                     count,
                     execution_options,
                 } => {
-                    return column_patch::execute(&self, selection, count, execution_options).await;
+                    return column_patch::execute(&self, plan, selection, count, execution_options)
+                        .await;
                 }
             }
         };

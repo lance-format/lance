@@ -13,7 +13,9 @@ use lance_core::utils::address::RowAddress;
 use lance_datafusion::exec::{LanceExecutionOptions, new_session_context};
 use lance_select::RowAddrSelection;
 
-use super::super::column_patch::{can_patch, narrow_scalar_width, wide_omitted_field};
+use super::super::column_patch::{
+    can_patch, can_patch_field_name, narrow_scalar_width, wide_omitted_field,
+};
 use super::super::merge_insert::{
     MergeInsertJob, PatchedFragments, adaptive::estimate_write_bytes,
     merge_insert_execution_options,
@@ -22,6 +24,7 @@ use super::{
     ColumnPatchData, Error, LanceSchema, Result, RowAddrTreeMap, UpdateData, UpdateJob, UpdatePlan,
     WriteParams,
 };
+use crate::dataset::blob::field_contains_blob_v2;
 
 const PATCH_READ_WRITE_FACTOR: u128 = 2;
 const MIN_ROWS_FOR_FILTER_SAMPLE: usize = 1_000_000;
@@ -32,6 +35,7 @@ pub(super) enum Strategy {
     NoMatches,
     Rows(Option<RowAddrTreeMap>),
     Columns {
+        plan: UpdatePlan,
         selection: Option<RowAddrTreeMap>,
         count: u64,
         execution_options: LanceExecutionOptions,
@@ -47,6 +51,9 @@ pub(super) async fn select(job: &UpdateJob) -> Result<Strategy> {
     let [name] = path.as_slice() else {
         return Ok(Strategy::Rows(None));
     };
+    if !can_patch_field_name(name) {
+        return Ok(Strategy::Rows(None));
+    }
     let Some(field) = dataset
         .schema()
         .fields
@@ -129,7 +136,14 @@ pub(super) async fn select(job: &UpdateJob) -> Result<Strategy> {
     }
     let prices = estimate_write_bytes(dataset, &counts, &[field.id].into(), width).await?;
     if prices.is_some_and(|(patch, moved)| patch > 0 && moved >= PATCH_READ_WRITE_FACTOR * patch) {
+        let plan = UpdatePlan::try_new_with_projection(dataset, &job.updates, true)?;
+        // SET is compiled against the logical Blob V2 layout. The row writer
+        // converts descriptors before evaluating expressions that read blobs.
+        if plan.scan_schema.fields.iter().any(field_contains_blob_v2) {
+            return Ok(Strategy::Rows(selection));
+        }
         Ok(Strategy::Columns {
+            plan,
             selection,
             count,
             execution_options,
@@ -236,11 +250,11 @@ fn file_size_cost_bounds(
 
 pub(super) async fn execute(
     job: &UpdateJob,
+    plan: UpdatePlan,
     selection: Option<RowAddrTreeMap>,
     count: u64,
     execution_options: LanceExecutionOptions,
 ) -> Result<UpdateData> {
-    let plan = UpdatePlan::try_new_with_projection(&job.dataset, &job.updates, true)?;
     let mut scanner = job.scan();
     scanner
         .with_row_address()
