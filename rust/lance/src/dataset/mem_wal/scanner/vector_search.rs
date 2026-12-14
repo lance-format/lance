@@ -476,7 +476,7 @@ impl LsmVectorSearchPlanner {
             )));
         }
 
-        let sources = self.collector.collect()?;
+        let sources = self.collector.collect_uncompacted().await?;
         validate_projection_names(projection, &self.base_schema, &[DISTANCE_COLUMN])?;
         // The block-list is the sole cross-generation dedup mechanism, so it
         // runs unconditionally; `overfetch_factor` only tunes the over-fetch
