@@ -342,6 +342,11 @@ impl UnitSplitter {
             conservative
         }
         .min(self.remaining_rows);
+        // A hard reservation is transferred to exactly one decoded batch.
+        let rows = match &scan.resources {
+            Some(resources) => rows.min(resources.batch_size as u64),
+            None => rows,
+        };
         let ranges = take_rows(&mut self.remaining, rows);
         self.remaining_rows -= rows;
         let estimates = if rows == self.rows {
