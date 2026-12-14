@@ -53,6 +53,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -1320,26 +1321,30 @@ public class ScalarIndexTest {
     }
   }
 
-  @Test
-  public void testBtreeMergeIndexMetadataSoftBreak(@TempDir Path tempDir) throws Exception {
-    String datasetPath = tempDir.resolve("btree_merge_metadata_soft_break").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        Exception ex =
-            Assertions.assertThrows(
-                Exception.class,
-                () ->
-                    dataset.mergeIndexMetadata(
-                        UUID.randomUUID().toString(), IndexType.BTREE, Optional.empty()));
-        assertTrue(
-            ex.getMessage() != null
-                && ex.getMessage().contains("no longer supports merge_index_metadata"),
-            "expected BTree merge_index_metadata soft-break error, got: " + ex.getMessage());
-      }
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @SuppressWarnings("deprecation")
+  public void testMergeIndexMetadataDeprecated(boolean withProgress, @TempDir Path tempDir)
+      throws Exception {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("ds").toString())
+                .createEmptyDataset()) {
+      String uuid = UUID.randomUUID().toString();
+      RecordingIndexBuildProgress progress = new RecordingIndexBuildProgress();
+      IllegalArgumentException error =
+          Assertions.assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                if (withProgress) {
+                  dataset.mergeIndexMetadata(uuid, IndexType.INVERTED, Optional.empty(), progress);
+                } else {
+                  dataset.mergeIndexMetadata(uuid, IndexType.INVERTED, Optional.empty());
+                }
+              });
+      assertTrue(error.getMessage().contains("withFragmentIds"));
+      assertTrue(error.getMessage().contains("commitExistingIndexSegments"));
+      assertTrue(progress.snapshot().isEmpty());
     }
   }
 
@@ -2018,8 +2023,10 @@ public class ScalarIndexTest {
     }
   }
 
-  @Test
-  public void testCreateAndCommitInvertedSegments(@TempDir Path tempDir) throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testCreateAndCommitInvertedSegments(boolean merge, @TempDir Path tempDir)
+      throws Exception {
     String datasetPath = tempDir.resolve("inverted_segments").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset testDataset =
@@ -2032,7 +2039,15 @@ public class ScalarIndexTest {
           segments.add(dataset.createIndex(createInvertedSegmentOptions(fragment.getId())));
         }
         assertNotEquals(segments.get(0).uuid(), segments.get(1).uuid());
-        assertEquals(2, dataset.commitExistingIndexSegments("fts_idx", "name", segments).size());
+        if (merge) {
+          Index merged = dataset.mergeExistingIndexSegments(segments);
+          assertEquals(
+              Arrays.asList(fragmentId(segments.get(0)), fragmentId(segments.get(1))),
+              merged.fragments().orElseThrow());
+          segments = Collections.singletonList(merged);
+        }
+        List<Index> committed = dataset.commitExistingIndexSegments("fts_idx", "name", segments);
+        assertEquals(merge ? 1 : 2, committed.size());
       }
     }
   }

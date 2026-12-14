@@ -74,7 +74,7 @@ use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
 use lance_index::{
     FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions,
-    progress::{IndexBuildProgress, NoopIndexBuildProgress},
+    progress::IndexBuildProgress,
     scalar::inverted::{DocumentGranularity, InvertedListFormatVersion},
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
     vector::{
@@ -3376,40 +3376,6 @@ impl Dataset {
         .infer_error()
     }
 
-    #[pyo3(signature = (index_uuid, index_type, batch_readhead=None, progress_callback=None))]
-    fn merge_index_metadata(
-        &self,
-        index_uuid: &str,
-        index_type: &str,
-        batch_readhead: Option<usize>,
-        progress_callback: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let parsed_uuid = Uuid::parse_str(index_uuid).map_err(|e| {
-            PyValueError::new_err(format!("Invalid UUID string for index_uuid: {e}"))
-        })?;
-        let mut progress_handler =
-            Self::make_index_progress_handler_from_callback(progress_callback)?;
-        let progress: Arc<dyn IndexBuildProgress> = progress_handler
-            .as_ref()
-            .map(|handler| handler.progress.clone() as Arc<dyn IndexBuildProgress>)
-            .unwrap_or_else(|| Arc::new(NoopIndexBuildProgress));
-
-        Self::run_index_future(
-            async {
-                self.ds
-                    .merge_index_metadata(
-                        &parsed_uuid,
-                        IndexType::try_from(index_type)?,
-                        batch_readhead,
-                        progress,
-                    )
-                    .await
-            },
-            progress_handler.as_mut(),
-        )?
-        .map_err(|err| PyValueError::new_err(err.to_string()))
-    }
-
     fn count_fragments(&self) -> usize {
         self.ds.count_fragments()
     }
@@ -5266,16 +5232,6 @@ impl Dataset {
         };
 
         Self::make_index_progress_handler(kwargs.py(), callback).map(Some)
-    }
-
-    fn make_index_progress_handler_from_callback(
-        callback: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Option<IndexProgressHandler>> {
-        let Some(callback) = callback else {
-            return Ok(None);
-        };
-
-        Self::make_index_progress_handler(callback.py(), callback.clone().unbind()).map(Some)
     }
 
     fn run_index_future<F>(

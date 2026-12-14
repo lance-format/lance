@@ -3798,19 +3798,9 @@ pub struct BTreeParameters {
     /// The number of rows to include in each zone
     pub zone_size: Option<u64>,
 
-    /// DEPRECATED: range-based distributed BTree building has been retired.
-    /// Setting this to `Some(..)` now emits a warning and is ignored at build time
-    /// (see `BTreeIndexPlugin::train_index`). Build one segment per worker and
-    /// commit them with `commit_existing_index_segments(...)`, optionally
-    /// consolidating with `merge_existing_index_segments(...)`. The field is
-    /// retained (rather than removed) so the plugin can detect stale `range_id`
-    /// inputs and warn loudly instead of serde silently dropping an unknown field.
-    ///
-    /// Historically, this was the ordinal ID of a globally sorted range
-    /// partition. Lance used it to write `part_*` BTree files that were later
-    /// merged by `merge_index_metadata`. That flow has been retired. A
-    /// pre-sorted training stream is still accepted, but this field no longer
-    /// affects file names, commit behavior, or query semantics.
+    /// Deprecated range partition ID. A supplied ID triggers a warning and is ignored.
+    /// Build one segment per worker, optionally merge segments with
+    /// `merge_existing_index_segments`, then commit with `commit_existing_index_segments`.
     pub range_id: Option<u32>,
 }
 

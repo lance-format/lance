@@ -4032,9 +4032,12 @@ impl Dataset {
         self.merge_impl(stream, left_on, right_on).await
     }
 
-    /// This operation is no longer supported. Build independent segments with
-    /// [`crate::index::CreateIndexBuilder::execute_uncommitted`] and publish them
-    /// with [`crate::index::DatasetIndexExt::commit_existing_index_segments`].
+    /// Build independent segments with [`crate::index::CreateIndexBuilder::execute_uncommitted`],
+    /// optionally merge them with [`crate::index::DatasetIndexExt::merge_existing_index_segments`],
+    /// then publish them with [`crate::index::DatasetIndexExt::commit_existing_index_segments`].
+    #[deprecated(
+        note = "Use execute_uncommitted, optionally merge_existing_index_segments, then commit_existing_index_segments"
+    )]
     pub async fn merge_index_metadata(
         &self,
         _index_uuid: &Uuid,
