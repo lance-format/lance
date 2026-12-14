@@ -357,6 +357,25 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
         taken.column(0),
         &arrow_select::take::take(expected.column(0), &points, None).unwrap()
     );
+
+    // Split a scattered take across both chunk and page boundaries, with
+    // multiple batch decodes in flight. Nulls must stay in selection order.
+    let indices = UInt32Array::from_iter_values((0..all.num_rows() as u32).step_by(10));
+    let tasks = reader
+        .read_tasks(
+            ReadBatchParams::Indices(indices.clone()),
+            128,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let batches = collect_read_tasks(tasks, 8).await;
+    assert_eq!(batches.len(), indices.len().div_ceil(128));
+    assert_eq!(
+        concat_batches(&all.schema(), &batches).unwrap(),
+        arrow_select::take::take_record_batch(&all, &indices).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -4145,13 +4164,12 @@ async fn test_byte_budget_feedback_across_variable_pages(
 }
 
 #[rstest]
-#[case::small_budget(1024 * 1024, false)]
-#[case::medium_budget(4 * 1024 * 1024, true)]
-#[case::large_budget(16 * 1024 * 1024, true)]
+#[case::probe_only(32 * 1024, 128)]
+#[case::fits_all(1024 * 1024, 4096)]
 #[tokio::test]
 async fn test_byte_sized_read_plans_sparse_utf8_ranges(
     #[case] target: u64,
-    #[case] grows_first_batch: bool,
+    #[case] first_batch_rows: usize,
 ) {
     let fs = FsFixture::default();
     let strings =
@@ -4203,21 +4221,9 @@ async fn test_byte_sized_read_plans_sparse_utf8_ranges(
         .unwrap();
     let first = &batches[0];
     let capacity = first.column(0).get_buffer_memory_size();
-    // Repeated chunk selections can now be sized before decoding, allowing
-    // the first batch to grow beyond the 128-row probe when its buffers fit.
-    if grows_first_batch {
-        assert!(
-            first.num_rows() > 128,
-            "first batch had {} rows and retained {capacity} B",
-            first.num_rows()
-        );
-    } else {
-        assert_eq!(
-            first.num_rows(),
-            128,
-            "first batch capacity was {capacity} B"
-        );
-    }
+    // Charging a whole chunk per range would keep even the 1 MiB
+    // budget at the 128-row probe instead of admitting all selected rows.
+    assert_eq!(first.num_rows(), first_batch_rows, "retained {capacity} B");
     assert!(capacity <= target as usize);
     let output = concat_batches(&batches[0].schema(), &batches).unwrap();
     let expected = StringArray::from_iter_values(

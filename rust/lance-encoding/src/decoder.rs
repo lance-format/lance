@@ -3571,8 +3571,10 @@ fn should_spawn_structural_batch_decode_tasks(
     batch_size: u32,
     batch_size_bytes: Option<u64>,
 ) -> bool {
+    // Inline decoding serializes the work even when the caller buffers several
+    // tasks. Keep point lookups inline but let multi-batch takes overlap like scans.
     structural_batch_decode_spawn_mode().unwrap_or(
-        is_range_request && (num_rows > u64::from(batch_size) || batch_size_bytes.is_some()),
+        num_rows > u64::from(batch_size) || (is_range_request && batch_size_bytes.is_some()),
     )
 }
 
@@ -7662,6 +7664,12 @@ mod tests {
         ));
         assert!(super::should_spawn_structural_batch_decode_tasks(
             true, 17, 16, None
+        ));
+        assert!(!super::should_spawn_structural_batch_decode_tasks(
+            false, 16, 16, None
+        ));
+        assert!(super::should_spawn_structural_batch_decode_tasks(
+            false, 17, 16, None
         ));
     }
 
