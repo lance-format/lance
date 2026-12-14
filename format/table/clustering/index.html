@@ -564,6 +564,11 @@ Allocate against the latest manifest on each commit attempt. Removing definition
 must not lower the value or make IDs reusable (see <a href="#restore">Restore</a> for
 restoring an older snapshot). Every definition's ID must be at most this value;
 <code>2^32 - 1</code> exhausts the ID space.</p>
+<p>A manifest with a non-zero <code>max_clustering_id</code> must set <code>max_allocated_field_id</code>
+and <code>FLAG_NON_REUSABLE_FIELD_IDS</code> in <code>writer_feature_flags</code>, even after all
+definitions have been removed. Allocating the first definition activates
+<a href="../schema/#field-id-assignment">non-reusable field IDs</a> in the same commit, so
+its columns cannot later name unrelated fields.</p>
 <p>Providers may store extra information in <code>Manifest.table_metadata</code>, using keys
 such as <code>&lt;provider&gt;.&lt;clustering_id&gt;.&lt;key&gt;</code>. Each provider defines its keys and values.</p>
 <h3 id="fragment-and-index-segment-information">Fragment and Index Segment Information<a class="headerlink" href="#fragment-and-index-segment-information" title="Permanent link">&para;</a></h3>
