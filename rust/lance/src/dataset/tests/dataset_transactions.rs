@@ -2722,29 +2722,14 @@ async fn test_append_conflicts_with_concurrent_schema_change(
     }
 }
 
-/// An action set appending values for a field that a cast replaces since it
-/// read cannot be adapted as it is to a drop: the cast field would read its
-/// rows as null. A cast that also renames the field is still a replacement.
-#[rstest::rstest]
-#[tokio::test]
-async fn test_action_append_conflicts_with_concurrent_cast(#[values(false, true)] rename: bool) {
-    let batch = record_batch!(("id", Int64, [1, 2]), ("x", Int64, [Some(5), None])).unwrap();
-    let mut dataset = Dataset::write(
-        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-        "memory://",
-        None,
-    )
-    .await
-    .unwrap();
-    let read = Arc::new(dataset.clone());
-
-    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+/// `batch` appended as an action set over `read`, staged but not committed.
+async fn stage_action_append(read: &Arc<Dataset>, batch: RecordBatch) -> Transaction {
     let Operation::Append { fragments } = InsertBuilder::new(read.clone())
         .with_params(&WriteParams {
             mode: WriteMode::Append,
             ..Default::default()
         })
-        .execute_uncommitted(vec![append_batch])
+        .execute_uncommitted(vec![batch])
         .await
         .unwrap()
         .operation
@@ -2777,12 +2762,89 @@ async fn test_action_append_conflicts_with_concurrent_cast(#[values(false, true)
             ));
         }
     }
-    let append = Transaction::new_from_version(
+    Transaction::new_from_version(
         read.manifest.version,
         Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
             "append", actions,
         )])),
+    )
+}
+
+/// On a table whose field ids are reusable, a column added after a drop may
+/// take the dropped field's id. An action append that read before both is
+/// adapted to the drop: its values for the dropped field never show up in
+/// the column that took its id.
+#[tokio::test]
+async fn test_action_append_over_a_drop_then_an_add_reusing_the_id() {
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    // A data file of its own, so the drop removes it and nothing references
+    // the id any more.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("x".into(), "id * 10".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let read = Arc::new(dataset.clone());
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let append = stage_action_append(&read, append_batch).await;
+
+    let x_id = dataset.schema().field("x").unwrap().id;
+    dataset.drop_columns(&["x"]).await.unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("y".into(), "CAST(NULL AS BIGINT)".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.schema().field("y").unwrap().id, x_id);
+
+    let committed = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(append)
+        .await
+        .unwrap();
+    let reopened = read
+        .checkout_version(committed.version().version)
+        .await
+        .unwrap();
+    let rows = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_ref(), &Int64Array::from(vec![1, 2, 3]));
+    assert_eq!(
+        rows["y"].as_ref(),
+        &Int64Array::from(vec![None, None, None])
     );
+}
+
+/// An action set appending values for a field that a cast replaces since it
+/// read cannot be adapted as it is to a drop: the cast field would read its
+/// rows as null. A cast that also renames the field is still a replacement.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_action_append_conflicts_with_concurrent_cast(#[values(false, true)] rename: bool) {
+    let batch = record_batch!(("id", Int64, [1, 2]), ("x", Int64, [Some(5), None])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let read = Arc::new(dataset.clone());
+
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let append = stage_action_append(&read, append_batch).await;
 
     let mut cast = ColumnAlteration::new("x".into()).cast_to(DataType::Int32);
     if rename {
