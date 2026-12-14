@@ -177,7 +177,7 @@ struct BloomNullBitmapCacheKey {
 #[derive(Debug, Clone)]
 struct CachedBloomNullBitmap {
     guard: StoreGuard,
-    rows: RowAddrTreeMap,
+    rows: Arc<RowAddrTreeMap>,
 }
 
 impl DeepSizeOf for CachedBloomNullBitmap {
@@ -570,7 +570,7 @@ impl LazyBloomFilterData {
             if let Some(m) = metrics {
                 m.record_index_cache_hit();
             }
-            return Ok(Some(Arc::new(hit.rows.clone())));
+            return Ok(Some(Arc::clone(&hit.rows)));
         }
 
         let store = self.store.clone();
@@ -578,7 +578,7 @@ impl LazyBloomFilterData {
         let loader = || async move {
             let file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
             let bytes = file.read_global_buffer(buffer_index).await?;
-            let rows = RowAddrTreeMap::deserialize_from(bytes.as_ref())?;
+            let rows = Arc::new(RowAddrTreeMap::deserialize_from(bytes.as_ref())?);
             Ok(CachedBloomNullBitmap { guard, rows })
         };
 
@@ -611,13 +611,13 @@ impl LazyBloomFilterData {
                 m.record_part_load();
             }
         }
-        Ok(Some(Arc::new(entry.rows.clone())))
+        Ok(Some(Arc::clone(&entry.rows)))
     }
 
     async fn load_null_bitmap_uncached(&self, buffer_index: u32) -> Result<CachedBloomNullBitmap> {
         let file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
         let bytes = file.read_global_buffer(buffer_index).await?;
-        let rows = RowAddrTreeMap::deserialize_from(bytes.as_ref())?;
+        let rows = Arc::new(RowAddrTreeMap::deserialize_from(bytes.as_ref())?);
         Ok(CachedBloomNullBitmap {
             guard: self.store_guard.clone(),
             rows,
@@ -2041,6 +2041,8 @@ mod in_early_exit_tests {
         fn record_parts_loaded(&self, _num_parts: usize) {}
 
         fn record_index_load(&self) {}
+
+        fn record_index_loads(&self, _num_indexes: usize) {}
     }
 
     /// Regression for high-hit skewed IN predicates (`1,024` zones / `16` fragments × `64` zones,

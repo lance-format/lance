@@ -331,6 +331,36 @@ impl BloomFilterIndex {
         }
     }
 
+    async fn zone_retained(
+        &self,
+        filter: &OldIndexDataFilter,
+        bound: &ZoneBound,
+        translates: bool,
+    ) -> Result<bool> {
+        if zone_kept_by(filter, bound) {
+            return Ok(true);
+        }
+        if !translates {
+            return Ok(false);
+        }
+        let start = (bound.fragment_id << 32).saturating_add(bound.start);
+        let mut rows = start..start.saturating_add(bound.length as u64);
+        // The rows of a zone move together, so its first row mostly decides.
+        if let Some(first) = rows.next() {
+            return Ok(self
+                .translated_rows_kept(filter, &[first])
+                .await?
+                .true_count()
+                > 0
+                || self
+                    .translated_rows_kept(filter, &rows.collect::<Vec<_>>())
+                    .await?
+                    .true_count()
+                    > 0);
+        }
+        Ok(false)
+    }
+
     /// The zones and null rows `filter` keeps, as the file stores them. The
     /// filter names the fragments this segment answers for now. An entry of
     /// any other fragment may hold rows a deferred compaction moved into one
@@ -343,56 +373,55 @@ impl BloomFilterIndex {
     ) -> Result<(Vec<BloomFilterStatistics>, Option<RowAddrTreeMap>)> {
         let data = self.materialize_for_maintenance().await?;
         let translates = self.frag_reuse_index.is_some() || self.batch_remapper.is_some();
-        let mut zones = Vec::with_capacity(data.zones().len());
-        for zone in data.zones() {
-            let mut kept = zone_kept_by(filter, &zone.bound);
-            if !kept && translates {
-                let start = (zone.bound.fragment_id << 32).saturating_add(zone.bound.start);
-                let mut rows = start..start.saturating_add(zone.bound.length as u64);
-                // The rows of a zone move together, so its first row mostly decides.
-                if let Some(first) = rows.next() {
-                    kept = self
-                        .translated_rows_kept(filter, &[first])
-                        .await?
-                        .true_count()
-                        > 0
-                        || self
-                            .translated_rows_kept(filter, &rows.collect::<Vec<_>>())
-                            .await?
-                            .true_count()
-                            > 0;
+        let (zones, owned_null_rows) = match data {
+            MaintenanceData::Owned { zones, null_rows } => {
+                // Move kept zones by value instead of cloning every `Sbbf` into a
+                // second `Vec` while the cached slab may also be resident.
+                let mut kept_zones = Vec::with_capacity(zones.len());
+                for zone in zones {
+                    if self.zone_retained(filter, &zone.bound, translates).await? {
+                        kept_zones.push(zone);
+                    }
                 }
+                (kept_zones, null_rows)
             }
-            if kept {
-                zones.push(zone.clone());
+            MaintenanceData::Borrowed { zones, null_rows } => {
+                let mut kept_zones = Vec::with_capacity(zones.len());
+                for zone in zones {
+                    if self.zone_retained(filter, &zone.bound, translates).await? {
+                        kept_zones.push(zone.clone());
+                    }
+                }
+                (kept_zones, null_rows.cloned())
             }
-        }
+        };
 
-        let Some(null_rows) = data.null_rows() else {
+        let Some(null_rows) = owned_null_rows else {
             return Ok((zones, None));
         };
+        if !translates {
+            let mut kept_null_rows = null_rows;
+            filter.retain_old_rows(&mut kept_null_rows);
+            return Ok((zones, Some(kept_null_rows)));
+        }
         let mut kept_null_rows = null_rows.clone();
         filter.retain_old_rows(&mut kept_null_rows);
-        if translates {
-            let others = null_rows.clone() - &kept_null_rows;
-            let mut other_rows = others
-                .row_addrs()
-                .ok_or_else(|| {
-                    Error::internal("BloomFilterIndex: null rows select a whole fragment")
-                })?
-                .map(u64::from);
-            loop {
-                let rows = other_rows.by_ref().take(64 * 1024).collect::<Vec<_>>();
-                if rows.is_empty() {
-                    break;
-                }
-                let keep = self.translated_rows_kept(filter, &rows).await?;
-                kept_null_rows.extend(
-                    rows.into_iter()
-                        .zip(&keep)
-                        .filter_map(|(row, is_kept)| (is_kept == Some(true)).then_some(row)),
-                );
+        let others = null_rows - &kept_null_rows;
+        let mut other_rows = others
+            .row_addrs()
+            .ok_or_else(|| Error::internal("BloomFilterIndex: null rows select a whole fragment"))?
+            .map(u64::from);
+        loop {
+            let rows = other_rows.by_ref().take(64 * 1024).collect::<Vec<_>>();
+            if rows.is_empty() {
+                break;
             }
+            let keep = self.translated_rows_kept(filter, &rows).await?;
+            kept_null_rows.extend(
+                rows.into_iter()
+                    .zip(&keep)
+                    .filter_map(|(row, is_kept)| (is_kept == Some(true)).then_some(row)),
+            );
         }
         Ok((zones, Some(kept_null_rows)))
     }
