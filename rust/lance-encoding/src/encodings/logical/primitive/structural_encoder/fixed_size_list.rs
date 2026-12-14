@@ -465,7 +465,6 @@ impl FixedSizeListPage<'_> {
             &data_type,
             has_half_float_leaf(self.field),
             &params,
-            self.layouts.flat_is_chunked(),
             context,
             skip_default_split,
         )?;
@@ -742,7 +741,6 @@ impl FixedSizeListPage<'_> {
             &self.field.data_type(),
             has_half_float_leaf(self.field),
             params,
-            self.layouts.flat_is_chunked(),
             context,
             skip_default_split,
         )? {

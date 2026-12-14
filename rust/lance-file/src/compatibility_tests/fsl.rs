@@ -1288,6 +1288,7 @@ fn planar_values(page: &PageInfo) -> (&pb23::PlanarLayout, &pb23::value_plane::C
 #[case::bytes_lz4("lz4", 8)]
 #[case::bytes_zstd("zstd", 8)]
 #[case::wide_integer_lz4("lz4", 32)]
+#[case::wide_u64_zstd("zstd", 64)]
 #[tokio::test]
 async fn planar_list_general_compresses_across_rows(#[case] scheme: &str, #[case] bits: u64) {
     // Each row repeats a random pattern from earlier rows. The changing first
@@ -1307,6 +1308,14 @@ async fn planar_list_general_compresses_across_rows(#[case] scheme: &str, #[case
     let items: ArrayRef = if bits == 8 {
         Arc::new(PrimitiveArray::<UInt8Type>::new(
             words.map(|word| word as u8).collect::<Vec<_>>().into(),
+            Some(validity),
+        ))
+    } else if bits == 64 {
+        Arc::new(UInt64Array::new(
+            words
+                .map(|word| u64::from(word) << 32 | u64::from(word))
+                .collect::<Vec<_>>()
+                .into(),
             Some(validity),
         ))
     } else {
@@ -1347,6 +1356,54 @@ async fn planar_list_general_compresses_across_rows(#[case] scheme: &str, #[case
             .as_ref()
     );
     assert_reader_selections(&reader, &batch, 61..69, &[0, 63, 64, 258]).await;
+}
+
+#[rstest]
+#[case::incompressible(false)]
+#[case::savings_lost_to_alignment(true)]
+#[tokio::test]
+async fn planar_list_general_falls_back_to_flat(#[case] shrinks_payload: bool) {
+    let bytes = if shrinks_payload {
+        // LZ4 saves a few bytes, but both payloads still occupy 16 bytes on disk.
+        let mut bytes = vec![0_u8; 16];
+        bytes[15] = 1;
+        bytes
+    } else {
+        let mut rng = StdRng::seed_from_u64(42);
+        (0..4096).map(|_| rng.random::<u8>()).collect()
+    };
+    let mut compressed = Vec::new();
+    GeneralBufferCompressor::get_compressor(CompressionConfig::new(CompressionScheme::Lz4, None))
+        .unwrap()
+        .compress(&bytes, &mut compressed)
+        .unwrap();
+    assert_eq!(compressed.len() < bytes.len(), shrinks_payload);
+    assert!(compressed.len().next_multiple_of(8) >= bytes.len());
+
+    let dimensions = [8];
+    let items = Arc::new(PrimitiveArray::<UInt8Type>::from(bytes));
+    let batch = integer_fsl_batch(
+        integer_fsl_array(&dimensions, items, &[]),
+        HashMap::from([
+            (COMPRESSION_META_KEY.into(), "lz4".into()),
+            (BSS_META_KEY.into(), "on".into()),
+        ]),
+    );
+    let file = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &file).await.unwrap();
+    let pages = &reader.metadata().column_infos[0].page_infos;
+    assert_eq!(pages.len(), 1);
+    let (_, values) = planar_values(&pages[0]);
+    let pb23::value_plane::Codec::Chunked(chunked) = values else {
+        panic!("expected raw mini-blocks, got {values:?}");
+    };
+    let leaf = fsl_leaf(chunked.compression.as_ref().unwrap(), &dimensions);
+    assert!(
+        matches!(leaf, Compression::Flat(flat) if flat.bits_per_value == 8),
+        "{leaf:?}"
+    );
+    assert_reader_selections(&reader, &batch, 1..2, &[0, 1]).await;
 }
 
 #[rstest]

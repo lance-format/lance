@@ -36,8 +36,8 @@ use crate::{
     buffer::LanceBuffer,
     compression_config::{AlpMode, BssMode, CompressionFieldParams},
     constants::{
-        ALP_META_KEY, AXIS_DELTA_META_KEY, BSS_META_KEY, COMPRESSION_LEVEL_META_KEY,
-        COMPRESSION_META_KEY, PCODEC_COMPRESSION, RLE_THRESHOLD_META_KEY,
+        ALP_META_KEY, BSS_META_KEY, COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY,
+        PCODEC_COMPRESSION, RLE_THRESHOLD_META_KEY,
     },
     data::{
         DataBlock, DataBlockBuilder, FixedSizeListBlock, FixedWidthDataBlock, VariableWidthBlock,
@@ -67,7 +67,6 @@ use crate::{
             constant::{ConstantBlockDecompressor, ConstantDecompressor},
             delta::DeltaDecompressor,
             dictionary::BlockDictionaryDecompressor,
-            fixed_size_list::miniblock::explicit_list_compression,
             fsst::{
                 FsstMiniBlockDecompressor, FsstMiniBlockEncoder, FsstPerValueDecompressor,
                 FsstPerValueEncoder, fsst_beats_per_value_compression,
@@ -1397,43 +1396,7 @@ pub fn try_planar_fixed_size_list_miniblock(
     data: &DataBlock,
 ) -> Option<Box<dyn MiniBlockCompressor>> {
     matches!(data, DataBlock::FixedSizeList(fsl) if fixed_size_list_can_use_value_encoder(fsl))
-        .then(|| Box::new(PlanarFixedSizeListEncoder::default()) as _)
-}
-
-/// Encode Lance 2.3 Planar list mini-blocks with explicit LZ4 or Zstd and
-/// `bss = on`. A single byte stream stays flat. Unsupported or unprofitable
-/// splits retain the raw layout of [`try_planar_fixed_size_list_miniblock`].
-///
-/// ```
-/// # use lance_encoding::compression::try_planar_list_miniblock_with_params;
-/// # use lance_encoding::compression_config::{BssMode, CompressionFieldParams};
-/// # use lance_encoding::data::DataBlock;
-/// # use lance_core::datatypes::Field;
-/// # fn select(field: &Field, block: &DataBlock) {
-/// let params = CompressionFieldParams {
-///     compression: Some("lz4".into()),
-///     bss: Some(BssMode::On),
-///     ..Default::default()
-/// };
-/// let compressor = try_planar_list_miniblock_with_params(field, block, &params);
-/// # }
-/// ```
-pub fn try_planar_list_miniblock_with_params(
-    field: &Field,
-    data: &DataBlock,
-    params: &CompressionFieldParams,
-) -> Option<Box<dyn MiniBlockCompressor>> {
-    let DataBlock::FixedSizeList(list) = data else {
-        return None;
-    };
-    let general = match list.leaf() {
-        DataBlock::FixedWidth(leaf) if !field.metadata.contains_key(AXIS_DELTA_META_KEY) => {
-            explicit_list_compression(leaf, has_half_float_leaf(field), params)
-        }
-        DataBlock::FixedWidth(_) | DataBlock::AllNull(_) => None,
-        _ => return None,
-    };
-    Some(Box::new(PlanarFixedSizeListEncoder { general }))
+        .then(|| Box::new(PlanarFixedSizeListEncoder) as _)
 }
 
 /// Store fixed-width and fixed-size-list values directly in full-zip pages.

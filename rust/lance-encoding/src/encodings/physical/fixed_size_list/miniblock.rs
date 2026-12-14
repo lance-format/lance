@@ -9,7 +9,6 @@ use lance_core::{Error, Result};
 use super::{FixedSizeListValues, validate_fixed_buffer};
 use crate::compression::{rle_is_applicable, rle_payload_lower_bound};
 use crate::compression_config::{AlpMode, BssMode, CompressionFieldParams};
-use crate::data::FixedWidthDataBlock;
 use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_BYTES, MAX_MINIBLOCK_VALUES, MiniBlockCompressed, MiniBlockCompressionContext,
 };
@@ -40,26 +39,6 @@ pub enum ListLeafCodec {
     Shifted(ShiftedBitpacking),
 }
 
-/// Explicit list compression is shared by layout selection and direct mini-block writes.
-pub(crate) fn explicit_list_compression(
-    leaf: &FixedWidthDataBlock,
-    is_half_float: bool,
-    params: &CompressionFieldParams,
-) -> Option<CompressionConfig> {
-    if params.bss != Some(BssMode::On) || params.axis_delta.is_some() {
-        return None;
-    }
-    let scheme = match params.compression.as_deref()? {
-        "lz4" => CompressionScheme::Lz4,
-        "zstd" => CompressionScheme::Zstd,
-        _ => return None,
-    };
-    (leaf.bits_per_value == 8
-        || should_use_bss(leaf, BssMode::On)
-        || (is_half_float && should_use_half_float_bss(leaf, BssMode::On)))
-    .then(|| CompressionConfig::new(scheme, params.compression_level))
-}
-
 /// Largest row that may use the default float split. Rows wider than 4 KiB use
 /// two-row chunks, so at this cap a random read decodes up to 64 KiB for one row.
 const DEFAULT_SPLIT_MAX_ROW_BYTES: u64 = 32 * 1024;
@@ -88,7 +67,6 @@ impl FixedSizeListValues<'_> {
         data_type: &DataType,
         is_half_float: bool,
         params: &CompressionFieldParams,
-        flat_is_chunked: bool,
         context: MiniBlockCompressionContext,
         skip_default_split: bool,
     ) -> Result<impl Iterator<Item = ListLeafCodec> + use<>> {
@@ -96,20 +74,17 @@ impl FixedSizeListValues<'_> {
         while let DataType::FixedSizeList(child, _) = leaf_type {
             leaf_type = child.data_type();
         }
-        let candidates = if params.bss == Some(BssMode::On) && params.compression.is_some() {
-            let config = explicit_list_compression(&self.leaf, is_half_float, params);
-            [config.map(ListLeafCodec::General), None, None]
-        } else if let Some(scheme) = &params.compression {
-            // Wide integer tensors may already use per-row General or AxisDelta.
-            // Leave that decision with the per-value encoder.
+        let candidates = if let Some(scheme) = &params.compression {
             let mode = params.bss.unwrap_or(BssMode::Auto);
-            let bss = (flat_is_chunked || !leaf_type.is_integer())
-                && ((bss_mode_applies_to(mode, leaf_type) && should_use_bss(&self.leaf, mode))
-                    || (is_half_float && should_use_half_float_bss(&self.leaf, mode)));
+            // An explicit split also opts wide integer lists into cross-row
+            // compression. A byte leaf already consists of a single stream.
+            let eligible = (mode == BssMode::On && self.leaf.bits_per_value == 8)
+                || (bss_mode_applies_to(mode, leaf_type) && should_use_bss(&self.leaf, mode))
+                || (is_half_float && should_use_half_float_bss(&self.leaf, mode));
             let config = scheme
                 .parse()
                 .ok()
-                .filter(|_| bss)
+                .filter(|_| eligible)
                 .map(|scheme| CompressionConfig::new(scheme, params.compression_level));
             [config.map(ListLeafCodec::General), None, None]
         } else {

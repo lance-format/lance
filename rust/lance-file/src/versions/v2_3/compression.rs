@@ -16,7 +16,7 @@ use lance_encoding::{
         try_child_rle_miniblock, try_fixed_packed_struct_miniblock, try_fixed_size_list_block,
         try_fixed_u8_rle_miniblock, try_fsst_over_per_value_compression, try_general_block,
         try_half_float_byte_stream_split_miniblock, try_pcodec_miniblock,
-        try_planar_list_miniblock_with_params, try_raw_block, try_raw_fixed_width_miniblock,
+        try_planar_fixed_size_list_miniblock, try_raw_block, try_raw_fixed_width_miniblock,
         try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
         try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
         try_wide_bitpacking_block, try_wide_bitpacking_miniblock_with_target,
@@ -138,9 +138,6 @@ impl CompressionStrategy for Strategy {
         if let Some(compressor) = try_pcodec_miniblock(field, data, &params)? {
             return Ok(compressor);
         }
-        if let Some(compressor) = try_planar_list_miniblock_with_params(field, data, &params) {
-            return Ok(compressor);
-        }
         let compressor =
             if let Some(compressor) = try_uncompressed_fixed_width_miniblock(data, &params) {
                 compressor
@@ -174,6 +171,8 @@ impl CompressionStrategy for Strategy {
             {
                 compressor
             } else if let Some(compressor) = try_fixed_packed_struct_miniblock(data)? {
+                compressor
+            } else if let Some(compressor) = try_planar_fixed_size_list_miniblock(data) {
                 compressor
             } else {
                 return Err(Error::not_supported_source(
@@ -269,54 +268,6 @@ mod tests {
         CompressiveEncoding, compressive_encoding::Compression,
     };
     use lance_encoding::statistics::ComputeStat;
-
-    #[rstest::rstest]
-    #[case::compressible("on", 1024, true)]
-    #[case::no_savings("on", 2, false)]
-    #[case::disabled("off", 1024, false)]
-    fn planar_list_miniblock_respects_explicit_split(
-        #[case] mode: &str,
-        #[case] rows: usize,
-        #[case] compressed: bool,
-    ) {
-        use arrow_array::{FixedSizeListArray, UInt32Array};
-        let child = Arc::new(ArrowField::new("item", DataType::UInt32, false));
-        let field = field_with(
-            "values",
-            DataType::FixedSizeList(child.clone(), 2),
-            &[
-                ("lance-encoding:compression", "zstd"),
-                (lance_encoding::constants::BSS_META_KEY, mode),
-            ],
-        );
-        let words = (0..2 * rows as u32).collect::<Vec<_>>();
-        let items = Arc::new(UInt32Array::from(words.clone()));
-        let data = DataBlock::from_array(FixedSizeListArray::new(child, 2, items, None));
-        let compressor = Strategy::new(CompressionParams::default())
-            .create_miniblock_compressor(&field, &data)
-            .unwrap();
-        let (page, encoding) = compress_miniblock(compressor.as_ref(), data);
-        let Compression::FixedSizeList(list) = top_level_codec(&encoding) else {
-            panic!("expected list, got {encoding:?}");
-        };
-        let leaf = list.values.as_deref().unwrap();
-        assert_eq!(page.num_values, rows as u64);
-        if compressed {
-            assert!(matches!(top_level_codec(leaf), Compression::General(_)));
-            assert!(
-                matches!(inner_codec(leaf), Compression::ByteStreamSplit(split) if split.bits_per_value == 32)
-            );
-            assert!(compressed_bytes(&page) < words.len() * 4);
-        } else {
-            assert!(
-                matches!(top_level_codec(leaf), Compression::Flat(flat) if flat.bits_per_value == 32)
-            );
-            assert_eq!(
-                page.data[0].as_ref(),
-                LanceBuffer::reinterpret_vec(words).as_ref()
-            );
-        }
-    }
 
     /// A 128-bit block of low-magnitude values, the shape a `Decimal128` column produces.
     fn decimal128_block() -> DataBlock {
