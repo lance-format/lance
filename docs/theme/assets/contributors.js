@@ -977,11 +977,11 @@
 
     stats(card);
     var url = cardUrl(card);
-    var text = card.name + " · No. " + pad(card.no) + ", " + card.title + " · Lance contributor card";
-    $("[data-lc-share]").href = "https://x.com/intent/post?text=" + encodeURIComponent(text) + "&url=" + encodeURIComponent(url);
+    // the link sits inside the text, so X gets no separate url= to append
+    $("[data-lc-share]").href = "https://x.com/intent/post?text=" + encodeURIComponent(shareText(card, url, true));
     $("[data-lc-save-card]").hidden = !card.collectible;
-
-    $("[data-lc-linkedin]").href = "https://www.linkedin.com/sharing/share-offsite/?url=" + encodeURIComponent(url);
+    // LinkedIn's share-offsite link takes only a URL; the feed composer takes the text too
+    $("[data-lc-linkedin]").href = "https://www.linkedin.com/feed/?shareActive=true&text=" + encodeURIComponent(shareText(card, url, false));
     // their GitHub profile; without a known account, a jump to their changes below
     var link = $("[data-lc-changes-link]");
     link.hidden = !card.login && !card.commits;
@@ -1081,6 +1081,15 @@
     axis.appendChild(mid);
     axis.appendChild(el("span", null, rs[rs.length - 1].tag + " · " + rs[rs.length - 1].date.slice(0, 7)));
   }
+  // Written for the person sharing their own card; they can edit it before posting.
+  // Only X turns a typed @handle into a mention, so LinkedIn gets the hashtag alone.
+  function shareText(card, url, mention) {
+    var no = "contributor No. " + pad(card.no);
+    var who = card.tier === "pmc" ? ["I'm on the Lance PMC, and " + no, "#LancePMC"]
+      : card.tier === "maintainer" ? ["I'm a Lance Maintainer, and " + no, "#LanceMaintainer"]
+      : ["I'm Lance " + no, "#LanceContributor"];
+    return who[0] + ". Check out my card! " + url + "\n\n" + (mention ? "@lancedb " : "") + who[1];
+  }
   function collectibleUrl(card) {
     return (window.LC_ASSETS && window.LC_ASSETS[card.collectible]) ||
       new URL(card.collectible, new URL(window.LC_DATA, location.href)).href;
@@ -1148,27 +1157,39 @@
       a.download = "lance-pmc-" + current.id + "-card.png";
       a.click();
     });
+    // the front at 2400 x 1500 whatever the screen, as a PNG
+    function cardPng(card) {
+      var c = document.createElement("canvas");
+      var dpr = window.devicePixelRatio;
+      Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+      return render(c, card, "front", 1200).then(function () {
+        Object.defineProperty(window, "devicePixelRatio", { value: dpr, configurable: true });
+        return new Promise(function (resolve, reject) {
+          c.toBlob(function (blob) { blob ? resolve(blob) : reject(new Error("no image")); }, "image/png");
+        });
+      });
+    }
     $("[data-lc-save]").addEventListener("click", function () {
       if (!current) return;
       var card = current;
-      var c = document.createElement("canvas");
-      // export at 2400 x 1500 whatever the screen
-      var dpr = window.devicePixelRatio;
-      Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
-      render(c, card, "front", 1200).then(function () {
-        Object.defineProperty(window, "devicePixelRatio", { value: dpr, configurable: true });
-        try {
-          c.toBlob(function (blob) {
-            var a = document.createElement("a");
-            a.href = URL.createObjectURL(blob);
-            a.download = "lance-contributor-" + pad(card.no) + "-" + card.id + ".png";
-            a.click();
-            setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
-          }, "image/png");
-        } catch (err) {
-          toast("Couldn't save the image in this browser");
-        }
-      });
+      cardPng(card).then(function (blob) {
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "lance-contributor-" + pad(card.no) + "-" + card.id + ".png";
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+      }).catch(function () { toast("Couldn't save the image in this browser"); });
+    });
+    $("[data-lc-copy]").addEventListener("click", function () {
+      if (!current) return;
+      try {
+        // Safari wants the ClipboardItem made during the click, holding a promise
+        navigator.clipboard.write([new ClipboardItem({ "image/png": cardPng(current) })])
+          .then(function () { toast("Image copied"); },
+                function () { toast("Couldn't copy the image in this browser"); });
+      } catch (err) {
+        toast("Couldn't copy the image in this browser");
+      }
     });
     $("[data-lc-next]").addEventListener("click", function () { showCollectible(true); });
     $("[data-lc-prev]").addEventListener("click", function () { showCollectible(false); });
