@@ -399,6 +399,9 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
         .await
         .unwrap();
 
+    // Scoped options resolve for reads without creating an explicit binding.
+    assert!(dataset.base_storage_options().is_empty());
+
     // The registered base resolves the scoped entry on top of shared defaults.
     let base_path = dataset.manifest.base_paths.get(&1).unwrap().clone();
     let params = dataset.store_params_for_base(Some(&base_path));
@@ -3666,6 +3669,59 @@ impl StorageOptionsProvider for RotatingStorageOptionsProvider {
     fn provider_id(&self) -> String {
         "shallow-clone-rotating-credentials".to_string()
     }
+}
+
+#[tokio::test]
+async fn test_base_storage_options_follow_handle_bindings() {
+    let test_dir = TempStdDir::default();
+    create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
+    let base = "memory:///source";
+    let options = HashMap::from([("region".to_string(), "us-west-2".to_string())]);
+    let dataset = DatasetBuilder::from_uri(test_dir.to_str().unwrap())
+        .with_base_store_params(
+            base,
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options.clone()),
+                )),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(RotatingStorageOptionsProvider {
+        fetches: fetches.clone(),
+    });
+    let dynamic = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(provider))),
+        ..Default::default()
+    };
+    let configured = dataset
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([
+                (base.to_string(), ObjectStoreParams::default()),
+                ("memory:///dynamic".to_string(), dynamic),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dataset.base_storage_options(),
+        HashMap::from([(base.to_string(), options)])
+    );
+    assert_eq!(
+        configured.base_storage_options(),
+        HashMap::from([
+            (base.to_string(), HashMap::new()),
+            ("memory:///dynamic".to_string(), HashMap::new()),
+        ])
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
 }
 
 /// Serves a shared in-memory backend through stores that reject I/O once the

@@ -2323,6 +2323,33 @@ impl Dataset {
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
     }
 
+    /// Returns the initial storage options for each explicit base URI binding on this handle.
+    ///
+    /// Bindings without initial options retain an empty map. This snapshot does not
+    /// query providers or infer bindings from manifest paths or primary store options.
+    ///
+    /// ```
+    /// # use lance::Dataset;
+    /// # fn example(dataset: &Dataset) {
+    /// let bindings = dataset.base_storage_options();
+    /// let options = bindings.get("s3://example/data");
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn base_storage_options(&self) -> HashMap<String, HashMap<String, String>> {
+        self.table_state
+            .base_store_params
+            .iter()
+            .flat_map(|bindings| bindings.iter())
+            .map(|(uri, params)| {
+                (
+                    uri.clone(),
+                    params.storage_options().cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn store_params_for_base(
         &self,
         base_path: Option<&lance_table::format::BasePath>,
