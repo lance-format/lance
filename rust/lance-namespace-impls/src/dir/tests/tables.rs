@@ -894,6 +894,29 @@ async fn test_get_table_stats() {
 }
 
 #[tokio::test]
+async fn test_get_table_stats_excludes_deleted_rows() {
+    use lance_namespace::models::{DeleteFromTableRequest, GetTableStatsRequest};
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_scalar_table(&namespace, "items").await;
+    namespace
+        .delete_from_table(DeleteFromTableRequest {
+            id: Some(vec!["items".to_string()]),
+            predicate: "id = 1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut req = GetTableStatsRequest::new();
+    req.id = Some(vec!["items".to_string()]);
+    let response = namespace.get_table_stats(req).await.unwrap();
+    assert_eq!(response.num_rows, 2);
+    assert_eq!(response.fragment_stats.num_fragments, 1);
+    assert_eq!(response.fragment_stats.lengths.max, 2);
+}
+
+#[tokio::test]
 async fn test_explain_table_query_plan() {
     use lance_namespace::models::QueryTableRequestVector;
     use lance_namespace::models::{ExplainTableQueryPlanRequest, QueryTableRequest};

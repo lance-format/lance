@@ -1733,11 +1733,11 @@ impl LanceNamespace for DirectoryNamespace {
             .map(|f| f.bytes_on_disk as i64)
             .sum();
 
-        // Collect per-fragment row counts
+        // Collect per-fragment row counts, excluding deleted rows
         let fragment_row_futures: Vec<_> = dataset
             .get_fragments()
             .into_iter()
-            .map(|f| async move { f.physical_rows().await })
+            .map(|f| async move { f.count_rows(None).await })
             .collect();
         let fragment_row_results = futures::future::join_all(fragment_row_futures).await;
         let mut fragment_row_counts: Vec<i64> = fragment_row_results
