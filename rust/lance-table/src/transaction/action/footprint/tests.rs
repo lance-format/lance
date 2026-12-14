@@ -1003,38 +1003,78 @@ fn test_an_append_over_a_merge_adding_a_nullable_field(
     assert_eq!(outcome(&append(), &merge), expected);
 }
 
-/// A field dropped earlier in the window is gone from what a later merge read,
-/// so the merge adding a column does not replace it.
-#[test]
-fn test_an_append_over_a_drop_then_a_merge_adding_a_column() {
-    let read = table();
-    let drop = Transaction::new(read.version, drop_c(), None);
-    let dropped = drop
-        .build_manifest(Some(&read), vec![], "tx.txn", &default_build_config())
-        .unwrap()
-        .0;
-    let mut schema = dropped.schema.clone();
-    let mut added = added_field("d", true);
-    added.id = read.schema.max_field_id().unwrap() + 1;
-    schema.fields.push(added);
-    let merge = Transaction::new(
-        dropped.version,
-        Operation::Merge {
-            fragments: dropped.fragments.as_ref().clone(),
-            schema,
-            preserves_nullability: true,
-        },
-        None,
-    );
-    let latest = merge
-        .build_manifest(Some(&dropped), vec![], "tx.txn", &default_build_config())
-        .unwrap()
-        .0;
-    let committed = vec![Footprint::of(&drop, &read), Footprint::of(&merge, &read)];
-    let pending = Footprint::of(&Transaction::new(read.version, append(), None), &read);
+/// The verdict on `ours`, read at `read`, once each of `theirs` has
+/// committed over the one before it. Each is planned against the manifest it
+/// lands on, as a writer that read it would.
+fn verdict_over(
+    read: &Manifest,
+    ours: &Operation,
+    theirs: &[fn(&Manifest) -> Operation],
+) -> Verdict {
+    let mut latest = read.clone();
+    let mut committed = vec![];
+    for plan in theirs {
+        let transaction = Transaction::new(latest.version, plan(&latest), None);
+        latest = transaction
+            .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
+            .unwrap_or_else(|error| panic!("{transaction:?} does not apply: {error}"))
+            .0;
+        committed.push(Footprint::of(&transaction, read));
+    }
+    let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), read);
+    pending.check(&Window::new(read, &latest, committed))
+}
 
-    let verdict = pending.check(&Window::new(&read, &latest, committed));
-    assert!(matches!(verdict, Verdict::Compatible), "{verdict:?}");
+/// A legacy merge adding a nullable column `d` with the next free id, as
+/// `add_columns` does.
+fn legacy_add_d(at: &Manifest) -> Operation {
+    let mut schema = at.schema.clone();
+    let mut added = added_field("d", true);
+    added.id = at.max_field_id() + 1;
+    schema.fields.push(added);
+    Operation::Merge {
+        fragments: at.fragments.as_ref().clone(),
+        schema,
+        preserves_nullability: true,
+    }
+}
+
+/// A legacy projection dropping `c`, as `drop_columns` does.
+fn legacy_drop_c(at: &Manifest) -> Operation {
+    let kept: Vec<&str> = at
+        .schema
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .filter(|name| *name != "c")
+        .collect();
+    Operation::Project {
+        schema: at.schema.project(&kept).unwrap(),
+        preserves_nullability: true,
+    }
+}
+
+/// A plain drop is adapted to, not taken for a cast, whatever else the window
+/// holds. Committed footprints are stated against what the pending
+/// transaction read, so a column added earlier in the window shows in a later
+/// legacy commit's schema too; it is not that commit's own. A column an
+/// action set added has no id to tell it by, so a legacy drop after one is
+/// still taken for a cast, which fails safe.
+#[rstest]
+#[case::a_drop_then_a_legacy_add(&[|_: &Manifest| drop_c(), legacy_add_d], Lands)]
+#[case::a_legacy_add_then_a_legacy_drop(&[legacy_add_d, legacy_drop_c], Lands)]
+#[case::a_legacy_add_then_an_action_drop(&[legacy_add_d, |_: &Manifest| drop_c()], Lands)]
+#[case::an_action_add_then_a_legacy_drop(&[|_: &Manifest| add_column(true), legacy_drop_c], Conflicts)]
+fn test_an_append_over_a_drop_and_an_add(
+    #[case] theirs: &[fn(&Manifest) -> Operation],
+    #[case] expected: Outcome,
+) {
+    let verdict = verdict_over(&table(), &append(), theirs);
+    let outcome = match verdict {
+        Verdict::Compatible => Lands,
+        Verdict::Conflict(_) => Conflicts,
+    };
+    assert_eq!(outcome, expected);
 }
 
 /// Row ids a named operation's new fragments arrive carrying are claimed as
@@ -1457,6 +1497,27 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
     #[case] expected: Outcome,
 ) {
     assert_eq!(outcome(&ours, &theirs), expected);
+}
+
+/// A schema change is checked against a table with no MemWAL. One attached
+/// or advanced since holds rows matched to fields by id and definition, so a
+/// field removed or redefined under it conflicts, in either order. A column
+/// added redefines nothing.
+#[rstest]
+#[case::a_legacy_cast(legacy_cast_c(), Conflicts)]
+#[case::a_legacy_drop(legacy_drop_c(&table()), Conflicts)]
+#[case::an_action_cast(action_cast_c(), Conflicts)]
+#[case::an_action_drop(drop_c(), Conflicts)]
+#[case::an_action_rename(alter_c(|alter| alter.with_name("d")), Conflicts)]
+#[case::an_action_add(add_column(true), Lands)]
+fn test_a_schema_change_and_a_memwal(
+    #[case] change: Operation,
+    #[case] expected: Outcome,
+    #[values(memwal_segment(), compacted_sstables())] memwal: Action,
+) {
+    let memwal = set(vec![memwal]);
+    assert_eq!(by_footprints(&change, &memwal), expected);
+    assert_eq!(by_footprints(&memwal, &change), expected);
 }
 
 /// `c` replaced by a nullable field of the same name and a new id, as a
