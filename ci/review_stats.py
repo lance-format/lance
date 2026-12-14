@@ -70,7 +70,11 @@ def get_prs_last_30_days() -> list[int]:
             capture_output=True,
             text=True,
         )
-        if result.returncode != 0 or not result.stdout.strip():
+        if result.returncode != 0:
+            raise SystemExit(
+                f"Could not fetch merged PRs on page {page}: {result.stderr.strip()}"
+            )
+        if not result.stdout.strip():
             break
 
         numbers = [int(n) for n in result.stdout.strip().split("\n") if n]
@@ -113,8 +117,6 @@ def get_reviews_for_pr(pr_number: int) -> list[str]:
 
 def get_collaborators_with_write() -> set[str]:
     """Get set of GitHub usernames with write permission."""
-    collaborators = set()
-
     result = subprocess.run(
         [
             "gh",
@@ -127,12 +129,10 @@ def get_collaborators_with_write() -> set[str]:
         capture_output=True,
         text=True,
     )
-    if result.returncode == 0:
-        for line in result.stdout.strip().split("\n"):
-            if line:
-                collaborators.add(line.lower())
+    if result.returncode != 0:
+        raise SystemExit(f"Could not fetch collaborators: {result.stderr.strip()}")
 
-    return collaborators
+    return {line.lower() for line in result.stdout.splitlines() if line}
 
 
 def main():
