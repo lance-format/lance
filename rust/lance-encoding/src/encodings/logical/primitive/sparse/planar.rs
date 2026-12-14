@@ -1379,24 +1379,28 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
             .collect::<Result<Vec<_>>>()?;
         let is_full_outer_page =
             ranges.len() == 1 && ranges[0].start == 0 && ranges[0].end == self.rows;
-        let selection = slice_sparse_plan(&state.plan, &ranges, self.rows)?;
-        let selected =
+        let ordinal_ranges = if is_full_outer_page {
+            full_ranges(state.positions.len())
+        } else {
+            let selection = slice_sparse_plan(&state.plan, &ranges, self.rows)?;
             state
                 .positions
-                .select(&selection.leaf_ranges, self.leaf_slots, "planar value")?;
-        let tasks = if selected.positions.is_empty() {
+                .select(&selection.leaf_ranges, self.leaf_slots, "planar value")?
+                .ordinal_ranges
+        };
+        let tasks = if ordinal_ranges.is_empty() {
             vec![]
         } else {
             match &self.values {
                 ValueStorage::Zipped { scheduler, .. } => scheduler.schedule_ranges_sparse(
-                    &selected.ordinal_ranges,
+                    &ordinal_ranges,
                     io,
                     tile_fill_budget,
                     !is_full_outer_page,
                 )?,
                 _ => self
                     .value_scheduler()
-                    .map(|s| s.schedule_ranges(&selected.ordinal_ranges, io))
+                    .map(|s| s.schedule_ranges(&ordinal_ranges, io))
                     .transpose()?
                     .unwrap_or_default(),
             }
@@ -3387,6 +3391,14 @@ mod tests {
         assert!(recorder.requests.lock().unwrap().is_empty());
         read(&s, &io, 127..128).await.unwrap();
         assert!(!recorder.requests.lock().unwrap().is_empty());
+
+        // A full-page schedule must keep all child values for the last drain.
+        let mut tasks = s.schedule_ranges(&[0..128], &io).unwrap();
+        let mut decoder = tasks.remove(0).decoder_fut.await.unwrap();
+        let empty = decoder.drain(127).unwrap().decode().unwrap();
+        assert_eq!(empty.data.num_values(), 0);
+        let last = decoder.drain(1).unwrap().decode().unwrap();
+        assert_eq!(last.data.num_values(), 64);
     }
 
     #[test]

@@ -1071,6 +1071,16 @@ impl SparseStructuralUnraveler {
                 non_empty_positions,
                 std::iter::repeat_n(*value, *len as usize),
             ),
+            SparseCountPlan::Explicit {
+                offsets: prefix, ..
+            } if matches!(non_empty_positions, SparsePositionPlan::All { .. }) => {
+                // The initial offset is already present. The final offset was checked
+                // before appending, so every monotone prefix also fits.
+                for &offset in prefix.iter().skip(1) {
+                    offsets.push(Self::to_offset(current_offset + offset)?);
+                }
+                Ok(())
+            }
             SparseCountPlan::Explicit { counts, .. } => Self::fill_offsets_for_positions(
                 offsets,
                 num_slots,
@@ -2195,13 +2205,23 @@ fn child_ranges_from_counts(
     Ok(coalesce_ranges(child_ranges))
 }
 
+fn full_ranges(len: u64) -> Vec<Range<u64>> {
+    if len == 0 { Vec::new() } else { vec![0..len] }
+}
+
 fn slice_sparse_plan(
     plan: &SparseStructuralPlan,
     row_ranges: &[Range<u64>],
     row_domain: u64,
 ) -> Result<SparseStructuralSelection> {
     // The immutable page plan is validated before it enters the page cache.
-    // Validate each requested range below, without rescanning the whole page.
+    if matches!(row_ranges, [range] if *range == (0..row_domain)) {
+        return Ok(SparseStructuralSelection {
+            plan: plan.clone(),
+            leaf_ranges: full_ranges(plan.num_visible_items),
+        });
+    }
+
     let mut selected_ranges = row_ranges.to_vec();
     let mut selected_domain = row_domain;
     let mut sliced_layers = Vec::with_capacity(plan.layers.len());
@@ -2593,6 +2613,25 @@ mod tests {
     }
 
     #[test]
+    fn full_page_reuses_list_offsets_and_selects_all_leaf_slots() {
+        let plan = nested_plan();
+        plan.validate(6).unwrap();
+        let selection = slice_sparse_plan(&plan, &[0..6], 6).unwrap();
+        assert_eq!(selection.leaf_ranges, vec![0..10]);
+        assert_eq!(selection.plan, plan);
+        fn offsets(plan: &SparseStructuralPlan) -> &Arc<[u64]> {
+            match &plan.layers[1] {
+                SparseStructuralLayerPlan::List {
+                    counts: SparseCountPlan::Explicit { offsets, .. },
+                    ..
+                } => offsets,
+                _ => panic!("expected explicit list counts"),
+            }
+        }
+        assert!(Arc::ptr_eq(offsets(&plan), offsets(&selection.plan)));
+    }
+
+    #[test]
     fn discontiguous_projection_preserves_outer_to_inner_order() {
         let selection = slice_sparse_plan(&nested_plan(), &[5..6, 0..1], 6).unwrap();
         assert_eq!(selection.leaf_ranges, vec![6..10, 0..4]);
@@ -2810,15 +2849,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unravel_offsets_appends_to_existing_offsets_and_validity() {
+    #[rstest::rstest]
+    #[case::sparse(
+        5,
+        SparsePositionPlan::Explicit(vec![1, 3]),
+        vec![0, 10, 10, 13, 13, 15, 15],
+        vec![true, false, true, false, true, false]
+    )]
+    #[case::all(2, SparsePositionPlan::all(2), vec![0, 10, 13, 15], vec![true, true, true])]
+    fn unravel_offsets_appends_to_existing_offsets_and_validity(
+        #[case] num_slots: u64,
+        #[case] positions: SparsePositionPlan,
+        #[case] expected_offsets: Vec<i32>,
+        #[case] expected_validity: Vec<bool>,
+    ) {
         let plan = SparseStructuralPlan {
             layers: vec![SparseStructuralLayerPlan::List {
-                num_slots: 5,
+                num_slots,
                 num_child_slots: 5,
-                non_empty_positions: SparsePositionPlan::Explicit(vec![1, 3]),
+                non_empty_positions: positions.clone(),
                 counts: SparseCountPlan::from_counts(vec![3, 2]).unwrap(),
-                validity: valid_set(SparsePositionPlan::Explicit(vec![1, 3])),
+                validity: valid_set(positions),
             }],
             num_visible_items: 5,
         };
@@ -2829,10 +2880,10 @@ mod tests {
         unraveler
             .unravel_offsets(&mut offsets, Some(&mut validity))
             .unwrap();
-        assert_eq!(offsets, vec![0, 10, 10, 13, 13, 15, 15]);
+        assert_eq!(offsets, expected_offsets);
         assert_eq!(
             validity.finish().iter().collect::<Vec<_>>(),
-            vec![true, false, true, false, true, false]
+            expected_validity
         );
     }
 
