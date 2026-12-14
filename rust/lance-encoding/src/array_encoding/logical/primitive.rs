@@ -771,22 +771,24 @@ impl V20PageController for DeferredFixedWidthPageState {
                 .admission
                 .upgrade()
                 .is_some_and(|a| a.is_child_window());
+            // Speculative fixed-width readahead is used only on uncapped plain scans
+            // (`pool_budget == u64::MAX`); under an explicit memory pool, read strictly
+            // the admitted `num_rows` so readahead cannot exceed remaining pool headroom
+            // alongside a sibling wide column.
             let fetch_rows = if !is_child_window
                 && self.page_caches.is_empty()
                 && self.ranges_in_page.len() == 1
                 && let Some(adm) = self.admission.upgrade()
+                && adm.config().pool_budget == u64::MAX
                 && self.bytes_per_row > 0
                 && self.bytes_per_row <= 256
             {
                 let cfg = adm.config();
                 let active_cols = adm.active_column_count().max(1) as u64;
-                let readahead_bytes = if cfg.pool_budget < u64::MAX {
-                    (cfg.pool_budget / (32 * active_cols)).min(256 * 1024)
-                } else {
-                    cfg.batch_budget
-                        .clamp(64 * 1024, 256 * 1024)
-                        .min((2 * 1024 * 1024) / active_cols)
-                };
+                let readahead_bytes = cfg
+                    .batch_budget
+                    .clamp(64 * 1024, 256 * 1024)
+                    .min((2 * 1024 * 1024) / active_cols);
                 (readahead_bytes / self.bytes_per_row)
                     .max(num_rows)
                     .min(self.num_rows.saturating_sub(rows_to_skip))

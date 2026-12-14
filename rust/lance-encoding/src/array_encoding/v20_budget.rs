@@ -6383,4 +6383,76 @@ mod tests {
             batch
         );
     }
+
+    #[tokio::test]
+    async fn test_v20_explicit_pool_fixed_width_does_not_overread_past_admitted_rows() {
+        // Under a 1 MiB explicit pool, a row with a 1,016 KiB LargeBinary value plus an
+        // 8-byte UInt64 on a long contiguous UInt64 page (~160 KiB, deferred) fits within
+        // 1 MiB. Speculative fixed-width readahead MUST NOT expand the UInt64 read past
+        // the admitted rows and trigger a spurious NotSupported reservation failure.
+        let total_rows = 20_000usize;
+        let wide_len = 1016 * 1024usize;
+        let mut file_buf = Vec::<u8>::new();
+
+        // Column 0: long contiguous UInt64 page (20,000 * 8 = 160 KiB > defer threshold).
+        let u64_pos = file_buf.len() as u64;
+        for i in 0..total_rows as u64 {
+            file_buf.extend_from_slice(&i.to_le_bytes());
+        }
+        let u64_size = file_buf.len() as u64 - u64_pos;
+        let u64_page = PageInfo {
+            num_rows: total_rows as u64,
+            priority: 0,
+            encoding: PageEncoding::Legacy(ProtobufUtils::flat_encoding(64, 0, None)),
+            buffer_offsets_and_sizes: Arc::from([(u64_pos, u64_size)]),
+        };
+
+        // Column 1: uncompressed LargeBinary page where row 0 is 1,016 KiB and rows 1.. are 16 B.
+        let mut wide_payload = vec![0xABu8; wide_len];
+        wide_payload[..8].copy_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes());
+        let narrow_payload = [0xCDu8; 16];
+        let mut refs: Vec<Option<&[u8]>> = Vec::with_capacity(total_rows);
+        refs.push(Some(wide_payload.as_slice()));
+        for _ in 1..total_rows {
+            refs.push(Some(&narrow_payload));
+        }
+        let bin_page = append_v20_binary_page(
+            &mut file_buf,
+            &refs,
+            CompressionConfig::new(CompressionScheme::None, None),
+        );
+
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::UInt64, false),
+            ArrowField::new("blob", DataType::LargeBinary, false),
+        ]);
+        let columns = vec![
+            make_v20_column(0, vec![u64_page]),
+            make_v20_column(1, vec![bin_page]),
+        ];
+        let io = TrackingMemIo::new(file_buf);
+        let batches = decode_v20_with_pool(
+            &schema,
+            columns,
+            io,
+            RequestedRows::Ranges(vec![0..4]),
+            16,
+            Some(512 * 1024),
+            Some(1024 * 1024),
+        )
+        .await
+        .expect("1,016 KiB binary + 8 B UInt64 row must succeed under 1 MiB explicit pool");
+        let total_decoded: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_decoded, 4);
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::LargeBinaryArray>()
+                .unwrap()
+                .value(0)
+                .len(),
+            wide_len
+        );
+    }
 }
