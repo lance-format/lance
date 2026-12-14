@@ -156,8 +156,9 @@ public class Fragment {
 
   /**
    * Left-join new columns, for example {@code fragment.mergeColumns(values, "id", "key", target)}.
-   * Declare decimal targets as in {@link Dataset#addColumns(ArrowArrayStream, Schema, Optional)}.
-   * Exclude the right join key from the target. Commit the result using the schema from {@link
+   * Follow the decimal target and stream ownership rules in {@link
+   * Dataset#addColumns(ArrowArrayStream, Schema, Optional)}. Exclude the right join key from the
+   * target. Commit the result using the schema from {@link
    * LanceSchema#asArrowSchemaWithFieldIds()}.
    *
    * @param stream the source values and right join key
@@ -274,8 +275,9 @@ public class Fragment {
 
   /**
    * Append columns, for example {@code fragment.addColumns(values, target, Optional.empty())}.
-   * Declare decimal targets as in {@link Dataset#addColumns(ArrowArrayStream, Schema, Optional)}.
-   * Commit the result using the schema from {@link LanceSchema#asArrowSchemaWithFieldIds()}.
+   * Follow the decimal target and stream ownership rules in {@link
+   * Dataset#addColumns(ArrowArrayStream, Schema, Optional)}. Commit the result using the schema
+   * from {@link LanceSchema#asArrowSchemaWithFieldIds()}.
    *
    * @param stream one row per live fragment row in row address order
    * @param targetDecimalSchema names and types of the new narrow decimal columns

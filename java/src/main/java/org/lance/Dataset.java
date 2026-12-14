@@ -992,6 +992,10 @@ public class Dataset implements Closeable {
    * supplies same-scale Decimal128 values. Empty targets infer all types from the input. Narrow
    * decimals require data storage version 2.3 or later.
    *
+   * <p>The caller owns the Arrow C stream until JNI imports it. If the call fails before import,
+   * the caller must release the stream. In a {@code finally} block before closing the wrapper, call
+   * {@link ArrowArrayStream#release()} if {@code stream.snapshot().release != 0}.
+   *
    * @param stream one row per live row in fragment order, then row address order
    * @param targetDecimalSchema names and types of the new narrow decimal columns
    * @param batchSize read batch size, or empty for the default
