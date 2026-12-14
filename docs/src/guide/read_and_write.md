@@ -762,6 +762,41 @@ a single row and does not bound aggregate state. A group with no limits
 gets one split per nonempty fragment. With an empty policy, planning
 preserves the original split boundaries.
 
+### Send scan tasks to workers in Rust
+
+The experimental `plan_scan_tasks` and `execute_scan_task`, behind the
+`substrait` feature, carry the splits together with their scan as bytes.
+The descriptor goes to every worker, and each assignment, holding one task,
+to the worker that runs it. The planner and the workers must run the same
+Lance build.
+
+```rust
+use lance::dataset::scanner::{
+    ExprFilter, SplitOptions, TaskPlanOptions, execute_scan_task, plan_scan_tasks,
+};
+
+let plan = plan_scan_tasks(&ds, &TaskPlanOptions {
+    columns: vec!["image".into()],
+    predicates: vec![ExprFilter::Sql("label = 2".into())],
+    split: SplitOptions { max_rows: Some(1_000_000), max_bytes: Some(256 << 20) },
+    ..Default::default()
+}).await?;
+// On a worker, with its own handle opened at the planned version:
+let stream = execute_scan_task(&worker_ds, &plan.descriptor, &plan.assignments[0]).await?;
+```
+
+The descriptor carries no storage options. Workers check the URI, version
+and manifest ETag. The table UUID and snapshot identity must each match
+the plan in both presence and value.
+A handle without a manifest ETag cannot plan or run tasks. If neither a
+table UUID nor a snapshot identity is available, independent stores can
+share the same URI, version and ETag. Workers also reject assignments from
+another plan and altered tasks before reading.
+
+The coordinator optimizes the predicates and binds values such as `now()`
+once for the whole scan. Predicates must return a Boolean, call no volatile
+function, reference no system column and cast to no time zone but UTC.
+
 ### Aggregate scan splits in Rust
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
