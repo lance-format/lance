@@ -696,17 +696,62 @@ impl DecodeMiniBlockTask {
         })
     }
 
-    fn decoded_size_bytes(&self) -> Option<u64> {
-        if self.rep_decompressor.is_some() || self.def_decompressor.is_some() {
+    fn builder_capacity(
+        &self,
+        first_block: &DataBlock,
+        mut selections: impl ExactSizeIterator<Item = Range<u64>>,
+    ) -> Option<u64> {
+        if selections.len() == self.instructions.len() {
+            // All ranges have been mapped to items. Count overlaps once per
+            // output occurrence, excluding gaps in the decoded span.
+            if let DataBlock::VariableWidth(values) = first_block {
+                return values.selected_ranges_data_len(selections.map(|range| {
+                    Some(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+                }));
+            }
+            let count = selections.try_fold(0_u64, |total, range| {
+                total.checked_add(range.end - range.start)
+            })?;
+            return self.value_decompressor.decoded_size_bytes(count);
+        }
+
+        // Without repetition, even nullable rows map one-to-one to items.
+        // Otherwise let the builder grow rather than decoding future levels.
+        if self.rep_decompressor.is_some() {
             return None;
         }
-        let num_values = self
+        let count = self
             .instructions
             .iter()
-            .try_fold(0_u64, |total, (instruction, _)| {
-                total.checked_add(instruction.rows_to_take)
+            .try_fold(0_u64, |total, (inst, _)| {
+                total.checked_add(inst.rows_to_take)
             })?;
-        self.value_decompressor.decoded_size_bytes(num_values)
+        if let Some(bytes) = self.value_decompressor.decoded_size_bytes(count) {
+            return Some(bytes);
+        }
+
+        // A partial range can omit nearly all payload bytes. Reserve only
+        // complete chunks, once each, without pre-decoding compressed offsets.
+        let mut previous = None;
+        let mut bytes = 0_u64;
+        for (inst, chunk) in &self.instructions {
+            if previous.is_some_and(|idx| idx >= chunk.chunk_idx) {
+                continue;
+            }
+            previous = Some(chunk.chunk_idx);
+            if inst.rows_to_take == chunk.items_in_chunk {
+                bytes = bytes.checked_add(chunk.data.len() as u64)?;
+            }
+        }
+        // Stored headers and offsets can push a hint beyond the payload limit
+        // even when every append will fit. Let append validate the actual bytes.
+        if let DataBlock::VariableWidth(values) = first_block
+            && values.bits_per_offset == 32
+            && bytes > i32::MAX as u64
+        {
+            return None;
+        }
+        Some(bytes)
     }
 
     /// The level count one structural stream's payload proves, if its codec can prove one.
@@ -1459,73 +1504,58 @@ impl DecodePageTask for DecodeMiniBlockTask {
             }
             projection.placeholder_values(total_items)?
         } else {
-            let estimated_size_bytes = self.decoded_size_bytes().unwrap_or_else(|| {
-                self.instructions
-                    .iter()
-                    .map(|(_, chunk)| chunk.data.len() as u64)
-                    .sum::<u64>()
-                    * 2
-            });
-            let mut data_builder = DataBlockBuilder::with_capacity_estimate(estimated_size_bytes);
-
-            let mut group_start = 0usize;
-            while group_start < self.instructions.len() {
-                let chunk = &self.instructions[group_start].1;
-                let mut group_end = group_start + 1;
-                while group_end < self.instructions.len()
-                    && self.instructions[group_end].1.chunk_idx == chunk.chunk_idx
-                {
-                    group_end += 1;
-                }
-                let group = &self.instructions[group_start..group_end];
+            let mut data_builder = None;
+            let mut ranges = Vec::new();
+            for group in self
+                .instructions
+                .chunk_by(|a, b| a.1.chunk_idx == b.1.chunk_idx)
+            {
+                let chunk = &group[0].1;
                 let (rep, def, value_buffers) = self.decode_chunk_sections(&chunk.data)?;
-
-                if group.len() == 1 {
-                    let (instructions, inst_chunk) = &group[0];
+                // Keep the common single-range case on the stack.
+                let mut single = 0..0;
+                let item_ranges = if group.len() == 1 {
+                    std::slice::from_mut(&mut single)
+                } else {
+                    ranges.resize(group.len(), 0..0);
+                    ranges.as_mut_slice()
+                };
+                let mut min_item = u64::MAX;
+                let mut max_item = 0_u64;
+                for ((instructions, inst_chunk), selection) in
+                    group.iter().zip(item_ranges.iter_mut())
+                {
                     let (item_range, level_range) =
                         map_instruction(instructions, inst_chunk, rep.as_ref(), def.as_ref())?;
                     Self::extend_levels(level_range.clone(), &mut repbuf, &rep, level_offset);
                     Self::extend_levels(level_range.clone(), &mut defbuf, &def, level_offset);
                     level_offset += (level_range.end - level_range.start) as usize;
-
-                    let sub_len = item_range.end - item_range.start;
-                    let sub_values = self.value_decompressor.decompress_range(
-                        value_buffers,
-                        inst_chunk.items_in_chunk,
-                        item_range,
-                    )?;
-                    data_builder.append(&sub_values, 0..sub_len)?;
-                } else {
-                    let mut item_ranges = Vec::with_capacity(group.len());
-                    let mut min_item = u64::MAX;
-                    let mut max_item = 0_u64;
-                    for (instructions, inst_chunk) in group {
-                        let (item_range, level_range) =
-                            map_instruction(instructions, inst_chunk, rep.as_ref(), def.as_ref())?;
-                        Self::extend_levels(level_range.clone(), &mut repbuf, &rep, level_offset);
-                        Self::extend_levels(level_range.clone(), &mut defbuf, &def, level_offset);
-                        level_offset += (level_range.end - level_range.start) as usize;
-                        min_item = min_item.min(item_range.start);
-                        max_item = max_item.max(item_range.end);
-                        item_ranges.push(item_range);
-                    }
-                    let sub_values = self.value_decompressor.decompress_range(
-                        value_buffers,
-                        chunk.items_in_chunk,
-                        min_item..max_item,
-                    )?;
-                    for item_range in item_ranges {
-                        data_builder.append(
-                            &sub_values,
-                            (item_range.start - min_item)..(item_range.end - min_item),
-                        )?;
-                    }
+                    min_item = min_item.min(item_range.start);
+                    max_item = max_item.max(item_range.end);
+                    *selection = item_range;
                 }
-
-                group_start = group_end;
+                let sub_values = self.value_decompressor.decompress_range(
+                    value_buffers,
+                    chunk.items_in_chunk,
+                    min_item..max_item,
+                )?;
+                let selections = item_ranges
+                    .iter()
+                    .map(|range| (range.start - min_item)..(range.end - min_item));
+                let builder = data_builder.get_or_insert_with(|| {
+                    let bytes = self
+                        .builder_capacity(&sub_values, selections.clone())
+                        .filter(|&bytes| bytes <= isize::MAX as u64)
+                        .unwrap_or(0);
+                    DataBlockBuilder::with_capacity_estimate(bytes)
+                });
+                for selection in selections {
+                    builder.append(&sub_values, selection)?;
+                }
             }
-
-            data_builder.finish()
+            data_builder
+                .ok_or_else(|| Error::internal("empty mini-block decode task"))?
+                .finish()
         };
 
         let unraveler =
@@ -1736,9 +1766,8 @@ impl MiniBlockDecoder {
             .ok_or_else(|| {
                 Error::not_supported("Repeated value bytes are unavailable or overflowed u64")
             })?;
-            // Each instruction can retain its own builder allocation. Bound both
-            // the initial reservation (twice the stored bytes) and geometric
-            // growth of decoded values and offsets when that reserve is too small.
+            // Keep the conservative per-instruction allowance for stored bytes
+            // and geometric growth of decoded values and offsets.
             estimate.bytes = self
                 .value_decompressor
                 .stored_chunk_allocation_overhead(chunk.items_in_chunk)
@@ -2071,16 +2100,14 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                         "decoded_bytes is not implemented for this value decompressor".to_string(),
                     )
                 })?;
-            // Repeated selections reserve the stored chunk once per instruction,
-            // while output buffers such as offsets grow separately. Keep both
-            // bounds; counting each unique chunk only once would underestimate.
+            // Overlapping selections can duplicate output bytes. Keep the
+            // conservative per-instruction bound for independently growing buffers.
             disjoint_allocation_bytes = disjoint_allocation_bytes.and_then(|bytes| {
                 bytes
                     .checked_add(chunk.data.len() as u64)?
                     .checked_add(chunk_bytes)
             });
-            // The builder may reserve twice the stored chunk size even for a partial
-            // selection. Generic offsets grow separately from the value buffer, so
+            // Generic offsets grow separately from the value buffer, so
             // include their allowance before the batch planner doubles this bound.
             let allocation_bytes = self
                 .value_decompressor
@@ -3793,6 +3820,144 @@ mod tests {
             values.data.clone().into_buffer().capacity(),
             expected_size as usize
         );
+    }
+
+    // Exercise the builder directly with overlapping and out-of-order ranges,
+    // independent of how the scheduler normalizes user requests.
+    fn sparse_task(
+        data: LanceBuffer,
+        items_in_chunk: u64,
+        codec: Arc<dyn MiniBlockDecompressor>,
+    ) -> DecodeMiniBlockTask {
+        DecodeMiniBlockTask {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: None,
+            value_decompressor: codec,
+            dictionary_data: None,
+            def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+            num_buffers: 1,
+            max_visible_level: 0,
+            instructions: [(2, 2), (0, 1), (2, 1), (2, 2)]
+                .into_iter()
+                .map(|(rows_to_skip, rows_to_take)| {
+                    (
+                        ChunkDrainInstructions {
+                            chunk_instructions: ChunkInstructions {
+                                chunk_idx: 0,
+                                preamble: PreambleAction::Absent,
+                                rows_to_skip,
+                                rows_to_take,
+                                take_trailer: false,
+                            },
+                            rows_to_skip: 0,
+                            rows_to_take,
+                            preamble_action: PreambleAction::Absent,
+                        },
+                        LoadedChunk {
+                            data: data.clone(),
+                            items_in_chunk,
+                            chunk_idx: 0,
+                        },
+                    )
+                })
+                .collect(),
+            has_large_chunk: false,
+        }
+    }
+
+    #[rstest]
+    fn test_sparse_nullable_builder_capacity(#[values(false, true)] repeated: bool) {
+        let flat = |bits_per_value| {
+            Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
+                bits_per_value,
+                data: None,
+            }))
+        };
+        let mut chunk = Vec::new();
+        let header: &[u16] = if repeated {
+            &[6, 12, 12, 6]
+        } else {
+            &[6, 12, 6]
+        };
+        chunk.extend_from_slice(bytemuck::cast_slice(header));
+        chunk.resize(8, 0);
+        if repeated {
+            // [a, b], [c], [null], [e, f]
+            chunk.extend_from_slice(bytemuck::cast_slice(&[1_u16, 0, 1, 1, 1, 0, 0, 0]));
+        }
+        chunk.extend_from_slice(bytemuck::cast_slice(&[0_u16, 0, 0, 1, 0, 0, 0, 0]));
+        chunk.extend_from_slice(b"abcdef");
+        let mut task = sparse_task(LanceBuffer::from(chunk), 6, flat(8));
+        task.def_decompressor = Some(flat(16));
+        task.max_visible_level = 1;
+        task.def_meaning = if repeated {
+            task.rep_decompressor = Some(flat(16));
+            Arc::from([
+                DefinitionInterpretation::NullableItem,
+                DefinitionInterpretation::AllValidList,
+            ])
+        } else {
+            Arc::from([DefinitionInterpretation::NullableItem])
+        };
+        let mut decoded = Box::new(task).decode().unwrap();
+        let values = decoded.data.as_fixed_width_ref().unwrap();
+        let expected: &[u8] = if repeated { b"defabddef" } else { b"cdaccd" };
+        assert_eq!(values.data.as_ref(), expected);
+        assert_eq!(values.data.clone().into_buffer().capacity(), expected.len());
+        let mut validity = arrow_buffer::BooleanBufferBuilder::new(expected.len());
+        decoded.repdef.unravel_validity(&mut validity).unwrap();
+        assert!(
+            validity
+                .finish()
+                .iter()
+                .eq(expected.iter().map(|&v| v != b'd'))
+        );
+        if repeated {
+            let mut offsets = Vec::<i32>::new();
+            decoded.repdef.unravel_offsets(&mut offsets, None).unwrap();
+            assert_eq!(offsets, [0, 1, 3, 5, 6, 7, 9]);
+        }
+    }
+
+    #[rstest]
+    fn test_sparse_binary_builder_capacity(
+        #[values(32, 64)] bits: u8,
+        #[values(false, true)] cross_chunk: bool,
+    ) {
+        let payload = binary_value_buffer(&[b"a", &[0; 8192], b"xyz", b""], bits);
+        let mut task = sparse_task(
+            miniblock_chunk(&payload, false),
+            4,
+            Arc::new(BinaryMiniBlockDecompressor::new(bits).unwrap()),
+        );
+        if cross_chunk {
+            for (inst, chunk) in &mut task.instructions[1..] {
+                inst.chunk_instructions.chunk_idx = 1;
+                chunk.chunk_idx = 1;
+            }
+        }
+        let decoded = Box::new(task).decode().unwrap();
+        let values = decoded.data.as_variable_width_ref().unwrap();
+        assert_eq!(values.data.as_ref(), b"xyzaxyzxyz");
+        let capacity = values.data.clone().into_buffer().capacity();
+        if cross_chunk {
+            assert!(capacity <= 2 * values.data.len());
+        } else {
+            assert_eq!(capacity, values.data.len());
+        }
+        assert_eq!(values.bits_per_offset, bits);
+        if bits == 32 {
+            assert_eq!(
+                values.offsets.borrow_to_typed_view::<i32>().as_ref(),
+                &[0, 3, 3, 4, 7, 10, 10]
+            );
+        } else {
+            assert_eq!(
+                values.offsets.borrow_to_typed_view::<i64>().as_ref(),
+                &[0, 3, 3, 4, 7, 10, 10]
+            );
+        }
     }
 
     fn binary_value_buffer(values: &[&[u8]], bits_per_offset: u8) -> Vec<u8> {

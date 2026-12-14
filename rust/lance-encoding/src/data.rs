@@ -1046,9 +1046,20 @@ impl VariableWidthBlock {
     /// decoding them cannot succeed.  Runs before the offsets are validated, so it
     /// checks every offset it reads.
     pub(crate) fn selected_data_len<I: ArrowNativeType>(&self, indices: &[I]) -> Option<u64> {
+        self.selected_ranges_data_len(indices.iter().map(|index| {
+            let start = index.to_usize()?;
+            Some(start..start.checked_add(1)?)
+        }))
+    }
+
+    // The payload builder reserves bytes separately from the output offsets.
+    pub(crate) fn selected_ranges_data_len(
+        &self,
+        ranges: impl Iterator<Item = Option<Range<usize>>>,
+    ) -> Option<u64> {
         match self.bits_per_offset {
-            32 => self.selected_data_len_typed::<i32, I>(indices),
-            64 => self.selected_data_len_typed::<i64, I>(indices),
+            32 => self.selected_data_len_typed::<i32>(ranges),
+            64 => self.selected_data_len_typed::<i64>(ranges),
             _ => None,
         }
     }
@@ -1094,22 +1105,24 @@ impl VariableWidthBlock {
         }
     }
 
-    fn selected_data_len_typed<T, I>(&self, indices: &[I]) -> Option<u64>
+    fn selected_data_len_typed<T>(
+        &self,
+        mut ranges: impl Iterator<Item = Option<Range<usize>>>,
+    ) -> Option<u64>
     where
         T: OffsetSizeTrait + bytemuck::Pod,
-        I: ArrowNativeType,
     {
         if !self.offsets.len().is_multiple_of(std::mem::size_of::<T>()) {
             return None;
         }
         let offsets = self.offsets.borrow_to_typed_view::<T>();
-        let total = indices.iter().try_fold(0_usize, |total, index| {
-            let index = index.to_usize()?;
-            if index as u64 >= self.num_values {
+        let total = ranges.try_fold(0_usize, |total, range| {
+            let range = range?;
+            if range.start > range.end || range.end as u64 > self.num_values {
                 return None;
             }
-            let start = offsets.get(index)?.to_usize()?;
-            let end = offsets.get(index + 1)?.to_usize()?;
+            let start = offsets.get(range.start)?.to_usize()?;
+            let end = offsets.get(range.end)?.to_usize()?;
             if start > end || end > self.data.len() {
                 return None;
             }
