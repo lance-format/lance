@@ -991,7 +991,7 @@ impl BitmapIndex {
     }
 
     /// Whether the lookup file stores this index's values in `index_map` order,
-    /// so that a merge can read the bitmaps in one pass over the file. Index
+    /// so that merges and remaps can read the bitmaps in one pass over the file. Index
     /// files written before spill-based builds may be unsorted on disk.
     fn rows_follow_key_order(&self) -> bool {
         self.index_map
@@ -2009,8 +2009,8 @@ impl<'a> OldSegments<'a> {
                         1
                     },
                 }
-            } else if !index.index_map.is_empty() && index.rows_follow_key_order() {
-                MergeBitmapReader::Stream(SequentialBitmapReader::open(index).await?)
+            } else if let Some(reader) = SequentialBitmapReader::open_if_sorted(index).await? {
+                MergeBitmapReader::Stream(reader)
             } else {
                 MergeBitmapReader::Random
             };
@@ -2472,11 +2472,15 @@ pub(super) async fn remap_index_map(
             .await?;
     }
 
-    for key in index.index_map.keys() {
-        let bitmap = index.load_bitmap(key, None).await?;
-        writer
-            .emit(key.0.clone(), &mapping.apply(&bitmap).await?)
-            .await?;
+    let mut reader = SequentialBitmapReader::open_if_sorted(index).await?;
+    for (key, &row) in index.index_map.iter() {
+        let remapped = if let Some(reader) = &mut reader {
+            mapping.apply(&reader.read(row).await?).await?
+        } else {
+            let bitmap = index.load_bitmap_at(row, None, true).await?;
+            mapping.apply(&bitmap).await?
+        };
+        writer.emit(key.0.clone(), &remapped).await?;
     }
     Ok(())
 }
@@ -2577,7 +2581,7 @@ pub(crate) fn merge_source_entry_count<'a>(sources: impl Iterator<Item = &'a Bit
     sources.map(|s| s.index_map.len() as u64).sum()
 }
 
-/// Rows per batch when a merge streams a source's bitmaps column. A bitmap can
+/// Maximum rows per batch when streaming the bitmaps column. A bitmap can
 /// be a few bytes on a high-cardinality column or large on a low-cardinality
 /// one, so batches stay small; the file reader plans the underlying reads over
 /// the whole range, so the batch size does not set the request count.
@@ -2598,6 +2602,16 @@ enum MergeBitmapReader<'a> {
     },
 }
 
+// A single posting can approach the i32 offset limit of a BinaryArray.
+// Keep the full sequential I/O range even when decoding one row at a time.
+fn bitmap_batch_rows(reader: &dyn IndexReader, requested: u64) -> u64 {
+    if reader.guarantees_byte_splitting() {
+        requested
+    } else {
+        1
+    }
+}
+
 // Binary offsets are relative to one Arrow array. Keep the decoded batches
 // separate even when their combined payload exceeds the i32 offset range.
 #[derive(Default)]
@@ -2608,11 +2622,7 @@ struct BitmapWindow {
 
 impl BitmapWindow {
     async fn load(reader: &dyn IndexReader, range: std::ops::Range<usize>) -> Result<Self> {
-        let batch_rows = if reader.guarantees_byte_splitting() {
-            range.len() as u64
-        } else {
-            1
-        };
+        let batch_rows = bitmap_batch_rows(reader, range.len() as u64);
         let mut stream = reader
             .read_range_stream(range.clone(), Some(&["bitmaps"]), batch_rows, 1)
             .await?;
@@ -2680,15 +2690,9 @@ impl MergeBitmapReader<'_> {
     }
 }
 
-/// Reads one source's bitmaps for a merge in a single pass over its lookup file.
-///
-/// A merge visits every key of every source in key order. Loading each bitmap
-/// with its own range read costs one object store request per key, which on a
-/// high-cardinality column is tens of millions of sequential round trips. When
-/// the file's rows follow key order, the merge's row offsets only ever move
-/// forward, so the bitmaps can be streamed instead. Rows the merge does not
-/// ask for (the null row) are skipped. The bitmaps are not added to the index
-/// cache: each one is read exactly once.
+/// Merges and remaps visit every key in order. Stream the bitmap column in
+/// batches to avoid one range request per key. Skip any intervening null row,
+/// which is handled separately. Each bitmap is used once, bypassing the cache.
 struct SequentialBitmapReader<'a> {
     index: &'a BitmapIndex,
     batches: Pin<Box<dyn RecordBatchStream>>,
@@ -2700,24 +2704,28 @@ struct SequentialBitmapReader<'a> {
 }
 
 impl<'a> SequentialBitmapReader<'a> {
-    async fn open(index: &'a BitmapIndex) -> Result<Self> {
+    async fn open_if_sorted(index: &'a BitmapIndex) -> Result<Option<Self>> {
+        if index.index_map.is_empty() || !index.rows_follow_key_order() {
+            return Ok(None);
+        }
+
         let page_lookup_file = index.lazy_reader.get().await?;
         let num_rows = page_lookup_file.num_rows();
         let batches = page_lookup_file
             .read_range_stream(
                 0..num_rows,
                 Some(&["bitmaps"]),
-                MERGE_BITMAP_BATCH_ROWS,
+                bitmap_batch_rows(page_lookup_file.as_ref(), MERGE_BITMAP_BATCH_ROWS),
                 MERGE_BITMAP_READAHEAD,
             )
             .await?;
-        Ok(Self {
+        Ok(Some(Self {
             index,
             batches,
             batch: None,
             batch_start: 0,
             batch_end: 0,
-        })
+        }))
     }
 
     /// Read the bitmap stored at `row_offset`. Offsets must be requested in
@@ -3223,6 +3231,7 @@ mod tests {
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
     use lance_core::utils::{address::RowAddress, tempfile::TempObjDir};
+    use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
     use lance_select::RowSetOps;
     use rand::{Rng, SeedableRng, rngs::SmallRng};
@@ -5892,23 +5901,30 @@ mod tests {
         assert_eq!(read_bitmap_contents(store.as_ref()).await, expected);
     }
 
-    /// A merge reads each source's bitmaps in one pass over its lookup file: a
+    /// Merges and remaps read each sorted source in one pass over its file: a
     /// handful of object store requests whatever the key count, instead of at
     /// least one request per key, which on a high-cardinality column is tens of
     /// millions of sequential round trips.
+    #[rstest]
+    #[case::byte_splitting(ConcreteFileVersion::V2_0)]
+    #[case::row_count_only(ConcreteFileVersion::V2_2)]
     #[tokio::test]
-    async fn test_bitmap_segment_merge_reads_sources_sequentially() {
+    async fn test_bitmap_merge_and_remap_read_sources_sequentially(
+        #[case] version: ConcreteFileVersion,
+    ) {
         const KEYS: u64 = 2_000;
 
         async fn build(
             object_store: &Arc<ObjectStore>,
             first_row: u64,
+            version: ConcreteFileVersion,
         ) -> (TempObjDir, Arc<BitmapIndex>) {
             let tmpdir = TempObjDir::default();
-            let store = Arc::new(LanceIndexStore::new(
+            let store = Arc::new(LanceIndexStore::with_format_version(
                 object_store.clone(),
                 tmpdir.clone(),
                 Arc::new(LanceCache::no_cache()),
+                version,
             ));
             let values = (0..KEYS).map(|i| Some(format!("k-{i:05}")));
             let stream = utf8_value_stream(values, (0..KEYS).map(|i| first_row + i));
@@ -5922,8 +5938,8 @@ mod tests {
         }
 
         let object_store = Arc::new(ObjectStore::local());
-        let (_left_dir, left) = build(&object_store, 0).await;
-        let (_right_dir, right) = build(&object_store, KEYS).await;
+        let (_left_dir, left) = build(&object_store, 0, version).await;
+        let (_right_dir, right) = build(&object_store, KEYS, version).await;
 
         // Baseline: loading the bitmaps one key at a time costs a request per key.
         object_store.io_stats_incremental();
@@ -5935,6 +5951,40 @@ mod tests {
             per_key_iops >= KEYS,
             "expected >= {KEYS} requests for per-key reads, got {per_key_iops}"
         );
+
+        // Delete the first key and move the last key in a later batch.
+        let mapping = RowAddrRemap::direct(HashMap::from([(0, None), (KEYS - 1, Some(KEYS))]));
+        let (_remap_dir, remap_store) = test_util::index_store();
+        object_store.io_stats_incremental();
+        left.remap(&mapping, remap_store.as_ref()).await.unwrap();
+        let remap_iops = object_store.io_stats_incremental().read_iops;
+        assert!(
+            remap_iops < KEYS / 100,
+            "remapping {KEYS} keys issued {remap_iops} requests (per-key path: {per_key_iops})"
+        );
+        let expected: Vec<_> = (1..KEYS)
+            .map(|i| {
+                (
+                    Some(format!("k-{i:05}")),
+                    vec![if i == KEYS - 1 { KEYS } else { i }],
+                )
+            })
+            .collect();
+        assert_eq!(expected, read_bitmap_contents(remap_store.as_ref()).await);
+
+        // Check the decoder batch boundary without allocating 2 GiB of postings.
+        {
+            let mut reader = SequentialBitmapReader::open_if_sorted(&left)
+                .await
+                .unwrap()
+                .unwrap();
+            reader.read(0).await.unwrap();
+            if version == ConcreteFileVersion::V2_2 {
+                assert_eq!(reader.batch_end, 1);
+            } else {
+                assert!(reader.batch_end > 1);
+            }
+        }
 
         let (_dest_dir, dest_store) = test_util::index_store();
         object_store.io_stats_incremental();
@@ -6167,7 +6217,7 @@ mod tests {
     /// before spill-based builds -- cannot be streamed, so the merge reads that
     /// source one key at a time and still produces the same result.
     #[tokio::test]
-    async fn test_bitmap_segment_merge_reads_unsorted_source_by_key() {
+    async fn test_bitmap_merge_and_remap_read_unsorted_source_by_key() {
         let (_unsorted_dir, unsorted_store) = test_util::index_store();
         let mut writer =
             new_bitmap_batch_writer(unsorted_store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Utf8)
@@ -6187,6 +6237,21 @@ mod tests {
             .await
             .unwrap();
         assert!(!unsorted.rows_follow_key_order());
+
+        let mapping = RowAddrRemap::direct(HashMap::from([(1, Some(11))]));
+        let (_remap_dir, remap_store) = test_util::index_store();
+        unsorted
+            .remap(&mapping, remap_store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_bitmap_contents(remap_store.as_ref()).await,
+            vec![
+                (Some("a".to_string()), vec![0]),
+                (Some("b".to_string()), vec![11]),
+                (Some("c".to_string()), vec![2]),
+            ]
+        );
 
         let (_sorted_dir, sorted_store) = test_util::index_store();
         BitmapIndexPlugin::train_bitmap_index(
