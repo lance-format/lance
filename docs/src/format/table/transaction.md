@@ -140,11 +140,7 @@ These operations conflict with delete but can be retried:
 
 - Merge (only if there are overlapping fragments)
 - Rewrite (only if there are overlapping fragments)
-- DataReplacement (only if fragments overlap and `data_change` is either true or absent)
-
-A delete can rebase over an overlapping DataReplacement with `data_change` set to false. The replacement preserves the
-values used by the delete predicate and the physical row offsets used by the deletion vector. For each fragment the
-delete updates, the rebased transaction uses the current data files.
+- DataReplacement (only if there are overlapping fragments)
 
 These operations conflict with delete but can potentially be rebased. The deletion
 masks from the two operations will be merged. However, if both operations modified
