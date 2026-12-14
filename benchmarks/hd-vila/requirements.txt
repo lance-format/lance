@@ -2,5 +2,6 @@ ruff
 ray[data]
 yt-dlp
 pylance
-lancedb
+# 0.5.0 imports Index from lance.dataset and lacks max_bytes_per_file in write_lance.
+lance-ray @ git+https://github.com/lance-format/lance-ray.git@2fd48cfd3edbbb4ebb43db2cec9fdce87f2bb2f7
 pyarrow>15.0

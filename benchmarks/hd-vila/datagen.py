@@ -12,18 +12,16 @@ from collections import defaultdict
 from pathlib import Path
 from subprocess import check_call
 from tempfile import TemporaryDirectory
-from typing import Any, Generator, List, Tuple
+from typing import Iterator, List, Tuple
 
+import lance_ray
 import pyarrow as pa
 import ray
 import yt_dlp as youtube_dl
-from lance.ray.sink import _register_hooks
 
 FORMAT_IDS = {
     "720p": "22",
 }
-
-_register_hooks()
 
 
 ZERO_DATETIME = datetime.datetime.strptime("00:00:00.000", "%H:%M:%S.%f")
@@ -106,18 +104,16 @@ def cut_clip(video_path: Path, start: float, duration: float, output_path: Path)
     )
 
 
-def transform_clip(
-    batch: pa.Table, cut_clips: bool = False
-) -> Generator[None, dict[str, Any], None]:
+def transform_clip(batch: pa.Table, cut_clips: bool = False) -> Iterator[pa.Table]:
     """Transform a row of the dataset."""
-    for idx, video_id in enumerate(batch["video_id"]):
+    for idx, video_id in enumerate(batch["video_id"].to_pylist()):
         results = defaultdict(list)
         with TemporaryDirectory() as dl_dir:
             video_path = download_youtube(video_id, Path(dl_dir))
             if video_path is None:
                 continue
             if cut_clips:
-                for clip in batch["clip"][idx]:
+                for clip in batch["clip"][idx].as_py():
                     clip_id = clip["clip_id"]
                     start, duration = parse_span(clip["span"])
                     logging.debug(
@@ -141,21 +137,32 @@ def transform_clip(
                 results["duration"].append(0)
                 with video_path.open("rb") as f:
                     results["video"].append(f.read())
-        yield results
+        if results:
+            yield pa.Table.from_pydict(results, schema=SCHEMA)
 
 
 def dataset_generator(args):
     obj_store_memory = args.ray_object_store_memory_gb * 1024**3
     ray.init(object_store_memory=obj_store_memory)
-    context = ray.data.DataContext.get_current()
-    context.execution_options.resource_limits.object_store_memory = obj_store_memory
+    options = ray.data.DataContext.get_current().execution_options
+    options.resource_limits = options.resource_limits.copy(
+        object_store_memory=obj_store_memory
+    )
 
-    ds = ray.data.read_json(args.input, override_num_blocks=8)
+    ds = ray.data.read_json(args.input, override_num_blocks=args.concurrency)
     if args.limit:
         ds = ds.limit(args.limit)
-    ds.repartition(8).materialize().write_lance(
+    videos = ds.map_batches(
+        transform_clip,
+        batch_format="pyarrow",
+        batch_size=args.batch,
+        compute=ray.data.TaskPoolStrategy(size=args.concurrency),
+    )
+    lance_ray.write_lance(
+        videos,
         args.output,
-        transform=transform_clip,
+        # Avoid buffering a large number of video blobs to fill a write task.
+        min_rows_per_file=1,
         max_rows_per_file=args.max_rows_per_file,
         max_bytes_per_file=args.max_gb_per_file * 1024**3,
         schema=SCHEMA,
