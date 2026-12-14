@@ -3,7 +3,9 @@
 
 //! Sparse structure composed with independently scheduled value storage.
 
-use super::super::field::fixed_width_decoded_bytes;
+use super::super::field::{
+    EmptyMaterialization, empty_materialization_bytes, fixed_width_decoded_bytes,
+};
 use super::super::structural_encoder::{
     DensePageEncoding, FixedSizeListFallback, FixedSizeListLayouts, FixedSizeListPage,
     FixedSizeListRequest, PageFinalizer, PrimitiveEncodeAttempt,
@@ -1249,6 +1251,7 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
         let structural_projection = self.structural_projection.clone();
         let row_scale = self.row_scale;
         let rows = self.rows;
+        let has_no_values = matches!(self.values, ValueStorage::None);
         Ok(vec![PageLoadTask {
             num_rows,
             decoder_fut: async move {
@@ -1257,6 +1260,7 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
                     decoders.push_back((task.decoder_fut.await?, task.num_rows));
                 }
                 Ok(Box::new(PlanarSparseDecoder {
+                    has_no_values,
                     structural_projection,
                     ranges: ranges.into(),
                     range_offset: 0,
@@ -1276,6 +1280,7 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
 }
 
 struct PlanarSparseDecoder {
+    has_no_values: bool,
     structural_projection: Option<super::super::structure::StructuralProjection>,
     ranges: VecDeque<Range<u64>>,
     range_offset: u64,
@@ -1406,9 +1411,10 @@ impl PlanarSparseDecoder {
             match self.data_type {
                 DataType::Utf8 | DataType::Binary => 4,
                 DataType::LargeUtf8 | DataType::LargeBinary => 8,
+                DataType::Struct(_) | DataType::FixedSizeList(..) => 0,
                 _ => {
                     return Err(Error::not_supported(
-                        "Sparse byte planning requires binary or string values",
+                        "Sparse byte planning requires binary, string or packed Struct values",
                     ));
                 }
             }
@@ -1458,9 +1464,14 @@ impl PlanarSparseDecoder {
             // Child builders partition capacity between values and validity.
             // Allow another copy of the payload for buffer growth; the field
             // separately counts materialized child buffers and allocation padding.
-            fixed_width_decoded_bytes(&self.data_type, leaf_slots, true)?.ok_or_else(|| {
-                Error::not_supported("Sparse composite values are not fixed-width")
-            })?
+            match fixed_width_decoded_bytes(&self.data_type, leaf_slots, true)? {
+                Some(bytes) => bytes,
+                None => empty_materialization_bytes(
+                    &self.data_type,
+                    leaf_slots,
+                    EmptyMaterialization::Null,
+                )?,
+            }
         } else {
             missing_offsets
                 .checked_mul(offset_width)
@@ -1477,7 +1488,14 @@ impl PlanarSparseDecoder {
                 // bytes. Zero width requests allocation bounds without requiring
                 // a codec payload estimate; schema sizing covers restored values.
                 decoder
-                    .decoded_repeated_bytes(take, Some(0))?
+                    .decoded_repeated_bytes(
+                        take,
+                        if is_composite {
+                            bits_per_value
+                        } else {
+                            Some(0)
+                        },
+                    )?
                     .bytes
                     .checked_mul(2)
                     .ok_or_else(overflow)?
@@ -1507,6 +1525,21 @@ impl PlanarSparseDecoder {
 }
 
 impl StructuralPageDecoder for PlanarSparseDecoder {
+    fn decoded_projection_size(&self, num_rows: u64) -> Result<Option<RepeatedSizeEstimate>> {
+        let Some(projection) = &self.structural_projection else {
+            return Ok(None);
+        };
+        if num_rows == 0 {
+            return Ok(Some(RepeatedSizeEstimate::default()));
+        }
+        let rows = self.outer_rows(num_rows)?;
+        let selection = self.selected_structure(rows)?;
+        let max_items = Self::item_bound(&selection.plan, rows);
+        Ok(Some(
+            projection.estimate(max_items, selection.plan.layers.len())?,
+        ))
+    }
+
     fn num_rows(&self) -> u64 {
         self.num_rows
     }
@@ -1526,7 +1559,7 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
             self.state.plan.num_visible_items,
             "planar null byte planning",
         )?;
-        if !selected.positions.is_empty() {
+        if !self.has_no_values && !selected.positions.is_empty() {
             return Ok(None);
         }
         // This is the same empty value-task selection that decode restores
@@ -3037,6 +3070,7 @@ mod tests {
 
     fn null_decoder(rows: u64, data_type: DataType) -> PlanarSparseDecoder {
         PlanarSparseDecoder {
+            has_no_values: false,
             structural_projection: None,
             ranges: VecDeque::from([0..rows]),
             range_offset: 0,
@@ -4142,7 +4176,7 @@ mod tests {
         } else if retained {
             "dictionary values covering every slot"
         } else if matches!(&layout, UnsupportedLayout::Type) {
-            "requires binary or string values"
+            "requires binary, string or packed Struct values"
         } else {
             "requires loaded structural layers and variable values"
         };
@@ -4238,7 +4272,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("requires binary or string values")
+                    .contains("requires binary, string or packed Struct values")
             );
         }
         assert_eq!(decoder.range_offset, 0);
