@@ -199,7 +199,8 @@ impl BlockCompressor for FsstBlockEncoder {
 
 #[derive(Debug)]
 pub(crate) struct FsstBlockDecompressor {
-    decoder: Box<FsstDecompressor>,
+    // The scheduler owns this codec behind an Arc and charges its concrete size.
+    decoder: FsstDecompressor,
     bits_per_offset: u64,
     symbol_count: Option<u8>,
 }
@@ -238,7 +239,7 @@ impl FsstBlockDecompressor {
             ));
         }
         Ok(Self {
-            decoder: Box::new(decoder),
+            decoder,
             bits_per_offset: flat.bits_per_value,
             symbol_count: (table[3] == 1).then_some(table[0]),
         })
