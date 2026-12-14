@@ -189,6 +189,20 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[idx] != -1
 
 
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_masked_vectors(metric):
+    # The child values under a null list can still be valid embeddings.
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([1, 0, 0, 1, 1, 0, 0, 1], type=pa.float32()),
+        2,
+        mask=pa.array([False, True, True, False]),
+    )
+    model = KMeans(2, metric=metric, centroids=torch.eye(2), device="cpu")
+
+    assert model.transform(vectors.slice(1)).tolist() == [-1, -1, 1]
+    assert model.transform(vectors.slice(1, 2)).tolist() == [-1, -1]
+
+
 @pytest.mark.parametrize("as_tensor", [False, True])
 def test_kmeans_transform_sliced_arrow_vectors(as_tensor):
     data = np.arange(80, dtype=np.float32).reshape(10, 8)

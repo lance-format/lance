@@ -322,8 +322,13 @@ class KMeans:
     def transform(
         self, data: Union[pa.Array, np.ndarray, torch.Tensor]
     ) -> torch.Tensor:
-        """Transform the input data to cluster ids for each row."""
+        """Return a cluster ID per row, with -1 for null fixed-size lists."""
         assert self.centroids is not None
 
-        data = self._to_tensor(data)
-        return self._transform(data)[0]
+        ids = self._transform(self._to_tensor(data))[0]
+        if isinstance(data, pa.FixedSizeListArray) and data.null_count:
+            # The child values used for distance computation do not carry the
+            # parent list's validity bitmap.
+            mask = torch.from_numpy(data.is_null().to_numpy(zero_copy_only=False))
+            ids.masked_fill_(mask.to(ids.device), -1)
+        return ids
