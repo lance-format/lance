@@ -147,13 +147,26 @@ increments the shared major version number.</p>
 </ul>
 <h2 id="unreleased">Unreleased<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
 <ul>
-<li>Full-text dataset searches previously treated Python's <code>fuzziness=None</code> and
+<li>
+<p>With <code>analyzer="code"</code> and <code>split_identifiers=True</code>, full-text search now
+  finds <code>__init__</code> by its subword <code>init</code>. Rebuild existing indices that use
+  identifier splitting after upgrading so searches for <code>init</code> include older
+  rows. If the index also uses <code>preserve_original=False</code>, even a query for
+  <code>__init__</code> can miss older rows until the rebuild. With the default
+  <code>preserve_original=True</code>, the original spelling still matches. Call
+  <code>create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)</code>
+  with the original options. Indices with the default <code>split_identifiers=False</code>
+  need no rebuild. See <a href="../full_text_search/#maintain-full-text-indexes">Maintain full-text indexes</a>.</p>
+</li>
+<li>
+<p>Full-text dataset searches previously treated Python's <code>fuzziness=None</code> and
   Java's <code>Optional.empty()</code> as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact
   matching, pass <code>fuzziness=0</code> to Python's <code>MatchQuery</code> or <code>Optional.of(0)</code>
   to Java's <code>FullTextQuery.match</code>. Omitting the fuzziness argument in either
   language also selects exact matching. See
-  <a href="../full_text_search/#boolean-and-fuzzy-queries">Boolean and fuzzy queries</a>.</li>
+  <a href="../full_text_search/#boolean-and-fuzzy-queries">Boolean and fuzzy queries</a>.</p>
+</li>
 </ul>
 <h2 id="1500">15.0.0<a class="headerlink" href="#1500" title="Permanent link">&para;</a></h2>
 <ul>
