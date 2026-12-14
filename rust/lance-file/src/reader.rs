@@ -3001,6 +3001,7 @@ impl FileReader {
         .await
     }
 
+    /// Read the selected columns. Both `batch_size` and `batch_readahead` must be positive.
     pub async fn read_stream_projected(
         &self,
         params: ReadBatchParams,
@@ -3025,7 +3026,9 @@ impl FileReader {
     /// Use the stored types in the projection. The stream reports the view
     /// schema even when no rows match. Requires structural encoding (2.1+)
     /// without blob descriptor expansion. Each value must be shorter than
-    /// `u32::MAX` bytes. Both batch_size and batch_readahead must be positive.
+    /// `u32::MAX` bytes. Both `batch_size` and `batch_readahead` must be positive.
+    /// Dictionary-encoded pages expand to values per page. The output does
+    /// not promise direct reuse of dictionary buffers.
     ///
     /// ```
     /// # use lance_file::reader::{FileReader, FilterExpression};
@@ -3045,7 +3048,7 @@ impl FileReader {
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
-        let stream = Box::pin(self.core.read_stream_for_projection(
+        Box::pin(self.core.read_stream_for_projection(
             params,
             batch_size,
             batch_readahead,
@@ -3053,21 +3056,13 @@ impl FileReader {
             filter,
             StreamMode::ByteViews,
         ))
-        .await?;
-        let schema = stream.schema();
-        if schema.metadata.is_empty() {
-            return Ok(stream);
-        }
-        // The root StructArray carries field metadata only. Attach the view
-        // stream's schema metadata without copying the decoded columns.
-        let output = schema.clone();
-        let batches = stream.map(move |batch| Ok(batch?.with_schema(output.clone())?));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+        .await
     }
 
     /// Prefer inline decode for a small structural read, even when it spans
     /// multiple output batches. The regular batch limits and decoder options
     /// still apply. Larger requests use the normal parallel decode path.
+    /// Both `batch_size` and `batch_readahead` must be positive.
     #[doc(hidden)]
     pub async fn read_stream_projected_with_inline_decode(
         &self,
@@ -3123,6 +3118,7 @@ impl FileReader {
         )))
     }
 
+    /// Read the base projection. Both `batch_size` and `batch_readahead` must be positive.
     pub async fn read_stream(
         &self,
         params: ReadBatchParams,

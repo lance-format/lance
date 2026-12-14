@@ -4207,6 +4207,18 @@ async fn byte_views_are_scoped_to_the_read() {
         .await
         .unwrap();
     let output = stream.schema();
+    let ordinary = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            2,
+            0,
+            FilterExpression::no_filter(),
+        )
+        .await;
+    assert!(matches!(
+        ordinary,
+        Err(lance_core::Error::InvalidInput { .. })
+    ));
     for (batch_size, readahead) in [(0, 1), (1, 0)] {
         let result = reader
             .read_stream_with_byte_views(

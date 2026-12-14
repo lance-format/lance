@@ -23,7 +23,7 @@ use crate::{
     repdef::{CompositeRepDefUnraveler, RepDefBuilder},
 };
 use arrow_array::{Array, ArrayRef, StructArray, cast::AsArray};
-use arrow_schema::{DataType, Fields};
+use arrow_schema::{DataType, Fields, SchemaRef};
 use futures::{
     FutureExt, StreamExt, TryStreamExt,
     future::BoxFuture,
@@ -385,6 +385,7 @@ pub struct StructuralStructDecoder {
     children: Vec<Box<dyn StructuralFieldDecoder>>,
     data_type: DataType,
     child_fields: Fields,
+    pub(crate) view_schema: Option<SchemaRef>,
     // The root decoder is slightly different because it cannot have nulls
     is_root: bool,
     // Includes inherited Struct nulls, which do not change the child schema.
@@ -400,17 +401,20 @@ impl StructuralStructDecoder {
         is_root: bool,
         nullable: bool,
     ) -> Result<Self> {
-        Self::new_with_output(fields.clone(), fields, should_validate, is_root, nullable)
+        Self::new_with_output(fields, None, should_validate, is_root, nullable)
     }
 
     pub(crate) fn new_with_output(
         fields: Fields,
-        output: Fields,
+        view_schema: Option<SchemaRef>,
         should_validate: bool,
         is_root: bool,
         nullable: bool,
     ) -> Result<Self> {
         let nullable = !is_root && nullable;
+        let output = view_schema
+            .as_ref()
+            .map_or_else(|| fields.clone(), |schema| schema.fields.clone());
         if fields.len() != output.len() {
             return Err(Error::internal(format!(
                 "Expected {} output fields, got {}",
@@ -443,6 +447,7 @@ impl StructuralStructDecoder {
             data_type: DataType::Struct(fields),
             children,
             child_fields: output,
+            view_schema,
             is_root,
             nullable,
             column_contexts: None,

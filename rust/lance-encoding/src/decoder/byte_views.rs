@@ -239,11 +239,20 @@ mod tests {
         let input = StringArray::from(vec![Some(large.as_str()), Some(selected), None, Some("")]);
         let slice = input.slice(1, 3);
         drop(input);
-        let output = views::<Utf8Type, StringViewType>(vec![slice], 3, None).unwrap();
+        // This page has no slice offset or other owners. Only capacity
+        // distinguishes the allocation from a compact output buffer.
+        let mut bytes = Vec::with_capacity(64 * 1024);
+        bytes.extend_from_slice(selected.as_bytes());
+        let prefix = StringArray::new(
+            OffsetBuffer::from_lengths([selected.len()]),
+            bytes.into(),
+            None,
+        );
+        let output = views::<Utf8Type, StringViewType>(vec![slice, prefix], 4, None).unwrap();
         let views = output.as_string_view();
         assert_eq!(
             views.iter().collect::<Vec<_>>(),
-            [Some(selected), None, Some("")]
+            [Some(selected), None, Some(""), Some(selected)]
         );
         assert!(views.get_buffer_memory_size() < 1024);
     }
