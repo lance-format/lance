@@ -83,8 +83,8 @@ pub mod cache;
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use async_trait::async_trait;
 use lance_core::Result;
+use lance_derive::async_trait;
 use lance_io::object_store::uri_to_url;
 use lance_namespace::models::Identity;
 

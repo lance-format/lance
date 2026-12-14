@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use async_trait::async_trait;
 use datafusion::physical_plan::SendableRecordBatchStream as DataFusionRecordBatchStream;
 use futures::Stream;
 use lance_core::{Result, datatypes::Schema};
 use lance_datafusion::utils::{StreamingWriteSource, from_datafusion_stream};
+use lance_derive::async_trait;
 use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource as RuntimeWriteSource};
@@ -45,7 +45,9 @@ pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;
 pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 pub use lance_table_runtime::write::{
-    AutoCleanupParams, ExternalBlobMode, GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode,
+    AutoCleanupParams, DeletionArtifacts, DeletionWriteOptions, ExternalBlobMode, FragmentDeletion,
+    GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, UpdatedDeletionFile, WriteMode,
+    WrittenFragments,
 };
 pub(crate) use lance_table_runtime::write::{
     cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,
@@ -484,17 +486,21 @@ mod tests {
         StringViewArray, StructArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
-    use async_trait::async_trait;
     use datafusion::{error::DataFusionError, physical_plan::stream::RecordBatchStreamAdapter};
     use datafusion_physical_plan::RecordBatchStream;
+    #[cfg(feature = "aws")]
+    use futures::StreamExt;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datafusion::chunker::chunk_stream;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+    use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
     use lance_file::versions::v1::reader::FileReader as V1FileReader;
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    #[cfg(feature = "aws")]
+    use lance_io::object_store::ObjectStoreRegistry;
     use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
     use lance_io::stream::RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter;
     use lance_io::traits::Reader;
@@ -503,6 +509,228 @@ mod tests {
         VariantArray, json_to_variant, shred_variant, unshred_variant, variant_to_json,
     };
     use rstest::rstest;
+    #[cfg(feature = "aws")]
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+
+    #[cfg(feature = "aws")]
+    async fn mock_s3_data_put(
+        status: u16,
+        disable_conditional_put: bool,
+    ) -> (MockServer, Arc<ObjectStore>, Path) {
+        let server = MockServer::start().await;
+        let response = match status {
+            200 => ResponseTemplate::new(200).insert_header("etag", "\"data-file\""),
+            _ => ResponseTemplate::new(412).set_body_string(
+                "<Error><Code>PreconditionFailed</Code><Message>Object exists</Message></Error>",
+            ),
+        };
+        Mock::given(method("PUT"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut storage_options = HashMap::from([
+            ("endpoint".into(), server.uri()),
+            ("region".into(), "us-east-1".into()),
+            ("access_key_id".into(), "test".into()),
+            ("secret_access_key".into(), "test".into()),
+            ("allow_http".into(), "true".into()),
+            ("use_opendal".into(), "false".into()),
+        ]);
+        if disable_conditional_put {
+            storage_options.insert("aws_conditional_put".into(), "disabled".into());
+        }
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                storage_options,
+            ))),
+            ..Default::default()
+        };
+        let (object_store, base_dir) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "s3://bucket/table",
+            &store_params,
+        )
+        .await
+        .unwrap();
+        (server, object_store, base_dir)
+    }
+
+    #[cfg(feature = "aws")]
+    async fn assert_only_s3_data_put(
+        server: &MockServer,
+        data_dir: &str,
+        expected_header: Option<&str>,
+    ) -> Request {
+        let mut requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "expected one PUT and no other S3 requests, got {:?}",
+            requests
+                .iter()
+                .map(|request| (&request.method, &request.url))
+                .collect::<Vec<_>>()
+        );
+        let request = requests.pop().unwrap();
+        let (parent, filename) = request.url.path().rsplit_once('/').unwrap();
+        assert_eq!(request.method.as_str(), "PUT");
+        assert_eq!(parent, data_dir);
+        assert!(filename.ends_with(".lance"));
+        assert!(request.url.query().is_none());
+        assert_eq!(
+            request
+                .headers
+                .get("if-none-match")
+                .map(|value| value.to_str().unwrap()),
+            expected_header
+        );
+        request
+    }
+
+    #[cfg(feature = "aws")]
+    fn assert_s3_conditional_create_conflict(error: &Error) {
+        let cause: &(dyn std::error::Error + 'static) = error;
+        assert!(
+            std::iter::successors(Some(cause), |error| error.source()).any(|error| matches!(
+                error.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::AlreadyExists { .. })
+            )),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("single PUT"), "{error}");
+    }
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::default_mode(false, 200, Some("*"), 1024)]
+    #[case::existing_object(false, 412, Some("*"), 1024)]
+    #[case::existing_object_at_row_limit(false, 412, Some("*"), 3)]
+    #[case::disabled(true, 200, None, 1024)]
+    #[tokio::test]
+    async fn test_s3_single_put_for_new_data_file(
+        #[case] disable_conditional_put: bool,
+        #[case] status: u16,
+        #[case] expected_header: Option<&str>,
+        #[case] max_rows_per_file: usize,
+    ) {
+        let (server, object_store, base_dir) =
+            mock_s3_data_put(status, disable_conditional_put).await;
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+
+        let result = write_fragments_internal(
+            ConcreteFileVersion::V2_2,
+            None,
+            object_store,
+            &base_dir,
+            schema,
+            stream,
+            WriteParams {
+                max_rows_per_file,
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+
+        let request = assert_only_s3_data_put(&server, "/bucket/table/data", expected_header).await;
+        if status == 412 {
+            assert_s3_conditional_create_conflict(&result.unwrap_err());
+        } else {
+            let (fragments, _) = result.unwrap();
+            assert_eq!(fragments.len(), 1);
+            assert_eq!(fragments[0].physical_rows, Some(3));
+            assert_eq!(
+                request.url.path(),
+                format!("/bucket/table/data/{}", fragments[0].files[0].path),
+            );
+            assert_eq!(
+                fragments[0].files[0].file_size_bytes.get().unwrap().get(),
+                request.body.len() as u64,
+            );
+        }
+    }
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::external_dataset_root(true, "/bucket/table/data")]
+    #[case::external_data_directory(false, "/bucket/table")]
+    #[tokio::test]
+    async fn test_s3_create_conflict_cleans_up_completed_fragment(
+        #[case] is_dataset_root: bool,
+        #[case] s3_data_dir: &str,
+    ) {
+        let (server, s3_store, s3_base) = mock_s3_data_put(412, false).await;
+        let completed_store = Arc::new(ObjectStore::memory());
+        let completed_base = Path::from("completed");
+        let completed_data_dir = if is_dataset_root {
+            completed_base.clone().join(DATA_DIR)
+        } else {
+            completed_base.clone()
+        };
+        let target_bases = vec![
+            TargetBaseInfo {
+                base_id: 1,
+                object_store: completed_store.clone(),
+                base_dir: completed_base,
+                is_dataset_root,
+            },
+            TargetBaseInfo {
+                base_id: 2,
+                object_store: s3_store.clone(),
+                base_dir: s3_base,
+                is_dataset_root,
+            },
+        ];
+        let batch = id_batch(3);
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let arrow_schema = batch.schema();
+        let batches = futures::stream::iter([Ok(batch.clone())]).chain(futures::stream::once({
+            let completed_store = completed_store.clone();
+            async move {
+                let files: Vec<_> = completed_store
+                    .list(Some(completed_data_dir))
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(files.len(), 1, "first fragment must already be written");
+                Ok(batch)
+            }
+        }));
+
+        let error = write_fragments_internal(
+            ConcreteFileVersion::V2_2,
+            None,
+            s3_store,
+            &Path::from("primary"),
+            schema,
+            Box::pin(RecordBatchStreamAdapter::new(arrow_schema, batches)),
+            WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            },
+            Some(target_bases),
+        )
+        .await
+        .unwrap_err();
+
+        assert_s3_conditional_create_conflict(&error);
+        assert_only_s3_data_put(&server, s3_data_dir, Some("*")).await;
+        assert!(
+            completed_store
+                .list(None)
+                .try_next()
+                .await
+                .unwrap()
+                .is_none(),
+            "completed fragment should be cleaned up after the later conflict"
+        );
+    }
 
     async fn scan_sorted_ids(dataset: &Dataset) -> Vec<i32> {
         let batches = dataset
@@ -1106,6 +1334,67 @@ mod tests {
                 .to_string()
                 .contains("cannot exceed the fragment row capacity"),
             "{error}"
+        );
+    }
+
+    /// A file that closes early for its byte budget must not let the next file
+    /// cross `max_rows_per_file`. The stream is chunked at `max_rows_per_file`
+    /// from its start, so a file that finished early no longer lines up with
+    /// the chunks and has to cut the next one at the room it has left.
+    #[tokio::test]
+    async fn test_max_rows_per_file_after_byte_triggered_close() {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "value",
+            DataType::LargeBinary,
+            false,
+        )]));
+        let batch = |rows: Vec<&[u8]>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(LargeBinaryArray::from(rows)) as ArrayRef],
+            )
+            .unwrap()
+        };
+        // The first batch alone crosses `max_bytes_per_file`, so the writer
+        // closes its file after three rows. The next chunks hold 7 and 10 rows,
+        // which must be split at the file boundary instead of landing in one
+        // 17-row file.
+        let large = vec![b'a'; 1024 * 1024];
+        let batches = vec![
+            Ok(batch(vec![large.as_slice(); 3])),
+            Ok(batch(vec![&b"x"[..]; 7])),
+            Ok(batch(vec![&b"y"[..]; 10])),
+        ];
+        let reader = RecordBatchIterator::new(batches, schema.clone());
+
+        let dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 10,
+                max_rows_per_group: 10,
+                max_bytes_per_file: 10_000,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                file_writer_options: Some(FileWriterOptions {
+                    data_cache_bytes: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let row_counts = dataset
+            .manifest()
+            .fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows.unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 20);
+        assert!(
+            row_counts.iter().all(|rows| *rows <= 10),
+            "fragment rows {row_counts:?} exceeded max_rows_per_file=10"
         );
     }
 
@@ -2725,8 +3014,8 @@ mod tests {
         use std::io::{self, ErrorKind};
         use std::sync::Arc;
 
-        use async_trait::async_trait;
         use futures::stream::BoxStream;
+        use lance_derive::async_trait;
         use object_store::{
             CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
             PutMultipartOptions, PutOptions, PutPayload, PutResult,

@@ -44,12 +44,14 @@
 //!
 //! ## Supported Types
 //!
-//! - 32-bit floating point (f32)
-//! - 64-bit floating point (f64)
+//! - 16-bit values (Lance 2.3 only): Arrow `Float16` and `lance.bfloat16`
+//! - 32-bit values (f32, 32-bit timestamps and similar)
+//! - 64-bit values (f64, 64-bit timestamps and similar)
 //!
 //! ## Chunk Handling
 //!
 //! - The default maximum chunk size depends on data type:
+//!   - 16-bit: 2048 values (4KB per chunk)
 //!   - f32: 1024 values (4KB per chunk)
 //!   - f64: 512 values (4KB per chunk)
 //! - Lance 2.2 and later support an explicit byte target for chunks
@@ -57,10 +59,14 @@
 //! - Non-last chunks always contain power-of-2 values
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
+use arrow_schema::DataType;
+use futures::future::join_all;
 #[cfg(target_arch = "x86_64")]
 use lance_core::utils::cpu::CpuFeatures;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 
 use crate::buffer::LanceBuffer;
@@ -70,16 +76,26 @@ use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
     MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor,
 };
-use crate::encodings::physical::block::{CompressionConfig, GeneralBufferCompressor};
+use crate::encodings::physical::block::{
+    BufferCompressor, CompressionConfig, GeneralBufferCompressor, LargePagesInFlight,
+};
 use crate::format::EncodingUtils;
 use crate::format::metadata::CompressiveEncoding;
 use crate::statistics::{GetStat, Stat};
+
+/// Number of chunk windows [`ByteStreamSplitEncoder::probe_rows_with_general`] compresses.
+const PROBE_WINDOWS: usize = 4;
+/// Largest window the probe compresses per chunk, bounding a probe to 32 KiB of input.
+const PROBE_WINDOW_BYTES: usize = 8 * 1024;
 
 /// Byte Stream Split encoder for floating point values
 ///
 /// This encoding splits floating point values by byte position and stores
 /// each byte stream separately. This improves compression ratios for
 /// floating point data with similar patterns.
+///
+/// 16-bit values are part of the unstable Lance 2.3 grammar only. Stable
+/// writers must keep selecting 32- or 64-bit values.
 #[derive(Debug, Clone)]
 pub struct ByteStreamSplitEncoder {
     bits_per_value: usize,
@@ -88,8 +104,8 @@ pub struct ByteStreamSplitEncoder {
 impl ByteStreamSplitEncoder {
     pub fn new(bits_per_value: usize) -> Self {
         assert!(
-            bits_per_value == 32 || bits_per_value == 64,
-            "ByteStreamSplit only supports 32-bit (f32) or 64-bit (f64) values"
+            matches!(bits_per_value, 16 | 32 | 64),
+            "ByteStreamSplit only supports 16, 32, or 64-bit values"
         );
         Self { bits_per_value }
     }
@@ -98,22 +114,22 @@ impl ByteStreamSplitEncoder {
         self.bits_per_value / 8
     }
 
-    /// Split whole FSL rows into byte streams, then compress each split chunk independently.
-    pub(super) fn compress_rows_with_general(
+    fn compress_chunk_range(
         &self,
-        data: &FixedWidthDataBlock,
-        rows_per_chunk: usize,
-        items_per_row: usize,
-        config: CompressionConfig,
-    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
-        let bytes_per_row = items_per_row * self.bytes_per_value();
-        let bytes_per_chunk = rows_per_chunk * bytes_per_row;
-        let num_rows = data.num_values / items_per_row as u64;
-        let mut split = vec![0; bytes_per_chunk.min(data.data.len())];
-        let mut compressed = Vec::new();
-        let mut chunks = Vec::with_capacity(data.data.len().div_ceil(bytes_per_chunk));
-        let compressor = GeneralBufferCompressor::get_compressor(config)?;
-        for input in data.data.chunks(bytes_per_chunk) {
+        data: &[u8],
+        chunk_lo: usize,
+        chunk_hi: usize,
+        bytes_per_row: usize,
+        bytes_per_chunk: usize,
+        compressor: &dyn BufferCompressor,
+    ) -> Result<(Vec<u8>, Vec<MiniBlockChunk>)> {
+        let byte_lo = chunk_lo * bytes_per_chunk;
+        let byte_hi = (chunk_hi * bytes_per_chunk).min(data.len());
+        let slice = &data[byte_lo..byte_hi];
+        let mut split = vec![0; bytes_per_chunk.min(slice.len())];
+        let mut compressed = Vec::with_capacity(slice.len());
+        let mut chunks = Vec::with_capacity(chunk_hi - chunk_lo);
+        for input in slice.chunks(bytes_per_chunk) {
             let output = &mut split[..input.len()];
             // SAFETY: input and output are separate buffers of equal length. Each
             // contains a whole number of rows, and thus of fixed-width leaf values.
@@ -137,6 +153,74 @@ impl ByteStreamSplitEncoder {
                 ),
             });
         }
+        Ok((compressed, chunks))
+    }
+
+    /// Estimate the savings of [`Self::compress_rows_with_general`] from a few chunks.
+    ///
+    /// Splits and compresses up to [`PROBE_WINDOWS`] windows taken at evenly spaced
+    /// chunk starts, each at most [`PROBE_WINDOW_BYTES`] of the chunk, and returns
+    /// `(raw_bytes, compressed_bytes)` over those windows. Sampling across the page
+    /// keeps a skewed first row from deciding for the whole page.
+    pub(crate) fn probe_rows_with_general(
+        &self,
+        data: &FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        compressor: &dyn BufferCompressor,
+    ) -> Result<(usize, usize)> {
+        let bytes_per_value = self.bytes_per_value();
+        let bytes_per_chunk = rows_per_chunk * items_per_row * bytes_per_value;
+        let num_chunks = data.data.len().div_ceil(bytes_per_chunk);
+        let window_bytes =
+            bytes_per_chunk.min(PROBE_WINDOW_BYTES) / bytes_per_value * bytes_per_value;
+        let num_windows = num_chunks.min(PROBE_WINDOWS);
+        let mut split = vec![0; window_bytes];
+        let mut compressed = Vec::with_capacity(num_windows * window_bytes);
+        let mut raw_bytes = 0;
+        for window in 0..num_windows {
+            let start = window * num_chunks / num_windows * bytes_per_chunk;
+            let end = (start + window_bytes).min(data.data.len());
+            let input = &data.data[start..end];
+            let output = &mut split[..input.len()];
+            // SAFETY: input and output are separate buffers of equal length. Chunk
+            // starts and the window length are multiples of the value width, and so
+            // is the page length, so the window holds whole values.
+            unsafe {
+                split_streams(
+                    input.as_ptr(),
+                    output.as_mut_ptr(),
+                    input.len() / bytes_per_value,
+                    bytes_per_value,
+                );
+            }
+            compressor.compress(output, &mut compressed)?;
+            raw_bytes += input.len();
+        }
+        Ok((raw_bytes, compressed.len()))
+    }
+
+    /// Split whole FSL rows into byte streams, then compress each split chunk independently.
+    pub(super) fn compress_rows_with_general(
+        &self,
+        data: &FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        config: CompressionConfig,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let bytes_per_row = items_per_row * self.bytes_per_value();
+        let bytes_per_chunk = rows_per_chunk * bytes_per_row;
+        let num_rows = data.num_values / items_per_row as u64;
+        let num_chunks = data.data.len().div_ceil(bytes_per_chunk);
+        let compressor = GeneralBufferCompressor::get_compressor(config)?;
+        let (compressed, chunks) = self.compress_chunk_range(
+            &data.data,
+            0,
+            num_chunks,
+            bytes_per_row,
+            bytes_per_chunk,
+            compressor.as_ref(),
+        )?;
         if compressed.len() >= data.data.len() {
             return Ok(None);
         }
@@ -154,15 +238,139 @@ impl ByteStreamSplitEncoder {
         )))
     }
 
+    /// Asynchronous counterpart of [`Self::compress_rows_with_general`] that fans out
+    /// independent chunk ranges across the CPU pool for large pages.
+    pub(crate) async fn compress_rows_with_general_async(
+        &self,
+        data: FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        config: CompressionConfig,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let compressor: Arc<dyn BufferCompressor> =
+            Arc::from(GeneralBufferCompressor::get_compressor(config)?);
+        self.compress_rows_with_compressor_async(
+            data,
+            rows_per_chunk,
+            items_per_row,
+            config,
+            compressor,
+        )
+        .await
+    }
+
+    async fn compress_rows_with_compressor_async(
+        &self,
+        data: FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        config: CompressionConfig,
+        compressor: Arc<dyn BufferCompressor>,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let bytes_per_row = items_per_row * self.bytes_per_value();
+        let bytes_per_chunk = rows_per_chunk * bytes_per_row;
+        let num_rows = data.num_values / items_per_row as u64;
+        let total = data.data.len();
+        let num_chunks = total.div_ceil(bytes_per_chunk);
+        let encoder = self.clone();
+
+        let in_flight = LargePagesInFlight::enter(total);
+        let num_tasks = in_flight.parallelism(total);
+        if num_tasks <= 1 || num_chunks <= 1 {
+            let (compressed, chunks) = spawn_cpu(move || {
+                encoder.compress_chunk_range(
+                    &data.data,
+                    0,
+                    num_chunks,
+                    bytes_per_row,
+                    bytes_per_chunk,
+                    compressor.as_ref(),
+                )
+            })
+            .await?;
+            if compressed.len() >= total {
+                return Ok(None);
+            }
+            let encoding = EncodingUtils::wrapped(
+                config,
+                EncodingUtils::byte_stream_split(self.bits_per_value as u64),
+            )?;
+            return Ok(Some((
+                MiniBlockCompressed {
+                    data: vec![LanceBuffer::from(compressed)],
+                    chunks,
+                    num_values: num_rows,
+                },
+                encoding,
+            )));
+        }
+
+        let chunks_per_task = num_chunks.div_ceil(num_tasks);
+        let raw = data.data;
+        let mut tasks = Vec::with_capacity(num_tasks);
+        let mut lo = 0;
+        while lo < num_chunks {
+            let hi = (lo + chunks_per_task).min(num_chunks);
+            let encoder = encoder.clone();
+            let raw = raw.clone();
+            let compressor = compressor.clone();
+            tasks.push(spawn_cpu(move || {
+                encoder.compress_chunk_range(
+                    &raw,
+                    lo,
+                    hi,
+                    bytes_per_row,
+                    bytes_per_chunk,
+                    compressor.as_ref(),
+                )
+            }));
+            lo = hi;
+        }
+
+        let parts = join_all(tasks)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let total_compressed: usize = parts.iter().map(|(buf, _)| buf.len()).sum();
+        if total_compressed >= total {
+            return Ok(None);
+        }
+
+        let (compressed, chunks) = spawn_cpu(move || {
+            let mut compressed = Vec::with_capacity(total_compressed);
+            let mut chunks = Vec::with_capacity(num_chunks);
+            for (buf, part_chunks) in parts {
+                compressed.extend_from_slice(&buf);
+                chunks.extend(part_chunks);
+            }
+            Ok::<_, Error>((compressed, chunks))
+        })
+        .await?;
+        let encoding = EncodingUtils::wrapped(
+            config,
+            EncodingUtils::byte_stream_split(self.bits_per_value as u64),
+        )?;
+        Ok(Some((
+            MiniBlockCompressed {
+                data: vec![LanceBuffer::from(compressed)],
+                chunks,
+                num_values: num_rows,
+            },
+            encoding,
+        )))
+    }
+
     fn max_chunk_size(&self) -> usize {
         // For ByteStreamSplit, total bytes = bytes_per_value * chunk_size
         // MAX_MINIBLOCK_BYTES = 8186
+        // For 16-bit (2 bytes): 8186 / 2 = 4093, so max chunk = 2048 (power of 2)
         // For f32 (4 bytes): 8186 / 4 = 2046, so max chunk = 1024 (power of 2)
         // For f64 (8 bytes): 8186 / 8 = 1023, so max chunk = 512 (power of 2)
         match self.bits_per_value {
+            16 => 2048,
             32 => 1024,
             64 => 512,
-            _ => unreachable!("ByteStreamSplit only supports 32 or 64 bit values"),
+            _ => unreachable!("ByteStreamSplit only supports 16, 32, or 64 bit values"),
         }
     }
 }
@@ -295,8 +503,8 @@ pub struct ByteStreamSplitDecompressor {
 impl ByteStreamSplitDecompressor {
     pub fn new(bits_per_value: usize) -> Self {
         assert!(
-            bits_per_value == 32 || bits_per_value == 64,
-            "ByteStreamSplit only supports 32-bit (f32) or 64-bit (f64) values"
+            matches!(bits_per_value, 16 | 32 | 64),
+            "ByteStreamSplit only supports 16, 32, or 64-bit values"
         );
         Self { bits_per_value }
     }
@@ -382,79 +590,85 @@ impl MiniBlockDecompressor for ByteStreamSplitDecompressor {
     }
 }
 
-/// Splits `num_values` elements of `bytes_per_value` (`4` or `8`) bytes from `src` into
-/// `bytes_per_value` contiguous byte streams in `dst`.
+/// Splits `num_values` elements of `bytes_per_value` (`2`, `4`, or `8`) bytes from `src`
+/// into `bytes_per_value` contiguous byte streams in `dst`.
 ///
 /// # Safety
 ///
 /// `src` must be valid for reads of `num_values * bytes_per_value` bytes, `dst` must be
 /// valid for non-overlapping writes of `num_values * bytes_per_value` bytes, and
-/// `bytes_per_value` must be `4` or `8`.
+/// `bytes_per_value` must be `2`, `4`, or `8`.
 #[inline]
 unsafe fn split_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_per_value: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if CpuFeatures::host().contains(CpuFeatures::AVX2) {
             match bytes_per_value {
+                2 => return x86_64_avx2::split_w2(src, dst, num_values),
                 4 => return x86_64_avx2::split_w4(src, dst, num_values),
                 8 => return x86_64_avx2::split_w8(src, dst, num_values),
-                _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+                _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
             }
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
+            2 => aarch64_neon::split_w2(src, dst, num_values),
             4 => aarch64_neon::split_w4(src, dst, num_values),
             8 => aarch64_neon::split_w8(src, dst, num_values),
-            _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+            _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
         }
     }
     // NEON is mandatory on aarch64 and covers every supported width, so the
     // scalar fallback is unreachable there and must not be compiled.
     #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
+        2 => split_scalar_range::<2>(src, dst, num_values, 0),
         4 => split_scalar_range::<4>(src, dst, num_values, 0),
         8 => split_scalar_range::<8>(src, dst, num_values, 0),
-        _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+        _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
     }
 }
 
-/// Reassembles `num_values` elements of `bytes_per_value` (`4` or `8`) bytes into `dst`
-/// from `bytes_per_value` contiguous byte streams in `src`.
+/// Reassembles `num_values` elements of `bytes_per_value` (`2`, `4`, or `8`) bytes into
+/// `dst` from `bytes_per_value` contiguous byte streams in `src`.
 ///
 /// # Safety
 ///
 /// `src` must be valid for reads of `num_values * bytes_per_value` bytes, `dst` must be
 /// valid for non-overlapping writes of `num_values * bytes_per_value` bytes, and
-/// `bytes_per_value` must be `4` or `8`.
+/// `bytes_per_value` must be `2`, `4`, or `8`.
 #[inline]
 unsafe fn unsplit_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_per_value: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if CpuFeatures::host().contains(CpuFeatures::AVX2) {
             match bytes_per_value {
+                2 => return x86_64_avx2::unsplit_w2(src, dst, num_values),
                 4 => return x86_64_avx2::unsplit_w4(src, dst, num_values),
                 8 => return x86_64_avx2::unsplit_w8(src, dst, num_values),
-                _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+                _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
             }
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
+            2 => aarch64_neon::unsplit_w2(src, dst, num_values),
             4 => aarch64_neon::unsplit_w4(src, dst, num_values),
             8 => aarch64_neon::unsplit_w8(src, dst, num_values),
-            _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+            _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
         }
     }
     // NEON is mandatory on aarch64 and covers every supported width, so the
     // scalar fallback is unreachable there and must not be compiled.
     #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
+        2 => unsplit_scalar_range::<2>(src, dst, num_values, 0),
         4 => unsplit_scalar_range::<4>(src, dst, num_values, 0),
         8 => unsplit_scalar_range::<8>(src, dst, num_values, 0),
-        _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+        _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
     }
 }
 
@@ -493,6 +707,71 @@ mod x86_64_avx2 {
     use std::arch::x86_64::*;
 
     use super::{split_scalar_range, unsplit_scalar_range};
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn split_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        // Within each 128-bit lane, gather the eight low bytes, then the eight high bytes.
+        let shuf = _mm256_setr_epi8(
+            0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3,
+            5, 7, 9, 11, 13, 15,
+        );
+        let dst0 = dst;
+        let dst1 = dst.add(num_values);
+
+        let mut i = 0usize;
+        while i + 32 <= num_values {
+            let base = src.add(i * 2);
+            let v0 = _mm256_loadu_si256(base.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(base.add(32).cast::<__m256i>());
+
+            // Reorder the 64-bit groups to `[low 0..8, low 8..16, high 0..8, high 8..16]`.
+            let p0 = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_shuffle_epi8(v0, shuf));
+            let p1 = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_shuffle_epi8(v1, shuf));
+
+            _mm256_storeu_si256(
+                dst0.add(i).cast::<__m256i>(),
+                _mm256_permute2x128_si256(p0, p1, 0x20),
+            );
+            _mm256_storeu_si256(
+                dst1.add(i).cast::<__m256i>(),
+                _mm256_permute2x128_si256(p0, p1, 0x31),
+            );
+
+            i += 32;
+        }
+
+        split_scalar_range::<2>(src, dst, num_values, i);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn unsplit_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        let src0 = src;
+        let src1 = src.add(num_values);
+
+        let mut i = 0usize;
+        while i + 32 <= num_values {
+            let s0 = _mm256_loadu_si256(src0.add(i).cast::<__m256i>());
+            let s1 = _mm256_loadu_si256(src1.add(i).cast::<__m256i>());
+
+            // Values 0..8 and 16..24, then values 8..16 and 24..32.
+            let lo = _mm256_unpacklo_epi8(s0, s1);
+            let hi = _mm256_unpackhi_epi8(s0, s1);
+
+            let out_base = dst.add(i * 2);
+            _mm256_storeu_si256(
+                out_base.cast::<__m256i>(),
+                _mm256_permute2x128_si256(lo, hi, 0x20),
+            );
+            _mm256_storeu_si256(
+                out_base.add(32).cast::<__m256i>(),
+                _mm256_permute2x128_si256(lo, hi, 0x31),
+            );
+
+            i += 32;
+        }
+
+        unsplit_scalar_range::<2>(src, dst, num_values, i);
+    }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn split_w4(src: *const u8, dst: *mut u8, num_values: usize) {
@@ -740,6 +1019,29 @@ mod aarch64_neon {
     use super::{split_scalar_range, unsplit_scalar_range};
 
     #[target_feature(enable = "neon")]
+    pub(super) unsafe fn split_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        let mut i = 0usize;
+        while i + 16 <= num_values {
+            let streams = vld2q_u8(src.add(i * 2));
+            vst1q_u8(dst.add(i), streams.0);
+            vst1q_u8(dst.add(num_values + i), streams.1);
+            i += 16;
+        }
+        split_scalar_range::<2>(src, dst, num_values, i);
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn unsplit_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        let mut i = 0usize;
+        while i + 16 <= num_values {
+            let streams = uint8x16x2_t(vld1q_u8(src.add(i)), vld1q_u8(src.add(num_values + i)));
+            vst2q_u8(dst.add(i * 2), streams);
+            i += 16;
+        }
+        unsplit_scalar_range::<2>(src, dst, num_values, i);
+    }
+
+    #[target_feature(enable = "neon")]
     pub(super) unsafe fn split_w4(src: *const u8, dst: *mut u8, num_values: usize) {
         let mut i = 0usize;
         while i + 16 <= num_values {
@@ -823,15 +1125,41 @@ mod aarch64_neon {
     }
 }
 
+/// Whether `mode` lets BSS consider values of `data_type`.
+///
+/// Automatic selection only considers floating-point values, whose sign and
+/// exponent bytes cluster after the split. Integer and temporal values have
+/// dedicated codecs (bitpacking, RLE, dictionary) that a split would otherwise
+/// displace whenever general compression is requested. An explicit `on` still
+/// applies to every supported width.
+pub fn bss_mode_applies_to(mode: BssMode, data_type: &DataType) -> bool {
+    mode != BssMode::Auto || matches!(data_type, DataType::Float32 | DataType::Float64)
+}
+
 /// Determine if BSS should be used based on mode and data characteristics
+///
+/// This applies to 32-bit and 64-bit values, the widths every file version
+/// can read. Lance 2.3 writers use [`should_use_half_float_bss`] for 16-bit
+/// floating-point values.
 pub fn should_use_bss(data: &FixedWidthDataBlock, mode: BssMode) -> bool {
-    // Only support 32-bit and 64-bit values
     // BSS is most effective for these common types (floats, timestamps, etc.)
-    // 16-bit values have limited benefit with only 2 streams
     if data.bits_per_value != 32 && data.bits_per_value != 64 {
         return false;
     }
+    should_split_streams(data, mode)
+}
 
+/// Determine if 16-bit BSS should be used for half-precision floats.
+///
+/// 16-bit byte stream split is only part of the Lance 2.3 grammar. The caller
+/// must check that the values are `Float16` or `lance.bfloat16`: those keep
+/// their sign and exponent in the high byte, which BSS groups into one stream.
+/// Other 16-bit values, such as plain `FixedSizeBinary(2)`, are not split.
+pub fn should_use_half_float_bss(data: &FixedWidthDataBlock, mode: BssMode) -> bool {
+    data.bits_per_value == 16 && should_split_streams(data, mode)
+}
+
+fn should_split_streams(data: &FixedWidthDataBlock, mode: BssMode) -> bool {
     let sensitivity = mode.to_sensitivity();
 
     // Fast paths
@@ -876,6 +1204,8 @@ fn evaluate_entropy_for_bss(data: &FixedWidthDataBlock, sensitivity: f32) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encodings::physical::block::{CompressionScheme, PARALLEL_MIN_BYTES};
+    use crate::encodings::physical::general::GeneralMiniBlockDecompressor;
     use rstest::rstest;
 
     #[test]
@@ -995,7 +1325,55 @@ mod tests {
         assert!(decompressed_fixed.data.is_empty());
     }
 
+    #[test]
+    fn test_16_bit_byte_order() {
+        let values = [0x1234_u16, 0xabcd];
+        let (compressed, encoding) = ByteStreamSplitEncoder::new(16)
+            .compress(
+                MiniBlockCompressionContext::new(0, true, true),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::reinterpret_vec(values.to_vec()),
+                    bits_per_value: 16,
+                    num_values: 2,
+                    block_info: BlockInfo::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(encoding, EncodingUtils::byte_stream_split(16));
+        assert_eq!(compressed.data[0].as_ref(), [0x34, 0xcd, 0x12, 0xab]);
+        let decoded = ByteStreamSplitDecompressor::new(16)
+            .decompress(compressed.data, 2)
+            .unwrap();
+        assert_eq!(
+            decoded.as_fixed_width_ref().unwrap().data.as_ref(),
+            [0x34, 0x12, 0xcd, 0xab]
+        );
+    }
+
+    #[test]
+    fn test_16_bit_default_chunks_hold_4_kib() {
+        let num_values = 5000_u64;
+        let (compressed, _) = ByteStreamSplitEncoder::new(16)
+            .compress(
+                MiniBlockCompressionContext::new(0, true, true),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(vec![7; num_values as usize * 2]),
+                    bits_per_value: 16,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }),
+            )
+            .unwrap();
+        let sizes: Vec<_> = compressed
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.buffer_sizes[0], chunk.log_num_values))
+            .collect();
+        assert_eq!(sizes, [(4096, 11), (4096, 11), (1808, 0)]);
+    }
+
     #[rstest]
+    #[case::w2(2, 16)]
     #[case::w4(4, 32)]
     #[case::w8(8, 64)]
     fn test_simd_matches_reference_across_boundary_lengths(
@@ -1013,25 +1391,11 @@ mod tests {
 
             // Verify single-chunk split & unsplit byte-for-byte against scalar reference
             if num_values > 0 && num_values <= encoder.max_chunk_size() {
+                // The format defines `output[j * n + i]` as byte `j` of value `i`.
                 let mut expected_split = vec![0u8; total_bytes];
-                // SAFETY: `input` and `expected_split` both contain `num_values * width` bytes.
-                // Each call passes the matching `num_values`, so `split_scalar_range` reads those
-                // values and writes every byte of the corresponding `WIDTH` interleaved output in
-                // bounds; the inactive width processes zero values.
-                unsafe {
-                    split_scalar_range::<4>(
-                        input.as_ptr(),
-                        expected_split.as_mut_ptr(),
-                        if width == 4 { num_values } else { 0 },
-                        0,
-                    );
-                    if width == 8 {
-                        split_scalar_range::<8>(
-                            input.as_ptr(),
-                            expected_split.as_mut_ptr(),
-                            num_values,
-                            0,
-                        );
+                for (value, bytes) in input.chunks_exact(width).enumerate() {
+                    for (byte_index, &byte) in bytes.iter().enumerate() {
+                        expected_split[byte_index * num_values + value] = byte;
                     }
                 }
 
@@ -1092,6 +1456,170 @@ mod tests {
         }
     }
 
+    /// The probe compresses one bounded window from each of four chunks spread
+    /// across the page, so a compressible prefix cannot decide for the page.
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_probe_rows_samples_spread_windows() {
+        let rows_per_chunk = 2;
+        let dimension = 2048;
+        let num_chunks = 16;
+        let chunk_values = rows_per_chunk * dimension;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let values: Vec<u32> = (0..num_chunks * chunk_values)
+            .map(|index| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                // Only the first chunk is constant.
+                if index < chunk_values {
+                    0
+                } else {
+                    state as u32
+                }
+            })
+            .collect();
+        let data = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(values),
+            bits_per_value: 32,
+            num_values: (num_chunks * chunk_values) as u64,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = GeneralBufferCompressor::get_compressor(CompressionConfig::new(
+            CompressionScheme::Lz4,
+            None,
+        ))
+        .unwrap();
+        let (raw, compressed) = ByteStreamSplitEncoder::new(32)
+            .probe_rows_with_general(&data, rows_per_chunk, dimension, compressor.as_ref())
+            .unwrap();
+        assert_eq!(raw, PROBE_WINDOWS * PROBE_WINDOW_BYTES);
+        // Three of four windows are noise, so the probe sees little savings.
+        assert!(compressed * 100 > raw * 70, "{compressed} of {raw}");
+    }
+
+    /// The SIMD kernels run on hosts that have them, so also pin the scalar
+    /// kernels to the byte order the format defines.
+    #[rstest]
+    #[case::w2(2)]
+    #[case::w4(4)]
+    #[case::w8(8)]
+    fn test_scalar_kernels_match_format(#[case] width: usize) {
+        for num_values in (0..=65).chain([1023, 1025]) {
+            let input: Vec<u8> = (0..num_values * width)
+                .map(|idx| (idx.wrapping_mul(97) ^ (idx >> 2)) as u8)
+                .collect();
+            let mut expected = vec![0u8; input.len()];
+            for (value, bytes) in input.chunks_exact(width).enumerate() {
+                for (byte_index, &byte) in bytes.iter().enumerate() {
+                    expected[byte_index * num_values + value] = byte;
+                }
+            }
+            let mut split = vec![0u8; input.len()];
+            let mut unsplit = vec![0u8; input.len()];
+            // SAFETY: all three buffers hold `num_values * WIDTH` bytes.
+            unsafe {
+                match width {
+                    2 => {
+                        split_scalar_range::<2>(input.as_ptr(), split.as_mut_ptr(), num_values, 0);
+                        unsplit_scalar_range::<2>(
+                            split.as_ptr(),
+                            unsplit.as_mut_ptr(),
+                            num_values,
+                            0,
+                        );
+                    }
+                    4 => {
+                        split_scalar_range::<4>(input.as_ptr(), split.as_mut_ptr(), num_values, 0);
+                        unsplit_scalar_range::<4>(
+                            split.as_ptr(),
+                            unsplit.as_mut_ptr(),
+                            num_values,
+                            0,
+                        );
+                    }
+                    _ => {
+                        split_scalar_range::<8>(input.as_ptr(), split.as_mut_ptr(), num_values, 0);
+                        unsplit_scalar_range::<8>(
+                            split.as_ptr(),
+                            unsplit.as_mut_ptr(),
+                            num_values,
+                            0,
+                        );
+                    }
+                }
+            }
+            assert_eq!(split, expected, "{num_values} values of {width} bytes");
+            assert_eq!(unsplit, input, "{num_values} values of {width} bytes");
+        }
+    }
+
+    /// Stable selection keeps 32- and 64-bit values; only the half-float
+    /// selector splits 16-bit values.
+    #[rstest]
+    #[case::half_float_on(16, BssMode::On, false, true)]
+    #[case::half_float_off(16, BssMode::Off, false, false)]
+    #[case::half_float_auto_low_entropy(16, BssMode::Auto, false, true)]
+    #[case::float32_on(32, BssMode::On, true, false)]
+    fn test_half_float_bss_selection(
+        #[case] bits_per_value: u64,
+        #[case] mode: BssMode,
+        #[case] expected_bss: bool,
+        #[case] expected_half_float_bss: bool,
+    ) {
+        use crate::statistics::ComputeStat;
+
+        // f16 values in [1, 2): the sign and exponent byte is constant.
+        let num_values = 256;
+        let data: Vec<u8> = (0..num_values)
+            .flat_map(|value| {
+                let bytes = (0x3c00_u16 | value as u16).to_le_bytes();
+                if bits_per_value == 16 {
+                    bytes.to_vec()
+                } else {
+                    [bytes, [0, 0]].concat()
+                }
+            })
+            .collect();
+        let mut block = FixedWidthDataBlock {
+            data: LanceBuffer::from(data),
+            bits_per_value,
+            num_values: num_values as u64,
+            block_info: BlockInfo::new(),
+        };
+        block.compute_stat();
+        assert_eq!(should_use_bss(&block, mode), expected_bss);
+        assert_eq!(
+            should_use_half_float_bss(&block, mode),
+            expected_half_float_bss
+        );
+    }
+
+    #[test]
+    fn test_half_float_bss_auto_rejects_high_entropy() {
+        use crate::statistics::ComputeStat;
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let data: Vec<u8> = (0..512)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut block = FixedWidthDataBlock {
+            data: LanceBuffer::from(data),
+            bits_per_value: 16,
+            num_values: 256,
+            block_info: BlockInfo::new(),
+        };
+        block.compute_stat();
+        let entropy = block.get_stat(Stat::BytePositionEntropy).unwrap();
+        assert_eq!(entropy.len(), 2);
+        assert!(!should_use_half_float_bss(&block, BssMode::Auto));
+    }
+
     #[test]
     fn test_invalid_buffer_size_rejected() {
         let encoder = ByteStreamSplitEncoder::new(32);
@@ -1116,5 +1644,137 @@ mod tests {
             .unwrap_err();
         assert!(matches!(decode_err, lance_core::Error::InvalidInput { .. }));
         assert!(decode_err.to_string().contains("Expected 16 bytes"));
+    }
+
+    #[rstest::rstest]
+    #[case::zstd_compressible(CompressionScheme::Zstd, true)]
+    #[case::lz4_compressible(CompressionScheme::Lz4, true)]
+    #[case::lz4_incompressible(CompressionScheme::Lz4, false)]
+    #[test_log::test(tokio::test)]
+    async fn test_bss_fsl_general_parallel_matches_sequential(
+        #[case] scheme: CompressionScheme,
+        #[case] compressible: bool,
+    ) {
+        // Cohere-like FSL<f32>[1024]: 2304 rows * 1024 * 4 = 9 MiB (> PARALLEL_MIN_BYTES),
+        // 2 rows per chunk = 1152 independent 8 KiB chunks.
+        let rows = 2304usize;
+        let items_per_row = 1024usize;
+        let rows_per_chunk = 2usize;
+        let num_values = rows * items_per_row;
+        let floats: Vec<f32> = if compressible {
+            (0..num_values)
+                .map(|i| 0.5 + ((i % 32) as f32) * 0.0005)
+                .collect()
+        } else {
+            let mut state = 0xfeed_face_cafe_beef_u64;
+            (0..num_values)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    f32::from_bits(state as u32)
+                })
+                .collect()
+        };
+        let raw_bytes: Vec<u8> = bytemuck::cast_slice(&floats).to_vec();
+        let block = FixedWidthDataBlock {
+            data: LanceBuffer::from(raw_bytes.clone()),
+            bits_per_value: 32,
+            num_values: num_values as u64,
+            block_info: BlockInfo::new(),
+        };
+        let encoder = ByteStreamSplitEncoder::new(32);
+        let config = CompressionConfig::new(scheme, None);
+
+        let seq = encoder
+            .compress_rows_with_general(&block, rows_per_chunk, items_per_row, config)
+            .unwrap();
+        let par = encoder
+            .compress_rows_with_general_async(block, rows_per_chunk, items_per_row, config)
+            .await
+            .unwrap();
+
+        if !compressible {
+            assert!(seq.is_none());
+            assert!(par.is_none());
+            return;
+        }
+        let (seq_compressed, seq_encoding) = seq.expect("compressible BSS+general should compress");
+        let (par_compressed, par_encoding) = par.expect("async BSS+general should compress");
+        assert_eq!(seq_encoding, par_encoding);
+        assert_eq!(seq_compressed.num_values, par_compressed.num_values);
+        assert_eq!(seq_compressed.data.len(), 1);
+        assert_eq!(par_compressed.data.len(), 1);
+        assert_eq!(
+            seq_compressed.data[0].as_ref(),
+            par_compressed.data[0].as_ref()
+        );
+        assert_eq!(seq_compressed.chunks.len(), par_compressed.chunks.len());
+        for (a, b) in seq_compressed.chunks.iter().zip(&par_compressed.chunks) {
+            assert_eq!(a.buffer_sizes, b.buffer_sizes);
+            assert_eq!(a.log_num_values, b.log_num_values);
+        }
+
+        // Round-trip every chunk back to raw f32 bytes.
+        let decompressor = GeneralMiniBlockDecompressor::new(
+            Box::new(ByteStreamSplitDecompressor::new(32)),
+            config,
+        );
+        let mut rebuilt = Vec::with_capacity(raw_bytes.len());
+        let mut byte_offset = 0usize;
+        let mut row_offset = 0u64;
+        for chunk in &par_compressed.chunks {
+            let chunk_rows = chunk.num_values(row_offset, par_compressed.num_values);
+            let size = chunk.buffer_sizes[0] as usize;
+            let slice = par_compressed.data[0].slice_with_length(byte_offset, size);
+            let decoded = decompressor
+                .decompress(vec![slice], chunk_rows * items_per_row as u64)
+                .unwrap();
+            rebuilt.extend_from_slice(decoded.as_fixed_width_ref().unwrap().data.as_ref());
+            byte_offset += size;
+            row_offset += chunk_rows;
+        }
+        assert_eq!(row_offset, rows as u64);
+        assert_eq!(rebuilt, raw_bytes);
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_bss_fsl_general_async_releases_guard_on_error() {
+        #[derive(Debug)]
+        struct FailingCompressor;
+
+        impl BufferCompressor for FailingCompressor {
+            fn compress(&self, _input_buf: &[u8], _output_buf: &mut Vec<u8>) -> Result<()> {
+                Err(Error::internal("injected bss compression failure"))
+            }
+
+            fn decompress(&self, _input_buf: &[u8], _output_buf: &mut Vec<u8>) -> Result<()> {
+                Err(Error::internal("injected bss decompression failure"))
+            }
+
+            fn config(&self) -> CompressionConfig {
+                CompressionConfig::new(CompressionScheme::Lz4, None)
+            }
+        }
+
+        let items_per_row = 1024usize;
+        let rows = PARALLEL_MIN_BYTES / (items_per_row * 4);
+        let raw = LanceBuffer::from(vec![0u8; PARALLEL_MIN_BYTES]);
+        let encoder = ByteStreamSplitEncoder::new(32);
+        let config = CompressionConfig::new(CompressionScheme::Lz4, None);
+        let failing: Arc<dyn BufferCompressor> = Arc::new(FailingCompressor);
+
+        let block = FixedWidthDataBlock {
+            data: raw,
+            bits_per_value: 32,
+            num_values: (rows * items_per_row) as u64,
+            block_info: BlockInfo::new(),
+        };
+        let err = encoder
+            .compress_rows_with_compressor_async(block, 2, items_per_row, config, failing)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("injected bss compression failure"));
     }
 }

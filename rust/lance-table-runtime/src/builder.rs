@@ -45,8 +45,11 @@ pub struct TableBuilder {
     file_reader_options: Option<FileReaderOptions>,
     /// Storage options that override user-provided options (e.g., from namespace client)
     storage_options_override: Option<HashMap<String, String>>,
-    /// Runtime-only exact object store bindings keyed by base path URI.
+    /// Runtime-only object store bindings keyed by base path URI or URI prefix.
     base_store_params: HashMap<String, ObjectStoreParams>,
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
+    allow_external_blob_outside_bases: bool,
     /// Namespace-managed table info `(client, table_id)`, set by `from_namespace`
     /// when the table uses managed versioning. The commit handler is built in
     /// `build_object_store`, rooted at the resolved table path; the branch a
@@ -69,6 +72,10 @@ impl std::fmt::Debug for TableBuilder {
                 &self.storage_options_override.is_some(),
             )
             .field("base_store_params", &!self.base_store_params.is_empty())
+            .field(
+                "allow_external_blob_outside_bases",
+                &self.allow_external_blob_outside_bases,
+            )
             .field("namespace_managed", &self.namespace_managed.is_some())
             .finish()
     }
@@ -87,6 +94,7 @@ impl TableBuilder {
             file_reader_options: None,
             storage_options_override: None,
             base_store_params: HashMap::new(),
+            allow_external_blob_outside_bases: false,
             namespace_managed: None,
         }
     }
@@ -240,13 +248,11 @@ impl TableBuilder {
     /// scheduler error and cancel the remaining physical reads in the same
     /// logical request. The default is `best_effort`.
     ///
-    /// For datasets with additional registered base paths, a key of the form
-    /// `base_<id>.<key>` applies `<key>` only to the base path with that
-    /// manifest id, overriding the unscoped options that every base inherits.
-    /// For example `base_1.account_key = abc` makes base 1 use
-    /// `account_key = abc` while all other options are shared. Exact per-base
-    /// bindings set via [`Self::with_base_store_params`] take precedence over
-    /// base-scoped keys.
+    /// Unscoped options apply to the primary store and registered bases
+    /// within the same storage authority. A `base_<id>.<key>` entry overrides
+    /// `<key>` for the base with that manifest ID within that authority. Use
+    /// [`Self::with_base_store_params`] to give a base independent options,
+    /// including when it uses a different storage authority.
     pub fn with_storage_options(mut self, storage_options: HashMap<String, String>) -> Self {
         // Merge with existing options if accessor exists, otherwise create new static accessor
         if let Some(existing) = self.options.storage_options_accessor.take() {
@@ -355,13 +361,14 @@ impl TableBuilder {
         self
     }
 
-    /// Set runtime-only object store params for a specific registered base path.
+    /// Set runtime-only object store params for a registered base path or URI prefix.
     ///
-    /// These params are not persisted in the manifest. They are used as-is
-    /// whenever the dataset resolves an object store for the given
-    /// `BasePath.path`, taking precedence over `base_<id>.<key>` storage
-    /// options (see [`Self::with_storage_options`]). Table-level store params
-    /// remain the fallback for bases without an explicit binding.
+    /// These params are not persisted in the manifest. They are matched by
+    /// exact URI or longest matching URI prefix (within the same canonical
+    /// scheme and storage authority) whenever the dataset resolves a base
+    /// store, taking precedence over primary store reuse and `base_<id>.<key>`
+    /// storage options. If prefixes normalize to the same path, the longer
+    /// spelling wins, followed by the lexicographically greater spelling.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
@@ -369,6 +376,18 @@ impl TableBuilder {
     ) -> Self {
         self.base_store_params
             .insert(base_path.as_ref().to_string(), store_params);
+        self
+    }
+
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
+    ///
+    /// Defaults to `false`. Even when enabled, remote datasets cannot read
+    /// local storage, cross-store reads never inherit primary credentials, and
+    /// a session-level `UnregisteredExternalBlobPolicy::Deny` overrides this
+    /// option for `base_id = 0` blobs.
+    pub fn with_allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.allow_external_blob_outside_bases = allow;
         self
     }
 
@@ -433,28 +452,34 @@ impl TableBuilder {
                 Path::from(store.1.path()),
             ),
             None => {
-                ObjectStore::from_uri_and_params(store_registry, &self.table_uri, &self.options)
-                    .await?
+                ObjectStore::from_uri_and_params_for_authorized_read(
+                    store_registry,
+                    &self.table_uri,
+                    &self.options,
+                )
+                .await?
             }
         };
 
-        // Resolve the commit handler: an explicitly set one wins; otherwise a
-        // namespace-managed table builds a manifest store rooted at the resolved
-        // table path (the branch a request targets is derived per call from the
-        // base path the handler is handed); otherwise use the resolved store's
-        // default. Resolving here (not in load) keeps this pub method
-        // consistent for every caller.
+        // A managed open must retain access to the catalog's tags, even when
+        // the caller supplies a commit handler through read parameters.
         let commit_handler: Arc<dyn CommitHandler> =
-            if let Some(commit_handler) = self.commit_handler.take() {
+            if let Some((namespace_client, table_id)) = self.namespace_managed.take() {
+                let catalog = LanceNamespaceExternalManifestStore::new(
+                    namespace_client,
+                    table_id,
+                    base_path.clone(),
+                );
+                if let Some(handler) = self.commit_handler.take() {
+                    crate::table::validate_commit_handler(&catalog, handler.as_ref())?;
+                    handler
+                } else {
+                    Arc::new(ExternalManifestCommitHandler {
+                        external_manifest_store: Arc::new(catalog),
+                    })
+                }
+            } else if let Some(commit_handler) = self.commit_handler.take() {
                 commit_handler
-            } else if let Some((namespace_client, table_id)) = self.namespace_managed.take() {
-                Arc::new(ExternalManifestCommitHandler {
-                    external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
-                        namespace_client,
-                        table_id,
-                        base_path.clone(),
-                    )),
-                })
             } else {
                 commit_handler_from_url_and_store(
                     &self.table_uri,
@@ -686,6 +711,7 @@ impl TableBuilder {
             self.file_reader_options,
             Some(self.options),
             (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
+            self.allow_external_blob_outside_bases,
         )
         .await?;
         table.verify_branch_checkout(&identifier)?;
@@ -698,8 +724,7 @@ impl TableBuilder {
 
     async fn load_impl(mut self, session: Arc<TableSession>) -> Result<Table> {
         self.apply_storage_options_override();
-        let managed_store_active =
-            self.namespace_managed.is_some() && self.commit_handler.is_none();
+        let managed_store_active = self.namespace_managed.is_some();
         let (object_store, base_path, commit_handler) = self.resolve_object_store().await?;
         let (branch, version_number) = match self.version.take() {
             Some(Ref::Tag(name)) => {
@@ -765,6 +790,7 @@ impl TableBuilder {
             commit_handler,
             Some(self.options),
             (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
+            self.allow_external_blob_outside_bases,
         )
         .await?;
 
@@ -816,6 +842,7 @@ impl TableBuilder {
         commit_handler: Arc<dyn CommitHandler>,
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
@@ -901,6 +928,7 @@ impl TableBuilder {
             file_reader_options,
             store_params,
             base_store_params,
+            allow_external_blob_outside_bases,
         )
         .await?;
         if let Some(indices) = prefetched_indices {
@@ -930,7 +958,7 @@ mod tests {
     use crate::paths::DATA_DIR;
     use crate::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use lance_io::object_store::providers::memory::MemoryStoreProvider;
     use lance_io::object_store::{
         CommitHandlerType, ObjectStoreProvider, ObjectStoreRegistry, StorageOptionsProvider,
@@ -1030,6 +1058,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: HashMap::new(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         write_manifest_file_to_path(
             &store,

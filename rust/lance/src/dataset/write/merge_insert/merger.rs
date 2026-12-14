@@ -139,6 +139,8 @@ pub(super) struct Merger {
     num_source_columns: usize,
     /// Column of the target row id in each joined batch.
     row_id_col: usize,
+    /// Emit target `_rowaddr` on output batches (partial-schema in-place updates).
+    emit_row_addr: bool,
     /// Column of the target row address in each joined batch, if carried.
     row_addr_col: Option<usize>,
     /// The output schema of the stream.
@@ -160,7 +162,7 @@ impl Merger {
         update_condition: Option<MergerCondition>,
         schema: Arc<Schema>,
         joined_schema: &Schema,
-        with_row_addr: bool,
+        emit_row_addr: bool,
         enable_stable_row_ids: bool,
         inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
     ) -> Result<Self> {
@@ -217,9 +219,10 @@ impl Merger {
                 ))
             })
         };
+        let has_row_addr = emit_row_addr || enable_stable_row_ids;
         let row_id_col = column_index(ROW_ID)?;
-        let row_addr_col = with_row_addr.then(|| column_index(ROW_ADDR)).transpose()?;
-        let expected_row_id_col = joined_schema.fields().len() - 1 - usize::from(with_row_addr);
+        let row_addr_col = has_row_addr.then(|| column_index(ROW_ADDR)).transpose()?;
+        let expected_row_id_col = joined_schema.fields().len() - 1 - usize::from(has_row_addr);
         if row_id_col != expected_row_id_col
             || row_addr_col.is_some_and(|col| col != row_id_col + 1)
             || row_id_col < 2 * num_source_columns
@@ -229,13 +232,13 @@ impl Merger {
             )));
         }
         let with_row_id = enable_stable_row_ids
-            && !with_row_addr
+            && !emit_row_addr
             && params.insert_not_matched
             && matches!(
                 params.when_matched,
                 WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
             );
-        let output_schema = if with_row_addr {
+        let output_schema = if emit_row_addr {
             Arc::new(schema.try_with_column(ROW_ADDR_FIELD.clone())?)
         } else if with_row_id {
             Arc::new(schema.try_with_column(ROW_ID_FIELD.clone())?)
@@ -253,6 +256,7 @@ impl Merger {
             with_row_id,
             num_source_columns,
             row_id_col,
+            emit_row_addr,
             row_addr_col,
             output_schema,
             enable_stable_row_ids,
@@ -337,7 +341,14 @@ impl Merger {
             )));
         }
 
-        let output_row_col = row_addr_col.or(self.with_row_id.then_some(row_id_col));
+        let output_row_col = if self.emit_row_addr {
+            row_addr_col
+        } else if self.with_row_id {
+            Some(row_id_col)
+        } else {
+            None
+        };
+        let deleted_row_col = row_addr_col.unwrap_or(row_id_col);
         let output_cols = (0..right_offset).chain(output_row_col).collect::<Vec<_>>();
         let right_cols_with_id = Vec::from_iter(right_offset..num_fields);
 
@@ -346,7 +357,7 @@ impl Merger {
 
         // There is no contention on this mutex.  We're only using it to bypass the rust
         // borrow checker (the stream needs to be `sync` since it crosses an await point)
-        let mut deleted_row_ids = self.deleted_rows.lock().unwrap();
+        let mut deleted_row_addrs = self.deleted_rows.lock().unwrap();
 
         // Each `WhenMatched` variant handles the matched rows (`in_both`)
         // differently.
@@ -354,21 +365,22 @@ impl Merger {
         match &self.params.when_matched {
             WhenMatched::DoNothing => {}
             WhenMatched::Delete => {
-                // Matched rows are removed, not rewritten: record their row ids
-                // for the commit to delete and emit no replacement batch. A
-                // source with duplicate keys matches the same target row more
-                // than once; apply the same `source_dedupe_behavior` policy as
-                // updates so a duplicate either aborts (`Fail`) or is skipped
-                // and counted once (`FirstSeen`) — the commit deletes the row a
-                // single time regardless.
+                // Matched rows are removed, not rewritten: record their physical
+                // row addresses for the commit to delete and emit no replacement
+                // batch. A source with duplicate keys matches the same target
+                // row more than once; apply the same `source_dedupe_behavior`
+                // policy as updates so a duplicate either aborts (`Fail`) or is
+                // skipped and counted once (`FirstSeen`) — the commit deletes
+                // the row a single time regardless.
                 let matched = arrow::compute::filter_record_batch(&batch, &in_both)?;
                 let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
+                let row_addrs = matched.column(deleted_row_col).as_primitive::<UInt64Type>();
 
                 let mut processed_row_ids = self.processed_row_ids.lock().unwrap();
                 for (row_idx, &row_id) in row_ids.values().iter().enumerate() {
                     if processed_row_ids.insert(row_id) {
                         merge_statistics.num_deleted_rows += 1;
-                        deleted_row_ids.push(row_id);
+                        deleted_row_addrs.push(row_addrs.value(row_idx));
                     } else {
                         match self.params.source_dedupe_behavior {
                             SourceDedupeBehavior::Fail => {
@@ -458,10 +470,12 @@ impl Merger {
 
                     // Only process and write if there are remaining rows after filtering duplicates
                     if matched.num_rows() > 0 {
-                        // Get row_ids again after filtering (if any duplicates were removed)
-                        let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
-                        deleted_row_ids.extend(row_ids.values());
+                        // Record physical addresses for deletion and stable IDs for carried lineage.
+                        let row_addrs =
+                            matched.column(deleted_row_col).as_primitive::<UInt64Type>();
+                        deleted_row_addrs.extend(row_addrs.values());
                         if self.enable_stable_row_ids {
+                            let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
                             self.updating_row_ids
                                 .lock()
                                 .unwrap()
@@ -529,32 +543,32 @@ impl Merger {
         }
         match self.params.delete_not_matched_by_source {
             WhenNotMatchedBySource::Delete => {
-                let unmatched = arrow::compute::filter(batch.column(row_id_col), &right_only)?;
+                let unmatched = arrow::compute::filter(batch.column(deleted_row_col), &right_only)?;
                 merge_statistics.num_deleted_rows += unmatched.len() as u64;
-                let row_ids = unmatched.as_primitive::<UInt64Type>();
-                deleted_row_ids.extend(row_ids.values());
+                let row_addrs = unmatched.as_primitive::<UInt64Type>();
+                deleted_row_addrs.extend(row_addrs.values());
             }
             WhenNotMatchedBySource::DeleteIf(_) => {
                 let target_data = batch.project(&right_cols_with_id)?;
                 let unmatched = arrow::compute::filter_record_batch(&target_data, &right_only)?;
-                let row_id_col = unmatched.num_columns() - 1;
+                // `deleted_row_col` is always the final column in `right_cols_with_id`
+                // (`_rowaddr` when carried, otherwise `_rowid`).
+                let del_col = unmatched.num_columns() - 1;
                 let to_delete = self.delete_expr.unwrap().evaluate(&unmatched)?;
 
                 match to_delete {
                     ColumnarValue::Array(mask) => {
-                        let row_ids = arrow::compute::filter(
-                            unmatched.column(row_id_col),
-                            mask.as_boolean(),
-                        )?;
-                        let row_ids = row_ids.as_primitive::<UInt64Type>();
-                        merge_statistics.num_deleted_rows += row_ids.len() as u64;
-                        deleted_row_ids.extend(row_ids.values());
+                        let row_addrs =
+                            arrow::compute::filter(unmatched.column(del_col), mask.as_boolean())?;
+                        let row_addrs = row_addrs.as_primitive::<UInt64Type>();
+                        merge_statistics.num_deleted_rows += row_addrs.len() as u64;
+                        deleted_row_addrs.extend(row_addrs.values());
                     }
                     ColumnarValue::Scalar(scalar) => {
                         if let ScalarValue::Boolean(Some(true)) = scalar {
-                            let row_ids = unmatched.column(row_id_col).as_primitive::<UInt64Type>();
-                            merge_statistics.num_deleted_rows += row_ids.len() as u64;
-                            deleted_row_ids.extend(row_ids.values());
+                            let row_addrs = unmatched.column(del_col).as_primitive::<UInt64Type>();
+                            merge_statistics.num_deleted_rows += row_addrs.len() as u64;
+                            deleted_row_addrs.extend(row_addrs.values());
                         }
                     }
                 }

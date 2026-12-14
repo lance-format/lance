@@ -471,6 +471,17 @@ impl IndexPluginRegistry {
             .map(String::as_str)
     }
 
+    /// The names of the registered plugins, sorted.
+    pub fn plugin_names(&self) -> Vec<&str> {
+        let mut names = self
+            .plugins
+            .values()
+            .map(|plugin| plugin.name())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    }
+
     /// Get an index plugin suitable for training an index with the given parameters
     pub fn get_plugin_by_name(&self, name: &str) -> Result<&dyn ScalarIndexPlugin> {
         let plugin_name = Self::normalize_plugin_name(name);

@@ -214,8 +214,9 @@ pub(crate) async fn segment_supports_batch_remapping(
         ));
     }
     if is_inverted_details_type(&details.type_url) {
-        return super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index)
-            .await;
+        return Ok(Some(
+            super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index).await?,
+        ));
     }
     Ok(super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
         .get_plugin_by_details(details)
@@ -281,6 +282,11 @@ impl FragmentReuseIndex {
             live_fragments: dataset.table_state.fragment_bitmap.clone(),
             readers,
         }))
+    }
+
+    /// The live fragments of the snapshot this history was opened for.
+    pub(super) fn live_fragments(&self) -> &RoaringBitmap {
+        &self.live_fragments
     }
 
     /// Whether segment metadata could require translation. V1 may have projected
@@ -1007,6 +1013,8 @@ pub mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         indices.push(fri.clone());
         let manifest = Arc::make_mut(&mut dataset.manifest);
@@ -1037,6 +1045,14 @@ pub mod tests {
     // Maintenance and clone reopen the manifest instead of using the query cache.
     // Persist the assembled fixture without requiring the future rewrite writer.
     pub async fn persist_fixture(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
+        persist_fixture_with_transaction(dataset, indices, None).await;
+    }
+
+    pub async fn persist_fixture_with_transaction(
+        dataset: &mut Dataset,
+        indices: Vec<IndexMetadata>,
+        transaction: Option<lance_table::format::Transaction>,
+    ) {
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.version += 1;
         manifest.update_max_fragment_id();
@@ -1050,7 +1066,7 @@ pub mod tests {
             Some(indices),
             &lance_table::format::ManifestBuildConfig::default(),
             dataset.table_state.manifest_location.naming_scheme,
-            None,
+            transaction,
             false,
         )
         .await
@@ -2432,6 +2448,46 @@ pub mod tests {
         .await
     }
 
+    /// `returns_fragment_unchanged` lets a caller skip translation for a
+    /// fragment. If the translation rule changes, this test must fail unless
+    /// that permission changes with it.
+    #[tokio::test]
+    async fn query_remapper_returns_permitted_fragment_unchanged() {
+        use crate::index::frag_reuse_remapping::QueryRowIdRemapper;
+        use lance_index::scalar::BatchRowIdRemapper;
+
+        // {0, 1} -> {10, 11}, retained.
+        let mapping = ordered_reader(
+            &[(&[(0, 1), (1, 1)], &[(10, 1), (11, 1)], &[(0, 0), (1, 0)])],
+            &[10, 11],
+        )
+        .await;
+        let remapper = |coverage: &[u32], ownership: Option<SegmentOwnership>, keeps: bool| {
+            QueryRowIdRemapper::new(
+                mapping.clone(),
+                RoaringBitmap::from_iter(coverage.iter().copied()),
+                RoaringBitmap::from_iter([11]),
+                ownership,
+                keeps,
+            )
+        };
+
+        let permitted = remapper(&[10], None, true);
+        assert!(permitted.returns_fragment_unchanged(10));
+        let inputs = [addr(10, 0), addr(10, 1 << 16), addr(10, u32::MAX - 1)];
+        let outputs = permitted.remap_row_ids(&inputs).await.unwrap();
+        assert_eq!(
+            outputs,
+            inputs.iter().copied().map(Some).collect::<Vec<_>>()
+        );
+
+        assert!(!remapper(&[10], None, false).returns_fragment_unchanged(10));
+        let ownership = mapping.segment_ownership(&RoaringBitmap::from_iter([10]));
+        assert!(!remapper(&[10], Some(ownership), true).returns_fragment_unchanged(10));
+        assert!(!remapper(&[0, 10], None, true).returns_fragment_unchanged(0));
+        assert!(!remapper(&[10], None, true).returns_fragment_unchanged(11));
+    }
+
     #[tokio::test]
     async fn a_withdrawn_start_joined_with_an_owned_fragment_is_dropped() {
         // A was built over {10, 11} and narrowed to {11} when F10 was
@@ -2968,6 +3024,8 @@ pub mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         // Installed by writing the manifest directly: the commit chokepoint
         // (correctly) refuses a hand-built tagged entry, and no writer of this

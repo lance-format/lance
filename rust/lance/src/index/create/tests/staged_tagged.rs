@@ -11,6 +11,7 @@
 //! live coverage the reader derives for the group (the destinations it covers
 //! completely), never a destination the group cannot serve.
 
+mod destination_merge;
 mod merge_claim;
 mod released_in_place;
 
@@ -109,6 +110,69 @@ async fn commit_stable_partition(
         ))
         .await
         .unwrap()
+}
+
+#[rstest::rstest]
+#[case::adjust_only(false)]
+#[case::adjust_and_trim(true)]
+#[tokio::test]
+async fn test_adjust_index_coverage_cannot_replace_tagged_provenance(#[case] trim: bool) {
+    use lance_table::transaction::action::{
+        Action, AdjustIndexCoverage, AdjustIndexCoverageParts, CompositeOperation, FieldRef, Ref,
+        TrimFragReuse, UserStep,
+    };
+
+    let dir = TempStrDir::default();
+    let mut dataset = disk_fixture(dir.as_str()).await;
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    let source = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
+    reserve_fragments(&mut dataset, 8).await;
+    let dataset = commit_stable_partition(dataset, &[0, 1], 2).await;
+    let adjust = AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+        uuid: source.uuid,
+        name: source.name,
+        add_fragments: dataset
+            .fragments()
+            .iter()
+            .map(|fragment| Ref::Committed(fragment.id))
+            .collect(),
+        remove_fragments: vec![0, 1],
+        fields: source.fields.into_iter().map(FieldRef::Committed).collect(),
+        covering_fields: Vec::new(),
+    })
+    .unwrap();
+    let mut actions = vec![Action::AdjustIndexCoverage(adjust)];
+    if trim {
+        actions.push(Action::TrimFragReuse(TrimFragReuse {}));
+    }
+    let outcome = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "adjust coverage",
+                actions,
+            )])),
+            None,
+        ))
+        .await;
+    let error = outcome.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("cannot add fragment-reuse destinations"),
+        "{error}"
+    );
 }
 
 async fn staged_segment(
@@ -476,13 +540,8 @@ async fn staged_segments_merge_across_deferred_compaction_on_tagged_table() {
     }
 }
 
-/// A staged inverted segment whose metadata is still only under `staging/`:
-/// the fragment-masked distributed build writes partition metadata there and
-/// the root `metadata.lance` is published by the finalize that the commit
-/// runs. Reading that absence as the LEGACY layout makes the staged replay's
-/// withdrawal selector treat a modern segment as untranslatable, so a
-/// deferred compaction committed in the build's window withdraws exactly the
-/// coverage the merge is about to claim.
+/// An independent FTS segment can be merged after deferred compaction and
+/// must retain its original analyzer and translated coverage.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
 async fn staged_inverted_segments_merge_across_deferred_compaction_on_tagged_table() {
@@ -517,14 +576,13 @@ async fn staged_inverted_segments_merge_across_deferred_compaction_on_tagged_tab
         .collect();
     assert_eq!(appended.len(), 2, "{appended:?}");
 
-    // The distributed build: one fragment-masked worker segment each, never
-    // finalized, so neither has a root metadata file yet.
+    // Each worker publishes its complete segment before the manifest commit.
     let s1 = staged_inverted_segment(&mut dataset, "text", vec![appended[0]]).await;
     let s2 = staged_inverted_segment(&mut dataset, "text", vec![appended[1]]).await;
     for segment in [&s1, &s2] {
         assert!(
-            !root_metadata_exists(&dataset, segment).await,
-            "the staged build must not have published a root metadata file yet"
+            root_metadata_exists(&dataset, segment).await,
+            "the uncommitted segment must already have root metadata"
         );
     }
 
@@ -589,7 +647,7 @@ async fn staged_inverted_segments_merge_across_deferred_compaction_on_tagged_tab
         merged.fragment_bitmap.as_ref().unwrap(),
         &destination,
         "the staged replay must not withdraw a modern segment's coverage for \
-         a root metadata file the build has not published yet"
+         an earlier compaction"
     );
     dataset
         .commit_existing_index_segments("staged", "text", vec![merged])
@@ -606,12 +664,11 @@ async fn staged_inverted_segments_merge_across_deferred_compaction_on_tagged_tab
          {replayed_plan}"
     );
 
-    // Finalization happened at commit time, so the committed segment now has
-    // its root metadata and the reader derives the compacted coverage.
+    // A reader derives the compacted coverage from the committed segment.
     let dataset = Dataset::open(dir.as_str()).await.unwrap();
     assert!(
         root_metadata_exists(&dataset, &stored_segment(&dataset, "staged").await).await,
-        "the commit must have finalized the staged segment"
+        "the committed segment must have root metadata"
     );
     assert_eq!(
         derived_coverage(&dataset, "staged").await,
@@ -652,8 +709,7 @@ fn analyzed_params() -> InvertedIndexParams {
 /// forms, so only the index's own analyzer finds them.
 const ANALYZER_SENSITIVE_QUERY: &str = "running";
 
-/// A fragment-masked uncommitted inverted build, as a distributed worker
-/// produces it.
+/// Build an uncommitted inverted segment as a distributed worker would.
 async fn staged_inverted_segment(
     dataset: &mut Dataset,
     column: &str,
@@ -692,8 +748,7 @@ async fn fts_ids(dataset: &Dataset, column: &str, query: &str) -> (Vec<i32>, Str
     (ids, plan)
 }
 
-/// Whether the segment has published the root metadata file that marks a
-/// finalized inverted index.
+/// Whether the segment has published its root metadata file.
 async fn root_metadata_exists(dataset: &Dataset, segment: &IndexMetadata) -> bool {
     let path = dataset
         .indices_dir()
@@ -2000,7 +2055,7 @@ async fn two_v0_deferred_rounds_merge_and_trim_after_upgrade() {
     assert_eq!(old_listed.uuid, old.uuid);
     assert_eq!(
         old_listed.fragment_bitmap.as_ref().unwrap(),
-        &RoaringBitmap::from_iter([second_destination])
+        &RoaringBitmap::from_iter([0, 1, 2, 3])
     );
     let newer = segments[1].clone();
     let built_from = dataset.manifest.version;
@@ -2031,9 +2086,11 @@ async fn two_v0_deferred_rounds_merge_and_trim_after_upgrade() {
         merged.dataset_version, built_from,
         "the merge is stamped with the manifest it was built from"
     );
+    let mut expected_coverage = newer.fragment_bitmap.unwrap();
+    expected_coverage.insert(second_destination);
     assert_eq!(
         merged.fragment_bitmap.as_ref().unwrap(),
-        &(old_listed.fragment_bitmap.clone().unwrap() | newer.fragment_bitmap.clone().unwrap()),
+        &expected_coverage,
         "the merge commits the live coverage of both sources"
     );
     assert_scalar_queries_match(&dataset).await;
@@ -2093,7 +2150,10 @@ async fn upgrade_merge_leaves_the_caught_up_segment_alone() {
     let segments = stored_segments(&dataset, "i_idx").await;
     assert_eq!(segments.len(), 2, "{segments:?}");
     assert_eq!(segments[0].uuid, old.uuid);
-    assert_eq!(segments[0].fragment_bitmap, old.fragment_bitmap);
+    assert_eq!(
+        segments[0].fragment_bitmap.as_ref().unwrap(),
+        &RoaringBitmap::from_iter([0, 1, 2, 3])
+    );
     assert_eq!(segments[0].dataset_version, old.dataset_version);
     assert_eq!(segments[1].uuid, caught_up.uuid);
     assert_eq!(segments[1].fragment_bitmap, caught_up.fragment_bitmap);

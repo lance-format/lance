@@ -1,6 +1,6 @@
 [package]
 name = "pylance"
-version = "16.0.0-beta.11"
+version = "16.0.0-beta.18"
 edition = "2024"
 authors = ["Lance Devs <dev@lance.org>"]
 license = "Apache-2.0"
@@ -53,6 +53,7 @@ lance-index = { path = "../rust/lance-index", features = [
     "tokenizer-jieba",
 ] }
 lance-io = { path = "../rust/lance-io", features = ["metrics"] }
+lance-io-ffi = { path = "../rust/lance-io-ffi" }
 lance-linalg = { path = "../rust/lance-linalg" }
 lance-namespace = { path = "../rust/lance-namespace" }
 lance-namespace-impls = { path = "../rust/lance-namespace-impls", features = ["rest", "rest-adapter", "dir-goosefs"] }
@@ -86,7 +87,7 @@ datagen = ["lance-datagen"]
 extension-module = ["pyo3/extension-module"]
 # Free-threaded CPython cannot load abi3 extensions, so its wheels (e.g.
 # cp315t) are built with `--no-default-features --features free-threaded`.
-stable-abi = ["pyo3/abi3-py310"]
+stable-abi = ["pyo3/abi3-py311"]
 free-threaded = ["extension-module"]
 fp16kernels = ["lance/fp16kernels"]
 

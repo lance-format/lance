@@ -38,7 +38,7 @@ use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
-use lance_file::reader::ReadEstimate;
+use lance_file::reader::ReadEstimates;
 use lance_io::read_budget::QueryId;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
@@ -357,26 +357,32 @@ impl TakeStream {
                 _ => groups.push((addr.fragment_id(), vec![addr.row_offset()])),
             }
         }
-        let mut readers = Vec::with_capacity(groups.len());
-        for (fragment_id, _) in &groups {
-            readers.push(self.open_reader(*fragment_id).await?);
-        }
+        let io_parallelism = self
+            .dataset
+            .object_store(None)
+            .await?
+            .io_parallelism()
+            .clamp(1, 16);
+        let fragment_ids: Vec<u32> = groups.iter().map(|(fid, _)| *fid).collect();
+        let readers: Vec<_> = futures::stream::iter(fragment_ids)
+            .map(|fragment_id| self.open_reader(fragment_id))
+            .buffered(io_parallelism)
+            .try_collect()
+            .await?;
 
         // The whole batch is taken and collected at once, so it is one unit of
         // the read budget.
         let unit_reservation = match admission {
             Some(admission) => {
-                let mut estimate = ReadEstimate::default();
+                let mut estimate = ReadEstimates::default();
                 for ((_, offsets), reader) in groups.iter().zip(&readers) {
-                    estimate = estimate
-                        + reader
-                            .estimate_read(
-                                bitmap_to_ranges(
-                                    &offsets.iter().copied().collect::<RoaringBitmap>(),
-                                )
+                    let fragment_estimate = reader
+                        .estimate_read_for_budget(
+                            bitmap_to_ranges(&offsets.iter().copied().collect::<RoaringBitmap>())
                                 .into(),
-                            )
-                            .await?;
+                        )
+                        .await?;
+                    estimate = estimate.try_add(fragment_estimate)?;
                 }
                 let rows = unique_addrs.len() as u64;
                 Some(admission.reserve(rows, estimate).await)
@@ -1896,5 +1902,124 @@ mod tests {
         .unwrap();
 
         take.execute(0, Arc::new(TaskContext::default())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_take_cross_fragment_out_of_order_and_duplicates() -> Result<()> {
+        // Multi-fragment dataset (4 fragments x 10 rows = 40 rows).
+        let dir = lance_core::utils::tempfile::TempStdDir::default();
+        let uri = dir.to_str().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let mut batches = Vec::new();
+        for frag in 0..4i32 {
+            let ids: Vec<i32> = (0..10).map(|i| frag * 10 + i).collect();
+            let vals: Vec<String> = ids.iter().map(|id| format!("row-{id}")).collect();
+            batches.push(Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(arrow_array::StringArray::from(vals)),
+                ],
+            )?));
+        }
+        let ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(batches, schema),
+                uri,
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    ..Default::default()
+                }),
+            )
+            .await?,
+        );
+        assert_eq!(ds.get_fragments().len(), 4);
+
+        // Construct out-of-order + duplicate row addresses spanning all 4 fragments.
+        let requested_pairs: Vec<(u32, u32, i32)> = vec![
+            (3, 7, 37),
+            (0, 2, 2),
+            (2, 9, 29),
+            (3, 7, 37), // duplicate
+            (1, 0, 10),
+            (0, 2, 2), // duplicate
+            (2, 1, 21),
+            (1, 5, 15),
+        ];
+        let row_addrs: Vec<u64> = requested_pairs
+            .iter()
+            .map(|&(fid, off, _)| ((fid as u64) << 32) | (off as u64))
+            .collect();
+        let input_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            ROW_ADDR,
+            DataType::UInt64,
+            true,
+        )]));
+        let input_batch = RecordBatch::try_new(
+            input_schema.clone(),
+            vec![Arc::new(UInt64Array::from(row_addrs))],
+        )?;
+        let input_stream = Box::pin(RecordBatchStreamAdapter::new(
+            input_schema,
+            futures::stream::once(async move { Ok(input_batch) }),
+        ));
+        let input = Arc::new(OneShotExec::new(input_stream));
+        let projection = ds
+            .empty_projection()
+            .union_columns(["id", "val"], OnMissing::Error)?;
+        let take_exec = TakeExec::try_new(ds.clone(), input, projection)?.unwrap();
+        let out_batches: Vec<RecordBatch> = take_exec
+            .execute(0, Arc::new(TaskContext::default()))?
+            .try_collect()
+            .await?;
+        let combined = arrow_select::concat::concat_batches(&take_exec.schema(), &out_batches)?;
+        let got_ids = combined
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let got_vals = combined
+            .column_by_name("val")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        let expected_ids: Vec<i32> = requested_pairs.iter().map(|&(_, _, id)| id).collect();
+        assert_eq!(got_ids.values().as_ref(), expected_ids.as_slice());
+        for (idx, &expected_id) in expected_ids.iter().enumerate() {
+            assert_eq!(got_vals.value(idx), format!("row-{expected_id}"));
+        }
+
+        // Open error on a nonexistent fragment ID must propagate cleanly.
+        let bad_addr = 999u64 << 32;
+        let bad_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            ROW_ADDR,
+            DataType::UInt64,
+            true,
+        )]));
+        let bad_batch = RecordBatch::try_new(
+            bad_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![0u64, bad_addr]))],
+        )?;
+        let bad_stream = Box::pin(RecordBatchStreamAdapter::new(
+            bad_schema,
+            futures::stream::once(async move { Ok(bad_batch) }),
+        ));
+        let bad_input = Arc::new(OneShotExec::new(bad_stream));
+        let bad_proj = ds.empty_projection().union_column("id", OnMissing::Error)?;
+        let bad_take = TakeExec::try_new(ds, bad_input, bad_proj)?.unwrap();
+        let err_res: Result<Vec<RecordBatch>> = bad_take
+            .execute(0, Arc::new(TaskContext::default()))?
+            .try_collect()
+            .await;
+        assert!(
+            err_res.is_err(),
+            "nonexistent fragment open must return error"
+        );
+        Ok(())
     }
 }

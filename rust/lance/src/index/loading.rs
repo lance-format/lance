@@ -15,7 +15,6 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
@@ -23,6 +22,7 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::tracing::{
     IO_TYPE_OPEN_FRAG_REUSE, IO_TYPE_OPEN_MEM_WAL, IO_TYPE_OPEN_VECTOR, TRACE_IO_EVENTS,
 };
+use lance_derive::async_trait;
 use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::versions::OpenedFileReader;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
@@ -361,7 +361,9 @@ impl IndexInformationProvider for ScalarIndexInfo {
     }
 }
 
-pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
+/// Read the protobuf metadata of a legacy v0.1 index file, and the file
+/// offset at which it starts, which is where the stored index data ends.
+pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<(pb::Index, usize)> {
     let file_size = usize::try_from(reader.size_u64().await?)
         .map_err(|_| Error::index("index metadata size exceeds usize::MAX"))?;
     let tail_bytes = read_last_block(reader).await?;
@@ -373,7 +375,7 @@ pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
         let offset = tail_bytes.len() - (file_size - metadata_pos);
         read_message_from_buf(&tail_bytes.slice(offset..))?
     };
-    Ok(proto)
+    Ok((proto, metadata_pos))
 }
 
 /// Name the indices this build has no reader for, once per manifest read.
@@ -425,6 +427,9 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
 /// reservation, replace and removal selection, explicit drop - answers that
 /// second question too: a name it cannot see is a name it will hand out twice.
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
+    if let Some(staged) = &dataset.staged_indices {
+        return Ok(staged.metadata.clone());
+    }
     let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
     lance_table_runtime::commit::load_all_indices(&dataset.table_view().to_table(), Some(&hook))
         .await
@@ -742,6 +747,38 @@ async fn resolve_query_parsers(
             let mut segment = pending.index.clone();
             segment.fragment_bitmap = Some(coverage);
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
+        } else if dataset.manifest().uses_stable_row_ids()
+            && super::provenance::plain_fts_coverage_requires_verification(pending.index)
+        {
+            // A scalar filter can use the inverted index for contains_tokens.
+            // Discovery alone (including equality on the same column) must
+            // not depend on its historical publication.
+            if let Some(filter) = filter
+                && !filter.exists(|expr| {
+                    let Expr::ScalarFunction(call) = expr else {
+                        return Ok(false);
+                    };
+                    let Some(Expr::Column(column)) = call.args.first() else {
+                        return Ok(false);
+                    };
+                    Ok(column.name == pending.field_path
+                        && parser
+                            .visit_scalar_function(
+                                &pending.field_path,
+                                &pending.column_type,
+                                &call.func,
+                                &call.args,
+                            )
+                            .is_some())
+                })?
+            {
+                continue;
+            }
+            let mut segment = pending.index.clone();
+            dataset
+                .verify_fts_coverage(std::slice::from_mut(&mut segment))
+                .await?;
+            union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
         } else {
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);
         }
@@ -853,7 +890,12 @@ impl Dataset {
             .collect();
         if json_names.is_empty() {
             return self
-                .scalar_index_info_for_segments_ignoring(indices, ignored_names)
+                .build_scalar_index_info(
+                    indices,
+                    ignored_names,
+                    IndexDetails::get_plugin,
+                    Some(expr),
+                )
                 .await;
         }
 
@@ -1144,7 +1186,10 @@ impl Dataset {
             .iter()
             .find(|idx| idx.uuid == *uuid)
         {
-            return Ok(Some(index.clone()));
+            let mut index = index.clone();
+            self.verify_fts_coverage(std::slice::from_mut(&mut index))
+                .await?;
+            return Ok(Some(index));
         }
         if purpose == frag_reuse::OpenPurpose::Query {
             return Ok(None);
@@ -1342,6 +1387,12 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
         reuse_live: bool,
     ) -> Result<Arc<dyn VectorIndex>> {
+        if !index_meta.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Vector segment {} stores provisional fragment ids",
+                index_meta.uuid
+            )));
+        }
         let uuid = &index_meta.uuid;
         let can_reuse_live = reuse_live
             && purpose == frag_reuse::OpenPurpose::Query
@@ -1743,7 +1794,8 @@ impl Dataset {
                             )
                             .await?
                             .into();
-                            let proto = open_index_proto(reader.as_ref()).await?;
+                            let (proto, metadata_offset) =
+                                open_index_proto(reader.as_ref()).await?;
                             match &proto.implementation {
                                 Some(Implementation::VectorIndex(vector_index)) => {
                                     let dataset = Arc::new(self.clone());
@@ -1752,6 +1804,7 @@ impl Dataset {
                                         uuid,
                                         vector_index,
                                         lazy_reader,
+                                        metadata_offset,
                                         frag_reuse_index,
                                     )
                                     .await?;

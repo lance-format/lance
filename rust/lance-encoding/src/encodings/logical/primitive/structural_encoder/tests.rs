@@ -10,7 +10,7 @@ use arrow_array::types::{Int8Type, Int32Type};
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
     LargeBinaryArray, LargeStringArray, ListArray, PrimitiveArray, StringArray, StructArray,
-    UInt16Array, UInt64Array, new_null_array,
+    UInt16Array, UInt32Array, UInt64Array, new_null_array,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field as ArrowField};
@@ -21,42 +21,47 @@ use prost::Message;
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
-use crate::compression::DefaultDecompressionStrategy;
 #[cfg(feature = "bitpacking")]
-use crate::compression::{BlockCompressor, CompressionStrategy, try_bitpacking_block};
+use crate::compression::try_bitpacking_block;
+use crate::compression::{
+    BlockCompressor, CompressionStrategy, DefaultDecompressionStrategy, PlanarDecompressionStrategy,
+};
+use crate::compression_config::{BssMode, CompressionFieldParams};
 use crate::constants::{
     AXIS_DELTA_META_KEY, COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
     DICT_SIZE_RATIO_META_KEY, DICT_VALUES_COMPRESSION_LEVEL_META_KEY,
     DICT_VALUES_COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+    STRUCTURAL_ENCODING_SPARSE,
 };
 use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
 use crate::decoder::PageEncoding;
 use crate::encoder::{
-    ColumnIndexSequence, EncodedPage, EncodingOptions, MIN_PAGE_BUFFER_ALIGNMENT, OutOfLineBuffers,
+    ColumnIndexSequence, EncodedPage, EncodingOptions, FieldEncoder, MIN_PAGE_BUFFER_ALIGNMENT,
+    OutOfLineBuffers,
 };
 use crate::encodings::logical::primitive::dict::dictionary_encode;
-use crate::encodings::logical::primitive::miniblock::{MiniBlockChunk, MiniBlockCompressed};
+use crate::encodings::logical::primitive::fullzip::PerValueCompressor;
+use crate::encodings::logical::primitive::miniblock::{
+    MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressor,
+};
 use crate::encodings::logical::primitive::{MiniBlockScheduler, StructuralPageScheduler};
-use crate::format::metadata;
-use crate::format::metadata::compressive_encoding::Compression;
-use crate::repdef::{RepDefBuilder, build_control_word_iterator};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::value::ValueEncoder;
+use crate::format::{metadata, metadata::compressive_encoding::Compression, pb23};
+use crate::repdef::{
+    DefinitionInterpretation, RepDefBuilder, SerializedRepDefs, build_control_word_iterator,
+};
 use crate::testing::{
     TestCases, TestEncoding, check_round_trip_encoding_of_data,
     check_round_trip_encoding_of_data_with_expected, create_test_field_encoder,
-    test_encoding_strategy,
+    test_compression_strategy, test_encoding_strategy,
 };
-#[cfg(feature = "bitpacking")]
-use crate::{
-    encodings::{
-        logical::primitive::{fullzip::PerValueCompressor, miniblock::MiniBlockCompressor},
-        physical::value::ValueEncoder,
-    },
-    repdef::{DefinitionInterpretation, SerializedRepDefs},
-};
-#[cfg(feature = "bitpacking")]
 use lance_core::{Result, datatypes::Field};
 
-use super::{DictionaryEncodingPolicy, MiniblockChunkSize, PrimitiveStructuralEncoder};
+use super::{
+    DictionaryEncodingPolicy, FixedSizeListLayouts, FixedSizeListPage, MiniblockChunkSize,
+    PageFinalizer, PrimitivePageEncoding, PrimitiveStructuralEncoder,
+};
 
 #[test]
 fn test_is_narrow() {
@@ -2980,4 +2985,602 @@ async fn test_dictionary_merge_overflow_is_rejected_at_write() {
         error.to_string().contains("widen the dictionary key type"),
         "unexpected error: {error}"
     );
+}
+
+#[rstest::rstest]
+#[case::fineweb_zstd_nulls("fineweb", "zstd", true)]
+#[case::fineweb_lz4("fineweb", "lz4", false)]
+#[case::miniblock_general_zstd("miniblock_general", "zstd", false)]
+#[case::miniblock_general_lz4("miniblock_general", "lz4", false)]
+#[test_log::test(tokio::test)]
+async fn test_planar_parallel_single_column_round_trip(
+    #[case] shape: &str,
+    #[case] compression: &str,
+    #[case] with_nulls: bool,
+) {
+    let mut metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), compression.to_string())]);
+    let array: ArrayRef = match shape {
+        "fineweb" => {
+            // 1152 * 2048 * 4 = 9 MiB (> PARALLEL_MIN_BYTES)
+            let rows = 1152usize;
+            let dim = 2048usize;
+            let values = (0..rows * dim)
+                .map(|i| ((i % 251) * 7 + (i / dim) * 13) as u32)
+                .collect::<Vec<_>>();
+            let nulls =
+                with_nulls.then(|| NullBuffer::from_iter((0..rows).map(|row| row % 7 != 0)));
+            Arc::new(FixedSizeListArray::new(
+                Arc::new(ArrowField::new("item", DataType::UInt32, true)),
+                dim as i32,
+                Arc::new(UInt32Array::from(values)),
+                nulls,
+            ))
+        }
+        "miniblock_general" => {
+            metadata.insert(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            );
+            // 2,359,296 distinct f32 = 9 MiB (> PARALLEL_MIN_BYTES), skipping dictionary.
+            let values: Vec<f32> = (0..2304 * 1024)
+                .map(|i| {
+                    let v = i as u32;
+                    f32::from_bits(0x3f80_0000 | ((v & 0x3fff) << 8))
+                })
+                .collect();
+            Arc::new(Float32Array::from(values))
+        }
+        _ => unreachable!(),
+    };
+
+    let shape_owned = shape.to_string();
+    let test_cases = TestCases::default()
+        .with_encoding(TestEncoding::StructuralSparse)
+        .with_page_sizes(vec![16 << 20])
+        .with_ingest_batch_counts([1])
+        .with_range(0..64)
+        .with_indices(vec![0, 1, 7, 17, 100, (array.len() - 1) as u64])
+        .with_batch_size(256)
+        .with_verify_column_pages(Arc::new(move |columns| {
+            assert_eq!(columns.len(), 1);
+            assert_eq!(columns[0].page_infos.len(), 1);
+            let PageEncoding::Planar(layout) = &columns[0].page_infos[0].encoding else {
+                panic!("expected planar 2.3 page");
+            };
+            let codec = layout.values.as_ref().unwrap().codec.as_ref().unwrap();
+            match shape_owned.as_str() {
+                "fineweb" => {
+                    let pb23::value_plane::Codec::Zipped(zipped) = codec else {
+                        panic!("expected zipped planar page for fineweb, got {codec:?}");
+                    };
+                    assert!(matches!(
+                        zipped
+                            .compression
+                            .as_ref()
+                            .and_then(|c| c.compression.as_ref()),
+                        Some(Compression::General(_))
+                    ));
+                }
+                "miniblock_general" => {
+                    let pb23::value_plane::Codec::Chunked(chunked) = codec else {
+                        panic!("expected chunked planar page for miniblock_general");
+                    };
+                    assert!(matches!(
+                        chunked
+                            .compression
+                            .as_ref()
+                            .and_then(|c| c.compression.as_ref()),
+                        Some(Compression::General(_))
+                    ));
+                }
+                _ => {}
+            }
+        }));
+
+    check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
+#[rstest::rstest]
+#[case::cohere_zstd("zstd", true)]
+#[case::cohere_lz4("lz4", true)]
+#[case::cohere_default_split("", true)]
+#[case::cohere_default_probe_pass_page_fallback("", false)]
+#[case::cohere_incompressible_fallback("zstd", false)]
+#[test_log::test(tokio::test)]
+async fn test_planar_fsl_bss_general_async_matches_sync(
+    #[case] compression: &str,
+    #[case] compressible: bool,
+) {
+    #[derive(Debug)]
+    struct FslLeafTestStrategy {
+        inner: Arc<dyn CompressionStrategy>,
+        compression: String,
+        bss: Option<BssMode>,
+    }
+
+    impl CompressionStrategy for FslLeafTestStrategy {
+        fn create_miniblock_compressor(
+            &self,
+            field: &Field,
+            data: &DataBlock,
+        ) -> Result<Box<dyn MiniBlockCompressor>> {
+            self.inner.create_miniblock_compressor(field, data)
+        }
+
+        fn create_per_value(
+            &self,
+            field: &Field,
+            data: &DataBlock,
+        ) -> Result<Box<dyn PerValueCompressor>> {
+            self.inner.create_per_value(field, data)
+        }
+
+        fn create_block_compressor(
+            &self,
+            field: &Field,
+            data: &DataBlock,
+        ) -> Result<Box<dyn BlockCompressor>> {
+            self.inner.create_block_compressor(field, data)
+        }
+
+        fn fixed_size_list_miniblock_params(
+            &self,
+            field: &Field,
+        ) -> Option<CompressionFieldParams> {
+            matches!(field.data_type(), DataType::FixedSizeList(_, _)).then(|| {
+                CompressionFieldParams {
+                    // An empty name stands for the default codec selection.
+                    compression: (!self.compression.is_empty()).then(|| self.compression.clone()),
+                    bss: self.bss,
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    // 2304 * 1024 * 4 = 9 MiB (> PARALLEL_MIN_BYTES)
+    let rows = 2304usize;
+    let dim = 1024usize;
+    let values: Vec<f32> = if compression.is_empty() && compressible {
+        // Cohere-like embeddings: f16 values widened to f32. The byte entropy
+        // admits ALP, but only the default split compresses them.
+        let mut state = 0x5eed_1234_u64;
+        (0..rows * dim)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = (state >> 40) as f32 / (1 << 24) as f32 - 0.5;
+                <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native::from_f32(
+                    unit * 0.2,
+                )
+                .to_f32()
+            })
+            .collect()
+    } else if compression.is_empty() {
+        // Probe-passing windows (zeroed chunks at the four probe points) in an
+        // otherwise incompressible random page: enters the deferred async BSS
+        // path, then falls back to Flat when full-page compression fails the
+        // 85% threshold.
+        let rows_per_chunk = 8usize;
+        let num_chunks = rows / rows_per_chunk;
+        let mut probe_chunks = [0usize; 4];
+        for (i, slot) in probe_chunks.iter_mut().enumerate() {
+            *slot = i * (num_chunks - 1) / 3;
+        }
+        let mut state = 0xdead_beef_cafe_1234_u64;
+        (0..rows * dim)
+            .map(|idx| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let chunk = (idx / dim) / rows_per_chunk;
+                if probe_chunks.contains(&chunk) {
+                    0.0
+                } else {
+                    f32::from_bits(state as u32)
+                }
+            })
+            .collect()
+    } else if compressible {
+        (0..rows * dim)
+            .map(|i| {
+                let row = (i / dim) as u32;
+                let col = (i % dim) as u32;
+                f32::from_bits(0x3f80_0000 | (((row.wrapping_mul(31) ^ col) & 0x3fff) << 8))
+            })
+            .collect()
+    } else {
+        let mut state = 0xdead_beef_cafe_1234_u64;
+        (0..rows * dim)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                f32::from_bits(state as u32)
+            })
+            .collect()
+    };
+    let array: ArrayRef = Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Float32, true)),
+        dim as i32,
+        Arc::new(Float32Array::from(values)),
+        None,
+    ));
+    let metadata = if compression.is_empty() {
+        HashMap::new()
+    } else {
+        HashMap::from([(COMPRESSION_META_KEY.to_string(), compression.to_string())])
+    };
+    let arrow_field =
+        ArrowField::new("emb", array.data_type().clone(), false).with_metadata(metadata.clone());
+    let field = Field::try_from(&arrow_field).unwrap();
+    let strategy: Arc<dyn CompressionStrategy> = Arc::new(FslLeafTestStrategy {
+        inner: test_compression_strategy(TestEncoding::StructuralSparse, Default::default()),
+        compression: compression.to_string(),
+        bss: (!compression.is_empty() && !compressible).then_some(BssMode::On),
+    });
+    let data_block_probe =
+        DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64);
+    let repdef_probe = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
+    let expect_deferred = !compression.is_empty() || cfg!(feature = "lz4");
+    assert_eq!(
+        (FixedSizeListPage {
+            column_idx: 0,
+            field: &field,
+            strategy: strategy.as_ref(),
+            repdef: &repdef_probe,
+            row_number: 0,
+            num_rows: rows as u64,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+            layouts: FixedSizeListLayouts::Auto {
+                flat_is_chunked: false,
+            },
+            is_sparse: false,
+        })
+        .deferred_bss_config(&data_block_probe, false, None)
+        .unwrap()
+        .is_some(),
+        expect_deferred,
+        "deferred_bss_config mismatch for compression={compression:?}, compressible={compressible}"
+    );
+    let options = EncodingOptions {
+        cache_bytes_per_column: 16 << 20,
+        max_page_bytes: 16 << 20,
+        keep_original_array: true,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+    };
+    let mut encoder = PrimitiveStructuralEncoder::try_new(
+        &options,
+        Arc::from([PrimitivePageEncoding::planar(strategy.clone())]),
+        0,
+        field.clone(),
+        Arc::new(metadata),
+    )
+    .unwrap();
+    let mut external_buffers = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let repdef = RepDefBuilder::default();
+    let mut tasks = encoder
+        .maybe_encode(array.clone(), &mut external_buffers, repdef, 0, rows as u64)
+        .unwrap();
+    tasks.extend(encoder.flush(&mut external_buffers).unwrap());
+    assert_eq!(tasks.len(), 1);
+    let async_page = tasks.pop().unwrap().await.unwrap();
+
+    let PageEncoding::Planar(layout) = &async_page.description else {
+        panic!("expected planar 2.3 page");
+    };
+    let codec = layout.values.as_ref().unwrap().codec.as_ref().unwrap();
+    if !compressible || !expect_deferred {
+        assert!(
+            matches!(codec, pb23::value_plane::Codec::Zipped(_)),
+            "incompressible or lz4-disabled FSL should fall back to Zipped, got {codec:?}"
+        );
+        let default_dec = DefaultDecompressionStrategy::default();
+        let planar_dec = PlanarDecompressionStrategy::with_field(&default_dec, &field);
+        let Some(metadata::page_layout::Layout::FullZipLayout(fz_layout)) =
+            layout.dense_execution_layout().unwrap().layout
+        else {
+            panic!("expected FullZip execution layout for Zipped fallback");
+        };
+        let mut joined = Vec::new();
+        let mut offsets_and_sizes = Vec::new();
+        for buf in &async_page.data {
+            let start = joined.len() as u64;
+            joined.extend_from_slice(buf.as_ref());
+            offsets_and_sizes.push((start, buf.len() as u64));
+        }
+        let io: Arc<dyn EncodingsIo> = Arc::new(OffsetIoRecorder {
+            data: Bytes::from(joined),
+            requests: Mutex::new(Vec::new()),
+        });
+        let scheduler =
+            crate::encodings::logical::primitive::fullzip_decode::FullZipScheduler::try_new(
+                &offsets_and_sizes,
+                0,
+                rows as u64,
+                &fz_layout,
+                &planar_dec,
+            )
+            .unwrap();
+        let tasks = scheduler.schedule_ranges(&[0..rows as u64], &io).unwrap();
+        let mut decoded_arrays = Vec::new();
+        for task in tasks {
+            let mut decoder = task.decoder_fut.await.unwrap();
+            let block = decoder.drain(task.num_rows).unwrap().decode().unwrap().data;
+            decoded_arrays.push(arrow_array::make_array(
+                block.into_arrow(array.data_type().clone(), true).unwrap(),
+            ));
+        }
+        let refs: Vec<&dyn Array> = decoded_arrays.iter().map(|a| a.as_ref()).collect();
+        let combined = arrow_select::concat::concat(&refs).unwrap();
+        assert_eq!(combined.to_data(), array.to_data());
+        return;
+    }
+
+    // Verify chunked FSL -> General -> ByteStreamSplit layout and bit-for-bit equality with sync.
+    let pb23::value_plane::Codec::Chunked(chunked) = codec else {
+        panic!("expected chunked planar page for cohere, got {codec:?}");
+    };
+    let Some(Compression::FixedSizeList(fsl)) = chunked
+        .compression
+        .as_ref()
+        .and_then(|c| c.compression.as_ref())
+    else {
+        panic!("expected FSL compression");
+    };
+    let Some(Compression::General(general)) =
+        fsl.values.as_deref().and_then(|v| v.compression.as_ref())
+    else {
+        panic!("expected General leaf compression, got {fsl:?}");
+    };
+    assert!(matches!(
+        general
+            .values
+            .as_deref()
+            .and_then(|v| v.compression.as_ref()),
+        Some(Compression::ByteStreamSplit(_))
+    ));
+    let expected_scheme = if compression == "zstd" {
+        metadata::CompressionScheme::CompressionAlgorithmZstd
+    } else {
+        metadata::CompressionScheme::CompressionAlgorithmLz4
+    };
+    assert_eq!(
+        general.compression.as_ref().unwrap().scheme,
+        expected_scheme as i32
+    );
+
+    let data_block =
+        DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64);
+    let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
+    let sync_page = (FixedSizeListPage {
+        column_idx: 0,
+        field: &field,
+        strategy: strategy.as_ref(),
+        repdef: &repdef,
+        row_number: 0,
+        num_rows: rows as u64,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        layouts: FixedSizeListLayouts::Auto {
+            flat_is_chunked: false,
+        },
+        is_sparse: false,
+    })
+    .try_encode(Some(&data_block), None, None)
+    .unwrap()
+    .expect("sync FixedSizeListPage should encode compressible cohere page");
+    let sync_page = PageFinalizer::DensePlanar.finalize(sync_page).unwrap();
+
+    let PageEncoding::Planar(sync_layout) = &sync_page.description else {
+        panic!("expected planar sync page");
+    };
+    assert_eq!(sync_layout, layout);
+    assert_eq!(sync_page.data.len(), async_page.data.len());
+    for (a, b) in sync_page.data.iter().zip(&async_page.data) {
+        assert_eq!(a.as_ref(), b.as_ref());
+    }
+
+    // Round-trip decode the encoded page through MiniBlockScheduler.
+    let default_dec = DefaultDecompressionStrategy::default();
+    let planar_dec = PlanarDecompressionStrategy::with_field(&default_dec, &field);
+    let mb_layout = chunked
+        .miniblock_layout(
+            vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+            rows as u64,
+        )
+        .unwrap();
+    let mut joined = Vec::new();
+    let mut offsets_and_sizes = Vec::new();
+    for buf in &async_page.data {
+        let start = joined.len() as u64;
+        joined.extend_from_slice(buf.as_ref());
+        offsets_and_sizes.push((start, buf.len() as u64));
+    }
+    let io: Arc<dyn EncodingsIo> = Arc::new(OffsetIoRecorder {
+        data: Bytes::from(joined),
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut scheduler =
+        MiniBlockScheduler::try_new(&offsets_and_sizes, 0, None, &mb_layout, &planar_dec).unwrap();
+    let initialization = scheduler.init_layout().unwrap();
+    let ranges = initialization.required_ranges().cloned().collect();
+    let buffers = io.submit_request(ranges, 0).await.unwrap();
+    let buffers = initialization.with_buffers(buffers).unwrap();
+    let cached = scheduler.init_from_buffers(buffers, &io).await.unwrap();
+    scheduler.try_load(&cached).unwrap();
+    let tasks = scheduler.schedule_ranges(&[0..rows as u64], &io).unwrap();
+    assert_eq!(tasks.len(), 1);
+    let mut page_decoder = tasks.into_iter().next().unwrap().decoder_fut.await.unwrap();
+    let decoded_block = page_decoder
+        .drain(rows as u64)
+        .unwrap()
+        .decode()
+        .unwrap()
+        .data;
+    assert_eq!(
+        decoded_block
+            .into_arrow(array.data_type().clone(), true)
+            .unwrap(),
+        array.to_data()
+    );
+}
+
+#[test_log::test(tokio::test)]
+async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
+    #[derive(Debug)]
+    struct SparseBssStrategy {
+        inner: Arc<dyn CompressionStrategy>,
+    }
+
+    impl CompressionStrategy for SparseBssStrategy {
+        fn create_miniblock_compressor(
+            &self,
+            field: &Field,
+            data: &DataBlock,
+        ) -> Result<Box<dyn MiniBlockCompressor>> {
+            self.inner.create_miniblock_compressor(field, data)
+        }
+
+        fn create_per_value(
+            &self,
+            field: &Field,
+            data: &DataBlock,
+        ) -> Result<Box<dyn PerValueCompressor>> {
+            self.inner.create_per_value(field, data)
+        }
+
+        fn create_block_compressor(
+            &self,
+            field: &Field,
+            data: &DataBlock,
+        ) -> Result<Box<dyn BlockCompressor>> {
+            self.inner.create_block_compressor(field, data)
+        }
+
+        fn fixed_size_list_miniblock_params(
+            &self,
+            field: &Field,
+        ) -> Option<CompressionFieldParams> {
+            matches!(field.data_type(), DataType::FixedSizeList(_, _)).then(|| {
+                CompressionFieldParams {
+                    compression: Some("zstd".to_string()),
+                    bss: Some(BssMode::On),
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    // Narrow FSL<Float32, 8> with sparse nulls: 280_000 * 8 * 4 = 8.96 MiB (> PARALLEL_MIN_BYTES).
+    let rows = 280_000usize;
+    let dim = 8usize;
+    let values: Vec<f32> = (0..rows * dim)
+        .map(|i| {
+            let row = (i / dim) as u32;
+            let col = (i % dim) as u32;
+            f32::from_bits(0x3f80_0000 | (((row.wrapping_mul(17) ^ col) & 0x3fff) << 8))
+        })
+        .collect();
+    let nulls = NullBuffer::from_iter((0..rows).map(|row| row % 16 != 0));
+    let array: ArrayRef = Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Float32, true)),
+        dim as i32,
+        Arc::new(Float32Array::from(values)),
+        Some(nulls),
+    ));
+    let metadata = HashMap::from([
+        (COMPRESSION_META_KEY.to_string(), "zstd".to_string()),
+        (
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_SPARSE.to_string(),
+        ),
+    ]);
+    let arrow_field =
+        ArrowField::new("vec8", array.data_type().clone(), true).with_metadata(metadata.clone());
+    let field = Field::try_from(&arrow_field).unwrap();
+    let strategy: Arc<dyn CompressionStrategy> = Arc::new(SparseBssStrategy {
+        inner: test_compression_strategy(TestEncoding::StructuralSparse, Default::default()),
+    });
+    let options = EncodingOptions {
+        cache_bytes_per_column: 16 << 20,
+        max_page_bytes: 16 << 20,
+        keep_original_array: true,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+    };
+    let mut encoder = PrimitiveStructuralEncoder::try_new(
+        &options,
+        Arc::from([PrimitivePageEncoding::planar(strategy.clone())]),
+        0,
+        field.clone(),
+        Arc::new(metadata),
+    )
+    .unwrap();
+    let mut external_buffers = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let mut repdef = RepDefBuilder::default();
+    repdef.add_validity_bitmap(array.nulls().unwrap().clone());
+    let mut tasks = encoder
+        .maybe_encode(array.clone(), &mut external_buffers, repdef, 0, rows as u64)
+        .unwrap();
+    tasks.extend(encoder.flush(&mut external_buffers).unwrap());
+    assert_eq!(tasks.len(), 1);
+    let async_page = tasks.pop().unwrap().await.unwrap();
+
+    let PageEncoding::Planar(layout) = &async_page.description else {
+        panic!("expected planar 2.3 page");
+    };
+    assert!(matches!(
+        layout.structure.as_ref().and_then(|s| s.codec.as_ref()),
+        Some(pb23::structural_plane::Codec::Sparse(_))
+    ));
+    let pb23::value_plane::Codec::Chunked(chunked) =
+        layout.values.as_ref().unwrap().codec.as_ref().unwrap()
+    else {
+        panic!("expected chunked sparse FSL page");
+    };
+    let Some(Compression::FixedSizeList(fsl)) = chunked
+        .compression
+        .as_ref()
+        .and_then(|c| c.compression.as_ref())
+    else {
+        panic!("expected FSL compression on sparse page");
+    };
+    assert!(matches!(
+        fsl.values.as_deref().and_then(|v| v.compression.as_ref()),
+        Some(Compression::General(_))
+    ));
+
+    // Confirm deferred_bss_config triggered and async output matches sync FixedSizeListPage bit-for-bit.
+    let data_block =
+        DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64)
+            .remove_outer_validity();
+    let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
+    let list_page = FixedSizeListPage {
+        column_idx: 0,
+        field: &field,
+        strategy: strategy.as_ref(),
+        repdef: &repdef,
+        row_number: 0,
+        num_rows: rows as u64,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        layouts: FixedSizeListLayouts::Auto {
+            flat_is_chunked: true,
+        },
+        is_sparse: true,
+    };
+    assert!(
+        list_page
+            .deferred_bss_config(&data_block, true, None)
+            .unwrap()
+            .is_some()
+    );
+    let sync_page = list_page
+        .try_encode(Some(&data_block), None, None)
+        .unwrap()
+        .expect("sync sparse FixedSizeListPage should encode");
+    // Periodic null positions (row % 16 == 0) encode inline as Arithmetic Range with 0 extra buffers.
+    assert_eq!(sync_page.data.len(), async_page.data.len());
+    for (a, b) in sync_page.data.iter().zip(&async_page.data) {
+        assert_eq!(a.as_ref(), b.as_ref());
+    }
 }

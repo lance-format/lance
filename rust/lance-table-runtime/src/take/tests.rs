@@ -343,3 +343,52 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
             .all(|request| !request.path.parts().any(|part| part.as_ref() == "data"))
     );
 }
+
+#[tokio::test]
+async fn test_legacy_untrusted_physical_rows_and_clean_offsets_io() {
+    let (_dir, clean_table) = number_table(None, &[&[], &[]]).await;
+    clean_table.state.object_store.io_stats_incremental();
+    let clean_offsets = clean_table.fragment_row_offsets().await.unwrap();
+    assert_eq!(clean_offsets[&0].row_offset, 0);
+    assert!(clean_offsets[&0].deletion_vector.is_none());
+    assert_eq!(clean_offsets[&1].row_offset, 4);
+    assert!(clean_offsets[&1].deletion_vector.is_none());
+    assert!(
+        clean_table
+            .state
+            .object_store
+            .io_stats_incremental()
+            .requests
+            .is_empty()
+    );
+
+    let (_dir, table) = number_table(None, &[&[1], &[]]).await;
+    let mut legacy_manifest = (*table.manifest).clone();
+    legacy_manifest.writer_version = None;
+    for fragment in Arc::make_mut(&mut legacy_manifest.fragments).iter_mut() {
+        fragment.physical_rows = Some(100);
+        if let Some(deletion_file) = fragment.deletion_file.as_mut() {
+            deletion_file.num_deleted_rows = None;
+        }
+    }
+    let legacy_table = Table::from_parts(
+        table.state.clone(),
+        Arc::new(legacy_manifest),
+        table.refs.clone(),
+    );
+
+    let batch = legacy_table
+        .take(&[5, 0, 2], legacy_table.schema())
+        .await
+        .unwrap();
+    assert_eq!(values(&batch), [6, 0, 3]);
+
+    let offsets = legacy_table.fragment_row_offsets().await.unwrap();
+    assert_eq!(offsets[&0].row_offset, 0);
+    assert_eq!(
+        offsets[&0].deletion_vector.as_ref(),
+        Some(&Arc::new(DeletionVector::from_iter([1])))
+    );
+    assert_eq!(offsets[&1].row_offset, 3);
+    assert!(offsets[&1].deletion_vector.is_none());
+}

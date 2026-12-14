@@ -373,6 +373,94 @@ impl FileWriter {
         }
     }
 
+    /// Queue a global buffer to be written 64-byte-aligned inside the file's
+    /// metadata tail (between `FileDescriptor` `GBO[0]` and column metadata)
+    /// and return its deterministic one-based global buffer index (`u32`).
+    ///
+    /// Tail global buffers are held in memory until [`Self::finish`] or
+    /// [`Self::finish_with_metadata_size`] writes the metadata suffix, where
+    /// [`FileWriteResult::metadata_size_bytes`] automatically covers them.
+    ///
+    /// Requires Lance file format v2.1+; returns `NotSupported` for v2.0.
+    pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
+        match self {
+            Self::V2_0(_) => Err(Error::not_supported_source(
+                "add_tail_global_buffer requires Lance file format v2.1+".into(),
+            )),
+            Self::V2_1(writer) => writer.add_tail_global_buffer(buffer),
+            Self::V2_2(writer) => writer.add_tail_global_buffer(buffer),
+            Self::V2_3(writer) => writer.add_tail_global_buffer(buffer),
+        }
+    }
+
+    /// Begin streaming a 64-byte-aligned global buffer directly to the
+    /// underlying writer and return its starting **file byte offset (`u64`)**.
+    ///
+    /// Note that this returns the byte position in the file (`u64`), whereas
+    /// [`Self::finish_global_buffer_stream`] returns the one-based global
+    /// buffer index (`u32`) used by readers. While a global buffer stream is
+    /// open, batch/column writes, other global buffer registrations, and
+    /// `finish` fail without mutating writer state until the stream is closed.
+    ///
+    /// ```no_run
+    /// # async fn example(writer: &mut lance_file::writer::FileWriter) -> lance_core::Result<()> {
+    /// use bytes::Bytes;
+    /// let file_offset: u64 = writer.begin_global_buffer_stream().await?;
+    /// writer.write_global_buffer_chunk(b"payload bytes").await?;
+    /// let slab_gbo_index: u32 = writer.finish_global_buffer_stream().await?;
+    /// let dir_gbo_index: u32 = writer.add_tail_global_buffer(Bytes::from_static(b"dir"))?;
+    /// let _ = (file_offset, slab_gbo_index, dir_gbo_index);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Requires Lance file format v2.1+; returns `NotSupported` for v2.0.
+    pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
+        match self {
+            Self::V2_0(_) => Err(Error::not_supported_source(
+                "begin_global_buffer_stream requires Lance file format v2.1+".into(),
+            )),
+            Self::V2_1(writer) => writer.begin_global_buffer_stream().await,
+            Self::V2_2(writer) => writer.begin_global_buffer_stream().await,
+            Self::V2_3(writer) => writer.begin_global_buffer_stream().await,
+        }
+    }
+
+    /// Append raw bytes to the currently open streamed global buffer.
+    ///
+    /// Requires an active stream started by [`Self::begin_global_buffer_stream`]
+    /// and Lance file format v2.1+.
+    pub async fn write_global_buffer_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::V2_0(_) => Err(Error::not_supported_source(
+                "write_global_buffer_chunk requires Lance file format v2.1+".into(),
+            )),
+            Self::V2_1(writer) => writer.write_global_buffer_chunk(bytes).await,
+            Self::V2_2(writer) => writer.write_global_buffer_chunk(bytes).await,
+            Self::V2_3(writer) => writer.write_global_buffer_chunk(bytes).await,
+        }
+    }
+
+    /// Finish the currently open streamed global buffer and return its
+    /// one-based global buffer index (`u32`).
+    ///
+    /// Unlike [`Self::begin_global_buffer_stream`], which returns the starting
+    /// file byte offset (`u64`), this returns the global buffer table index
+    /// passed to [`crate::raw_section::RawSectionReader`] or
+    /// [`crate::reader::FileReader::read_global_buffer`].
+    ///
+    /// Requires Lance file format v2.1+; returns `NotSupported` for v2.0.
+    pub async fn finish_global_buffer_stream(&mut self) -> Result<u32> {
+        match self {
+            Self::V2_0(_) => Err(Error::not_supported_source(
+                "finish_global_buffer_stream requires Lance file format v2.1+".into(),
+            )),
+            Self::V2_1(writer) => writer.finish_global_buffer_stream().await,
+            Self::V2_2(writer) => writer.finish_global_buffer_stream().await,
+            Self::V2_3(writer) => writer.finish_global_buffer_stream().await,
+        }
+    }
+
     /// Finish the file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
         Ok(self.finish_with_metadata_size().await?.summary())

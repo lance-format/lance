@@ -51,6 +51,51 @@ where
     Ok(subarrays.into_iter().map(Into::into).collect())
 }
 
+/// Extract a single sub-vector slice `sub_vec_idx` from the first `num_rows`
+/// rows of `fsl`, avoiding materializing all `m` sub-vectors simultaneously.
+pub(super) fn extract_subvector<T: ArrowPrimitiveType>(
+    fsl: &FixedSizeListArray,
+    m: usize,
+    sub_vec_idx: usize,
+    num_rows: usize,
+) -> Result<PrimitiveArray<T>>
+where
+    PrimitiveArray<T>: From<Vec<T::Native>>,
+{
+    if num_rows > fsl.len() {
+        return Err(Error::invalid_input(format!(
+            "cannot divide {num_rows} rows from an array with {} rows",
+            fsl.len()
+        )));
+    }
+    let dim = fsl.value_length() as usize;
+    if !dim.is_multiple_of(m) {
+        return Err(Error::invalid_input(format!(
+            "num_sub_vectors must divide vector dimension {}, but got {}",
+            dim, m
+        )));
+    }
+    if sub_vec_idx >= m {
+        return Err(Error::invalid_input(format!(
+            "sub_vec_idx {sub_vec_idx} out of range for num_sub_vectors {m}"
+        )));
+    }
+
+    let sub_vector_length = dim / m;
+    let start = sub_vec_idx * sub_vector_length;
+    let end = start + sub_vector_length;
+    let mut subarray = Vec::with_capacity(num_rows * sub_vector_length);
+    fsl.values()
+        .as_primitive::<T>()
+        .values()
+        .chunks(dim)
+        .take(num_rows)
+        .for_each(|vec| {
+            subarray.extend_from_slice(&vec[start..end]);
+        });
+    Ok(subarray.into())
+}
+
 /// Number of PQ centroids, for the corresponding number of PQ bits.
 ///
 // TODO: pub(crate)
@@ -118,5 +163,20 @@ mod tests {
                 .contains("cannot divide 11 rows from an array with 10 rows"),
             "unexpected error: {error}"
         );
+    }
+
+    #[rstest]
+    #[case::all_rows(10)]
+    #[case::sampled_rows(4)]
+    fn test_extract_subvector_matches_divide_to_subvectors(#[case] num_rows: usize) {
+        let values = Float32Array::from_iter((0..320).map(|v| v as f32));
+        let mat = FixedSizeListArray::try_new_from_values(values, 32).unwrap();
+        let all = divide_to_subvectors::<Float32Type>(&mat, 4, num_rows).unwrap();
+        for (sub_idx, expected) in all.iter().enumerate() {
+            let single = extract_subvector::<Float32Type>(&mat, 4, sub_idx, num_rows).unwrap();
+            assert_eq!(single.values(), expected.values());
+        }
+        let err = extract_subvector::<Float32Type>(&mat, 4, 4, num_rows).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
     }
 }

@@ -33,7 +33,7 @@ use lance_datagen::{
 use lance_encoding::constants::STRUCTURAL_ENCODING_META_KEY;
 use lance_encoding::decoder::{DecoderPlugins, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout as PageLayout;
-use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::MatchQuery;
@@ -46,12 +46,15 @@ use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::CachedFileSize;
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
 use object_store::throttle::ThrottleConfig;
 use rstest::rstest;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::test_dataset::{
@@ -371,6 +374,165 @@ async fn test_list_structure_element_types(
     );
 }
 
+#[tokio::test]
+async fn test_list_transforms_skip_values() {
+    // list<int32>: [NULL, [], [1], [2, 1, 2], [3, 3]]. The transforms preserve
+    // null-ness (and array_sort the length), so the structural read can skip the
+    // values without changing the result.
+    let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 1, 2, 3, 3]));
+    let lists: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        OffsetBuffer::new(vec![0_i32, 0, 0, 1, 4, 6].into()),
+        values,
+        Some(NullBuffer::from(vec![false, true, true, true, true])),
+    ));
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "items",
+        lists.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![lists]).unwrap();
+    let expressions = [
+        ("sorted_null", "array_sort(items) IS NULL"),
+        ("distinct_null", "array_distinct(items) IS NULL"),
+        ("sorted_length", "array_length(array_sort(items))"),
+        ("outer_length", "array_length(array_sort(items), 1)"),
+        (
+            "descending_length",
+            "array_length(array_sort(items, 'DESC', 'NULLS LAST'))",
+        ),
+        (
+            "null_option",
+            "array_sort(items, CAST(NULL AS VARCHAR)) IS NULL",
+        ),
+    ];
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[rstest]
+#[case::inner_dimension(true, "array_length(array_sort(items), 2)")]
+#[case::dynamic_dimension(true, "array_length(array_sort(items), dimension)")]
+#[case::sort_null(
+    false,
+    "array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END) IS NULL"
+)]
+#[case::sort_not_null(
+    false,
+    "array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END) IS NOT NULL"
+)]
+#[case::sort_length(
+    false,
+    "array_length(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END))"
+)]
+#[case::sort_nonempty(
+    false,
+    "array_length(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END)) > 0"
+)]
+#[case::nested_sort(
+    false,
+    "array_sort(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END)) IS NULL"
+)]
+#[case::null_order(
+    false,
+    "array_length(array_sort(items, 'ASC', CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'NULLS FIRST' END))"
+)]
+#[tokio::test]
+async fn test_list_transforms_value_dependencies(#[case] nested: bool, #[case] expression: &str) {
+    let lists: ArrayRef = if nested {
+        // Sorting [[2], [1, 2]] puts the longer sublist first only with real values.
+        let inner: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0_i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![2, 1, 2])),
+            None,
+        ));
+        Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", inner.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 2].into()),
+            inner,
+            None,
+        ))
+    } else {
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some(
+            vec![Some(1), Some(2)],
+        )]))
+    };
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("items", lists.data_type().clone(), true),
+        ArrowField::new("dimension", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![lists, Arc::new(Int64Array::from(vec![2]))],
+    )
+    .unwrap();
+    let expressions = [("result", expression)];
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let expected = concat_batches(&expected.schema(), [&expected, &expected]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone()), Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let ordinary = dataset
+        .scan()
+        .project_with_transform(&[("result", expression), ("raw", "items")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        ordinary["result"].as_ref(),
+        expected["result"].as_ref(),
+        "{expression}"
+    );
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected, "{expression}");
+}
+
 #[rstest]
 #[case::list_binary_22(false, false, false, LanceFileVersion::V2_2, "fullzip")]
 #[case::list_binary_23(false, false, false, LanceFileVersion::V2_3, "fullzip")]
@@ -513,7 +675,7 @@ async fn test_list_structure_omits_image_payload(
 
     // Locate the input's actual, incompressible payloads in the written files.
     // This oracle does not use the new reader's offset/header parsing.
-    let mut forbidden = std::collections::HashMap::new();
+    let mut files = std::collections::HashMap::new();
     let mut found = 0;
     let mut actual_layouts = BTreeSet::new();
     let scheduler = ScanScheduler::new(
@@ -532,6 +694,12 @@ async fn test_list_structure_omits_image_payload(
                 .read_one_all(&path)
                 .await
                 .unwrap();
+            let file_size = bytes.len();
+            assert_eq!(
+                file.file_size_bytes.get().map(|size| size.get()),
+                Some(file_size as u64),
+                "manifest file size for {path}"
+            );
             let reader = FileReader::try_open(
                 scheduler
                     .open_file(&path, &file.file_size_bytes)
@@ -573,7 +741,7 @@ async fn test_list_structure_omits_image_payload(
                         })
                 })
                 .collect::<Vec<_>>();
-            forbidden.insert(path, spans);
+            files.insert(path, (file_size, spans));
         }
     }
     assert!(
@@ -586,13 +754,49 @@ async fn test_list_structure_omits_image_payload(
         "fixture must store each image inline and uncompressed"
     );
 
-    for expression in [
-        format!("array_length({column})"),
-        format!("list_length({column})"),
-        format!("array_length({column}, 1)"),
+    let small_file_block_size = files.values().map(|(size, _)| *size).max().unwrap();
+    let large_file_block_size = files.values().map(|(size, _)| *size).min().unwrap() - 1;
+    for (expression, block_size, clear_file_size) in [
+        (
+            format!("array_length({column})"),
+            small_file_block_size,
+            false,
+        ),
+        (
+            format!("list_length({column})"),
+            large_file_block_size,
+            false,
+        ),
+        (
+            format!("array_length({column}, 1)"),
+            small_file_block_size,
+            true,
+        ),
     ] {
-        let dataset = Dataset::open(&dir).await.unwrap();
-        dataset.table_state.object_store.io_stats_incremental();
+        let tracker = Arc::new(IOTracker::default());
+        let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_store_params(ObjectStoreParams {
+                block_size: Some(block_size),
+                object_store_wrapper: Some(tracker.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let missing_size_path = if clear_file_size {
+            let file = &dataset.manifest.fragments[1].files[0];
+            let path = dataset
+                .data_file_dir(file)
+                .unwrap()
+                .join(file.path.as_str());
+            let manifest = Arc::make_mut(&mut dataset.manifest);
+            Arc::make_mut(&mut manifest.fragments)[1].files[0].file_size_bytes =
+                CachedFileSize::unknown();
+            Some(path)
+        } else {
+            None
+        };
+        tracker.incremental_stats();
         let lengths = dataset
             .scan()
             .project_with_transform(&[("length", expression.as_str())])
@@ -609,23 +813,42 @@ async fn test_list_structure_omits_image_payload(
                 .collect::<Vec<_>>(),
             vec![None, Some(0), Some(1), Some(1), Some(1), Some(2), Some(2)]
         );
-        let stats = dataset.table_state.object_store.io_stats_incremental();
-        assert!(stats.read_iops > 0);
-        for request in &stats.requests {
-            if let Some(payloads) = forbidden.get(&request.path) {
-                if let Some(range) = &request.range {
-                    assert!(
-                        !payloads
-                            .iter()
-                            .any(|payload| range.start < payload.end && payload.start < range.end),
-                        "{expression} read image payload: {request:?}"
-                    );
-                } else {
-                    assert_eq!(
-                        request.method, "head",
-                        "unexpected whole-file read: {request:?}"
-                    );
-                }
+        let stats = tracker.incremental_stats();
+        for (path, (file_size, payloads)) in &files {
+            let mut requests = stats
+                .requests
+                .iter()
+                .filter(|request| &request.path == path);
+            let expected_heads = usize::from(missing_size_path.as_ref() == Some(path));
+            assert_eq!(
+                requests
+                    .clone()
+                    .filter(|request| request.method == "head")
+                    .count(),
+                expected_heads,
+                "{expression}: HEAD count for {path}"
+            );
+            if expected_heads == 1 {
+                assert_eq!(requests.next().unwrap().method, "head", "{path}");
+            }
+            let mut ranges = requests.map(|request| {
+                assert_eq!(request.method, "get_opts", "{request:?}");
+                request.range.as_ref().unwrap()
+            });
+            let file_size = *file_size as u64;
+            let footer = file_size - FOOTER_LEN as u64..file_size;
+            let first_range = ranges
+                .next()
+                .unwrap_or_else(|| panic!("missing footer read for {path}"));
+            assert_eq!(first_range, &footer, "{expression}: first GET for {path}");
+            for range in std::iter::once(first_range).chain(ranges) {
+                assert_ne!(range, &(0..file_size), "{expression} read all of {path}");
+                assert!(
+                    !payloads
+                        .iter()
+                        .any(|payload| range.start < payload.end && payload.start < range.end),
+                    "{expression} read image payload in {path}: {range:?}"
+                );
             }
         }
         // Reusing this session must not expose placeholders or poison a normal read.
@@ -665,7 +888,7 @@ async fn test_list_structure_omits_image_payload(
         .io_stats_incremental()
         .requests
     {
-        if let (Some(payloads), Some(range)) = (forbidden.get(&request.path), &request.range) {
+        if let (Some((_, payloads)), Some(range)) = (files.get(&request.path), &request.range) {
             assert!(
                 !payloads
                     .iter()
@@ -692,6 +915,70 @@ async fn test_list_structure_omits_image_payload(
         )
         .unwrap()
         .to_data()
+    );
+}
+
+#[tokio::test]
+async fn test_array_slice_projection_and_filter() {
+    let values = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(10), Some(20), Some(30), Some(40)]),
+        Some(vec![]),
+        None,
+        Some(vec![Some(50)]),
+        Some(vec![Some(60), Some(70), Some(80)]),
+        Some(vec![None, Some(90), Some(100)]),
+    ]);
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef,
+        ),
+        ("items", Arc::new(values) as ArrayRef),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("id", "id"), ("slice", "items[2:4]")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(20), Some(30), Some(40)]),
+        Some(vec![]),
+        None,
+        Some(vec![]),
+        Some(vec![Some(70), Some(80)]),
+        Some(vec![Some(90), Some(100)]),
+    ]);
+    assert_eq!(result["id"].as_ref(), batch["id"].as_ref());
+    assert_eq!(result["slice"].as_ref(), &expected);
+
+    let result = dataset
+        .scan()
+        .filter("array_length(items[2:4]) >= 2")
+        .unwrap()
+        .project_with_transform(&[("id", "id"), ("last", "items[-1:-1][1]")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result["id"].as_ref(), &Int32Array::from(vec![0, 4, 5]));
+    assert_eq!(
+        result["last"].as_ref(),
+        &Int64Array::from(vec![40, 80, 100])
     );
 }
 
@@ -3512,6 +3799,45 @@ async fn test_row_offset_filter_with_deletions() {
     assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[50, 60]);
 }
 
+#[rstest]
+#[case::disjunction("x > 40 OR _rowoffset < 1", vec![1, 5])]
+#[case::negation("NOT (x > 20 AND _rowoffset > 1)", vec![1, 2])]
+#[case::expression("x + CAST(_rowoffset AS INT) > 42", vec![4, 5])]
+#[tokio::test]
+async fn test_row_offset_filter_reads_unprojected_columns(
+    #[case] predicate: &str,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [1, 2, 3, 4, 5]),
+        ("x", Int32, [10, 20, 30, 40, 50])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.project(&["id"]).unwrap().filter(predicate).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        result["id"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+
+    let mut count = dataset.scan();
+    count.filter(predicate).unwrap();
+    assert_eq!(count.count_rows().await.unwrap(), expected.len() as u64);
+}
+
 #[tokio::test]
 async fn test_row_offset_filter_precedes_ordered_limit() {
     let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
@@ -3697,4 +4023,32 @@ async fn test_filter_with_registered_udf() {
             .collect::<Vec<_>>(),
         vec!["high".to_string(), "high".to_string()]
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_scan_literal_column_names(#[values(false, true)] filtered: bool) {
+    let data = arrow_array::record_batch!(
+        ("a", Int64, [1, 2, 3]),
+        ("`a`", Int32, [10, 20, 30]),
+        ("a`b", Utf8, ["x", "y", "z"])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut scanner = dataset.scan();
+    let expected = if filtered {
+        scanner.filter("a > 1").unwrap();
+        data.slice(1, 2)
+    } else {
+        data
+    };
+    let actual = scanner.try_into_batch().await.unwrap();
+    assert_eq!(actual, expected);
 }

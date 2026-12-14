@@ -957,7 +957,8 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
         assert_eq!(dataset.latest_version_id().await.unwrap(), 9);
         return;
     }
-    let test_name = "dataset::cleanup::tests::cleanup_thinning_honors_hints_with_updates_disabled";
+    let test_name =
+        "dataset::cleanup::tests::retention::cleanup_thinning_honors_hints_with_updates_disabled";
     if role.as_deref() != Some("cleaner") {
         let output = Command::new(env::current_exe().unwrap())
             .args([test_name, "--exact", "--nocapture"])
@@ -966,7 +967,7 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -1022,7 +1023,7 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
         .output()
         .unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -1300,4 +1301,659 @@ async fn cleanup_temporary_data_files(
         );
     }
     assert_eq!(fixture.count_rows().await.unwrap(), expected_rows);
+}
+
+#[rstest]
+#[case::version_number(false)]
+#[case::raw_main_alias(true)]
+#[tokio::test]
+async fn cleanup_error_when_tagged_old_versions(#[case] use_main_alias: bool) {
+    // We should not clean up old versions that are tagged.
+    // This tests when `error_if_tagged_old_version=true`.
+    // When `true`, no files should be cleaned and a `Error::CleanupError`
+    // should be returned.
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+
+    let dataset = *(fixture.open().await.unwrap());
+
+    let reference = |version| {
+        if use_main_alias {
+            crate::dataset::refs::Ref::Version(Some("main".to_string()), Some(version))
+        } else {
+            crate::dataset::refs::Ref::VersionNumber(version)
+        }
+    };
+    dataset
+        .tags()
+        .create("old-tag", reference(1))
+        .await
+        .unwrap();
+    dataset
+        .tags()
+        .create("another-old-tag", reference(3))
+        .await
+        .unwrap();
+    dataset
+        .tags()
+        .update("another-old-tag", reference(2))
+        .await
+        .unwrap();
+    for tag in dataset.tags().list().await.unwrap().values() {
+        assert_eq!(tag.branch, None);
+    }
+
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+
+    let removed = fixture
+        .run_cleanup(utc_now() - TimeDelta::try_days(20).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(removed.old_versions, 0);
+
+    let mut cleanup_error = fixture
+        .run_cleanup(utc_now() - TimeDelta::try_days(8).unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert_contains!(
+        cleanup_error.to_string(),
+        "Cleanup error: 2 tagged version(s) have been marked for cleanup. Either set `error_if_tagged_old_versions=false` or delete the following tag(s) to enable cleanup:"
+    );
+
+    dataset.tags().delete("old-tag").await.unwrap();
+
+    cleanup_error = fixture
+        .run_cleanup(utc_now() - TimeDelta::try_days(8).unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert_contains!(
+        cleanup_error.to_string(),
+        "Cleanup error: 1 tagged version(s) have been marked for cleanup. Either set `error_if_tagged_old_versions=false` or delete the following tag(s) to enable cleanup:"
+    );
+
+    dataset.tags().delete("another-old-tag").await.unwrap();
+
+    let removed = fixture
+        .run_cleanup(utc_now() - TimeDelta::try_days(8).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(removed.old_versions, 2);
+}
+
+#[tokio::test]
+async fn cleanup_around_tagged_old_versions() {
+    // We should not clean up old versions that are tagged.
+    // This tests when `error_if_tagged_old_version=false`.
+    // When `false`, old versions should be cleaned up except
+    // latest and those that are tagged.
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+
+    let dataset = *(fixture.open().await.unwrap());
+
+    dataset.tags().create("old-tag", 1).await.unwrap();
+    dataset.tags().create("another-old-tag", 2).await.unwrap();
+    dataset.tags().create("tag-latest", 3).await.unwrap();
+
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+
+    let mut removed = fixture
+        .run_cleanup_with_override(
+            utc_now() - TimeDelta::try_days(8).unwrap(),
+            None,
+            Some(false),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(removed.old_versions, 0);
+
+    dataset.tags().delete("old-tag").await.unwrap();
+
+    removed = fixture
+        .run_cleanup_with_override(
+            utc_now() - TimeDelta::try_days(8).unwrap(),
+            None,
+            Some(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed.old_versions, 1);
+
+    dataset.tags().delete("another-old-tag").await.unwrap();
+
+    removed = fixture
+        .run_cleanup_with_override(
+            utc_now() - TimeDelta::try_days(8).unwrap(),
+            None,
+            Some(false),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(removed.old_versions, 1);
+}
+
+#[tokio::test]
+async fn cleanup_deletes_data_files_newer_than_tagged_version() {
+    // A tag on an old version must not prevent cleanup from deleting data
+    // files that belong only to newer, untagged versions. The listing
+    // cutoff used to be the earliest retained manifest time; with a tag
+    // that pulled the cutoff backwards and skipped those newer files.
+    // After their manifests were removed they became permanent orphans
+    // (https://github.com/lance-format/lance/issues/8705).
+    MockClock::set_system_time(std::time::Duration::from_secs(0));
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    MockClock::set_system_time(TimeDelta::try_days(1).unwrap().to_std().unwrap());
+    fixture.overwrite_some_data().await.unwrap();
+    MockClock::set_system_time(TimeDelta::try_days(2).unwrap().to_std().unwrap());
+    fixture.overwrite_some_data().await.unwrap();
+
+    let dataset = *(fixture.open().await.unwrap());
+    dataset.tags().create("keep-v1", 1).await.unwrap();
+
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+
+    let before_count = fixture.count_files().await.unwrap();
+    assert_eq!(before_count.num_data_files, 3);
+    assert_eq!(before_count.num_manifest_files, 3);
+
+    let removed = fixture
+        .run_cleanup_with_override(
+            utc_now() - TimeDelta::try_days(8).unwrap(),
+            None,
+            Some(false),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(removed.old_versions, 1);
+    assert_eq!(removed.data_files_removed, 1);
+
+    let after_count = fixture.count_files().await.unwrap();
+    assert_eq!(after_count.num_manifest_files, 2);
+    assert_eq!(after_count.num_data_files, 2);
+    assert_eq!(after_count.num_tx_files, 2);
+}
+
+#[rstest]
+#[case::untagged_source(false)]
+#[case::tagged_source(true)]
+#[tokio::test]
+async fn cleanup_shallow_clone_source_retention(#[case] has_source_tag: bool) {
+    MockClock::set_system_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let data = || {
+        lance_datagen::gen_batch()
+            .col("value", lance_datagen::array::step::<Int32Type>())
+            .into_reader_rows(2.into(), 1.into())
+    };
+    fixture.create_with_data(data()).await.unwrap();
+    fixture.append_data(data()).await.unwrap();
+    let mut source = fixture.open().await.unwrap();
+    assert_eq!(source.fragments().len(), 2);
+    let source_version = source.version().version;
+    let expected = source.scan().try_into_batch().await.unwrap();
+    if has_source_tag {
+        source
+            .tags()
+            .create("clone-snapshot", source_version)
+            .await
+            .unwrap();
+    }
+
+    let clone_uri = TempStrDir::default();
+    let clone = source
+        .shallow_clone(clone_uri.as_str(), source_version, None)
+        .await
+        .unwrap();
+    assert_eq!(clone.scan().try_into_batch().await.unwrap(), expected);
+    fixture.overwrite_data(data()).await.unwrap();
+    MockClock::set_system_time(Duration::from_secs(10 * 86_400));
+
+    let removed = fixture
+        .run_cleanup_with_override(utc_now() - TimeDelta::days(1), None, Some(false))
+        .await
+        .unwrap();
+    // External clones do not register a retention reference on their source.
+    assert_eq!(
+        removed.data_files_removed,
+        if has_source_tag { 0 } else { 2 }
+    );
+    assert_eq!(removed.old_versions, if has_source_tag { 1 } else { 2 });
+    let reopened = DatasetBuilder::from_uri(clone_uri.as_str())
+        .with_base_store_params(&fixture.dataset_path, Default::default())
+        .load()
+        .await
+        .unwrap();
+    if has_source_tag {
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), expected);
+        drop(reopened);
+        drop(clone);
+        source.tags().delete("clone-snapshot").await.unwrap();
+        let removed = fixture
+            .run_cleanup(utc_now() - TimeDelta::days(1))
+            .await
+            .unwrap();
+        assert_eq!(removed.old_versions, 1);
+        assert_eq!(removed.data_files_removed, 2);
+    } else {
+        let error = reopened.scan().try_into_batch().await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+        assert_contains!(error.to_string(), ".lance");
+    }
+}
+
+#[tokio::test]
+async fn cleanup_rejects_retain_zero_versions() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+
+    let error = CleanupPolicyBuilder::default()
+        .retain_n_versions(&fixture.open().await.unwrap(), 0)
+        .await
+        .err()
+        .expect("retaining zero versions should return an error");
+
+    assert!(matches!(&error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("retain_versions must be greater than 0, got 0"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn retain_n_versions_does_not_read_manifests() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    let dataset = fixture.open().await.unwrap();
+
+    let _ = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
+    let policy = CleanupPolicyBuilder::default()
+        .retain_n_versions(&dataset, 2)
+        .await
+        .unwrap()
+        .build();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
+
+    assert_eq!(policy.before_version, Some(2));
+    assert_eq!(io_stats.read_bytes, 0);
+}
+
+#[rstest]
+#[case::deleted_branch(Some("b"))]
+#[case::deleted_dataset(None)]
+#[tokio::test]
+async fn retain_n_versions_rejects_deleted_dataset(#[case] branch: Option<&str>) {
+    let tmpdir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        lance_datagen::gen_batch()
+            .col(
+                "x",
+                lance_datagen::array::step::<arrow_array::types::Int32Type>(),
+            )
+            .into_reader_rows(2.into(), 1.into()),
+        tmpdir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let deleted = if let Some(branch) = branch {
+        let deleted = dataset
+            .create_branch(branch, (None, None), None)
+            .await
+            .unwrap();
+        dataset.delete_branch(branch).await.unwrap();
+        deleted
+    } else {
+        dataset
+            .table_state
+            .object_store
+            .remove_dir_all(dataset.table_state.base.clone())
+            .await
+            .unwrap();
+        dataset
+    };
+    assert!(deleted.version_refs().await.unwrap().is_empty());
+
+    let error = CleanupPolicyBuilder::default()
+        .retain_n_versions(&deleted, 1)
+        .await
+        .err()
+        .expect("retaining versions of a deleted dataset should return an error");
+    if let Some(branch) = branch {
+        assert!(matches!(&error, Error::RefNotFound { .. }), "{error}");
+        assert_contains!(error.to_string(), format!("branch {branch} does not exist"));
+    } else {
+        assert!(matches!(&error, Error::NotFound { .. }), "{error}");
+        assert_contains!(error.to_string(), deleted.uri());
+    }
+}
+
+#[tokio::test]
+async fn cleanup_and_retain_3_recent_versions() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let mut time = 10i64;
+    for _ in 0..4 {
+        MockClock::set_system_time(TimeDelta::try_seconds(time).unwrap().to_std().unwrap());
+        time += 10i64;
+        fixture.overwrite_some_data().await.unwrap();
+    }
+
+    let before_count = fixture.count_files().await.unwrap();
+    assert_eq!(before_count.num_data_files, 5);
+    assert_eq!(before_count.num_manifest_files, 5);
+
+    // Retain 3 recent versions
+    let policy = CleanupPolicyBuilder::default()
+        .retain_n_versions(&fixture.open().await.unwrap(), 3)
+        .await
+        .unwrap()
+        .build();
+    let removed = fixture.run_cleanup_with_policy(policy).await.unwrap();
+
+    let after_count = fixture.count_files().await.unwrap();
+    assert_eq!(removed.old_versions, 2);
+    assert_eq!(
+        removed.bytes_removed,
+        before_count.num_bytes - after_count.num_bytes
+    );
+
+    assert_eq!(after_count.num_data_files, 3);
+    assert_eq!(after_count.num_manifest_files, 3);
+    assert_eq!(
+        fixture
+            .open()
+            .await
+            .unwrap()
+            .version_refs()
+            .await
+            .unwrap()
+            .iter()
+            .map(|version| version.version)
+            .collect::<Vec<_>>(),
+        vec![3, 4, 5]
+    );
+}
+
+#[tokio::test]
+async fn cleanup_specific_versions_only() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+
+    let before_count = fixture.count_files().await.unwrap();
+    assert_eq!(before_count.num_manifest_files, 3);
+
+    let policy = CleanupPolicyBuilder::default()
+        .versions(vec![2])
+        .unwrap()
+        .build();
+    let removed = fixture.run_cleanup_with_policy(policy).await.unwrap();
+
+    assert_eq!(removed.old_versions, 1);
+
+    let versions = fixture
+        .open()
+        .await
+        .unwrap()
+        .version_refs()
+        .await
+        .unwrap()
+        .iter()
+        .map(|version| version.version)
+        .collect::<Vec<_>>();
+    assert_eq!(versions, vec![1, 3]);
+}
+
+#[tokio::test]
+async fn cleanup_before_ts_and_retain_n_recent_versions() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    for time in (1i64..).take(4) {
+        MockClock::set_system_time(TimeDelta::try_days(time).unwrap().to_std().unwrap());
+        fixture.overwrite_some_data().await.unwrap();
+    }
+
+    let before_count = fixture.count_files().await.unwrap();
+    assert_eq!(before_count.num_data_files, 5);
+    assert_eq!(before_count.num_manifest_files, 5);
+
+    // Retain 3 recent versions before timestamp now - 6days
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(utc_now() - TimeDelta::try_days(6).unwrap())
+        .retain_n_versions(&fixture.open().await.unwrap(), 3)
+        .await
+        .unwrap()
+        .build();
+    let removed = fixture.run_cleanup_with_policy(policy).await.unwrap();
+    assert_eq!(removed.old_versions, 0);
+
+    // Retain 10 recent versions before timestamp now
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(utc_now())
+        .retain_n_versions(&fixture.open().await.unwrap(), 10)
+        .await
+        .unwrap()
+        .build();
+    let removed = fixture.run_cleanup_with_policy(policy).await.unwrap();
+    assert_eq!(removed.old_versions, 0);
+
+    // Retain 3 recent versions before timestamp now - 1days
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(utc_now() - TimeDelta::try_days(2).unwrap())
+        .retain_n_versions(&fixture.open().await.unwrap(), 3)
+        .await
+        .unwrap()
+        .build();
+    let removed = fixture.run_cleanup_with_policy(policy).await.unwrap();
+
+    let after_count = fixture.count_files().await.unwrap();
+    assert_eq!(removed.old_versions, 2);
+    assert_eq!(
+        removed.bytes_removed,
+        before_count.num_bytes - after_count.num_bytes
+    );
+    assert_eq!(after_count.num_data_files, 3);
+    assert_eq!(after_count.num_manifest_files, 3);
+}
+
+#[rstest]
+#[case::verifying_precision(false, 100)]
+#[case::skipping_precision(true, 100)]
+#[case::verifying_clock_skew(false, 90)]
+#[case::skipping_clock_skew(true, 90)]
+#[tokio::test]
+async fn timestamp_cleanup_preserves_retained_versions_with_older_store_time(
+    #[case] delete_unverified: bool,
+    #[case] store_seconds: i64,
+    #[values(None, Some(2))] before_version: Option<u64>,
+) {
+    MockClock::set_system_time(Duration::from_millis(100_900));
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let first = fixture.open().await.unwrap();
+    let cutoff = DateTime::from_timestamp(100, 500_000_000).unwrap();
+    assert!(first.manifest.timestamp() > cutoff);
+    MockClock::set_system_time(Duration::from_millis(101_900));
+    fixture.overwrite_some_data().await.unwrap();
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .set_obj_meta_policy(
+            "add_recorded_file_time",
+            Arc::new(move |_, mut meta| {
+                if meta.location.extension() == Some("manifest") {
+                    meta.last_modified = DateTime::from_timestamp(store_seconds, 0).unwrap();
+                }
+                Ok(meta)
+            }),
+        );
+    let removed = fixture
+        .run_cleanup_with_policy(CleanupPolicy {
+            before_timestamp: Some(cutoff),
+            before_version,
+            delete_unverified,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed.old_versions, 0);
+    assert_eq!(removed.data_files_removed, 0);
+    assert_eq!(removed.transaction_files_removed, 0);
+    let retained = fixture
+        .open()
+        .await
+        .unwrap()
+        .checkout_version(1)
+        .await
+        .unwrap();
+    assert!(retained.count_rows(None).await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn clean_old_explicit_path_delete_files() {
+    use lance_table::format::{DeletionFile, DeletionFileType};
+    use roaring::RoaringBitmap;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let mut data_gen = BatchGenerator::new().col(Box::new(
+        IncrementingInt32::new().named("filter_me".to_owned()),
+    ));
+    fixture.create_with_data(data_gen.batch(16)).await.unwrap();
+    let dataset = *fixture.open().await.unwrap();
+
+    let write = |dataset: &Dataset, rel_path: &str, offsets: &[u32]| {
+        let base = dataset.table_state.base.clone();
+        let version = dataset.manifest.version;
+        let store = dataset.table_state.object_store.clone();
+        let deletion_file = DeletionFile {
+            read_version: version,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(offsets.len()),
+            base_id: None,
+            path: Some(rel_path.to_string()),
+            inline: None,
+        };
+        let stored = deletion_file_path(&base, 0, &deletion_file);
+        let mut bytes = Vec::new();
+        RoaringBitmap::from_iter(offsets.iter().copied())
+            .serialize_into(&mut bytes)
+            .unwrap();
+        async move {
+            store.put(&stored, &bytes).await.unwrap();
+            deletion_file
+        }
+    };
+    let commit = |dataset: Dataset, deletion_file: DeletionFile| async move {
+        let mut fragment = dataset.get_fragment(0).unwrap().metadata().clone();
+        fragment.deletion_file = Some(deletion_file);
+        let read_version = dataset.manifest.version;
+        CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::Delete {
+                    updated_fragments: vec![fragment],
+                    deleted_fragment_ids: vec![],
+                    predicate: "filter_me in (1, 2, 3)".to_string(),
+                },
+                None,
+            ))
+            .await
+            .unwrap()
+    };
+
+    let superseded = write(
+        &dataset,
+        "_deletions/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6a.bin",
+        &[1, 2],
+    )
+    .await;
+    let dataset = commit(dataset, superseded.clone()).await;
+    let latest = write(
+        &dataset,
+        "_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.bin",
+        &[1, 2, 3],
+    )
+    .await;
+    let orphan = write(
+        &dataset,
+        "_deletions/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6c.bin",
+        &[7],
+    )
+    .await;
+
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+    let dataset = commit(dataset, latest.clone()).await;
+    let path_of = |deletion_file: &DeletionFile| {
+        deletion_file_path(&dataset.table_state.base, 0, deletion_file)
+    };
+    let before_count = fixture.count_files().await.unwrap();
+    assert_eq!(before_count.num_delete_files, 3);
+
+    let before = utc_now() - TimeDelta::try_days(8).unwrap();
+    let removed = fixture
+        .run_cleanup_with_override(before, Some(true), None)
+        .await
+        .unwrap();
+
+    assert_eq!(removed.old_versions, 2);
+    assert_eq!(removed.deletion_files_removed, 2);
+    let after_count = fixture.count_files().await.unwrap();
+    assert_eq!(after_count.num_delete_files, 1);
+    for (deletion_file, exists) in [(&latest, true), (&superseded, false), (&orphan, false)] {
+        assert_eq!(
+            dataset
+                .table_state
+                .object_store
+                .exists(&path_of(deletion_file))
+                .await
+                .unwrap(),
+            exists,
+            "{deletion_file:?}"
+        );
+    }
+    let scanned = fixture
+        .open()
+        .await
+        .unwrap()
+        .scan()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let values = scanned["filter_me"]
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(values, [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 }

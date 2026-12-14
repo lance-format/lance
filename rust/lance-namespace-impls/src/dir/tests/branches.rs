@@ -605,15 +605,107 @@ async fn test_batch_delete_table_versions_on_branch() {
 
 #[tokio::test]
 async fn test_create_table_version_on_branch() {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+#[cfg(feature = "dir-aws")]
+#[derive(Debug)]
+struct OpendalMemoryProvider(lance_io::object_store::ObjectStore);
+
+#[cfg(feature = "dir-aws")]
+#[lance_derive::async_trait]
+impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
+    async fn new_store(
+        &self,
+        _base_path: url::Url,
+        _params: &ObjectStoreParams,
+    ) -> lance_core::Result<lance_io::object_store::ObjectStore> {
+        Ok(self.0.clone())
+    }
+}
+
+#[cfg(feature = "dir-aws")]
+async fn opendal_memory_namespace() -> DirectoryNamespace {
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert(
+        "memory",
+        Arc::new(OpendalMemoryProvider(
+            lance_io::object_store::ObjectStore::opendal_memory_for_test(),
+        )),
+    );
+    DirectoryNamespaceBuilder::new("memory:///catalog")
+        .session(Arc::new(Session::new(0, 0, registry)))
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap()
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn test_create_table_version_on_opendal_branch() {
+    let namespace = opendal_memory_namespace().await;
+    check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn opendal_version_lookup_preserves_reopenable_path() {
+    let namespace = opendal_memory_namespace().await;
+    let uri = "memory:///catalog/hash%2523";
+    let table = namespace.object_store_path_from_uri(uri).unwrap();
+    let path = ManifestNamingScheme::V2.manifest_path(&table, 1);
+    namespace.object_store.put(&path, b"first").await.unwrap();
+
+    let listed = namespace
+        .list_table_versions_from_storage(uri, false, None)
+        .await
+        .unwrap();
+    let record = namespace
+        .find_stored_version(uri, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].manifest_path, record.manifest_path);
+    assert_eq!(record.manifest_path, path.as_ref());
+    let reopened = object_store::path::Path::parse(&record.manifest_path).unwrap();
+    let bytes = namespace
+        .object_store
+        .read_one_all(&reopened)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), b"first");
+}
+
+async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, branch: &str) {
     use futures::TryStreamExt;
     use lance_namespace::models::CreateTableVersionRequest;
 
-    let (namespace, _temp_dir) = create_test_namespace().await;
-    create_scalar_table(&namespace, "users").await;
-    let branch_uri = create_branch_with_commits(&namespace, "users", "exp", 1).await;
+    create_scalar_table(namespace, "users").await;
+    let table_uri = namespace
+        .describe_table(DescribeTableRequest {
+            id: Some(vec!["users".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    let mut main = namespace
+        .configured_builder(&table_uri)
+        .load()
+        .await
+        .unwrap();
+    let fork_version = main.version_id();
+    let mut branch_ds = main
+        .create_branch(branch, fork_version, None)
+        .await
+        .unwrap();
+    append_scalar_version(&mut branch_ds, 100).await;
 
     // Stage a manifest by copying one of the branch's existing manifests.
-    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
     let versions_dir = branch_ds.versions_dir();
     let store = branch_ds.object_store(None).await.unwrap();
     let existing = store
@@ -639,11 +731,8 @@ async fn test_create_table_version_on_branch() {
     let staging = versions_dir.join("staging_manifest");
     store.put_payload(&staging, bytes.into()).await.unwrap();
 
-    let main_before = list_versions(&namespace, "users", None)
-        .await
-        .unwrap()
-        .len();
-    let new_version = list_versions(&namespace, "users", Some("exp"))
+    let main_before = list_versions(namespace, "users", None).await.unwrap().len();
+    let new_version = list_versions(namespace, "users", Some(branch))
         .await
         .unwrap()
         .iter()
@@ -657,27 +746,24 @@ async fn test_create_table_version_on_branch() {
         version: new_version,
         manifest_path: staging.to_string(),
         naming_scheme: Some("V2".to_string()),
-        branch: Some("exp".to_string()),
+        branch: Some(branch.to_string()),
         ..Default::default()
     };
     let resp = namespace.create_table_version(req).await.unwrap();
     let info = resp.version.expect("version info");
     // The new manifest must land under the branch's tree path.
     assert!(
-        info.manifest_path.contains("tree/exp"),
+        info.manifest_path.contains(&format!("tree/{branch}/")),
         "got {}",
         info.manifest_path
     );
 
     // It is visible on the branch, and main did not gain a version.
-    let after = list_versions(&namespace, "users", Some("exp"))
+    let after = list_versions(namespace, "users", Some(branch))
         .await
         .unwrap();
     assert!(after.iter().any(|v| v.version == new_version));
-    let main_after = list_versions(&namespace, "users", None)
-        .await
-        .unwrap()
-        .len();
+    let main_after = list_versions(namespace, "users", None).await.unwrap().len();
     assert_eq!(main_after, main_before, "main must be unaffected");
 }
 
@@ -693,11 +779,10 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // main: version 1
-    let branch_uri = create_branch_with_commits(&namespace, "users", "exp", 2).await;
+    let branch_ds = create_branch_with_commits(&namespace, "users", "exp", 2).await;
 
     let namespace = Arc::new(namespace);
     let table_id = vec!["users".to_string()];
-    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
     let branch_base = branch_ds.branch_location().path;
     let root_base = branch_ds.branch_location().find_main().unwrap().path;
     let store = LanceNamespaceExternalManifestStore::new(
@@ -1382,9 +1467,9 @@ async fn test_batch_delete_table_versions_main_v2() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // version 1
-    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
-    append_scalar_version(&main_uri, 100).await; // version 2
-    append_scalar_version(&main_uri, 200).await; // version 3
+    let mut main = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main, 100).await; // version 2
+    append_scalar_version(&mut main, 200).await; // version 3
 
     let before = list_versions(&namespace, "users", None).await.unwrap();
     assert!(before.len() >= 3);
@@ -1426,9 +1511,9 @@ async fn test_batch_delete_end_is_exclusive() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // version 1
-    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
-    append_scalar_version(&main_uri, 100).await; // version 2
-    append_scalar_version(&main_uri, 200).await; // version 3
+    let mut main = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main, 100).await; // version 2
+    append_scalar_version(&mut main, 200).await; // version 3
 
     let before = list_versions(&namespace, "users", None).await.unwrap();
     let min_v = before.iter().map(|v| v.version).min().unwrap();
@@ -2330,8 +2415,8 @@ async fn test_create_branch_from_other_branch() {
     // dev: forked at v1, one append (ids 100, 101) -> dev v2
     create_branch_with_commits(&namespace, "users", "dev", 1).await;
     // Diverge main to the same version number with different content.
-    let main_ds = open_dataset(&namespace, "users").await;
-    append_scalar_version(main_ds.uri(), 500).await; // main v2: + ids [500, 501]
+    let mut main_ds = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main_ds, 500).await; // main v2: + ids [500, 501]
 
     namespace
         .create_table_branch(CreateTableBranchRequest {

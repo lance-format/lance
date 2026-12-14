@@ -31,6 +31,17 @@ impl StdError for HuggingFaceRateLimited {
 }
 
 /// Add the marker to an `object_store` error without changing its display.
+#[cfg(any(
+    test,
+    feature = "aws",
+    feature = "gcp",
+    feature = "azure",
+    feature = "oss",
+    feature = "tencent",
+    feature = "huggingface",
+    feature = "tos",
+    feature = "goosefs",
+))]
 pub fn mark_huggingface_rate_limited(error: object_store::Error) -> object_store::Error {
     match error {
         object_store::Error::Generic { store, source }

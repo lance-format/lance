@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
+use std::future::Future;
 use std::hash::BuildHasher;
 
 use hashbrown::{DefaultHashBuilder, HashTable, hash_table::Entry};
+use tokio::sync::oneshot;
 
 use super::*;
 
@@ -67,6 +70,24 @@ pub struct TokenSet {
     pub(crate) tokens: TokenMap,
     pub(crate) next_id: u32,
     total_length: usize,
+}
+
+struct TokenDictionaryLoadKey(String);
+
+impl CacheKey for TokenDictionaryLoadKey {
+    type ValueType = TokenSet;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.0)
+    }
+
+    fn type_name() -> &'static str {
+        "lance.scalar.inverted.token-dictionary"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.inverted.token-dictionary-load-key", 1)
+    }
 }
 
 impl TokenSet {
@@ -156,9 +177,60 @@ impl TokenSet {
         }
     }
 
+    /// Account for reading and decoding a partition dictionary. The parent
+    /// index still owns the returned dictionary and publishes the cache entry.
+    pub(super) async fn load_partition_dictionary(
+        index_cache: &LanceCache,
+        store: &dyn IndexStore,
+        token_path: &str,
+        format: TokenSetFormat,
+    ) -> Result<Arc<Self>> {
+        let reader = store.open_index_file(token_path).await?;
+        let key = TokenDictionaryLoadKey(token_path.to_owned());
+        let file_bytes = reader.file_size_bytes();
+        // A one-row FST file can expose its logical value length using bounded
+        // metadata reads. Zero-capacity caches (such as maintenance no_cache)
+        // use the available file size without any additional sizing reads.
+        let payload_bytes = if format == TokenSetFormat::Fst
+            && index_cache.capacity_bytes() != Some(0)
+            && reader.num_rows() == 1
+        {
+            match reader
+                .try_prepare_binary_value(TOKEN_FST_BYTES_COL, 0)
+                .await
+            {
+                Ok(Some(value)) => Some(value.len()),
+                Ok(None) | Err(_) => file_bytes,
+            }
+        } else {
+            file_bytes
+        };
+        // Conversion can keep the decoded Arrow input and resulting FST
+        // live together. Compressed file size is only a fallback estimate.
+        let estimated_bytes = payload_bytes
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .and_then(|bytes| bytes.checked_mul(2));
+        finish_started_dictionary_load(
+            index_cache.clone(),
+            key,
+            estimated_bytes,
+            async move { reader.read_range(0..reader.num_rows(), None).await },
+            move |batch| async move {
+                match format {
+                    TokenSetFormat::Arrow => Self::decode_arrow_batch(batch).await,
+                    TokenSetFormat::Fst => Self::decode_fst_batch(batch),
+                }
+            },
+        )
+        .await
+    }
+
     async fn load_arrow(reader: Arc<dyn IndexReader>) -> Result<Self> {
         let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        Self::decode_arrow_batch(batch).await
+    }
 
+    async fn decode_arrow_batch(batch: RecordBatch) -> Result<Self> {
         let (tokens, next_id, total_length) = spawn_blocking(move || {
             let mut next_id = 0;
             let mut total_length = 0;
@@ -191,6 +263,10 @@ impl TokenSet {
 
     async fn load_fst(reader: Arc<dyn IndexReader>) -> Result<Self> {
         let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        Self::decode_fst_batch(batch)
+    }
+
+    fn decode_fst_batch(batch: RecordBatch) -> Result<Self> {
         if batch.num_rows() == 0 {
             return Err(Error::index("token set batch is empty".to_owned()));
         }
@@ -614,6 +690,81 @@ impl TokenDictionary {
     }
 }
 
+struct DictionaryLoadWaiter {
+    is_cancelled: Arc<AtomicBool>,
+    result: oneshot::Receiver<Result<Arc<TokenSet>>>,
+}
+
+impl Drop for DictionaryLoadWaiter {
+    fn drop(&mut self) {
+        self.is_cancelled.store(true, Ordering::Release);
+    }
+}
+
+/// `IndexReader::read_range` may dispatch a decoder and the Arrow conversion
+/// uses a blocking worker. Either can keep buffers alive if its wait is
+/// dropped. After the read starts, drive the source load to completion so its
+/// reservation still covers that work. Before it starts, cancel admission.
+async fn finish_started_dictionary_load<Decode, Decoded>(
+    cache: LanceCache,
+    key: TokenDictionaryLoadKey,
+    estimated_bytes: Option<usize>,
+    read: impl Future<Output = Result<RecordBatch>> + Send + 'static,
+    decode: Decode,
+) -> Result<Arc<TokenSet>>
+where
+    Decode: FnOnce(RecordBatch) -> Decoded + Send + 'static,
+    Decoded: Future<Output = Result<TokenSet>> + Send + 'static,
+{
+    let (mut output, result) = oneshot::channel();
+    let is_cancelled = Arc::new(AtomicBool::new(false));
+    let mut waiter = DictionaryLoadWaiter {
+        is_cancelled: is_cancelled.clone(),
+        result,
+    };
+    let worker = lance_core::utils::tokio::spawn(async move {
+        let has_started_read = AtomicBool::new(false);
+        let load = cache.load_without_admission_with_key(key, estimated_bytes, || async {
+            if is_cancelled.load(Ordering::Acquire) {
+                return Err(Error::execution("token dictionary load cancelled"));
+            }
+            has_started_read.store(true, Ordering::Relaxed);
+            let batch = read.await?;
+            if is_cancelled.load(Ordering::Acquire) {
+                return Err(Error::execution("token dictionary load cancelled"));
+            }
+            let dictionary = decode(batch).await?;
+            if is_cancelled.load(Ordering::Acquire) {
+                return Err(Error::execution("token dictionary load cancelled"));
+            }
+            Ok(dictionary)
+        });
+        tokio::pin!(load);
+        tokio::select! {
+            biased;
+            _ = output.closed() => {
+                if has_started_read.load(Ordering::Relaxed) {
+                    let _ = load.await;
+                }
+            }
+            result = &mut load => {
+                let _ = output.send(result);
+            }
+        }
+    });
+    match (&mut waiter.result).await {
+        Ok(result) => result,
+        Err(_) => {
+            worker.await.map_err(|error| {
+                Error::execution(format!("token dictionary load task failed: {error}"))
+            })?;
+            Err(Error::internal(
+                "token dictionary load ended without a result",
+            ))
+        }
+    }
+}
+
 /// Hint the cache lines holding the FST node at `addr`. A node is decoded
 /// from its state byte at `addr` backwards, so fetch the preceding line too.
 #[cfg(target_arch = "x86_64")]
@@ -639,7 +790,262 @@ fn prefetch_fst_node(_fst_bytes: &[u8], _addr: fst::raw::CompiledAddr) {}
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use lance_core::cache::{
+        CacheBackend, CacheEntry, CacheLoader, CacheOperationContext, InternalCacheKey,
+    };
+    use lance_core::utils::tempfile::TempObjDir;
+    use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
+    use lance_file::version::ConcreteFileVersion;
+    use lance_io::object_store::ObjectStore;
+    use rstest::rstest;
+    use tokio::sync::{Notify, Semaphore};
+
     use super::*;
+    use crate::scalar::lance_format::LanceIndexStore;
+
+    #[derive(Debug, Default)]
+    struct DictionarySourceCache {
+        contexts: std::sync::Mutex<Vec<CacheOperationContext>>,
+        budget: Option<Semaphore>,
+        attempts: Notify,
+    }
+
+    #[async_trait]
+    impl CacheBackend for DictionarySourceCache {
+        async fn get(&self, _: &InternalCacheKey, _: Option<CacheCodec>) -> Option<CacheEntry> {
+            panic!("dictionary loads do not look up their own cache entries");
+        }
+
+        async fn insert(
+            &self,
+            _: &InternalCacheKey,
+            _: CacheEntry,
+            _: usize,
+            _: Option<CacheCodec>,
+        ) {
+            panic!("dictionary loads do not publish their own entries");
+        }
+
+        async fn get_or_insert<'a>(
+            &self,
+            _: &InternalCacheKey,
+            _: CacheLoader<'a>,
+            _: Option<CacheCodec>,
+        ) -> Result<(CacheEntry, bool)> {
+            panic!("the parent index owns the cache entry");
+        }
+
+        async fn load_with_context<'a>(
+            &self,
+            _: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            context: CacheOperationContext,
+        ) -> Result<(CacheEntry, usize)> {
+            self.contexts.lock().unwrap().push(context);
+            self.attempts.notify_one();
+            let _reservation = if let Some(budget) = &self.budget {
+                let bytes = context.expected_size_bytes().unwrap().try_into().unwrap();
+                Some(budget.acquire_many(bytes).await.unwrap())
+            } else {
+                None
+            };
+            loader.await
+        }
+
+        async fn clear(&self) {}
+
+        async fn num_entries(&self) -> usize {
+            0
+        }
+
+        async fn size_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    #[rstest]
+    #[case::fst_lengths(TokenSetFormat::Fst, true)]
+    #[case::fst_file_size(TokenSetFormat::Fst, false)]
+    #[case::arrow_file_size(TokenSetFormat::Arrow, false)]
+    #[tokio::test]
+    async fn partition_dictionary_load_passes_source_estimates_without_admission(
+        #[case] format: TokenSetFormat,
+        #[case] has_binary_length: bool,
+    ) {
+        let dir = TempObjDir::default();
+        let version = if has_binary_length {
+            ConcreteFileVersion::V2_1
+        } else {
+            ConcreteFileVersion::V2_0
+        };
+        let store = LanceIndexStore::with_format_version(
+            ObjectStore::local().into(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            version,
+        );
+        let mut dictionary = TokenSet::default();
+        dictionary.add("bar".to_owned());
+        dictionary.add("foo".to_owned());
+        let mut batch = dictionary.to_batch(format).unwrap();
+        let expected_payload = if has_binary_length {
+            let length = batch[TOKEN_FST_BYTES_COL].as_binary::<i64>().value(0).len();
+            let fields = batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    let field = field.as_ref().clone();
+                    if field.name() == TOKEN_FST_BYTES_COL {
+                        field.with_metadata(HashMap::from([(
+                            STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                            STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
+                        )]))
+                    } else {
+                        field
+                    }
+                })
+                .collect::<Vec<_>>();
+            batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
+                .unwrap();
+            Some(length)
+        } else {
+            None
+        };
+        let mut writer = store
+            .new_index_file("tokens.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch).await.unwrap();
+        let written = writer.finish().await.unwrap();
+        let expected_bytes = 2 * expected_payload.unwrap_or(written.size_bytes as usize);
+
+        let backend = Arc::new(DictionarySourceCache::default());
+        let cache = LanceCache::with_backend(backend.clone());
+        let loaded = TokenSet::load_partition_dictionary(&cache, &store, "tokens.lance", format)
+            .await
+            .unwrap();
+        assert_eq!(loaded.get("bar"), Some(0));
+        assert_eq!(loaded.get("foo"), Some(1));
+        assert_eq!(cache.size().await, 0);
+        let contexts = backend.contexts.lock().unwrap();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(
+            contexts[0].type_name(),
+            Some(TokenDictionaryLoadKey::type_name())
+        );
+        assert_eq!(contexts[0].expected_size_bytes(), Some(expected_bytes));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CancelDuring {
+        Admission,
+        Read,
+        Conversion,
+    }
+
+    #[rstest]
+    #[case::waiting_for_admission(CancelDuring::Admission)]
+    #[case::reading(CancelDuring::Read)]
+    #[case::converting(CancelDuring::Conversion)]
+    #[tokio::test]
+    async fn dictionary_cancellation_keeps_started_load_charged(#[case] stage: CancelDuring) {
+        let backend = Arc::new(DictionarySourceCache {
+            budget: Some(Semaphore::new(1)),
+            ..Default::default()
+        });
+        let budget = backend.budget.as_ref().unwrap();
+        let cache = LanceCache::with_backend(backend.clone());
+        let blocker = if stage == CancelDuring::Admission {
+            Some(budget.acquire().await.unwrap())
+        } else {
+            None
+        };
+        let entered = Arc::new(Notify::new());
+        let read_started = entered.clone();
+        let conversion_started = entered.clone();
+        let (finish, wait) = oneshot::channel();
+        let (read_gate, conversion_gate) = match stage {
+            CancelDuring::Admission => (None, None),
+            CancelDuring::Read => (Some(wait), None),
+            CancelDuring::Conversion => (None, Some(wait)),
+        };
+        let reads = Arc::new(AtomicU32::new(0));
+        let conversions = Arc::new(AtomicU32::new(0));
+        let read_count = reads.clone();
+        let conversion_count = conversions.clone();
+        let open = tokio::spawn(finish_started_dictionary_load(
+            cache.clone(),
+            TokenDictionaryLoadKey("tokens.lance".to_owned()),
+            Some(1),
+            async move {
+                read_count.fetch_add(1, Ordering::Relaxed);
+                if let Some(gate) = read_gate {
+                    read_started.notify_one();
+                    gate.await.unwrap();
+                }
+                Ok(RecordBatch::new_empty(Arc::new(Schema::empty())))
+            },
+            move |_| async move {
+                conversion_count.fetch_add(1, Ordering::Relaxed);
+                if let Some(gate) = conversion_gate {
+                    conversion_started.notify_one();
+                    gate.await.unwrap();
+                }
+                Ok(TokenSet::default())
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(1), backend.attempts.notified())
+            .await
+            .unwrap();
+        if stage != CancelDuring::Admission {
+            tokio::time::timeout(Duration::from_secs(1), entered.notified())
+                .await
+                .unwrap();
+        }
+        open.abort();
+        assert!(open.await.unwrap_err().is_cancelled());
+        assert_eq!(budget.available_permits(), 0);
+
+        let retry_read = Arc::new(AtomicBool::new(false));
+        let started = retry_read.clone();
+        let retry = tokio::spawn(finish_started_dictionary_load(
+            cache,
+            TokenDictionaryLoadKey("tokens.lance".to_owned()),
+            Some(1),
+            async move {
+                started.store(true, Ordering::Relaxed);
+                Ok(RecordBatch::new_empty(Arc::new(Schema::empty())))
+            },
+            |_| async { Ok(fst_dictionary(&["available"])) },
+        ));
+        tokio::time::timeout(Duration::from_secs(1), backend.attempts.notified())
+            .await
+            .unwrap();
+        assert!(!retry_read.load(Ordering::Relaxed));
+        if stage == CancelDuring::Admission {
+            drop(blocker);
+        } else {
+            finish.send(()).unwrap();
+        }
+        let loaded = tokio::time::timeout(Duration::from_secs(1), retry)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.get("available"), Some(0));
+        assert_eq!(budget.available_permits(), 1);
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            u32::from(stage != CancelDuring::Admission)
+        );
+        assert_eq!(
+            conversions.load(Ordering::Relaxed),
+            u32::from(stage == CancelDuring::Conversion)
+        );
+    }
 
     fn fst_dictionary(terms: &[&str]) -> TokenSet {
         let mut terms = terms.to_vec();

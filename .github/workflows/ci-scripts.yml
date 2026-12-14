@@ -1,7 +1,7 @@
 name: CI scripts
 
 # Tests for helper scripts under ci/ that aren't covered by the language test
-# suites (e.g. the format-spec vote gate logic).
+# suites.
 
 on:
   push:
@@ -14,8 +14,6 @@ on:
       - release/**
     paths:
       - protos/**
-      - ci/format_vote_gate.py
-      - ci/test_format_vote_gate.py
       - ci/test_labeler_area.py
       - ci/test_java_publish.py
       - ci/install_mold.sh
@@ -40,7 +38,6 @@ on:
       - .bumpversion.toml
       - .github/release.yml
       - .github/labeler-area.yml
-      - .github/workflows/format-vote-gate.yml
       - .github/workflows/java.yml
       - .github/workflows/rust.yml
       - .github/workflows/rust-no-lock.yml
@@ -53,8 +50,8 @@ permissions:
   contents: read
 
 jobs:
-  format-vote-gate:
-    name: Format vote gate unit tests
+  ci-scripts:
+    name: CI script unit tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -68,4 +65,4 @@ jobs:
       - name: Check bumpversion crate coverage
         run: python ci/check_bumpversion_coverage.py
       - name: Run tests
-        run: pytest ci/test_format_vote_gate.py ci/test_labeler_area.py ci/test_java_publish.py ci/test_install_mold.py ci/test_check_proto_comments.py ci/test_check_dependency_age.py ci/test_check_advisory_ignores.py ci/test_arrow_upgrade.py ci/test_check_module_size.py ci/test_check_beta_wheel_recovery.py ci/test_generate_release_notes.py ci/test_check_bumpversion_coverage.py
+        run: pytest ci/test_labeler_area.py ci/test_java_publish.py ci/test_install_mold.py ci/test_check_proto_comments.py ci/test_check_dependency_age.py ci/test_check_advisory_ignores.py ci/test_arrow_upgrade.py ci/test_check_module_size.py ci/test_check_beta_wheel_recovery.py ci/test_generate_release_notes.py ci/test_check_bumpversion_coverage.py

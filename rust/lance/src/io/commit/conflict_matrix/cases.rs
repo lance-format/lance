@@ -14,6 +14,7 @@ use super::invariants;
 use super::oracle;
 use super::scenarios::{OVERLAY_VALUE, Placement, Scenario, Staged, fixture};
 use super::{Isolation, Outcome};
+use crate::dataset::DeleteBuilder;
 use crate::{Dataset, Error};
 
 /// What each ordered pair does today, observed rather than derived, stated
@@ -29,9 +30,9 @@ use crate::{Dataset, Error};
 /// cell among its legacy analogues' pairs (see [`Scenario::analogues`] and
 /// [`legacy_bar`]). A cell suffixed `*` is a known parity gap, stricter than
 /// that bar, and must have a reason in [`PARITY_GAPS`]; the suffix is checked,
-/// so closing a gap means dropping it. Today every action set against a legacy
-/// operation fails closed in `check_action_txn`, so those cells are retryable
-/// and every one where legacy does better is a gap.
+/// so closing a gap means dropping it. A pair involving an action set is
+/// settled by checking what the pending side read and writes against the
+/// manifests either side of the commit, plus the committed side's facts.
 ///
 /// This grid is the expectation table, not a rendering of one: it is parsed at
 /// run time, so there is a single place to read and a single place to change.
@@ -43,25 +44,25 @@ use crate::{Dataset, Error};
 /// levels become configurable this grows a grid per level.
 const MATRIX: &str = "\
                           | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf va vc v+
-append                    | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  R* R* R*
-delete                    | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L  R* R* R*
-delete_whole_fragment     | L  R  R  R  R  L  R  L  L  R  R  L  R  X  X  L  R* R* R*
-update_rewrite_rows       | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  R* R* R*
-update_rewrite_columns    | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  R* R* R*
-data_overlay              | L  L  R  R  L  L  L  R  R  R  R  L  R  X  X  L  R* R* R*
-data_replacement          | L  L  X  R  R  L  R  X  R  R  R  L  R  X  X  L  R* R* R*
+append                    | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  L  L  L
+delete                    | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L  L  L  L
+delete_whole_fragment     | L  R  R  R  R  R  R  L  L  R  R  L  R  X  X  L  L  L  L
+update_rewrite_rows       | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  L  L  L
+update_rewrite_columns    | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  L  L  L
+data_overlay              | L  L  R  R  L  L  L  R  R  R  R  L  R  X  X  L  L  L  L
+data_replacement          | L  L  X  R  R  L  R  X  R  R  R  L  R  X  X  L  L  L  L
 project                   | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  R  R* R  R
 project_alter_nullability | R  L  L  R  R  R  R  R  R  R  R  L  L  X  X  R  R  R  R
 merge                     | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R  R  R  R
 merge_alter_nullability   | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R  R  R  R
-create_index              | L  L  L  L  L  L  L  L  L  L  L  R  R  X  X  L  R* R* R*
-rewrite                   | L  R  R  R  R  R  R  L  L  R  R  R  R  X  X  L  R* R* R*
-overwrite                 | L  L  L  L  L  L  L  L  L  L  L  L  L  R  L  L  R* R* R*
-restore                   | L  L  L  L  L  L  L  L  L  L  L  L  L  L  L  X  R* R  R
-update_config             | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  X  R* R  R
-action_append             | R* R* R* R* R* R* R* R* R  R  R  R* R* R  R  R* L  L  L
-action_update_config      | R* R* R* R* R* R* R* R  R  R  R  R* R* R  R  R  L  R  R
-action_append_and_config  | R* R* R* R* R* R* R* R  R  R  R  R* R* R  R  R  L  R  R
+create_index              | L  L  L  L  L  L  L  L  L  L  L  R  R  X  X  L  L  L  L
+rewrite                   | L  R  R  R  R  R  R  L  L  R  R  R  R  X  X  L  L  L  L
+overwrite                 | L  L  L  L  L  L  L  L  L  L  L  L  L  R  L  L  L  L  L
+restore                   | L  L  L  L  L  L  L  L  L  L  L  L  L  L  L  X  L  R  R
+update_config             | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  X  L  R  R
+action_append             | L  L  L  L  L  L  L  R* R  R  R  L  L  R  R  L  L  L  L
+action_update_config      | L  L  L  L  L  L  L  R  R  R  R  L  L  R  R  R  L  R  R
+action_append_and_config  | L  L  L  L  L  L  L  R  R  R  R  L  L  R  R  R  L  R  R
 ";
 
 /// The level [`MATRIX`] was observed under.
@@ -183,20 +184,16 @@ pub(super) fn known_bug(ours: Scenario, theirs: Scenario) -> Option<&'static str
         .map(|(_, _, reason)| *reason)
 }
 
-/// Why an action set's `*` cells in [`MATRIX`] fall short of [`legacy_bar`],
-/// keyed by the action scenario on either side of the pair.
+/// Why the `*` cells in [`MATRIX`] fall short of [`legacy_bar`], keyed by a
+/// scenario on either side of the pair.
 ///
 /// Keyed by scenario rather than by cell because a gap comes from how the
-/// resolver treats a kind of action set, not from one particular pairing. When
+/// resolver treats a kind of operation, not from one particular pairing. When
 /// the last `*` cell involving a scenario is closed, its entry goes too.
-const PARITY_GAPS: &[(Scenario, &str)] = &[
-    (Scenario::ActionAppend, MIXED_PAIRS_FAIL_CLOSED),
-    (Scenario::ActionUpdateConfig, MIXED_PAIRS_FAIL_CLOSED),
-    (Scenario::ActionAppendAndConfig, MIXED_PAIRS_FAIL_CLOSED),
-];
+const PARITY_GAPS: &[(Scenario, &str)] = &[(Scenario::Project, SCHEMA_RESTATED)];
 
-const MIXED_PAIRS_FAIL_CLOSED: &str = "named operations have no footprint yet, so a pair of \
-     an action set and a named operation always conflicts; #10473 gives them one";
+const SCHEMA_RESTATED: &str = "a legacy Project or Merge restates the whole schema, which no \
+     footprint coordinate describes, so it fails closed against an action set";
 
 fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
     [ours, theirs].into_iter().find_map(|scenario| {
@@ -528,6 +525,38 @@ async fn delete_must_not_drop_a_concurrent_overlay() {
          with the overlaid value {OVERLAY_VALUE} gone",
         int_column(&after, "c"),
     );
+}
+
+/// A stale `Delete` must not remove a row a concurrent `DataOverlay` moved out
+/// of its predicate.
+///
+/// Regression test for <https://github.com/lance-format/lance/issues/12291>.
+/// The delete picks its rows by reading values at its read version, and
+/// `check_delete_txn` let it commit over any concurrent overlay, including one
+/// that changed exactly those values. It now conflicts when the overlay covers
+/// a row it deletes, and the retry re-evaluates the predicate.
+#[tokio::test]
+async fn stale_delete_must_not_remove_a_row_an_overlay_moved_out_of_its_predicate() {
+    let stale = fixture().await;
+    // `c` is `a + 100`; the overlay sets it to `OVERLAY_VALUE` on `a = 2`.
+    let overlay = Scenario::DataOverlay.stage(&stale).await.unwrap();
+    overlay.commit(&stale).await.unwrap();
+
+    // At the stale read version this matches every row but `a = 0`.
+    let deleted = DeleteBuilder::new(stale.clone(), "c >= 101")
+        .execute()
+        .await
+        .unwrap();
+
+    let after = deleted.new_dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        int_column(&after, "a"),
+        vec![0, 2],
+        "the stale delete removed `a = 2`, whose `c` the overlay had already moved out of \
+         the predicate",
+    );
+    assert_eq!(int_column(&after, "c"), vec![100, OVERLAY_VALUE]);
+    assert_eq!(deleted.num_deleted_rows, 4);
 }
 
 /// A `Delete` must not reinstate a data file a concurrent `Project` pruned.

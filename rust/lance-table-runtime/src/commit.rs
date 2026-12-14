@@ -8,6 +8,7 @@ mod create;
 mod detached;
 mod hooks;
 pub(crate) mod index;
+mod lineage;
 mod migration;
 mod publish;
 mod transaction;
@@ -25,8 +26,6 @@ pub(crate) use transaction::ManifestPublication;
 #[doc(hidden)]
 pub use builder::resolve_commit_handler;
 pub(crate) use builder::validate_commit_handler_override;
-#[doc(hidden)]
-pub(crate) use create::commit_new_dataset_with_publication;
 pub use create::{assign_new_table_field_ids, commit_new_dataset};
 #[doc(hidden)]
 pub use hooks::{CommitHooks, CommitLifecycleHook};

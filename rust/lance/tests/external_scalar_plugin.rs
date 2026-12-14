@@ -7,7 +7,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use arrow_array::{RecordBatchIterator, record_batch};
 use arrow_schema::{DataType, Field};
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use lance::{
     Dataset,
@@ -19,6 +18,7 @@ use lance::{
     index::{DatasetIndexExt, DatasetIndexInternalExt, register_scalar_index_plugin},
 };
 use lance_core::{Error, Result, cache::LanceCache};
+use lance_derive::async_trait;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::{
     IndexType,
@@ -105,6 +105,14 @@ impl ScalarIndexPlugin for ExampleIndexPlugin {
 
     /// The example delegates its storage to ZoneMap, so it supports exactly
     /// the file versions that plugin writes and reads.
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         *self
             .max_version

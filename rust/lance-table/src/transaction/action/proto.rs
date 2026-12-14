@@ -300,6 +300,7 @@ mod tests {
                     created_at: DateTime::from_timestamp_millis(1_700_000_000_000),
                     dataset_version: Some(3),
                     data_change: false,
+                    minor_version: 2,
                 })
                 .unwrap(),
             ),

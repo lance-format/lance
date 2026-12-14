@@ -180,15 +180,22 @@ pub(super) async fn dictionary_snapshot_with_meta(
     location: &ManifestLocation,
     spills: &dyn SpillStore,
 ) -> Result<(object_store::ObjectMeta, Box<dyn Reader>)> {
-    let (meta, _, mut body) = store
+    let (meta, _, body) = store
         .read_object_stream(&location.path, Default::default())
         .await?;
+    Ok((meta, spill_snapshot(body, spills).await?))
+}
+
+pub(super) async fn spill_snapshot(
+    mut body: impl futures::Stream<Item = object_store::Result<Bytes>> + Send + Unpin,
+    spills: &dyn SpillStore,
+) -> Result<Box<dyn Reader>> {
     let (mut writer, spill) = spills.new_spill().await?;
     while let Some(chunk) = body.try_next().await? {
         writer.write_all(&chunk).await?;
     }
     writer.shutdown().await?;
-    Ok((meta, spill.reader().await?))
+    spill.reader().await
 }
 
 pub(super) async fn dictionary_snapshot(

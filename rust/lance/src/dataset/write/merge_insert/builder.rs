@@ -10,9 +10,10 @@ use crate::{
     Dataset,
     dataset::{ExternalBlobMode, WriteMode, WriteParams, versions},
 };
+use datafusion::execution::{memory_pool::MemoryLimit, runtime_env::RuntimeEnv};
 use itertools::Itertools;
 use lance_core::{Error, Result};
-use lance_datafusion::exec::new_session_context;
+use lance_datafusion::exec::{new_session_context, new_session_context_with_runtime};
 use lance_file::version::LanceFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use std::{sync::Arc, time::Duration};
@@ -114,6 +115,7 @@ impl MergeInsertBuilder {
                 data_storage_version: None,
             },
             write_params: Arc::new(WriteParams::default()),
+            runtime_env: None,
         })
     }
 
@@ -380,7 +382,38 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Crate a merge insert job
+    /// Uses the caller's DataFusion runtime for this merge insert.
+    ///
+    /// The merge uses the runtime's memory pool and disk manager, including for
+    /// replay files and across commit retries. When a one-shot source needs to
+    /// be replayable, Lance stages it on disk from the first batch. Replay
+    /// requires a disk manager with local file paths. A refused spill fails
+    /// the merge. Lance creates an uncached session with its own configuration.
+    ///
+    /// The pool governs DataFusion reservations. Indexed merges also use
+    /// Lance-managed Arrow buffers for source and probe replay and for sorted
+    /// source materialization. Their in-memory spill thresholds are separate
+    /// from the pool's reservations.
+    ///
+    /// By default, Lance configures its own execution resources.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion::execution::runtime_env::RuntimeEnv;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::{MergeInsertBuilder, MergeInsertJob};
+    /// # fn example(dataset: Arc<Dataset>, runtime: Arc<RuntimeEnv>) -> Result<MergeInsertJob> {
+    /// MergeInsertBuilder::try_new(dataset, vec!["id".into()])?
+    ///     .with_runtime_env(runtime)
+    ///     .try_build()
+    /// # }
+    /// ```
+    pub fn with_runtime_env(&mut self, runtime: Arc<RuntimeEnv>) -> &mut Self {
+        self.runtime_env = Some(runtime);
+        self
+    }
+
+    /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
         versions::validate_write_version(
@@ -414,17 +447,23 @@ impl MergeInsertBuilder {
         validate_merge_insert_write_params(&self.write_params)?;
         let mut params = self.params.clone();
         params.data_storage_version = Some(PlanFileVersion(write_version));
-        let spill_execution_options = merge_insert_execution_options();
-        // DataFusion 54.1.0 can retain a rejected spill charge. Keep its manager
-        // operation-scoped so any execution error discards that accounting and
-        // cannot reduce the quota of a later merge job.
-        let spill_session_context = new_session_context(&spill_execution_options);
+        let mut spill_execution_options = merge_insert_execution_options();
+        let uses_caller_runtime = self.runtime_env.is_some();
+        let spill_session_context = if let Some(runtime) = &self.runtime_env {
+            if let MemoryLimit::Finite(limit) = runtime.memory_pool.memory_limit() {
+                spill_execution_options.mem_pool_size = Some(limit as u64);
+            }
+            new_session_context_with_runtime(&spill_execution_options, runtime.clone())
+        } else {
+            new_session_context(&spill_execution_options)
+        };
         Ok(MergeInsertJob {
             dataset: self.dataset.clone(),
             params,
             spill_session_context,
             spill_execution_options,
             write_params: self.write_params.clone(),
+            uses_caller_runtime,
         })
     }
 }

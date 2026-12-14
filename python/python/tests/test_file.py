@@ -41,6 +41,27 @@ def test_write_no_schema(tmp_path):
     assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3]})
 
 
+def test_write_empty_table_no_schema(tmp_path):
+    table = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    empty = table.filter(pc.field("a") > 10)
+    assert empty.num_rows == 0
+
+    path = tmp_path / "foo.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(empty)
+
+    reader = LanceFileReader(str(path))
+    assert reader.metadata().schema == table.schema
+    assert reader.read_all().to_table() == empty
+
+    # Writing the empty table first does not stop later batches from being written.
+    path = tmp_path / "bar.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(empty)
+        writer.write_batch(table)
+    assert LanceFileReader(str(path)).read_all().to_table() == table
+
+
 def test_write_arrow_json_no_schema(tmp_path):
     path = tmp_path / "foo.lance"
     json_type = pa.json_()

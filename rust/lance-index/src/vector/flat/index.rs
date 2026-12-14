@@ -220,7 +220,7 @@ fn search_candidates_with_scratch(
             approx_mode: params.approx_mode,
         },
     );
-    let mut candidates = BinaryHeap::with_capacity(candidate_limit);
+    let mut candidates = BinaryHeap::with_capacity(candidate_limit.min(storage.len()));
     metrics.record_comparisons(storage.len());
 
     if prefilter.is_empty() {
@@ -383,7 +383,7 @@ impl IvfSubIndex for FlatIndex {
             },
         );
         drop(query_timer);
-        let mut res = BinaryHeap::with_capacity(k);
+        let mut res = BinaryHeap::with_capacity(k.min(storage.len()));
         metrics.record_comparisons(storage.len());
         // Filtering, distance evaluation and heap updates are fused in fast-scan paths.
         let distance_timer = IndexTimer::new(metrics, IndexTiming::DistanceTopK);
@@ -697,7 +697,7 @@ pub struct FlatMetadata {
     pub dim: usize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl QuantizerMetadata for FlatMetadata {
     async fn load(_: &V1FileReader) -> Result<Self> {
         unimplemented!("Flat will be used in new index builder which doesn't require this")
@@ -883,8 +883,8 @@ mod tests {
     use super::*;
 
     use arrow_array::{FixedSizeListArray, UInt32Array};
-    use async_trait::async_trait;
     use lance_arrow::FixedSizeListArrayExt;
+    use lance_derive::async_trait;
     use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
@@ -1152,6 +1152,74 @@ mod tests {
             .collect::<Vec<_>>();
         results.sort_by_key(|left| left.0);
         results
+    }
+
+    #[rstest]
+    #[case::unfiltered(None, None)]
+    #[case::filtered(Some(vec![0, 2, 4]), None)]
+    #[case::range(None, Some((1.0, 10.0)))]
+    #[case::empty_filter(Some(vec![]), None)]
+    fn test_flat_search_large_k(
+        #[case] allowed: Option<Vec<u64>>,
+        #[case] bounds: Option<(f32, f32)>,
+        #[values(2, usize::MAX)] k: usize,
+        #[values(false, true)] collect_candidates: bool,
+    ) {
+        let index = FlatIndex::default();
+        let storage = test_storage();
+        let mut expected = vec![(0, 2.0_f32), (1, 1.0), (2, 0.0), (3, 8.0), (4, 18.0)];
+        expected.retain(|(id, distance)| {
+            allowed.as_ref().is_none_or(|ids| ids.contains(id))
+                && bounds.is_none_or(|(lower, upper)| *distance >= lower && *distance < upper)
+        });
+        expected.sort_by(|left, right| left.1.total_cmp(&right.1));
+        expected.truncate(k);
+        expected.sort_by_key(|row| row.0);
+
+        let filter: Arc<dyn PreFilter> = match allowed {
+            Some(ids) => Arc::new(MaskPreFilter {
+                mask: Arc::new(RowAddrMask::from_allowed(ids.into_iter().collect())),
+                deletions_only: false,
+                offset_calls: AtomicUsize::new(0),
+                prepared: None,
+            }),
+            None => Arc::new(NoFilter),
+        };
+        let params = FlatQueryParams {
+            lower_bound: bounds.map(|(lower, _)| lower),
+            upper_bound: bounds.map(|(_, upper)| upper),
+            ..Default::default()
+        };
+        // This is a valid request for all available matches. An overflowing
+        // capacity fails immediately instead of requiring a large allocation.
+        let batch = if collect_candidates {
+            let result = index
+                .search_with_candidates_with_scratch(
+                    query(),
+                    k,
+                    params,
+                    &storage,
+                    filter,
+                    &NoOpMetricsCollector,
+                    7,
+                    None,
+                    &mut QueryScratch::new(),
+                )
+                .unwrap();
+            assert_eq!(result.candidates.len(), result.batch.num_rows());
+            let row_ids =
+                result.batch[lance_core::ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+            for (candidate, &id) in result.candidates.iter().zip(row_ids.values()) {
+                assert_eq!(candidate.partition_id, 7);
+                assert_eq!(u64::from(candidate.offset_in_partition), id);
+            }
+            result.batch
+        } else {
+            index
+                .search(query(), k, params, &storage, filter, &NoOpMetricsCollector)
+                .unwrap()
+        };
+        assert_eq!(batch_results(batch), expected);
     }
 
     #[test]

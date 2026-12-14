@@ -80,3 +80,34 @@ def test_converts_a_comment_run_that_abuts_the_license_header():
         rewrite(source)
         == HEADER + "/* Doc line one.\n * Doc line two.\n */\nmessage M {}\n"
     )
+
+
+def test_keeps_examples_inside_blocks_and_fixes_following_run():
+    example = 'option java_package = "example"; /* Example:\n// foo\n// bar\n */\n'
+    source = example + "// Real\n// docs\nmessage M {}\n"
+    fixed = example + "/* Real\n * docs\n */\nmessage M {}\n"
+    assert rewrite(source) == fixed
+    assert rewrite(fixed) == fixed
+
+
+def test_ignores_block_markers_in_strings_and_line_comments():
+    prefix = (
+        'option (example) = "escaped \\" /*";\n'
+        "option (example) = '/*';\n"
+        "message A {} // This is not a block /*\n"
+    )
+    assert rewrite(prefix + "// One\n// Two\n") == prefix + "/* One\n * Two\n */\n"
+
+
+def test_requires_manual_edit_for_unsafe_block_body(tmp_path, capsys):
+    from check_proto_comments import main
+
+    for marker in ("**/*.json", "dir/*", "// divider"):
+        source = f"// Example\n//{marker}\nmessage M {{}}\n"
+        path = tmp_path / "test.proto"
+        path.write_text(source + "// Real\n// docs\nmessage Other {}\n")
+        assert main(["--fix", str(path)]) == 1
+        assert path.read_text() == source + "/* Real\n * docs\n */\nmessage Other {}\n"
+        captured = capsys.readouterr()
+        assert "manual" in captured.err
+        assert "rewrote 1" in captured.out

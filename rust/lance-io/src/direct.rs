@@ -253,6 +253,7 @@ impl DirectObjectReader {
                 known_size,
                 io_tracker,
                 io_parallelism,
+                None,
             )
             .await;
         };

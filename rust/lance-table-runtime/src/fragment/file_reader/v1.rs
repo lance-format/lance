@@ -13,7 +13,9 @@ use lance_core::datatypes::{OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_file::versions::v1::reader::{FileReader as V1FileReader, read_batch as v1_read_batch};
+use lance_file::versions::v1::reader::{
+    FileReader as V1FileReader, V1RowGroupEstimate, read_batch as v1_read_batch,
+};
 use lance_io::ReadBatchParams;
 use lance_table::format::DataFile;
 use lance_table::rowids::RowIdSequence;
@@ -94,11 +96,11 @@ impl FileFragment {
                 data_file.path
             ))
         })?;
-        let path = self
+        let (object_store, path) = self
             .table
-            .data_file_dir(data_file)?
-            .join(data_file.path.as_str());
-        let object_store = self.table.object_store(data_file.base_id).await?;
+            .view()
+            .resolve_data_file_location(data_file)
+            .await?;
         let field_id_offset = Self::get_field_id_offset(data_file);
         let reader = V1FileReader::try_new_with_fragment_id(
             &object_store,
@@ -513,6 +515,25 @@ impl V1FragmentReader {
             output_schema = output_schema.try_with_column(ROW_ADDR_FIELD.clone())?;
         }
         Ok(result.project_by_schema(&output_schema)?)
+    }
+
+    /// Estimate the decoded Arrow byte size of legacy V1 row group `batch_id` across
+    /// all projected data files without reading any variable-width payload bytes.
+    #[doc(hidden)]
+    pub async fn estimate_row_group_decoded_bytes(
+        &self,
+        batch_id: i32,
+    ) -> Result<V1RowGroupEstimate> {
+        let mut total = V1RowGroupEstimate::default();
+        for reader in &self.readers {
+            let est = reader
+                .reader
+                .estimate_row_group_decoded_bytes(batch_id, reader.projection.as_ref())
+                .await?;
+            total.decoded_bytes = total.decoded_bytes.saturating_add(est.decoded_bytes);
+            total.max_32bit_col_bytes = total.max_32bit_col_bytes.max(est.max_32bit_col_bytes);
+        }
+        Ok(total)
     }
 }
 

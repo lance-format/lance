@@ -16,8 +16,11 @@ pub enum UpdateJoinStrategy {
     Auto,
     /// Always use the in-memory hash join.
     ///
-    /// This strategy is not governed by the external execution memory pool and can use
-    /// substantially more memory than [`UpdateJoinOptions::external_memory_pool_bytes`].
+    /// The RHS materialization and hash table are not governed by the external execution memory
+    /// pool and can use substantially more memory than
+    /// [`UpdateJoinOptions::external_memory_pool_bytes`]. Fragment LHS decoding still honors the
+    /// effective memory budget (`external_memory_pool_bytes`, `LANCE_MEM_POOL_SIZE`, or the
+    /// container/default budget).
     Hash,
     /// Always use the spillable external sort-merge join for non-empty updates.
     SortMerge,
@@ -44,14 +47,26 @@ pub enum UpdateJoinStrategy {
 /// assert_eq!(options.strategy(), UpdateJoinStrategy::Auto);
 /// assert!(options.skip_null());
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct UpdateJoinOptions {
     strategy: UpdateJoinStrategy,
     max_hash_rows: usize,
     max_hash_bytes: usize,
+    has_explicit_hash_thresholds: bool,
     external_memory_pool_bytes: Option<u64>,
     max_temp_directory_bytes: Option<u64>,
     skip_null: bool,
+}
+
+impl PartialEq for UpdateJoinOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.strategy == other.strategy
+            && self.max_hash_rows == other.max_hash_rows
+            && self.max_hash_bytes == other.max_hash_bytes
+            && self.external_memory_pool_bytes == other.external_memory_pool_bytes
+            && self.max_temp_directory_bytes == other.max_temp_directory_bytes
+            && self.skip_null == other.skip_null
+    }
 }
 
 impl Default for UpdateJoinOptions {
@@ -60,6 +75,7 @@ impl Default for UpdateJoinOptions {
             strategy: UpdateJoinStrategy::Auto,
             max_hash_rows: DEFAULT_MAX_HASH_ROWS,
             max_hash_bytes: DEFAULT_MAX_HASH_BYTES,
+            has_explicit_hash_thresholds: false,
             external_memory_pool_bytes: None,
             max_temp_directory_bytes: None,
             skip_null: false,
@@ -82,13 +98,23 @@ impl UpdateJoinOptions {
     pub fn with_hash_thresholds(mut self, max_rows: usize, max_bytes: usize) -> Self {
         self.max_hash_rows = max_rows;
         self.max_hash_bytes = max_bytes;
+        self.has_explicit_hash_thresholds = true;
         self
     }
 
-    /// Sets the DataFusion memory pool for the external sort-merge plan, in bytes.
+    /// Sets the memory pool budget for the update join, in bytes.
     ///
-    /// This bounds memory registered by DataFusion operators, not total process RSS. If unset,
-    /// the update uses `LANCE_MEM_POOL_SIZE` or a default of 256 MiB per execution partition.
+    /// In [`UpdateJoinStrategy::SortMerge`], this sizes the DataFusion memory pool used by the
+    /// external plan. Across both [`UpdateJoinStrategy::Hash`] and
+    /// [`UpdateJoinStrategy::SortMerge`], it also determines the LHS fragment-decode memory
+    /// budget. If an indivisible legacy Lance V1 row group or V2.0 single row/retained page
+    /// exceeds this budget, the update fails with [`Error::NotSupported`] before decoding the
+    /// oversized payload; callers can raise this budget (or `LANCE_MEM_POOL_SIZE`) or rewrite
+    /// legacy fragments to Lance V2.1+ format.
+    ///
+    /// This bounds memory registered by DataFusion operators and LHS decode budgets, not total
+    /// process RSS. If unset, the update uses `LANCE_MEM_POOL_SIZE` or a container-aware default
+    /// (up to 256 MiB per execution partition).
     pub fn with_external_memory_pool_bytes(mut self, bytes: u64) -> Self {
         self.external_memory_pool_bytes = Some(bytes);
         self
@@ -141,6 +167,10 @@ impl UpdateJoinOptions {
     /// Returns whether nulls in the update stream keep the existing values.
     pub fn skip_null(&self) -> bool {
         self.skip_null
+    }
+
+    pub(crate) fn has_explicit_hash_thresholds(&self) -> bool {
+        self.has_explicit_hash_thresholds
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

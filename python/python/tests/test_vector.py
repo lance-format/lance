@@ -596,6 +596,16 @@ def test_ndarray():
         vec_to_table(np.array(vectors))
 
 
+def test_ndarray_explicit_width():
+    vectors = np.arange(12, dtype=np.float32).reshape(3, 4).T
+    expected = vectors.tolist()
+    table = vec_to_table(vectors, ndim=3)
+    vectors[:] = -1
+    assert table["vector"].to_pylist() == expected
+    with pytest.raises(ValueError, match="Expected 2 dimensions but got 3"):
+        vec_to_table(vectors, ndim=2)
+
+
 @pytest.mark.parametrize("check_ndim", [True, False])
 def test_empty_ndarray(check_ndim):
     vectors = np.empty((0, 3), dtype=np.float32)

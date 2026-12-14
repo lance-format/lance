@@ -12,20 +12,22 @@ use std::time::Duration;
 use std::vec;
 
 use super::dataset_common::{create_file, require_send};
+use super::dataset_versioning::FixedMemoryStoreProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
+use crate::dataset::blob::data_file_key_from_path;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
-use crate::dataset::transaction::Operation;
+use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
     DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
-use crate::session::Session;
 use crate::session::caches::ManifestKey;
+use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use crate::utils::test::copy_test_data_to_tmp;
 use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_field_with_options};
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
@@ -60,7 +62,7 @@ use lance_file::{
 };
 use lance_io::assert_io_eq;
 use lance_table::feature_flags;
-use lance_table::format::{BasePath, Fragment, pb};
+use lance_table::format::{BasePath, DataFile, DeletionFile, DeletionFileType, Fragment, pb};
 use lance_table::io::deletion::DELETIONS_DIR;
 use prost::Message;
 
@@ -83,6 +85,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
 };
 use rand::{SeedableRng, rngs::StdRng};
+use roaring::RoaringBitmap;
 use rstest::rstest;
 
 fn file_object_store_uri(path: &std::path::Path) -> String {
@@ -396,6 +399,9 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
         .await
         .unwrap();
 
+    // Scoped options resolve for reads without creating an explicit binding.
+    assert!(dataset.base_storage_options().is_empty());
+
     // The registered base resolves the scoped entry on top of shared defaults.
     let base_path = dataset.manifest.base_paths.get(&1).unwrap().clone();
     let params = dataset.store_params_for_base(Some(&base_path));
@@ -510,6 +516,107 @@ async fn test_create_data_file_uses_base_object_store() {
 
     assert_eq!(data_file.base_id, Some(base.id));
     assert!(tracker.incremental_stats().read_iops > 0);
+}
+
+#[tokio::test]
+async fn test_native_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::memory(), false).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn test_opendal_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::opendal_memory_for_test(), true).await;
+}
+
+async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool) {
+    let store = Arc::new(store);
+    let session = Arc::new(Session::default());
+    session
+        .store_registry()
+        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+    let uri = "memory:///table";
+    let input = arrow_array::record_batch!(("id", Int32, [0, 1])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let nested = Path::parse("table/data/shard/part.lance").unwrap();
+    let flat = if opendal {
+        Path::parse("table/data/shard%252Fpart.lance").unwrap()
+    } else {
+        Path::parse("table/data/shard%2Fpart.lance").unwrap()
+    };
+    for (path, value) in [(&nested, 11), (&flat, 22)] {
+        let batch = arrow_array::record_batch!(("id", Int32, [value])).unwrap();
+        let mut writer = lance_file::versions::v2_2::create_writer(
+            store.create(path).await.unwrap(),
+            dataset.schema().clone(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+    let sidecar = Path::from("table/data/part/00000000000000000000000000000000.blob");
+    store.put(&sidecar, b"sidecar contents").await.unwrap();
+    let (live, orphan, value) = if opendal {
+        (&nested, &flat, 11)
+    } else {
+        (&flat, &nested, 22)
+    };
+    let file = dataset
+        .create_data_file("shard/part.lance", None)
+        .await
+        .unwrap();
+    assert_eq!(file.path, "shard/part.lance");
+    assert_eq!(
+        dataset.resolve_data_file_location(&file).await.unwrap().1,
+        *live
+    );
+    let read_version = dataset.version_id();
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            read_version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(0, file)],
+                data_change: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut dataset = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    let expected = arrow_array::record_batch!(("id", Int32, [value, 1])).unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+    dataset
+        .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
+        .await
+        .unwrap();
+    assert!(store.exists(live).await.unwrap());
+    assert!(!store.exists(orphan).await.unwrap());
+    assert!(store.exists(&sidecar).await.unwrap());
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+
+    let version = dataset.version_id();
+    let cloned = dataset
+        .deep_clone("memory:///clone", version, None)
+        .await
+        .unwrap();
+    assert_eq!(cloned.scan().try_into_batch().await.unwrap(), expected);
 }
 
 #[tokio::test]
@@ -963,7 +1070,7 @@ impl std::fmt::Display for DelayedDeletionReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for DelayedDeletionReadStore {
     async fn put_opts(
         &self,
@@ -1383,7 +1490,7 @@ async fn test_object_store_uses_runtime_base_store_params() {
     };
 
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_store_params(default_store_params)
+        .with_base_store_params(&base_b.path, default_store_params)
         .with_base_store_params(&base_a.path, base_a_store_params)
         .load()
         .await
@@ -2845,6 +2952,195 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
     }
 }
 
+#[rstest]
+#[case::data_file("shared.lance", None)]
+#[case::blob_sidecar("nested/shared.lance", None)]
+#[case::deletion_file("other.lance", Some("_deletions/shared.bin"))]
+#[tokio::test]
+async fn test_deep_clone_rejects_path_collisions_before_copying(
+    #[case] second_filename: &str,
+    #[case] deletion_path: Option<&str>,
+) {
+    let test_dir = TempStdDir::default();
+    let source_dir = test_dir.join("source");
+    let target_dir = test_dir.join("target");
+    let bases = [source_dir.join("a"), source_dir.join("b")];
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        blob_field_with_options(
+            "blob",
+            false,
+            BlobFieldOptions::default().with_inline_size_threshold(1),
+        ),
+    ]));
+    let reader = |start| {
+        let mut blobs = BlobArrayBuilder::new(3);
+        for _ in 0..3 {
+            blobs
+                .push_bytes(if start == 0 {
+                    b"payload-a"
+                } else {
+                    b"payload-b"
+                })
+                .unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![start, start + 1, start + 2])),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema.clone())
+    };
+    let source = Dataset::write(
+        reader(0),
+        source_dir.to_str().unwrap(),
+        Some(WriteParams {
+            initial_bases: Some(
+                bases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, base)| {
+                        BasePath::new(i as u32 + 1, base.to_str().unwrap().to_string(), None, true)
+                    })
+                    .collect(),
+            ),
+            target_bases: Some(vec![1]),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut source = Dataset::write(
+        reader(100),
+        Arc::new(source),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            target_bases: Some(vec![2]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Model externally named files in two bases, including distinct data names
+    // whose Blob V2 sidecars share the same derived directory.
+    let mut manifest = source.manifest.as_ref().clone();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    assert_eq!(fragments.len(), 2);
+    for (i, (fragment, filename)) in fragments
+        .iter_mut()
+        .zip(["shared.lance", second_filename])
+        .enumerate()
+    {
+        let file = &mut fragment.files[0];
+        let original = file.path.clone();
+        let store = source.object_store(file.base_id).await.unwrap();
+        let data_dir = bases[i].join("data");
+        let data_path = Path::from_absolute_path(&data_dir).unwrap();
+        store
+            .copy(
+                &file.path_in(data_path.clone(), &store),
+                &DataFile::resolve_path(data_path, filename, &store),
+            )
+            .await
+            .unwrap();
+        std::fs::rename(
+            data_dir.join(data_file_key_from_path(&original)),
+            data_dir.join(data_file_key_from_path(filename)),
+        )
+        .unwrap();
+        file.path = filename.to_string();
+        if let Some(path) = deletion_path {
+            let mut encoded = Vec::new();
+            RoaringBitmap::from_iter([i as u32])
+                .serialize_into(&mut encoded)
+                .unwrap();
+            let stored = bases[i].join(path);
+            std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+            std::fs::write(stored, encoded).unwrap();
+            fragment.deletion_file = Some(DeletionFile {
+                read_version: manifest.version,
+                id: 0,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: Some(i as u32 + 1),
+                path: Some(path.to_string()),
+                inline: None,
+            });
+        }
+    }
+    manifest.version += 1;
+    write_manifest_file(
+        source.table_state.object_store.as_ref(),
+        source.table_state.commit_handler.as_ref(),
+        &source.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default(),
+        source.table_state.manifest_location.naming_scheme,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    source = source.checkout_version(manifest.version).await.unwrap();
+    let expected = if deletion_path.is_some() {
+        vec![1, 2, 100, 102]
+    } else {
+        vec![0, 1, 2, 100, 101, 102]
+    };
+    let batch = source.scan().try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &expected);
+
+    let error = source
+        .deep_clone(target_dir.to_str().unwrap(), manifest.version, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("conflicting sources"), "{message}");
+    assert!(
+        message.contains(deletion_path.unwrap_or("data/shared")),
+        "{message}"
+    );
+    for base in &bases {
+        assert!(
+            message.contains(Path::from_absolute_path(base).unwrap().as_ref()),
+            "{message}"
+        );
+    }
+    assert!(!target_dir.exists());
+}
+
+#[tokio::test]
+async fn test_deep_clone_allows_repeated_source_paths() {
+    let mut source = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(3), BatchCount::from(1)),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let manifest = Arc::make_mut(&mut source.manifest);
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    let mut repeated = fragments[0].clone();
+    repeated.id = 1;
+    fragments.push(repeated);
+
+    let paths = source
+        .collect_paths(&source.table_state.object_store)
+        .await
+        .unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0], paths[1]);
+}
+
 #[tokio::test]
 async fn test_deep_clone_rejects_unsupported_writer_before_copying() {
     let test_dir = TempStdDir::default();
@@ -3226,6 +3522,61 @@ async fn test_shallow_clone_cross_store(
     assert_eq!(chained.scan().try_into_batch().await.unwrap(), expected);
 }
 
+#[rstest]
+#[case::index_cache(Some(0), None, None)]
+#[case::metadata_cache(None, Some(0), None)]
+#[case::replacement_session(Some(0), Some(0), Some(UnregisteredExternalBlobPolicy::Allow))]
+#[tokio::test]
+async fn test_reconfigure_keeps_selected_session_blob_policy(
+    #[case] index_cache_size_bytes: Option<usize>,
+    #[case] metadata_cache_size_bytes: Option<usize>,
+    #[case] replacement_policy: Option<UnregisteredExternalBlobPolicy>,
+) {
+    let initial_policy = UnregisteredExternalBlobPolicy::Deny;
+    let initial_session =
+        Arc::new(Session::default().with_unregistered_external_blob_policy(initial_policy));
+    let dataset = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(1), BatchCount::from(1)),
+        "memory://",
+        Some(WriteParams {
+            session: Some(initial_session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let replacement_session = replacement_policy
+        .map(|policy| Arc::new(Session::default().with_unregistered_external_blob_policy(policy)));
+    let configured = dataset
+        .reconfigure(DatasetRuntimeConfig {
+            index_cache_size_bytes,
+            metadata_cache_size_bytes,
+            session: replacement_session.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let session = configured.session();
+    assert!(!Arc::ptr_eq(&session, &initial_session));
+    if let Some(replacement_session) = replacement_session {
+        assert!(Arc::ptr_eq(&session, &replacement_session));
+    }
+    let expected_policy = replacement_policy.unwrap_or(initial_policy);
+    assert_eq!(session.unregistered_external_blob_policy(), expected_policy);
+    assert_eq!(
+        configured
+            .table_view()
+            .to_table()
+            .session()
+            .unregistered_external_blob_policy(),
+        expected_policy
+    );
+}
+
 #[tokio::test]
 async fn test_reconfigure_preserves_clone_bindings_and_read_options() {
     let source_store: Arc<dyn object_store::ObjectStore> =
@@ -3305,7 +3656,7 @@ struct RotatingStorageOptionsProvider {
     fetches: Arc<AtomicUsize>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageOptionsProvider for RotatingStorageOptionsProvider {
     async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
@@ -3320,6 +3671,59 @@ impl StorageOptionsProvider for RotatingStorageOptionsProvider {
     }
 }
 
+#[tokio::test]
+async fn test_base_storage_options_follow_handle_bindings() {
+    let test_dir = TempStdDir::default();
+    create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
+    let base = "memory:///source";
+    let options = HashMap::from([("region".to_string(), "us-west-2".to_string())]);
+    let dataset = DatasetBuilder::from_uri(test_dir.to_str().unwrap())
+        .with_base_store_params(
+            base,
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options.clone()),
+                )),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(RotatingStorageOptionsProvider {
+        fetches: fetches.clone(),
+    });
+    let dynamic = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(provider))),
+        ..Default::default()
+    };
+    let configured = dataset
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([
+                (base.to_string(), ObjectStoreParams::default()),
+                ("memory:///dynamic".to_string(), dynamic),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dataset.base_storage_options(),
+        HashMap::from([(base.to_string(), options)])
+    );
+    assert_eq!(
+        configured.base_storage_options(),
+        HashMap::from([
+            (base.to_string(), HashMap::new()),
+            ("memory:///dynamic".to_string(), HashMap::new()),
+        ])
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
+}
+
 /// Serves a shared in-memory backend through stores that reject I/O once the
 /// test marks credentials expired, unless the accessor captured when the store
 /// was built vends the refreshed credential.
@@ -3329,7 +3733,7 @@ struct CredentialCheckingProvider {
     expired: Arc<AtomicBool>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for CredentialCheckingProvider {
     async fn new_store(
         &self,
@@ -3395,7 +3799,7 @@ impl std::fmt::Display for CredentialCheckingStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for CredentialCheckingStore {
     async fn put_opts(
         &self,
@@ -5523,7 +5927,7 @@ async fn test_dataset_uri_roundtrips() {
 #[derive(Debug)]
 struct ErroringCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
     async fn resolve_latest_location(
         &self,
@@ -5669,6 +6073,60 @@ async fn test_get_fragment_on_legacy_manifest(#[case] ids: Vec<u64>) {
         );
     }
     assert!(dataset.get_fragment(4).is_none());
+}
+
+#[rstest]
+#[case::unsorted(vec![3, 1, 2, 0])]
+#[case::duplicate_ids(vec![0, 0, 2, 3])]
+#[tokio::test]
+async fn test_get_frags_from_ordered_ids_returns_requested_id_on_legacy_manifest(
+    #[case] ids: Vec<u64>,
+) {
+    let data = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(10), BatchCount::from(4));
+    let mut dataset = Dataset::write(
+        data,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let by_id: HashMap<u64, Fragment> = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.id, fragment.clone()))
+        .collect();
+    let fragments: Vec<Fragment> = ids.iter().map(|id| by_id[id].clone()).collect();
+    install_fragments(&mut dataset, fragments);
+
+    let rank_misses = ids.iter().any(|id| {
+        let index = dataset.table_state.fragment_bitmap.rank(*id as u32) as usize - 1;
+        dataset
+            .manifest
+            .fragments
+            .get(index)
+            .map(|fragment| fragment.id)
+            != Some(*id)
+    });
+    assert!(
+        rank_misses,
+        "fixture ids {ids:?} must put a requested id at a different position than bitmap rank"
+    );
+
+    let requested: Vec<u32> = ids.iter().map(|id| *id as u32).collect();
+    let resolved = dataset.get_frags_from_ordered_ids(&requested);
+    assert_eq!(resolved.len(), requested.len());
+    for (id, fragment) in requested.iter().zip(resolved) {
+        let fragment = fragment.expect("fragment id is present in the manifest");
+        assert_eq!(fragment.id(), *id as usize);
+    }
+    assert!(dataset.get_frags_from_ordered_ids(&[4])[0].is_none());
 }
 
 async fn write_tiny_dataset(uri: &str) -> Dataset {
@@ -6857,4 +7315,358 @@ async fn test_append_converts_all_null_dictionary(#[case] table_type: DataType) 
     assert_eq!(result["value"].data_type(), &table_type);
     assert_eq!(result.num_rows(), 4);
     assert_eq!(result["value"].slice(2, 2).null_count(), 2);
+}
+
+/// Reading a `FixedSizeList<Struct, 3>` whose fixed-width child page exceeds 64 MiB
+/// forces a simple FullZip shard boundary at 32 MiB (`32_768 % 3 == 2`, mid-parent-row).
+/// All parent rows and struct fields must survive intact.
+#[tokio::test]
+async fn test_fullzip_simple_fsl_struct_dim3_mid_row_sharding() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const DIM: i32 = 3;
+    const ITEM_BYTES: i32 = 1024;
+    const PARENT_ROWS: usize = 22_000; // 66,000 child items * 1024 B = 64.45 MiB (> 64 MiB)
+    let child_rows = PARENT_ROWS * DIM as usize;
+
+    let mut raw = vec![0_u8; child_rows * ITEM_BYTES as usize];
+    for child_idx in 0..child_rows {
+        let base = child_idx * ITEM_BYTES as usize;
+        let tag = (child_idx as u32).to_le_bytes();
+        raw[base..base + 4].copy_from_slice(&tag);
+        raw[base + ITEM_BYTES as usize - 4..base + ITEM_BYTES as usize].copy_from_slice(&tag);
+    }
+
+    let bytes_field = Arc::new(ArrowField::new(
+        "v",
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+            ITEM_BYTES,
+        ),
+        false,
+    ));
+    let fsl_bytes = FixedSizeListArray::try_new(
+        Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+        ITEM_BYTES,
+        Arc::new(UInt8Array::from(raw)),
+        None,
+    )
+    .unwrap();
+    let struct_array = StructArray::try_new(
+        vec![bytes_field.clone()].into(),
+        vec![Arc::new(fsl_bytes)],
+        None,
+    )
+    .unwrap();
+    let struct_field = Arc::new(ArrowField::new(
+        "item",
+        struct_array.data_type().clone(),
+        false,
+    ));
+    let triples =
+        FixedSizeListArray::try_new(struct_field.clone(), DIM, Arc::new(struct_array), None)
+            .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "triples",
+        triples.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(triples)]).unwrap();
+
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let batches: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["triples"])
+            .unwrap()
+            .batch_size(1024)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("FixedSizeList<Struct, 3> sharded scan timed out")
+    .unwrap();
+
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, PARENT_ROWS);
+
+    let mut parent_idx = 0usize;
+    for batch in &batches {
+        let triples = batch["triples"].as_fixed_size_list();
+        let structs = triples.values().as_struct();
+        let vectors = structs.column(0).as_fixed_size_list();
+        let flat = vectors
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        for row in 0..batch.num_rows() {
+            for slot in 0..DIM as usize {
+                let expected = (parent_idx * DIM as usize + slot) as u32;
+                let offset = (row * DIM as usize + slot) * ITEM_BYTES as usize;
+                let head = u32::from_le_bytes(flat[offset..offset + 4].try_into().unwrap());
+                let tail = u32::from_le_bytes(
+                    flat[offset + ITEM_BYTES as usize - 4..offset + ITEM_BYTES as usize]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    head, expected,
+                    "mismatch at parent={parent_idx} slot={slot}"
+                );
+                assert_eq!(
+                    tail, expected,
+                    "tail mismatch at parent={parent_idx} slot={slot}"
+                );
+            }
+            parent_idx += 1;
+        }
+    }
+    assert_eq!(parent_idx, PARENT_ROWS);
+}
+
+/// Multi-file (`add_columns`) and shared-pool (`[A]` then `[A, B]`) scan mixing a
+/// simple FullZip page starting at row `r > 0` with a cached-repetition-index FullZip
+/// page starting at row `0` under a 4 MiB `io_buffer_size` window must complete without
+/// deadlock and return exact values for both columns.
+#[tokio::test]
+async fn test_fullzip_simple_and_cached_rep_two_column_add_columns_no_deadlock() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const ITEM_BYTES: usize = 1024;
+    const PAGE0_ROWS: usize = 9_000; // > 8 MiB cache_bytes_per_column so Page 0 flushes separately
+    const PAGE1_ROWS: usize = 66_000; // 64.45 MiB (> 64 MiB) starting at row r = 9_000 > 0
+    const TOTAL_ROWS: usize = PAGE0_ROWS + PAGE1_ROWS;
+
+    let make_fsl_batch = |start_row: usize, count: usize| -> RecordBatch {
+        let mut raw = vec![0_u8; count * ITEM_BYTES];
+        for i in 0..count {
+            let tag = ((start_row + i) as u32).to_le_bytes();
+            let base = i * ITEM_BYTES;
+            raw[base..base + 4].copy_from_slice(&tag);
+        }
+        let item_field = Arc::new(ArrowField::new("item", DataType::UInt8, false));
+        let arr = FixedSizeListArray::try_new(
+            item_field,
+            ITEM_BYTES as i32,
+            Arc::new(UInt8Array::from(raw)),
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            arr.data_type().clone(),
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap()
+    };
+
+    let b0 = make_fsl_batch(0, PAGE0_ROWS);
+    let b1 = make_fsl_batch(PAGE0_ROWS, PAGE1_ROWS);
+    let schema_a = b0.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema_a),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: TOTAL_ROWS + 1024,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Add variable-width column `b` in a separate data file with a single >64 MiB
+    // repetition-indexed page starting at row 0.
+    let mut offsets = Vec::with_capacity(TOTAL_ROWS + 1);
+    offsets.push(0_i64);
+    let mut payload = vec![0_u8; TOTAL_ROWS * ITEM_BYTES];
+    for row in 0..TOTAL_ROWS {
+        let tag = ((row as u32).wrapping_mul(3).wrapping_add(7)).to_le_bytes();
+        let base = row * ITEM_BYTES;
+        payload[base..base + 4].copy_from_slice(&tag);
+        offsets.push(((row + 1) * ITEM_BYTES) as i64);
+    }
+    let col_b = arrow_array::LargeBinaryArray::new(
+        arrow_buffer::OffsetBuffer::new(offsets.into()),
+        arrow_buffer::Buffer::from_vec(payload),
+        None,
+    );
+    let schema_b = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "b",
+        DataType::LargeBinary,
+        false,
+    )]));
+    use crate::dataset::NewColumnTransform;
+    let batch_b = RecordBatch::try_new(schema_b.clone(), vec![Arc::new(col_b)]).unwrap();
+    ds.add_columns(
+        NewColumnTransform::Reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(batch_b)],
+            schema_b,
+        ))),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.get_fragments()[0].metadata().files.len(), 2);
+
+    // First scan `[a]` alone, then `[a, b]` together under a 4 MiB io_buffer_size
+    // (covers both shared PageSchedulerPool reuse and multi-file MergeStream liveness).
+    let a_only: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("single-column simple FullZip scan timed out")
+    .unwrap();
+    assert_eq!(
+        a_only.iter().map(|b| b.num_rows()).sum::<usize>(),
+        TOTAL_ROWS
+    );
+
+    let both: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a", "b"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("multi-file [a, b] scan under 4 MiB io_buffer_size timed out")
+    .unwrap();
+
+    let mut row_idx = 0usize;
+    for batch in &both {
+        let a_col = batch["a"].as_fixed_size_list();
+        let a_flat = a_col
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        let b_col = batch["b"].as_binary::<i64>();
+        for i in 0..batch.num_rows() {
+            let a_off = i * ITEM_BYTES;
+            let a_tag = u32::from_le_bytes(a_flat[a_off..a_off + 4].try_into().unwrap());
+            assert_eq!(a_tag, row_idx as u32, "column a mismatch at row {row_idx}");
+
+            let b_val = b_col.value(i);
+            assert_eq!(b_val.len(), ITEM_BYTES);
+            let b_tag = u32::from_le_bytes(b_val[0..4].try_into().unwrap());
+            assert_eq!(
+                b_tag,
+                (row_idx as u32).wrapping_mul(3).wrapping_add(7),
+                "column b mismatch at row {row_idx}"
+            );
+            row_idx += 1;
+        }
+    }
+    assert_eq!(row_idx, TOTAL_ROWS);
+}
+
+/// Deterministic negative + positive control for the multi-file (`add_columns`)
+/// waiting cycle where sibling file B holds an unconsumed priority-0 response
+/// filling the 4 MiB `ScanScheduler` window while file A (page start row `r > 0`)
+/// has already consumed shard 0 and triggers lazy shard 1.
+#[tokio::test]
+async fn test_fullzip_lazy_shard_bypass_breaks_multi_file_priority_waiting_cycle() {
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::utils::CachedFileSize;
+    use object_store::path::Path as ObjectPath;
+
+    let tmpdir = TempStdDir::default();
+    let store = Arc::new(ObjectStore::local());
+    let base = ObjectPath::from_filesystem_path(std::path::Path::new(&*tmpdir)).unwrap();
+    let path_a = base.clone().join("col_a.lance");
+    let path_b = base.join("col_b.lance");
+
+    const WINDOW: u64 = 4 * 1024 * 1024;
+    let data_a: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 7 + 1) & 0xff) as u8)
+        .collect();
+    let data_b: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 13 + 3) & 0xff) as u8)
+        .collect();
+    store.put(&path_a, &data_a).await.unwrap();
+    store.put(&path_b, &data_b).await.unwrap();
+
+    let scan_scheduler = ScanScheduler::new(store, SchedulerConfig::new(WINDOW));
+    let file_a = scan_scheduler
+        .open_file_with_priority(&path_a, 0, &CachedFileSize::new(data_a.len() as u64))
+        .await
+        .unwrap();
+    let file_b = scan_scheduler
+        .open_file_with_priority(&path_b, 0, &CachedFileSize::new(data_b.len() as u64))
+        .await
+        .unwrap();
+
+    // 1. File A consumes shard 0 at page start row r = 9_000 > 0.
+    let a_shard0 = file_a
+        .submit_request(vec![0..1024 * 1024], 9_000)
+        .await
+        .unwrap();
+    assert_eq!(a_shard0[0].as_ref(), &data_a[0..1024 * 1024]);
+
+    // 2. File B holds an unconsumed priority-0 response occupying the full 4 MiB window.
+    let b_held = file_b.submit_request(vec![0..WINDOW], 0);
+    // Allow the scheduler task to dispatch B's priority-0 read into the window.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 3. Negative control: without bypass, file A's lazy shard 1 (priority 9_000 > 0)
+    // blocks indefinitely on bytes_avail and times out.
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        file_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "without bypass_backpressure, priority-r shard 1 must block behind B's priority-0 window"
+    );
+
+    // 4. Positive control: with `with_bypass_backpressure()` (used by lazy shards 1..N
+    // via LanceEncodingsIo::with_bypass_backpressure), file A's shard 1 completes
+    // immediately and returns exact bytes.
+    let bypass_a = file_a.with_bypass_backpressure();
+    let a_shard1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bypass_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await
+    .expect("bypass_backpressure shard 1 should not time out")
+    .unwrap();
+    assert_eq!(a_shard1[0].as_ref(), &data_a[1024 * 1024..2 * 1024 * 1024]);
+
+    // 5. File B's held response also completes with exact bytes.
+    let b_bytes = b_held.await.unwrap();
+    assert_eq!(b_bytes[0].as_ref(), &data_b[0..WINDOW as usize]);
 }

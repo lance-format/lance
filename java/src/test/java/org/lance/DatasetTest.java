@@ -15,7 +15,10 @@ package org.lance;
 
 import org.lance.compaction.CompactionOptions;
 import org.lance.file.FileWriteOptions;
+import org.lance.file.LanceFileReader;
+import org.lance.fragment.DataFile;
 import org.lance.fragment.DeletionFile;
+import org.lance.fragment.FragmentUpdateResult;
 import org.lance.index.Index;
 import org.lance.index.IndexCriteria;
 import org.lance.index.IndexDescription;
@@ -29,16 +32,20 @@ import org.lance.index.scalar.BTreeIndexParams;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.AsyncScanner;
+import org.lance.ipc.FragmentSlice;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.merge.MergeInsertParams;
+import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.operation.Append;
 import org.lance.operation.Overwrite;
 import org.lance.operation.ReserveFragments;
+import org.lance.operation.Update;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
 import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceField;
+import org.lance.schema.LanceSchema;
 import org.lance.schema.SqlExpressions;
 
 import com.sun.net.httpserver.HttpServer;
@@ -51,10 +58,13 @@ import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.LargeVarBinaryVector;
+import org.apache.arrow.vector.UInt1Vector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -95,6 +105,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -128,6 +139,112 @@ public class DatasetTest {
     // Cleanup resources used by the tests
     if (dataset != null) {
       dataset.close();
+    }
+  }
+
+  @Test
+  void testFragmentPlanningStatistics(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("planning_stats").toString());
+      try (Dataset empty = fixture.createEmptyDataset()) {
+        FragmentPlanningStatistics planning = empty.getFragmentPlanningStatistics();
+        assertEquals(0, planning.getFragmentStatistics().size());
+        assertEquals(0, planning.getPhysicalRowCounts().length);
+        assertEquals(0, planning.getDataFileSizes().length);
+        assertEquals(0, planning.getRowSplitSupported().length);
+      }
+      try (Dataset first = fixture.write(1, 3)) {
+        assertEquals(3, first.countRows());
+      }
+      try (Dataset dataset = fixture.write(2, 4)) {
+        dataset.delete("id = 0");
+        FragmentPlanningStatistics planning = dataset.getFragmentPlanningStatistics();
+        FragmentStatistics statistics = planning.getFragmentStatistics();
+        FragmentStatistics basic = dataset.getFragmentStatistics();
+        assertArrayEquals(basic.getIds(), statistics.getIds());
+        assertArrayEquals(basic.getRowCounts(), statistics.getRowCounts());
+        assertArrayEquals(basic.getDataFileNums(), statistics.getDataFileNums());
+        assertArrayEquals(new long[] {2, 3}, statistics.getRowCounts());
+        assertArrayEquals(new long[] {3, 4}, planning.getPhysicalRowCounts());
+        assertArrayEquals(new boolean[] {true, true}, planning.getRowSplitSupported());
+        long[] fileSizes =
+            dataset.getFragments().stream()
+                .mapToLong(
+                    f ->
+                        f.metadata().getFiles().stream()
+                            .mapToLong(DataFile::getFileSizeBytes)
+                            .sum())
+                .toArray();
+        assertArrayEquals(fileSizes, planning.getDataFileSizes());
+
+        FragmentSlice slice =
+            new FragmentSlice(statistics.getIds()[0], 0, planning.getPhysicalRowCounts()[0]);
+        ScanOptions scanOptions = new ScanOptions.Builder().fragmentSlices(List.of(slice)).build();
+        try (LanceScanner scanner = dataset.newScan(scanOptions);
+            ArrowReader reader = scanner.scanBatches()) {
+          assertTrue(reader.loadNextBatch());
+          assertEquals(2, reader.getVectorSchemaRoot().getRowCount());
+          assertFalse(reader.loadNextBatch());
+        }
+      }
+    }
+  }
+
+  @Test
+  void testFragmentPlanningStatisticsAcrossChunks(@TempDir Path tempDir) {
+    String path = tempDir.resolve("many_fragments").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, path);
+      fixture.createEmptyDataset().close();
+      FragmentMetadata first = fixture.createNewFragment(1);
+      FragmentMetadata last = fixture.createNewFragment(2);
+      // Span two native chunks without writing thousands of separate data files.
+      List<FragmentMetadata> fragments = new ArrayList<>(Collections.nCopies(4096, first));
+      fragments.add(last);
+      FragmentOperation.Append append = new FragmentOperation.Append(fragments);
+      try (Dataset dataset = Dataset.commit(allocator, path, append, Optional.of(1L))) {
+        FragmentPlanningStatistics planning = dataset.getFragmentPlanningStatistics();
+        FragmentStatistics statistics = planning.getFragmentStatistics();
+        assertEquals(4097, statistics.size());
+        for (int i = 0; i < statistics.size(); i++) {
+          FragmentMetadata expected = i == 4096 ? last : first;
+          assertEquals(i, statistics.getIds()[i]);
+          assertEquals(expected.getNumRows(), statistics.getRowCounts()[i]);
+          assertEquals(1, statistics.getDataFileNums()[i]);
+          assertEquals(expected.getPhysicalRows(), planning.getPhysicalRowCounts()[i]);
+          assertEquals(
+              expected.getFiles().get(0).getFileSizeBytes().longValue(),
+              planning.getDataFileSizes()[i]);
+          assertTrue(planning.getRowSplitSupported()[i]);
+        }
+      }
+    }
+  }
+
+  @Test
+  void testHistoricalFragmentPlanningStatistics() {
+    Path path = Path.of("..", "test_data", "v0.7.5", "with_deletions").toAbsolutePath();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset historical = Dataset.open(path.toString(), allocator)) {
+      FragmentPlanningStatistics planning = historical.getFragmentPlanningStatistics();
+      assertArrayEquals(new long[] {-1}, planning.getPhysicalRowCounts());
+      assertArrayEquals(new long[] {-1}, planning.getDataFileSizes());
+      assertArrayEquals(new boolean[] {false}, planning.getRowSplitSupported());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"wrong_data_version_can_fix.lance", "wrong_data_version_no_fix.lance"})
+  void testLegacyManifestWithV2DataFilesDoesNotAdvertiseRowSplits(String name) {
+    Path path = Path.of("..", "test_data", "v0.16.0", name).toAbsolutePath();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset historical = Dataset.open(path.toString(), allocator)) {
+      FragmentPlanningStatistics planning = historical.getFragmentPlanningStatistics();
+      int fragmentCount = planning.getFragmentStatistics().size();
+      assertTrue(fragmentCount > 0);
+      assertTrue(Arrays.stream(planning.getPhysicalRowCounts()).allMatch(rows -> rows > 0));
+      assertArrayEquals(new boolean[fragmentCount], planning.getRowSplitSupported());
     }
   }
 
@@ -507,6 +624,27 @@ public class DatasetTest {
   }
 
   @Test
+  void testObservedTagPromotion() {
+    String uri = "shared-memory://promotion-" + UUID.randomUUID() + "/table";
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset data = new TestUtils.SimpleTestDataset(allocator, uri);
+      try (Dataset dataset = data.createEmptyDataset()) {
+        dataset.tags().create("release", 1);
+        try (TagSnapshot first = dataset.tags().observe("release");
+            TagSnapshot peer = dataset.tags().observe("release")) {
+          assertEquals(dataset.tags().list().get(0), first.getContents());
+          peer.update(Ref.ofMain(1));
+          RuntimeException stale =
+              assertThrows(RuntimeException.class, () -> first.update(Ref.ofMain(1)));
+          assertTrue(stale.getMessage().contains("release changed"));
+          assertThrows(IllegalStateException.class, () -> peer.update(Ref.ofMain(1)));
+        }
+        assertEquals(1, dataset.tags().getVersion("release"));
+      }
+    }
+  }
+
+  @Test
   void testTags(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("dataset_tags").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
@@ -763,11 +901,12 @@ public class DatasetTest {
         assertEquals(1, dataset1.version());
         Path manifestPath = datasetPath.resolve("_versions");
         try (Stream<Path> fileStream = Files.list(manifestPath)) {
-          // Ignore the version hint file, which is not a manifest.
+          // Ignore the version hint and the persistent local publication lock.
           assertEquals(
               1,
               fileStream
                   .filter(p -> !p.getFileName().toString().startsWith("latest_version_hint"))
+                  .filter(p -> !p.getFileName().toString().equals(".lancedb_v1.lock"))
                   .count());
           ByteBuffer manifestBuffer = readManifest(manifestPath.resolve("1.manifest"));
           try (Dataset dataset2 = testDataset.write(1, 5)) {
@@ -4013,6 +4152,96 @@ public class DatasetTest {
     void write(String path, BufferAllocator allocator, VectorSchemaRoot data) throws Exception;
   }
 
+  @Test
+  void testWriteDecimal128IpcWithEightByteAlignment(@TempDir Path tempDir) throws Exception {
+    int rowsPerBatch = 67;
+    int batchCount = 2;
+    BigDecimal amount = new BigDecimal("12345.678");
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("u8", new ArrowType.Int(8, false)),
+                Field.nullable("amount", new ArrowType.Decimal(20, 3, 128))));
+    try (BufferAllocator allocator = new RootAllocator()) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+          ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        IntVector ids = (IntVector) root.getVector("id");
+        UInt1Vector bytes = (UInt1Vector) root.getVector("u8");
+        DecimalVector amounts = (DecimalVector) root.getVector("amount");
+        writer.start();
+        for (int batch = 0; batch < batchCount; batch++) {
+          for (int i = 0; i < rowsPerBatch; i++) {
+            int id = batch * rowsPerBatch + i;
+            ids.setSafe(i, id);
+            bytes.setSafe(i, i);
+            if (id % 11 == 0) {
+              amounts.setNull(i);
+            } else {
+              amounts.setSafe(i, amount.add(BigDecimal.valueOf(id, 3)));
+            }
+          }
+          root.setRowCount(rowsPerBatch);
+          writer.writeBatch();
+        }
+        writer.end();
+      }
+
+      byte[] ipc = out.toByteArray();
+      try (ArrowStreamReader reader =
+          new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
+        int batches = 0;
+        while (reader.loadNextBatch()) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          for (FieldVector vector : root.getFieldVectors()) {
+            vector.validateFull();
+          }
+          // The UInt1 buffer places the decimal values at an 8-byte IPC boundary.
+          assertEquals(8L, root.getVector("amount").getDataBufferAddress() % 16);
+          assertEquals(rowsPerBatch, root.getRowCount());
+          batches++;
+        }
+        assertEquals(batchCount, batches);
+      }
+
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator);
+          Dataset dataset =
+              Dataset.write()
+                  .allocator(allocator)
+                  .reader(reader)
+                  .uri(tempDir.resolve("decimal128").toString())
+                  .dataStorageVersion("2.1")
+                  .maxRowsPerFile(rowsPerBatch)
+                  .maxRowsPerGroup(rowsPerBatch)
+                  .execute();
+          LanceScanner scanner = dataset.newScan();
+          ArrowReader result = scanner.scanBatches()) {
+        assertEquals(batchCount * rowsPerBatch, dataset.countRows());
+        assertEquals(batchCount, dataset.getFragments().size());
+        boolean[] seen = new boolean[batchCount * rowsPerBatch];
+        int rows = 0;
+        while (result.loadNextBatch()) {
+          VectorSchemaRoot root = result.getVectorSchemaRoot();
+          IntVector ids = (IntVector) root.getVector("id");
+          UInt1Vector bytes = (UInt1Vector) root.getVector("u8");
+          DecimalVector amounts = (DecimalVector) root.getVector("amount");
+          for (int i = 0; i < root.getRowCount(); i++) {
+            int id = ids.get(i);
+            assertFalse(seen[id]);
+            seen[id] = true;
+            assertEquals(id % rowsPerBatch, bytes.get(i));
+            assertEquals(
+                id % 11 == 0 ? null : amount.add(BigDecimal.valueOf(id, 3)), amounts.getObject(i));
+            rows++;
+          }
+        }
+        assertEquals(batchCount * rowsPerBatch, rows);
+      }
+    }
+  }
+
   /**
    * A stream with only a schema. Arrow Java cannot read back its own Decimal(p, s, 32) IPC, and the
    * rejection happens on the schema before any batch is read.
@@ -4155,6 +4384,380 @@ public class DatasetTest {
       try (Dataset dataset = Dataset.open(path, allocator)) {
         assertEquals(8, dataset.countRows());
       }
+    }
+  }
+
+  private static ArrowArrayStream decimal128Stream(
+      BufferAllocator allocator, int precision, int[] ids, String... values) throws IOException {
+    return decimal128Stream(allocator, precision, ids.length, ids, values);
+  }
+
+  private static ArrowArrayStream decimal128Stream(
+      BufferAllocator allocator, int precision, int rowsPerBatch, int[] ids, String... values)
+      throws IOException {
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("d", new ArrowType.Decimal(precision, 2, 128))));
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      IntVector idVector = (IntVector) root.getVector("id");
+      DecimalVector dVector = (DecimalVector) root.getVector("d");
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        writer.start();
+        for (int offset = 0; offset < ids.length; offset += rowsPerBatch) {
+          int rowCount = Math.min(rowsPerBatch, ids.length - offset);
+          for (int row = 0; row < rowCount; row++) {
+            idVector.setSafe(row, ids[offset + row]);
+            dVector.setSafe(row, new BigDecimal(values[offset + row]));
+          }
+          root.setRowCount(rowCount);
+          writer.writeBatch();
+        }
+        writer.end();
+      }
+    }
+    ArrowStreamReader reader =
+        new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+    ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator);
+    Data.exportArrayStream(allocator, reader, stream);
+    return stream;
+  }
+
+  /** Returns every row as a sorted {@code "id=d"} string, so duplicated ids stay visible. */
+  private static List<String> readDecimalRows(String path, BufferAllocator allocator)
+      throws Exception {
+    List<String> rows = new ArrayList<>();
+    try (Dataset dataset = Dataset.open(path, allocator);
+        LanceScanner scanner = dataset.newScan();
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        assertEquals(new ArrowType.Decimal(9, 2, 128), root.getSchema().findField("d").getType());
+        IntVector ids = (IntVector) root.getVector("id");
+        DecimalVector d = (DecimalVector) root.getVector("d");
+        for (int i = 0; i < root.getRowCount(); i++) {
+          rows.add(ids.get(i) + "=" + d.getObject(i).toPlainString());
+        }
+      }
+    }
+    rows.sort(null);
+    return rows;
+  }
+
+  private static List<String> sortedRows(String... rows) {
+    List<String> result = new ArrayList<>(Arrays.asList(rows));
+    result.sort(null);
+    return result;
+  }
+
+  interface Decimal128Sink {
+    void write(String path, BufferAllocator allocator, ArrowArrayStream stream) throws Exception;
+  }
+
+  private static String[] valuesFor(int[] ids) {
+    return Arrays.stream(ids).mapToObj(id -> id * 10 + ".25").toArray(String[]::new);
+  }
+
+  private static List<String> decimal32DatasetRows() {
+    return sortedRows(
+        "1=1.00", "2=2.00", "3=3.00", "4=4.00", "5=5.00", "6=6.00", "7=7.00", "8=8.00");
+  }
+
+  private static void commitFragmentUpdate(Dataset dataset, FragmentUpdateResult result) {
+    Update update =
+        Update.builder()
+            .updatedFragments(Collections.singletonList(result.getUpdatedFragment()))
+            .fieldsModified(result.getFieldsModified())
+            .updateMode(Optional.of(Update.UpdateMode.RewriteColumns))
+            .build();
+    try (Transaction txn =
+            new Transaction.Builder().readVersion(dataset.version()).operation(update).build();
+        Dataset updated = new CommitBuilder(dataset).execute(txn)) {
+      assertEquals(dataset.version() + 1, updated.version());
+    }
+  }
+
+  private static void writeAndCommitDecimalFragment(Dataset dataset, WriteFragmentBuilder writer) {
+    LanceSchema target = dataset.getLanceSchema();
+    assertEquals(
+        new ArrowType.Decimal(9, 2, 32),
+        target.asArrowSchemaWithFieldIds().findField("d").getType());
+    List<FragmentMetadata> fragments =
+        writer
+            .datasetUri(dataset.uri())
+            .allocator(dataset.allocator())
+            .schema(target)
+            .writeParams(appendNext())
+            .execute();
+    assertEquals(1, fragments.size());
+    assertArrayEquals(
+        target.fields().stream().mapToInt(LanceField::getId).toArray(),
+        fragments.get(0).getFiles().get(0).getFields());
+    Dataset.commit(
+            dataset.allocator(),
+            dataset.uri(),
+            new FragmentOperation.Append(fragments),
+            Optional.of(dataset.version()))
+        .close();
+  }
+
+  static Stream<Arguments> decimal128WritePaths() {
+    List<String> mergedRows =
+        sortedRows(
+            "1=1.00", "2=2.00", "3=30.25", "4=4.00", "5=5.00", "6=6.00", "7=7.00", "8=8.00",
+            "9=90.25");
+    List<String> appendedRows =
+        sortedRows(
+            "1=1.00",
+            "2=2.00",
+            "3=3.00",
+            "4=4.00",
+            "5=5.00",
+            "6=6.00",
+            "7=7.00",
+            "8=8.00",
+            "9=90.25",
+            "10=100.25");
+    return Stream.of(
+        Arguments.of(
+            "mergeInsert",
+            (Decimal128Sink)
+                (path, allocator, stream) -> {
+                  try (Dataset dataset = Dataset.open(path, allocator)) {
+                    MergeInsertParams params =
+                        new MergeInsertParams(Collections.singletonList("id"))
+                            .withMatchedUpdateAll();
+                    dataset.mergeInsert(params, stream).dataset().close();
+                  }
+                },
+            new int[] {3, 9},
+            mergedRows),
+        Arguments.of(
+            "mergeInsertUncommitted",
+            (Decimal128Sink)
+                (path, allocator, stream) -> {
+                  MergeInsertParams params =
+                      new MergeInsertParams(Collections.singletonList("id")).withMatchedUpdateAll();
+                  try (Dataset dataset = Dataset.open(path, allocator);
+                      UncommittedMergeInsertResult result =
+                          dataset.mergeInsertUncommitted(params, stream)) {
+                    new CommitBuilder(dataset).execute(result.transaction()).close();
+                  }
+                },
+            new int[] {3, 9},
+            mergedRows),
+        Arguments.of(
+            "datasetAppendFromStream",
+            (Decimal128Sink)
+                (path, allocator, stream) ->
+                    Dataset.create(allocator, stream, path, appendNext()).close(),
+            new int[] {9, 10},
+            appendedRows),
+        Arguments.of(
+            "writeBuilderAppend",
+            (Decimal128Sink)
+                (path, allocator, stream) ->
+                    Dataset.write().allocator(allocator).stream(stream)
+                        .uri(path)
+                        .mode(WriteParams.WriteMode.APPEND)
+                        .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
+                        .execute()
+                        .close(),
+            new int[] {9, 10},
+            appendedRows),
+        Arguments.of(
+            "fragmentWithSchemaFromArray",
+            (Decimal128Sink)
+                (path, allocator, stream) -> {
+                  try (Dataset dataset = Dataset.open(path, allocator);
+                      ArrowReader reader = Data.importArrayStream(allocator, stream)) {
+                    assertTrue(reader.loadNextBatch());
+                    writeAndCommitDecimalFragment(
+                        dataset, Fragment.write().data(reader.getVectorSchemaRoot()));
+                  }
+                },
+            new int[] {9, 10},
+            appendedRows),
+        Arguments.of(
+            "fragmentWithSchemaFromStream",
+            (Decimal128Sink)
+                (path, allocator, stream) -> {
+                  try (Dataset dataset = Dataset.open(path, allocator)) {
+                    writeAndCommitDecimalFragment(dataset, Fragment.write().data(stream));
+                  }
+                },
+            new int[] {9, 10},
+            appendedRows),
+        Arguments.of(
+            "fragmentUpdateColumns",
+            (Decimal128Sink)
+                (path, allocator, stream) -> {
+                  try (Dataset dataset = Dataset.open(path, allocator)) {
+                    commitFragmentUpdate(
+                        dataset, dataset.getFragments().get(0).updateColumns(stream, "id", "id"));
+                  }
+                },
+            new int[] {2, 4},
+            sortedRows(
+                "1=1.00", "2=20.25", "3=3.00", "4=40.25", "5=5.00", "6=6.00", "7=7.00", "8=8.00")));
+  }
+
+  /**
+   * Java cannot build a Decimal32/64 vector, so it sends Decimal128 and lance-jni narrows it to the
+   * column type by name. The source precision may be wider than the column's.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("decimal128WritePaths")
+  void testDecimal128IsNarrowedIntoDecimal32Column(
+      String name, Decimal128Sink write, int[] ids, List<String> expected, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("decimal32").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      createDecimal32Dataset(path, allocator);
+      try (ArrowArrayStream stream = decimal128Stream(allocator, 18, ids, valuesFor(ids))) {
+        write.write(path, allocator, stream);
+      }
+      assertEquals(expected, readDecimalRows(path, allocator));
+    }
+  }
+
+  /** A value that does not fit the column's precision fails the write instead of becoming null. */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("decimal128WritePaths")
+  void testDecimal128OverflowFailsTheWrite(
+      String name, Decimal128Sink write, int[] ids, List<String> ignored, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("decimal32").toString();
+    String[] values = valuesFor(ids);
+    // Ten million at scale 2 needs 10 digits, one more than Decimal32(9, 2) holds.
+    values[0] = "10000000.00";
+    try (BufferAllocator allocator = new RootAllocator()) {
+      createDecimal32Dataset(path, allocator);
+      try (ArrowArrayStream stream = decimal128Stream(allocator, 18, ids, values)) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class, () -> write.write(path, allocator, stream));
+        assertTrue(
+            error.getMessage().contains("Column 'd' cannot be narrowed"), error.getMessage());
+        assertTrue(error.getMessage().contains("Decimal32(9, 2)"), error.getMessage());
+      }
+      assertEquals(decimal32DatasetRows(), readDecimalRows(path, allocator));
+    }
+  }
+
+  @Test
+  void testDecimal128FragmentStreamReportsOverflowAfterFirstBatch(@TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("decimal32").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      createDecimal32Dataset(path, allocator);
+      try (Dataset dataset = Dataset.open(path, allocator);
+          ArrowArrayStream stream =
+              decimal128Stream(allocator, 18, 1, new int[] {9, 10}, "90.25", "10000000.00")) {
+        WriteFragmentBuilder writer =
+            Fragment.write()
+                .datasetUri(path)
+                .allocator(allocator)
+                .data(stream)
+                .schema(dataset.getLanceSchema())
+                .writeParams(appendNext());
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, writer::execute);
+        assertTrue(error.getMessage().contains("Decimal32(9, 2)"), error.getMessage());
+      }
+      assertEquals(decimal32DatasetRows(), readDecimalRows(path, allocator));
+    }
+  }
+
+  @Test
+  void testDecimal64FragmentUsesExplicitSchemaWithoutManifest(@TempDir Path tempDir)
+      throws Exception {
+    Schema schema =
+        new Schema(
+            List.of(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("unused", new ArrowType.Int(32, true)),
+                Field.nullable("d", new ArrowType.Decimal(18, 2, 64))));
+    Path output = tempDir.resolve("worker");
+    String value = "9876543210.32";
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(tempDir.resolve("dataset").toString())
+                .schema(schema)
+                .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
+                .execute();
+        ArrowArrayStream stream = decimal128Stream(allocator, 38, new int[] {1}, value)) {
+      dataset.dropColumns(List.of("unused"));
+      List<FragmentMetadata> fragments =
+          Fragment.write()
+              .datasetUri(output.toString())
+              .allocator(allocator)
+              .data(stream)
+              .schema(dataset.getLanceSchema())
+              .writeParams(appendNext())
+              .execute();
+
+      assertEquals(1, fragments.size());
+      DataFile file = fragments.get(0).getFiles().get(0);
+      assertArrayEquals(new int[] {0, 2}, file.getFields());
+      try (LanceFileReader reader =
+              LanceFileReader.open(
+                  output.resolve("data").resolve(file.getPath()).toString(), allocator);
+          ArrowReader batches = reader.readAll(List.of("d"), null, 1)) {
+        assertEquals(new ArrowType.Decimal(18, 2, 128), reader.schema().findField("d").getType());
+        assertTrue(batches.loadNextBatch());
+        DecimalVector decimals = (DecimalVector) batches.getVectorSchemaRoot().getVector("d");
+        assertEquals(new BigDecimal(value), decimals.getObject(0));
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"Decimal128(18, 2)", "Decimal32(8, 2)"})
+  void testDecimal128FragmentUpdateMatchesAliasedJoinKey(String keyType, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("decimal32").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      createDecimal32Dataset(path, allocator);
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        dataset.addColumns(
+            new SqlExpressions.Builder()
+                .withExpression("join_key", "arrow_cast(id, '" + keyType + "')")
+                .build(),
+            Optional.empty());
+      }
+      try (Dataset dataset = Dataset.open(path, allocator);
+          ArrowArrayStream stream = decimal128Stream(allocator, 18, new int[] {20}, "2.00")) {
+        commitFragmentUpdate(
+            dataset, dataset.getFragments().get(0).updateColumns(stream, "join_key", "d"));
+      }
+      assertEquals(
+          sortedRows(
+              "1=1.00", "20=2.00", "3=3.00", "4=4.00", "5=5.00", "6=6.00", "7=7.00", "8=8.00"),
+          readDecimalRows(path, allocator));
+    }
+  }
+
+  /**
+   * With no existing dataset there is no column type to narrow to, so Decimal32 is still refused.
+   */
+  @Test
+  void testDecimal32AppendToMissingDatasetIsRejected(@TempDir Path tempDir) {
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("d", new ArrowType.Decimal(9, 2, 32))));
+    try (BufferAllocator allocator = new RootAllocator();
+        VectorSchemaRoot data = VectorSchemaRoot.create(schema, allocator);
+        ArrowArrayStream stream = exportStream(data, allocator)) {
+      assertThrows(
+          UnsupportedOperationException.class,
+          () ->
+              Dataset.create(
+                  allocator, stream, tempDir.resolve("missing").toString(), appendNext()));
     }
   }
 }

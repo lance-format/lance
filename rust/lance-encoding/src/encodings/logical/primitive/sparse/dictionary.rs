@@ -190,7 +190,7 @@ impl IndexedScheduler {
             &item_layout.full_zip(vec![metadata::RepDefLayer::RepdefAllValidItem as i32], None)?,
             decompressors,
         )?;
-        items.enable_cache = true;
+        items.cache_policy = super::super::fullzip_decode::ZippedCachePolicy::RepIndexOnly;
         Ok(Self {
             indices: Arc::from(create_fixed_width_block_decompressor(index_encoding, 32)?),
             index_range: checked_buffer_range(buffers[0].0, buffers[0].1, "dictionary indices")?,
@@ -394,7 +394,7 @@ impl StructuralPageScheduler for IndexedScheduler {
                 Ok(Box::new(IndexedDecoder {
                     indices,
                     offset: 0,
-                    items: Arc::new(items),
+                    items: items.into_shared_dictionary(),
                     max_value_length: OnceLock::new(),
                 }) as Box<dyn StructuralPageDecoder>)
             }

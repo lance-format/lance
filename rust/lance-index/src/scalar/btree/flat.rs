@@ -60,6 +60,55 @@ pub(super) fn compile_page_predicate(
             schema,
         )?));
     }
+    if let SargableQuery::LikePrefix(prefix) = query
+        && let Ok(field) = schema.as_arrow().field_with_name(BTREE_VALUES_COLUMN)
+    {
+        // `SargableQuery::LikePrefix::to_expr` emits `LargeUtf8` patterns only for
+        // `LargeUtf8` prefixes and normalizes `Utf8`/`Utf8View` to `Utf8`. DataFusion's
+        // `LikeExpr` rejects `Utf8View LIKE Utf8` as well as `Dictionary(_, LargeUtf8|Utf8View)`.
+        // Coerce the prefix and cast the column so `expr_type == pattern_type`.
+        let (target_type, cast_col_to) = match field.data_type() {
+            DataType::Utf8 => (Some(DataType::Utf8), None),
+            DataType::LargeUtf8 => (Some(DataType::LargeUtf8), None),
+            DataType::Utf8View => (Some(DataType::Utf8), Some(DataType::Utf8)),
+            DataType::Dictionary(_, val_ty) => match val_ty.as_ref() {
+                DataType::LargeUtf8 => (Some(DataType::LargeUtf8), Some(DataType::LargeUtf8)),
+                DataType::Utf8 | DataType::Utf8View => (Some(DataType::Utf8), Some(DataType::Utf8)),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        let coerced = match (prefix, target_type) {
+            (
+                ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s),
+                Some(DataType::Utf8),
+            ) => Some(ScalarValue::Utf8(s.clone())),
+            (
+                ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s),
+                Some(DataType::LargeUtf8),
+            ) => Some(ScalarValue::LargeUtf8(s.clone())),
+            _ => None,
+        };
+        if let Some(coerced_prefix) = coerced {
+            let mut expr =
+                SargableQuery::LikePrefix(coerced_prefix).to_expr(BTREE_VALUES_COLUMN.to_string());
+            if let Some(cast_ty) = cast_col_to
+                && let datafusion_expr::Expr::Like(like) = &mut expr
+            {
+                let inner = std::mem::replace(
+                    like.expr.as_mut(),
+                    datafusion_expr::Expr::Literal(ScalarValue::Null, None),
+                );
+                *like.expr = datafusion_expr::cast(inner, cast_ty);
+            }
+            return Ok(create_physical_expr(
+                &expr,
+                schema,
+                &ExecutionProps::default(),
+                &PhysicalPlanningContext::default(),
+            )?);
+        }
+    }
     Ok(create_physical_expr(
         &query.to_expr(BTREE_VALUES_COLUMN.to_string()),
         schema,
@@ -111,13 +160,15 @@ impl<'a> PreparedPageQuery<'a> {
     }
 }
 
-/// Ordering classification of a page's already-sorted `ids` column.
+/// Ordering classification of a page's `ids` column.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum IdsOrder {
     /// `ids[i] == start + i` within a single fragment (no 32-bit offset wrap).
     Contiguous { start: u64 },
     /// Sorted ascending, not a single contiguous run.
     Sorted,
+    /// Unsorted because the page was kept zero-copy in on-disk value-sorted order.
+    Unsorted,
 }
 
 fn classify_sorted_ids(ids: &[u64]) -> Option<IdsOrder> {
@@ -189,7 +240,16 @@ impl PageMatches {
 
     /// Build a match containing every row id from an `ids`-only projected page.
     pub fn from_all_ids(ids: UInt64Array) -> Self {
-        let selected = match classify_sorted_ids(ids.values()) {
+        Self::new(Self::row_ids_from_all(ids), RowIds::empty())
+    }
+
+    /// Build a match marking every row id from an `ids`-only projected page as UNKNOWN (NULL).
+    pub(super) fn from_all_ids_as_nulls(ids: UInt64Array) -> Self {
+        Self::new(RowIds::empty(), Self::row_ids_from_all(ids))
+    }
+
+    fn row_ids_from_all(ids: UInt64Array) -> RowIds {
+        match classify_sorted_ids(ids.values()) {
             Some(IdsOrder::Contiguous { start }) if u32::try_from(ids.len()).is_ok() => {
                 RowIds::Contiguous {
                     start,
@@ -202,8 +262,7 @@ impl PageMatches {
                 vals.sort_unstable();
                 RowIds::Sorted(UInt64Array::from(vals))
             }
-        };
-        Self::new(selected, RowIds::empty())
+        }
     }
 
     /// Assemble many pages' matches into a single [`NullableRowAddrSet`].
@@ -348,15 +407,17 @@ fn logical_array_bytes(array: &dyn Array) -> usize {
 /// The batch always has two columns. The first column "values" contains
 /// the values. The second column "row_ids" contains the row ids.
 ///
-/// Rows are always stored sorted by row id so filtered id slices stay sorted
-/// for bitmap assembly. When the input page's row ids are already sorted
-/// (common for append-only/monotonic columns), `try_new` keeps the batch
-/// zero-copy and enables O(log N) binary search over `values`.
+/// When the incoming batch is already value-sorted (the on-disk order for BTree
+/// pages) on a fast-path non-float type, `try_new` keeps the batch zero-copy in
+/// value order so lookups use O(log N) binary search without sorting/copying the
+/// page. Only the matched `ids` slices are sorted when `ids` are unsorted.
+/// Fallback types or unsorted pages are sorted by row id for cheap bitmap assembly.
 #[derive(Debug)]
 pub struct FlatIndex {
-    /// Always sorted by row id.
+    /// Kept zero-copy in value order when value-sorted, otherwise sorted by row id.
     data: Arc<RecordBatch>,
-    /// Ordering of `ids` (`Contiguous` enables O(1) `RoaringBitmap::insert_range`).
+    /// Ordering of `ids` (`Contiguous` enables O(1) `RoaringBitmap::insert_range`;
+    /// `Unsorted` sorts only matched slices on output).
     ids_order: IdsOrder,
     /// True when `values` is also sorted ascending (nulls first) for a fast-path type.
     is_value_sorted: bool,
@@ -398,16 +459,16 @@ impl FlatIndex {
     }
 
     pub(super) fn from_remapped_batch(data: RecordBatch) -> Result<Self> {
-        Self::try_new_with_sorted_search(data, false)
+        Self::try_new_with_sorted_search(data, true)
     }
 
     fn try_new_with_sorted_search(data: RecordBatch, allow_sorted_search: bool) -> Result<Self> {
         let ids = data.column(IDS_COL_IDX).as_primitive::<UInt64Type>();
+        let values = data.column(VALUES_COL_IDX);
+        let null_count = values.logical_null_count();
         if let Some(ids_order) = classify_sorted_ids(ids.values()) {
             // Row ids are already sorted: skip sorting/copying the batch and check
             // whether `values` is also value-sorted for O(log N) binary search.
-            let values = data.column(VALUES_COL_IDX);
-            let null_count = values.null_count();
             let is_value_sorted = allow_sorted_search
                 && sorted_col::try_is_sorted_asc_nulls_first(values.as_ref(), null_count)
                     .unwrap_or(false);
@@ -422,8 +483,27 @@ impl FlatIndex {
             });
         }
 
-        // Row ids are unsorted: sort by row id so every filtered view of `ids`
-        // remains sorted for cheap `RowAddrTreeMap::from_sorted_runs` assembly.
+        // Row ids are unsorted (common for non-monotonic / multi-fragment keys).
+        // If `values` is verified value-sorted ascending (nulls first) on a fast-path
+        // non-float type, keep the batch zero-copy in value order for O(log N) binary
+        // search and sort only the matched `ids` on output (no retained heap growth).
+        if allow_sorted_search
+            && sorted_col::try_is_sorted_asc_nulls_first(values.as_ref(), null_count)
+                .unwrap_or(false)
+        {
+            return Ok(Self {
+                data: Arc::new(data),
+                ids_order: IdsOrder::Unsorted,
+                is_value_sorted: true,
+                null_prefix_len: null_count,
+                lookup_order: Mutex::new(LookupOrder::Unsorted),
+                lookup_u64: OnceLock::new(),
+                df_schema: OnceLock::new(),
+            });
+        }
+
+        // Fallback for non-fast-path types (floats, decimals, dicts, booleans) or
+        // unsorted pages: sort by row id so filtered views remain sorted.
         let row_order = sort_to_indices(data.column(IDS_COL_IDX), None, None)?;
         let data = data.take(&row_order)?;
         Ok(Self {
@@ -502,7 +582,12 @@ impl FlatIndex {
             for (position, &source) in row_order.values().iter().enumerate() {
                 positions[source as usize] = position as u32;
             }
-            positions.retain(|&position| values.is_valid(position as usize));
+            let logical_nulls = values.logical_nulls();
+            positions.retain(|&position| {
+                logical_nulls
+                    .as_ref()
+                    .is_none_or(|nulls| nulls.is_valid(position as usize))
+            });
             let compare = make_comparator(values, values, SortOptions::default())?;
             // Current writers persist value order. Remapped or older pages
             // may not, so validate it before using the inverse permutation.
@@ -515,7 +600,8 @@ impl FlatIndex {
             UInt32Array::from(positions)
         } else {
             let order = sort_to_indices(values, None, None)?;
-            order.slice(values.null_count(), values.len() - values.null_count())
+            let null_count = values.logical_null_count();
+            order.slice(null_count, values.len() - null_count)
         };
         *order = LookupOrder::Values(value_order.clone());
         Ok(value_order)
@@ -536,7 +622,7 @@ impl FlatIndex {
     }
 
     fn has_nulls(&self) -> bool {
-        self.values().null_count() > 0
+        self.values().logical_null_count() > 0
     }
 
     /// Slice `[lo..hi)` from the page's sorted `ids` column.
@@ -562,11 +648,42 @@ impl FlatIndex {
                 };
                 RowIds::Sorted(arr)
             }
+            IdsOrder::Unsorted => {
+                let ids = self.ids().values();
+                if len == 1 {
+                    RowIds::Sorted(UInt64Array::from_value(ids[lo], 1))
+                } else {
+                    let mut out = ids[lo..hi].to_vec();
+                    out.sort_unstable();
+                    RowIds::Sorted(UInt64Array::from(out))
+                }
+            }
         }
     }
 
     fn all_ids_match(&self) -> RowIds {
         self.ids_slice(0, self.data.num_rows())
+    }
+
+    fn union_row_ids(a: RowIds, b: RowIds) -> RowIds {
+        if a.is_empty() {
+            return b;
+        }
+        if b.is_empty() {
+            return a;
+        }
+        let mut out = Vec::new();
+        for item in [a, b] {
+            match item {
+                RowIds::Contiguous { start, len } => {
+                    out.extend((0..len as u64).map(|off| start + off));
+                }
+                RowIds::Sorted(arr) => out.extend_from_slice(arr.values()),
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        RowIds::Sorted(UInt64Array::from(out))
     }
 
     fn collect_ranges(&self, ranges: &[(usize, usize)]) -> RowIds {
@@ -580,6 +697,9 @@ impl FlatIndex {
                 for &(lo, hi) in ranges {
                     out.extend_from_slice(&ids[lo..hi]);
                 }
+                if self.ids_order == IdsOrder::Unsorted && out.len() > 1 {
+                    out.sort_unstable();
+                }
                 RowIds::Sorted(UInt64Array::from(out))
             }
         }
@@ -588,13 +708,16 @@ impl FlatIndex {
     /// The id column restricted to the rows where `mask` is true.
     fn filter_ids(&self, mask: &BooleanArray) -> Result<RowIds> {
         let filtered = arrow_select::filter::filter(self.ids(), mask)?;
-        Ok(RowIds::Sorted(
-            filtered
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("Result of arrow_select::filter::filter did not match input type")
-                .clone(),
-        ))
+        let arr = filtered
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("Result of arrow_select::filter::filter did not match input type");
+        if self.ids_order == IdsOrder::Unsorted && arr.len() > 1 {
+            let mut out = arr.values().to_vec();
+            out.sort_unstable();
+            return Ok(RowIds::Sorted(UInt64Array::from(out)));
+        }
+        Ok(RowIds::Sorted(arr.clone()))
     }
 
     /// Row ids whose value is NULL.
@@ -651,6 +774,11 @@ impl FlatIndex {
     /// Every row as TRUE, NULL rows included, without reporting any NULLs.
     pub fn all_ignore_nulls_matches(&self) -> PageMatches {
         PageMatches::new(self.all_ids_match(), RowIds::empty())
+    }
+
+    /// Every row as UNKNOWN (NULL), with zero TRUE rows.
+    pub(super) fn all_as_nulls_matches(&self) -> PageMatches {
+        PageMatches::new(RowIds::empty(), self.all_ids_match())
     }
 
     /// Every non-null row as TRUE without preserving NULL rows.
@@ -768,8 +896,52 @@ impl FlatIndex {
                 {
                     return Ok(everything_is_null(self));
                 }
+                (
+                    Bound::Included(lower) | Bound::Excluded(lower),
+                    Bound::Included(upper) | Bound::Excluded(upper),
+                ) if lower.is_null() && upper.is_null() => {
+                    return Ok(everything_is_null(self));
+                }
+                // Half-NULL range (e.g. `col >= 10 AND col <= NULL`):
+                // rows failing the non-null bound are FALSE (FALSE AND UNKNOWN = FALSE),
+                // while rows satisfying it or with NULL key are UNKNOWN.
+                (
+                    Bound::Included(_) | Bound::Excluded(_),
+                    Bound::Included(upper) | Bound::Excluded(upper),
+                ) if upper.is_null() => {
+                    if !track_nulls {
+                        return Ok(PageMatches::empty());
+                    }
+                    let half = SargableQuery::Range(lower_bound.clone(), Bound::Unbounded);
+                    let half_prepared =
+                        PreparedPageQuery::new(&half, self.values().data_type(), false);
+                    let m = self.search_prepared_matches(&half_prepared, true, metrics)?;
+                    return Ok(PageMatches::new(
+                        RowIds::empty(),
+                        Self::union_row_ids(m.selected, m.nulls),
+                    ));
+                }
+                (
+                    Bound::Included(lower) | Bound::Excluded(lower),
+                    Bound::Included(_) | Bound::Excluded(_),
+                ) if lower.is_null() => {
+                    if !track_nulls {
+                        return Ok(PageMatches::empty());
+                    }
+                    let half = SargableQuery::Range(Bound::Unbounded, upper_bound.clone());
+                    let half_prepared =
+                        PreparedPageQuery::new(&half, self.values().data_type(), false);
+                    let m = self.search_prepared_matches(&half_prepared, true, metrics)?;
+                    return Ok(PageMatches::new(
+                        RowIds::empty(),
+                        Self::union_row_ids(m.selected, m.nulls),
+                    ));
+                }
                 _ => {}
             },
+            SargableQuery::LikePrefix(prefix) if prefix.is_null() => {
+                return Ok(everything_is_null(self));
+            }
             _ => {}
         }
 
@@ -906,10 +1078,11 @@ impl CacheCodecImpl for FlatIndex {
     where
         Self: Sized,
     {
-        // The IPC stores address order and carries no evidence that the page
-        // already had that order on disk.
+        // `try_new_with_sorted_search(_, true)` verifies the actual `values`
+        // array in O(n) before enabling binary search, so both legacy
+        // address-sorted v2 IPC entries and value-sorted entries decode safely.
         let batch = r.read_ipc()?;
-        Self::try_new_with_sorted_search(batch, false)
+        Self::try_new_with_sorted_search(batch, true)
     }
 }
 
@@ -1207,32 +1380,58 @@ mod tests {
     #[rstest]
     #[case::sorted([0, 1, 1_u64 << 32, (1_u64 << 32) + 1], true)]
     #[case::shuffled([1_u64 << 32, 0, (1_u64 << 32) + 1, 1], false)]
-    fn test_sorted_search_uses_original_id_order(#[case] ids: [u64; 4], #[case] sorted: bool) {
+    fn test_sorted_search_preserves_value_order_and_cache_weight(
+        #[case] ids: [u64; 4],
+        #[case] ids_sorted: bool,
+    ) {
         let batch = record_batch!(
             (BTREE_VALUES_COLUMN, Int32, [10, 10, 20, 20]),
             (BTREE_IDS_COLUMN, UInt64, ids.to_vec())
         )
         .unwrap();
         let page = FlatIndex::try_new(batch.clone()).unwrap();
-        assert_eq!(page.is_value_sorted, sorted);
-        assert_eq!(
-            page.ids().values().as_ref(),
-            &[0, 1, 1_u64 << 32, (1_u64 << 32) + 1]
-        );
-        if sorted {
-            assert!(Arc::ptr_eq(page.values(), &batch[BTREE_VALUES_COLUMN]));
+        // Value-sorted fast-path pages stay zero-copy in value order even when IDs are shuffled.
+        assert!(page.is_value_sorted);
+        assert!(Arc::ptr_eq(page.values(), &batch[BTREE_VALUES_COLUMN]));
+        if ids_sorted {
+            assert_eq!(page.ids_order, IdsOrder::Sorted);
+        } else {
+            assert_eq!(page.ids_order, IdsOrder::Unsorted);
         }
 
-        let query = SargableQuery::Equals(ScalarValue::Int32(Some(10)));
-        let expected = NullableRowAddrSet::new(
+        let initial_weight = page.deep_size_of();
+        let eq_query = SargableQuery::Equals(ScalarValue::Int32(Some(10)));
+        let expected_eq = NullableRowAddrSet::new(
             RowAddrTreeMap::from_iter(ids[..2].iter().copied()),
             RowAddrTreeMap::new(),
         );
         assert_eq!(
-            page.search(&query, true, &NoOpMetricsCollector).unwrap(),
-            expected
+            page.search(&eq_query, true, &NoOpMetricsCollector).unwrap(),
+            expected_eq
+        );
+        // Point-then-whole-page-range on the same resident page must not grow DeepSizeOf.
+        let expected_all = NullableRowAddrSet::new(
+            RowAddrTreeMap::from_iter(ids.iter().copied()),
+            RowAddrTreeMap::new(),
+        );
+        assert_eq!(
+            page.all_matches().unwrap().into_row_addr_set().unwrap(),
+            expected_all
+        );
+        assert_eq!(
+            page.all_as_nulls_matches().into_row_addr_set().unwrap(),
+            NullableRowAddrSet::new(
+                RowAddrTreeMap::new(),
+                RowAddrTreeMap::from_iter(ids.iter().copied()),
+            )
+        );
+        assert_eq!(
+            page.deep_size_of(),
+            initial_weight,
+            "point-then-range must not retain post-admission heap on FlatIndex"
         );
 
+        // CacheCodec v2 IPC round-trip restores value-sorted binary search cleanly.
         let mut bytes = Vec::new();
         page.serialize(&mut CacheEntryWriter::new(&mut bytes))
             .unwrap();
@@ -1243,10 +1442,49 @@ mod tests {
             FlatIndex::CURRENT_VERSION,
         ))
         .unwrap();
-        assert!(!cached.is_value_sorted);
+        assert!(cached.is_value_sorted);
         assert_eq!(
-            cached.search(&query, true, &NoOpMetricsCollector).unwrap(),
-            expected
+            cached
+                .search(&eq_query, true, &NoOpMetricsCollector)
+                .unwrap(),
+            expected_eq
+        );
+
+        // Legacy address-sorted v2 IPC (unsorted values) safely decodes with is_value_sorted=false.
+        let legacy_batch = record_batch!(
+            (BTREE_VALUES_COLUMN, Int32, [20, 10, 20, 10]),
+            (BTREE_IDS_COLUMN, UInt64, [0u64, 1, 2, 3])
+        )
+        .unwrap();
+        let legacy_page = FlatIndex::try_new(legacy_batch).unwrap();
+        assert!(!legacy_page.is_value_sorted);
+        let mut legacy_bytes = Vec::new();
+        legacy_page
+            .serialize(&mut CacheEntryWriter::new(&mut legacy_bytes))
+            .unwrap();
+        let legacy_bytes = bytes::Bytes::from(legacy_bytes);
+        let legacy_cached = FlatIndex::deserialize(&mut CacheEntryReader::new(
+            &legacy_bytes,
+            0,
+            FlatIndex::CURRENT_VERSION,
+        ))
+        .unwrap();
+        assert!(!legacy_cached.is_value_sorted);
+        assert_eq!(
+            legacy_cached
+                .search(&eq_query, true, &NoOpMetricsCollector)
+                .unwrap(),
+            NullableRowAddrSet::new(RowAddrTreeMap::from_iter([1u64, 3]), RowAddrTreeMap::new())
+        );
+
+        // Remapped batch preserving value order also enables sorted search.
+        let remapped = FlatIndex::from_remapped_batch(batch).unwrap();
+        assert!(remapped.is_value_sorted);
+        assert_eq!(
+            remapped
+                .search(&eq_query, true, &NoOpMetricsCollector)
+                .unwrap(),
+            expected_eq
         );
     }
 

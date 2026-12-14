@@ -11,6 +11,7 @@ use lance_datafusion::utils::{
 };
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
+use lance_io::read_budget::{BudgetReader, QueryId};
 use lance_io::scheduler::{IoStats, ScanScheduler, ScanStats};
 use lance_table::format::IndexMetadata;
 use pin_project::pin_project;
@@ -23,7 +24,6 @@ use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -45,15 +45,18 @@ use lance_arrow::DataTypeExt as _;
 use lance_core::error::{CloneableResult, Error};
 use lance_core::utils::futures::{Capacity, SharedStreamExt};
 use lance_core::{ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_index::prefilter::FilterLoader;
-use lance_select::{RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
+use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
 use tracing::Instrument;
 
+use super::prefilter_union::PrefilterUnionExec;
 use super::row_addr_mask::MaskAndLoader;
 use super::scalar_index::{ScalarIndexExec, prefilter_upper_to_row_ids};
 use crate::Dataset;
 use crate::dataset::rowids::row_ids_to_row_addrs;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::session::Session;
 
 /// Open fragments on cancellation-safe tasks while preserving the stream's
 /// ordering and readahead bound.
@@ -327,16 +330,13 @@ impl Drop for SharedPreFilterWaiter {
 // Whether `node` is a `PrefilterUnionExec`, seeing through a single
 // `CoalescePartitionsExec` wrapper (the generic single-partition normalization
 // a caller may apply before handing the node off as a prefilter source).
-// `PrefilterUnionExec`'s own output stays row-id domain regardless of this
-// wrapping; this is the one place that distinction is still recovered by node
-// identity rather than an explicit tag (see `SelectionVectorToPrefilter`).
-pub(crate) fn is_prefilter_union(node: &Arc<dyn ExecutionPlan>) -> bool {
+// Untagged batches from a prefilter union already contain row IDs.
+fn is_prefilter_union(node: &Arc<dyn ExecutionPlan>) -> bool {
     let node = match node.downcast_ref::<CoalescePartitionsExec>() {
         Some(coalesce) => coalesce.input(),
         None => node,
     };
-    node.downcast_ref::<super::prefilter_union::PrefilterUnionExec>()
-        .is_some()
+    node.downcast_ref::<PrefilterUnionExec>().is_some()
 }
 
 fn shared_prefilter_future(
@@ -364,7 +364,7 @@ fn shared_prefilter_future(
             } else {
                 let generation = materialization
                     .next_generation
-                    .fetch_update(
+                    .try_update(
                         std::sync::atomic::Ordering::Relaxed,
                         std::sync::atomic::Ordering::Relaxed,
                         |generation| generation.checked_add(1),
@@ -556,7 +556,7 @@ pub(crate) async fn translate_treemap_to_row_addr_domain(
 /// [`SelectionVectorToPrefilter`], id -> address here) for a scalar-index
 /// prefilter source. Teaching that conversion to stop at the domain its
 /// consumer wants is a follow-up, not a correctness concern.
-async fn row_id_mask_to_row_addr_domain(
+pub(crate) async fn row_id_mask_to_row_addr_domain(
     dataset: &Dataset,
     mask: Arc<RowAddrMask>,
 ) -> Result<Arc<RowAddrMask>> {
@@ -660,34 +660,9 @@ pub(crate) async fn build_prefilter_in_domain(
 }
 
 /// Build a prefilter restricted to `fragments` rather than to the union of
-/// `index_meta`'s fragment bitmaps. See
-/// [`DatasetPreFilter::new_restricted_to_fragments`].
-pub(crate) fn build_prefilter_restricted_to_fragments(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    fragments: RoaringBitmap,
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
-) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
-        context,
-        partition,
-        prefilter_source,
-        masks.external_mask,
-        metrics,
-        ds.clone(),
-    )?;
-    let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter);
-    if let Some(overlay_block) = masks.overlay_block {
-        prefilter = prefilter.with_overlay_block(overlay_block);
-    }
-    Ok(Arc::new(prefilter))
-}
-
-/// Like [`build_prefilter_restricted_to_fragments`], with the same
-/// `address_domain` meaning as [`build_prefilter_in_domain`].
+/// `index_meta`'s fragment bitmaps, with the same `address_domain` meaning as
+/// [`build_prefilter_in_domain`]. See
+/// [`DatasetPreFilter::new_restricted_to_fragments_in_domain`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_prefilter_restricted_to_fragments_in_domain(
     context: Arc<datafusion::execution::TaskContext>,
@@ -812,29 +787,21 @@ impl FilterLoader for FilteredRowIdsToPrefilter {
 pub(crate) struct SelectionVectorToPrefilter {
     stream: SendableRecordBatchStream,
     dataset: Arc<Dataset>,
-    // The wire format carries no domain bit, so the producer's identity decides
-    // how to interpret it: `ScalarIndexExec` always emits row-address domain
-    // (needs converting, see below), but `PrefilterUnionExec` already finalizes
-    // its own combined result to row-id domain before serializing (to match its
-    // `missing` branch) — converting its output again would corrupt it, treating
-    // genuine row ids as if they were addresses.
-    already_row_id_domain: bool,
+    is_union: bool,
 }
 
 impl SelectionVectorToPrefilter {
-    pub(crate) fn new(stream: SendableRecordBatchStream, dataset: Arc<Dataset>) -> Self {
-        Self {
-            stream,
+    pub(crate) fn try_new(
+        source: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+        dataset: Arc<Dataset>,
+    ) -> Result<Self> {
+        Ok(Self {
+            stream: source.execute(partition, context)?,
             dataset,
-            already_row_id_domain: false,
-        }
-    }
-
-    /// Mark the source as already row-id domain (a `PrefilterUnionExec`), so
-    /// `load` does not re-finalize it.
-    pub(crate) fn with_already_row_id_domain(mut self, already_row_id_domain: bool) -> Self {
-        self.already_row_id_domain = already_row_id_domain;
-        self
+            is_union: is_prefilter_union(source),
+        })
     }
 }
 
@@ -850,6 +817,17 @@ impl FilterLoader for ScalarIndexToPrefilter {
 /// Preserve the physical input boundary: only a direct scalar-index node may
 /// hand off an owned mask. Wrappers can recheck data or restrict coverage and
 /// therefore must execute and decode their original stream.
+/// A reader of `session`'s read memory budget for the query `context` runs,
+/// `None` when the session has no budget.
+pub(crate) fn query_read_budget(
+    session: &Session,
+    context: &Arc<datafusion::execution::TaskContext>,
+) -> Option<BudgetReader> {
+    session
+        .read_budget()
+        .map(|budget| budget.reader(QueryId::of(context)))
+}
+
 pub(crate) fn scalar_index_prefilter_loader(
     source: &Arc<dyn ExecutionPlan>,
     partition: usize,
@@ -858,13 +836,12 @@ pub(crate) fn scalar_index_prefilter_loader(
 ) -> Result<Box<dyn FilterLoader>> {
     if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
         Ok(Box::new(ScalarIndexToPrefilter(
-            scalar.prefilter_mask_future(),
+            scalar.prefilter_mask_future(&context),
         )))
     } else {
-        Ok(Box::new(
-            SelectionVectorToPrefilter::new(source.execute(partition, context)?, dataset)
-                .with_already_row_id_domain(is_prefilter_union(source)),
-        ))
+        Ok(Box::new(SelectionVectorToPrefilter::try_new(
+            source, partition, context, dataset,
+        )?))
     }
 }
 
@@ -878,19 +855,28 @@ impl FilterLoader for SelectionVectorToPrefilter {
         // allowed to consider — the `upper` bound of the index expression
         // result. Rows outside the upper bound are guaranteed not to match,
         // so the vector search can skip them.
-        //
-        // Use deserialize() here (rather than indexing "upper" directly) to
-        // support both the TwoMask and the legacy ThreeVariant wire formats
-        // that ScalarIndexExec may emit.
-        let (result, fragments_covered) = IndexExprResult::deserialize(&batch)?;
-        // Vector/PQ indices are keyed by stable row id (trained with
-        // `.with_row_id()`), so convert here before this mask is matched
-        // against those ids — unless the source already did so (see
-        // `already_row_id_domain`).
-        let upper = if self.already_row_id_domain {
-            result.upper
+        let legacy_domain = if self.is_union {
+            MaskDomain::RowId
         } else {
-            prefilter_upper_to_row_ids(&self.dataset, result.upper, &fragments_covered).await?
+            MaskDomain::RowAddress
+        };
+        let (result, covered) =
+            IndexExprResult::deserialize_with_legacy_domain(&batch, legacy_domain)?;
+        let upper = match result.domain {
+            MaskDomain::RowAddress => {
+                prefilter_upper_to_row_ids(&self.dataset, result.upper, &covered).await?
+            }
+            // Match prefilter_upper_to_row_ids: restrict only allow lists.
+            // Block lists keep all exclusions, even outside the covered fragments.
+            MaskDomain::RowId
+                if !self.is_union
+                    && result.upper.allow_list().is_some()
+                    && covered != *self.dataset.table_state.fragment_bitmap =>
+            {
+                let selection = PrefilterUnionExec::selection(self.dataset, covered).await?;
+                result.upper.intersect_with(&selection)
+            }
+            MaskDomain::RowId => result.upper,
         };
         Ok(Arc::new(upper))
     }
@@ -1320,9 +1306,14 @@ pub struct IndexMetrics {
     /// to `io_metrics` for display via [`IndexMetrics::flush_io`].
     io_stats: IoStats,
     io_metrics: IoMetrics,
+    read_budget: Option<BudgetReader>,
 }
 
 impl IndexMetrics {
+    pub(crate) fn partitions_loaded(&self) -> usize {
+        self.parts_loaded.value()
+    }
+
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             timings: IndexTiming::ALL.map(|stage| metrics.new_time(stage.name(), partition)),
@@ -1337,7 +1328,19 @@ impl IndexMetrics {
             index_cache_misses: metrics.new_count(INDEX_CACHE_MISSES_METRIC, partition),
             io_stats: IoStats::new(),
             io_metrics: IoMetrics::new(metrics, partition),
+            read_budget: None,
         }
+    }
+
+    /// Loads index data under `session`'s read memory budget, if it has one,
+    /// as part of the query `context` runs.
+    pub fn with_read_budget(
+        mut self,
+        session: &Session,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> Self {
+        self.read_budget = query_read_budget(session, context);
+        self
     }
 
     /// Publish the I/O accumulated in the per-query sink to the displayed
@@ -1396,6 +1399,11 @@ impl MetricsCollector for IndexMetrics {
     }
     fn io_stats(&self) -> Option<IoStats> {
         Some(self.io_stats.clone())
+    }
+    fn read_budget(&self) -> Option<BudgetReader> {
+        // A fresh reader holds nothing, so a load never waits behind memory
+        // its own query's other loads hold.
+        self.read_budget.as_ref().map(BudgetReader::sibling)
     }
 }
 
@@ -1853,11 +1861,8 @@ mod tests {
         )
     }
 
-    // A `PrefilterUnionExec`'s row-id-domain output is recovered by node
-    // identity (no domain bit survives the wire format — see
-    // `SelectionVectorToPrefilter`), so a caller that wraps it in a generic
-    // single-partition `CoalescePartitionsExec` before handing it off as a
-    // prefilter source must not defeat that recognition.
+    // A wrapped union has already applied its scope and produces row IDs
+    // even when reading an untagged batch.
     #[tokio::test]
     async fn test_is_prefilter_union_sees_through_coalesce_wrapper() {
         use super::super::prefilter_union::PrefilterUnionExec;
@@ -3361,9 +3366,13 @@ mod row_addr_domain_tests {
     use super::*;
     use crate::dataset::{UpdateBuilder, WriteParams};
     use arrow_array::{RecordBatchIterator, record_batch};
+    use datafusion::execution::TaskContext;
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_datafusion::exec::OneShotExec;
     use lance_select::RowSetOps;
+    use lance_select::result::IndexExprResultWireFormat;
+    use rstest::rstest;
 
     /// Four rows over two fragments under stable row ids, so a row id and its
     /// row address are two different numbers for every row past the first
@@ -3394,6 +3403,49 @@ mod row_addr_domain_tests {
 
     fn addr(fragment: u32, offset: u32) -> u64 {
         u64::from(RowAddress::new_from_parts(fragment, offset))
+    }
+
+    #[rstest]
+    #[case::two_mask(IndexExprResultWireFormat::TwoMask)]
+    #[case::three_variant(IndexExprResultWireFormat::ThreeVariant)]
+    #[tokio::test]
+    async fn partial_prefilter_coverage_preserves_candidates(
+        #[case] format: IndexExprResultWireFormat,
+        #[values(MaskDomain::RowAddress, MaskDomain::RowId)] domain: MaskDomain,
+    ) {
+        let dataset = Arc::new(two_fragment_dataset("memory://").await);
+        let load = |mask| {
+            let batch = IndexExprResult::exact(mask)
+                .with_domain(domain)
+                .serialize(&RoaringBitmap::from_iter([1]), format)
+                .unwrap();
+            let source: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
+            scalar_index_prefilter_loader(
+                &source,
+                0,
+                Arc::new(TaskContext::default()),
+                dataset.clone(),
+            )
+            .unwrap()
+            .load()
+        };
+
+        // Only fragment 1 is covered. ID 0 is outside it and ID 3 is inside.
+        let row = match domain {
+            MaskDomain::RowAddress => addr(1, 1),
+            MaskDomain::RowId => 3,
+        };
+        let entries = treemap([0, row]);
+        let allowed = load(RowAddrMask::from_allowed(entries.clone()))
+            .await
+            .unwrap();
+        assert_eq!(*allowed, RowAddrMask::from_allowed(treemap([3])));
+
+        let all = load(RowAddrMask::all_rows()).await.unwrap();
+        assert_eq!(*all, RowAddrMask::all_rows());
+
+        let blocked = load(RowAddrMask::from_block(entries)).await.unwrap();
+        assert_eq!(*blocked, RowAddrMask::from_block(treemap([0, 3])));
     }
 
     /// Row ids 0..4 lie in fragments 0 and 1, so the second fragment's ids and

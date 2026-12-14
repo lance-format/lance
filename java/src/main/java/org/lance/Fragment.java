@@ -400,9 +400,10 @@ public class Fragment {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(root);
     Preconditions.checkNotNull(params);
-    long sessionHandle = getSessionHandle(session);
-    try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
+    try (Session pinnedSession = pinSession(session);
+        ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
         ArrowArray arrowArray = ArrowArray.allocateNew(allocator)) {
+      long sessionHandle = getSessionHandle(pinnedSession);
       Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
       if (schema != null) {
         try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
@@ -477,53 +478,55 @@ public class Fragment {
     Preconditions.checkNotNull(datasetUri);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(params);
-    long sessionHandle = getSessionHandle(session);
-    if (schema != null) {
-      Preconditions.checkNotNull(allocator, "allocator is required with schema");
-      try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
-        return createWithFfiStream(
-            datasetUri,
-            stream.memoryAddress(),
-            params.getMaxRowsPerFile(),
-            params.getMaxRowsPerGroup(),
-            params.getMaxBytesPerFile(),
-            params.getMode(),
-            params.getEnableStableRowIds(),
-            params.getDataStorageVersion(),
-            params.getStorageOptions(),
-            params.getBaseStoreParams(),
-            params.getInitialBases(),
-            params.getTargetBases(),
-            namespaceClient,
-            tableId,
-            params.getAllowExternalBlobOutsideBases(),
-            params.getBlobPackFileSizeThreshold(),
-            params.getFileWriteOptions(),
-            lanceSchema.memoryAddress(),
-            sessionHandle);
+    try (Session pinnedSession = pinSession(session)) {
+      long sessionHandle = getSessionHandle(pinnedSession);
+      if (schema != null) {
+        Preconditions.checkNotNull(allocator, "allocator is required with schema");
+        try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
+          Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
+          return createWithFfiStream(
+              datasetUri,
+              stream.memoryAddress(),
+              params.getMaxRowsPerFile(),
+              params.getMaxRowsPerGroup(),
+              params.getMaxBytesPerFile(),
+              params.getMode(),
+              params.getEnableStableRowIds(),
+              params.getDataStorageVersion(),
+              params.getStorageOptions(),
+              params.getBaseStoreParams(),
+              params.getInitialBases(),
+              params.getTargetBases(),
+              namespaceClient,
+              tableId,
+              params.getAllowExternalBlobOutsideBases(),
+              params.getBlobPackFileSizeThreshold(),
+              params.getFileWriteOptions(),
+              lanceSchema.memoryAddress(),
+              sessionHandle);
+        }
       }
+      return createWithFfiStream(
+          datasetUri,
+          stream.memoryAddress(),
+          params.getMaxRowsPerFile(),
+          params.getMaxRowsPerGroup(),
+          params.getMaxBytesPerFile(),
+          params.getMode(),
+          params.getEnableStableRowIds(),
+          params.getDataStorageVersion(),
+          params.getStorageOptions(),
+          params.getBaseStoreParams(),
+          params.getInitialBases(),
+          params.getTargetBases(),
+          namespaceClient,
+          tableId,
+          params.getAllowExternalBlobOutsideBases(),
+          params.getBlobPackFileSizeThreshold(),
+          params.getFileWriteOptions(),
+          0L,
+          sessionHandle);
     }
-    return createWithFfiStream(
-        datasetUri,
-        stream.memoryAddress(),
-        params.getMaxRowsPerFile(),
-        params.getMaxRowsPerGroup(),
-        params.getMaxBytesPerFile(),
-        params.getMode(),
-        params.getEnableStableRowIds(),
-        params.getDataStorageVersion(),
-        params.getStorageOptions(),
-        params.getBaseStoreParams(),
-        params.getInitialBases(),
-        params.getTargetBases(),
-        namespaceClient,
-        tableId,
-        params.getAllowExternalBlobOutsideBases(),
-        params.getBlobPackFileSizeThreshold(),
-        params.getFileWriteOptions(),
-        0L,
-        sessionHandle);
   }
 
   /**
@@ -532,6 +535,14 @@ public class Fragment {
    */
   private static long getSessionHandle(Session session) {
     return session == null ? 0L : session.getNativeHandle();
+  }
+
+  /**
+   * Pins an optional session so a concurrent close() cannot free its native handle during a native
+   * call. Returns null when there is no session or it is already closed.
+   */
+  private static Session pinSession(Session session) {
+    return session == null ? null : session.pin();
   }
 
   /** Create a fragment from the given arrow array and schema. */
