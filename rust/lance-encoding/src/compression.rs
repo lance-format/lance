@@ -1882,6 +1882,12 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
         std::mem::size_of_val(self)
     }
 
+    /// Offset width for a single buffer containing absolute offsets followed by raw bytes.
+    /// Only codecs with independently materialized output offsets may opt in.
+    fn interleaved_binary_offset_bits(&self) -> Option<u8> {
+        None
+    }
+
     /// Decompress only `range` (`0 <= range.start <= range.end <= num_values`) from a mini-block
     /// chunk containing `num_values` items.
     ///
