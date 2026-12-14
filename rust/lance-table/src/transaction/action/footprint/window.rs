@@ -39,12 +39,24 @@ impl<'a> Window<'a> {
     pub fn new(since: &'a Manifest, latest: &'a Manifest, mut committed: Vec<Footprint>) -> Self {
         // A committed footprint is stated against `since`, not the manifest
         // it read, so a field an earlier commit removed looks removed by every
-        // later one too. Each keeps only its own removals.
+        // later one too, and one an earlier commit added looks added. Each
+        // keeps only its own. An add that names no id may be any later
+        // commit's apparent add, so from one on, adds stay as stated.
         let mut removed_before = HashSet::new();
+        let mut added_before = HashSet::new();
+        let mut unnamed_add_before = false;
         for footprint in &mut committed {
-            let removed = &mut footprint.did.removed_fields;
-            removed.retain(|field| !removed_before.contains(field));
-            removed_before.extend(removed.iter().copied());
+            let did = &mut footprint.did;
+            did.removed_fields
+                .retain(|field| !removed_before.contains(field));
+            removed_before.extend(did.removed_fields.iter().copied());
+            if !unnamed_add_before && !did.added_fields.is_empty() {
+                did.added_fields
+                    .retain(|field| !added_before.contains(field));
+                did.adds_field = !did.added_fields.is_empty();
+            }
+            added_before.extend(did.added_fields.iter().copied());
+            unnamed_add_before |= did.adds_field && did.added_fields.is_empty();
         }
         Self {
             since,

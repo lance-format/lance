@@ -272,7 +272,10 @@ impl Footprint {
         self.did
             .removed_fields
             .extend(read_ids.difference(&installed_ids));
-        self.did.adds_field |= !installed_ids.is_subset(&read_ids);
+        self.did
+            .added_fields
+            .extend(installed_ids.difference(&read_ids));
+        self.did.adds_field |= !self.did.added_fields.is_empty();
     }
 
     /// The key assertion and MemWAL compaction an `Update` carries.

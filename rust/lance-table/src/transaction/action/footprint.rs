@@ -156,6 +156,9 @@ struct Did {
     /// cast, renaming or not: a writer that bound the old id in a fragment of
     /// its own wrote values the new field would read back as null.
     adds_field: bool,
+    /// The ids of the fields it added, when it names them (a legacy schema
+    /// change does; an action-set add mints its id as it lands).
+    added_fields: HashSet<i32>,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
     /// itself, so it wins over what landed since it read.
