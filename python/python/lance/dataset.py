@@ -4205,8 +4205,10 @@ class LanceDataset(pa.dataset.Dataset):
         split_identifiers: bool, default False
             This is for the ``INVERTED`` index with the code analyzer. If True,
             identifiers such as ``getUserName`` are split into subwords
-            (``get``, ``User``, ``Name``) so each subword is searchable. When
-            False, an identifier is only indexed as a whole, so ``getUserName``
+            (``get``, ``User``, ``Name``) so each subword is searchable. Plural
+            acronyms such as ``URLs`` in ``parseURLs`` produce both ``URLs`` and
+            ``URL`` at the same position. When False, an identifier is only
+            indexed as a whole, so ``getUserName``
             is not matched by ``user``.
         split_on_numerics: bool, default False (True for the "code" analyzer)
             This is for the ``INVERTED`` index with the code analyzer. If True,
