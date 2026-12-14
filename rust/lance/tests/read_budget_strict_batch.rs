@@ -3,6 +3,7 @@
 
 use std::{
     fmt,
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -20,12 +21,18 @@ use datafusion::{
         memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation},
         runtime_env::RuntimeEnvBuilder,
     },
-    physical_plan::ExecutionPlan,
+    physical_plan::{
+        ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, empty::EmptyExec,
+    },
 };
 use futures::TryStreamExt;
 use lance::{
     Dataset,
-    dataset::{WriteParams, builder::DatasetBuilder},
+    dataset::{
+        WriteParams,
+        builder::DatasetBuilder,
+        scanner::{DecodedColumnWidths, MetadataRequest, PageRequest},
+    },
     io::exec::{LanceScanConfig, LanceScanExec},
     session::Session,
 };
@@ -303,30 +310,36 @@ async fn accounted_scan_splits_large_fragments_into_batch_sized_units() {
         .unwrap();
 }
 
+#[rstest]
+#[case::ordinary_context(false)]
+#[case::accounted_context(true)]
 #[tokio::test]
-async fn ordinary_budgeted_scan_ignores_a_full_execution_pool() {
-    const CAP: usize = 4096;
+async fn ordinary_budgeted_scan_ignores_a_full_execution_pool(#[case] has_adapter: bool) {
+    const CAP: usize = 1024 * 1024;
     let directory = TempStrDir::default();
     let (dataset, session) = fixture(&directory, ROWS, false).await;
     let policy = session.read_budget().unwrap();
     let pool = Arc::new(RecordingPool::new(CAP));
-    let context = Arc::new(plain_context(pool.clone()));
-    assert!(
-        DataFusionMemoryReserver::from_context(&context)
-            .unwrap()
-            .is_none()
-    );
+    let context = if has_adapter {
+        context(pool.clone())
+    } else {
+        Arc::new(plain_context(pool.clone()))
+    };
+    let adapter = DataFusionMemoryReserver::from_context(&context).unwrap();
+    assert_eq!(adapter.is_some(), has_adapter);
+    let baseline = pool.reserved();
+    let first_admission = pool.activity.lock().unwrap().admissions.len();
     let competing =
         MemoryConsumer::new("downstream materialization").register(context.memory_pool());
-    competing.try_grow(CAP).unwrap();
+    competing.try_grow(CAP - baseline).unwrap();
 
     let mut scanner = dataset.scan();
     scanner
         .batch_size(ROWS)
         .batch_readahead(1)
         .fragment_readahead(1);
-    let plan = scanner.create_plan().await.unwrap();
-    let mut stream = plan.execute(0, context).unwrap();
+    let ordinary_plan = scanner.create_plan().await.unwrap();
+    let mut stream = ordinary_plan.execute(0, context.clone()).unwrap();
     let mut rows = 0;
     while let Some(batch) = tokio::time::timeout(Duration::from_secs(5), stream.try_next())
         .await
@@ -337,15 +350,168 @@ async fn ordinary_budgeted_scan_ignores_a_full_execution_pool() {
         rows += batch.num_rows();
     }
     assert_eq!(rows, 2 * ROWS);
-    drop((stream, plan));
+    drop((stream, ordinary_plan));
     assert!(policy.stats().overdrawn_bytes > 0);
     assert_eq!(policy.reserved_bytes(), 0);
     assert_eq!(pool.reserved(), CAP);
-    let activity = pool.activity.lock().unwrap();
-    assert_eq!(activity.admissions.len(), 1);
-    assert_eq!(activity.admissions[0].stage, "downstream materialization");
-    drop(activity);
-    drop(competing);
+    {
+        let activity = pool.activity.lock().unwrap();
+        let admissions = &activity.admissions[first_admission..];
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0].stage, "downstream materialization");
+    }
+
+    if let Some(adapter) = adapter {
+        let marked = plan(&dataset, ROWS, Some(0)).await;
+        let error = match marked.execute(0, context.clone()) {
+            Ok(mut output) => tokio::time::timeout(Duration::from_secs(5), output.try_next())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("strict batch"), "{error}");
+        assert_eq!(pool.reserved(), CAP);
+        drop(competing);
+
+        let mut output = marked.execute(0, context.clone()).unwrap();
+        let batch = output.try_next().await.unwrap().unwrap();
+        verify(&batch, 0, ROWS);
+        assert!(output.try_next().await.unwrap().is_none());
+        drop((batch, output, marked));
+        adapter.task_group().unwrap().wait().await;
+    } else {
+        drop(competing);
+    }
+    assert_eq!(policy.reserved_bytes(), 0);
+    assert_eq!(pool.reserved(), baseline);
+    drop(context);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[rstest]
+#[case::filter("filter", "plain native local Lance 2.2 scan")]
+#[case::computed_column("expression", "column projection over a local scan")]
+#[case::row_address("row_address", "Int32 or Int64")]
+#[tokio::test]
+async fn accounted_scan_rejects_unsupported_shapes(#[case] shape: &str, #[case] reason: &str) {
+    let directory = TempStrDir::default();
+    let (dataset, _) = fixture(&directory, 16, false).await;
+    let mut scanner = dataset.scan();
+    scanner
+        .strict_batch_size(true)
+        .with_strict_batch_memory_accounting(true);
+    match shape {
+        "filter" => {
+            scanner.filter("id >= 4").unwrap();
+        }
+        "expression" => {
+            scanner
+                .project_with_transform(&[("next", "id + 1")])
+                .unwrap();
+        }
+        "row_address" => {
+            scanner.with_row_address();
+        }
+        _ => unreachable!(),
+    }
+    let error = scanner.create_plan().await.unwrap_err();
+    assert!(
+        matches!(error, lance::Error::NotSupported { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
+#[tokio::test]
+async fn pagination_rejects_strict_scan_accounting() {
+    let directory = TempStrDir::default();
+    let (dataset, _) = fixture(&directory, 16, false).await;
+    let error = dataset
+        .scan()
+        .strict_batch_size(true)
+        .with_strict_batch_memory_accounting(true)
+        .paginate(PageRequest::new(NonZeroUsize::new(16).unwrap()))
+        .try_into_stream_with_metadata(MetadataRequest::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("cursor pagination does not support strict batch memory accounting"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn reconstructed_strict_scan_requires_an_accounted_producer_and_pool() {
+    let directory = TempStrDir::default();
+    let (dataset, _) = fixture(&directory, 16, false).await;
+    let mut widths = DecodedColumnWidths::default();
+    widths
+        .insert(dataset.schema().field("id").unwrap(), 4.0)
+        .unwrap();
+    let mut scanner = dataset.scan();
+    scanner
+        .batch_size(32)
+        .strict_batch_size(true)
+        .with_strict_batch_memory_accounting(true)
+        .with_decoded_column_widths(widths);
+    let marked = scanner.create_plan().await.unwrap();
+    let child = marked.children()[0].clone();
+    let same_input = marked
+        .clone()
+        .replace_children(
+            vec![child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let error = same_input
+        .execute(0, Arc::new(plain_context(pool.clone())))
+        .err()
+        .unwrap();
+    let error = lance::Error::from(error);
+    assert!(
+        matches!(error, lance::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("requires an accounted scan TaskContext")
+    );
+
+    let context = context(pool.clone());
+    let tasks = DataFusionMemoryReserver::from_context(&context)
+        .unwrap()
+        .unwrap()
+        .task_group()
+        .unwrap();
+    let unsupported = Arc::new(EmptyExec::new(marked.children()[0].schema()));
+    let replaced = marked
+        .replace_children(
+            vec![unsupported],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
+    let error = lance::Error::from(replaced.execute(0, context.clone()).err().unwrap());
+    assert!(
+        matches!(error, lance::Error::NotSupported { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("input cannot supply accounted scan batches")
+    );
+
+    let mut output = same_input.execute(0, context.clone()).unwrap();
+    verify(&output.try_next().await.unwrap().unwrap(), 0, 32);
+    assert!(output.try_next().await.unwrap().is_none());
+    drop((output, context));
+    tasks.wait().await;
     assert_eq!(pool.reserved(), 0);
 }
 

@@ -2498,6 +2498,7 @@ impl FilteredReadOptions {
 pub struct FilteredReadExec {
     dataset: Arc<Dataset>,
     options: FilteredReadOptions,
+    accounted_batch_size: Option<u32>,
     decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     /// Cached from the output schema and dataset blob metadata at construction.
     bytes_per_row: Option<f64>,
@@ -2839,6 +2840,7 @@ impl FilteredReadExec {
             ),
             dataset,
             options,
+            accounted_batch_size: None,
             decoded_column_widths: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -2943,6 +2945,7 @@ impl FilteredReadExec {
             ),
             dataset,
             options,
+            accounted_batch_size: None,
             decoded_column_widths: None,
             bytes_per_row,
             properties,
@@ -2955,6 +2958,11 @@ impl FilteredReadExec {
 
     /// Set the pre-computed plan for execution
     pub async fn with_plan(self, plan: FilteredReadPlan) -> Result<Self> {
+        if self.supplies_accounted_batches() {
+            return Err(Error::not_supported(
+                "an accounted read cannot use an imported row selection",
+            ));
+        }
         let mut rows = BTreeMap::new();
         for (fragment_id, selection) in plan.rows.iter() {
             let ranges = match selection {
@@ -3111,6 +3119,8 @@ impl FilteredReadExec {
                 n.min(target_partitions).max(1),
             );
         }
+        let accounted_batch_size = self.accounted_batch_size;
+        options.batch_size = accounted_batch_size.or(options.batch_size);
         let batch_size_rows = options.batch_size;
         let batch_size_bytes = options
             .file_reader_options
@@ -3127,16 +3137,19 @@ impl FilteredReadExec {
         );
 
         let stream = futures::stream::once(async move {
-            let resources = budgeted::scan_resources(
-                &context,
-                &options,
-                single_partition,
-                index_input.is_some(),
-            )?;
             let mut running_stream = running_stream_lock.lock().await;
             let inner = if let Some(running_stream) = &*running_stream {
                 running_stream.get_stream(&metrics, partition)
             } else {
+                let scan_budget = budgeted::scan_budget(
+                    &dataset,
+                    &options,
+                    &context,
+                    &metrics,
+                    partition,
+                    decoded_column_widths,
+                    accounted_batch_size,
+                )?;
                 let plan = Self::get_or_create_plan_impl(
                     &plan_cell,
                     dataset.clone(),
@@ -3147,15 +3160,6 @@ impl FilteredReadExec {
                 )
                 .await
                 .map_err(|e| DataFusionError::External(e.into()))?;
-                let scan_budget = budgeted::scan_budget(
-                    &dataset,
-                    &options,
-                    &context,
-                    &metrics,
-                    partition,
-                    decoded_column_widths,
-                    resources,
-                )?;
                 let new_running_stream = FilteredReadStream::try_new(
                     dataset,
                     options,
@@ -3264,7 +3268,7 @@ impl FilteredReadExec {
 
         let options = options.clone().with_scan_range_after_filter(range)?;
         let read = Self::try_new(self.dataset.clone(), options, self.index_input().cloned())?;
-        Ok(Some(self.carry_read_estimates(read)))
+        Ok(Some(self.carry_read_state(read)))
     }
 
     pub fn row_stream_input(&self) -> Option<&Arc<dyn ExecutionPlan>> {
@@ -3285,7 +3289,7 @@ impl FilteredReadExec {
         if let Some(plan) = self.plan.get() {
             let _ = read.plan.set(plan.clone());
         }
-        Ok(self.carry_read_estimates(read))
+        Ok(self.carry_read_state(read))
     }
 
     /// Return the pre-computed plan if one exists, without triggering initialization.
@@ -4288,6 +4292,12 @@ impl ExecutionPlan for FilteredReadExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if self.supplies_accounted_batches() && !children.is_empty() {
+            return Err(Error::not_supported(
+                "an accounted read cannot accept a replacement row selector",
+            )
+            .into());
+        }
         if children.len() > 1 {
             Err(DataFusionError::External(
                 Error::internal("A FilteredReadExec cannot have two children".to_string()).into(),
@@ -4298,7 +4308,7 @@ impl ExecutionPlan for FilteredReadExec {
             let child = children.into_iter().next();
             let rebuilt = Self::try_new(self.dataset.clone(), self.options.clone(), child)
                 .map_err(|e| DataFusionError::External(e.into()))?;
-            Ok(Arc::new(self.carry_read_estimates(rebuilt)))
+            Ok(Arc::new(self.carry_read_state(rebuilt)))
         }
     }
 
@@ -4450,7 +4460,7 @@ impl ExecutionPlan for FilteredReadExec {
             updated_options,
             self.input.row_set_plan().cloned(),
         ) {
-            Ok(exec) => Some(Arc::new(self.carry_read_estimates(exec))),
+            Ok(exec) => Some(Arc::new(self.carry_read_state(exec))),
             Err(e) => {
                 log::warn!(
                     "Failed to create FilteredReadExec for {} with fetch limit: {}",

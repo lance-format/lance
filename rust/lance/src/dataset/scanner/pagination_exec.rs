@@ -1425,6 +1425,7 @@ impl Scanner {
             .into());
         }
         self.validate_options()?;
+        self.accounted_scan()?;
 
         // 2. Closed-world scope allowlist (ScanKeyset, OrderKeyset, FtsSearchAfter, VectorFrontier).
         if self.nearest.is_some() {

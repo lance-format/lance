@@ -72,6 +72,7 @@ use crate::io::exec::{
 };
 use crate::{Dataset, Error, Result};
 
+use super::accounted::supplies_accounted_batches;
 use super::aggregate::AggregateExpr;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
@@ -829,43 +830,6 @@ impl Scanner {
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
             self.validate_full_scalar_index_options()?;
         }
-        if self.strict_batch_memory_accounting {
-            if !self.strict_batch_size || self.dataset.session.read_budget().is_none() {
-                return Err(Error::invalid_input(
-                    "strict batch memory accounting requires strict_batch_size and a session read memory budget",
-                ));
-            }
-            let store = &self.dataset.table_state.object_store;
-            let fragments = self
-                .fragments
-                .as_deref()
-                .unwrap_or_else(|| self.dataset.fragments().as_slice());
-            if store.scheme() != "file"
-                || !store.range_readers_may_pin_local_files()
-                || self.filter.expr_filter.is_some()
-                || self.filter.query_filter.is_some()
-                || self.nearest.is_some()
-                || self.full_text_query.is_some()
-                || self.minhash_query.is_some()
-                || self.aggregate.is_some()
-                || self.ordering.is_some()
-                || self.external_row_mask.is_some()
-                || self.physical_row_addr_prefilter.is_some()
-                || self.include_deleted_rows
-                || fragments.iter().any(|fragment| {
-                    fragment.deletion_file.is_some()
-                        || !fragment.overlays.is_empty()
-                        || fragment.files.iter().any(|file| {
-                            file.base_id.is_some()
-                                || (file.file_major_version, file.file_minor_version) != (2, 2)
-                        })
-                })
-            {
-                return Err(Error::not_supported(
-                    "strict batch memory accounting requires a plain native local Lance 2.2 scan",
-                ));
-            }
-        }
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
             && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
@@ -1324,6 +1288,7 @@ impl Scanner {
         }
         log::trace!("creating scanner plan");
         self.validate_options()?;
+        let accounted_scan = self.accounted_scan()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
             crate::dataset::fragment_slice::validate_physical_rows(&self.dataset, rows).await?;
         }
@@ -1703,26 +1668,18 @@ impl Scanner {
             .as_ref()
             .and_then(|ordering| Self::ordering_in_output(ordering, &final_projection));
 
-        if self.strict_batch_memory_accounting {
-            lance_datafusion::resources::flat_batch_allowance(plan.schema().as_ref(), 0)?;
-            if final_projection
-                .iter()
-                .any(|(expr, _)| expr.downcast_ref::<Column>().is_none())
-                || plan.downcast_ref::<FilteredReadExec>().is_none()
-            {
-                return Err(Error::not_supported(
-                    "strict batch memory accounting requires a column projection over a local scan",
-                ));
-            }
+        if let Some(accounted) = &accounted_scan {
+            plan = accounted.mark_read(plan.as_ref())?;
         }
         plan = Arc::new(DFProjectionExec::try_new(final_projection, plan)?);
 
-        // If requested, apply a strict batch size to the final output
         if self.strict_batch_size {
-            plan = Arc::new(
-                StrictBatchSizeExec::new(plan, self.get_batch_size())
-                    .with_memory_accounting(self.strict_batch_memory_accounting),
-            );
+            let strict = StrictBatchSizeExec::new(plan, self.get_batch_size());
+            plan = Arc::new(if accounted_scan.is_some() {
+                strict.with_accounted_input(supplies_accounted_batches)
+            } else {
+                strict
+            });
         }
 
         // Fold in measured widths before any rule reads statistics off the plan.
