@@ -22,7 +22,10 @@ use lance_table::transaction::action::{
 use uuid::Uuid;
 
 use super::transaction::{Operation, Transaction};
-use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
+use super::{
+    CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams,
+    WrittenFragments,
+};
 use crate::datatypes::Schema;
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
@@ -319,7 +322,7 @@ impl StagedTransaction {
         let target = self.append_dataset()?;
         let written = InsertBuilder::new(target)
             .with_params(params)
-            .execute_uncommitted(batches)
+            .write_uncommitted_fragments(batches)
             .await?;
         self.stage_append(written)
     }
@@ -345,7 +348,7 @@ impl StagedTransaction {
         let target = self.append_dataset()?;
         let written = InsertBuilder::new(target)
             .with_params(params)
-            .execute_uncommitted_stream(source)
+            .write_uncommitted_fragments_stream(source)
             .await?;
         self.stage_append(written)
     }
@@ -379,18 +382,14 @@ impl StagedTransaction {
         Ok(())
     }
 
-    fn stage_append(&mut self, written: Transaction) -> Result<()> {
-        let fragments = match written.operation {
-            Operation::Append { fragments } => fragments,
-            other => {
-                return Err(Error::internal(format!(
-                    "Uncommitted append {} for staged transaction {} returned {}",
-                    written.uuid,
-                    self.id,
-                    other.name()
-                )));
-            }
-        };
+    fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
+        if !matches!(written.mode, WriteMode::Append) {
+            return Err(Error::internal(format!(
+                "Uncommitted append for staged transaction {} returned {:?}",
+                self.id, written.mode
+            )));
+        }
+        let fragments = written.fragments;
         if fragments.is_empty() {
             return Ok(());
         }

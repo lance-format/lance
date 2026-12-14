@@ -15,12 +15,15 @@ use lance_core::{
         Field, NullabilityComparison, OnMissing, OnTypeMismatch, Schema, SchemaCompareOptions,
         first_decimal32_or_decimal64_field,
     },
+    is_system_column,
 };
-use lance_file::version::ConcreteFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_io::stream::SendableRecordBatchStream;
 use lance_table::transaction::{Operation, resolve_arrow_field_ids};
 
 use super::file::writes_blob_v2;
-use super::{WriteMode, WriteParams};
+use super::representation::TableRepresentation;
+use super::{ExternalBlobMode, WriteMode, WriteParams};
 use crate::Table;
 use crate::blob::thresholds::{
     blob_dedicated_threshold_from_metadata, blob_inline_threshold_from_metadata,
@@ -251,13 +254,148 @@ pub(super) fn prepare_write_schema(
     Ok(schema)
 }
 
+/// Resolve the exact data file version for a write against `existing`, honoring
+/// an explicit `params.data_storage_version` override when provided.
+pub fn resolve_effective_write_version(
+    existing: Option<&Table>,
+    params: &WriteParams,
+) -> ConcreteFileVersion {
+    match existing {
+        Some(table) => params
+            .data_storage_version
+            .map(LanceFileVersion::resolve)
+            .unwrap_or_else(|| table.manifest.data_storage_format.lance_file_format()),
+        None => params.storage_version_or_default(),
+    }
+}
+
+/// Reject conflicting external-blob write parameters before any file I/O.
+pub fn validate_external_blob_write_params(params: &WriteParams) -> Result<()> {
+    if params.external_blob_mode == ExternalBlobMode::Ingest
+        && params.allow_external_blob_outside_bases
+    {
+        return Err(Error::invalid_input(
+            "allow_external_blob_outside_bases only applies when external_blob_mode=\"reference\"",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject appending V1 files to a V2 dataset or V2 files to a V1 dataset.
+pub fn validate_v1_v2_append_compatibility(
+    dataset_version: ConcreteFileVersion,
+    write_version: ConcreteFileVersion,
+) -> Result<()> {
+    if (dataset_version == ConcreteFileVersion::V1) != (write_version == ConcreteFileVersion::V1) {
+        return Err(Error::invalid_input(format!(
+            "Cannot append data files in version {write_version} to a dataset with default version {dataset_version}: V1 and V2 storage versions cannot be mixed"
+        )));
+    }
+    Ok(())
+}
+
+/// Convert string and binary columns in `stream` to the representations
+/// expected by `target_schema` for `version`. Returns the converted schema when
+/// a representation cast was inserted.
+pub fn convert_stream_to_table_representation(
+    stream: SendableRecordBatchStream,
+    target_schema: &Schema,
+    version: ConcreteFileVersion,
+) -> Result<(SendableRecordBatchStream, Option<Schema>)> {
+    let Some(representation) =
+        TableRepresentation::try_new(stream.schema().as_ref(), target_schema, version)
+    else {
+        return Ok((stream, None));
+    };
+    let converted_schema = Schema::try_from(representation.schema().as_ref())?;
+    Ok((
+        representation.convert_stream(stream),
+        Some(converted_schema),
+    ))
+}
+
+/// Promote legacy blob v1 fields to Blob v2 when writing file format >= 2.2.
+pub fn promote_legacy_blob_schema_for_version(
+    version: ConcreteFileVersion,
+    schema: Schema,
+) -> Result<Schema> {
+    if writes_blob_v2(version) {
+        promote_legacy_blob_schema(&schema)
+    } else {
+        Ok(schema)
+    }
+}
+
+// Blob promotion replaces a field's type with a struct. Require a Blob on
+// both sides before accepting that change, even when another field legitimately
+// needs Blob list normalization.
+fn can_promote_matched_blobs(actual: &Field, expected: &Field) -> bool {
+    let actual_is_blob = actual.is_blob();
+    let expected_is_blob = expected.is_blob();
+    if actual_is_blob && expected_is_blob {
+        return true;
+    }
+    if (actual_is_blob && !actual.is_blob_v2()) || (expected_is_blob && !expected.is_blob_v2()) {
+        return false;
+    }
+    actual
+        .children
+        .iter()
+        .zip(&expected.children)
+        .all(|(actual, expected)| can_promote_matched_blobs(actual, expected))
+}
+
+/// Check schema compatibility for a write, falling back to Blob v2 comparison
+/// normalization when legacy blob inputs are promoted for `write_version`.
+pub fn check_write_schema_compatible(
+    actual: &Schema,
+    expected: &Schema,
+    write_version: ConcreteFileVersion,
+    options: &SchemaCompareOptions,
+    require_matched_blobs: bool,
+) -> Result<()> {
+    if let Err(err) = actual.check_compatible(expected, options) {
+        if require_matched_blobs
+            && (!writes_blob_v2(write_version)
+                || !actual
+                    .fields
+                    .iter()
+                    .zip(&expected.fields)
+                    .all(|(actual, expected)| can_promote_matched_blobs(actual, expected)))
+        {
+            return Err(err);
+        }
+        let (comparison_actual, comparison_expected) =
+            blob_write_comparison_schemas(actual, expected, write_version)?;
+        comparison_actual.check_compatible(&comparison_expected, options)?;
+    }
+    Ok(())
+}
+
+/// Validate that `schema` does not carry column types or blob layouts
+/// unsupported by `version`.
+pub fn validate_format_and_blob_schema(
+    schema: &Schema,
+    version: ConcreteFileVersion,
+) -> Result<()> {
+    validate_decimal32_and_decimal64(schema, version)?;
+    match version {
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
+            validate_legacy_blob_write_schema(schema, version)
+        }
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
+            validate_blob_v2_write_schema(schema)
+        }
+    }
+}
+
 pub(super) fn validate_legacy_blob_write_schema(
     schema: &Schema,
-    version_debug: &str,
+    version: ConcreteFileVersion,
 ) -> Result<()> {
     if schema.fields_pre_order().any(|field| field.is_blob_v2()) {
         return Err(Error::invalid_input(format!(
-            "Blob v2 requires file version >= 2.2 (got {version_debug})"
+            "Blob v2 requires file version >= 2.2 (got {version:?})"
         )));
     }
     Ok(())
@@ -382,6 +520,28 @@ pub fn validate_row_limits(version: ConcreteFileVersion, params: &WriteParams) -
     Ok(())
 }
 
+/// Validate structural write-input schema invariants shared by `InsertBuilder`
+/// and `FragmentCreateBuilder` so all write entry points enforce one rule.
+pub fn validate_write_input_schema(schema: &Schema, reject_system_columns: bool) -> Result<()> {
+    if schema.fields.is_empty() {
+        return Err(Error::invalid_input("Cannot write with an empty schema."));
+    }
+    if reject_system_columns {
+        for field in &schema.fields {
+            if is_system_column(&field.name) {
+                return Err(Error::invalid_input_source(
+                    format!(
+                        "The column {} is a reserved name and cannot be used in a Lance dataset",
+                        field.name
+                    )
+                    .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +603,21 @@ mod tests {
                 .contains("cannot exceed the fragment row capacity"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn shared_write_input_schema_validation_enforces_empty_and_system_column_policy() {
+        let empty = Schema {
+            fields: vec![],
+            metadata: HashMap::new(),
+        };
+        assert!(validate_write_input_schema(&empty, false).is_err());
+
+        let with_system = Schema {
+            fields: vec![lance_field(ROW_ID, DataType::UInt64, false, 0)],
+            metadata: HashMap::new(),
+        };
+        assert!(validate_write_input_schema(&with_system, true).is_err());
+        assert!(validate_write_input_schema(&with_system, false).is_ok());
     }
 }
