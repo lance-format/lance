@@ -3586,6 +3586,8 @@ impl Dataset {
     ///   credentials of the target account).
     ///
     /// Shared files are read with the source snapshot's registered base bindings.
+    /// If distinct source files map to the same destination path, this returns an
+    /// invalid-input error before copying any files.
     /// Object-store streaming defaults to at most four concurrent file copies;
     /// `LANCE_DEEP_CLONE_STREAM_CONCURRENCY` overrides that limit for this operation.
     pub async fn deep_clone(
@@ -3797,6 +3799,20 @@ impl Dataset {
                         index.base_id,
                     ));
                 }
+            }
+        }
+        // Flattening registered bases must not let distinct objects overwrite
+        // each other. Repeated references to the same source are safe.
+        let mut sources_by_destination = HashMap::with_capacity(file_paths.len());
+        for (destination, source, base_id) in &file_paths {
+            if let Some(previous) = sources_by_destination.insert(destination, (source, base_id))
+                && previous != (source, base_id)
+            {
+                return Err(Error::invalid_input(format!(
+                    "Cannot deep clone: destination '{destination}' has conflicting sources \
+                     '{}' (base_id {:?}) and '{source}' (base_id {base_id:?})",
+                    previous.0, previous.1
+                )));
             }
         }
         Ok(file_paths)
