@@ -1588,14 +1588,17 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
             .unwrap();
         assert_ne!(before.uuid, after.uuid);
         assert_eq!(after.covering_fields, before.covering_fields);
-        assert_eq!(after.results_are_row_addrs(), stable);
+        // A new FTS segment stores row addresses whatever the dataset's
+        // row-id mode, and a remap keeps the domain the segment stores.
+        assert!(before.results_are_row_addrs());
+        assert!(after.results_are_row_addrs());
         {
             use crate::dataset::index::LanceIndexStoreExt;
             use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
             let store = LanceIndexStore::from_dataset_for_existing(&dataset, &after)
                 .await
                 .unwrap();
-            let identity = if stable { ROW_ADDR } else { ROW_ID };
+            let identity = ROW_ADDR;
             let mut scan = dataset.scan();
             scan.project(&["id"]).unwrap();
             scan.with_row_address();

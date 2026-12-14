@@ -16,6 +16,7 @@ use lance::{
 };
 use lance_file::version::LanceFileVersion;
 
+mod ascii_folding;
 mod clone_commit;
 mod count_pushdown;
 mod fts_append;

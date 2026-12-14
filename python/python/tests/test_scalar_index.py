@@ -1076,7 +1076,9 @@ def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_siz
         analyzer="code",
         block_size=block_size,
     )
-    assert ds.describe_indices()[0].segments[0].index_version == 3
+    # A new index with ASCII folding is written at the version that selects
+    # the preserving folding.
+    assert ds.describe_indices()[0].segments[0].index_version == 5
 
     results = ds.to_table(
         columns=["code"],
@@ -1738,7 +1740,7 @@ def test_code_analyzer_distributed_segments_merge_and_commit(tmp_path, config):
     descriptions = {index.name: index for index in ds.describe_indices()}
     assert "code_dist" in descriptions
     assert len(descriptions["code_dist"].segments) == 1
-    assert descriptions["code_dist"].segments[0].index_version == 3
+    assert descriptions["code_dist"].segments[0].index_version == 5
 
     for query, operator in MATCH_PROBES:
         probe = MatchQuery(query, "code", operator=operator)
@@ -1843,7 +1845,14 @@ dataset = lance.write_dataset(
     max_rows_per_file=1,
 )
 assert len(dataset.get_fragments()) == 2
-dataset.create_scalar_index("code", index_type="INVERTED", **json.loads(sys.argv[2]))
+# The segment's index version names its posting format only without ASCII
+# folding; a new index with folding is written at version 5.
+dataset.create_scalar_index(
+    "code",
+    index_type="INVERTED",
+    ascii_folding=False,
+    **json.loads(sys.argv[2]),
+)
 expected = json.loads(sys.argv[3])
 if expected is not None:
     actual = dataset.describe_indices()[0].segments[0].index_version
@@ -2079,7 +2088,13 @@ def test_create_scalar_index_fts_alias(dataset):
 
 def test_create_scalar_index_fts_block_size(dataset):
     dataset.create_scalar_index(
-        "doc", index_type="INVERTED", with_position=False, block_size=256
+        "doc",
+        index_type="INVERTED",
+        with_position=False,
+        block_size=256,
+        # Without ASCII folding the index version names the posting format; a
+        # new index with folding is written at version 5.
+        ascii_folding=False,
     )
     indices = dataset.describe_indices()
     doc_index = next(index for index in indices if index.name == "doc_idx")
@@ -3781,6 +3796,120 @@ def test_ngram_index(tmp_path: Path):
         names=["words"],
     )
     test_with(tbl)
+
+
+def _segment_versions(dataset, name):
+    return [
+        segment.index_version
+        for index in dataset.describe_indices()
+        if index.name == name
+        for segment in index.segments
+    ]
+
+
+def _fts_matches(dataset, query):
+    table = dataset.to_table(
+        columns=["text"], full_text_query={"query": query, "columns": ["text"]}
+    )
+    return sorted(table.column("text").to_pylist())
+
+
+def test_fts_ascii_folding_preserves_non_ascii(tmp_path: Path):
+    """A new index keeps the non-ASCII part of a decomposition, so U+00BD folds
+    to "1/2" instead of "12". It is written at version 5, which selects that
+    folding, and appended rows keep it through optimize."""
+    tbl = pa.table({"text": ["\u00bd cup", "12 cup", "a cup"]})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset")
+    dataset.create_scalar_index("text", "INVERTED", name="text_idx")
+    assert _segment_versions(dataset, "text_idx") == [5]
+    assert _fts_matches(dataset, "\u00bd") == ["\u00bd cup"]
+
+    dataset.insert(pa.table({"text": ["\u00bd jar", "12 jar"]}))
+    dataset.optimize.optimize_indices()
+    assert set(_segment_versions(dataset, "text_idx")) == {5}
+    assert _fts_matches(dataset, "\u00bd") == ["\u00bd cup", "\u00bd jar"]
+
+
+def test_ngram_ascii_folding_preserves_non_ascii(tmp_path: Path):
+    tbl = pa.table({"text": ["xa\u00bdby", "xa12by", "plain"]})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset")
+    dataset.create_scalar_index("text", "NGRAM", name="text_idx")
+    assert _segment_versions(dataset, "text_idx") == [2]
+
+    plan = dataset.scanner(filter="contains(text, 'a\u00bdb')").explain_plan(True)
+    assert "ScalarIndexQuery" in plan
+    table = dataset.to_table(filter="contains(text, 'a\u00bdb')")
+    assert table.column("text").to_pylist() == ["xa\u00bdby"]
+    table = dataset.to_table(filter="contains(text, 'a12b')")
+    assert table.column("text").to_pylist() == ["xa12by"]
+
+
+def test_ascii_folding_policy_is_not_a_creation_option(tmp_path: Path):
+    """The folding algorithm is chosen by the index version, not by an option.
+    INVERTED rejects the unknown keyword like any other; NGRAM takes no
+    keywords and still writes the preserving version."""
+    dataset = lance.write_dataset(pa.table({"text": ["a"]}), tmp_path / "dataset")
+    with pytest.raises(ValueError, match="ascii_folding_policy"):
+        dataset.create_scalar_index(
+            "text", "INVERTED", ascii_folding_policy="historical"
+        )
+    dataset.create_scalar_index(
+        "text", "NGRAM", name="ngram_idx", ascii_folding_policy="historical"
+    )
+    assert _segment_versions(dataset, "ngram_idx") == [2]
+
+
+def test_fts_ascii_folding_distributed_builds(tmp_path: Path):
+    """A segment committed after merge_index_metadata carries no index details
+    or version, so fragment builds on that path keep the historical folding and
+    an old version, while segments staged with create_index_uncommitted are
+    written at version 5."""
+    tbl = pa.table({"text": ["\u00bd cup", "12 cup", "a cup", "b cup"]})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset", max_rows_per_file=2)
+    legacy = build_distributed_fts_index(dataset, "text", index_name="legacy_idx")
+    assert all(version < 5 for version in _segment_versions(legacy, "legacy_idx"))
+    assert _fts_matches(legacy, "\u00bd") == ["12 cup", "\u00bd cup"]
+
+    # Appending to the legacy index keeps the historical folding. The legacy
+    # commit records version 0, so the rebuilt segments get the version the
+    # current build writes for the historical folding, still below 5.
+    legacy.insert(pa.table({"text": ["\u00bd jar", "12 jar"]}))
+    legacy.optimize.optimize_indices()
+    assert all(version < 5 for version in _segment_versions(legacy, "legacy_idx"))
+    assert _fts_matches(legacy, "\u00bd") == [
+        "12 cup",
+        "12 jar",
+        "\u00bd cup",
+        "\u00bd jar",
+    ]
+
+    dataset = lance.write_dataset(tbl, tmp_path / "staged", max_rows_per_file=2)
+    staged = [
+        dataset.create_index_uncommitted(
+            "text", "INVERTED", name="staged_idx", fragment_ids=[fragment.fragment_id]
+        )
+        for fragment in dataset.get_fragments()
+    ]
+    dataset = dataset.commit_existing_index_segments("staged_idx", "text", staged)
+    assert _segment_versions(dataset, "staged_idx") == [5, 5]
+    assert _fts_matches(dataset, "\u00bd") == ["\u00bd cup"]
+
+
+def test_fts_legacy_fragment_build_is_historical(tmp_path: Path):
+    """The commit after merge_index_metadata can only describe a historical
+    segment, so a fragment build on that path is written at an old version
+    without any option, with or without folding."""
+    tbl = pa.table({"text": ["\u00bd cup", "12 cup"]})
+    for ascii_folding in [True, False]:
+        dataset = lance.write_dataset(
+            tbl, tmp_path / f"dataset_{ascii_folding}", mode="overwrite"
+        )
+        dataset = build_distributed_fts_index(
+            dataset, "text", index_name="text_idx", ascii_folding=ascii_folding
+        )
+        assert all(v < 5 for v in _segment_versions(dataset, "text_idx"))
+        expected = ["12 cup", "\u00bd cup"] if ascii_folding else ["\u00bd cup"]
+        assert _fts_matches(dataset, "\u00bd") == expected
 
 
 def test_zonemap_index(tmp_path: Path):
@@ -7187,7 +7316,9 @@ def test_fts_covering_docs_are_in_document_order(tmp_path, stable):
     original = ds.to_table(
         columns=["text", "id", "tenant"], with_row_id=True, with_row_address=True
     ).to_pylist()
-    identity = "_rowaddr" if stable else "_rowid"
+    # A new FTS segment names its documents by row address, with or without
+    # stable row ids.
+    identity = "_rowaddr"
     expected = {r[identity]: (r["id"], r["tenant"]) for r in original}
     logical_ids = {r["text"]: r["_rowid"] for r in original}
     if stable:
@@ -8184,7 +8315,14 @@ def test_describe_indices(tmp_path, format_version, expected_format_version):
         }
     )
     ds = lance.write_dataset(data, tmp_path)
-    ds.create_scalar_index("text", index_type="INVERTED", format_version=format_version)
+    ds.create_scalar_index(
+        "text",
+        index_type="INVERTED",
+        format_version=format_version,
+        # Without ASCII folding the index version names the posting format; a
+        # new index with folding is written at version 5.
+        ascii_folding=False,
+    )
     indices = ds.describe_indices()
     assert len(indices) == 1
 
@@ -8216,7 +8354,7 @@ def test_describe_indices(tmp_path, format_version, expected_format_version):
     assert details["lower_case"]
     assert details["stem"]
     assert details["remove_stop_words"]
-    assert details["ascii_folding"]
+    assert not details["ascii_folding"]
     assert details["min_ngram_length"] == 3
     assert details["max_ngram_length"] == 3
     assert not details["prefix_only"]
@@ -8274,9 +8412,10 @@ def test_describe_indices(tmp_path, format_version, expected_format_version):
     ]
     # BTree only stores row addresses (bumping its on-disk format version to
     # 1) on a dataset with stable row ids; this dataset doesn't enable them,
-    # so BTree stays at version 0. New ZoneMap segments are written as
-    # version 1 (ordinary bounds plus the NaN sign split).
-    index_versions = [0, 0, 0, 0, 0, 1]
+    # so BTree stays at version 0. A new NGram index folds with the
+    # preserving ASCII policy, which version 2 selects. New ZoneMap segments are
+    # written as version 1 (ordinary bounds plus the NaN sign split).
+    index_versions = [0, 0, 0, 0, 2, 1]
 
     for i in range(len(indices)):
         assert indices[i].name == names[i]
@@ -8316,8 +8455,13 @@ import pyarrow as pa
 dataset = lance.write_dataset(
     pa.table({"text": ["document about lance database"]}), sys.argv[1]
 )
+# The segment's index version names its posting format only without ASCII
+# folding; a new index with folding is written at version 5.
 dataset.create_scalar_index(
-    "text", index_type="INVERTED", **json.loads(sys.argv[2])
+    "text",
+    index_type="INVERTED",
+    ascii_folding=False,
+    **json.loads(sys.argv[2]),
 )
 expected_format_version = json.loads(sys.argv[3])
 if expected_format_version is not None:

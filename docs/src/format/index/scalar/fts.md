@@ -22,6 +22,8 @@ An FTS index may contain multiple partitions. Each partition has its own set of 
 
 From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
 
+Format version 5 has the same layout as format version 4. It changes only the ASCII folding algorithm: a segment whose `IndexMetadata.index_version` is 5 or later folds with the preserving algorithm, and a segment at an earlier version folds with the historical algorithm. The selector is `IndexMetadata.index_version`, not `InvertedIndexDetails.posting_format_version`: the posting format of a segment, which creation also calls `format_version`, has no effect on folding. A reader that supports at most version 4 skips a version 5 segment as an unsupported version instead of folding query text differently from the indexed text. See [ASCII Folding](#ascii-folding). Format version 5 is specified here but is not yet implemented.
+
 ### Token Dictionary File Schema
 
 | Column      | Type   | Nullable | Description                     |
@@ -271,6 +273,64 @@ Token filters are applied in sequence after the base tokenizer:
 | **Stemmer**      | Reduces words to their root form            | `stem`, `language`              |
 | **StopWords**    | Removes common words like "the", "is", "at" | `remove_stop_words`, `language` |
 | **AsciiFolding** | Converts accented characters to ASCII       | `ascii_folding` (default: true) |
+
+### ASCII Folding
+
+When `ascii_folding` is true, the AsciiFolding filter rewrites every token whose text contains a non-ASCII character. A token whose text is all ASCII (U+0000 to U+007F) is left unchanged. The segment's `IndexMetadata.index_version` selects one of two algorithms: segments at index version 4 or earlier use the **historical** algorithm, and segments at index version 5 or later use the **preserving** algorithm. `InvertedIndexDetails.posting_format_version` does not affect folding. Both are defined below. Some segments at earlier versions were written by older releases that folded with a different algorithm, which kept a character with no mapping unchanged; the historical algorithm is the one below, not a description of every such segment. When `ascii_folding` is false the index version has no effect on folding.
+
+The filter builds the folded text by reading the token's Unicode scalar values in order. For each value `c`:
+
+1. If `c` is ASCII, append `c`.
+2. Otherwise, if `c` is in the direct mapping table below, append its mapping.
+3. Otherwise, take the compatibility decomposition (NFKD) of `c` and classify each part `d` of it, in order:
+    - an ASCII part: kept as `d`;
+    - a combining mark (General_Category `Mn`, `Mc` or `Me`): dropped;
+    - a part in the direct mapping table: kept as its mapping;
+    - any other part: dropped by the historical algorithm, kept as `d` by the preserving algorithm.
+4. If no part of the decomposition is ASCII or in the direct mapping table, append `c` unchanged. This keeps characters such as Hangul syllables, kana and CJK ideographs.
+5. Otherwise, the historical algorithm appends the kept parts in order. The preserving algorithm appends the canonical composition (NFC) of the kept parts in order.
+
+Both algorithms use the Unicode Character Database for decomposition, composition and General_Category. The index does not record the Unicode version.
+
+Direct mapping table:
+
+| Character | Code point | Mapping | Algorithms |
+|-----------|------------|---------|----------|
+| ß | U+00DF | `ss` | both |
+| ẞ | U+1E9E | `SS` | both |
+| Æ | U+00C6 | `AE` | both |
+| æ | U+00E6 | `ae` | both |
+| Œ | U+0152 | `OE` | both |
+| œ | U+0153 | `oe` | both |
+| Ø | U+00D8 | `O` | both |
+| ø | U+00F8 | `o` | both |
+| Ł | U+0141 | `L` | both |
+| ł | U+0142 | `l` | both |
+| Đ | U+0110 | `D` | both |
+| Ð | U+00D0 | `D` | both |
+| đ | U+0111 | `d` | both |
+| ð | U+00F0 | `d` | both |
+| Þ | U+00DE | `TH` | both |
+| þ | U+00FE | `th` | both |
+| Ħ | U+0126 | `H` | both |
+| ħ | U+0127 | `h` | both |
+| Ŧ | U+0166 | `T` | both |
+| ŧ | U+0167 | `t` | both |
+| Ŋ | U+014A | `N` | both |
+| ŋ | U+014B | `n` | both |
+| ı | U+0131 | `i` | both |
+| ĸ | U+0138 | `k` | both |
+| ſ | U+017F | `s` | both |
+| ⁄ (FRACTION SLASH) | U+2044 | `/` | preserving only |
+
+The two algorithms differ only for characters whose decomposition mixes ASCII or mapped parts with other parts, and for U+2044. For example, U+321C PARENTHESIZED HANGUL CIEUC U decomposes to `(`, U+110C, U+116E, `)`. The historical algorithm folds it to `()`; the preserving algorithm folds it to `(주)` (U+C8FC between the parentheses). U+00BD VULGAR FRACTION ONE HALF decomposes to `1`, U+2044, `2`. The historical algorithm folds it to `12`, the same token as the number twelve; the preserving algorithm folds it to `1/2`.
+
+#### Folding rules
+
+- **Readers** fold query text searched against a segment with the algorithm that the segment's `IndexMetadata.index_version` selects.
+- **Updates and optimization**: a writer that adds a delta segment to an existing index, or that merges, optimizes or remaps segments, folds the new or rewritten data with the algorithm of the segments it extends. It may write the result at a different index version when the layout allows it, for example rebuilding a segment persisted before version 4 as a version 4 segment, as long as that version selects the same algorithm. Segments whose index versions select different algorithms are never merged by combining their posting lists; a writer that wants the preserving algorithm for the whole index rebuilds it from the column data at index version 5 or later.
+- A writer that does not support index version 5 does not rewrite, merge or remap a version 5 segment, because it cannot read it.
+- A folding change added later must be gated the same way, by a new index version that readers which do not know the change do not support.
 
 ### Supported Languages
 

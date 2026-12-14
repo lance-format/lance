@@ -75,7 +75,9 @@ use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
 use lance_index::{
     FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions,
     progress::{IndexBuildProgress, NoopIndexBuildProgress},
-    scalar::inverted::{DocumentGranularity, InvertedListFormatVersion},
+    scalar::inverted::{
+        DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedListFormatVersion,
+    },
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
     vector::{
         hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams,
@@ -3020,7 +3022,10 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None))]
+    /// `legacy_fragment_commit` marks a fragment build of
+    /// `create_scalar_index(fragment_ids=...)`, whose caller commits the
+    /// merged files through a path that records no index details or version.
+    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, legacy_fragment_commit = false))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
         &mut self,
@@ -3031,6 +3036,7 @@ impl Dataset {
         train: Option<bool>,
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
+        legacy_fragment_commit: bool,
     ) -> PyResult<PyLance<IndexMetadata>> {
         // An external encoder can release Python while it reads a pinned snapshot.
         if let Some(kwargs) = kwargs
@@ -3284,6 +3290,13 @@ impl Dataset {
         let has_fragment_ids = fragment_ids.is_some();
         if let Some(fragment_ids) = fragment_ids {
             builder = builder.fragments(fragment_ids);
+            // That commit cannot describe a segment at a version that
+            // postdates the legacy layout, so an FTS segment built for it is
+            // made compatible with the last such version and keeps the
+            // historical ASCII folding.
+            if legacy_fragment_commit && idx_type == IndexType::Inverted {
+                builder = builder.compatible_index_version(INVERTED_ROW_ADDR_DOMAIN_VERSION);
+            }
         }
         if let Some(index_uuid) = index_uuid {
             builder = builder.index_uuid(index_uuid);

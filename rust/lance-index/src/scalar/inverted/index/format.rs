@@ -3,6 +3,7 @@
 
 use super::*;
 use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID};
+use lance_tokenizer::AsciiFoldingPolicy;
 
 // Version 0: Arrow TokenSetFormat (legacy)
 // Version 1: Fst TokenSetFormat with per-doc compressed positions
@@ -17,12 +18,33 @@ use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID};
 // without stable row ids, where a row id and a row address are the same
 // value. See `ngram_index_version`/`BTREE_ROW_ADDR_DOMAIN_VERSION` for the
 // same pattern on other scalar index types.
+// Version 5: the layout of version 4; ASCII folding uses the preserving
+// algorithm instead of the historical one. See
+// `ascii_folding_policy_for_version`.
 pub const INVERTED_INDEX_VERSION_V1: u32 = 1;
 pub const INVERTED_INDEX_VERSION_V2: u32 = 2;
 pub const INVERTED_INDEX_VERSION_V3: u32 = 3;
 /// A freshly trained segment stores physical row addresses (`_rowaddr`-domain
 /// values) in `docs.lance`'s identity column instead of row ids.
 pub const INVERTED_ROW_ADDR_DOMAIN_VERSION: u32 = 4;
+/// Same layout as [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]. A segment at this
+/// version or later folds with [`AsciiFoldingPolicy::PreserveNonAscii`]; an
+/// earlier one folds with [`AsciiFoldingPolicy::Historical`]. A reader that
+/// supports at most version 4 skips such a segment as an unsupported version
+/// instead of folding query text differently from the indexed text.
+pub const INVERTED_PRESERVING_FOLDING_VERSION: u32 = 5;
+
+/// The ASCII folding algorithm an FTS segment at `index_version` folds with,
+/// when its `ascii_folding` is on. The format version is the only record of
+/// it: segments at [`INVERTED_PRESERVING_FOLDING_VERSION`] or later use the
+/// preserving algorithm, earlier segments the historical one.
+pub fn ascii_folding_policy_for_version(index_version: u32) -> AsciiFoldingPolicy {
+    if index_version >= INVERTED_PRESERVING_FOLDING_VERSION {
+        AsciiFoldingPolicy::PreserveNonAscii
+    } else {
+        AsciiFoldingPolicy::Historical
+    }
+}
 pub const TOKENS_FILE: &str = "tokens.lance";
 pub const INVERT_LIST_FILE: &str = "invert.lance";
 pub const DOCS_FILE: &str = "docs.lance";

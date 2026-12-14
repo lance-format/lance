@@ -51,6 +51,20 @@ pub trait TrainingRequest: std::any::Any + Send + Sync {
     ///
     /// Called before training; the default does nothing.
     fn set_stable_row_ids(&mut self, _stable_row_ids: bool) {}
+
+    /// Tell the request that the segment it trains extends, replaces or is
+    /// committed alongside segments of this plugin written at
+    /// `index_version`, rather than starting a new index.
+    ///
+    /// Only plugins whose format version selects how text is processed use
+    /// this: an FTS or NGram segment keeps the ASCII folding algorithm the
+    /// given version selects, and so a version that selects it, where a new
+    /// index takes the latest algorithm. Every other part of the version
+    /// written follows the plugin's usual rules.
+    ///
+    /// Called before training by the caller that knows the existing
+    /// segments; the default does nothing.
+    fn set_compatible_index_version(&mut self, _index_version: u32) {}
 }
 
 /// A default training request impl for indexes that don't need any parameters

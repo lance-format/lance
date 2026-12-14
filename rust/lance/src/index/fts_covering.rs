@@ -230,6 +230,7 @@ pub fn rebuild_segment<'a>(
             Some(ids),
             None,
             progress,
+            Some(reference.index_version as u32),
         )
         .await?;
         let mut segment = IndexMetadata {

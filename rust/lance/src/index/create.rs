@@ -127,6 +127,9 @@ pub struct CreateIndexBuilder<'a> {
     /// The parameters come from an existing index, so settings refused for a new
     /// index (see [`InvertedIndexParams::validate_for_creation`]) are accepted.
     is_copy_of_existing: bool,
+    /// The format version of existing segments the new one must behave like
+    /// (see [`Self::compatible_index_version`]); `None` builds a new index.
+    compatible_index_version: Option<u32>,
 }
 
 impl<'a> CreateIndexBuilder<'a> {
@@ -151,6 +154,7 @@ impl<'a> CreateIndexBuilder<'a> {
             memory_operation: Some(ObservedOperation::CreateIndex),
             transaction_properties: None,
             is_copy_of_existing: false,
+            compatible_index_version: None,
         }
     }
 
@@ -158,6 +162,20 @@ impl<'a> CreateIndexBuilder<'a> {
     /// only new indexes must pass.
     pub(crate) fn copy_of_existing(mut self) -> Self {
         self.is_copy_of_existing = true;
+        self
+    }
+
+    /// Build a segment that behaves like existing segments of this index
+    /// type written at `index_version`, rather than a new index.
+    ///
+    /// This is not a creation option: it is for internal callers whose
+    /// segment joins or reproduces existing ones, which must keep the format
+    /// version that selects their text processing (an FTS or NGram index's
+    /// ASCII folding algorithm). See
+    /// [`lance_index::scalar::registry::TrainingRequest::set_compatible_index_version`].
+    #[doc(hidden)]
+    pub fn compatible_index_version(mut self, index_version: u32) -> Self {
+        self.compatible_index_version = Some(index_version);
         self
     }
 
@@ -586,6 +604,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     self.fragments.clone(),
                     preprocessed_data,
                     progress.clone(),
+                    self.compatible_index_version,
                 )
                 .await
                 .map(|created| (created.index_details, created.index_version, created.files))?
@@ -614,6 +633,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     self.fragments.clone(),
                     None,
                     progress.clone(),
+                    self.compatible_index_version,
                 )
                 .await
                 .map(|created| (created.index_details, created.index_version, created.files))?
@@ -634,6 +654,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     self.fragments.clone(),
                     None,
                     progress.clone(),
+                    self.compatible_index_version,
                 )
                 .await
                 .map(|created| (created.index_details, created.index_version, created.files))?
@@ -1016,6 +1037,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 None,
                 None,
                 self.progress.clone(),
+                None,
             )
             .await?;
             let mut metadata = IndexMetadata {
@@ -1107,6 +1129,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 Some(fragment_ids.clone()),
                 None,
                 progress.clone(),
+                None,
             )
             .await?;
 

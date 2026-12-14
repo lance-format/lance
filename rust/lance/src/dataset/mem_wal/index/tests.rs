@@ -781,27 +781,29 @@ fn fts_from_metadata_preserves_format_version() {
 
     // From INVERTED_ROW_ADDR_DOMAIN_VERSION the two axes are independent, so
     // the posting format is read from the details and any of them can pair
-    // with version 4.
-    for expected_format_version in [
-        InvertedListFormatVersion::V1,
-        InvertedListFormatVersion::V2,
-        InvertedListFormatVersion::V3,
-    ] {
-        let details = pbold::InvertedIndexDetails {
-            posting_format_version: Some(expected_format_version.index_version()),
-            ..Default::default()
-        };
-        let config = FtsMemIndexPlugin::resolve_from_metadata(
-            "fts_idx",
-            &schema,
-            &fts_index_metadata_with_details(4, Some(details)),
-        )
-        .unwrap();
-        let config = fts_params(&config);
-        assert_eq!(
-            config.params.resolved_format_version(),
-            expected_format_version
-        );
+    // with version 4, or with version 5 (the preserving-folding version).
+    for index_version in [4, 5] {
+        for expected_format_version in [
+            InvertedListFormatVersion::V1,
+            InvertedListFormatVersion::V2,
+            InvertedListFormatVersion::V3,
+        ] {
+            let details = pbold::InvertedIndexDetails {
+                posting_format_version: Some(expected_format_version.index_version()),
+                ..Default::default()
+            };
+            let config = FtsMemIndexPlugin::resolve_from_metadata(
+                "fts_idx",
+                &schema,
+                &fts_index_metadata_with_details(index_version, Some(details)),
+            )
+            .unwrap();
+            let config = fts_params(&config);
+            assert_eq!(
+                config.params.resolved_format_version(),
+                expected_format_version
+            );
+        }
     }
 }
 
@@ -826,13 +828,41 @@ fn fts_from_metadata_rejects_unsupported_format_version() {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
-    // 4 (INVERTED_ROW_ADDR_DOMAIN_VERSION) is supported now; 5 is not.
-    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(5))
+    // 5 (INVERTED_PRESERVING_FOLDING_VERSION) is the newest supported
+    // version; 6 is not.
+    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(6))
         .unwrap_err();
     assert!(
-        err.to_string().contains("unsupported index_version 5"),
+        err.to_string().contains("unsupported index_version 6"),
         "{err}"
     );
+}
+
+/// The resolved params fold with the algorithm the segment's format version
+/// selects: the preserving one at version 5, the historical one before. The
+/// details are the same either way.
+#[rstest::rstest]
+#[case::v5(5, lance_tokenizer::AsciiFoldingPolicy::PreserveNonAscii)]
+#[case::v4(4, lance_tokenizer::AsciiFoldingPolicy::Historical)]
+fn fts_from_metadata_resolves_the_ascii_folding_policy_from_the_version(
+    #[case] index_version: i32,
+    #[case] expected: lance_tokenizer::AsciiFoldingPolicy,
+) {
+    let arrow_schema = create_test_schema();
+    let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+    let details = pbold::InvertedIndexDetails {
+        posting_format_version: Some(InvertedListFormatVersion::V3.index_version()),
+        ascii_folding: true,
+        ..Default::default()
+    };
+    let config = FtsMemIndexPlugin::resolve_from_metadata(
+        "fts_idx",
+        &schema,
+        &fts_index_metadata_with_details(index_version, Some(details)),
+    )
+    .unwrap();
+    let config = fts_params(&config);
+    assert_eq!(config.params.effective_ascii_folding_policy(), expected);
 }
 
 #[test]
