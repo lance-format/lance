@@ -51,7 +51,6 @@ from ..fragment import (
     FragmentMetadata,
 )
 from ..progress import FragmentWriteProgress as FragmentWriteProgress
-from ..progress import IndexProgress as IndexProgress
 from ..types import ReaderLike as ReaderLike
 from ..udf import BatchUDF as BatchUDF
 from .bitmap import Bitmap as Bitmap
@@ -794,13 +793,6 @@ class _Dataset:
         with_position: bool = False,
         index_segments: Optional[List[str]] = None,
     ): ...
-    def merge_index_metadata(
-        self,
-        index_uuid: str,
-        index_type: str,
-        batch_readhead: Optional[int] = None,
-        progress_callback: Optional[Callable[[IndexProgress], None]] = None,
-    ): ...
     def merge_existing_index_segments(self, segments: List[Index]) -> Index: ...
     def commit_existing_index_segments(
         self, index_name: str, column: str, segments: List[Union[IndexSegment, Index]]
@@ -834,7 +826,6 @@ class _Dataset:
         max_retries: Optional[int] = None,
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
-        *,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> _Dataset: ...
@@ -852,8 +843,8 @@ class _Dataset:
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
         commit_timeout: Optional[timedelta] = None,
-        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         append_idempotency_property: Optional[str] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(

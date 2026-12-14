@@ -21,6 +21,7 @@ use crate::encodings::physical::{
         FixedSizeListMiniBlockDecompressor, FixedSizeListShape,
         create_fixed_size_list_per_value_decompressor,
     },
+    fsst::FsstBlockDecompressor,
     general::FixedWidthGeneralPerValueDecompressor,
     packed::{
         FixedVariablePackedFieldDecoder, PackedStructVariableFixedPerValueDecompressor,
@@ -330,6 +331,9 @@ impl DecompressionStrategy for PlanarDecompressionStrategy<'_> {
                 bits.uncompressed_bits_per_value,
                 bits.packed_width()?,
             )?;
+        }
+        if let Some(Compression::Fsst(fsst)) = &description.compression {
+            return Ok(Box::new(FsstBlockDecompressor::try_new(fsst)?));
         }
         self.base.create_block_decompressor(description)
     }

@@ -417,6 +417,7 @@ impl FullZipScheduler {
                 // FixedFullZipDecoder::drain handles this case by producing AllNull output
                 // without touching the (empty) data buffer.
                 Ok(Box::new(FixedFullZipDecoder {
+                    rows_drained: 0,
                     details,
                     data,
                     num_rows,
@@ -1301,8 +1302,9 @@ impl StructuralPageScheduler for FullZipScheduler {
 ///
 /// We use a PerValueDecompressor because we will only be decompressing the
 /// requested data.  This decoder / scheduler does not do any read amplification.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FixedFullZipDecoder {
+    rows_drained: u64,
     details: Arc<FullZipDecodeDetails>,
     data: VecDeque<LanceBuffer>,
     offset_in_current: usize,
@@ -1396,7 +1398,15 @@ impl FixedFullZipDecoder {
             let bytes_avail = cur_buf.len() - self.offset_in_current;
             let offset_in_cur = self.offset_in_current;
 
-            let bytes_needed = num_rows as usize * self.total_bytes_per_value;
+            let bytes_needed = usize::try_from(num_rows)
+                .ok()
+                .and_then(|rows| rows.checked_mul(self.total_bytes_per_value))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Zipped byte range overflows for {num_rows} rows of {} bytes",
+                        self.total_bytes_per_value
+                    ))
+                })?;
             let mut rows_taken = num_rows;
             let task_slice = if bytes_needed >= bytes_avail {
                 self.offset_in_current = 0;
@@ -1420,9 +1430,136 @@ impl FixedFullZipDecoder {
             })
         }
     }
+
+    /// Walks control words across the next `num_rows` logical rows without mutating
+    /// cursor state, returning `(total_levels, visible_items)`.
+    fn scan_repeated_counts(&self, num_rows: u64) -> Result<(u64, u64)> {
+        let overflow = || Error::not_supported("Repeated zipped item count overflowed u64");
+        let bytes_per_word = self.details.bytes_per_word();
+        let mut rows_started = 0_u64;
+        let mut total_levels = 0_u64;
+        let mut visible_items = 0_u64;
+        let mut offset = self.offset_in_current;
+        for buf in &self.data {
+            while offset < buf.len() {
+                let bytes_avail = buf.len() - offset;
+                if bytes_per_word > bytes_avail {
+                    return Err(Error::corrupt_file_named(
+                        "fixed_full_zip",
+                        "truncated control word in decoded_bytes",
+                    ));
+                }
+                let control = self.details.ctrl_word_parser.parse_desc(
+                    &buf[offset..],
+                    self.details.max_rep,
+                    self.details.max_visible_def,
+                );
+                if control.is_new_row {
+                    if rows_started == num_rows {
+                        break;
+                    }
+                    rows_started += 1;
+                }
+                total_levels = total_levels.checked_add(1).ok_or_else(overflow)?;
+                let bytes_in_item = if control.is_visible {
+                    visible_items = visible_items.checked_add(1).ok_or_else(overflow)?;
+                    self.total_bytes_per_value
+                } else {
+                    bytes_per_word
+                };
+                if bytes_in_item > bytes_avail {
+                    return Err(Error::corrupt_file_named(
+                        "fixed_full_zip",
+                        "truncated item in decoded_bytes",
+                    ));
+                }
+                offset += bytes_in_item;
+            }
+            if rows_started == num_rows {
+                break;
+            }
+            offset = 0;
+        }
+        if rows_started < num_rows {
+            return Err(Error::invalid_input(format!(
+                "decoded_bytes requested {num_rows} rows, only {rows_started} available"
+            )));
+        }
+        Ok((total_levels, visible_items))
+    }
 }
 
 impl StructuralPageDecoder for FixedFullZipDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        if self.total_bytes_per_value == 0 {
+            let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
+                return Err(Error::internal(
+                    "FixedFullZipDecoder requires a fixed-width decompressor",
+                ));
+            };
+            // Zero stored bytes per row can still materialize values (e.g. a
+            // ConstantDecompressor or packed struct of constant children).
+            return decompressor
+                .decoded_size_bytes(num_rows)
+                .or_else(|| {
+                    let bits = decompressor.bits_per_value();
+                    (bits > 0)
+                        .then(|| {
+                            num_rows
+                                .checked_mul(bits)
+                                .map(|total_bits| total_bits.div_ceil(8))
+                        })
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    Error::not_supported(
+                        "decoded_bytes: zero-width fixed full-zip decompressor does not report a reliable size"
+                            .to_string(),
+                    )
+                });
+        }
+        let num_items = if self.details.ctrl_word_parser.has_rep() {
+            self.scan_repeated_counts(num_rows)?.1
+        } else {
+            num_rows
+        };
+        let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
+            return Err(Error::internal(
+                "FixedFullZipDecoder requires a fixed-width decompressor",
+            ));
+        };
+        decompressor
+            .decoded_size_bytes(num_items)
+            .or_else(|| {
+                let bits = decompressor.bits_per_value();
+                (bits > 0)
+                    .then(|| {
+                        num_items
+                            .checked_mul(bits)
+                            .map(|total_bits| total_bits.div_ceil(8))
+                    })
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                Error::not_supported(
+                    "decoded_bytes: fixed full-zip decompressor does not report a reliable size"
+                        .to_string(),
+                )
+            })
+    }
+
+    fn all_null_size(&self, num_rows: u64) -> Result<Option<RepeatedSizeEstimate>> {
+        if matches!(&self.details.value_decompressor, PerValueDecompressor::Fixed(codec) if codec.is_all_null())
+        {
+            self.decoded_repeated_bytes(num_rows, Some(0)).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn decoded_repeated_bytes(
         &self,
         num_rows: u64,
@@ -1431,43 +1568,103 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
         if num_rows == 0 {
             return Ok(RepeatedSizeEstimate::default());
         }
-        if bits_per_value != Some(0)
-            || self.details.def_meaning.as_ref() != [DefinitionInterpretation::AllValidItem]
-            || self.details.bytes_per_word() != 0
-            || self.total_bytes_per_value == 0
-            || self.total_bytes_per_value != self.bytes_per_value
-        {
-            return Err(Error::not_supported(
-                "Repeated byte planning is unavailable: expected a row-preserving fixed-width value plane",
-            ));
-        }
-        let overflow = || Error::not_supported("Repeated zipped byte count overflowed u64");
-        let available = self
-            .data
-            .iter()
-            .try_fold(0_u64, |bytes, data| {
-                bytes.checked_add(data.len() as u64).ok_or_else(overflow)
-            })?
-            .checked_sub(self.offset_in_current as u64)
-            .ok_or_else(|| Error::invalid_input("Zipped byte cursor exceeds loaded buffers"))?;
-        let bytes = num_rows
-            .checked_mul(self.bytes_per_value as u64)
-            .ok_or_else(overflow)?;
-        if bytes > available {
+        if num_rows > self.num_rows.saturating_sub(self.rows_drained) {
             return Err(Error::invalid_input(format!(
-                "Zipped byte planning for {num_rows} rows ({bytes} bytes) exceeds {available} scheduled bytes"
+                "Zipped planning requested {num_rows} rows with {} remaining",
+                self.num_rows.saturating_sub(self.rows_drained)
             )));
         }
-        // Sparse structure already mapped parent rows to these stored value slots.
-        // Its estimate adds schema-based expansion and builder allocation slack.
-        Ok(RepeatedSizeEstimate {
-            bytes,
-            max_items: num_rows,
-        })
+        let overflow = || Error::not_supported("Repeated zipped byte count overflowed u64");
+        let mut max_items = 0_u64;
+        let mut stored_bytes = 0_u64;
+        if self.total_bytes_per_value == 0 {
+            max_items = num_rows;
+        } else {
+            // Share the drain's checked control-word walk, but retain its cursor.
+            let mut cursor = self.clone();
+            let mut remaining = num_rows;
+            while remaining != 0 {
+                let task = cursor.slice_next_task(remaining)?;
+                if task.rows_in_buf == 0 || task.rows_in_buf > remaining {
+                    return Err(Error::corrupt_file_named(
+                        "fixed_full_zip",
+                        format!(
+                            "planned buffer contains {} row starts for {remaining} remaining rows",
+                            task.rows_in_buf
+                        ),
+                    ));
+                }
+                let PerValueDataBlock::Fixed(values) = &task.data else {
+                    return Err(Error::internal(
+                        "Fixed zipped planning received variable values",
+                    ));
+                };
+                max_items = max_items
+                    .checked_add(values.num_values)
+                    .ok_or_else(overflow)?;
+                stored_bytes = stored_bytes
+                    .checked_add(task.data.data_size())
+                    .ok_or_else(overflow)?;
+                remaining -= task.rows_in_buf;
+            }
+        }
+        let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
+            return Err(Error::internal(
+                "Fixed zipped planning requires a fixed-width decompressor",
+            ));
+        };
+        let decoded_bytes = decompressor
+            .decoded_size_bound(max_items)
+            .or_else(|| {
+                bits_per_value
+                    .and_then(|bits| max_items.checked_mul(bits).map(|bits| bits.div_ceil(8)))
+            })
+            .ok_or_else(|| {
+                Error::not_supported("Fixed zipped decompressor has no decoded-size bound")
+            })?;
+        // Match the reservation selected by FixedFullZipDecodeTask. Control
+        // words can suppress values, so its reservation count can be smaller
+        // than max_items, which also includes empty/null markers.
+        let reservation_items = if self.details.bytes_per_word() == 0 {
+            num_rows
+        } else {
+            stored_bytes / self.total_bytes_per_value as u64
+        };
+        let reservation_bytes = decompressor
+            .decoded_size_bytes(reservation_items)
+            .or_else(|| stored_bytes.checked_mul(2))
+            .ok_or_else(overflow)?;
+        // Per-buffer growth can retain up to twice the decoded values in
+        // addition to unused reservations. Zero-width requests account for
+        // materialized values in the enclosing field, leaving one growth
+        // allowance here. Other requests account for both allowances here.
+        let growth_factor = if bits_per_value == Some(0) { 1 } else { 2 };
+        let bytes = decoded_bytes
+            .checked_mul(growth_factor)
+            .and_then(|bytes| bytes.checked_add(reservation_bytes))
+            .and_then(|bytes| {
+                (self.details.def_meaning.len() as u64)
+                    .checked_add(1)?
+                    .checked_mul(64)?
+                    .checked_add(bytes)
+            })
+            .ok_or_else(overflow)?;
+        Ok(RepeatedSizeEstimate { bytes, max_items })
     }
 
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
+        let rows_drained = self
+            .rows_drained
+            .checked_add(num_rows)
+            .filter(|rows| *rows <= self.num_rows)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Zipped drain of {num_rows} rows exceeds {} remaining rows",
+                    self.num_rows.saturating_sub(self.rows_drained)
+                ))
+            })?;
         if self.total_bytes_per_value == 0 {
+            self.rows_drained = rows_drained;
             // No bytes per row: constant-null page with no ctrl-word bytes.
             // The decompressor (ConstantDecompressor) ignores its input and returns AllNull.
             return Ok(Box::new(FixedFullZipDecodeTask {
@@ -1492,6 +1689,7 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
             remaining -= task_item.rows_in_buf;
             task_data.push(task_item);
         }
+        self.rows_drained = rows_drained;
         Ok(Box::new(FixedFullZipDecodeTask {
             details: self.details.clone(),
             data: task_data,
@@ -2259,6 +2457,59 @@ impl VariableFullZipDecoder {
 }
 
 impl StructuralPageDecoder for VariableFullZipDecoder {
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        _bits_per_value: Option<u64>,
+    ) -> Result<RepeatedSizeEstimate> {
+        if num_rows == 0 {
+            return Ok(RepeatedSizeEstimate::default());
+        }
+        // Validate the requested selection before indexing its loaded structure.
+        let decoded_bytes = self.decoded_bytes(num_rows)?;
+        let end = self
+            .current_idx
+            .checked_add(usize::try_from(num_rows).map_err(|_| {
+                Error::not_supported("Repeated zipped row count does not fit usize")
+            })?)
+            .ok_or_else(|| Error::not_supported("Repeated zipped row range overflowed usize"))?;
+        let max_items = match &self.row_index {
+            VariableFullZipRowIndex::Flat => num_rows,
+            VariableFullZipRowIndex::Indexed { repdef_starts, .. } => {
+                let start = *repdef_starts.get(self.current_idx).ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "variable_full_zip",
+                        "missing repeated start position",
+                    )
+                })?;
+                let end = *repdef_starts.get(end).ok_or_else(|| {
+                    Error::corrupt_file_named("variable_full_zip", "missing repeated end position")
+                })?;
+                end.checked_sub(start).ok_or_else(|| {
+                    Error::corrupt_file_named("variable_full_zip", "reversed repeated positions")
+                })? as u64
+            }
+        };
+        // Restoring null slots may allocate offsets absent from the value plane.
+        // Include builder growth and per-layer bitmap rounding as well.
+        let overflow = || Error::not_supported("Repeated variable zipped bytes overflowed u64");
+        let offsets = max_items
+            .checked_add(1)
+            .and_then(|items| items.checked_mul(u64::from(self.bits_per_offset / 8)))
+            .ok_or_else(overflow)?;
+        let bytes = decoded_bytes
+            .checked_add(offsets)
+            .and_then(|bytes| bytes.checked_mul(2))
+            .and_then(|bytes| {
+                (self.details.def_meaning.len() as u64)
+                    .checked_add(2)?
+                    .checked_mul(64)?
+                    .checked_add(bytes)
+            })
+            .ok_or_else(overflow)?;
+        Ok(RepeatedSizeEstimate { bytes, max_items })
+    }
+
     fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
         if num_rows == 0 {
             return Ok(0);
@@ -2814,7 +3065,10 @@ pub(super) mod tests {
     use crate::encodings::physical::block::{
         CompressedBufferEncoder, CompressionConfig, CompressionScheme,
     };
+    use crate::encodings::physical::constant::ConstantDecompressor;
     use crate::encodings::physical::fsst::FsstPerValueEncoder;
+    #[cfg(feature = "zstd")]
+    use crate::encodings::physical::general::FixedWidthGeneralPerValueCompressor;
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::metadata::compressive_encoding::Compression;
     use crate::repdef::{ControlWordParser, DefinitionInterpretation};
@@ -2933,6 +3187,7 @@ pub(super) mod tests {
             }
         }
         let mut decoder = FixedFullZipDecoder {
+            rows_drained: 0,
             details: Arc::new(FullZipDecodeDetails {
                 value_decompressor: PerValueDecompressor::Fixed(Arc::new(MetadataOnly)),
                 def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
@@ -2949,32 +3204,19 @@ pub(super) mod tests {
             offset_in_current: 4,
             bytes_per_value: 4,
             total_bytes_per_value: 4,
-            num_rows: 7,
+            num_rows: 6,
         };
         assert_eq!(
             decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
             Default::default()
         );
-        for bits in [None, Some(32)] {
-            let error = decoder.decoded_repeated_bytes(1, bits).unwrap_err();
-            assert!(matches!(error, Error::NotSupported { .. }));
-            assert!(
-                error
-                    .to_string()
-                    .contains("row-preserving fixed-width value plane")
-            );
-        }
-        Arc::get_mut(&mut decoder.details).unwrap().def_meaning =
-            Arc::from([DefinitionInterpretation::NullableItem]);
-        assert!(matches!(
-            decoder.decoded_repeated_bytes(1, Some(0)),
-            Err(Error::NotSupported { .. })
-        ));
-        Arc::get_mut(&mut decoder.details).unwrap().def_meaning =
-            Arc::from([DefinitionInterpretation::AllValidItem]);
+        let error = decoder.decoded_repeated_bytes(1, None).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("decoded-size bound"));
+        assert!(decoder.decoded_repeated_bytes(1, Some(32)).unwrap().bytes >= 4);
         for rows in [1, 3, 6, 1] {
             let estimate = decoder.decoded_repeated_bytes(rows, Some(0)).unwrap();
-            assert_eq!(estimate.bytes, rows * 4);
+            assert!(estimate.bytes >= rows * 4);
             assert_eq!(estimate.max_items, rows);
         }
         assert_eq!(decoder.offset_in_current, 4);
@@ -2982,16 +3224,13 @@ pub(super) mod tests {
         let error = decoder
             .decoded_repeated_bytes(u64::MAX, Some(0))
             .unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(error.to_string().contains("overflowed u64"));
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("6 remaining"));
         let error = decoder.decoded_repeated_bytes(7, Some(0)).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("exceeds 24 scheduled bytes"));
+        assert!(error.to_string().contains("6 remaining"));
         drop(decoder.drain(2).unwrap());
-        assert_eq!(
-            decoder.decoded_repeated_bytes(4, Some(0)).unwrap().bytes,
-            16
-        );
+        assert!(decoder.decoded_repeated_bytes(4, Some(0)).unwrap().bytes >= 16);
         drop(decoder.drain(4).unwrap());
         assert_eq!(
             decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
@@ -2999,7 +3238,89 @@ pub(super) mod tests {
         );
         let error = decoder.decoded_repeated_bytes(1, Some(0)).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("exceeds 0 scheduled bytes"));
+        assert!(error.to_string().contains("0 remaining"));
+    }
+
+    #[test]
+    fn zero_width_planning_respects_remaining_rows() {
+        let mut decoder = FixedFullZipDecoder {
+            rows_drained: 0,
+            details: Arc::new(FullZipDecodeDetails {
+                value_decompressor: PerValueDecompressor::Fixed(Arc::new(
+                    ConstantDecompressor::new(None),
+                )),
+                def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+                ctrl_word_parser: ControlWordParser::new(0, 0),
+                is_padded: false,
+                max_rep: 0,
+                max_visible_def: 0,
+            }),
+            data: Default::default(),
+            offset_in_current: 0,
+            bytes_per_value: 0,
+            total_bytes_per_value: 0,
+            num_rows: 3,
+        };
+        assert_eq!(decoder.all_null_size(3).unwrap().unwrap().max_items, 3);
+        assert!(matches!(
+            decoder.decoded_repeated_bytes(4, None),
+            Err(Error::InvalidInput { .. })
+        ));
+        decoder.drain(2).unwrap().decode().unwrap();
+        assert_eq!(decoder.all_null_size(1).unwrap().unwrap().max_items, 1);
+        assert!(matches!(
+            decoder.decoded_repeated_bytes(2, None),
+            Err(Error::InvalidInput { .. })
+        ));
+        decoder.drain(1).unwrap().decode().unwrap();
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, None).unwrap(),
+            Default::default()
+        );
+        assert!(matches!(
+            decoder.decoded_repeated_bytes(1, None),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn test_fixed_fullzip_decoded_bytes_accounts_for_zero_width_constant_expansion() {
+        use crate::encodings::physical::constant::TypedConstantPerValueDecompressor;
+
+        let bound_const = TypedConstantPerValueDecompressor::try_new(
+            Some(&DataType::FixedSizeBinary(257)),
+            LanceBuffer::from(vec![0xAB; 257]),
+        )
+        .unwrap();
+        let make_decoder = |decompressor: Arc<dyn FixedPerValueDecompressor>| FixedFullZipDecoder {
+            rows_drained: 0,
+            details: Arc::new(FullZipDecodeDetails {
+                value_decompressor: PerValueDecompressor::Fixed(decompressor),
+                ctrl_word_parser: ControlWordParser::NIL,
+                def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+                max_rep: 0,
+                max_visible_def: 0,
+                is_padded: false,
+            }),
+            data: std::collections::VecDeque::new(),
+            offset_in_current: 0,
+            bytes_per_value: 0,
+            total_bytes_per_value: 0,
+            num_rows: 100,
+        };
+
+        let bound_decoder = make_decoder(Arc::new(bound_const));
+        assert_eq!(bound_decoder.decoded_bytes(0).unwrap(), 0);
+        assert_eq!(bound_decoder.decoded_bytes(100).unwrap(), 100 * 257);
+
+        let unbound_const =
+            TypedConstantPerValueDecompressor::try_new(None, LanceBuffer::from(vec![0xAB; 257]))
+                .unwrap();
+        let unbound_decoder = make_decoder(Arc::new(unbound_const));
+        assert!(matches!(
+            unbound_decoder.decoded_bytes(100),
+            Err(Error::NotSupported { .. })
+        ));
     }
 
     #[test]
@@ -3969,10 +4290,15 @@ pub(super) mod tests {
         compressor: &dyn PerValueCompressor,
         values: &[&str],
     ) -> VariableFullZipDecoder {
-        use crate::repdef::{ControlWordParser, DefinitionInterpretation};
-
         let array = StringArray::from_iter_values(values.iter().copied());
-        let (encoded, encoding) = compressor.compress(DataBlock::from_array(array)).unwrap();
+        compressed_full_zip_page(compressor, DataBlock::from_array(array))
+    }
+
+    fn compressed_full_zip_page(
+        compressor: &dyn PerValueCompressor,
+        values: DataBlock,
+    ) -> VariableFullZipDecoder {
+        let (encoded, encoding) = compressor.compress(values).unwrap();
         let PerValueDataBlock::Variable(encoded) = encoded else {
             panic!("variable-width compressor returned a fixed-width block");
         };
@@ -4027,11 +4353,46 @@ pub(super) mod tests {
         VariableFullZipDecoder::new(
             details,
             std::collections::VecDeque::from([LanceBuffer::from(zipped)]),
-            values.len() as u64,
+            encoded.num_values,
             32,
             32,
         )
         .unwrap()
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_fullzip_general_rows_share_page_only_until_decode() {
+        let rows = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+            4,
+            Arc::new(UInt8Array::from_iter_values(0..12)),
+            None,
+        );
+        let compressor = FixedWidthGeneralPerValueCompressor::new(CompressionConfig::new(
+            CompressionScheme::Zstd,
+            Some(0),
+        ));
+        let mut decoder =
+            compressed_full_zip_page(&compressor, DataBlock::from_array(rows.clone()));
+        let page = decoder.data.clone().into_buffer();
+        let task = decoder.drain(2).unwrap();
+        drop(decoder);
+        assert!(page.strong_count() > 1, "partial drain copied the frames");
+
+        let decoded = task.decode().unwrap();
+        assert_eq!(
+            page.strong_count(),
+            1,
+            "output retained the compressed page"
+        );
+        let actual = make_array(
+            decoded
+                .data
+                .into_arrow(rows.data_type().clone(), true)
+                .unwrap(),
+        );
+        assert_eq!(actual.as_ref(), &rows.slice(0, 2));
     }
 
     #[cfg(feature = "zstd")]
@@ -4398,6 +4759,7 @@ pub(super) mod tests {
         let mut data = VecDeque::new();
         data.push_back(crate::buffer::LanceBuffer::from(buf));
         let mut decoder = super::FixedFullZipDecoder {
+            rows_drained: 0,
             details,
             data,
             offset_in_current: 0,

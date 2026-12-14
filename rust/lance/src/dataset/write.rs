@@ -45,7 +45,9 @@ pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;
 pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 pub use lance_table_runtime::write::{
-    AutoCleanupParams, ExternalBlobMode, GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode,
+    AutoCleanupParams, DeletionArtifacts, DeletionWriteOptions, ExternalBlobMode, FragmentDeletion,
+    GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, UpdatedDeletionFile, WriteMode,
+    WrittenFragments,
 };
 pub(crate) use lance_table_runtime::write::{
     cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,
@@ -2092,10 +2094,7 @@ mod tests {
         }
 
         assert_eq!(scan_sorted_ids(&dataset).await, (0..5).collect::<Vec<_>>());
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..5).collect::<Vec<_>>());
 
         // Test validation: cannot specify both target_bases and target_base_names_or_paths
@@ -2195,10 +2194,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(file_bases, vec![Some(2), Some(1)]);
 
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, vec![0, 1]);
     }
 
@@ -2313,6 +2309,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_base_write_read_with_base_scoped_storage_options() {
+        use crate::dataset::builder::DatasetBuilder;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
@@ -2366,8 +2363,8 @@ mod tests {
             );
         }
 
-        // Reopen with the base options carried by the writer.
-        let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
+        // Reopen with the same flat options and scan through the base store.
+        let dataset = DatasetBuilder::from_uri(primary_dir.as_str())
             .with_storage_options(scoped_options)
             .load()
             .await
@@ -2473,10 +2470,7 @@ mod tests {
                 .all(|file| file.base_id == Some(2))
         }));
 
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..2).collect::<Vec<_>>());
 
         // Test validation: cannot specify initial_bases in OVERWRITE mode
@@ -2609,10 +2603,7 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..3).chain(0..2).chain(0..4).collect();
         expected.sort_unstable();
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
 
         // Test validation: cannot specify initial_bases in APPEND mode
@@ -3992,10 +3983,7 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..6).chain(0..9).chain(0..6).collect();
         expected.sort_unstable();
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
     }
 
@@ -4089,10 +4077,7 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..3).chain(0..9).chain(0..6).collect();
         expected.sort_unstable();
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
 
         // Cannot be combined with explicit target bases.
@@ -4220,10 +4205,7 @@ mod tests {
             .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
             .collect();
         assert_eq!(file_bases, vec![None, Some(1), Some(2)]);
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&create_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..9).collect::<Vec<_>>());
     }
 

@@ -92,7 +92,7 @@ use tracing::{Instrument, instrument};
 use crate::Dataset;
 use crate::dataset::blob::{BlobMaterializationContext, MaterializedBlobBatch};
 use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
-use crate::dataset::fragment_slice::validate_physical_rows;
+use crate::dataset::fragment_slice::{has_repeated_fragment_ids, validate_physical_rows};
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size,
 };
@@ -105,7 +105,7 @@ use super::read_budget::{
     self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
     UnitSplitter,
 };
-use super::scalar_index::ScalarIndexExec;
+use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };
@@ -2711,7 +2711,7 @@ impl FilteredReadExec {
             IndexExprResultWireFormat::ThreeVariant,
         ]
         .iter()
-        .any(|format| schema.fields() == format.schema().fields())
+        .any(|format| format.matches_schema(schema))
     }
 
     /// The input columns that carry through to the output: identity columns
@@ -3075,6 +3075,7 @@ impl FilteredReadExec {
                         Error::internal("Index search did not yield any results".to_string())
                     })??;
                     let mut idx = EvaluatedIndex::try_from_arrow(&index_search_result)?;
+                    idx.index_result = finalize_to_row_addrs(&dataset, idx.index_result).await?;
                     // `overlay_block` is always constructed as a block list (see
                     // `Scanner::stale_rows_block_mask`), so `block_list()` is always `Some`.
                     if let Some(block_list) =
@@ -3310,19 +3311,12 @@ impl FilteredReadExec {
             || options.physical_row_addr_prefilter.is_some()
             || options.overlay_block.is_some()
             || options.with_deleted_rows
+            || options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
         {
             return Ok(None);
-        }
-        // Ranges are keyed by fragment ID. Two occurrences of the same fragment
-        // can require different slices, so leave that page to the outer limit.
-        if let Some(fragments) = &options.fragments {
-            let mut ids = HashSet::with_capacity(fragments.len());
-            if !fragments
-                .iter()
-                .all(|fragment| ids.insert(fragment.id as u32))
-            {
-                return Ok(None);
-            }
         }
 
         let options = options.clone().with_scan_range_after_filter(range)?;
@@ -4465,39 +4459,45 @@ impl ExecutionPlan for FilteredReadExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let options = &self.options;
         if self.row_stream_input().is_some() {
             return None;
         }
         // TODO: Support multiple partitions in the future by coordinating limits across partitions
         if matches!(
-            self.options.threading_mode,
+            options.threading_mode,
             FilteredReadThreadingMode::MultiplePartitions(_)
         ) {
             return None;
         }
         let limit = limit?;
 
-        if self.dataset.manifest.uses_stable_row_ids() {
+        if self.dataset.manifest.uses_stable_row_ids()
+            || options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
+        {
             return None;
         }
 
-        let mut updated_options = self.options.clone();
+        let mut updated_options = options.clone();
 
-        if self.options.full_filter.is_none() && self.options.refine_filter.is_none() {
+        if options.full_filter.is_none() && options.refine_filter.is_none() {
             // A before-filter range trims raw scan positions, which is only valid for
             // an unindexed full scan. With an index_input (e.g. an external row mask or
             // a scalar-index result) the rows are selected by that input, so a pre-range
             // would apply before selection and keep the wrong rows; leave the limit to a
             // node above the read instead.
-            if self.options.scan_range_before_filter.is_some()
-                || self.options.physical_row_addr_prefilter.is_some()
+            if options.scan_range_before_filter.is_some()
+                || options.physical_row_addr_prefilter.is_some()
                 || self.index_input().is_some()
             {
                 return None;
             }
             updated_options.scan_range_before_filter = Some(0..(limit as u64));
         } else {
-            if self.options.scan_range_after_filter.is_some() {
+            if options.scan_range_after_filter.is_some() {
                 return None;
             }
             updated_options.scan_range_after_filter = Some(0..(limit as u64));
@@ -4555,7 +4555,7 @@ mod tests {
         scalar::{ScalarIndexParams, expression::create_filter_plan},
     };
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
     use tracing_subscriber::{
         Layer,
@@ -5263,10 +5263,14 @@ mod tests {
     /// Pruning must use the upper bound of an inexact result. The lower bound alone contains row
     /// 3, while row 13 is only a possible match in the upper bound and must still be read.
     #[rstest]
-    #[case::address(false)]
-    #[case::stable(true)]
+    #[case::address(false, MaskDomain::RowAddress)]
+    #[case::stable(true, MaskDomain::RowAddress)]
+    #[case::stable_ids(true, MaskDomain::RowId)]
     #[tokio::test]
-    async fn test_refined_index_prunes_from_upper_bound(#[case] uses_stable_row_ids: bool) {
+    async fn test_refined_index_prunes_from_upper_bound(
+        #[case] uses_stable_row_ids: bool,
+        #[case] domain: MaskDomain,
+    ) {
         let (_tmp_path, dataset) = metadata_pruning_dataset(uses_stable_row_ids).await;
 
         let mut fragments = dataset.fragments().as_ref().clone();
@@ -5274,17 +5278,16 @@ mod tests {
             fragment.physical_rows = None;
             fragment.files[0].path = "must-not-open.lance".to_string();
         }
-        // The index mask is always address-domain, regardless of whether the
-        // dataset uses stable row ids — only the physical read underneath cares
-        // about that distinction.
-        let candidate =
-            |fragment_id, offset| -> u64 { RowAddress::new_from_parts(fragment_id, offset).into() };
-        let definite_row = candidate(0, 3);
-        let possible_row = candidate(1, 3);
+        // Row 13 is at offset 3 in fragment 1.
+        let possible_row = match domain {
+            MaskDomain::RowAddress => RowAddress::new_from_parts(1, 3).into(),
+            MaskDomain::RowId => 13,
+        };
         let result = IndexExprResult::new(
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row])),
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row, possible_row])),
-        );
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3])),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3, possible_row])),
+        )
+        .with_domain(domain);
         let index_input = index_result_input(result, &fragments);
 
         let options =

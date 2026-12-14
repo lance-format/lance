@@ -384,10 +384,10 @@ impl Scanner {
     }
 
     pub(super) fn index_expr_result_format(&self) -> IndexExprResultWireFormat {
-        if self.relational_algebra_version > 1 {
+        if self.relational_algebra_version > 2 {
             IndexExprResultWireFormat::TwoMask
         } else {
-            // In version 1 we used the legacy three-variant format for index expr results
+            // Version 2 adds the domain tag without changing the interval encoding.
             IndexExprResultWireFormat::ThreeVariant
         }
     }

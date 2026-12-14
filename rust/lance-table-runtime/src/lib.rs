@@ -23,7 +23,7 @@ pub mod session;
 pub mod take;
 pub mod write;
 
-pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook};
+pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFragments};
 
 #[doc(hidden)]
 pub mod base;

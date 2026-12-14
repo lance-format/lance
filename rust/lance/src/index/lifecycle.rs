@@ -53,7 +53,8 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
+    normalize_staged_coverage, normalize_staged_publication,
+    plain_fts_coverage_requires_verification, prune_stale_segment_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
     restore_staged_v0_sources, with_local_optimize_coverage,
 };
@@ -62,12 +63,12 @@ use crate::index::scalar::{
     index_matches_criteria,
 };
 use crate::index::segment::{
-    index_is_usable, merged_minor_version, retain_committed_inverted_files,
-    segment_has_bitmap_details, segment_has_bloomfilter_details, segment_has_btree_details,
-    segment_has_fmindex_details, segment_has_inverted_details, segment_has_label_list_details,
-    segment_has_minhashlsh_details, segment_has_ngram_details, segment_has_rtree_details,
-    segment_has_vector_details, segment_has_zonemap_details, validate_segment_index_details,
-    validate_segment_metadata, validate_segment_params_compatible,
+    index_is_usable, merged_minor_version, segment_has_bitmap_details,
+    segment_has_bloomfilter_details, segment_has_btree_details, segment_has_fmindex_details,
+    segment_has_inverted_details, segment_has_label_list_details, segment_has_minhashlsh_details,
+    segment_has_ngram_details, segment_has_rtree_details, segment_has_vector_details,
+    segment_has_zonemap_details, validate_segment_index_details, validate_segment_metadata,
+    validate_segment_params_compatible,
 };
 use crate::index::statistics::{
     IndexDescriptionImpl, collect_index_segment_statistics, index_statistics_frag_reuse,
@@ -235,48 +236,9 @@ pub(super) async fn build_index_metadata_from_segments(
             dataset_version,
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
-        let finalized = if is_inverted_index {
-            let staged_files = (!file_metadata_sizes.is_empty()).then(|| {
-                file_metadata_sizes
-                    .iter()
-                    .map(
-                        |(path, &(size_bytes, meta_size))| lance_table::format::IndexFile {
-                            path: path.clone(),
-                            size_bytes,
-                            file_metadata_size_bytes: Some(meta_size),
-                        },
-                    )
-                    .collect()
-            });
-            let metadata = IndexMetadata {
-                uuid,
-                name: index_name.to_string(),
-                fields: fields.clone(),
-                covering_fields: covering_fields.clone(),
-                dataset_version,
-                fragment_bitmap: Some(fragment_bitmap.clone()),
-                index_details: Some(index_details.clone()),
-                index_version,
-                created_at: Some(chrono::Utc::now()),
-                base_id: None,
-                files: staged_files,
-                clustering_id,
-                metadata: metadata.clone(),
-                local_fragment_aliases: Default::default(),
-                minor_version,
-            };
-            crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
-                .await?
-        } else {
-            None
-        };
-        let mut files = match finalized {
-            Some(files) => files,
-            None => {
-                let index_dir = dataset.indices_dir().join(uuid.to_string());
-                list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
-            }
-        };
+        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let mut files =
+            list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
         files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
             if file.file_metadata_size_bytes.is_none()
@@ -287,7 +249,7 @@ pub(super) async fn build_index_metadata_from_segments(
             }
         }
         if is_inverted_index {
-            retain_committed_inverted_files(&mut files);
+            scalar::inverted::validate_segment_root(uuid, &files)?;
             if !covering_fields.is_empty() {
                 files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
             }
@@ -652,21 +614,32 @@ impl Dataset {
         Ok(catchup_of(&speculative)? != catchup_of(indices)?)
     }
 
-    /// The tagged reader's derived index listing for this snapshot, with the
-    /// flag telling whether a segment is absent from it only because its
-    /// format marker could not be read.
-    ///
-    /// [`DatasetIndexExt::load_indices`] drops the flag once it has decided
-    /// whether to cache; a caller that caches a SECOND derivation of its own
-    /// (the FRI query plan) needs the same flag for the same reason, so the
-    /// decision is made from one source here instead of re-derived from the
-    /// plan's contents.
-    pub(crate) async fn derived_index_listing(&self) -> Result<DerivedIndexListing> {
+    /// Pruning compares coverage across the table. Remapping publishes only
+    /// one segment, so verify only its logical index (including all siblings).
+    pub(crate) async fn derived_index_listing(
+        &self,
+        name: Option<&str>,
+    ) -> Result<DerivedIndexListing> {
         let indices = load_all_indices(self).await?;
-        self.derive_index_listing(indices).await
+        let mut listing = self.derive_index_listing(indices).await?;
+        let needs_proof = |segment: &IndexMetadata| {
+            name.is_none_or(|name| segment.name == name)
+                && plain_fts_coverage_requires_verification(segment)
+        };
+        if self.manifest.uses_stable_row_ids() && listing.indices.iter().any(needs_proof) {
+            for segment in Arc::make_mut(&mut listing.indices)
+                .iter_mut()
+                .filter(|s| needs_proof(s))
+            {
+                self.verify_fts_coverage(std::slice::from_mut(segment))
+                    .await?;
+            }
+        }
+        Ok(listing)
     }
 
-    /// [`Self::derived_index_listing`] for a commit listing the caller already loaded.
+    /// Shared discovery and fragment reuse must not read historical FTS
+    /// publications. Verify coverage after selecting the logical index.
     pub(super) async fn derive_index_listing(
         &self,
         indices: Arc<Vec<IndexMetadata>>,
@@ -685,27 +658,22 @@ impl Dataset {
         } else {
             indices
         };
-        let tagged = indices
-            .iter()
-            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
-            .map(|fri| fri.index_version);
-        match tagged {
-            // Legacy FRI index version 0 already had its fragment coverage
-            // remapped in load_all_indices().
-            None | Some(0) => Ok(DerivedIndexListing {
+        match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
+            // Legacy FRI coverage was already remapped by load_all_indices.
+            None
+            | Some(IndexMetadata {
+                index_version: 0, ..
+            }) => Ok(DerivedIndexListing {
                 indices: filter_unusable(indices),
                 unverifiable: BTreeSet::new(),
                 empty_segments: HashSet::new(),
             }),
-            Some(1) => {
-                let fri = indices
-                    .iter()
-                    .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
-                    .expect("the v1 FRI entry was just located");
+            Some(fri) if fri.index_version == 1 => {
                 frag_reuse_reader::load_indices(self, fri, &indices).await
             }
-            Some(version) => Err(Error::not_supported(format!(
-                "FRI index_version {version} is unsupported. Please upgrade to a newer version",
+            Some(fri) => Err(Error::not_supported(format!(
+                "FRI index_version {} is unsupported. Please upgrade to a newer version",
+                fri.index_version,
             ))),
         }
     }
@@ -822,9 +790,8 @@ pub struct DerivedIndexListing {
     pub indices: Arc<Vec<IndexMetadata>>,
     /// Usable segments omitted from the query listing after deriving empty coverage.
     pub empty_segments: HashSet<Uuid>,
-    /// Logical indices with at least one segment whose format marker could not
-    /// be read; empty when every segment was verified. Those indices' listings
-    /// hold for this call alone.
+    /// Logical indices with at least one segment whose coverage could not be
+    /// verified. Those indices' listings hold for this call alone.
     pub unverifiable: BTreeSet<String>,
 }
 
@@ -1914,7 +1881,8 @@ impl DatasetIndexExt for Dataset {
             .collect();
 
         let mut results = Vec::with_capacity(grouped.len());
-        for segments in grouped {
+        for mut segments in grouped {
+            self.verify_fts_coverage(&mut segments).await?;
             let desc = IndexDescriptionImpl::try_new(segments, self).await?;
             results.push(Arc::new(desc) as Arc<dyn IndexDescription>);
         }
@@ -1930,9 +1898,20 @@ impl DatasetIndexExt for Dataset {
             .await
     }
 
+    async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
+        let mut segments: Vec<_> = self
+            .load_indices()
+            .await?
+            .iter()
+            .filter(|idx| idx.name == name)
+            .cloned()
+            .collect();
+        self.verify_fts_coverage(&mut segments).await?;
+        Ok(segments)
+    }
+
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
-        // A cached listing still belongs to the branch incarnation that
-        // supplied it. Validate the registration before serving a cache hit.
+        // Cached listings belong to the branch incarnation that supplied them.
         self.table_view()
             .ensure_branch_exists_for_index_read()
             .await?;
@@ -2106,12 +2085,13 @@ impl DatasetIndexExt for Dataset {
         // TODO: At some point we should just fail if the index details are missing and ask the user to
         // retrain the index.
         indices.sort_by_key(|idx| idx.fields[0]);
-        let indice_by_field = indices.into_iter().chunk_by(|idx| idx.fields[0]);
-        for (field_id, indices) in &indice_by_field {
-            let indices = indices.collect::<Vec<_>>();
-            let has_multiple = indices.len() > 1;
-            for idx in indices {
-                let field = self.schema().field_by_id(field_id);
+        for group in indices
+            .as_slice()
+            .chunk_by(|a, b| a.fields[0] == b.fields[0])
+        {
+            let has_multiple = group.len() > 1;
+            for &idx in group {
+                let field = self.schema().field_by_id(idx.fields[0]);
                 if let Some(field) = field
                     && index_matches_criteria(
                         idx,
@@ -2134,7 +2114,10 @@ impl DatasetIndexExt for Dataset {
                     // bitmap appropriately and fall back to scanning unindexed data.
                     // Other index types can be skipped if empty since they're optional optimizations.
                     if non_empty || is_fts_index {
-                        return Ok(Some(idx.clone()));
+                        let mut selected = idx.clone();
+                        self.verify_fts_coverage(std::slice::from_mut(&mut selected))
+                            .await?;
+                        return Ok(Some(selected));
                     }
                 }
             }

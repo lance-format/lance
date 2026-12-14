@@ -96,6 +96,7 @@ def get_reviews_for_pr(pr_number: int) -> list[str]:
             "gh",
             "api",
             f"repos/{REPO}/pulls/{pr_number}/reviews",
+            "--paginate",
             "--jq",
             ".[].user.login",
         ],
@@ -103,7 +104,9 @@ def get_reviews_for_pr(pr_number: int) -> list[str]:
         text=True,
     )
     if result.returncode != 0:
-        return []
+        raise SystemExit(
+            f"Could not fetch all reviews for PR #{pr_number}: {result.stderr.strip()}"
+        )
 
     return [u for u in result.stdout.strip().split("\n") if u]
 
@@ -143,6 +146,11 @@ def main():
     print("Fetching reviews...", file=sys.stderr)
     review_counts: dict[str, int] = defaultdict(int)
     cached_prs = cache.get("pr_reviews", {})
+    if not cache.get("reviews_paginated"):
+        # Old entries may be a single full page or a failed request saved as [].
+        cached_prs = {
+            key: users for key, users in cached_prs.items() if 0 < len(users) < 30
+        }
     uncached_count = 0
 
     for i, pr_num in enumerate(pr_numbers):
@@ -161,6 +169,7 @@ def main():
             print(f"  Processed {i + 1}/{len(pr_numbers)} PRs...", file=sys.stderr)
 
     cache["pr_reviews"] = cached_prs
+    cache["reviews_paginated"] = True
     save_cache(cache)
 
     if uncached_count > 0:

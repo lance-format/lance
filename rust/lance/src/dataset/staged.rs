@@ -22,7 +22,10 @@ use lance_table::transaction::action::{
 use uuid::Uuid;
 
 use super::transaction::{Operation, Transaction};
-use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
+use super::{
+    CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams,
+    WrittenFragments,
+};
 use crate::datatypes::Schema;
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
@@ -162,6 +165,13 @@ struct StagedState {
     requires_original_version: bool,
 }
 
+pub struct StagedIndices {
+    pub(crate) metadata: Arc<Vec<IndexMetadata>>,
+    // Appends preserve existing fragments. Verify their index claims against
+    // the committed history, never against the synthetic STAGED_VERSION.
+    pub(crate) base: Arc<Dataset>,
+}
+
 impl Dataset {
     pub(crate) fn ensure_published(&self) -> Result<()> {
         if self.manifest.version == STAGED_VERSION {
@@ -172,7 +182,11 @@ impl Dataset {
         Ok(())
     }
 
-    fn with_staged_manifest(&self, mut manifest: Manifest, indices: Vec<IndexMetadata>) -> Self {
+    fn with_staged_manifest(
+        self: &Arc<Self>,
+        mut manifest: Manifest,
+        indices: Vec<IndexMetadata>,
+    ) -> Self {
         manifest.version = STAGED_VERSION;
         // Not a committed manifest. A fresh location keeps the snapshot out of
         // the committed manifest cache.
@@ -191,9 +205,12 @@ impl Dataset {
             identity: Some(identity),
             last_modified: None,
         };
-        let mut dataset = self.clone();
+        let mut dataset = self.as_ref().clone();
         dataset.set_manifest(Arc::new(manifest), location);
-        dataset.staged_indices = Some(Arc::new(indices));
+        dataset.staged_indices = Some(Arc::new(StagedIndices {
+            metadata: Arc::new(indices),
+            base: self.clone(),
+        }));
         dataset
     }
 
@@ -305,7 +322,7 @@ impl StagedTransaction {
         let target = self.append_dataset()?;
         let written = InsertBuilder::new(target)
             .with_params(params)
-            .execute_uncommitted(batches)
+            .write_uncommitted_fragments(batches)
             .await?;
         self.stage_append(written)
     }
@@ -331,7 +348,7 @@ impl StagedTransaction {
         let target = self.append_dataset()?;
         let written = InsertBuilder::new(target)
             .with_params(params)
-            .execute_uncommitted_stream(source)
+            .write_uncommitted_fragments_stream(source)
             .await?;
         self.stage_append(written)
     }
@@ -365,18 +382,14 @@ impl StagedTransaction {
         Ok(())
     }
 
-    fn stage_append(&mut self, written: Transaction) -> Result<()> {
-        let fragments = match written.operation {
-            Operation::Append { fragments } => fragments,
-            other => {
-                return Err(Error::internal(format!(
-                    "Uncommitted append {} for staged transaction {} returned {}",
-                    written.uuid,
-                    self.id,
-                    other.name()
-                )));
-            }
-        };
+    fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
+        if !matches!(written.mode, WriteMode::Append) {
+            return Err(Error::internal(format!(
+                "Uncommitted append for staged transaction {} returned {:?}",
+                self.id, written.mode
+            )));
+        }
+        let fragments = written.fragments;
         if fragments.is_empty() {
             return Ok(());
         }

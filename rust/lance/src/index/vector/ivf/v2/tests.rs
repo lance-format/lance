@@ -3187,7 +3187,27 @@ async fn test_distributed_vector_grouped_build_allows_concurrent_group_execution
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
         IndexType::IvfPq => {
-            let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
+            // Fix both models so random training cannot introduce a tie at K.
+            // Each segment's heap can keep a different row at a tied cutoff.
+            let centers = generate_random_array_with_seed::<Float32Type>(
+                TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
+                [7; 32],
+            );
+            let centers =
+                FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
+            let ivf_params =
+                IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers))
+                    .unwrap();
+            let codebook = generate_random_array_with_seed::<Float32Type>(
+                TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
+                [8; 32],
+            );
+            let residuals: Float32Array = codebook.unary(|x| x - 0.5);
+            let pq_params = PQBuildParams::with_codebook(
+                TWO_FRAG_NUM_SUBVECTORS,
+                TWO_FRAG_NUM_BITS,
+                Arc::new(residuals),
+            );
             VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
         }
         IndexType::IvfSq => {
@@ -5383,7 +5403,7 @@ async fn test_merge_existing_hnsw_segments_rejects_mismatched_build_params() {
 }
 
 #[tokio::test]
-async fn test_merge_index_metadata_reports_progress() {
+async fn test_merge_segments_reports_progress() {
     const INDEX_NAME: &str = "vector_idx";
 
     let test_dir = TempStrDir::default();
@@ -10438,7 +10458,7 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
         "the cloned index should not use the clone's primary index directory"
     );
 
-    let cloned = crate::utils::test::reopen_with_base_bindings(&cloned)
+    let cloned = crate::DatasetBuilder::from_uri(&clone_uri)
         .with_session(Arc::new(crate::session::Session::default()))
         .load()
         .await

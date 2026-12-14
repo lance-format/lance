@@ -10,8 +10,8 @@ use humantime::format_duration;
 use lance_core::datatypes::{NullabilityComparison, Schema};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
-use lance_core::{Error, Result, is_system_column};
-use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_core::{Error, Result};
+use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
@@ -28,8 +28,11 @@ use crate::commit::{
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
-use super::representation::TableRepresentation;
-use super::schema::{blob_write_comparison_schemas, schema_compare_options};
+use super::schema::{
+    check_write_schema_compatible, convert_stream_to_table_representation,
+    resolve_effective_write_version, schema_compare_options, validate_v1_v2_append_compatibility,
+    validate_write_input_schema,
+};
 use super::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook,
     WriteStats,
@@ -37,6 +40,20 @@ use super::{
 use super::{
     cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
 };
+
+/// Physical fragments and schema written by [`InsertBuilder`] without
+/// wrapping them in a [`Transaction`].
+#[derive(Debug, Clone)]
+pub struct WrittenFragments {
+    /// Newly written data fragments.
+    pub fragments: Vec<Fragment>,
+    /// Resolved write schema (including assigned field IDs and any blob promotion).
+    pub schema: Schema,
+    /// Effective file format version used to write the fragments.
+    pub storage_version: ConcreteFileVersion,
+    /// Effective write mode resolved against the destination.
+    pub mode: WriteMode,
+}
 
 /// Insert or create a new dataset.
 ///
@@ -175,7 +192,8 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
-        let (transaction, context) = self.write_uncommitted_impl(data, false).await?;
+        let (written, context) = self.write_uncommitted_fragments_impl(data, false).await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         let table = self.do_commit(&context, transaction, &stages).await?;
         scope.finish();
@@ -207,9 +225,10 @@ impl<'a> InsertBuilder<'a> {
                 .map(StreamingWriteSource::into_stream)
                 .collect()
         });
-        let (transaction, context) = self
-            .write_uncommitted_streams(stream, schema, false, additional_streams)
+        let (written, context) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, false, additional_streams)
             .await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         let table = self.do_commit(&context, transaction, &stages).await?;
         scope.finish();
@@ -250,6 +269,37 @@ impl<'a> InsertBuilder<'a> {
         self.execute_stream_impl(first, Some(remaining)).await
     }
 
+    /// Write data files and return the physical [`WrittenFragments`] without
+    /// wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<WrittenFragments> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (written, _) = self.write_uncommitted_fragments_impl(data, true).await?;
+        write_stage.complete();
+        scope.finish();
+        Ok(written)
+    }
+
+    /// Write data files from a stream and return the physical
+    /// [`WrittenFragments`] without wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments_stream(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<WrittenFragments> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (written, _) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, None)
+            .await?;
+        write_stage.complete();
+        scope.finish();
+        Ok(written)
+    }
+
     /// Write data files, but don't commit the transaction yet.
     ///
     /// Use [`CommitBuilder`] to commit the transaction.
@@ -277,7 +327,8 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (transaction, _) = self.write_uncommitted_impl(data, true).await?;
+        let (written, context) = self.write_uncommitted_fragments_impl(data, true).await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
@@ -295,7 +346,6 @@ impl<'a> InsertBuilder<'a> {
             .enable_v2_manifest_paths(context.params.enable_v2_manifest_paths)
             .with_commit_handler(context.commit_handler.clone())
             .with_object_store(context.object_store.clone())
-            .with_base_store_params(context.params.base_store_params.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
@@ -312,6 +362,9 @@ impl<'a> InsertBuilder<'a> {
 
         if let Some(params) = context.params.store_params.as_ref() {
             commit_builder = commit_builder.with_store_params(params.clone());
+        }
+        if let Some(base_store_params) = context.params.base_store_params.as_ref() {
+            commit_builder = commit_builder.with_base_store_params(Some(base_store_params.clone()));
         }
 
         if let Some(session) = context.params.session.as_ref() {
@@ -363,11 +416,11 @@ impl<'a> InsertBuilder<'a> {
         }
     }
 
-    async fn write_uncommitted_impl(
+    async fn write_uncommitted_fragments_impl(
         &self,
         data: Vec<RecordBatch>,
         staged: bool,
-    ) -> Result<(Transaction, WriteContext<'_>)> {
+    ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         // TODO: This should be able to split the data up based on max_rows_per_file
         // and write in parallel. https://github.com/lance-format/lance/issues/1980
         if data.is_empty() {
@@ -383,7 +436,7 @@ impl<'a> InsertBuilder<'a> {
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
         let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_streams(stream, schema, staged, None)
+        self.write_uncommitted_fragments_stream_impl(stream, schema, staged, None)
             .await
     }
 
@@ -397,21 +450,22 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (transaction, _) = self
-            .write_uncommitted_streams(stream, schema, true, None)
+        let (written, context) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, None)
             .await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
     }
 
-    async fn write_uncommitted_streams(
+    async fn write_uncommitted_fragments_stream_impl(
         &self,
         stream: SendableRecordBatchStream,
         schema: Schema,
         staged: bool,
         additional_streams: Option<Vec<SendableRecordBatchStream>>,
-    ) -> Result<(Transaction, WriteContext<'_>)> {
+    ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         // Resolve the destination once for fragment staging and final publication.
         let mut context = Box::pin(self.resolve_context()).await?;
         // An empty list of additional streams still carries the format requirement.
@@ -519,20 +573,30 @@ impl<'a> InsertBuilder<'a> {
             }
         };
 
-        let transaction = Self::build_transaction(written_schema, written_fragments, &context)?;
+        let written = WrittenFragments {
+            fragments: written_fragments,
+            schema: written_schema,
+            storage_version: context.storage_version,
+            mode: context.params.mode,
+        };
 
         context.target_bases = target_base_info;
         context.created_blob_payloads = created_blob_payloads;
 
-        Ok((transaction, context))
+        Ok((written, context))
     }
 
     fn build_transaction(
-        schema: Schema,
-        fragments: Vec<Fragment>,
+        written: WrittenFragments,
         context: &WriteContext<'_>,
     ) -> Result<Transaction> {
-        let operation = match context.params.mode {
+        let WrittenFragments {
+            fragments,
+            schema,
+            mode,
+            ..
+        } = written;
+        let operation = match mode {
             WriteMode::Create => {
                 let mut upsert_values = HashMap::new();
                 if let Some(auto_cleanup_params) = context.params.auto_cleanup.as_ref() {
@@ -599,15 +663,12 @@ impl<'a> InsertBuilder<'a> {
         else {
             return Ok((stream, schema));
         };
-        let Some(representation) = TableRepresentation::try_new(
-            stream.schema().as_ref(),
+        let (stream, converted_schema) = convert_stream_to_table_representation(
+            stream,
             table.schema(),
             context.storage_version,
-        ) else {
-            return Ok((stream, schema));
-        };
-        let schema = Schema::try_from(representation.schema().as_ref())?;
-        Ok((representation.convert_stream(stream), schema))
+        )?;
+        Ok((stream, converted_schema.unwrap_or(schema)))
     }
 
     fn validate_write(&self, context: &mut WriteContext, data_schema: &Schema) -> Result<()> {
@@ -621,12 +682,6 @@ impl<'a> InsertBuilder<'a> {
                 context.params.mode = WriteMode::Create;
             }
             _ => {}
-        }
-
-        if let Some(dataset) = context.dest.table() {
-            // Commits require the registered branch generation. Do this before
-            // producing fragments for a handle opened at a physical branch URI.
-            dataset.refs.root()?;
         }
 
         // Validate schema
@@ -645,44 +700,23 @@ impl<'a> InsertBuilder<'a> {
             }
 
             let version = dataset.manifest.data_storage_format.lance_file_format();
-            if (version == ConcreteFileVersion::V1)
-                != (context.storage_version == ConcreteFileVersion::V1)
-            {
-                return Err(Error::invalid_input(format!(
-                    "Cannot append data files in version {} to a dataset with default version {version}: V1 and V2 storage versions cannot be mixed",
-                    context.storage_version
-                )));
-            }
+            validate_v1_v2_append_compatibility(version, context.storage_version)?;
             let mut schema_cmp_opts = schema_compare_options(version);
             schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
             schema_cmp_opts.allow_missing_if_nullable = true;
             schema_cmp_opts.ignore_field_order = true;
 
             let normalized_data_schema = prepared_to_logical_blob_schema(data_schema)?;
-            if normalized_data_schema
-                .check_compatible(dataset.schema(), &schema_cmp_opts)
-                .is_err()
-            {
-                let (comparison_schema, dataset_schema) = blob_write_comparison_schemas(
-                    &normalized_data_schema,
-                    dataset.schema(),
-                    context.storage_version,
-                )?;
-                comparison_schema.check_compatible(&dataset_schema, &schema_cmp_opts)?;
-            }
+            check_write_schema_compatible(
+                &normalized_data_schema,
+                dataset.schema(),
+                context.storage_version,
+                &schema_cmp_opts,
+                false,
+            )?;
         }
 
-        for field in data_schema.fields.iter() {
-            if is_system_column(&field.name) {
-                return Err(Error::invalid_input_source(
-                    format!(
-                        "The column {} is a reserved name and cannot be used in a Lance dataset",
-                        field.name
-                    )
-                    .into(),
-                ));
-            }
-        }
+        validate_write_input_schema(data_schema, true)?;
 
         // Feature flags
         if let CommitDestination::Table(dataset) = &context.dest
@@ -718,7 +752,7 @@ impl<'a> InsertBuilder<'a> {
                     .as_ref()
                     .map(|s| s.store_registry())
                     .unwrap_or_else(|| Arc::new(Default::default()));
-                let (object_store, base_path) = ObjectStore::from_uri_and_params_for_table(
+                let (object_store, base_path) = ObjectStore::from_uri_and_params(
                     registry,
                     uri,
                     &params.store_params.clone().unwrap_or_default(),
@@ -752,8 +786,10 @@ impl<'a> InsertBuilder<'a> {
                 if let Some(session) = &params.session {
                     builder = builder.with_session(session.clone());
                 }
-                for (prefix, store_params) in params.base_store_params.iter().flatten() {
-                    builder = builder.with_base_store_params(prefix, store_params.clone());
+                if let Some(base_store_params) = &params.base_store_params {
+                    for (base_path, store_params) in base_store_params {
+                        builder = builder.with_base_store_params(base_path, store_params.clone());
+                    }
                 }
                 let table_session = params
                     .session
@@ -770,14 +806,7 @@ impl<'a> InsertBuilder<'a> {
             }
         };
 
-        let storage_version = match &dest {
-            CommitDestination::Table(dataset) => params
-                .data_storage_version
-                .map(LanceFileVersion::resolve)
-                .unwrap_or_else(|| dataset.manifest.data_storage_format.lance_file_format()),
-            // Otherwise (no existing dataset) fallback to the default if the user didn't specify
-            CommitDestination::Uri(_) => params.storage_version_or_default(),
-        };
+        let storage_version = resolve_effective_write_version(dest.table(), &params);
 
         Ok(WriteContext {
             params,

@@ -203,8 +203,13 @@ def main():
             email_to_sample_commit[email] = commit["hash"]
 
         # Add co-authors (they don't have commit hashes, so we can't resolve via API)
+        # A commit can credit its primary author or repeat a co-author in the body.
+        credited = {email}
         for name, co_email in extract_co_authors(commit["body"]):
             co_email = co_email.lower()
+            if co_email in credited:
+                continue
+            credited.add(co_email)
             author_commits[co_email] += 1
             if co_email not in email_to_name:
                 email_to_name[co_email] = name

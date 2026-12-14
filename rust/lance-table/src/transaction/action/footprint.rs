@@ -27,15 +27,17 @@
 //! A part is found by id in each manifest rather than by diffing them, so the
 //! cost grows with what the pending transaction touches, not with the table.
 //!
-//! Each action states its parts in its own module; the comparison is in
-//! `window`.
+//! Each action states its parts in its own module. The named operations, which
+//! have no actions to ask, are in `legacy`; the comparison is in `window`.
 
+mod legacy;
 mod window;
 
 pub use window::Window;
 
 use super::{Action, CompositeOperation, FieldRef, Ref};
 use crate::format::BasePath;
+use crate::format::Manifest;
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
@@ -174,6 +176,10 @@ enum Forbid {
     /// No rows were moved out of this fragment, whose files the transaction
     /// writes: in either order, the moved rows lose the write.
     RelocationFrom(u64),
+    /// No index coverage was added over these fragments, whose rows the
+    /// transaction moves and remaps the indices for as of its read version.
+    /// Dropping an index adds no coverage, so the remap misses nothing.
+    IndexOver(HashSet<u64>),
     /// No new fragment carries any of these row ids: one id names one row.
     RowIds(RoaringTreemap),
     /// No write into the same index that this one cannot coexist with; see
@@ -221,6 +227,12 @@ impl Forbid {
                 wrote_a_key_column || may_collide
             }
             Self::RelocationFrom(fragment) => theirs.relocated_rows_from.contains(fragment),
+            Self::IndexOver(fragments) => theirs.index_writes.iter().any(|write| {
+                write
+                    .adds
+                    .as_ref()
+                    .is_none_or(|added| !added.is_disjoint(fragments))
+            }),
             Self::RowIds(ours) => !ours.is_disjoint(&theirs.supplied_row_ids),
             Self::IndexWrite(ours) => theirs
                 .index_writes
@@ -247,6 +259,7 @@ impl Forbid {
                     .collect(),
             ),
             Self::RelocationFrom(fragment) => Collision::RowsMoved(*fragment),
+            Self::IndexOver(_) => Collision::IndexCoverageAdded,
             Self::RowIds(_) => Collision::RowIdsReused,
             Self::IndexWrite(write) => Collision::IndexWritten(write.name.clone()),
             Self::SegmentEdit(segment) => Collision::IndexSegmentEdited(*segment),
@@ -276,11 +289,12 @@ pub struct Footprint {
     did: Did,
     /// What the committed transactions must not have done, each with the step
     /// that forbade it.
-    forbids: Vec<(Forbid, usize)>,
+    forbids: Vec<(Forbid, Option<usize>)>,
     /// The step that made the footprint opaque, if one did.
     opaque_step: Option<usize>,
-    /// The step the actions being recorded belong to.
-    step: usize,
+    /// The step the actions being recorded belong to. `None` for a named
+    /// operation, which has no steps: its conflicts are the whole operation's.
+    step: Option<usize>,
 }
 
 /// A claim about which keys a transaction inserts, and over which columns.
@@ -294,7 +308,8 @@ struct KeyAssertion {
 ///
 /// An index is the set of segments sharing a name, and the query path unions
 /// them, so two writers may extend one index at the same time -- what they may
-/// not do is describe the same rows twice, or disagree about what the index is.
+/// not do is describe the same rows twice, disagree about what the index is,
+/// or have one of them replace what the other adds to.
 #[derive(Debug, Clone, PartialEq)]
 struct IndexWrite {
     name: String,
@@ -302,9 +317,11 @@ struct IndexWrite {
     /// edits a segment without restating the index's definition.
     identity: Option<IndexIdentity>,
     /// The committed fragments it brings under the index, or `None` when that
-    /// is not stated -- what the system indices carry, and what a rewrite of
-    /// the whole index reaches.
+    /// is not stated -- what the system indices carry.
     adds: Option<HashSet<u64>>,
+    /// Whether it replaces or drops whatever segments the index holds, rather
+    /// than only adding one.
+    replaces: bool,
 }
 
 /// What an index is, for the purpose of deciding whether two writers are
@@ -332,6 +349,9 @@ impl IndexWrite {
         if let (Some(ours), Some(theirs)) = (&self.identity, &other.identity)
             && ours != theirs
         {
+            return true;
+        }
+        if self.replaces || other.replaces {
             return true;
         }
         match (&self.adds, &other.adds) {
@@ -402,6 +422,9 @@ pub enum Collision {
     KeysInserted(Vec<i32>),
     /// Rows were moved out of this fragment.
     RowsMoved(u64),
+    /// An index was written that covers, or may cover, rows the pending
+    /// transaction moves.
+    IndexCoverageAdded,
     /// A new fragment carries some of the same row ids.
     RowIdsReused,
     /// The index by this name was written.
@@ -414,22 +437,27 @@ pub enum Collision {
 }
 
 impl Footprint {
-    /// What `transaction` reads and writes. A named operation's cannot be
-    /// stated, so it is opaque.
-    pub fn of(transaction: &Transaction) -> Self {
+    /// What `transaction` reads and writes. `read` is the manifest it read,
+    /// whose field metadata a `Restore` puts back.
+    pub fn of(transaction: &Transaction, read: &Manifest) -> Self {
         match &transaction.operation {
             Operation::CompositeOperation(composite_operation) => Self::from(composite_operation),
-            _ => {
-                let mut footprint = Self::default();
-                footprint.mark_opaque();
-                footprint
-            }
+            operation => Self::of_named(operation, read),
         }
+    }
+
+    /// Whether what this transaction touches cannot be stated, so it
+    /// conflicts with everything.
+    pub fn is_opaque(&self) -> bool {
+        self.did.opaque
     }
 
     /// Record that this transaction needs `part` unchanged since it read.
     pub(super) fn touch(&mut self, part: Part) {
-        self.parts.entry(part).or_default().insert(self.step);
+        let steps = self.parts.entry(part).or_default();
+        if let Some(step) = self.step {
+            steps.insert(step);
+        }
     }
 
     fn forbid(&mut self, forbid: Forbid) {
@@ -609,16 +637,19 @@ impl Footprint {
             name,
             identity: Some(identity),
             adds: coverage.map(committed_fragments),
+            replaces: false,
         });
     }
 
     /// Record that this transaction replaces or drops the index `name`
-    /// wholesale, reaching whatever segments it holds when it applies.
+    /// wholesale, reaching whatever segments it holds when it applies, and
+    /// brings no committed fragment under it.
     pub(super) fn rewrite_index(&mut self, name: String) {
         self.write_index(IndexWrite {
             name,
             identity: None,
-            adds: None,
+            adds: Some(HashSet::new()),
+            replaces: true,
         });
     }
 
@@ -633,6 +664,7 @@ impl Footprint {
             name,
             identity: None,
             adds: Some(committed_fragments(fragments)),
+            replaces: false,
         });
     }
 
@@ -718,7 +750,7 @@ impl Footprint {
     /// Mark this transaction as one whose footprint cannot be stated.
     pub(super) fn mark_opaque(&mut self) {
         self.did.opaque = true;
-        self.opaque_step.get_or_insert(self.step);
+        self.opaque_step = self.opaque_step.or(self.step);
     }
 
     /// Mark this transaction as rewriting the whole table.
@@ -737,6 +769,14 @@ impl Footprint {
         self.did.relocated_rows_from.insert(fragment);
         self.touch(Part::DataFiles(fragment));
         self.touch(Part::Overlays(fragment));
+    }
+
+    /// Record that this transaction moves the rows of `fragments` while
+    /// carrying the indices over them along. See [`Forbid::IndexOver`].
+    fn remap_indices_over(&mut self, fragments: HashSet<u64>) {
+        if !fragments.is_empty() {
+            self.forbid(Forbid::IndexOver(fragments));
+        }
     }
 
     /// Record a write into a logical index, which no concurrent write it
@@ -772,6 +812,15 @@ fn related_fields(schema: &Schema, field: i32) -> Vec<i32> {
     related
 }
 
+/// The committed fields among `fields`. A negative id is a tombstone, which
+/// names no field.
+fn field_refs(fields: &[i32]) -> impl Iterator<Item = FieldRef> + '_ {
+    fields
+        .iter()
+        .filter(|field| **field >= 0)
+        .map(|field| FieldRef::Committed(*field))
+}
+
 fn committed_fragments(fragments: impl IntoIterator<Item = Ref>) -> HashSet<u64> {
     fragments
         .into_iter()
@@ -792,7 +841,7 @@ impl From<&CompositeOperation> for Footprint {
                 })
         };
         for (step, action) in actions() {
-            footprint.step = step;
+            footprint.step = Some(step);
             action.footprint(&mut footprint);
         }
 
@@ -806,7 +855,7 @@ impl From<&CompositeOperation> for Footprint {
         if adds_field {
             for (step, action) in actions() {
                 if let Action::DropField(drop) = action {
-                    footprint.step = step;
+                    footprint.step = Some(step);
                     footprint.require_no_values_written(drop.field());
                 }
             }
@@ -832,7 +881,7 @@ impl From<&CompositeOperation> for Footprint {
                 })
                 .collect();
             for (step, fragment) in deleted_from {
-                footprint.step = step;
+                footprint.step = Some(step);
                 footprint.relocate_rows_out_of(fragment);
             }
         }

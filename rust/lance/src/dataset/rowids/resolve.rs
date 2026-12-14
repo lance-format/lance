@@ -2519,6 +2519,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stable_id_resolution_shares_external_deletion_vector_with_fragment_reads() {
+        let mut written = super::super::cache::tests::dataset(false).await;
+        written.delete("i = 1 OR i = 11").await.unwrap();
+        let dataset = cold_dataset(written.clone(), 1 << 20, 1 << 20);
+        let fragment = dataset.get_fragment(0).unwrap();
+        let metadata = fragment.metadata();
+        assert!(metadata.deletion_file.as_ref().unwrap().inline.is_none());
+
+        let store = &dataset.table_state.object_store;
+        let before = store.io_stats_snapshot();
+        assert_eq!(
+            resolve_row_ids(&dataset, &[2, 1, 40], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            [Some(RowAddress::new_from_parts(0, 2)), None, None]
+        );
+        let resolved = store.io_stats_snapshot();
+        assert_eq!(resolved.read_iops - before.read_iops, 1);
+
+        let identity = deletion_identity(&dataset, metadata, true)
+            .unwrap()
+            .unwrap();
+        let from_resolver = load_deletions(&dataset, metadata, identity).await.unwrap();
+        let from_fragment = fragment.get_deletion_vector().await.unwrap().unwrap();
+        assert_eq!(store.io_stats_snapshot().read_iops, resolved.read_iops);
+        assert!(Arc::ptr_eq(&from_resolver, &from_fragment));
+
+        let dataset = cold_dataset(written, 1 << 20, 1 << 20);
+        let fragment = dataset.get_fragment(0).unwrap();
+        let metadata = fragment.metadata();
+        let identity = deletion_identity(&dataset, metadata, true)
+            .unwrap()
+            .unwrap();
+        let store = &dataset.table_state.object_store;
+        let before = store.io_stats_snapshot();
+        let (from_resolver, from_fragment) = tokio::try_join!(
+            load_deletions(&dataset, metadata, identity),
+            fragment.get_deletion_vector(),
+        )
+        .unwrap();
+        assert_eq!(store.io_stats_snapshot().read_iops - before.read_iops, 1);
+        assert!(Arc::ptr_eq(&from_resolver, &from_fragment.unwrap()));
+    }
+
     #[rstest]
     #[case::inline(false)]
     #[case::spilled(true)]
@@ -3134,16 +3180,6 @@ mod tests {
         .unwrap();
 
         let mut view_a = cold_dataset(ds_missing_del.clone(), 4 << 20, 4 << 20);
-        view_a.table_state.base_store_params = Some(Arc::new(std::collections::HashMap::from([
-            (
-                dir_a.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-            (
-                dir_b.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-        ])));
         let mut f_a = view_a.manifest.fragments[0].clone();
         f_a.deletion_file = Some(lance_table::format::DeletionFile {
             base_id: Some(1),
@@ -3399,16 +3435,6 @@ mod tests {
             fragments.push(frag);
         }
         let mut view_a = cold_dataset(ds, 16 << 20, 16 << 20);
-        view_a.table_state.base_store_params = Some(Arc::new(std::collections::HashMap::from([
-            (
-                dir_a.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-            (
-                dir_b.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-        ])));
         Arc::make_mut(&mut view_a.manifest).fragments = Arc::new(fragments);
         Arc::make_mut(&mut view_a.manifest).next_row_id = 200_000;
         Arc::make_mut(&mut view_a.manifest).base_paths.insert(

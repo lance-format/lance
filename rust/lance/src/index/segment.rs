@@ -19,16 +19,12 @@ use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::{INDEX_FILE_NAME, IndexType};
 use lance_table::feature_flags::tracks_index_minor_versions;
-use lance_table::format::{IndexDetailsType, IndexFile, IndexMetadata, Manifest};
+use lance_table::format::{IndexDetailsType, IndexMetadata, Manifest};
 use lance_table::system_index::is_system_index;
 use roaring::RoaringBitmap;
 
 use crate::index::scalar::{IndexDetails, index_details_type_matches};
 use crate::{Error, Result};
-
-pub(crate) fn retain_committed_inverted_files(files: &mut Vec<IndexFile>) {
-    files.retain(|file| !lance_index::scalar::inverted::builder::is_staged_path(&file.path));
-}
 
 /// Validate the segments and return the union of their stored fragment bitmaps.
 pub(crate) fn validate_segment_metadata(
@@ -212,6 +208,14 @@ pub(crate) fn segment_has_inverted_details(segment: &IndexMetadata) -> bool {
         .index_details
         .as_ref()
         .is_some_and(|details| is_inverted_details_type(&details.type_url))
+}
+
+/// Whether deletions alone can require rewriting this segment on a stable-row-ID table.
+pub(super) fn needs_deletion_cleanup(segment: &IndexMetadata) -> bool {
+    // A stable row ID can point to a replacement row. Addresses name the
+    // deleted copy and are masked at query time. FTS also needs to remove
+    // deleted documents from the persisted BM25 corpus statistics.
+    !segment.results_are_row_addrs() || segment_has_inverted_details(segment)
 }
 
 pub(crate) fn segment_has_bitmap_details(segment: &IndexMetadata) -> bool {

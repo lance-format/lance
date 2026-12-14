@@ -35,6 +35,31 @@ def test_kmeans():
     assert len(cnts) == 4  # all cluster has data
 
 
+@pytest.mark.parametrize(
+    "centroids,expected",
+    [
+        (None, [[4.5, 0.5]]),
+        (torch.tensor([[0.0, 2.0], [8.0, 0.0]]), [[0, 1], [9, 0]]),
+    ],
+    ids=["random", "preset"],
+)
+def test_kmeans_fit_reversed_numpy_vectors(centroids, expected):
+    data = np.array([[0, 0], [0, 2], [8, 0], [10, 0]], dtype="f")[::-1]
+    model = KMeans(
+        len(expected), centroids=centroids, seed=1, max_iters=1, device="cpu"
+    )
+    model.fit(data)
+    assert model.centroids.tolist() == expected
+
+
+def test_kmeans_transform_reversed_numpy_vectors():
+    data = np.eye(2, dtype="f")[::-1]
+    model = KMeans(2, centroids=torch.eye(2), device="cpu")
+    assert model.transform(data).tolist() == [1, 0]
+    # Even a C-contiguous single row can retain a negative stride.
+    assert model.transform(data[:1]).tolist() == [1]
+
+
 def test_kmeans_fit_sliced_fixed_size_list():
     data = np.array([[-10, 0], [0, 0], [0, 2], [8, 0], [10, 0], [20, 0]], dtype="f")
     vectors = pa.FixedSizeListArray.from_arrays(data.ravel(), 2)
@@ -45,6 +70,17 @@ def test_kmeans_fit_sliced_fixed_size_list():
     model.fit(vectors.slice(1, 4))
 
     assert model.centroids.tolist() == [[0, 1], [9, 0]]
+
+
+def test_kmeans_float16_total_distance():
+    # Each squared distance fits in float16, but their sum does not.
+    data = torch.tensor([[128, 0], [-128, 0], [0, 128], [0, -128]], dtype=torch.float16)
+    model = KMeans(1, centroids=torch.zeros_like(data[:1]), max_iters=3, device="cpu")
+
+    model.fit(data)
+
+    assert model.total_distance == 65536
+    assert model.centroids.dtype == torch.float16
 
 
 def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
@@ -176,6 +212,33 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[1] == -1
         else:
             assert part_ids[idx] != -1
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_cpu_centroids_on_accelerator(metric):
+    centroids = torch.eye(2, device="cpu")
+    model = KMeans(2, metric=metric, centroids=centroids)
+
+    ids = model.transform(centroids.flip(0))
+
+    assert ids.device.type == preferred_device().type
+    assert ids.tolist() == [1, 0]
+    assert model.centroids is centroids
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_masked_vectors(metric):
+    # The child values under a null list can still be valid embeddings.
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([1, 0, 0, 1, 1, 0, 0, 1], type=pa.float32()),
+        2,
+        mask=pa.array([False, True, True, False]),
+    )
+    model = KMeans(2, metric=metric, centroids=torch.eye(2), device="cpu")
+
+    assert model.transform(vectors.slice(1)).tolist() == [-1, -1, 1]
+    assert model.transform(vectors.slice(1, 2)).tolist() == [-1, -1]
 
 
 @pytest.mark.parametrize("as_tensor", [False, True])

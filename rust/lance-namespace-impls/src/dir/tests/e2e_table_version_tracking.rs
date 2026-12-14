@@ -834,6 +834,16 @@ async fn managed_cleanup_reads_tags_before_cascading() {
     .unwrap();
     main.append(batch(3), None).await.unwrap();
 
+    let main = DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+        .await
+        .unwrap()
+        .with_block_size(8192)
+        .with_commit_handler(main.commit_handler())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(main.object_store(None).await.unwrap().block_size(), 8192);
+
     let mut tag = TagContents::new(2, 0);
     tag.branch = Some("dev".into());
     let page = ListTableTagsResponse::new(HashMap::from([("pin".into(), tag)]));

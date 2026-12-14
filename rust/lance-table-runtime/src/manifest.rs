@@ -1207,7 +1207,7 @@ impl TableView<'_> {
 
         // A fresh handle may have loaded its manifest before binding the branch
         // registration. Verify even the held manifest against the live location.
-        self.ensure_branch_exists_for_read().await?;
+        self.ensure_branch_exists().await?;
         let mut manifest_location = self
             .state
             .commit_handler
@@ -1267,7 +1267,7 @@ impl TableView<'_> {
             .state
             .read_transaction_from_storage(&manifest, &manifest_location)
             .await?;
-        self.ensure_branch_exists_for_read().await?;
+        self.ensure_branch_exists().await?;
 
         Ok((
             VersionTransaction {

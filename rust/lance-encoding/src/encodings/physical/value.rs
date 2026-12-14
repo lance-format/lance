@@ -1184,6 +1184,14 @@ impl ValueDecompressor {
 }
 
 impl FixedPerValueDecompressor for ValueDecompressor {
+    fn decoded_size_bound(&self, num_values: u64) -> Option<u64> {
+        // Row-local FSL validity is at least as large as the reconstructed
+        // packed bitmaps. Its stored row width also includes every leaf slot.
+        num_values
+            .checked_mul(self.bits_per_value)
+            .map(|bits| bits.div_ceil(8))
+    }
+
     fn decompress(&self, data: FixedWidthDataBlock, num_rows: u64) -> Result<DataBlock> {
         if self.has_validity() {
             Ok(self.unzip_decompress(data, num_rows as usize))
