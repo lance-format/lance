@@ -21,7 +21,8 @@ from typing import Optional
 import lance
 import numpy as np
 import pandas as pd
-from lance.torch.bench_utils import ground_truth as gt_func, recall
+from lance.torch.bench_utils import ground_truth as gt_func
+from lance.torch.bench_utils import recall
 
 
 def get_query_vectors(uri, nsamples=1000, normalize=False):
@@ -107,7 +108,7 @@ if __name__ == "__main__":
         "-q",
         "--queries",
         type=str,
-        default=None,
+        required=True,
         help="lance dataset uri containing query vectors",
         metavar="URI",
     )
@@ -139,9 +140,6 @@ if __name__ == "__main__":
         args.queries, nsamples=args.samples, normalize=args.normalize
     )
     ds = lance.dataset(args.uri)
-    tbl = ds.to_table()
-    v = tbl["vector"].combine_chunks()
-    all_vectors = v.values.to_numpy().reshape(len(tbl), v.type.list_size)
     print("Computing ground truth")
     start = time.time()
     gt = (
@@ -171,7 +169,8 @@ if __name__ == "__main__":
             recall_at_k.append(recalls)
             mean_time.append(times)
             print(
-                f"nprobes: {n}, refine={rf}, recall@{args.top_k}={recalls:0.3f}, mean(s)={times}"
+                f"nprobes: {n}, refine={rf}, recall@{args.top_k}={recalls:0.3f}, "
+                f"mean(s)={times}"
             )
 
     df = pd.DataFrame(
