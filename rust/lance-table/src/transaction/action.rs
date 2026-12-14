@@ -11,9 +11,8 @@
 //!
 //! The wire format and the reasoning behind it live in
 //! `protos/transaction/actions.proto`; the two definitions must stay in step.
-//! Every action the specification defines is implemented here, so the two
-//! vocabularies coincide -- an action a newer Lance writes is rejected on
-//! load rather than skipped.
+//! Actions without runtime support, including ones written by a newer Lance,
+//! are rejected on load rather than skipped.
 //!
 //! Each action lives in its own module and owns everything about itself: its
 //! definition, how it is applied, which parts it touches, and its wire

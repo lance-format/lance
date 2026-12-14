@@ -450,6 +450,8 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.parts.dataset_version,
             minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 }
@@ -458,6 +460,11 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddIndexSegment) -> Result<Self> {
+        if message.clustering_id.is_some() || !message.metadata.is_empty() {
+            return Err(Error::not_supported(
+                "AddIndexSegment actions with clustering_id or metadata are not supported by this version of Lance",
+            ));
+        }
         let created_at = message
             .created_at
             .map(|millis| {
