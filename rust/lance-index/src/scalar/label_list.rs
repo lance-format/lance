@@ -2316,6 +2316,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cancelled_parallel_labels_release_the_read_window() {
+        use arrow_array::Int32Array;
+
+        use crate::scalar::budget_test_util::PausedBitmapLoads;
+
+        let postings = [17u64, 23].map(|row| {
+            let mut result = RowAddrTreeMap::default();
+            result.insert(row);
+            result
+        });
+        let (_directory, store) =
+            test_util::full_zip_posting_store(Arc::new(Int32Array::from(vec![7, 9])), &postings)
+                .await;
+        let paused = Arc::new(PausedBitmapLoads::new());
+        let cache = LanceCache::with_backend(paused.clone());
+        let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+        let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
+        let (budget, metrics) = budgeted();
+        let (width, charge) = index
+            .values_index
+            .parallel_posting_reads(&[0, 1], UNION_POSTING_READS, &metrics)
+            .await
+            .unwrap()
+            .expect("the native fixture must qualify for parallel reads");
+        assert_eq!(width, 2);
+        let query = LabelListQuery::HasAnyLabel(vec![7.into(), 9.into()]);
+        let mut search = Box::pin(index.search(&query, &metrics));
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("label reads completed before cancellation: {result:?}"),
+                started = paused.started.acquire_many(2) => started.unwrap().forget(),
+            }
+        })
+        .await
+        .expect("both label reads must be in flight");
+        assert_eq!(budget.reserved_bytes(), charge);
+        drop(search);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        paused.resume.add_permits(2);
+        let SearchResult::Exact(found) =
+            timeout(Duration::from_secs(5), index.search(&query, &metrics))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![17, 23]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
     async fn test_has_all_present_posting_error_and_cancellation_release_budget() {
         #[derive(Clone, Copy)]
