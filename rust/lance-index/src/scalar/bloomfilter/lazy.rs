@@ -16,7 +16,7 @@
 //!     row-major `Vec<BloomFilterStatistics>` for heterogeneous legacy files.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -31,11 +31,10 @@ use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrTreeMap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use smallvec::SmallVec;
 
 use super::query::{
-    BloomFilterProbe, MAX_CACHED_IN_VALUES, block_index_for_hash, block_mask_words,
-    collect_supported_in_hashes, hash_scalar_value, is_supported_in_data_type,
+    BloomFilterProbe, block_bytes_match_mask, block_index_for_hash, block_mask_words,
+    for_each_supported_in_item, hash_scalar_value, is_supported_in_data_type,
     probe_transposed_slice,
 };
 use super::{BLOOMFILTER_FILENAME, BloomFilterIndex, BloomFilterStatistics};
@@ -1666,40 +1665,93 @@ fn eval_search_on_cached_slab(
                     );
                     metrics.record_comparisons(z);
                 }
-                BloomFilterQuery::IsIn(values)
-                    if is_supported_in_data_type(values.data_type())
-                        && values.len() <= MAX_CACHED_IN_VALUES =>
-                {
-                    let (has_null, hashes) = collect_supported_in_hashes(values);
-                    if has_null {
-                        for (dst, &src) in matched.iter_mut().zip(has_null_bits.iter()) {
-                            *dst |= src;
-                        }
-                    }
-                    if !hashes.is_empty() {
-                        let mut grouped: BTreeMap<usize, SmallVec<[[u32; 8]; 2]>> = BTreeMap::new();
-                        for h in hashes {
-                            let b = block_index_for_hash(h, nb);
-                            let mask = block_mask_words(h as u32);
-                            let entry = grouped.entry(b).or_default();
-                            if !entry.contains(&mask) {
-                                entry.push(mask);
+                BloomFilterQuery::IsIn(values) if is_supported_in_data_type(values.data_type()) => {
+                    // Probe values lazily in encounter order across contiguous transposed slices:
+                    // - High-miss queries keep full sequential slice locality (zero extra allocs).
+                    // - High-hit / skewed queries stop hashing and probing immediately once every
+                    //   zone has matched, and compact unmatched zone indices once <25% remain.
+                    let mut remaining = z;
+                    let mut nulls_applied = false;
+                    let mut unmatched_zones: Option<Vec<usize>> = None;
+
+                    for_each_supported_in_item(values, |item| {
+                        match item {
+                            None => {
+                                if !nulls_applied {
+                                    nulls_applied = true;
+                                    if let Some(rem) = unmatched_zones.as_mut() {
+                                        rem.retain(|&zi| {
+                                            let bit = 1_u8 << (zi & 7);
+                                            if (has_null_bits[zi >> 3] & bit) != 0 {
+                                                matched[zi >> 3] |= bit;
+                                                remaining -= 1;
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
+                                    } else {
+                                        for (dst, &src) in
+                                            matched.iter_mut().zip(has_null_bits.iter())
+                                        {
+                                            let newly = src & !*dst;
+                                            if newly != 0 {
+                                                *dst |= newly;
+                                                remaining -= newly.count_ones() as usize;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(hash) => {
+                                let b = block_index_for_hash(hash, nb);
+                                let mask = block_mask_words(hash as u32);
+                                let slice = &slab[b * slice_bytes..(b + 1) * slice_bytes];
+                                if let Some(rem) = unmatched_zones.as_mut() {
+                                    rem.retain(|&zi| {
+                                        let off = zi * 32;
+                                        if block_bytes_match_mask(&slice[off..off + 32], &mask) {
+                                            matched[zi >> 3] |= 1_u8 << (zi & 7);
+                                            remaining -= 1;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
+                                } else {
+                                    for zi in 0..z {
+                                        let bit = 1_u8 << (zi & 7);
+                                        if (matched[zi >> 3] & bit) == 0 {
+                                            let off = zi * 32;
+                                            if block_bytes_match_mask(&slice[off..off + 32], &mask)
+                                            {
+                                                matched[zi >> 3] |= bit;
+                                                remaining -= 1;
+                                            }
+                                        }
+                                    }
+                                    if remaining > 0 && remaining * 4 < z {
+                                        unmatched_zones = Some(
+                                            (0..z)
+                                                .filter(|&zi| {
+                                                    (matched[zi >> 3] & (1_u8 << (zi & 7))) == 0
+                                                })
+                                                .collect(),
+                                        );
+                                    }
+                                }
                             }
                         }
-                        for (b, masks) in grouped {
-                            probe_transposed_slice(
-                                &slab[b * slice_bytes..(b + 1) * slice_bytes],
-                                z,
-                                &masks,
-                                &mut matched,
-                            );
+                        if remaining == 0 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
                         }
-                    }
+                    });
                     metrics.record_comparisons(z);
                 }
-                // Unsupported data types (e.g. Boolean, FixedSizeBinary) or large IN lists (> 256):
-                // run exact zone-order BloomFilterProbe so encounter-order validation and bounded
-                // scratch space remain 100% identical to Stock!
+                // Unsupported data types (e.g. Boolean, FixedSizeBinary): run exact zone-order
+                // BloomFilterProbe so encounter-order validation matches Stock identically.
                 BloomFilterQuery::IsIn(_) => {
                     let mut probe = BloomFilterProbe::new(query);
                     let mut row_addrs = RowAddrTreeMap::new();
@@ -1805,39 +1857,90 @@ fn eval_fragments_on_cached_slab(
                         Ok(frags)
                     }
                 },
-                BloomFilterQuery::IsIn(values)
-                    if is_supported_in_data_type(values.data_type())
-                        && values.len() <= MAX_CACHED_IN_VALUES =>
-                {
-                    let (has_null, hashes) = collect_supported_in_hashes(values);
-                    let mut matched = vec![0_u8; z.div_ceil(8)];
-                    if has_null {
-                        for (dst, &src) in matched.iter_mut().zip(has_null_bits.iter()) {
-                            *dst |= src;
+                BloomFilterQuery::IsIn(values) if is_supported_in_data_type(values.data_type()) => {
+                    // Validate every zone fragment ID up front (matching `matching_zone_fragments`)
+                    // and coalesce contiguous non-empty zones per fragment into runs so any hit
+                    // short-circuits the rest of that fragment and stops probing once all fragments
+                    // are matched, while high-miss queries scan contiguous transposed slices.
+                    let mut active_runs: Vec<(u32, usize, usize)> = Vec::new();
+                    for (zone_idx, bound) in bounds.iter().enumerate() {
+                        let frag_u32 = u32::try_from(bound.fragment_id).map_err(|_| {
+                            Error::invalid_input(format!(
+                                "Invalid zone fragment ID {}",
+                                bound.fragment_id
+                            ))
+                        })?;
+                        if bound.length == 0 {
+                            continue;
+                        }
+                        if let Some(last) = active_runs.last_mut()
+                            && last.0 == frag_u32
+                            && last.2 == zone_idx
+                        {
+                            last.2 = zone_idx + 1;
+                        } else {
+                            active_runs.push((frag_u32, zone_idx, zone_idx + 1));
                         }
                     }
-                    if !hashes.is_empty() {
-                        let mut grouped: BTreeMap<usize, SmallVec<[[u32; 8]; 2]>> = BTreeMap::new();
-                        for h in hashes {
-                            let b = block_index_for_hash(h, nb);
-                            let mask = block_mask_words(h as u32);
-                            let entry = grouped.entry(b).or_default();
-                            if !entry.contains(&mask) {
-                                entry.push(mask);
+                    if active_runs.is_empty() {
+                        metrics.record_comparisons(0);
+                        return Ok(RoaringBitmap::new());
+                    }
+
+                    let mut frags = RoaringBitmap::new();
+                    let mut nulls_applied = false;
+                    let mut comparisons = 0usize;
+
+                    for_each_supported_in_item(values, |item| {
+                        match item {
+                            None => {
+                                if !nulls_applied {
+                                    nulls_applied = true;
+                                    active_runs.retain(|&(fid, z0, z1)| {
+                                        if frags.contains(fid) {
+                                            return false;
+                                        }
+                                        for zi in z0..z1 {
+                                            comparisons += 1;
+                                            if (has_null_bits[zi >> 3] & (1_u8 << (zi & 7))) != 0 {
+                                                frags.insert(fid);
+                                                return false;
+                                            }
+                                        }
+                                        true
+                                    });
+                                }
+                            }
+                            Some(hash) => {
+                                let b = block_index_for_hash(hash, nb);
+                                let mask = block_mask_words(hash as u32);
+                                let slice = &slab[b * slice_bytes..(b + 1) * slice_bytes];
+                                active_runs.retain(|&(fid, z0, z1)| {
+                                    if frags.contains(fid) {
+                                        return false;
+                                    }
+                                    for zi in z0..z1 {
+                                        comparisons += 1;
+                                        let off = zi * 32;
+                                        if block_bytes_match_mask(&slice[off..off + 32], &mask) {
+                                            frags.insert(fid);
+                                            return false;
+                                        }
+                                    }
+                                    true
+                                });
                             }
                         }
-                        for (b, masks) in grouped {
-                            probe_transposed_slice(
-                                &slab[b * slice_bytes..(b + 1) * slice_bytes],
-                                z,
-                                &masks,
-                                &mut matched,
-                            );
+                        if active_runs.is_empty() {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
                         }
-                    }
-                    fragments_from_null_bits(bounds, &matched, metrics)
+                    });
+                    metrics.record_comparisons(comparisons);
+                    Ok(frags)
                 }
-                // Unsupported data types or large IN lists: exact Stock fragment-level short-circuiting!
+                // Unsupported data types: exact Stock fragment-level short-circuiting & validation order.
                 BloomFilterQuery::IsIn(_) => {
                     let mut probe = BloomFilterProbe::new(query);
                     let mut frags = RoaringBitmap::new();
@@ -1906,4 +2009,155 @@ fn fragments_from_null_bits(
     }
     metrics.record_comparisons(comparisons);
     Ok(frags)
+}
+
+#[cfg(test)]
+mod in_early_exit_tests {
+    use super::*;
+    use arrow_array::Int64Array;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMetrics {
+        comparisons: AtomicUsize,
+    }
+
+    impl CountingMetrics {
+        fn new() -> Self {
+            Self {
+                comparisons: AtomicUsize::new(0),
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.comparisons.load(Ordering::Relaxed)
+        }
+    }
+
+    impl MetricsCollector for CountingMetrics {
+        fn record_comparisons(&self, comparisons: usize) {
+            self.comparisons.fetch_add(comparisons, Ordering::Relaxed);
+        }
+
+        fn record_parts_loaded(&self, _num_parts: usize) {}
+
+        fn record_index_load(&self) {}
+    }
+
+    /// Regression for high-hit skewed IN predicates (`1,024` zones / `16` fragments × `64` zones,
+    /// `42` present in every zone, `IN (42..298)`):
+    /// - `eval_fragments_on_cached_slab` must short-circuit each fragment after its first
+    ///   matching zone and stop immediately after `42` (exact `16` comparisons, not `1,024 × 256`).
+    /// - `eval_search_on_cached_slab` must match all zones on `42` and stop without probing
+    ///   `43..297`.
+    /// - Partial hits, mid-list hits, NULL-first hits, empty IN, >256 IN, and full-miss IN
+    ///   lists must all preserve exact row-major parity.
+    #[test]
+    fn test_transposed_in_preserves_early_exit_and_fragment_short_circuit() {
+        let num_zones = 1024;
+        let num_blocks = 128; // 4 KiB filters (4 MiB slab, CI-friendly)
+        let mut slab = vec![0_u8; num_zones * num_blocks * 32];
+        let mut zones = Vec::with_capacity(num_zones);
+        let mut bounds = Vec::with_capacity(num_zones);
+        let mut has_null_bits = vec![0_u8; num_zones.div_ceil(8)];
+        for z in 0..num_zones {
+            let mut f = Sbbf::with_log2_num_bytes(12);
+            f.insert(&42_i64);
+            if z < 512 {
+                f.insert(&77_i64);
+            }
+            f.insert(&(100_000_i64 + z as i64));
+            let raw = f.to_bytes();
+            assert_eq!(raw.len(), num_blocks * 32);
+            for b in 0..num_blocks {
+                let off = b * num_zones * 32 + z * 32;
+                slab[off..off + 32].copy_from_slice(&raw[b * 32..b * 32 + 32]);
+            }
+            let has_null = z % 64 == 0 && z < 512;
+            if has_null {
+                has_null_bits[z >> 3] |= 1_u8 << (z & 7);
+            }
+            let bound = ZoneBound {
+                fragment_id: (z / 64) as u64,
+                start: ((z % 64) * 8192) as u64,
+                length: 8192,
+            };
+            bounds.push(bound.clone());
+            zones.push(BloomFilterStatistics {
+                bound,
+                has_null,
+                bloom_filter: f,
+            });
+        }
+        let eager = BloomCachedPayload::RowMajor { zones };
+        let transposed = BloomCachedPayload::Transposed {
+            num_zones,
+            num_blocks_per_zone: num_blocks,
+            bounds,
+            has_null_bits,
+            slab,
+        };
+
+        // 1. High-hit early exit: IN (42..298)
+        let q_high_hit = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(
+            (42..298_i64).collect::<Vec<_>>(),
+        )));
+        let eager_m = CountingMetrics::new();
+        let trans_m = CountingMetrics::new();
+        let exp_frags = eval_fragments_on_cached_slab(&eager, &q_high_hit, &eager_m).unwrap();
+        let got_frags = eval_fragments_on_cached_slab(&transposed, &q_high_hit, &trans_m).unwrap();
+        assert_eq!(exp_frags.len(), 16);
+        assert_eq!(got_frags, exp_frags);
+        assert_eq!(
+            trans_m.count(),
+            16,
+            "high-hit candidate_fragment_ids must stop after 1 probe per fragment, got {}",
+            trans_m.count()
+        );
+        assert_eq!(
+            eval_search_on_cached_slab(&transposed, &q_high_hit, &trans_m).unwrap(),
+            eval_search_on_cached_slab(&eager, &q_high_hit, &eager_m).unwrap()
+        );
+
+        // 2. Partial hit + NULL + >256 elements (NULL hits first 8 frags, 42 hits remaining 8)
+        let mut mixed_vals: Vec<Option<i64>> = vec![None, Some(77), Some(42)];
+        mixed_vals.extend((500..820_i64).map(Some));
+        let q_mixed = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(mixed_vals)));
+        let mixed_m = CountingMetrics::new();
+        assert_eq!(
+            eval_fragments_on_cached_slab(&transposed, &q_mixed, &mixed_m).unwrap(),
+            eval_fragments_on_cached_slab(&eager, &q_mixed, &eager_m).unwrap()
+        );
+        assert!(
+            mixed_m.count() < num_zones * 2,
+            "partial-hit + NULL candidate query must short-circuit, got {} comparisons",
+            mixed_m.count()
+        );
+        assert_eq!(
+            eval_search_on_cached_slab(&transposed, &q_mixed, &mixed_m).unwrap(),
+            eval_search_on_cached_slab(&eager, &q_mixed, &eager_m).unwrap()
+        );
+
+        // 3. Empty IN & High-miss IN(16)
+        let q_empty = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(Vec::<i64>::new())));
+        assert_eq!(
+            eval_fragments_on_cached_slab(&transposed, &q_empty, &trans_m).unwrap(),
+            RoaringBitmap::new()
+        );
+        assert_eq!(
+            eval_search_on_cached_slab(&transposed, &q_empty, &trans_m).unwrap(),
+            SearchResult::at_most(RowAddrTreeMap::new())
+        );
+
+        let q_miss = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(
+            (9_000_000..9_000_016_i64).collect::<Vec<_>>(),
+        )));
+        assert_eq!(
+            eval_fragments_on_cached_slab(&transposed, &q_miss, &trans_m).unwrap(),
+            eval_fragments_on_cached_slab(&eager, &q_miss, &eager_m).unwrap()
+        );
+        assert_eq!(
+            eval_search_on_cached_slab(&transposed, &q_miss, &trans_m).unwrap(),
+            eval_search_on_cached_slab(&eager, &q_miss, &eager_m).unwrap()
+        );
+    }
 }

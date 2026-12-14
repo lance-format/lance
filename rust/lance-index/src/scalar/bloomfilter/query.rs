@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::ops::ControlFlow;
+
 use arrow_array::{Array, ArrayRef, cast::AsArray, types};
 use arrow_schema::{DataType, TimeUnit};
 use datafusion_common::ScalarValue;
@@ -13,7 +15,7 @@ use super::BloomFilterStatistics;
 use crate::scalar::BloomFilterQuery;
 
 /// Bound scratch memory even when a query supplies a very large IN list.
-pub(super) const MAX_CACHED_IN_VALUES: usize = 256;
+const MAX_CACHED_IN_VALUES: usize = 256;
 type InHashes = SmallVec<[Option<u64>; 4]>;
 
 /// Salt constants defined by the Apache Parquet Split-Block Bloom Filter specification.
@@ -189,66 +191,66 @@ pub(super) fn is_supported_in_data_type(data_type: &DataType) -> bool {
     )
 }
 
-/// Collect `(has_null, hashes)` for a supported `IsIn` array with `values.len() <= MAX_CACHED_IN_VALUES`.
-/// Callers MUST verify `is_supported_in_data_type(values.data_type())` and bounded length first.
-pub(super) fn collect_supported_in_hashes(values: &ArrayRef) -> (bool, SmallVec<[u64; 16]>) {
+/// Visit each element of a supported `IsIn` array in encounter order, computing its
+/// xxHash64 on demand (`None` for nulls, `Some(hash)` for non-nulls) and stopping
+/// immediately if `on_item` returns `ControlFlow::Break(())`.
+///
+/// Callers MUST verify `is_supported_in_data_type(values.data_type())` first.
+pub(super) fn for_each_supported_in_item(
+    values: &ArrayRef,
+    mut on_item: impl FnMut(Option<u64>) -> ControlFlow<()>,
+) {
     debug_assert!(is_supported_in_data_type(values.data_type()));
-    debug_assert!(values.len() <= MAX_CACHED_IN_VALUES);
 
-    let mut has_null = false;
-    let mut hashes = SmallVec::with_capacity(values.len());
-
-    macro_rules! collect_values {
+    macro_rules! visit_values {
         ($array:expr, $hash:expr) => {
             for val in $array.iter() {
-                match val {
-                    Some(v) => hashes.push($hash(v)),
-                    None => has_null = true,
+                let item = val.map($hash);
+                if on_item(item).is_break() {
+                    return;
                 }
             }
         };
     }
-    macro_rules! collect_primitive {
+    macro_rules! visit_primitive {
         ($ty:ty) => {
-            collect_values!(values.as_primitive::<$ty>(), |v| hash_value(&v))
+            visit_values!(values.as_primitive::<$ty>(), |v| hash_value(&v))
         };
     }
 
     match values.data_type() {
-        DataType::Int8 => collect_primitive!(types::Int8Type),
-        DataType::Int16 => collect_primitive!(types::Int16Type),
-        DataType::Int32 => collect_primitive!(types::Int32Type),
-        DataType::Int64 => collect_primitive!(types::Int64Type),
-        DataType::UInt8 => collect_primitive!(types::UInt8Type),
-        DataType::UInt16 => collect_primitive!(types::UInt16Type),
-        DataType::UInt32 => collect_primitive!(types::UInt32Type),
-        DataType::UInt64 => collect_primitive!(types::UInt64Type),
-        DataType::Float32 => collect_primitive!(types::Float32Type),
-        DataType::Float64 => collect_primitive!(types::Float64Type),
-        DataType::Date32 => collect_primitive!(types::Date32Type),
-        DataType::Date64 => collect_primitive!(types::Date64Type),
-        DataType::Time32(TimeUnit::Second) => collect_primitive!(types::Time32SecondType),
-        DataType::Time32(TimeUnit::Millisecond) => collect_primitive!(types::Time32MillisecondType),
-        DataType::Time64(TimeUnit::Microsecond) => collect_primitive!(types::Time64MicrosecondType),
-        DataType::Time64(TimeUnit::Nanosecond) => collect_primitive!(types::Time64NanosecondType),
-        DataType::Timestamp(TimeUnit::Second, _) => collect_primitive!(types::TimestampSecondType),
+        DataType::Int8 => visit_primitive!(types::Int8Type),
+        DataType::Int16 => visit_primitive!(types::Int16Type),
+        DataType::Int32 => visit_primitive!(types::Int32Type),
+        DataType::Int64 => visit_primitive!(types::Int64Type),
+        DataType::UInt8 => visit_primitive!(types::UInt8Type),
+        DataType::UInt16 => visit_primitive!(types::UInt16Type),
+        DataType::UInt32 => visit_primitive!(types::UInt32Type),
+        DataType::UInt64 => visit_primitive!(types::UInt64Type),
+        DataType::Float32 => visit_primitive!(types::Float32Type),
+        DataType::Float64 => visit_primitive!(types::Float64Type),
+        DataType::Date32 => visit_primitive!(types::Date32Type),
+        DataType::Date64 => visit_primitive!(types::Date64Type),
+        DataType::Time32(TimeUnit::Second) => visit_primitive!(types::Time32SecondType),
+        DataType::Time32(TimeUnit::Millisecond) => visit_primitive!(types::Time32MillisecondType),
+        DataType::Time64(TimeUnit::Microsecond) => visit_primitive!(types::Time64MicrosecondType),
+        DataType::Time64(TimeUnit::Nanosecond) => visit_primitive!(types::Time64NanosecondType),
+        DataType::Timestamp(TimeUnit::Second, _) => visit_primitive!(types::TimestampSecondType),
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            collect_primitive!(types::TimestampMillisecondType)
+            visit_primitive!(types::TimestampMillisecondType)
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            collect_primitive!(types::TimestampMicrosecondType)
+            visit_primitive!(types::TimestampMicrosecondType)
         }
         DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            collect_primitive!(types::TimestampNanosecondType)
+            visit_primitive!(types::TimestampNanosecondType)
         }
-        DataType::Utf8 => collect_values!(values.as_string::<i32>(), hash_value),
-        DataType::LargeUtf8 => collect_values!(values.as_string::<i64>(), hash_value),
-        DataType::Binary => collect_values!(values.as_binary::<i32>(), hash_value),
-        DataType::LargeBinary => collect_values!(values.as_binary::<i64>(), hash_value),
+        DataType::Utf8 => visit_values!(values.as_string::<i32>(), hash_value),
+        DataType::LargeUtf8 => visit_values!(values.as_string::<i64>(), hash_value),
+        DataType::Binary => visit_values!(values.as_binary::<i32>(), hash_value),
+        DataType::LargeBinary => visit_values!(values.as_binary::<i64>(), hash_value),
         other => unreachable!("unsupported IsIn data type {other} passed to fast path"),
     }
-
-    (has_null, hashes)
 }
 
 /// Reuse hashes only within a search or fragment-pruning invocation.
