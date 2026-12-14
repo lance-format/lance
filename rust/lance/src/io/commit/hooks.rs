@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -17,7 +18,7 @@ use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleH
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 
-use crate::dataset::cleanup::auto_cleanup_hook;
+use crate::dataset::cleanup::auto_cleanup_prepare;
 use crate::dataset::index::frag_reuse::derive_superseded_segments;
 use crate::index::field_dependencies::input_field_ids;
 use crate::index::frag_reuse_reader::segment_supports_batch_remapping;
@@ -31,19 +32,22 @@ use crate::utils::temporal::timestamp_to_nanos;
 use crate::{Dataset, session::Session};
 
 /// Caps how long [`LanceCommitHook::after_commit`] blocks the triggering
-/// write on automatic cleanup. A fast cleanup pass (the common case) still
-/// finishes and logs inline within this budget. A slow one -- e.g. listing a
-/// long manifest history on a throttled or high-latency object store -- is
-/// cancelled instead of holding the caller's `add`/`delete` call for as long
-/// as the cleanup takes.
+/// write on automatic cleanup's read-only `explain` pass (the same manifest
+/// and object-store-prefix listing `execute` does, but never deleting
+/// anything). A fast pass (the common case) still finishes inline within
+/// this budget. A slow one -- e.g. listing a long manifest history on a
+/// throttled or high-latency object store -- is cancelled instead of
+/// holding the caller's `add`/`delete` call for as long as it takes, even
+/// when nothing ends up removed. That no-op case is what the reported hang
+/// was spent on, so bounding just this read-only pass already fixes it.
 ///
-/// Cleanup is cancelled, not backgrounded, past this budget: it never
-/// deletes anything after the triggering write has returned. A later
-/// operation (e.g. a `restore`) can republish a reference to a file that an
-/// in-progress cleanup pass already decided was an orphan; running the
-/// destructive part of cleanup only while its own commit's caller is still
-/// waiting keeps that decision from going stale underneath a write that has
-/// already succeeded.
+/// This budget never applies to the destructive `execute` step: once
+/// `explain` finds something removable, `execute` always runs to completion
+/// before `after_commit` returns, however long that takes. A delete request
+/// already submitted to the object store backend cannot be reliably
+/// cancelled client-side, so cutting it off partway through risks deleting a
+/// file after a later operation (e.g. a `restore`) has republished a
+/// reference to it, underneath a write that already returned successfully.
 ///
 /// Shortened under `#[cfg(test)]` so tests can exercise the cancellation path
 /// with an injected delay of tens of milliseconds instead of real seconds.
@@ -281,19 +285,61 @@ impl CommitLifecycleHook for LanceCommitHook {
             }
         }
         let _guard = CleanupInFlightGuard(table_uri);
-        // Run cleanup directly (not spawned) so that timing out below drops
-        // -- and so cancels -- it, rather than detaching it to keep deleting
-        // files in the background after this function returns.
-        let cleanup = auto_cleanup_hook(&dataset, manifest);
-        match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, cleanup).await {
-            Ok(Ok(Some(stats))) => log::info!("Auto cleanup triggered: {:?}", stats),
-            Ok(Ok(None)) => {}
-            Ok(Err(e)) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
-            Err(_) => log::warn!(
-                "Auto cleanup did not finish within {:?} of a successful commit; cancelling \
-                 it instead of letting it keep deleting files after the write has returned",
-                AUTO_CLEANUP_INLINE_BUDGET
-            ),
+        // `auto_cleanup_prepare` only parses the dataset's `lance.auto_cleanup`
+        // manifest config; it does not touch the object store, so it is not
+        // worth bounding on its own.
+        let operation = match auto_cleanup_prepare(&dataset, manifest).await {
+            Ok(Some(operation)) => operation,
+            Ok(None) => return,
+            Err(e) => {
+                log::warn!(
+                    "Auto cleanup failed to prepare after a successful commit: {}",
+                    e
+                );
+                return;
+            }
+        };
+        // `explain` does the same listing as `execute` but never deletes
+        // anything, so it is safe to bound and cancel: dropping it on
+        // timeout below only discards a read-only answer. Only the listing
+        // this reuses -- not any delete -- is what the reported hang (even
+        // with nothing to remove) was spent on, so bounding it here already
+        // fixes that case, before anything destructive is ever considered.
+        let explanation =
+            match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, operation.explain()).await {
+                Ok(Ok(explanation)) => explanation,
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "Auto cleanup failed to prepare after a successful commit: {}",
+                        e
+                    );
+                    return;
+                }
+                Err(_) => {
+                    log::warn!(
+                        "Auto cleanup did not finish listing within {:?} of a successful commit; \
+                     skipping cleanup for this commit instead of blocking the write on it",
+                        AUTO_CLEANUP_INLINE_BUDGET
+                    );
+                    return;
+                }
+            };
+        if explanation.candidate_files.is_empty() && !explanation.candidate_files_truncated {
+            return;
+        }
+        // Something is eligible for removal: run the real, destructive pass
+        // (which re-lists and re-evaluates against the dataset's current
+        // state) to completion unconditionally, however long it takes. A
+        // delete request already submitted to the object store backend
+        // cannot be reliably cancelled client-side, so cutting it off
+        // partway through risks deleting a file after a later operation
+        // (e.g. a `restore`) has republished a reference to it, underneath
+        // a write that already returned successfully.
+        //
+        // Bound the cleanup future's type depth in commit callers.
+        match operation.execute().boxed().await {
+            Ok(stats) => log::info!("Auto cleanup triggered: {:?}", stats),
+            Err(e) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
         }
     }
 

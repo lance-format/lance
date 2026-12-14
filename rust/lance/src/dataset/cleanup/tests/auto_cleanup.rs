@@ -453,13 +453,16 @@ async fn dont_cleanup_recent_unverified_files() {
 
 #[tokio::test]
 async fn slow_auto_cleanup_does_not_block_the_triggering_write() {
-    // The commit path gives automatic cleanup a short budget (see
-    // `AUTO_CLEANUP_INLINE_BUDGET` in `io::commit::hooks`) and cancels it
-    // instead of blocking the write that triggered it once that budget is
-    // exceeded. Without that budget, a write against a slow or throttled
-    // object store could hang for as long as cleanup takes to finish listing
-    // old versions, even when nothing ends up removed -- exactly what a long
-    // manifest history on a slow or throttled S3-compatible store costs.
+    // The commit path gives automatic cleanup's read-only `explain` pass (see
+    // `AUTO_CLEANUP_INLINE_BUDGET` in `io::commit::hooks`) a short budget and
+    // cancels it instead of blocking the write that triggered it once that
+    // budget is exceeded. Without that budget, a write against a slow or
+    // throttled object store could hang for as long as cleanup takes to
+    // finish listing old versions, even when nothing ends up removed --
+    // exactly what a long manifest history on a slow or throttled
+    // S3-compatible store costs, and exactly what `older_than` set far in
+    // the future recreates here: nothing is ever eligible, but confirming
+    // that still means listing everything.
     //
     // A plain write's own commit also lists the store a few times (resolving
     // the next version, etc.), so the fix is verified by comparing against an
@@ -482,17 +485,16 @@ async fn slow_auto_cleanup_does_not_block_the_triggering_write() {
         })),
         ..Default::default()
     };
+    let auto_cleanup = AutoCleanupParams {
+        interval: 1,
+        older_than: TimeDelta::try_days(365).unwrap(),
+    };
 
-    // interval=1 triggers cleanup on every commit; older_than=0 makes any
-    // version older than the commit that triggered cleanup immediately
-    // eligible. The hook runs with the pre-commit snapshot as its read
-    // version, so cleanup only ever removes versions strictly older than
-    // that: version 1 becomes eligible once version 3 commits, not version 2.
-    //
-    // Two identical datasets are built so the two version-3 writes below --
-    // one with cleanup enabled, one with it skipped -- see the same history
-    // and the same injected latency, and differ only in that flag.
-    async fn write_through_version_2(store_params: ObjectStoreParams) -> String {
+    async fn create_then_overwrite(
+        store_params: ObjectStoreParams,
+        auto_cleanup: AutoCleanupParams,
+        skip_auto_cleanup: bool,
+    ) -> Duration {
         let uri = format!("shared-memory://{}/my_db", Uuid::new_v4());
         Dataset::write(
             some_batch(),
@@ -501,16 +503,13 @@ async fn slow_auto_cleanup_does_not_block_the_triggering_write() {
                 store_params: Some(store_params.clone()),
                 commit_handler: Some(Arc::new(RenameCommitHandler)),
                 mode: WriteMode::Create,
-                auto_cleanup: Some(AutoCleanupParams {
-                    interval: 1,
-                    older_than: TimeDelta::zero(),
-                }),
+                auto_cleanup: Some(auto_cleanup),
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
-        MockClock::set_system_time(TimeDelta::try_seconds(1).unwrap().to_std().unwrap());
+        let start = std::time::Instant::now();
         Dataset::write(
             some_batch(),
             &uri,
@@ -518,107 +517,28 @@ async fn slow_auto_cleanup_does_not_block_the_triggering_write() {
                 store_params: Some(store_params),
                 commit_handler: Some(Arc::new(RenameCommitHandler)),
                 mode: WriteMode::Overwrite,
+                skip_auto_cleanup,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
-        uri
+        start.elapsed()
     }
 
     MockClock::set_system_time(std::time::Duration::from_secs(0));
-    let uri = write_through_version_2(store_params_for()).await;
+    let baseline_elapsed =
+        create_then_overwrite(store_params_for(), auto_cleanup.clone(), true).await;
     MockClock::set_system_time(std::time::Duration::from_secs(0));
-    let baseline_uri = write_through_version_2(store_params_for()).await;
+    let elapsed = create_then_overwrite(store_params_for(), auto_cleanup, false).await;
 
-    MockClock::set_system_time(TimeDelta::try_seconds(2).unwrap().to_std().unwrap());
-    let baseline_store_params = store_params_for();
-    let start = std::time::Instant::now();
-    Dataset::write(
-        some_batch(),
-        &baseline_uri,
-        Some(WriteParams {
-            store_params: Some(baseline_store_params.clone()),
-            commit_handler: Some(Arc::new(RenameCommitHandler)),
-            mode: WriteMode::Overwrite,
-            skip_auto_cleanup: true,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    let baseline_elapsed = start.elapsed();
-
-    let store_params = store_params_for();
-    let registry = Arc::new(ObjectStoreRegistry::default());
-    let count_manifests = async || {
-        let (os, path) = ObjectStore::from_uri_and_params(registry.clone(), &uri, &store_params)
-            .await
-            .unwrap();
-        os.read_dir_all(&path, None)
-            .try_filter(|meta| future::ready(meta.location.extension() == Some("manifest")))
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap()
-            .len()
-    };
-    assert_eq!(count_manifests().await, 2);
-
-    let start = std::time::Instant::now();
-    Dataset::write(
-        some_batch(),
-        &uri,
-        Some(WriteParams {
-            store_params: Some(store_params.clone()),
-            commit_handler: Some(Arc::new(RenameCommitHandler)),
-            mode: WriteMode::Overwrite,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    let elapsed = start.elapsed();
     let budget_margin = AUTO_CLEANUP_INLINE_BUDGET + Duration::from_millis(100);
     assert!(
         elapsed < baseline_elapsed + budget_margin,
         "write with cleanup enabled took {elapsed:?}, versus a {baseline_elapsed:?} baseline \
          with cleanup skipped -- more than the {budget_margin:?} budget-plus-slack cleanup is \
-         allowed to add; it appears to have blocked the triggering write instead of being \
-         cancelled once it ran long"
-    );
-
-    // Cleanup was cancelled, not backgrounded: version 1 is still around
-    // even after waiting well past when a backgrounded sweep would have
-    // finished removing it. A later operation that republished a reference
-    // to one of its files (e.g. a restore) can never race a destructive
-    // sweep that outlived the write that triggered it, because there is no
-    // such sweep.
-    tokio::time::sleep(list_latency * 4).await;
-    assert_eq!(
-        count_manifests().await,
-        3,
-        "version 1 was cleaned up after the triggering write returned -- cleanup was \
-         backgrounded instead of cancelled"
-    );
-
-    // The next eligible commit gets its own fresh attempt and, unthrottled
-    // this time, actually removes it -- cancellation only skips a single
-    // round, it does not permanently disable cleanup for the table.
-    MockClock::set_system_time(TimeDelta::try_seconds(3).unwrap().to_std().unwrap());
-    Dataset::write(
-        some_batch(),
-        &uri,
-        Some(WriteParams {
-            commit_handler: Some(Arc::new(RenameCommitHandler)),
-            mode: WriteMode::Overwrite,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    assert!(
-        count_manifests().await < 3,
-        "a later, unthrottled commit did not clean up the versions cancellation left behind"
+         allowed to add; it appears to have blocked the triggering write on a slow listing \
+         pass instead of cancelling it once that pass ran long"
     );
 }
 
@@ -757,7 +677,7 @@ async fn cancelled_auto_cleanup_does_not_delete_a_file_a_later_restore_republish
     let uri = format!("shared-memory://{}/my_db", Uuid::new_v4());
 
     MockClock::set_system_time(std::time::Duration::from_secs(0));
-    Dataset::write(
+    let v1 = Dataset::write(
         some_batch(),
         &uri,
         Some(WriteParams {
@@ -773,6 +693,9 @@ async fn cancelled_auto_cleanup_does_not_delete_a_file_a_later_restore_republish
     )
     .await
     .unwrap();
+    let original_data = v1
+        .data_dir()
+        .join(v1.manifest.fragments[0].files[0].path.as_str());
 
     MockClock::set_system_time(TimeDelta::try_seconds(1).unwrap().to_std().unwrap());
     Dataset::write(
@@ -806,7 +729,14 @@ async fn cancelled_auto_cleanup_does_not_delete_a_file_a_later_restore_republish
     assert_eq!(dataset.version().version, 3);
 
     // No client operations overlap: the append above has already returned.
-    let mut restored = dataset.checkout_version(1).await.unwrap();
+    // Version 3's own cleanup either finished (including any deletion)
+    // before that append returned, or was cancelled and deleted nothing --
+    // either way, version 1 and its file are still there for `restore` to
+    // republish a reference to.
+    let mut restored = dataset.checkout_version(1).await.expect(
+        "version 1 should still be checkoutable: cleanup only ever runs to completion \
+                 or is cancelled before deleting anything, never partway through a delete",
+    );
     restored.restore().await.unwrap();
     assert_eq!(restored.version().version, 4);
 
@@ -814,6 +744,16 @@ async fn cancelled_auto_cleanup_does_not_delete_a_file_a_later_restore_republish
     // finish before checking that the restored version is intact.
     tokio::time::sleep(list_latency * 4).await;
 
+    assert!(
+        restored
+            .table_state
+            .object_store
+            .exists(&original_data)
+            .await
+            .unwrap(),
+        "a successful restore lost its data to a cleanup sweep that outlived the commit \
+         that triggered it"
+    );
     let result = restored.scan().try_into_batch().await;
     assert!(
         result.is_ok(),
