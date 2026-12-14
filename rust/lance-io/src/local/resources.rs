@@ -20,7 +20,9 @@ use std::os::unix::fs::FileExt;
 
 use super::{LocalObjectReader, open_reader_file};
 use crate::{
-    object_store::rooted_local::RootedLocal, traits::ByteStream, utils::tracking_store::IOTracker,
+    object_store::rooted_local::RootedLocal,
+    traits::{ByteStream, buffer_length},
+    utils::tracking_store::IOTracker,
 };
 
 // Close the final file handle before returning its file-state allowance.
@@ -96,18 +98,18 @@ impl LocalObjectReader {
         path: Path,
         tracker: Arc<IOTracker>,
         pool: Arc<dyn MemoryReserver>,
-        range: Range<usize>,
+        range: Range<u64>,
     ) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        let admitted = reserve_read(
-            Some(pool.as_ref()),
-            &range,
-            "local read buffer and task",
-            1024,
-        );
+        let admitted = buffer_length(&range).and_then(|length| {
+            let bytes = length.checked_add(1024).ok_or_else(|| {
+                Error::invalid_input(format!("local read reservation size overflow: {range:?}"))
+            })?;
+            let owner = pool.reserve("local read buffer and task", bytes)?;
+            Ok((length, owner))
+        });
         Box::pin(async move {
-            let owner = admitted?;
-            let length = range.end - range.start;
-            let offset = range.start as u64;
+            let (length, owner) = admitted?;
+            let offset = range.start;
             let metrics = tracker.begin_io("get");
             let result = io_task_with_resources(
                 pool,
@@ -117,7 +119,7 @@ impl LocalObjectReader {
                     // its JoinHandle cannot return the allowance while it still runs.
                     let mut data = OwnedIoBuffer {
                         bytes: vec![0; length],
-                        _reservation: owner,
+                        _reservation: Some(owner),
                     };
                     read_exact(file.file.clone(), &mut data.bytes, offset)?;
                     Ok(Bytes::from_owner(data))
@@ -130,42 +132,31 @@ impl LocalObjectReader {
             });
             metrics.record(&result, length as u64);
             if result.is_ok() {
-                tracker.record_read(
-                    "get_range",
-                    path,
-                    length as u64,
-                    Some(offset..offset + length as u64),
-                );
+                tracker.record_read("get_range", path, length as u64, Some(range));
             }
             result
         })
     }
 
-    pub(super) fn stream_with_resources(&self, range: Range<usize>) -> ByteStream {
+    pub(super) fn stream_with_resources(
+        &self,
+        range: Range<u64>,
+        pool: Arc<dyn MemoryReserver>,
+    ) -> ByteStream {
         let file = self.file.clone();
         let path = self.path.clone();
         let tracker = self.io_tracker.clone();
-        let pool = self.memory_pool.clone();
-        let chunk_bytes = self.block_size.max(8 * 1024);
+        let end = range.end;
+        let chunk_bytes = self.block_size.max(8 * 1024).min(isize::MAX as usize) as u64;
         futures::stream::try_unfold(range.start, move |start| {
             let file = file.clone();
             let path = path.clone();
             let tracker = tracker.clone();
             let pool = pool.clone();
-            let end = range.end;
             async move {
-                if start > end {
-                    return Err(Error::invalid_input(format!(
-                        "local read range is reversed: {start}..{end}"
-                    ))
-                    .into());
-                }
                 if start == end {
                     return Ok(None);
                 }
-                let pool = pool.ok_or_else(|| {
-                    Error::internal("resource-aware local stream lost its memory pool")
-                })?;
                 let next = start + (end - start).min(chunk_bytes);
                 let bytes =
                     Self::read_with_resources(file, path, tracker, pool, start..next).await?;
@@ -174,25 +165,6 @@ impl LocalObjectReader {
         })
         .boxed()
     }
-}
-
-pub fn reserve_read(
-    pool: Option<&dyn MemoryReserver>,
-    range: &Range<usize>,
-    stage: &str,
-    control_bytes: usize,
-) -> lance_core::Result<Option<Box<dyn Send + Sync>>> {
-    let bytes = range
-        .end
-        .checked_sub(range.start)
-        .ok_or_else(|| Error::invalid_input(format!("{stage}: read range is reversed: {range:?}")))?
-        .checked_add(control_bytes)
-        .ok_or_else(|| {
-            Error::invalid_input(format!(
-                "{stage}: read reservation size overflow: {range:?}"
-            ))
-        })?;
-    pool.map(|pool| pool.reserve(stage, bytes)).transpose()
 }
 
 pub fn read_exact(file: Arc<File>, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {

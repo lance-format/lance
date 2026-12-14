@@ -21,7 +21,7 @@ use std::os::windows::fs::FileExt;
 
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use futures::{FutureExt, StreamExt, future::BoxFuture};
+use futures::future::BoxFuture;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -416,24 +416,19 @@ impl LocalObjectReader {
 }
 
 impl LocalObjectReader {
-    #[allow(deprecated)]
     fn get_range_u64_inner(
         &self,
         range: Range<u64>,
         #[allow(unused_variables)] probe_cache: bool,
     ) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        if self.memory_pool.is_some() {
-            return match usize::try_from(range.end) {
-                Ok(end) => self.get_range(range.start as usize..end),
-                Err(_) => futures::future::ready(Err(object_store::Error::Generic {
-                    store: "LocalFileSystem",
-                    source: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "local read range exceeds usize",
-                    )),
-                }))
-                .boxed(),
-            };
+        if let Some(pool) = &self.memory_pool {
+            return Self::read_with_resources(
+                self.file.clone(),
+                self.path.clone(),
+                self.io_tracker.clone(),
+                pool.clone(),
+                range,
+            );
         }
         let file = self.file.clone();
         let io_tracker = self.io_tracker.clone();
@@ -569,63 +564,8 @@ impl Reader for LocalObjectReader {
     }
 
     /// Reads a range of data.
-    #[instrument(level = "debug", skip(self))]
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        if let Some(pool) = &self.memory_pool {
-            return Self::read_with_resources(
-                self.file.clone(),
-                self.path.clone(),
-                self.io_tracker.clone(),
-                pool.clone(),
-                range,
-            );
-        }
-        let file = self.file.clone();
-        let io_tracker = self.io_tracker.clone();
-        let path = self.path.clone();
-        let num_bytes = range.len() as u64;
-        let range_u64 = (range.start as u64)..(range.end as u64);
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        let nowait_unsupported = self.nowait_unsupported.clone();
-
-        Box::pin(async move {
-            let metrics = io_tracker.begin_io("get");
-            // Serve cache hits inline to avoid the blocking-pool handoff.
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            let cached = read_cached(
-                &file.file,
-                range.start as u64,
-                range.len(),
-                &nowait_unsupported,
-            );
-            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-            let cached = None;
-            let result = match cached {
-                Some(bytes) => Ok(bytes),
-                None => {
-                    join_local_io(tokio::task::spawn_blocking(move || {
-                        let mut buf = BytesMut::with_capacity(range.len());
-                        // Safety: `buf` is set with appropriate capacity above. It is
-                        // written to below and we check all data is initialized at that point.
-                        unsafe { buf.set_len(range.len()) };
-                        #[cfg(unix)]
-                        file.file.read_exact_at(buf.as_mut(), range.start as u64)?;
-                        #[cfg(windows)]
-                        read_exact_at(file.file.clone(), buf.as_mut(), range.start as u64)?;
-
-                        Ok(buf.freeze())
-                    }))
-                    .await
-                }
-            };
-
-            metrics.record(&result, num_bytes);
-            if result.is_ok() {
-                io_tracker.record_read("get_range", path, num_bytes, Some(range_u64));
-            }
-
-            result
-        })
+        self.get_range_u64(range.start as u64..range.end as u64)
     }
 
     #[instrument(level = "debug", skip(self))]
@@ -651,13 +591,12 @@ impl Reader for LocalObjectReader {
     }
 
     /// Reads the entire file.
-    #[allow(deprecated)]
     #[instrument(level = "debug", skip(self))]
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
         if self.memory_pool.is_some() {
             return Box::pin(async move {
-                let size = self.size().await?;
-                self.get_range(0..size).await
+                let size = self.size_u64().await?;
+                self.get_range_u64(0..size).await
             });
         }
         Box::pin(async move {
@@ -691,23 +630,7 @@ impl Reader for LocalObjectReader {
     fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
         Box::pin(async move {
             let size = self.size_u64().await?;
-            if self.memory_pool.is_some() {
-                let size = usize::try_from(size).map_err(|_| object_store::Error::Generic {
-                    store: "LocalFileSystem",
-                    source: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "local file size exceeds usize",
-                    )),
-                })?;
-                return Ok(self.stream_with_resources(0..size));
-            }
-            Ok(stream_local_range(
-                self.file.file.clone(),
-                self.path.clone(),
-                self.io_tracker.clone(),
-                0..size,
-                self.block_size.max(8 * 1024),
-            ))
+            self.get_range_stream_u64(0..size).await
         })
     }
 
@@ -715,39 +638,26 @@ impl Reader for LocalObjectReader {
         &self,
         range: Range<usize>,
     ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
-        if self.memory_pool.is_some() {
-            let stream = self.stream_with_resources(range);
-            return Box::pin(async move { Ok(stream) });
-        }
-        let file = self.file.clone();
-        let path = self.path.clone();
-        let io_tracker = self.io_tracker.clone();
-        let chunk_size = self.block_size.max(8 * 1024);
-        Box::pin(async move {
-            Ok(stream_local_range(
-                file.file.clone(),
-                path,
-                io_tracker,
-                range.start as u64..range.end as u64,
-                chunk_size,
-            ))
-        })
+        self.get_range_stream_u64(range.start as u64..range.end as u64)
     }
-    #[allow(deprecated)]
+
     fn get_range_stream_u64(
         &self,
         range: Range<u64>,
     ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
-        if let Err(error) = range_length(&range) {
-            return futures::future::ready(Err(error)).boxed();
-        }
-        match usize::try_from(range.end) {
-            Ok(end) => self.get_range_stream(range.start as usize..end),
-            Err(_) => Box::pin(async move {
-                let bytes = self.get_range_u64(range).await?;
-                Ok(futures::stream::once(async move { Ok(bytes) }).boxed())
-            }),
-        }
+        Box::pin(async move {
+            range_length(&range)?;
+            if let Some(pool) = &self.memory_pool {
+                return Ok(self.stream_with_resources(range, pool.clone()));
+            }
+            Ok(stream_local_range(
+                self.file.file.clone(),
+                self.path.clone(),
+                self.io_tracker.clone(),
+                range,
+                self.block_size.max(8 * 1024),
+            ))
+        })
     }
 }
 
@@ -786,11 +696,11 @@ pub(crate) fn read_exact_at(
 #[async_trait]
 impl Writer for tokio::fs::File {
     async fn tell(&mut self) -> Result<usize> {
-        Ok(self.seek(SeekFrom::Current(0)).await? as usize)
+        Ok(checked_usize(self.seek(SeekFrom::Current(0)).await?)?)
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
-        let size = self.seek(SeekFrom::Current(0)).await? as usize;
+        let size = checked_usize(self.seek(SeekFrom::Current(0)).await?)?;
         tokio::io::AsyncWriteExt::shutdown(self).await?;
         Ok(WriteResult { size, e_tag: None })
     }
@@ -863,21 +773,48 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_get_range_above_4_gib() {
+    async fn test_get_range_above_4_gib(#[values(false, true)] charged: bool) {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let offset = (1usize << 32) + 17;
+        let offset = (1u64 << 32) + 17;
         file.as_file().write_all_at(b"low", 17).unwrap();
-        file.as_file().write_all_at(b"high", offset as u64).unwrap();
+        file.as_file().write_all_at(b"high", offset).unwrap();
+        let pool = Arc::new(ReadPool {
+            limit: 32 * 1024,
+            ..Default::default()
+        });
         let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
-        let reader = store.open(&path).await.unwrap();
-
-        assert_eq!(
-            reader.get_range(offset..offset + 4).await.unwrap().as_ref(),
-            b"high"
-        );
+        let reader = if charged {
+            store
+                .open_with_memory_reserver(&path, None, pool.clone())
+                .await
+                .unwrap()
+        } else {
+            store.open(&path).await.unwrap()
+        };
+        let open_charge = pool.used.load(Ordering::Acquire);
+        assert_eq!(open_charge > 0, charged);
+        assert_eq!(reader.size_u64().await.unwrap(), offset + 4);
+        let range = offset..offset + 4;
+        let bytes = reader.get_range_u64(range.clone()).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"high");
+        assert_eq!(pool.used.load(Ordering::Acquire) > open_charge, charged);
+        drop(bytes);
+        let mut stream = reader.get_range_stream_u64(range).await.unwrap();
+        drop(reader);
+        let bytes = stream.try_next().await.unwrap().unwrap();
+        assert!(stream.try_next().await.unwrap().is_none());
+        assert_eq!(bytes.as_ref(), b"high");
+        let slice = bytes.slice(1..);
+        drop((stream, bytes));
+        pool.tasks.wait().await;
+        assert_eq!(pool.used.load(Ordering::Acquire) > 0, charged);
+        assert_eq!(slice.as_ref(), b"igh");
+        drop(slice);
+        assert_eq!(pool.used.load(Ordering::Acquire), 0);
     }
 
     #[derive(Debug, Default)]
@@ -1175,11 +1112,11 @@ mod tests {
             .unwrap();
         reader.configure_memory_reserver(pool).unwrap();
         let range = match mode {
-            3 => 0..usize::MAX,
+            3 => 0..u64::MAX,
             4 => Range { start: 2, end: 1 },
             _ => 0..128,
         };
-        let read = reader.get_range(range);
+        let read = reader.get_range_u64(range);
         if mode == 0 {
             assert_eq!(used.load(Ordering::Acquire), 128 + 1024);
             drop(read);
@@ -1191,12 +1128,18 @@ mod tests {
                 let object_store::Error::Generic { source, .. } = error else {
                     panic!("expected Lance resource error")
                 };
-                let error = source.downcast_ref::<Error>().unwrap();
                 if mode == 2 {
+                    let error = source.downcast_ref::<Error>().unwrap();
                     assert!(matches!(error, Error::Execution { .. }));
                     assert!(error.to_string().contains("local read buffer"));
                 } else {
-                    assert!(matches!(error, Error::InvalidInput { .. }));
+                    let message = source.to_string();
+                    let expected = if mode == 3 {
+                        "single buffer"
+                    } else {
+                        "start exceeds end"
+                    };
+                    assert!(message.contains(expected), "{message}");
                 }
             }
         }
