@@ -166,4 +166,10 @@ message InvertedIndexDetails {
    * which identifies the overall inverted-index layout.
    */
   optional uint32 posting_format_version = 15;
+  /* Versioned invalidated physical row addresses for this FTS segment.
+   * Absence means the segment has no row-level invalidations. Presence uses
+   * the encoding specified by the FTS format and requires the paired
+   * FLAG_FTS_ROW_INVALIDATION reader/writer feature flag.
+   */
+  optional bytes row_invalidation = 16;
 }

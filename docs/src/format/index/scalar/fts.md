@@ -9,6 +9,52 @@ It's designed for high-performance text search with support for various scoring 
 %%% proto.message.InvertedIndexDetails %%%
 ```
 
+## Row-Level Invalidations
+
+An FTS segment may carry exact physical row addresses whose postings are stale
+in `InvertedIndexDetails.row_invalidation`. The field is absent when the
+segment has no invalidated rows. It is present only when the manifest sets
+`FLAG_FTS_ROW_INVALIDATION` in both `reader_feature_flags` and
+`writer_feature_flags`. A reader or writer that does not support the flag must
+reject the corresponding operation. See [Feature Flags](../../table/versioning.md#current-feature-flags).
+
+The field contains the following versioned byte encoding:
+
+| Offset | Width | Encoding | Meaning |
+|--------|-------|----------|---------|
+| 0 | 8 bytes | ASCII | Magic `LFTSINV1` |
+| 8 | 4 bytes | Unsigned little-endian | Number of fragment entries |
+| Repeated | 4 bytes | Unsigned little-endian | Fragment ID |
+| Repeated | 4 bytes | Unsigned little-endian | Byte length of the following offset bitmap |
+| Repeated | Variable | Portable Roaring bitmap | Invalidated row offsets within the fragment |
+
+Fragment entries are ordered by strictly increasing fragment ID. Each bitmap
+is nonempty and contains distinct unsigned 32-bit row offsets. The physical row
+address for an entry is `(fragment_id << 32) | row_offset`. The encoded length
+must fit within the field, and the payload must end immediately after the last
+bitmap. Unknown magic values, truncated entries or bitmaps, duplicate or
+unordered fragment IDs, empty bitmaps, and trailing bytes are invalid.
+
+The invalidation set belongs to one index segment. Its meaning is limited to
+that segment's postings; readers must not combine masks from different
+segments before filtering postings. Repeated updates to the same row are
+represented once in each affected segment's bitmap.
+
+For an invalidated row, a reader must not return that segment's old posting as
+a match. A query that allows fallback scanning may evaluate the row's current
+indexed value. A query that does not scan unindexed rows omits it until index
+maintenance publishes current postings. Maintenance that replaces or merges a
+segment must filter its stale postings and either preserve or translate every
+still-live invalidated address into the new physical address space. It must
+not clear invalidations created after the maintenance snapshot.
+
+Writers preserve the invalidation field when changing unrelated segment
+metadata. A replacement index segment contains postings for the values in its
+build snapshot and has no invalidation for rows that snapshot indexed
+successfully. If a physical rewrite cannot safely map the invalidated addresses,
+the writer must reject the operation rather than silently drop or misapply the
+mask.
+
 ## Storage Layout
 
 The FTS index consists of multiple files storing the token dictionary, document information, and posting lists:
