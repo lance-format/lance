@@ -5051,28 +5051,6 @@ mod tests {
         ))))
     }
 
-    #[tokio::test]
-    async fn stable_ids_are_resolved_before_pruning_fragments() {
-        let (_tmp_path, dataset) = metadata_pruning_dataset(true).await;
-        let ids = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([13, 24]));
-        let input = index_result_input(
-            IndexExprResult::exact(ids).with_domain(MaskDomain::RowId),
-            dataset.fragments(),
-        );
-
-        let options = FilteredReadOptions::basic_full_read(&dataset);
-        let plan = FilteredReadExec::try_new(dataset, options, Some(input)).unwrap();
-        let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
-        let schema = stream.schema();
-        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
-        let batch = concat_batches(&schema, &batches).unwrap();
-
-        assert_eq!(
-            batch["value"].as_primitive::<UInt32Type>().values(),
-            &[13, 24]
-        );
-    }
-
     /// An exact empty index result should finish without opening metadata for any covered
     /// fragment. The invalid file paths are sentinels that make an attempted open fail, turning
     /// the metadata-I/O behavior into a deterministic regression assertion.
@@ -5286,10 +5264,14 @@ mod tests {
     /// Pruning must use the upper bound of an inexact result. The lower bound alone contains row
     /// 3, while row 13 is only a possible match in the upper bound and must still be read.
     #[rstest]
-    #[case::address(false)]
-    #[case::stable(true)]
+    #[case::address(false, MaskDomain::RowAddress)]
+    #[case::stable(true, MaskDomain::RowAddress)]
+    #[case::stable_ids(true, MaskDomain::RowId)]
     #[tokio::test]
-    async fn test_refined_index_prunes_from_upper_bound(#[case] uses_stable_row_ids: bool) {
+    async fn test_refined_index_prunes_from_upper_bound(
+        #[case] uses_stable_row_ids: bool,
+        #[case] domain: MaskDomain,
+    ) {
         let (_tmp_path, dataset) = metadata_pruning_dataset(uses_stable_row_ids).await;
 
         let mut fragments = dataset.fragments().as_ref().clone();
@@ -5297,17 +5279,16 @@ mod tests {
             fragment.physical_rows = None;
             fragment.files[0].path = "must-not-open.lance".to_string();
         }
-        // The index mask is always address-domain, regardless of whether the
-        // dataset uses stable row ids — only the physical read underneath cares
-        // about that distinction.
-        let candidate =
-            |fragment_id, offset| -> u64 { RowAddress::new_from_parts(fragment_id, offset).into() };
-        let definite_row = candidate(0, 3);
-        let possible_row = candidate(1, 3);
+        // Row 13 is at offset 3 in fragment 1.
+        let possible_row = match domain {
+            MaskDomain::RowAddress => RowAddress::new_from_parts(1, 3).into(),
+            MaskDomain::RowId => 13,
+        };
         let result = IndexExprResult::new(
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row])),
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row, possible_row])),
-        );
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3])),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3, possible_row])),
+        )
+        .with_domain(domain);
         let index_input = index_result_input(result, &fragments);
 
         let options =

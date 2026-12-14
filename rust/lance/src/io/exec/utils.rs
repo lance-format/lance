@@ -866,10 +866,12 @@ impl FilterLoader for SelectionVectorToPrefilter {
             MaskDomain::RowAddress => {
                 prefilter_upper_to_row_ids(&self.dataset, result.upper, &covered).await?
             }
-            // Unions already applied their scope. For other ID sources the
-            // high bits of a stable ID cannot tell us which fragment owns it.
+            // Match prefilter_upper_to_row_ids: restrict only allow lists.
+            // Block lists keep all exclusions, even outside the covered fragments.
             MaskDomain::RowId
-                if !self.is_union && covered != *self.dataset.table_state.fragment_bitmap =>
+                if !self.is_union
+                    && result.upper.allow_list().is_some()
+                    && covered != *self.dataset.table_state.fragment_bitmap =>
             {
                 let selection = PrefilterUnionExec::selection(self.dataset, covered).await?;
                 result.upper.intersect_with(&selection)
@@ -1828,9 +1830,7 @@ mod tests {
     };
     use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{
-        MaskDomain, RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult,
-    };
+    use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult};
     use lance_table::io::deletion::relative_deletion_file_path;
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -1861,11 +1861,8 @@ mod tests {
         )
     }
 
-    // A `PrefilterUnionExec`'s row-id-domain output is recovered by node
-    // identity (no domain bit survives the wire format — see
-    // `SelectionVectorToPrefilter`), so a caller that wraps it in a generic
-    // single-partition `CoalescePartitionsExec` before handing it off as a
-    // prefilter source must not defeat that recognition.
+    // A wrapped union has already applied its scope and produces row IDs
+    // even when reading an untagged batch.
     #[tokio::test]
     async fn test_is_prefilter_union_sees_through_coalesce_wrapper() {
         use super::super::prefilter_union::PrefilterUnionExec;
@@ -2103,49 +2100,6 @@ mod tests {
         ] {
             assert!(collected.sum_by_name(name).unwrap().as_usize() > 0);
         }
-    }
-
-    #[tokio::test]
-    async fn anonymous_prefilter_keeps_stable_row_ids() {
-        let rows = record_batch!(("id", Int64, [0, 1, 2, 3])).unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
-            "memory://",
-            Some(WriteParams {
-                max_rows_per_file: 2,
-                enable_stable_row_ids: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        // ID 3 belongs to fragment 1. Reading it as an address in fragment 0
-        // would discard it when restricting the search to the second fragment.
-        let ids = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 3]));
-        let batch = IndexExprResult::exact(ids)
-            .with_domain(MaskDomain::RowId)
-            .serialize(
-                &[1].into_iter().collect(),
-                IndexExprResultWireFormat::TwoMask,
-            )
-            .unwrap();
-        let source: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
-        let actual = scalar_index_prefilter_loader(
-            &source,
-            0,
-            Arc::new(TaskContext::default()),
-            Arc::new(dataset),
-        )
-        .unwrap()
-        .load()
-        .await
-        .unwrap();
-
-        assert_eq!(
-            *actual,
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3]))
-        );
     }
 
     #[rstest]
@@ -3412,9 +3366,13 @@ mod row_addr_domain_tests {
     use super::*;
     use crate::dataset::{UpdateBuilder, WriteParams};
     use arrow_array::{RecordBatchIterator, record_batch};
+    use datafusion::execution::TaskContext;
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_datafusion::exec::OneShotExec;
     use lance_select::RowSetOps;
+    use lance_select::result::IndexExprResultWireFormat;
+    use rstest::rstest;
 
     /// Four rows over two fragments under stable row ids, so a row id and its
     /// row address are two different numbers for every row past the first
@@ -3445,6 +3403,49 @@ mod row_addr_domain_tests {
 
     fn addr(fragment: u32, offset: u32) -> u64 {
         u64::from(RowAddress::new_from_parts(fragment, offset))
+    }
+
+    #[rstest]
+    #[case::two_mask(IndexExprResultWireFormat::TwoMask)]
+    #[case::three_variant(IndexExprResultWireFormat::ThreeVariant)]
+    #[tokio::test]
+    async fn partial_prefilter_coverage_preserves_candidates(
+        #[case] format: IndexExprResultWireFormat,
+        #[values(MaskDomain::RowAddress, MaskDomain::RowId)] domain: MaskDomain,
+    ) {
+        let dataset = Arc::new(two_fragment_dataset("memory://").await);
+        let load = |mask| {
+            let batch = IndexExprResult::exact(mask)
+                .with_domain(domain)
+                .serialize(&RoaringBitmap::from_iter([1]), format)
+                .unwrap();
+            let source: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
+            scalar_index_prefilter_loader(
+                &source,
+                0,
+                Arc::new(TaskContext::default()),
+                dataset.clone(),
+            )
+            .unwrap()
+            .load()
+        };
+
+        // Only fragment 1 is covered. ID 0 is outside it and ID 3 is inside.
+        let row = match domain {
+            MaskDomain::RowAddress => addr(1, 1),
+            MaskDomain::RowId => 3,
+        };
+        let entries = treemap([0, row]);
+        let allowed = load(RowAddrMask::from_allowed(entries.clone()))
+            .await
+            .unwrap();
+        assert_eq!(*allowed, RowAddrMask::from_allowed(treemap([3])));
+
+        let all = load(RowAddrMask::all_rows()).await.unwrap();
+        assert_eq!(*all, RowAddrMask::all_rows());
+
+        let blocked = load(RowAddrMask::from_block(entries)).await.unwrap();
+        assert_eq!(*blocked, RowAddrMask::from_block(treemap([0, 3])));
     }
 
     /// Row ids 0..4 lie in fragments 0 and 1, so the second fragment's ids and
