@@ -10,7 +10,7 @@ import json
 import subprocess
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = "lance-format/lance"
@@ -40,17 +40,18 @@ def save_cache(cache: dict) -> None:
 
 
 def get_prs_last_30_days() -> list[int]:
-    """Get all merged PR numbers from the last 30 days using search API."""
-    cutoff_date = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-
-    pr_numbers = []
-    page = 1
-    per_page = 100
-
+    """Get all merged PRs in the reporting window, including the cutoff day."""
+    today = datetime.now(timezone.utc).date()
     print("Fetching PRs from the last 30 days...", file=sys.stderr)
-    while True:
-        # Use search API for better date filtering
-        query = f"repo:{REPO} is:pr is:merged merged:>={cutoff_date}"
+    return _merged_prs(today - timedelta(days=30), today)
+
+
+def _merged_prs(start: date, end: date) -> list[int]:
+    """Split inclusive date ranges before hitting GitHub Search's 1,000 results."""
+    query = f"repo:{REPO} is:pr is:merged merged:{start}..{end}"
+    numbers = []
+    per_page = 100
+    for page in range(1, 11):
         result = subprocess.run(
             [
                 "gh",
@@ -64,8 +65,12 @@ def get_prs_last_30_days() -> list[int]:
                 f"per_page={per_page}",
                 "-f",
                 f"page={page}",
+                "-f",
+                "sort=created",
+                "-f",
+                "order=asc",
                 "--jq",
-                ".items[].number",
+                "{total_count, incomplete_results, numbers: [.items[].number]}",
             ],
             capture_output=True,
             text=True,
@@ -74,23 +79,25 @@ def get_prs_last_30_days() -> list[int]:
             raise SystemExit(
                 f"Could not fetch merged PRs on page {page}: {result.stderr.strip()}"
             )
-        if not result.stdout.strip():
+        data = json.loads(result.stdout)
+        if data["incomplete_results"]:
+            raise SystemExit(f"Incomplete GitHub search for {start}..{end}")
+        total = data["total_count"]
+        if total > 1000:
+            if start == end:
+                raise SystemExit(f"Over 1,000 merged PRs on {start}")
+            mid = start + (end - start) // 2
+            numbers = _merged_prs(start, mid) + _merged_prs(
+                mid + timedelta(days=1), end
+            )
             break
 
-        numbers = [int(n) for n in result.stdout.strip().split("\n") if n]
-        if not numbers:
+        numbers.extend(data["numbers"])
+        if page * per_page >= total:
             break
-
-        pr_numbers.extend(numbers)
-        print(
-            f"  Fetched page {page} ({len(pr_numbers)} PRs so far)...", file=sys.stderr
-        )
-
-        if len(numbers) < per_page:
-            break
-        page += 1
-
-    return pr_numbers
+    if len(numbers) != total or len(set(numbers)) != total:
+        raise SystemExit(f"Inconsistent GitHub search for {start}..{end}")
+    return numbers
 
 
 def get_reviews_for_pr(pr_number: int) -> list[str]:
