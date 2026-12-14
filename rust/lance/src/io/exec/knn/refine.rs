@@ -39,7 +39,7 @@ use tracing::{Instrument, trace_span};
 
 use crate::dataset::{Dataset, ProjectionRequest};
 use crate::index::vector::utils::get_vector_type;
-use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
+use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions, coalesce_batches};
 use crate::io::exec::utils::{InstrumentedRecordBatchStreamAdapter, IoMetrics};
 use crate::{Error, Result};
 
@@ -52,6 +52,10 @@ use super::{
 /// Scoring gathers at most another chunk's worth of vectors for one query at a
 /// time. A single vector wider than the budget is still read on its own.
 const VECTOR_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Balance amortizing vector take overhead against read amplification
+/// from coalescing sparse reads. Vector memory is bounded separately.
+const CANDIDATE_BATCH_ROWS: usize = 512;
 
 #[derive(Clone)]
 pub(super) struct RefinementMetrics {
@@ -935,6 +939,9 @@ impl ExecutionPlan for BatchRefineExec {
                     .boxed()
             } else {
                 let query_range = 0..self.query_count;
+                // Per-query ANN plans can emit a separate batch for each query.
+                // Only this path shares one set of heaps across the whole stream.
+                let input = coalesce_batches(input, CANDIDATE_BATCH_ROWS).boxed();
                 stream::once(async move {
                     node.refine(input, query_range, stats)
                         .await
@@ -1162,7 +1169,21 @@ mod tests {
             candidates
         };
         let input_candidates = input.clone();
-        let input = Arc::new(TestingExec::new(vec![input]));
+        // Per-query ANN emits separate batches. Shared rows must still be
+        // read once, even when the vector budget forces multiple takes.
+        let batches = if retain_vector {
+            vec![input]
+        } else {
+            let split = input[QUERY_INDEX_COL]
+                .as_primitive::<Int32Type>()
+                .values()
+                .partition_point(|&index| index == 0);
+            vec![
+                input.slice(0, split),
+                input.slice(split, input.num_rows() - split),
+            ]
+        };
+        let input = Arc::new(TestingExec::new(batches));
         let mut node = BatchRefineExec::try_new(Arc::new(dataset), input, query, 2).unwrap();
         if retain_vector {
             node = node.with_query_chunks(true).unwrap();

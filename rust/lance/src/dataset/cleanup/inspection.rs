@@ -66,7 +66,7 @@ pub(super) async fn read_listed_manifest(
     match read_cleanup_manifest(object_store, &location, include_indexes).await {
         Err(error)
             if is_detached_version(location.version)
-                && location.path != canonical
+                && location.path.extension() != Some("manifest")
                 && error.is_not_found() =>
         {
             let location = ManifestLocation {
@@ -147,7 +147,8 @@ impl<'a> CleanupTask<'a> {
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
         let survivors = Mutex::new(ThinningSurvivors::default());
-        self.manifest_locations(&self.dataset.table_state.base)
+        let branch = self.dataset.manifest.branch.as_deref();
+        self.manifest_locations(&self.dataset.table_state.base, branch)
             .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
             .try_for_each_concurrent(
                 self.dataset.table_state.object_store.io_parallelism(),
@@ -190,6 +191,7 @@ impl<'a> CleanupTask<'a> {
     pub(super) fn manifest_locations<'b>(
         &'b self,
         base: &'b Path,
+        branch: Option<&str>,
     ) -> stream::BoxStream<'b, Result<ManifestLocation>> {
         let commit_handler = &self.dataset.table_state.commit_handler;
         let object_store = &self.dataset.table_state.object_store;
@@ -225,10 +227,11 @@ impl<'a> CleanupTask<'a> {
                         ..location
                     }))
             });
-        commit_handler
+        let listed = commit_handler
             .list_manifest_locations(base, object_store, false)
             .chain(detached)
-            .boxed()
+            .boxed();
+        self.tags.include_manifests(branch, listed)
     }
 
     /// Returns the thinning candidate when the manifest expires unless it
@@ -273,6 +276,9 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
+        let tagged = self
+            .tags
+            .is_tagged(self.dataset.manifest.branch.as_deref(), location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -296,7 +302,9 @@ impl<'a> CleanupTask<'a> {
                 );
                 return Ok(None);
             }
-            Err(error) if location.version < self.read_version && error.is_not_found() => {
+            Err(error)
+                if location.version < self.read_version && !tagged && error.is_not_found() =>
+            {
                 // Another cleanup may remove an old manifest after this cleanup lists it.
                 // The current manifest is never safe to skip because it anchors our snapshot.
                 debug!(target: "lance::dataset::cleanup",
@@ -318,15 +326,24 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
+        if tagged
+            && (manifest.version != location.version
+                || manifest.branch != self.dataset.manifest.branch)
+        {
+            return Err(Error::invalid_input(format!(
+                "Tagged manifest {} on {:?} expected version {}, found {:?} version {}",
+                location.path,
+                self.dataset.manifest.branch,
+                location.version,
+                manifest.branch,
+                manifest.version
+            )));
+        }
         let is_detached = is_detached_version(manifest.version);
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
         if manifest.has_managed_blobs() {
-            let snapshot = self
-                .dataset
-                .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
-                .await?;
-            self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
+            self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
                 .await?;
         }
         let base_data = self.base_data_references(&manifest, in_working_set).await?;

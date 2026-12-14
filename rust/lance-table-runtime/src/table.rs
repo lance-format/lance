@@ -21,7 +21,7 @@ use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
 use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR},
+    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR, VersionTagResolver},
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
@@ -73,6 +73,22 @@ pub struct SnapshotIndexMetadata {
     pub(crate) backend_epoch: u64,
     pub(crate) store_ptr: usize,
     pub(crate) indices: Arc<Vec<IndexMetadata>>,
+}
+
+/// Check that an explicit handler preserves the catalog consulted at deletion.
+pub fn validate_commit_handler(
+    catalog: &dyn VersionTagResolver,
+    handler: &dyn CommitHandler,
+) -> Result<()> {
+    if handler
+        .version_tag_resolver()
+        .is_none_or(|other| other.table_identity() != catalog.table_identity())
+    {
+        return Err(Error::invalid_input(
+            "commit_handler must preserve the managed table's namespace and table identity",
+        ));
+    }
+    Ok(())
 }
 
 /// Runtime state of a checked-out table snapshot, shared between embedders.
@@ -155,6 +171,21 @@ impl TableState {
             allow_external_blob_outside_bases: false,
             base_object_stores: Default::default(),
         }
+    }
+
+    /// An override must publish through the same catalog that protects tagged versions.
+    #[doc(hidden)]
+    pub fn resolve_commit_handler(
+        &self,
+        handler: Option<&Arc<dyn CommitHandler>>,
+    ) -> Result<Arc<dyn CommitHandler>> {
+        let handler = handler.unwrap_or(&self.commit_handler);
+        if !Arc::ptr_eq(handler, &self.commit_handler)
+            && let Some(current) = self.commit_handler.version_tag_resolver()
+        {
+            validate_commit_handler(current, handler.as_ref())?;
+        }
+        Ok(handler.clone())
     }
 
     /// Replace the session associated with the runtime bindings.
@@ -508,24 +539,36 @@ impl<'a> TableView<'a> {
             self.ensure_branch_exists_for_read().await?;
             self.to_table()
         } else {
-            Table::checkout_manifest_with_read_options(
-                self.state.object_store.clone(),
-                new_location.path,
-                new_location.uri,
-                manifest,
-                manifest_location,
-                self.state.session.clone(),
-                self.state.commit_handler.clone(),
-                self.state.file_reader_options.as_deref().cloned(),
-                self.state.store_params.as_deref().cloned(),
-                self.state.base_store_params.clone(),
-                self.state.allow_external_blob_outside_bases,
-            )
-            .await?
+            self.open_manifest_at(manifest, manifest_location).await?
         };
         table.verify_branch_checkout(&branch_identifier)?;
         table.state.tagged_manifest = transaction.map(Arc::new);
         Ok(Some(table))
+    }
+
+    /// Read a previously inspected manifest through its branch's storage bindings.
+    /// This avoids resolving its numeric version to another manifest location.
+    #[doc(hidden)]
+    pub async fn open_manifest_at(
+        &self,
+        manifest: Arc<Manifest>,
+        location: ManifestLocation,
+    ) -> Result<Table> {
+        let branch = self.refs.location_for_branch(manifest.branch.as_deref())?;
+        Table::checkout_manifest_with_read_options(
+            self.state.object_store.clone(),
+            branch.path,
+            branch.uri,
+            manifest,
+            location,
+            self.state.session.clone(),
+            self.state.commit_handler.clone(),
+            self.state.file_reader_options.as_deref().cloned(),
+            self.state.store_params.as_deref().cloned(),
+            self.state.base_store_params.clone(),
+            self.state.allow_external_blob_outside_bases,
+        )
+        .await
     }
 
     /// Resolve the requested snapshot. A matching manifest needs no replacement.

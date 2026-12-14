@@ -101,9 +101,20 @@ async fn read_ordered_id_payloads(table: &Table) -> Vec<(i64, Vec<u8>)> {
         let batches: Vec<RecordBatch> = stream.buffered(1).try_collect().await.unwrap();
         for batch in batches {
             let ids = batch["id"].as_primitive::<Int64Type>();
-            let payloads = batch["payload"].as_binary::<i32>();
-            for i in 0..batch.num_rows() {
-                rows.push((ids.value(i), payloads.value(i).to_vec()));
+            match batch["payload"].data_type() {
+                DataType::Binary => {
+                    let payloads = batch["payload"].as_binary::<i32>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), payloads.value(i).to_vec()));
+                    }
+                }
+                DataType::LargeBinary => {
+                    let payloads = batch["payload"].as_binary::<i64>();
+                    for i in 0..batch.num_rows() {
+                        rows.push((ids.value(i), payloads.value(i).to_vec()));
+                    }
+                }
+                other => panic!("unexpected payload data type: {other:?}"),
             }
         }
     }
@@ -915,9 +926,12 @@ async fn test_v1_constrained_compaction_clamps_row_groups_and_preserves_caller_l
 }
 
 fn make_skewed_compressible_v2_0_batch(start_id: i64, rows: usize) -> RecordBatch {
+    // Use LargeBinary (no pre-decode i32-offset prefix bound in V2.0 BatchDecodeStream)
+    // so a skewed first batch still overshoots the 64 KiB cap and exercises the
+    // post-decode repack and rewrite splitters.
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int64, false),
-        ArrowField::new("payload", DataType::Binary, false),
+        ArrowField::new("payload", DataType::LargeBinary, false),
     ]));
     let ids: Vec<i64> = (start_id..start_id + rows as i64).collect();
     // Mix 15 tiny rows and 1 skewed 80 KiB repetitive row so metadata-derived
@@ -939,7 +953,7 @@ fn make_skewed_compressible_v2_0_batch(start_id: i64, rows: usize) -> RecordBatc
         schema,
         vec![
             Arc::new(Int64Array::from(ids)),
-            Arc::new(BinaryArray::from(refs)),
+            Arc::new(arrow_array::LargeBinaryArray::from(refs)),
         ],
     )
     .unwrap()
@@ -1466,6 +1480,76 @@ async fn test_row_lineage_spill_read_budget_accounting() {
     assert_eq!(read_ordered_id_payloads(&budgeted).await, expected);
     assert!(budget.stats().peak_reserved_bytes > 0);
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[rstest]
+#[case::buffered(None, None, 1)]
+#[case::tiny_batch(Some(1), None, 2)]
+#[case::constrained(None, Some(1 << 30), 2)]
+#[tokio::test]
+async fn test_binary_copy_reuses_buffered_inputs(
+    #[case] batch_bytes: Option<usize>,
+    #[case] memory_limit: Option<u64>,
+    #[case] expected_reads: usize,
+) {
+    let dir = TempStrDir::default();
+    // A ranged input between two small files must not consume the next buffered reader.
+    let batches = vec![
+        make_wide_binary_batch(0, 4, 16),
+        make_wide_binary_batch(4, 4096, 32),
+        make_wide_binary_batch(4100, 4, 16),
+    ];
+    let uri = lance_io::object_store::uri_to_url(dir.as_str())
+        .unwrap()
+        .as_str()
+        .replacen("file:", "file-object-store:", 1);
+    let mut table = write_fragments_table(&uri, batches, LanceFileVersion::V2_3, false).await;
+    let expected = read_ordered_id_payloads(&table).await;
+    let task = TaskData::rewrite_fragments(table.fragments().as_ref().clone());
+    let options = CompactionOptions {
+        compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+        binary_copy_read_batch_bytes: batch_bytes,
+        ..Default::default()
+    };
+
+    let store = table.object_store(None).await.unwrap();
+    let _ = store.io_stats_incremental();
+    let result = rewrite_files_with_policy(
+        &table,
+        &task,
+        &options,
+        &CompactionHooks::default(),
+        None,
+        None,
+        ConstrainedCompactionPolicy::from_cgroup_limit(memory_limit),
+    )
+    .await
+    .unwrap();
+    let stats = store.io_stats_incremental();
+    for (i, file) in task.fragments.iter().flat_map(|f| &f.files).enumerate() {
+        let size = u64::from(file.file_size_bytes.get().unwrap());
+        assert_eq!(size > store.block_size() as u64, i == 1);
+        let reads = stats
+            .requests
+            .iter()
+            .filter(|r| {
+                r.range.as_ref().is_some_and(|range| range.end == size)
+                    && r.path.as_ref().ends_with(file.path.as_str())
+            })
+            .count();
+        assert_eq!(
+            reads,
+            if i == 1 { 2 } else { expected_reads },
+            "source {}",
+            file.path
+        );
+    }
+
+    commit_compaction(&mut table, vec![result], &options)
+        .await
+        .unwrap();
+    assert_eq!(table.count_fragments(), 1);
+    assert_eq!(read_ordered_id_payloads(&table).await, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

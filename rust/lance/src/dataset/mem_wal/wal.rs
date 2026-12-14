@@ -1538,6 +1538,16 @@ impl WalTailer {
     /// Read a WAL entry at the given position. Returns `None` if no entry exists.
     /// On success, records the position as this tailer's cursor.
     pub async fn read_entry(&self, entry_position: u64) -> Result<Option<WalReadEntry>> {
+        Ok(self
+            .read_entry_with_size(entry_position)
+            .await?
+            .map(|(entry, _)| entry))
+    }
+
+    async fn read_entry_with_size(
+        &self,
+        entry_position: u64,
+    ) -> Result<Option<(WalReadEntry, u64)>> {
         let path = self
             .wal_dir
             .clone()
@@ -1558,16 +1568,22 @@ impl WalTailer {
                 path, self.shard_id, e
             ))
         })?;
-        self.decode_entry(entry_position, bytes).map(Some)
+        let len = bytes.len() as u64;
+        self.decode_entry(entry_position, Cursor::new(bytes))
+            .map(|entry| Some((entry, len)))
     }
 
-    fn decode_entry(&self, entry_position: u64, bytes: Bytes) -> Result<WalReadEntry> {
+    fn decode_entry(
+        &self,
+        entry_position: u64,
+        reader: impl std::io::Read,
+    ) -> Result<WalReadEntry> {
         let DecodedEntry {
             writer_epoch,
             target,
             generation,
             batches,
-        } = deserialize_appender_batches(bytes)?;
+        } = deserialize_appender_batches(reader)?;
 
         self.highest_read
             .fetch_max(entry_position, Ordering::Relaxed);
@@ -1733,9 +1749,8 @@ struct DecodedEntry {
     batches: Vec<RecordBatch>,
 }
 
-fn deserialize_appender_batches(bytes: Bytes) -> Result<DecodedEntry> {
-    let cursor = Cursor::new(bytes);
-    let reader = StreamReader::try_new(cursor, None)
+fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEntry> {
+    let reader = StreamReader::try_new(reader, None)
         .map_err(|e| Error::io(format!("failed to open WAL IPC stream reader: {}", e)))?;
     let schema = reader.schema();
     let writer_epoch = schema
@@ -3096,7 +3111,7 @@ mod tests {
 
         let bytes =
             serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None).unwrap();
-        let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
+        let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
         assert_eq!(decoded.target, None, "nor hand it a blob payload directory");
@@ -3107,7 +3122,7 @@ mod tests {
         );
 
         let bytes = serialize_appender_batches(&[batch], 7, None, Some(4)).unwrap();
-        let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
+        let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
         assert_eq!(decoded.generation, Some(4));
     }
 }

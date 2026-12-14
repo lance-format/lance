@@ -23,7 +23,10 @@ use tracing::instrument;
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET,
     ROW_OFFSET_FIELD, Result, WILDCARD,
-    datatypes::{Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema},
+    datatypes::{
+        Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema,
+        format_field_path_minimal,
+    },
 };
 
 use crate::{
@@ -483,8 +486,13 @@ impl ProjectionPlan {
             .map(|f| f.name.as_ref())
             .collect::<Vec<_>>();
 
+        // `union_columns` takes field paths, so quote names that contain a backtick or dot.
+        let physical_paths = physical_cols
+            .iter()
+            .map(|name| format_field_path_minimal(&[name]))
+            .collect::<Vec<_>>();
         let physical_projection =
-            Projection::empty(base.clone()).union_columns(&physical_cols, OnMissing::Ignore)?;
+            Projection::empty(base.clone()).union_columns(&physical_paths, OnMissing::Ignore)?;
 
         let requested_output_expr = physical_cols
             .into_iter()

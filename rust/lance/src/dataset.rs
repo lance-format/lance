@@ -417,7 +417,7 @@ pub struct DatasetRuntimeConfig {
     pub block_size: Option<usize>,
     /// Replacement session. Wins over the cache sizes above.
     pub session: Option<Arc<Session>>,
-    /// Replacement commit handler.
+    /// Replacement commit handler. Must preserve a managed table's catalog.
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
     /// Replacement storage-options accessor for the primary store. The primary
     /// store is rebuilt through the session registry so subsequent primary I/O
@@ -1004,10 +1004,7 @@ impl Dataset {
                     )))
                 })?;
 
-                // Set up commit handler when managed_versioning is enabled.
-                // It must ride on the dataset opened below: InsertBuilder
-                // commits through the destination dataset's handler and does
-                // not consult write params for Dataset destinations.
+                // Bind the catalog to the destination before checking any write override.
                 let commit_handler: Option<Arc<dyn CommitHandler>> =
                     if response.managed_versioning == Some(true) {
                         // The store derives the branch a request targets from the
@@ -1105,7 +1102,8 @@ impl Dataset {
     /// The commit handler this dataset commits through. Lets a caller wrap it
     /// for one commit via [`CommitBuilder::with_commit_handler`], for example
     /// to fence that commit to an exact version, without reopening the
-    /// dataset or knowing how the handler was chosen.
+    /// dataset or knowing how the handler was chosen. A wrapper must forward
+    /// [`CommitHandler::version_tag_resolver`] for a namespace-managed table.
     pub fn commit_handler(&self) -> Arc<dyn CommitHandler> {
         self.table_state.commit_handler.clone()
     }
@@ -2261,8 +2259,10 @@ impl Dataset {
         }
 
         let commit_handler_replaced = config.commit_handler.is_some();
-        if let Some(commit_handler) = config.commit_handler {
-            ds.table_state.commit_handler = commit_handler;
+        if commit_handler_replaced {
+            ds.table_state.commit_handler = ds
+                .table_state
+                .resolve_commit_handler(config.commit_handler.as_ref())?;
             ds.table_state.clear_loaded_index_metadata();
         }
         if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {

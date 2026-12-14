@@ -881,9 +881,15 @@ impl Scanner {
         let mut projection = if effective_filter.has_refine() {
             // If the filter plan has two steps (a scalar indexed portion and a refine portion) then
             // it makes sense to grab cheap columns during the first step to avoid taking them for
-            // the second step.
-            self.calc_eager_projection(&effective_filter, &effective_projection)?
-                .with_row_id()
+            // the second step. When a V2 caller already requests `_rowaddr`, that physical key
+            // suffices for any follow-up take and avoids eagerly loading stable `_rowid` sequences
+            // for fragments that match no rows.
+            let eager = self.calc_eager_projection(&effective_filter, &effective_projection)?;
+            if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
+                eager
+            } else {
+                eager.with_row_id()
+            }
         } else {
             // If the filter plan only has one step then we just do a filtered read of all the
             // columns that the user asked for.

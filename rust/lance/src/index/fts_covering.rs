@@ -466,7 +466,7 @@ impl CoveringFill {
         let reservation = MemoryConsumer::new("FtsCoveringExec").register(pool);
         reservation.try_grow(bytes).ok()?;
         let previous = in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|total| *total <= limit)
             })
             .ok()?;

@@ -2651,6 +2651,12 @@ impl DecodeEngine {
                 direct_decode_rows,
                 self.options.batch_size_bytes,
             ) {
+                tracing::trace!(
+                    preferred = prefer_inline_decode,
+                    rows = requested_rows.num_rows(),
+                    batch_size,
+                    "selected direct structural decode"
+                );
                 let batches = scheduler
                     .schedule_and_decode_direct(
                         requested_rows,

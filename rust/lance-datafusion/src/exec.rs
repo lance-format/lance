@@ -427,10 +427,20 @@ pub async fn analyze_plan_report_with_context(
     options: LanceExecutionOptions,
     context: Arc<TaskContext>,
 ) -> Result<ExecutionAnalysis> {
+    let plan = into_single_partition(plan);
     let memory_pool = context.memory_pool().clone();
+    let captured: Arc<Mutex<Option<ExecutionDiagnostics>>> = Arc::new(Mutex::new(None));
+    let captured_cb = Arc::clone(&captured);
     let start = Instant::now();
     let result = async {
-        let mut stream = execute_plan_with_context(plan.clone(), options, context)?;
+        let mut stream = execute_plan_with_diagnostics(
+            plan.clone(),
+            options,
+            context,
+            Arc::new(move |diag| {
+                *captured_cb.lock().unwrap() = Some(diag.clone());
+            }),
+        )?;
         while let Some(batch) = stream.next().await {
             batch?;
         }
@@ -438,10 +448,17 @@ pub async fn analyze_plan_report_with_context(
     }
     .await;
     let elapsed = start.elapsed();
-    let mut summary = ExecutionSummaryCounts::default();
-    collect_execution_metrics(plan.as_ref(), &mut summary);
+    let diag = captured.lock().unwrap().take();
+    let (summary, operators) = if let Some(diag) = diag {
+        (diag.summary, diag.operators)
+    } else {
+        let mut summary = ExecutionSummaryCounts::default();
+        collect_execution_metrics(plan.as_ref(), &mut summary);
+        (summary, collect_operator_metrics(plan.as_ref()))
+    };
+    let formatted_plan = format_plan_with_executed_operators(plan.clone(), &operators);
     Ok(ExecutionAnalysis {
-        plan: format_plan(plan.clone()),
+        plan: formatted_plan,
         outcome: if result.is_ok() {
             ExecutionOutcome::Complete
         } else {
@@ -452,7 +469,7 @@ pub async fn analyze_plan_report_with_context(
         pool_peak_reserved_bytes: PeakRecordingPool::from_pool(memory_pool.as_ref())
             .map(|pool| pool.max_reserved()),
         summary,
-        operators: collect_operator_metrics(plan.as_ref()),
+        operators,
     })
 }
 
@@ -498,6 +515,147 @@ pub async fn analyze_plan_with_context(
 }
 
 pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
+    format_plan_with_executed_operators(plan, &[])
+}
+
+fn format_executed_operator_metrics(metrics: &[ExecutionMetric]) -> String {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug)]
+    enum AggregatedValue {
+        Count(usize),
+        PeakMemoryBytes(usize),
+        Time(Duration),
+    }
+
+    type MetricKey = (String, Vec<(String, String)>);
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct GaugeEntry {
+        name: String,
+        labels: Vec<(String, String)>,
+        partition: Option<usize>,
+        value: usize,
+    }
+
+    let mut aggregated: BTreeMap<MetricKey, AggregatedValue> = BTreeMap::new();
+    let mut gauges: Vec<GaugeEntry> = Vec::new();
+
+    for metric in metrics {
+        match metric.value {
+            ExecutionMetricValue::Count(v) => {
+                aggregated
+                    .entry((metric.name.clone(), metric.labels.clone()))
+                    .and_modify(|existing| {
+                        if let AggregatedValue::Count(sum) = existing {
+                            *sum = sum.saturating_add(v);
+                        }
+                    })
+                    .or_insert(AggregatedValue::Count(v));
+            }
+            ExecutionMetricValue::PeakMemoryBytes(v) => {
+                aggregated
+                    .entry((metric.name.clone(), metric.labels.clone()))
+                    .and_modify(|existing| {
+                        if let AggregatedValue::PeakMemoryBytes(peak) = existing {
+                            *peak = (*peak).max(v);
+                        }
+                    })
+                    .or_insert(AggregatedValue::PeakMemoryBytes(v));
+            }
+            ExecutionMetricValue::Time(d) => {
+                aggregated
+                    .entry((metric.name.clone(), metric.labels.clone()))
+                    .and_modify(|existing| {
+                        if let AggregatedValue::Time(sum) = existing {
+                            *sum = sum.saturating_add(d);
+                        }
+                    })
+                    .or_insert(AggregatedValue::Time(d));
+            }
+            ExecutionMetricValue::Gauge(v) => {
+                gauges.push(GaugeEntry {
+                    name: metric.name.clone(),
+                    labels: metric.labels.clone(),
+                    partition: metric.partition,
+                    value: v,
+                });
+            }
+        }
+    }
+
+    let format_name = |name: &str, labels: &[(String, String)]| -> String {
+        if labels.is_empty() {
+            name.to_owned()
+        } else {
+            let label_str = labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name}{{{label_str}}}")
+        }
+    };
+
+    let mut formatted: Vec<String> = aggregated
+        .into_iter()
+        .map(|((name, labels), value)| {
+            let val = match value {
+                AggregatedValue::Count(v) | AggregatedValue::PeakMemoryBytes(v) => v.to_string(),
+                AggregatedValue::Time(d) => format!("{d:?}"),
+            };
+            format!("{}={val}", format_name(&name, &labels))
+        })
+        .collect();
+
+    gauges.sort();
+    for entry in gauges {
+        let mut display = format_name(&entry.name, &entry.labels);
+        if let Some(partition) = entry.partition {
+            display.push_str(&format!("[{partition}]"));
+        }
+        formatted.push(format!("{display}={}", entry.value));
+    }
+
+    formatted.join(", ")
+}
+
+fn collect_rebuilt_paths(
+    plan: &Arc<dyn ExecutionPlan>,
+    path: &mut Vec<usize>,
+    executed_by_path: &HashMap<&[usize], &OperatorMetrics>,
+    rebuilt_paths: &mut std::collections::HashSet<Vec<usize>>,
+) -> bool {
+    let mut rebuilt = executed_by_path
+        .get(path.as_slice())
+        .is_some_and(|op| op.name != plan.name());
+    for (idx, child) in plan.children().into_iter().enumerate() {
+        path.push(idx);
+        if collect_rebuilt_paths(child, path, executed_by_path, rebuilt_paths) {
+            rebuilt = true;
+        }
+        path.pop();
+    }
+    if rebuilt {
+        rebuilt_paths.insert(path.clone());
+    }
+    rebuilt
+}
+
+fn format_plan_with_executed_operators(
+    plan: Arc<dyn ExecutionPlan>,
+    executed_operators: &[OperatorMetrics],
+) -> String {
+    let executed_by_path: HashMap<&[usize], &OperatorMetrics> = executed_operators
+        .iter()
+        .map(|op| (op.path.as_slice(), op))
+        .collect();
+    let mut rebuilt_paths = std::collections::HashSet::new();
+    if !executed_by_path.is_empty() {
+        let mut path = Vec::new();
+        collect_rebuilt_paths(&plan, &mut path, &executed_by_path, &mut rebuilt_paths);
+    }
+
     /// A visitor which calculates additional metrics for all the plans.
     struct CalculateVisitor {
         highest_index: usize,
@@ -571,11 +729,14 @@ pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
     }
 
     /// A visitor which prints out all the plans.
-    struct PrintVisitor {
+    struct PrintVisitor<'a> {
         highest_index: usize,
         indent: usize,
+        path: Vec<usize>,
+        executed_by_path: &'a HashMap<&'a [usize], &'a OperatorMetrics>,
+        rebuilt_paths: &'a std::collections::HashSet<Vec<usize>>,
     }
-    impl PrintVisitor {
+    impl PrintVisitor<'_> {
         fn write_output(
             &mut self,
             plan: &Arc<dyn ExecutionPlan>,
@@ -585,50 +746,68 @@ pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
             self.highest_index += 1;
             write!(f, "{:indent$}", "", indent = self.indent * 2)?;
 
-            // Format the plan description
-            let displayable =
-                datafusion::physical_plan::display::DisplayableExecutionPlan::new(plan.as_ref());
-            let plan_str = displayable.one_line().to_string();
-            let plan_str = plan_str.trim();
+            let executed = self.executed_by_path.get(self.path.as_slice()).copied();
+            let is_rebuilt = self.rebuilt_paths.contains(self.path.as_slice());
 
-            // Write operator with elapsed time inserted after the name
-            match calcs.index_to_elapsed.get(&self.highest_index) {
-                Some(elapsed) => match plan_str.find(": ") {
-                    Some(i) => write!(
-                        f,
-                        "{}: elapsed={elapsed:?}, {}",
-                        &plan_str[..i],
-                        &plan_str[i + 2..]
-                    )?,
-                    None => write!(f, "{plan_str}, elapsed={elapsed:?}")?,
-                },
-                None => write!(f, "{plan_str}")?,
-            }
-
-            if let Some(metrics) = plan.metrics() {
-                let metrics = metrics
-                    .aggregate_by_name()
-                    .sorted_for_display()
-                    .timestamps_removed();
-
-                write!(f, ", metrics=[{metrics}]")?;
+            if let Some(executed) = executed.filter(|op| op.name != plan.name()) {
+                let metrics_str = format_executed_operator_metrics(&executed.metrics);
+                writeln!(f, "{}, metrics=[{metrics_str}]", executed.name)?;
             } else {
-                write!(f, ", metrics=[]")?;
+                // Format the plan description
+                let displayable = datafusion::physical_plan::display::DisplayableExecutionPlan::new(
+                    plan.as_ref(),
+                );
+                let plan_str = displayable.one_line().to_string();
+                let plan_str = plan_str.trim();
+
+                // Write operator with elapsed time inserted after the name
+                match calcs.index_to_elapsed.get(&self.highest_index) {
+                    Some(elapsed) => match plan_str.find(": ") {
+                        Some(i) => write!(
+                            f,
+                            "{}: elapsed={elapsed:?}, {}",
+                            &plan_str[..i],
+                            &plan_str[i + 2..]
+                        )?,
+                        None => write!(f, "{plan_str}, elapsed={elapsed:?}")?,
+                    },
+                    None => write!(f, "{plan_str}")?,
+                }
+
+                if is_rebuilt {
+                    let metrics_str = executed
+                        .map(|op| format_executed_operator_metrics(&op.metrics))
+                        .unwrap_or_default();
+                    write!(f, ", metrics=[{metrics_str}]")?;
+                } else if let Some(metrics) = plan.metrics() {
+                    let metrics = metrics
+                        .aggregate_by_name()
+                        .sorted_for_display()
+                        .timestamps_removed();
+
+                    write!(f, ", metrics=[{metrics}]")?;
+                } else {
+                    write!(f, ", metrics=[]")?;
+                }
+                writeln!(f)?;
             }
-            writeln!(f)?;
             self.indent += 1;
-            for child in plan.children() {
+            for (idx, child) in plan.children().into_iter().enumerate() {
+                self.path.push(idx);
                 self.write_output(child, f, calcs)?;
+                self.path.pop();
             }
             self.indent -= 1;
             std::fmt::Result::Ok(())
         }
     }
     // A wrapper which prints out a plan.
-    struct PrintWrapper {
+    struct PrintWrapper<'a> {
         plan: Arc<dyn ExecutionPlan>,
+        executed_by_path: HashMap<&'a [usize], &'a OperatorMetrics>,
+        rebuilt_paths: std::collections::HashSet<Vec<usize>>,
     }
-    impl fmt::Display for PrintWrapper {
+    impl fmt::Display for PrintWrapper<'_> {
         fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
             let mut calcs = CalculateVisitor {
                 highest_index: 0,
@@ -638,11 +817,18 @@ pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
             let mut prints = PrintVisitor {
                 highest_index: 0,
                 indent: 0,
+                path: Vec::new(),
+                executed_by_path: &self.executed_by_path,
+                rebuilt_paths: &self.rebuilt_paths,
             };
             prints.write_output(&self.plan, f, &calcs)
         }
     }
-    let wrapper = PrintWrapper { plan };
+    let wrapper = PrintWrapper {
+        plan,
+        executed_by_path,
+        rebuilt_paths,
+    };
     format!("{}", wrapper)
 }
 
@@ -1372,6 +1558,136 @@ mod tests {
         assert!(
             executed.load(Ordering::SeqCst),
             "supplied context must be forwarded so the node executes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_analyze_plan_report_reports_rewritten_byte_bounded_sort_metrics() {
+        use arrow_array::{RecordBatch, StringArray, UInt64Array};
+        use arrow_schema::{DataType, Field, SortOptions};
+        use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr, expressions::Column};
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("value", DataType::Utf8, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let mut batches = Vec::new();
+        for i in (0..6u64).rev() {
+            let mut s = format!("rep_{i:02}_");
+            s.push_str(&"q".repeat(4 * 1024 * 1024 - s.len()));
+            batches.push(Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![s.as_str()])),
+                    Arc::new(UInt64Array::from(vec![i])),
+                ],
+            )
+            .unwrap()));
+        }
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches),
+        ));
+        let capped = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::new(stream)),
+            4 * 1024 * 1024,
+        ));
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("value", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        };
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+        // Wrap the rewritten sort in a ProjectionExec parent whose `with_new_children`
+        // allocates a fresh ExecutionPlanMetricsSet during the rewrite.
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    (
+                        Arc::new(Column::new("value", 0)) as Arc<dyn PhysicalExpr>,
+                        "value".to_owned(),
+                    ),
+                    (
+                        Arc::new(Column::new("_rowaddr", 1)) as Arc<dyn PhysicalExpr>,
+                        "_rowaddr".to_owned(),
+                    ),
+                ],
+                sort,
+            )
+            .unwrap(),
+        );
+
+        let report = analyze_plan_report(
+            plan,
+            LanceExecutionOptions {
+                mem_pool_size: Some(20 * 1024 * 1024),
+                use_spilling: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.outcome, ExecutionOutcome::Complete);
+        assert!(
+            report.summary.spill_count().unwrap_or(0) > 0,
+            "analyze_plan_report must collect spills from rewritten ByteBoundedSortExec"
+        );
+        let proj_op = report
+            .operators
+            .iter()
+            .find(|op| op.name == "ProjectionExec")
+            .expect("analyze_plan_report operators must include rebuilt ProjectionExec parent");
+        let proj_output_rows = proj_op
+            .metrics
+            .iter()
+            .find_map(|m| match (m.name.as_str(), &m.value) {
+                ("output_rows", ExecutionMetricValue::Count(n)) => Some(*n),
+                _ => None,
+            })
+            .expect("ProjectionExec operator metrics must record output_rows");
+        assert_eq!(proj_output_rows, 6);
+        let proj_plan_line = report
+            .plan
+            .lines()
+            .find(|line| line.contains("ProjectionExec"))
+            .expect("report.plan must include ProjectionExec parent");
+        assert!(
+            proj_plan_line.contains(&format!("output_rows={proj_output_rows}")),
+            "report.plan ProjectionExec line must match executed output_rows={proj_output_rows}, got:\n{}",
+            report.plan
+        );
+        let sort_op = report
+            .operators
+            .iter()
+            .find(|op| op.name == "ByteBoundedSortExec")
+            .expect("analyze_plan_report operators must include rewritten ByteBoundedSortExec");
+        let has_intermediate = sort_op.metrics.iter().any(|m| {
+            m.name == "intermediate_merge_runs_written"
+                && matches!(m.value, ExecutionMetricValue::Count(n) if n > 0)
+        });
+        assert!(
+            has_intermediate,
+            "analyze_plan_report must include positive intermediate_merge_runs_written: {:?}",
+            sort_op.metrics
+        );
+        assert!(
+            report.plan.contains("ByteBoundedSortExec"),
+            "report.plan must name the executed ByteBoundedSortExec, got:\n{}",
+            report.plan
+        );
+        assert!(
+            !report.plan.contains("SortExec:"),
+            "report.plan must not report an idle SortExec after rewrite, got:\n{}",
+            report.plan
+        );
+        assert!(
+            report.plan.contains("intermediate_merge_runs_written="),
+            "report.plan must include executed ByteBoundedSortExec metrics, got:\n{}",
+            report.plan
         );
     }
 }

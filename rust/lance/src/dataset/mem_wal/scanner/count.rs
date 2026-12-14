@@ -569,7 +569,7 @@ impl CountBudget {
         self.check_caller()?;
         while let Err(used) = self
             .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|&total| total <= self.limit)
             })
         {
