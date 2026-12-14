@@ -2368,6 +2368,8 @@ impl MiniBlockScheduler {
                     Some(Compression::Flat(offsets)) if offsets.bits_per_value == 64 => 8,
                     _ => 4,
                 },
+                // FSST uses a Variable block with either 32- or 64-bit offsets.
+                Compression::Fsst(_) => 8,
                 Compression::Flat(_) => 16,
                 Compression::General(_) => 1,
                 Compression::FixedSizeList(_) => 1,

@@ -32,8 +32,9 @@ use lance_encoding::decoder::DecoderConfig;
 use lance_encoding::format::pb23::{self, compressive_encoding::Compression};
 use lance_encoding::{
     constants::{
-        COMPRESSION_META_KEY, MINICHUNK_SIZE_META_KEY, STRUCTURAL_ENCODING_FULLZIP,
-        STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+        COMPRESSION_META_KEY, DICT_VALUES_COMPRESSION_META_KEY, MINICHUNK_SIZE_META_KEY,
+        STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+        STRUCTURAL_ENCODING_SPARSE,
     },
     decoder::{
         DecodeBatchScheduler, DecoderPlugins, EncodedBatchLayout, FilterExpression, PageEncoding,
@@ -1849,6 +1850,72 @@ async fn sparse_file_writer_reader_scan_range_and_take_roundtrip(#[case] kind: &
         .await
         .unwrap();
     assert_eq!(take, vec![batch.take(&indices).unwrap()]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn fsst_dictionary_file_roundtrip(#[values(false, true)] large: bool) {
+    // The distinct values alone exceed the FSST training threshold.
+    let items = (0..128)
+        .map(|i| format!("category-{i:03}-").repeat(24))
+        .collect::<Vec<_>>();
+    let rows = (0..1024).map(|row| match row % 131 {
+        0 => None,
+        1 => Some(""),
+        _ => Some(items[row % items.len()].as_str()),
+    });
+    let values: ArrayRef = if large {
+        Arc::new(LargeBinaryArray::from_iter(
+            rows.map(|s| s.map(str::as_bytes)),
+        ))
+    } else {
+        Arc::new(StringArray::from_iter(rows))
+    };
+    let field =
+        Field::new("category", values.data_type().clone(), true).with_metadata(HashMap::from([(
+            DICT_VALUES_COMPRESSION_META_KEY.to_string(),
+            "fsst".to_string(),
+        )]));
+    let batch =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![values]).unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        ConcreteFileVersion::V2_3,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+    let PageEncoding::Planar(layout) = &reader.metadata().column_infos[0].page_infos[0].encoding
+    else {
+        panic!("expected Planar page");
+    };
+    let Some(pb23::value_plane::Codec::Chunked(chunked)) =
+        layout.values.as_ref().and_then(|v| v.codec.as_ref())
+    else {
+        panic!("expected dictionary indices");
+    };
+    let dictionary = chunked.dictionary.as_ref().unwrap().encoding().unwrap();
+    let Some(Compression::Fsst(fsst)) = &dictionary.compression else {
+        panic!("expected FSST dictionary");
+    };
+    assert_eq!(fsst.symbol_table[3], 1, "expected trained FSST table");
+    let stream = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            257,
+            1,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let actual = concat_batches(
+        &stream.schema(),
+        &stream.try_collect::<Vec<_>>().await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(actual.column(0), batch.column(0));
 }
 
 #[tokio::test]

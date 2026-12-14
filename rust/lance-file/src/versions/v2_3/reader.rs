@@ -334,11 +334,13 @@ fn validate_dense_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
                     ));
                 }
             }
-            if let Some(rep) = levels.repetition.as_ref() {
-                validate_compressive_encoding(rep, EncodingPosition::BufferBackedBlock)?;
-            }
-            if let Some(def) = levels.definition.as_ref() {
-                validate_compressive_encoding(def, EncodingPosition::BufferBackedBlock)?;
+            for level in levels.repetition.iter().chain(&levels.definition) {
+                if matches!(level.compression, Some(Compression::Fsst(_))) {
+                    return Err(Error::invalid_input(
+                        "FSST blocks cannot encode structural levels",
+                    ));
+                }
+                validate_compressive_encoding(level, EncodingPosition::BufferBackedBlock)?;
             }
             let value_compression = values.compression.as_ref().ok_or_else(|| {
                 Error::invalid_input("Planar page is missing chunked value compression")
@@ -607,6 +609,13 @@ mod grammar_tests {
         EncodingUtils::flat(bits_per_value, None)
     }
 
+    fn fsst_block(values: CompressiveEncoding) -> CompressiveEncoding {
+        // A disabled table stores the item bytes verbatim.
+        let mut table = vec![0; 2312];
+        table[4..8].copy_from_slice(&0x46535354_u32.to_le_bytes());
+        EncodingUtils::fsst(values, table)
+    }
+
     fn general(values: CompressiveEncoding) -> CompressiveEncoding {
         EncodingUtils::wrapped(CompressionConfig::new(CompressionScheme::Lz4, None), values)
             .unwrap()
@@ -690,7 +699,8 @@ mod grammar_tests {
     #[case::variable_range(EncodingUtils::variable(EncodingUtils::range(32, 0, 48), None), [false, false, true, true, false])]
     #[case::inline(EncodingUtils::inline_bitpacking(32, None), [true, true, true, false, false])]
     #[case::out_of_line(EncodingUtils::out_of_line_bitpacking(32, 4), [true, true, false, false, false])]
-    #[case::fsst(EncodingUtils::fsst(EncodingUtils::variable(flat(32), None), vec![1]), [false, false, true, false, true])]
+    #[case::fsst(fsst_block(EncodingUtils::variable(flat(32), None)), [false, true, true, false, true])]
+    #[case::truncated_fsst_table(EncodingUtils::fsst(EncodingUtils::variable(flat(32), None), vec![1]), [false, false, true, false, true])]
     #[case::dictionary(EncodingUtils::dictionary(flat(32), flat(32), 1), [true, false, false, false, false])]
     #[case::rle(EncodingUtils::rle(flat(32), flat(32)), [true, true, true, false, false])]
     #[case::byte_stream_split(EncodingUtils::byte_stream_split(32), [false, false, true, false, false])]
@@ -917,6 +927,18 @@ mod grammar_tests {
     #[case::buffer_fsl_range(
         EncodingPosition::BufferBackedBlock,
         EncodingUtils::fsl(1, false, EncodingUtils::range(32, 0, 1))
+    )]
+    #[case::block_fsst_flat(EncodingPosition::BufferBackedBlock, fsst_block(flat(32)))]
+    #[case::block_fsst_offsets(
+        EncodingPosition::BufferBackedBlock,
+        fsst_block(EncodingUtils::variable(flat(16), None))
+    )]
+    #[case::block_fsst_nested(
+        EncodingPosition::BufferBackedBlock,
+        fsst_block(EncodingUtils::variable(
+            flat(64),
+            Some(metadata::BufferCompression::default())
+        ))
     )]
     #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
     #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(8))]
