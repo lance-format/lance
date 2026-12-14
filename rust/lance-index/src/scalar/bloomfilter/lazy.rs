@@ -29,6 +29,7 @@ use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrTreeMap;
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
@@ -43,9 +44,10 @@ use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::zoned::ZoneBound;
 use crate::scalar::{BloomFilterQuery, IndexStore, SearchResult};
 
-/// Target byte size per streamed Arrow batch (`8 MiB`), preventing `4096`-row batches with
-/// `readahead = 2` from overlapping `~384 MiB` of input buffers with the `203 MiB` slab.
-const TARGET_STREAM_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Target byte size per streamed Arrow batch (`4 MiB` with `batch_readahead = 2` => `<= 8 MiB`
+/// in-flight), overlapping network decode with transpose while preventing `4096`-row batches
+/// from overlapping `~384 MiB` of input buffers with the `203 MiB` slab.
+const TARGET_STREAM_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STREAM_BATCH_ROWS: usize = 256;
 /// Coexistence headroom reserved for the lightweight `BloomFilterIndex` handle and its
 /// `ScalarIndexCacheKey` entry when evaluating whether a slab fits in live cache capacity.
@@ -1138,7 +1140,7 @@ async fn stream_and_transpose_slab(
     for start in (0..total_rows).step_by(read_batch_size) {
         let end = (start + read_batch_size).min(total_rows);
         let mut stream = index_file
-            .read_range_stream(start..end, None, stream_batch_rows as u64, 1)
+            .read_range_stream(start..end, None, stream_batch_rows as u64, 2)
             .await?;
         while let Some(batch) = stream.try_next().await? {
             let batch_rows = batch.num_rows();
@@ -1251,26 +1253,14 @@ async fn stream_and_transpose_slab(
                     }
                 }
 
-                // Tiled block-by-block transpose (`ZONE_TILE = 16`): writes 16 contiguous
-                // 32-byte blocks sequentially per slice while keeping source read working set
-                // bounded within the <= 8 MiB batch, then drops the Arrow batch immediately.
-                const ZONE_TILE: usize = 16;
-                let slice_bytes = total_rows * 32;
-                let nb = *num_blocks;
-                for z0 in (0..batch_rows).step_by(ZONE_TILE) {
-                    let z1 = (z0 + ZONE_TILE).min(batch_rows);
-                    let dst_base_z = (global_z + z0) * 32;
-                    for b in 0..nb {
-                        let src_off = b * 32;
-                        let dst_off = b * slice_bytes + dst_base_z;
-                        let dst_tile = &mut slab_buf[dst_off..dst_off + (z1 - z0) * 32];
-                        for (lz, row) in (z0..z1).enumerate() {
-                            let src = cols.data.value(row);
-                            dst_tile[lz * 32..lz * 32 + 32]
-                                .copy_from_slice(&src[src_off..src_off + 32]);
-                        }
-                    }
-                }
+                transpose_batch_into_slab(
+                    cols.data,
+                    batch_rows,
+                    global_z,
+                    total_rows,
+                    *num_blocks,
+                    slab_buf,
+                );
                 global_z += batch_rows;
             }
         }
@@ -1307,6 +1297,73 @@ async fn stream_and_transpose_slab(
             slab: slab_buf,
         },
     })
+}
+
+/// Cache-tiled (`8x8` block/zone L1 tile) transpose from an Arrow `BinaryArray` batch into
+/// the contiguous `[num_blocks][total_rows * 32]` slab.
+///
+/// Splits the slab into disjoint block bands (`64` blocks per band) and executes in parallel
+/// via `rayon` for large payloads (`num_blocks >= 64 && batch_rows >= 32`) so both the memory
+/// copies and first-touch OS page faults scale across cores while avoiding power-of-two L1d
+/// set aliasing on 32 KiB filters.
+fn transpose_batch_into_slab(
+    data: &BinaryArray,
+    batch_rows: usize,
+    global_z: usize,
+    total_rows: usize,
+    num_blocks: usize,
+    slab_buf: &mut [u8],
+) {
+    if batch_rows == 0 || num_blocks == 0 {
+        return;
+    }
+    const BLOCK_BAND: usize = 64;
+    const BLOCK_TILE: usize = 8;
+    const ZONE_TILE: usize = 8;
+
+    let slice_bytes = total_rows * 32;
+    let band_bytes = slice_bytes * BLOCK_BAND;
+
+    let transpose_band = |band_idx: usize, band_buf: &mut [u8]| {
+        let b_start = band_idx * BLOCK_BAND;
+        let band_blocks = band_buf.len() / slice_bytes;
+        let mut tile = [[0_u8; 32]; BLOCK_TILE * ZONE_TILE];
+
+        for b_rel in (0..band_blocks).step_by(BLOCK_TILE) {
+            let bt = (band_blocks - b_rel).min(BLOCK_TILE);
+            let src_base = (b_start + b_rel) * 32;
+            for z0 in (0..batch_rows).step_by(ZONE_TILE) {
+                let zt = (batch_rows - z0).min(ZONE_TILE);
+                for lz in 0..zt {
+                    let src = data.value(z0 + lz);
+                    for lb in 0..bt {
+                        let off = src_base + lb * 32;
+                        tile[lb * ZONE_TILE + lz].copy_from_slice(&src[off..off + 32]);
+                    }
+                }
+                let dst_z_off = (global_z + z0) * 32;
+                for lb in 0..bt {
+                    let dst_off = (b_rel + lb) * slice_bytes + dst_z_off;
+                    let dst = &mut band_buf[dst_off..dst_off + zt * 32];
+                    for lz in 0..zt {
+                        dst[lz * 32..lz * 32 + 32].copy_from_slice(&tile[lb * ZONE_TILE + lz]);
+                    }
+                }
+            }
+        }
+    };
+
+    if num_blocks >= BLOCK_BAND && batch_rows >= 32 {
+        slab_buf
+            .par_chunks_mut(band_bytes)
+            .enumerate()
+            .for_each(|(band_idx, band_buf)| transpose_band(band_idx, band_buf));
+    } else {
+        slab_buf
+            .chunks_mut(band_bytes)
+            .enumerate()
+            .for_each(|(band_idx, band_buf)| transpose_band(band_idx, band_buf));
+    }
 }
 
 async fn read_zone_meta_from_store(
