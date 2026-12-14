@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, Weak};
 use arrow_schema::DataType;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 
 use crate::EncodingsIo;
@@ -747,6 +747,13 @@ pub trait V20PageController: Send + Sync + std::fmt::Debug {
         0
     }
 
+    /// Resolves the decoded retained byte requirement for eagerly-retained pages whose
+    /// buffers are compressed (peeking only 4-byte LZ4 / 8..26-byte Zstd headers).
+    /// Defaults to [`Self::eager_retained_bytes`] with zero I/O.
+    fn resolve_eager_retained_bytes(&self) -> BoxFuture<'_, Result<u64>> {
+        std::future::ready(Ok(self.eager_retained_bytes())).boxed()
+    }
+
     /// Phase 1: load only offsets / metadata needed to size rows starting at `rows_to_skip`
     /// covering at least `min_rows` rows (zero payload I/O). Controllers use `rows_to_skip`
     /// to slide bounded metadata windows instead of loading whole-page offsets up front.
@@ -989,9 +996,14 @@ impl V20AdmissionController {
             out
         };
         if self.config.pool_budget < u64::MAX {
-            let retained_sum = entries.iter().fold(0u64, |acc, (_, _, c)| {
-                acc.saturating_add(c.eager_retained_bytes())
-            });
+            let retained_futs: Vec<BoxFuture<'_, Result<u64>>> = entries
+                .iter()
+                .map(|(_, _, c)| c.resolve_eager_retained_bytes())
+                .collect();
+            let retained_values = futures::future::try_join_all(retained_futs).await?;
+            let retained_sum = retained_values
+                .into_iter()
+                .fold(0u64, |acc, b| acc.saturating_add(b));
             if retained_sum > self.config.pool_budget {
                 return Err(Error::not_supported(format!(
                     "V2.0 child pages require {retained_sum} retained bytes, which exceeds memory pool budget {} bytes",
@@ -1255,16 +1267,24 @@ impl V20AdmissionController {
         }
 
         // Pre-check aggregate eagerly-retained bytes across all active pages (e.g. multiple
-        // projected V2.0 dictionary columns) BEFORE submitting any Phase-1 I/O.
-        let active_retained_sum = active.iter().fold(0u64, |acc, (_, _, c)| {
-            acc.saturating_add(c.eager_retained_bytes())
-        });
-        if self.config.pool_budget < u64::MAX && active_retained_sum > self.config.pool_budget {
-            return Err(Error::not_supported(format!(
-                "V2.0 active pages at offset {rows_drained} require {active_retained_sum} retained \
-                 bytes across projected columns, which exceeds memory pool budget {} bytes",
-                self.config.pool_budget
-            )));
+        // projected V2.0 dictionary columns, including compressed dictionary buffers via
+        // tiny header peeks) BEFORE submitting any Phase-1 payload I/O.
+        if self.config.pool_budget < u64::MAX {
+            let retained_futs: Vec<BoxFuture<'_, Result<u64>>> = active
+                .iter()
+                .map(|(_, _, c)| c.resolve_eager_retained_bytes())
+                .collect();
+            let retained_values = futures::future::try_join_all(retained_futs).await?;
+            let active_retained_sum = retained_values
+                .into_iter()
+                .fold(0u64, |acc, b| acc.saturating_add(b));
+            if active_retained_sum > self.config.pool_budget {
+                return Err(Error::not_supported(format!(
+                    "V2.0 active pages at offset {rows_drained} require {active_retained_sum} retained \
+                     bytes across projected columns, which exceeds memory pool budget {} bytes",
+                    self.config.pool_budget
+                )));
+            }
         }
 
         // Phase 1: load offsets/metadata only for active column pages not already loaded.
@@ -1551,6 +1571,65 @@ pub fn slice_row_ranges(
         num_rows -= take;
     }
     out
+}
+
+/// Peeks only the tiny compression header (4 bytes for LZ4, up to 26 bytes for Zstd)
+/// to determine a lower bound on the uncompressed retained byte size of a compressed
+/// V2.0 buffer without reading its payload.
+pub async fn peek_compressed_uncompressed_bytes(
+    io: &Arc<dyn EncodingsIo>,
+    scheme: crate::encodings::physical::block::CompressionScheme,
+    buffer_offset: u64,
+    buffer_size: u64,
+    top_level_row: u64,
+) -> Result<u64> {
+    use crate::encodings::physical::block::CompressionScheme;
+    match scheme {
+        CompressionScheme::Lz4 => {
+            if buffer_size < 4 {
+                return Ok(buffer_size);
+            }
+            let resp = io
+                .submit_request(vec![buffer_offset..buffer_offset + 4], top_level_row)
+                .await?;
+            let Some(hdr) = resp.into_iter().next() else {
+                return Ok(buffer_size);
+            };
+            if hdr.len() < 4 {
+                return Ok(buffer_size);
+            }
+            let uncompressed = u64::from(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+            Ok(uncompressed.max(buffer_size))
+        }
+        CompressionScheme::Zstd => {
+            if buffer_size < 4 {
+                return Ok(buffer_size);
+            }
+            let peek_len = buffer_size.min(26);
+            let resp = io
+                .submit_request(vec![buffer_offset..buffer_offset + peek_len], top_level_row)
+                .await?;
+            let Some(hdr) = resp.into_iter().next() else {
+                return Ok(buffer_size);
+            };
+            if hdr.len() < 4 {
+                return Ok(buffer_size);
+            }
+            let raw_magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            if raw_magic != 0xFD2F_B528 && hdr.len() >= 8 {
+                let declared = u64::from_le_bytes(hdr[..8].try_into().unwrap());
+                return Ok(declared.max(buffer_size));
+            }
+            #[cfg(feature = "zstd")]
+            if raw_magic == 0xFD2F_B528
+                && let Ok(window) = parse_zstd_frame_window_size(&hdr)
+            {
+                return Ok(window.max(buffer_size));
+            }
+            Ok(buffer_size)
+        }
+        _ => Ok(buffer_size),
+    }
 }
 
 /// Matches `ZstdBufferCompressor::is_raw_stream_format` in `encodings/physical/block.rs`.
@@ -6077,5 +6156,103 @@ mod tests {
             arrow_select::concat::concat_batches(&schema, &batches).unwrap(),
             batch
         );
+    }
+
+    #[cfg(feature = "lz4")]
+    #[tokio::test]
+    async fn gate_compressed_dictionaries_reserve_decoded_retained_bytes() {
+        let mut file = Vec::new();
+        let mut columns = Vec::new();
+        for col in 0..3 {
+            let values = (0..16)
+                .map(|i| {
+                    let mut value = vec![b'a'; 128 * 1024];
+                    value[0] = b'A' + i;
+                    value
+                })
+                .collect::<Vec<_>>();
+            let refs = values
+                .iter()
+                .map(|v| Some(v.as_slice()))
+                .collect::<Vec<_>>();
+            let mut page = append_v20_binary_page(
+                &mut file,
+                &refs,
+                CompressionConfig::new(CompressionScheme::Lz4, None),
+            );
+            let item_encoding = page.encoding.as_legacy().clone();
+            let pos = file.len() as u64;
+            file.extend((0..100).map(|r| (r % 16 + 1) as u8));
+            let mut buffers = page.buffer_offsets_and_sizes.to_vec();
+            buffers.push((pos, 100));
+            page.buffer_offsets_and_sizes = buffers.into();
+            page.num_rows = 100;
+            page.encoding = PageEncoding::Legacy(ProtobufUtils::dict_encoding(
+                ProtobufUtils::flat_encoding(8, 2, None),
+                item_encoding,
+                16,
+            ));
+            columns.push(make_v20_column(col, vec![page]));
+        }
+        let schema = ArrowSchema::new(
+            (0..3)
+                .map(|i| ArrowField::new(format!("c{i}"), DataType::Utf8, false))
+                .collect::<Vec<_>>(),
+        );
+        let io = TrackingMemIo::new(file);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            decode_v20_with_pool(
+                &schema,
+                columns,
+                io.clone(),
+                RequestedRows::Ranges(vec![0..100]),
+                16,
+                Some(512 * 1024),
+                Some(5 * 1024 * 1024),
+            ),
+        )
+        .await
+        .expect("decoder must complete or refuse");
+        assert!(
+            matches!(result, Err(Error::NotSupported { .. })),
+            "three dictionaries retain 6 MiB against a 5 MiB pool; got {:?}",
+            result.as_ref().map(|batches| batches.len())
+        );
+        // Header-only pre-check refuses before reading compressed dictionary payloads.
+        assert!(
+            io.max_single_read() <= 26,
+            "expected header-only peek before refusal, saw max read {} bytes",
+            io.max_single_read()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_live_payload_guard_held_by_every_concurrent_in_flight_slice() {
+        // Verifies `Arc<LivePayloadGuard>` keeps the memory charge alive until EVERY
+        // concurrent slice referencing a decoder has finished executing, even when a
+        // later slice decrements `remaining_rows` to 0 and finishes first.
+        let admission = V20AdmissionController::new(V20BudgetConfig::from_batch_and_pool(
+            64 * 1024,
+            Some(4 * 1024 * 1024),
+        ));
+        let guard = Arc::new(LivePayloadGuard::new(
+            &Arc::downgrade(&admission),
+            512 * 1024,
+        ));
+        assert_eq!(admission.live_payload_bytes(), 512 * 1024);
+        let slice1_guard = guard.clone();
+        let slice2_guard = guard.clone();
+        // Simulate map entry removal when slice 2 decrements `remaining_rows` to 0 and
+        // completes while slice 1 is still executing `decoder.decode(...)`.
+        drop(guard);
+        drop(slice2_guard);
+        assert_eq!(
+            admission.live_payload_bytes(),
+            512 * 1024,
+            "charge must remain active while slice 1 still holds its decoder clone"
+        );
+        drop(slice1_guard);
+        assert_eq!(admission.live_payload_bytes(), 0);
     }
 }

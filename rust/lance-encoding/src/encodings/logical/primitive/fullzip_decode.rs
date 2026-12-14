@@ -1604,6 +1604,17 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
                     .div_ceil(8);
                 bytes = bytes.max(all_slot_bytes);
             }
+            // Account for Arrow's 64-byte per-buffer alignment slack across the leaf values
+            // buffer and each enclosing rep/def validity and list-offset buffer.
+            let buffer_count = 1_u64.saturating_add(
+                self.details
+                    .def_meaning
+                    .iter()
+                    .map(|d| 1_u64 + u64::from(d.is_list()))
+                    .sum::<u64>(),
+            );
+            let alignment_padding = buffer_count.checked_mul(64).ok_or_else(overflow)?;
+            bytes = bytes.checked_add(alignment_padding).ok_or_else(overflow)?;
             return Ok(RepeatedSizeEstimate { bytes, max_items });
         }
         if bits_per_value != Some(0)

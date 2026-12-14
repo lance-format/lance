@@ -239,7 +239,7 @@ struct LoadedBinaryChunk {
     offsets: Arc<DeferredBinaryOffsetsWindow>,
     bytes_decoder: Option<Arc<dyn PrimitivePageDecoder>>,
     remaining_rows: u64,
-    _guard: LivePayloadGuard,
+    guard: Arc<LivePayloadGuard>,
 }
 
 struct DeferredBinaryPageState {
@@ -569,7 +569,7 @@ impl V20PageController for DeferredBinaryPageState {
                 self.release_page_caches();
             }
 
-            let guard = LivePayloadGuard::new(&self.admission, payload_bytes);
+            let guard = Arc::new(LivePayloadGuard::new(&self.admission, payload_bytes));
             let _dropped = {
                 let mut chunks = self.chunks.lock().unwrap();
                 let mut dropped = Vec::new();
@@ -582,7 +582,7 @@ impl V20PageController for DeferredBinaryPageState {
                     if prev.remaining_rows == 0
                         && let Some(c) = chunks.remove(&prev_key)
                     {
-                        dropped.push(c._guard);
+                        dropped.push(c.guard);
                     }
                 }
                 if let Some(prev) = chunks.insert(
@@ -594,10 +594,10 @@ impl V20PageController for DeferredBinaryPageState {
                         offsets: win,
                         bytes_decoder,
                         remaining_rows: num_rows,
-                        _guard: guard,
+                        guard,
                     },
                 ) {
-                    dropped.push(prev._guard);
+                    dropped.push(prev.guard);
                 }
                 dropped
             };
@@ -639,7 +639,7 @@ impl PrimitivePageDecoder for DeferredBinaryPageDecoder {
     fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
         let end_row = rows_to_skip + num_rows;
 
-        let (base_byte_offset, offsets, bytes_decoder, _released_guard) = {
+        let (base_byte_offset, offsets, bytes_decoder, _active_guard, _removed_guard) = {
             let mut chunks = self.state.chunks.lock().unwrap();
             let chunk_key = chunks
                 .range(..=rows_to_skip)
@@ -656,13 +656,14 @@ impl PrimitivePageDecoder for DeferredBinaryPageDecoder {
             let base = chunk.base_byte_offset;
             let offsets = chunk.offsets.clone();
             let decoder = chunk.bytes_decoder.clone();
+            let active_guard = chunk.guard.clone();
             chunk.remaining_rows = chunk.remaining_rows.saturating_sub(num_rows);
             let removed = if chunk.remaining_rows == 0 {
-                chunks.remove(&chunk_key).map(|c| c._guard)
+                chunks.remove(&chunk_key).map(|c| c.guard)
             } else {
                 None
             };
-            (base, offsets, decoder, removed)
+            (base, offsets, decoder, active_guard, removed)
         };
 
         let rel_skip = rows_to_skip - offsets.start_row;
