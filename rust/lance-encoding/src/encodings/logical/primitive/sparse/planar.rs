@@ -49,7 +49,7 @@ fn gather_materialized_values(
     );
     let mut array_index = 0;
     let mut array_start = 0;
-    for range in positions_as_ranges(positions)? {
+    for range in positions_as_ranges(positions) {
         let mut start = range.start as usize;
         let end = range.end as usize;
         while start < end {
@@ -98,7 +98,7 @@ fn compact_variable_offsets(
     let mut selected = Vec::with_capacity(capacity);
     selected.extend_from_slice(offset(0)?);
     let mut previous = 0;
-    for range in positions_as_ranges(positions)? {
+    for range in positions_as_ranges(positions) {
         if offset(previous)? != offset(range.start)? {
             return Ok(None);
         }
@@ -133,7 +133,7 @@ fn scatter_variable_offsets<T: ArrowNativeType>(
     let mut output_offset = 0usize;
     let mut value_offset = 0usize;
     let mut current_offset = compact_offsets[0];
-    for range in positions_as_ranges(positions)? {
+    for range in positions_as_ranges(positions) {
         let start = usize_from_u64(range.start, "restored slot start")?;
         let end = usize_from_u64(range.end, "restored slot end")?;
         if end > slots || start < output_offset {
@@ -233,7 +233,7 @@ fn restore_leaf_slots(
     let mut restored = MutableArrayData::new(vec![&data], true, slots);
     let mut output_offset = 0usize;
     let mut value_offset = 0usize;
-    for range in positions_as_ranges(positions)? {
+    for range in positions_as_ranges(positions) {
         if range.end > slots as u64 || range.start < output_offset as u64 {
             return Err(Error::invalid_input(
                 "Materialized ranges exceed or overlap leaf slots",
@@ -261,39 +261,39 @@ fn restore_leaf_slots(
     Ok(make_array(restored.freeze()))
 }
 
-fn positions_as_ranges(positions: &SparsePositionPlan) -> Result<Vec<Range<u64>>> {
-    match positions {
-        SparsePositionPlan::Empty => Ok(vec![]),
-        SparsePositionPlan::All { len } => Ok(vec![0..*len]),
-        SparsePositionPlan::Range { start, len } => Ok(vec![*start..*start + *len]),
-        SparsePositionPlan::Arithmetic {
-            start,
-            step: 1,
-            len,
-        } => Ok(vec![*start..*start + *len]),
-        _ => Ok(coalesce_ranges(
-            positions
-                .materialize()?
-                .into_iter()
-                .map(|p| p..p + 1)
-                .collect(),
-        )),
-    }
+// Stream runs without expanding a strided selection into a vector of ranges.
+fn positions_as_ranges(positions: &SparsePositionPlan) -> impl Iterator<Item = Range<u64>> + '_ {
+    let (start, step, len) = positions.progression().unwrap_or((0, 1, 0));
+    let explicit: &[u64] = match positions {
+        SparsePositionPlan::Explicit(values) => values,
+        _ => &[],
+    };
+    let runs = if step == 1 { u64::from(len != 0) } else { len };
+    (0..runs)
+        .map(move |i| {
+            let first = start + i * step;
+            first..first + if step == 1 { len } else { 1 }
+        })
+        .chain(
+            explicit
+                .chunk_by(|a, b| *a + 1 == *b)
+                .map(|run| run[0]..run[0] + run.len() as u64),
+        )
 }
 
-fn valid_ranges(validity: &SparseValiditySet, len: u64) -> Result<Vec<Range<u64>>> {
-    let ranges = positions_as_ranges(&validity.positions)?;
+fn valid_ranges(validity: &SparseValiditySet, len: u64) -> Vec<Range<u64>> {
+    let ranges = positions_as_ranges(&validity.positions);
     if validity.meaning == SparseValidityMeaning::ValidPositions {
-        return Ok(ranges);
+        return ranges.collect();
     }
-    let mut result = Vec::with_capacity(ranges.len() + 1);
+    let mut result = Vec::new();
     let mut start = 0;
     for range in ranges {
         push_coalesced_range(&mut result, start..range.start);
         start = range.end;
     }
     push_coalesced_range(&mut result, start..len);
-    Ok(result)
+    result
 }
 
 fn intersect_ranges(left: &[Range<u64>], right: &[Range<u64>]) -> Vec<Range<u64>> {
@@ -346,7 +346,7 @@ fn materialized_positions(plan: &SparseStructuralPlan, rows: u64) -> Result<Spar
         {
             return Ok(validity.positions.clone());
         }
-        ranges = intersect_ranges(&ranges, &valid_ranges(validity, slots)?);
+        ranges = intersect_ranges(&ranges, &valid_ranges(validity, slots));
         match layer {
             SparseStructuralLayerPlan::Validity { .. } => {}
             SparseStructuralLayerPlan::List {
@@ -387,7 +387,13 @@ pub(in crate::encodings::logical::primitive) fn finalize_sparse_page(
             "Sparse value encoder returned unexpected metadata",
         ));
     };
-    let values = sparse_values_from_execution(*layout)?;
+    let mut values = sparse_values_from_execution(*layout)?;
+    if let pb23::value_plane::Codec::Chunked(chunks) = &mut values
+        && chunks.num_items == plan.num_visible_items
+    {
+        // Zero denotes chunks addressed directly by terminal slot.
+        chunks.num_items = 0;
+    }
     let mut buffers = encoded.data;
     let structural = writer::encode_structural_plan(plan)?;
     buffers.extend(structural.buffers);
@@ -452,28 +458,34 @@ pub(in crate::encodings::logical::primitive) fn encode(
     // Avoid materializing wide tensor pages for a probe with too few valid rows.
     let probe_vectors =
         is_fsl && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
+    let has_omitted_slots = positions.len() < plan.num_visible_items;
     let data = if (wide_fixed && !probe_vectors) || scalar.is_some() || positions.is_empty() {
         None
     } else {
-        let data = build_block(&arrays, plan.num_visible_items);
-        Some(match data {
-            DataBlock::AllNull(_) => data,
+        let data = match build_block(&arrays, plan.num_visible_items) {
+            data @ DataBlock::AllNull(_) => data,
             other => other.remove_outer_validity(),
-        })
-    };
-    let dictionary = if let Some(data) = &data {
-        // Narrow values fall back to chunks covering every slot. Zipped values
-        // instead gather only materialized positions, so their budget is smaller.
-        let num_fallback_values = if PrimitiveStructuralEncoder::is_narrow(data) {
-            plan.num_visible_items
-        } else {
-            positions.len()
         };
+        // Probe narrow fixed-width values and encode every candidate from the same
+        // rows. Variable-width Indexed storage still needs one key per terminal slot.
+        if has_omitted_slots
+            && matches!(data, DataBlock::FixedWidth(_) | DataBlock::FixedSizeList(_))
+            && PrimitiveStructuralEncoder::is_narrow(&data)
+        {
+            drop(data);
+            let array = gather_materialized_values(&arrays, &positions)?;
+            Some(build_block(&[array], positions.len()).remove_outer_validity())
+        } else {
+            Some(data)
+        }
+    };
+
+    let dictionary = if let Some(data) = &data {
         PrimitiveStructuralEncoder::try_dictionary_encode(
             data,
             &ctx.field,
             DictionaryEncodingPolicy::Planar,
-            num_fallback_values,
+            positions.len(),
             &mut None,
         )?
     } else {
@@ -509,8 +521,6 @@ pub(in crate::encodings::logical::primitive) fn encode(
         let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
         let bitpack =
             cfg!(feature = "bitpacking") && compression.default_integer_fsl_bitpacking(&ctx.field);
-        // Both bitpacking codecs need the valid slots to clear masked items, and
-        // compact rows for the zipped candidate.
         let packs_bits = bitpack
             || (cfg!(feature = "bitpacking")
                 && compression.allows_fsl_shifted_bitpacking(&ctx.field));
@@ -525,7 +535,6 @@ pub(in crate::encodings::logical::primitive) fn encode(
             layouts: FixedSizeListLayouts::Auto { flat_is_chunked },
             is_sparse: true,
         };
-        let has_omitted_slots = positions.len() != plan.num_visible_items;
         // The wide Auto layout uses compact values whenever it omits slots.
         let allows_chunked = list_page.allows_chunked_candidates(has_omitted_slots);
         let try_leaf_codecs = allows_chunked
@@ -543,31 +552,14 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 all_slots = build_block(&arrays, plan.num_visible_items).remove_outer_validity();
                 Some(&all_slots)
             };
-            let validity = if packs_bits && allows_chunked && has_omitted_slots {
-                let mut validity = BooleanBufferBuilder::new(usize_from_u64(
-                    plan.num_visible_items,
-                    "FSL terminal slots",
-                )?);
-                SparseValiditySet {
-                    meaning: SparseValidityMeaning::ValidPositions,
-                    positions: positions.clone(),
-                }
-                .append_to(&mut validity, plan.num_visible_items)?;
-                Some(validity.finish())
-            } else {
-                None
-            };
-            let compact = if has_omitted_slots && packs_bits {
+            let compact = if has_omitted_slots && packs_bits && !allows_chunked {
                 Some(materialize_sparse_values(&arrays, &positions)?)
             } else {
                 None
             };
             if let Some(slots_ref) = slots
-                && let Some(bss_config) = list_page.deferred_bss_config(
-                    slots_ref,
-                    has_omitted_slots,
-                    validity.as_ref(),
-                )?
+                && let Some(bss_config) =
+                    list_page.deferred_bss_config(slots_ref, has_omitted_slots, None)?
             {
                 let data_block = match data {
                     Some(data) => data,
@@ -581,7 +573,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
                         data_block,
                         compact,
                         repdef,
-                        leaf_validity: validity,
+                        leaf_validity: None,
                         row_number,
                         num_rows,
                         buffer_alignment: ctx.buffer_alignment,
@@ -589,7 +581,6 @@ pub(in crate::encodings::logical::primitive) fn encode(
                         bss_config,
                         fallback: FixedSizeListFallback::Sparse {
                             flat_is_chunked,
-                            num_visible_items: plan.num_visible_items,
                             arrays,
                             positions,
                         },
@@ -597,12 +588,26 @@ pub(in crate::encodings::logical::primitive) fn encode(
                     },
                 )));
             }
-            let list_page = list_page.try_encode(slots, compact.as_ref(), validity.as_ref())?;
+            let list_page = list_page.try_encode(slots, compact.as_ref(), None)?;
             (list_page, compact)
         } else {
             (None, None)
         };
 
+        let materialize = |data: Option<DataBlock>,
+                           compact: Option<DataBlock>|
+         -> Result<DataBlock> {
+            let compact = match data {
+                Some(DataBlock::VariableWidth(data)) => compact_variable_offsets(data, &positions)?,
+                _ => compact,
+            };
+            if let Some(data) = compact {
+                Ok(data)
+            } else {
+                let array = gather_materialized_values(&arrays, &positions)?;
+                Ok(build_block(&[array], positions.len()).remove_outer_validity())
+            }
+        };
         let encoded = if let Some(list_page) = list_page {
             list_page
         } else if dictionary.is_some() || flat_is_chunked {
@@ -616,6 +621,22 @@ pub(in crate::encodings::logical::primitive) fn encode(
             } else {
                 (data, None)
             };
+            let data = if data.num_values() == positions.len() {
+                data
+            } else if dictionary.is_some() {
+                // Gather only keys, retaining a single page dictionary.
+                let mut keys = DataBlockBuilder::with_capacity_estimate(
+                    data.data_size() / data.num_values() * positions.len(),
+                );
+                for range in positions_as_ranges(&positions) {
+                    keys.append(&data, range)?;
+                }
+                let mut keys = keys.finish();
+                keys.compute_stat();
+                keys
+            } else {
+                materialize(Some(data), None)?
+            };
             match PrimitiveStructuralEncoder::prepare_or_encode_miniblock(
                 ctx.column_idx,
                 ctx.field.clone(),
@@ -624,7 +645,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 repdef,
                 row_number,
                 dictionary,
-                plan.num_visible_items,
+                positions.len(),
                 MiniblockChunkSize::U32,
                 None,
             )? {
@@ -640,16 +661,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 }
             }
         } else {
-            let compact = match data {
-                Some(DataBlock::VariableWidth(data)) => compact_variable_offsets(data, &positions)?,
-                _ => compact,
-            };
-            let data = if let Some(data) = compact {
-                data
-            } else {
-                let array = gather_materialized_values(&arrays, &positions)?;
-                build_block(&[array], positions.len()).remove_outer_validity()
-            };
+            let data = materialize(data, compact)?;
             if data.data_size() >= PARALLEL_MIN_BYTES as u64 {
                 let mut request = PrimitiveStructuralEncoder::prepare_full_zip(
                     ctx.column_idx,
@@ -757,6 +769,7 @@ pub(in crate::encodings::logical::primitive) struct PlanarSparseScheduler {
     layers: Vec<SparseLayerDecompressors>,
     structural_buffers: Vec<Range<u64>>,
     values: ValueStorage,
+    compact_chunk_items: Option<u64>,
     rows: u64,
     row_scale: u64,
     leaf_slots: u64,
@@ -826,6 +839,7 @@ impl PlanarSparseScheduler {
             )));
         }
         let buffers = &page.buffer_offsets_and_sizes[..value_buffers];
+        let mut compact_chunk_items = None;
         let values = match codec {
             pb23::value_plane::Codec::Indexed(v) => {
                 ValueStorage::Indexed(super::dictionary::IndexedScheduler::try_new(
@@ -838,20 +852,27 @@ impl PlanarSparseScheduler {
                 )?)
             }
             pb23::value_plane::Codec::Chunked(v) => {
-                if v.levels.is_some() || v.num_items != 0 {
+                if v.levels.is_some() {
                     return Err(Error::invalid_input(
                         "Sparse chunked values contain dense level metadata",
                     ));
                 }
-                // Sparse values carry no dense chunk levels, so no repetition index
-                // reads a Planar row count here.
+                if v.num_items > 0 {
+                    if v.num_items >= leaf_slots {
+                        return Err(Error::invalid_input(format!(
+                            "Compact chunk count {} must be smaller than {leaf_slots} terminal slots",
+                            v.num_items
+                        )));
+                    }
+                    compact_chunk_items = Some(v.num_items);
+                }
                 ValueStorage::Chunked(MiniBlockScheduler::try_new(
                     buffers,
                     page.priority,
                     None,
                     &v.miniblock_layout(
                         vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
-                        leaf_slots,
+                        compact_chunk_items.unwrap_or(leaf_slots),
                     )?,
                     decompressors,
                 )?)
@@ -939,6 +960,7 @@ impl PlanarSparseScheduler {
             structural_projection: None,
             structural_buffers,
             values,
+            compact_chunk_items,
             rows,
             row_scale,
             leaf_slots,
@@ -1131,11 +1153,21 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
             };
             plan.validate(self.rows)?;
             let positions = match self.values {
-                ValueStorage::Chunked(_) | ValueStorage::Indexed(_) => {
+                ValueStorage::Chunked(_) | ValueStorage::Indexed(_)
+                    if self.compact_chunk_items.is_none() =>
+                {
                     SparsePositionPlan::all(self.leaf_slots)
                 }
                 _ => materialized_positions(&plan, self.rows)?,
             };
+            if let Some(items) = self.compact_chunk_items
+                && positions.len() != items
+            {
+                return Err(Error::invalid_input(format!(
+                    "Sparse chunked value count {items} disagrees with {} materialized positions",
+                    positions.len()
+                )));
+            }
             if let ValueStorage::Zipped { num_values, .. } = self.values
                 && positions.len() != num_values
             {
@@ -1601,18 +1633,25 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         }
         if self.structural_projection.is_some()
             || self.scalar.is_some()
-            || self.state.positions.len() != self.state.plan.num_visible_items
             || self.state.plan.layers.is_empty()
         {
             return Err(Error::not_supported(
-                "Repeated sparse dictionary planning requires dictionary values covering every slot",
+                "Repeated sparse dictionary planning requires unprojected dictionary values",
             ));
         }
         let rows = self.outer_rows(num_rows)?;
         let selection = self.selected_structure(rows)?;
         let leaf_slots = selection.plan.num_visible_items;
         let max_items = Self::item_bound(&selection.plan, rows);
-        let estimate = if leaf_slots == 0 {
+        let materialized = select_position_set(
+            &self.state.positions,
+            &selection.leaf_ranges,
+            self.state.plan.num_visible_items,
+            "planar dictionary keys",
+        )?
+        .positions
+        .len();
+        let estimate = if materialized == 0 {
             // Empty selections schedule no value tasks and retain no dictionary
             // values. An empty string/binary child still needs its first offset.
             DictionarySizeEstimate {
@@ -1632,12 +1671,12 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
             let (decoder, available) = self.decoders.front().ok_or_else(|| {
                 Error::not_supported("Repeated sparse dictionary decoder is missing")
             })?;
-            if leaf_slots > *available {
+            if materialized > *available {
                 return Err(Error::invalid_input(format!(
-                    "Sparse dictionary byte planning requested {leaf_slots} keys for {num_rows} parent rows but only {available} are scheduled",
+                    "Sparse dictionary byte planning requested {materialized} keys for {num_rows} parent rows but only {available} are scheduled",
                 )));
             }
-            decoder.decoded_dictionary_bytes(leaf_slots)?
+            decoder.decoded_dictionary_bytes(materialized)?
         };
         // Each restored layer may retain a separately rounded bitmap. Reserve
         // offset allocation slack too, including an empty dictionary value child.
@@ -1649,9 +1688,15 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
                 })
             },
         )?;
-        let bytes = estimate.bytes.checked_add(padding).ok_or_else(|| {
-            Error::not_supported("Repeated sparse dictionary buffers overflowed u64")
-        })?;
+        // MiniBlock budgets up to eight bytes per stored key. Restored null
+        // slots also occupy keys in the Arrow output.
+        let bytes = (leaf_slots - materialized)
+            .checked_mul(8)
+            .and_then(|keys| estimate.bytes.checked_add(keys))
+            .and_then(|bytes| bytes.checked_add(padding))
+            .ok_or_else(|| {
+                Error::not_supported("Repeated sparse dictionary buffers overflowed u64")
+            })?;
         Ok(RepeatedDictionarySizeEstimate {
             repeated: RepeatedSizeEstimate { bytes, max_items },
             dictionary_items: estimate.dictionary_items,
@@ -1886,16 +1931,19 @@ impl PlanarSparseTask {
                     repdef: RepDefUnraveler::new_sparse(self.plan),
                 });
             }
-            let data = match data {
+            let (data, dictionary) = match data {
                 DataBlock::Dictionary(dict)
-                    if !matches!(self.data_type, DataType::Dictionary(_, _)) =>
+                    if matches!(self.data_type, DataType::Dictionary(_, _)) =>
                 {
-                    dict.decode()?
+                    let (keys, values) = dict.into_parts();
+                    (keys, Some(values))
                 }
-                other => other,
+                DataBlock::Dictionary(dict) => (dict.decode()?, None),
+                other => (other, None),
             };
-            if !data.is_nullable()
-                && super::super::planar::fixed_width_bytes(&self.data_type).is_some()
+            if dictionary.is_some()
+                || (!data.is_nullable()
+                    && super::super::planar::fixed_width_bytes(&self.data_type).is_some())
             {
                 let flat = match data {
                     DataBlock::FixedWidth(flat) => flat,
@@ -1922,7 +1970,7 @@ impl PlanarSparseTask {
                 }
                 let mut restored = vec![0; size];
                 let mut source_offset = 0;
-                for range in positions_as_ranges(&self.positions)? {
+                for range in positions_as_ranges(&self.positions) {
                     let start = usize_from_u64(range.start, "restored slot start")? * width;
                     let end = usize_from_u64(range.end, "restored slot end")? * width;
                     let length = end - start;
@@ -1934,15 +1982,19 @@ impl PlanarSparseTask {
                         .copy_from_slice(&source[source_offset..source_offset + length]);
                     source_offset += length;
                 }
-                let data = crate::data::FixedSizeListBlock::from_flat(
-                    FixedWidthDataBlock {
-                        data: LanceBuffer::from(restored),
-                        bits_per_value: flat.bits_per_value,
-                        num_values: slots as u64,
-                        block_info: BlockInfo::new(),
-                    },
-                    &self.data_type,
-                );
+                let flat = FixedWidthDataBlock {
+                    data: LanceBuffer::from(restored),
+                    bits_per_value: flat.bits_per_value,
+                    num_values: slots as u64,
+                    block_info: BlockInfo::new(),
+                };
+                let data = if let Some(dictionary) = dictionary {
+                    DataBlock::Dictionary(crate::data::DictionaryDataBlock::from_parts(
+                        flat, dictionary,
+                    ))
+                } else {
+                    crate::data::FixedSizeListBlock::from_flat(flat, &self.data_type)
+                };
                 return Ok(DecodedPage {
                     data,
                     repdef: RepDefUnraveler::new_sparse(self.plan),
@@ -2950,6 +3002,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_chunks_schedule_materialized_ordinals() {
+        let array: ArrayRef = Arc::new(Int32Array::from(vec![
+            None,
+            Some(11),
+            None,
+            None,
+            Some(44),
+            None,
+            Some(66),
+            None,
+        ]));
+        let (mut page, field, recorder) = page(array.clone(), flat_plan(&array), 8);
+        let io: Arc<dyn EncodingsIo> = recorder.clone();
+        let mut reader = scheduler(&page, &field).unwrap();
+        initialize(&mut reader, &io).await.unwrap();
+        recorder.requests.lock().unwrap().clear();
+        assert_eq!(read(&reader, &io, 2..4).await.unwrap().data.num_values(), 2);
+        assert!(recorder.requests.lock().unwrap().is_empty());
+
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(ArrowField::new("values", DataType::Int32, true)),
+            true,
+        );
+        for task in reader.schedule_ranges(&[2..5, 6..8], &io).unwrap() {
+            decoder
+                .accept_page(LoadedPageShard {
+                    decoder: task.decoder_fut.await.unwrap(),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+        }
+        for expected in [vec![None, None, Some(44)], vec![Some(66), None]] {
+            let decoded = decoder
+                .drain(expected.len() as u64)
+                .unwrap()
+                .decode()
+                .unwrap();
+            assert_eq!(
+                decoded.array.to_data(),
+                Int32Array::from(expected).to_data()
+            );
+        }
+
+        let PageEncoding::Planar(layout) = &mut page.encoding else {
+            unreachable!()
+        };
+        let Some(pb23::value_plane::Codec::Chunked(chunks)) =
+            layout.values.as_mut().unwrap().codec.as_mut()
+        else {
+            panic!("expected chunked values")
+        };
+        assert_eq!(chunks.num_items, 3);
+        chunks.num_items = 4;
+        let mut reader = scheduler(&page, &field).unwrap();
+        let error = initialize(&mut reader, &io).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("disagrees with 3 materialized positions")
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_chunk_projection_budgets_restored_list_slots() {
+        let array: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..768).map(|i| (i % 256 == 1).then_some(i)),
+        ));
+        let mut plan = flat_plan(&array);
+        plan.layers.insert(
+            0,
+            list_decoder(3, 256, DataType::Int32).state.plan.layers[0].clone(),
+        );
+        let (page, field, recorder) = page(array, plan, 3);
+        let io: Arc<dyn EncodingsIo> = recorder.clone();
+        let mut reader = scheduler(&page, &field)
+            .unwrap()
+            .with_structural_projection(Some(
+                crate::encodings::logical::primitive::structure::StructuralProjection {
+                    mode: crate::decoder::ListReadMode::Length,
+                    data_type: DataType::Int32,
+                },
+            ));
+        assert_eq!(reader.compact_chunk_items, Some(3));
+        initialize(&mut reader, &io).await.unwrap();
+        let (start, size) = page.buffer_offsets_and_sizes[1];
+        let mut decoder = reader
+            .schedule_ranges(&[0..1, 2..3], &io)
+            .unwrap()
+            .remove(0)
+            .decoder_fut
+            .await
+            .unwrap();
+        for rows in [2, 1] {
+            let estimate = decoder.decoded_projection_size(rows).unwrap().unwrap();
+            assert_eq!(estimate.max_items, rows * 256);
+            assert!(estimate.bytes >= rows * 256 * 4 + 2 * 64);
+            let decoded = decoder.drain(1).unwrap().decode().unwrap();
+            assert_eq!(decoded.data.num_values(), 256);
+        }
+        assert!(
+            recorder
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|range| range.end <= start || range.start >= start + size)
+        );
+    }
+
+    #[tokio::test]
     async fn empty_list_selection_does_not_fetch_chunked_values() {
         let array: ArrayRef = Arc::new(Int32Array::from_iter_values(0..64));
         let mut plan = flat_plan(&array);
@@ -3066,6 +3228,10 @@ mod tests {
             num_visible_items: 3 * len,
         };
         assert_eq!(materialized_positions(&plan, 3 * len).unwrap(), positions);
+        assert_eq!(
+            positions_as_ranges(&positions).take(2).collect::<Vec<_>>(),
+            [2..3, 5..6]
+        );
     }
 
     fn null_decoder(rows: u64, data_type: DataType) -> PlanarSparseDecoder {
@@ -3801,11 +3967,7 @@ mod tests {
                 assert!(error.to_string().contains("positive row scale dividing"));
             } else {
                 assert!(matches!(error, Error::NotSupported { .. }));
-                assert!(
-                    error
-                        .to_string()
-                        .contains("dictionary values covering every slot")
-                );
+                assert!(error.to_string().contains("unprojected dictionary values"));
             }
         }
         assert_eq!(decoder.range_offset, 0);
@@ -3813,27 +3975,12 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::no_dictionary(false, true, 1)]
-    #[case::empty_without_dictionary(false, true, 0)]
-    #[case::omitted_keys(true, false, 1)]
-    fn repeated_dictionary_requires_retained_slots(
-        #[case] has_dictionary: bool,
-        #[case] preserves_slots: bool,
-        #[case] items: u64,
-    ) {
+    fn repeated_dictionary_requires_retained_values(#[values(0, 1)] items: u64) {
         let data_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
-        let mut decoder = list_decoder(1, items, data_type);
-        decoder.has_dictionary_values = has_dictionary;
-        if preserves_slots {
-            Arc::get_mut(&mut decoder.state).unwrap().positions = SparsePositionPlan::all(items);
-        }
+        let decoder = list_decoder(1, items, data_type);
         let error = decoder.decoded_repeated_dictionary_size(1).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(error.to_string().contains(if has_dictionary {
-            "dictionary values covering every slot"
-        } else {
-            "without a retained dictionary"
-        }));
+        assert!(error.to_string().contains("without a retained dictionary"));
     }
 
     #[rstest::rstest]
@@ -4174,7 +4321,7 @@ mod tests {
         let expected_message = if retained && matches!(&layout, UnsupportedLayout::Type) {
             "requires Arrow Dictionary output"
         } else if retained {
-            "dictionary values covering every slot"
+            "unprojected dictionary values"
         } else if matches!(&layout, UnsupportedLayout::Type) {
             "requires binary, string or packed Struct values"
         } else {

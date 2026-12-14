@@ -1889,7 +1889,14 @@ async fn integer_fsl_writer_nulls(
                 Compression::InlineBitpacking(_)
             ));
             assert_eq!(values.num_buffers, dimensions.len() as u64 + 1);
-            assert_eq!(values.num_items, if sparse { 0 } else { num_rows as u64 });
+            assert_eq!(
+                values.num_items,
+                if sparse {
+                    visible_rows
+                } else {
+                    num_rows as u64
+                }
+            );
         }
         pb23::value_plane::Codec::Zipped(values) if !chunked => {
             if has_valid_high_bit {

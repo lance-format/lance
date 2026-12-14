@@ -358,7 +358,7 @@ PlanarLayout
 | Structure | Chunked | Zipped | Indexed | Constant | None |
 |---|---|---|---|---|---|
 | Dense | Dense levels alongside values | Control words alongside values | Not supported | Trivial all-valid layers only | Single null leaf only |
-| Sparse | All terminal slots, including null slots | Only materialized leaf values | All terminal slot indices; addressed dictionary items | Scalar at materialized leaf positions | No materialized values, or an empty-struct leaf |
+| Sparse | All terminal slots or only materialized leaf values | Only materialized leaf values | All terminal slot indices; addressed dictionary items | Scalar at materialized leaf positions | No materialized values, or an empty-struct leaf |
 
 Dense layers run from inner-most to outer-most. Dense chunked and zipped values retain the existing
 u32 mini-block and full-zip physical grammars. Their dense level metadata lives in `DenseChunkLevels`
@@ -494,8 +494,8 @@ value descriptor against their respective portions of the schema path.
 In `ChunkedValues`, each mini-block contains whole value-plane rows. The chunk count in Buffer 0
 counts those rows, so a chunk with `N` rows decodes `N * D` leaf items. With dense structure,
 `num_items` counts the value-plane rows across the page, excluding structural events with no value.
-With sparse structure, chunks cover all terminal slots including null placeholders. The terminal domain
-determines the count and `num_items` is zero. Each chunk stores the validity buffers in
+With sparse structure, each stored fixed-size list occupies one slot under the sparse chunk counting
+rules below. Each chunk stores the validity buffers in
 outermost-to-innermost order, followed by the leaf codec's buffers. Each validity buffer occupies
 `ceil(N * c_i / 8)` bytes, with the least significant bit of the first byte describing the first child.
 `ChunkedValues.num_buffers` is the number of present validity buffers plus the number of leaf buffers.
@@ -658,10 +658,14 @@ The unspecified meaning is invalid. Non-empty list positions must be valid.
 Value buffers precede structural buffers:
 
 - Chunked uses the shared u32 mini-block grammar: chunk metadata, chunk data, then an optional dictionary.
-  Chunk metadata uses the same packed size/count words as dense mini-blocks. The value count equals
-  the terminal slot domain. There are no repetition/definition streams or repetition index.
-  `num_buffers` describes the value codec's buffers per chunk; `num_items` is zero because structure
-  determines the count. The optional dictionary is shared by all value chunks.
+  Chunk metadata uses the same packed size/count words as dense mini-blocks. There are no
+  repetition/definition streams or repetition index. `num_buffers` describes the value codec's buffers
+  per chunk. The optional dictionary is shared by all value chunks.
+  When `num_items` is zero, chunks contain one value or dictionary key per terminal slot, including
+  null placeholders. A positive `num_items` must equal the number of materialized leaf positions and
+  be smaller than the terminal slot count. Chunks then store only those values or keys in increasing
+  position order. Readers map each materialized position to its zero-based rank in that order and
+  restore omitted slots from the sparse structure.
 - Fixed-width zipped uses one value buffer. Each materialized value occupies `bits_per_value / 8`
   bytes. The buffer length must equal that width times `num_items`.
 - Variable-width zipped uses the full-zip value buffer and byte index. There are no control words;
@@ -1208,8 +1212,8 @@ general codec before interpreting its ALP contents.
 Each little-endian `u32` in the mini-block metadata describes a chunk of `8 * ((word >> 4) + 1)` bytes including
 alignment. For a non-final chunk of `n` values, the low four bits store `log2(n)` and must be nonzero. The final
 chunk gets its count from the page total minus the preceding chunk counts. If its low four bits are nonzero,
-they must agree with that count. The page total comes from `ChunkedValues.num_items` for dense pages and the
-terminal slot domain for sparse pages. The standalone ALP writer emits 1024 values per chunk, with a shorter final
+they must agree with that count. The page total comes from `ChunkedValues.num_items` except on sparse pages with a zero
+count, where it comes from the terminal slot domain. The standalone ALP writer emits 1024 values per chunk, with a shorter final
 chunk if needed. It writes `10` for a full chunk and `0` for the shorter final chunk.
 
 For a [fixed-size list leaf](#fixed-size-list-values), the chunk metadata counts whole list values, and the four
