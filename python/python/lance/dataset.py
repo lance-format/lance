@@ -454,14 +454,15 @@ class LanceDataset(pa.dataset.Dataset):
 
         Examples
         --------
-
-        .. code-block:: python
-
-            ds = lance.open("dataset.lance")
-            ds.tags.create("v2-prod-20250203", 10, metadata={"owner": "analytics"})
-
-            tags = ds.tags.list()
-
+        >>> from tempfile import TemporaryDirectory
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with TemporaryDirectory() as uri:
+        ...     _ = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     ds = lance.dataset(uri)
+        ...     ds.tags.create("prod", ds.version, metadata={"owner": "analytics"})
+        ...     ds.tags.list()["prod"]["metadata"]["owner"]
+        'analytics'
         """
         return Tags(self._ds)
 
@@ -471,15 +472,15 @@ class LanceDataset(pa.dataset.Dataset):
 
         Examples
         --------
-        --------
-
-        .. code-block:: python
-
-            ds = lance.open("dataset.lance")
-            ds.create_branch("v2-prod-20250203", metadata={"owner": "analytics"})
-
-            branches = ds.branches.list()
-
+        >>> from tempfile import TemporaryDirectory
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with TemporaryDirectory() as uri:
+        ...     _ = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     ds = lance.dataset(uri)
+        ...     branch = ds.create_branch("prod", metadata={"owner": "analytics"})
+        ...     ds.branches.list()["prod"]["metadata"]["owner"]
+        'analytics'
         """
         return Branches(self._ds)
 
