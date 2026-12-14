@@ -2024,6 +2024,15 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
     let tmp = TempStrDir::default();
     let dataset = create_append_test_dataset(tmp.as_str()).await;
     let transaction = stage_append(dataset.clone(), 1, "job-a").await;
+    let Operation::Append {
+        fragments: original_fragments,
+    } = &transaction.operation
+    else {
+        unreachable!()
+    };
+    let original_artifacts = crate::dataset::write::CommitArtifacts::new()
+        .with_data_fragments(original_fragments.clone());
+    let retry_same = transaction.clone();
     let handler = Arc::new(crate::utils::test::AmbiguousCommitHandler::default());
     handler.fail_next(failure);
     let result = CommitBuilder::new(dataset.clone())
@@ -2043,8 +2052,18 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
     let advanced = CommitBuilder::new(dataset).execute(ordinary).await.unwrap();
     assert_eq!(advanced.version().version, 3);
 
-    // Use a fresh handle at the original base to stage different files.
+    // Retrying with the same prewritten artifacts must not reclaim the live
+    // files that the original attempt already published.
     let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
+    let same_duplicate = CommitBuilder::new(latest.clone())
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .with_artifacts(original_artifacts)
+        .execute(retry_same)
+        .await
+        .unwrap_err();
+    assert_eq!(same_duplicate.append_already_committed_version(), Some(2));
+
+    // Use a fresh handle at the original base to stage different files.
     let base = Arc::new(latest.checkout_version(1).await.unwrap());
     let replay = stage_append(base, 3, "job-a").await;
     let duplicate = CommitBuilder::new(latest)
@@ -3749,4 +3768,123 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
             "the index directory of a verified-foreign attempt must be reclaimed"
         );
     }
+}
+
+#[rstest::rstest]
+#[case::dataset(true)]
+#[case::table(false)]
+#[tokio::test]
+async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] via_dataset: bool) {
+    use crate::dataset::write::{CommitArtifacts, CommitDecision, PreparedCommit};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let dataset = create_append_test_dataset(uri).await;
+    let target_version = dataset.manifest.version + 1;
+    let target = dataset
+        .table_state
+        .manifest_location
+        .naming_scheme
+        .manifest_path(&dataset.table_state.base, target_version);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let staged_data_path = Arc::new(std::sync::Mutex::new(None::<Path>));
+    let base_path = dataset.table_state.base.clone();
+    let handler: Arc<dyn CommitHandler> = Arc::new(LockWithDelayedManifestWrite);
+
+    let err = if via_dataset {
+        let attempts = attempts.clone();
+        let staged_data_path = staged_data_path.clone();
+        CommitBuilder::new(dataset.clone())
+            .with_commit_handler(handler)
+            .with_max_retries(3)
+            .execute_with_decision(move |current| {
+                let attempts = attempts.clone();
+                let staged_data_path = staged_data_path.clone();
+                let base_path = base_path.clone();
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let tx = stage_append(Arc::new(current), attempt as i32, "delayed-job").await;
+                    let Operation::Append { fragments } = &tx.operation else {
+                        unreachable!()
+                    };
+                    *staged_data_path.lock().unwrap() = Some(
+                        base_path
+                            .join("data")
+                            .join(fragments[0].files[0].path.as_str()),
+                    );
+                    let artifacts = CommitArtifacts::new().with_data_fragments(fragments.clone());
+                    Ok(CommitDecision::PinnedToReadVersion(
+                        PreparedCommit::new(tx).with_artifacts(artifacts),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err()
+    } else {
+        let attempts = attempts.clone();
+        let staged_data_path = staged_data_path.clone();
+        let base_dataset = dataset.clone();
+        lance_table_runtime::CommitBuilder::new(Arc::new(dataset.table_view().to_table()))
+            .with_commit_handler(handler)
+            .with_max_retries(3)
+            .execute_with_decision(move |_current| {
+                let attempts = attempts.clone();
+                let staged_data_path = staged_data_path.clone();
+                let base_dataset = base_dataset.clone();
+                let base_path = base_path.clone();
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let tx = stage_append(base_dataset, attempt as i32, "delayed-job").await;
+                    let Operation::Append { fragments } = &tx.operation else {
+                        unreachable!()
+                    };
+                    *staged_data_path.lock().unwrap() = Some(
+                        base_path
+                            .join("data")
+                            .join(fragments[0].files[0].path.as_str()),
+                    );
+                    let artifacts = CommitArtifacts::new().with_data_fragments(fragments.clone());
+                    Ok(CommitDecision::PinnedToReadVersion(
+                        PreparedCommit::new(tx).with_artifacts(artifacts),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err()
+    };
+
+    assert!(
+        err.is_commit_status_unknown(),
+        "delayed manifest write must report unknown commit status, got: {err}"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "decision callback must not rerun when publication status is unknown"
+    );
+    let data_path = staged_data_path.lock().unwrap().clone().unwrap();
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .exists(&data_path)
+            .await
+            .unwrap(),
+        "data file from an unknown-status pinned commit must not be reclaimed"
+    );
+
+    dataset
+        .table_state
+        .object_store
+        .rename_if_not_exists(&delayed_manifest_path(&target), &target)
+        .await
+        .unwrap();
+    let latest = Dataset::open(uri).await.unwrap();
+    assert_eq!(latest.version().version, target_version);
+    assert_eq!(
+        latest.scan().try_into_batch().await.unwrap(),
+        simple_batch(&simple_schema(), vec![0, 1]),
+    );
 }

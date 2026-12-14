@@ -818,7 +818,8 @@ impl<'a> CommitBuilder<'a> {
                 &mut resolved_target,
             )
             .await;
-        if result.is_err()
+        if let Err(err) = &result
+            && err.append_already_committed_version().is_none()
             && *publication == ManifestPublication::NotPublished
             && let Some(artifacts) = artifacts
             && let Some((store, base)) = resolved_target.or(early_target)
@@ -1529,8 +1530,16 @@ mod tests {
             "batch-1"
         );
 
+        let batch_fragments: Vec<_> = batch
+            .iter()
+            .flat_map(|tx| match &tx.operation {
+                Operation::Append { fragments } => fragments.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
         let Err(error) = CommitBuilder::new(table)
             .with_append_idempotency_property("job")
+            .with_artifacts(CommitArtifacts::new().with_data_fragments(batch_fragments))
             .execute_batch(batch)
             .await
         else {
@@ -1543,6 +1552,8 @@ mod tests {
         assert_eq!(latest.manifest.version, 2);
         assert_eq!(latest.fragments().len(), 3);
         assert_eq!(latest.count_rows().await.unwrap(), 3);
+        let taken = latest.take(&[0, 1, 2], latest.schema()).await.unwrap();
+        assert_eq!(taken, record_batch!(("id", Int32, [0, 1, 2])).unwrap());
     }
 
     #[rstest]

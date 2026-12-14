@@ -1399,7 +1399,13 @@ async fn commit_transaction_inner(
             }
             CommitError::OtherError(err) => {
                 if conditional_commit {
-                    return Err(Error::retryable_commit_conflict_source(
+                    if attempt.publication == ManifestPublication::NotPublished {
+                        return Err(Error::retryable_commit_conflict_source(
+                            target_version,
+                            Box::new(err),
+                        ));
+                    }
+                    return Err(Error::commit_status_unknown_source(
                         target_version,
                         Box::new(err),
                     ));
@@ -1414,9 +1420,18 @@ async fn commit_transaction_inner(
         commit_config.num_retries
     );
     // A conditional commit makes one attempt and reaches this point only
-    // after the handler reported the target version taken.
+    // after the handler reported the target version taken. Only report a
+    // retryable version conflict when verification proved our manifest did
+    // not land; otherwise a delayed write may still publish.
     if conditional_commit {
-        Err(ConcurrentVersion::conflict(target_version, message))
+        if attempt.publication == ManifestPublication::NotPublished {
+            Err(ConcurrentVersion::conflict(target_version, message))
+        } else {
+            Err(Error::commit_status_unknown_source(
+                target_version,
+                message.into(),
+            ))
+        }
     } else {
         Err(Error::commit_conflict_source(
             target_version,
