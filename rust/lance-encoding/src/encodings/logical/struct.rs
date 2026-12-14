@@ -5025,7 +5025,7 @@ mod tests {
         let mut decoder =
             StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
         load_struct_pages(&mut decoder, &encoded, &[0..32]).await;
-        let planned = if layout != STRUCTURAL_ENCODING_FULLZIP {
+        if layout != STRUCTURAL_ENCODING_FULLZIP {
             // Empty/all-null pages also use sparse NoValues storage, even
             // when the field requests a dense layout for populated pages.
             let PageEncoding::Planar(page) = &encoded.page_table[0].page_infos[0].encoding else {
@@ -5035,21 +5035,11 @@ mod tests {
                 page.structure.as_ref().unwrap().codec,
                 Some(pb23::structural_plane::Codec::Sparse(_))
             ));
-            Some(decoder.plan_decoded_bytes(32).unwrap())
-        } else {
-            let err = decoder.plan_decoded_bytes(32).unwrap_err();
-            assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-            assert!(
-                err.to_string()
-                    .contains("Repeated byte planning is unavailable")
-            );
-            None
-        };
+        }
+        let planned = decoder.plan_decoded_bytes(32).unwrap();
         let decoded = decoder.drain(32).unwrap().decode().unwrap();
         assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
-        if let Some(planned) = planned {
-            assert!(planned[7] >= decoded.array.get_buffer_memory_size() as u64);
-        }
+        assert!(planned[7] >= decoded.array.get_buffer_memory_size() as u64);
     }
 
     #[rstest::rstest]

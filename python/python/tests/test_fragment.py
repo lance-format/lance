@@ -2521,3 +2521,87 @@ def test_merge_commits_staged_new_fragments(
         # Pre-existing rows keep their exact row ids through the merge.
         post_row_ids = dict(zip(table["id"].to_pylist(), row_ids))
         assert {i: post_row_ids[i] for i in pre_row_ids} == pre_row_ids
+
+
+def test_fragment_update_columns_streams_pyarrow_dataset(tmp_path: Path):
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    table = pa.table(
+        {
+            "id": list(range(16)),
+            "payload": [bytes([i % 251]) * 1024 for i in range(16)],
+        }
+    )
+    dataset_uri = tmp_path / "ds_stream_update"
+    dataset = lance.write_dataset(table, dataset_uri)
+    dataset.delete("id IN (1, 5, 11)")
+
+    # Write a Parquet dataset and feed it as a pyarrow.dataset.Dataset into
+    # update_columns.
+    update_pq = tmp_path / "update.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 4, 8, 12],
+                "payload": [b"U" * 1024 for _ in range(4)],
+            }
+        ),
+        update_pq,
+    )
+    pa_ds = ds.dataset(update_pq, format="parquet")
+
+    fragment = dataset.get_fragment(0)
+    updated_meta, fields_modified, matched_offsets = fragment.update_columns(
+        pa_ds, left_on="id", with_offsets=True
+    )
+    op = LanceOperation.Update(
+        updated_fragments=[updated_meta],
+        fields_modified=fields_modified,
+        update_mode="rewrite_columns",
+        updated_fragment_offsets={updated_meta.id: matched_offsets},
+    )
+    dataset = lance.LanceDataset.commit(
+        str(dataset_uri), op, read_version=dataset.version
+    )
+    res = dataset.to_table(columns=["id", "payload"]).sort_by("id")
+    by_id = dict(zip(res["id"].to_pylist(), res["payload"].to_pylist()))
+    assert len(by_id) == 13
+    for row_id in [0, 4, 8, 12]:
+        assert by_id[row_id] == b"U" * 1024
+    assert by_id[2] == bytes([2]) * 1024
+
+    # Also feed a pyarrow.dataset.Dataset into update_columns_from_stream with
+    # deletions.
+    live_rows = dataset.get_fragment(0).to_table(columns=["id"], with_row_address=True)
+    stream_pq = tmp_path / "aligned_update.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "_rowaddr": live_rows["_rowaddr"],
+                "payload": [
+                    bytes([(rid + 7) % 251]) * 1024
+                    for rid in live_rows["id"].to_pylist()
+                ],
+            }
+        ),
+        stream_pq,
+    )
+    stream_ds = ds.dataset(stream_pq, format="parquet")
+    updated_meta2, fields_modified2, matched_offsets2 = dataset.get_fragment(
+        0
+    ).update_columns_from_stream(stream_ds, with_offsets=True)
+    op2 = LanceOperation.Update(
+        updated_fragments=[updated_meta2],
+        fields_modified=fields_modified2,
+        update_mode="rewrite_columns",
+        updated_fragment_offsets={updated_meta2.id: matched_offsets2},
+    )
+    dataset = lance.LanceDataset.commit(
+        str(dataset_uri), op2, read_version=dataset.version
+    )
+    res2 = dataset.to_table(columns=["id", "payload"]).sort_by("id")
+    by_id2 = dict(zip(res2["id"].to_pylist(), res2["payload"].to_pylist()))
+    assert len(by_id2) == 13
+    for rid, val in by_id2.items():
+        assert val == bytes([(rid + 7) % 251]) * 1024

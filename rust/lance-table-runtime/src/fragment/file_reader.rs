@@ -178,6 +178,7 @@ impl FileFragment {
             None,
             MetadataMode::LazyAllowed,
             io_stats,
+            None,
         )
         .await
     }
@@ -198,6 +199,7 @@ impl FileFragment {
             None,
             MetadataMode::Overlay,
             io_stats,
+            None,
         )
         .await
     }
@@ -217,10 +219,12 @@ impl FileFragment {
             None,
             MetadataMode::Full,
             None,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_reader_impl<'a>(
         &'a self,
         data_file: &'a DataFile,
@@ -229,6 +233,7 @@ impl FileFragment {
         open_cache: Option<&'a FragmentOpenCache>,
         metadata_mode: MetadataMode,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        v20_codec_pool_budget: Option<u64>,
     ) -> BoxFuture<'a, Result<Option<Box<dyn GenericFileReader>>>> {
         async move {
             match data_file.file_version()? {
@@ -247,6 +252,7 @@ impl FileFragment {
                         open_cache,
                         metadata_mode,
                         io_stats,
+                        v20_codec_pool_budget,
                     )
                     .await
                 }
@@ -351,6 +357,7 @@ impl FileFragment {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_current_file_reader(
         &self,
         data_file: &DataFile,
@@ -359,6 +366,7 @@ impl FileFragment {
         open_cache: Option<&FragmentOpenCache>,
         metadata_mode: MetadataMode,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        v20_codec_pool_budget: Option<u64>,
     ) -> Result<Option<Box<dyn GenericFileReader>>> {
         let open_state = self.file_open_state(data_file, projection, open_cache)?;
         let schema_per_file = open_state.schema_per_file.clone();
@@ -602,6 +610,11 @@ impl FileFragment {
         } else {
             (reader, file_scheduler)
         };
+        let reader = if v20_codec_pool_budget.is_some() {
+            reader.with_v20_codec_pool_budget(v20_codec_pool_budget)
+        } else {
+            reader
+        };
         let mut reader = v2::Reader::new(
             Arc::new(reader),
             schema_per_file,
@@ -628,6 +641,7 @@ impl FileFragment {
         read_config: &FragReadConfig,
         open_cache: Option<&FragmentOpenCache>,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        v20_codec_pool_budget: Option<u64>,
     ) -> Result<Vec<Box<dyn GenericFileReader>>> {
         self.open_readers_impl(
             projection,
@@ -635,6 +649,7 @@ impl FileFragment {
             open_cache,
             MetadataMode::LazyAllowed,
             io_stats,
+            v20_codec_pool_budget,
         )
         .await
     }
@@ -654,8 +669,15 @@ impl FileFragment {
         projection: &Schema,
         read_config: &FragReadConfig,
     ) -> Result<Vec<Box<dyn GenericFileReader>>> {
-        self.open_readers_impl(projection, read_config, None, MetadataMode::Full, None)
-            .await
+        self.open_readers_impl(
+            projection,
+            read_config,
+            None,
+            MetadataMode::Full,
+            None,
+            None,
+        )
+        .await
     }
 
     fn open_readers_impl<'a>(
@@ -665,6 +687,7 @@ impl FileFragment {
         open_cache: Option<&'a FragmentOpenCache>,
         metadata_mode: MetadataMode,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
+        v20_codec_pool_budget: Option<u64>,
     ) -> BoxFuture<'a, Result<Vec<Box<dyn GenericFileReader>>>> {
         async move {
             // A fragment written through several `add_columns` holds one file
@@ -704,6 +727,7 @@ impl FileFragment {
                                     open_cache,
                                     MetadataMode::LazyAllowed,
                                     io_stats,
+                                    v20_codec_pool_budget,
                                 )
                                 .await
                             }

@@ -1785,6 +1785,158 @@ impl FieldAccumulator {
 }
 
 impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
+    fn decompressed_size(
+        &self,
+        data: &[u8],
+        offsets_bytes: &[u8],
+        bits_per_offset: u8,
+    ) -> Option<u64> {
+        let offset_width = match bits_per_offset {
+            32 => std::mem::size_of::<u32>(),
+            64 => std::mem::size_of::<u64>(),
+            _ => return None,
+        };
+        if offsets_bytes.len() < offset_width || !offsets_bytes.len().is_multiple_of(offset_width) {
+            return None;
+        }
+        let num_values = ((offsets_bytes.len() / offset_width) - 1) as u64;
+        if num_values == 0 {
+            return Some(0);
+        }
+
+        let read_offset = |idx: usize| -> Option<usize> {
+            let start = idx * offset_width;
+            let slice = &offsets_bytes[start..start + offset_width];
+            match bits_per_offset {
+                32 => Some(u32::from_le_bytes(slice.try_into().ok()?) as usize),
+                64 => usize::try_from(u64::from_le_bytes(slice.try_into().ok()?)).ok(),
+                _ => None,
+            }
+        };
+
+        let base = read_offset(0)?;
+        let mut total = 0_u64;
+        for field in &self.fields {
+            match &field.kind {
+                VariablePackedStructFieldKind::Fixed { decompressor, .. } => {
+                    // Use the decompressor's decoded-size bound even when stored
+                    // `bits_per_value == 0` (e.g. a Constant child still expands).
+                    let fixed_bytes =
+                        decompressor.decoded_size_bytes(num_values).or_else(|| {
+                            let bits = decompressor.bits_per_value();
+                            (bits > 0)
+                                .then(|| {
+                                    num_values
+                                        .checked_mul(bits)
+                                        .map(|total_bits| total_bits.div_ceil(8))
+                                })
+                                .flatten()
+                        })?;
+                    total = total.checked_add(fixed_bytes)?;
+                }
+                VariablePackedStructFieldKind::Variable {
+                    bits_per_length, ..
+                } => {
+                    let len_bytes = match *bits_per_length {
+                        32 => 4_u64,
+                        64 => 8_u64,
+                        _ => return None,
+                    };
+                    let off_bytes = num_values.checked_add(1)?.checked_mul(len_bytes)?;
+                    total = total.checked_add(off_bytes)?;
+                }
+            }
+        }
+
+        for row_idx in 0..num_values as usize {
+            let row_start = read_offset(row_idx)?.checked_sub(base)?;
+            let row_end = read_offset(row_idx + 1)?.checked_sub(base)?;
+            if row_start > row_end || row_end > data.len() {
+                return None;
+            }
+            if row_start == row_end {
+                continue;
+            }
+            let mut cursor = row_start;
+            for field in &self.fields {
+                match &field.kind {
+                    VariablePackedStructFieldKind::Fixed {
+                        bits_per_value: 0, ..
+                    } => {}
+                    VariablePackedStructFieldKind::Fixed { bits_per_value, .. } => {
+                        if !bits_per_value.is_multiple_of(8) {
+                            return None;
+                        }
+                        let bytes = usize::try_from(*bits_per_value / 8).ok()?;
+                        cursor = cursor.checked_add(bytes)?;
+                        if cursor > row_end {
+                            return None;
+                        }
+                    }
+                    VariablePackedStructFieldKind::Variable {
+                        bits_per_length,
+                        decompressor,
+                    } => match *bits_per_length {
+                        32 => {
+                            let len_end = cursor.checked_add(std::mem::size_of::<u32>())?;
+                            if len_end > row_end {
+                                return None;
+                            }
+                            let len =
+                                u32::from_le_bytes(data[cursor..len_end].try_into().ok()?) as usize;
+                            cursor = len_end;
+                            let val_end = cursor.checked_add(len)?;
+                            if val_end > row_end {
+                                return None;
+                            }
+                            if len > 0 {
+                                let mut single_offsets = [0_u8; 8];
+                                single_offsets[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+                                let val_bytes = decompressor.decompressed_size(
+                                    &data[cursor..val_end],
+                                    &single_offsets,
+                                    32,
+                                )?;
+                                total = total.checked_add(val_bytes)?;
+                            }
+                            cursor = val_end;
+                        }
+                        64 => {
+                            let len_end = cursor.checked_add(std::mem::size_of::<u64>())?;
+                            if len_end > row_end {
+                                return None;
+                            }
+                            let len_u64 =
+                                u64::from_le_bytes(data[cursor..len_end].try_into().ok()?);
+                            let len = usize::try_from(len_u64).ok()?;
+                            cursor = len_end;
+                            let val_end = cursor.checked_add(len)?;
+                            if val_end > row_end {
+                                return None;
+                            }
+                            if len > 0 {
+                                let mut single_offsets = [0_u8; 16];
+                                single_offsets[8..16].copy_from_slice(&len_u64.to_le_bytes());
+                                let val_bytes = decompressor.decompressed_size(
+                                    &data[cursor..val_end],
+                                    &single_offsets,
+                                    64,
+                                )?;
+                                total = total.checked_add(val_bytes)?;
+                            }
+                            cursor = val_end;
+                        }
+                        _ => return None,
+                    },
+                }
+            }
+            if cursor != row_end {
+                return None;
+            }
+        }
+        Some(total)
+    }
+
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         let num_values = data.num_values;
         let offsets_u64 = match data.bits_per_offset {
@@ -4275,6 +4427,36 @@ mod tests {
         );
         let wide_dec = PlanarDecompressionStrategy::with_field(&base, &wide_field)
             .create_variable_per_value_decompressor(&wide_encoding)?;
+        // Verify decompressed_size accounts for the zero-bit constant FixedSizeBinary(257)
+        // child (3 * 257 = 771 bytes) as well as the variable Binary(257) child (3 * 257 + 16).
+        let planned_bytes = wide_dec
+            .decompressed_size(
+                wide_var.data.as_ref(),
+                wide_var.offsets.as_ref(),
+                wide_var.bits_per_offset,
+            )
+            .expect("packed struct with bound constant child must report decompressed_size");
+        assert_eq!(planned_bytes, 3 * 257 + 3 * 257 + 4 * 4);
+        // Unbound zero-bit constant child must return None rather than 0.
+        let unbound_dec = PackedStructVariablePerValueDecompressor::new(vec![
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 0,
+                    decompressor: Arc::new(
+                        crate::encodings::physical::constant::TypedConstantPerValueDecompressor::try_new(
+                            None,
+                            LanceBuffer::from(vec![0xAB; 257]),
+                        )?,
+                    ),
+                },
+            },
+        ]);
+        let empty_offsets = [0_u32, 0, 0, 0];
+        let empty_offsets_bytes: &[u8] = bytemuck::cast_slice(&empty_offsets);
+        assert_eq!(
+            unbound_dec.decompressed_size(&[], empty_offsets_bytes, 32),
+            None
+        );
         let wide_decoded = wide_dec.decompress(wide_var)?;
         let wide_arr = make_array(wide_decoded.into_arrow(DataType::Struct(wide_fields), true)?);
         let wide_sa = wide_arr.as_any().downcast_ref::<StructArray>().unwrap();

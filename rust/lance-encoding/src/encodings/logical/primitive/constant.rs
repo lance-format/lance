@@ -401,7 +401,214 @@ impl ConstantPageDecoder {
     }
 }
 
+impl ConstantPageDecoder {
+    fn count_planned_items(&self, num_rows: u64) -> Result<(u64, u64, u64)> {
+        if num_rows == 0 {
+            return Ok((0, 0, 0));
+        }
+        if self.rep.is_none() && self.def.is_none() {
+            return Ok((num_rows, num_rows, num_rows));
+        }
+
+        let mut rows_desired = num_rows;
+        let mut cursor_row = self.cursor_row;
+        let mut cursor_level = self.cursor_level;
+        let mut level_count = 0_u64;
+        let mut visible_items = 0_u64;
+        let mut non_null_items = 0_u64;
+
+        let advance_to_row =
+            |target_row: u64, cur_row: &mut u64, cur_level: &mut usize| -> Result<()> {
+                if let Some(rep) = &self.rep {
+                    while *cur_row < target_row {
+                        let start = *cur_level;
+                        if start >= rep.len() {
+                            return Err(Error::internal(
+                                "Invalid constant layout: repetition buffer too short",
+                            ));
+                        }
+                        if rep[start] != self.max_rep {
+                            return Err(Error::internal(
+                                "Invalid constant layout: row did not start at max_rep",
+                            ));
+                        }
+                        let mut end = start + 1;
+                        while end < rep.len() && rep[end] != self.max_rep {
+                            end += 1;
+                        }
+                        *cur_level = end;
+                        *cur_row += 1;
+                    }
+                } else {
+                    *cur_row = (*cur_row).max(target_row);
+                    *cur_level = *cur_row as usize;
+                }
+                Ok(())
+            };
+
+        for range in &self.ranges {
+            if rows_desired == 0 {
+                break;
+            }
+            let avail = range.end - range.start;
+            let take = avail.min(rows_desired);
+            let sub_end = range.start + take;
+            advance_to_row(range.start, &mut cursor_row, &mut cursor_level)?;
+            let level_start = cursor_level;
+            advance_to_row(sub_end, &mut cursor_row, &mut cursor_level)?;
+            let level_end = cursor_level;
+            let slice_levels = (level_end - level_start) as u64;
+            level_count = level_count.checked_add(slice_levels).ok_or_else(|| {
+                Error::not_supported("decoded_bytes: constant level count overflowed u64")
+            })?;
+            if let Some(def) = &self.def {
+                if level_end > def.len() {
+                    return Err(Error::internal(
+                        "Invalid constant layout: definition buffer too short",
+                    ));
+                }
+                for &level in &def[level_start..level_end] {
+                    if level <= self.max_visible_def {
+                        visible_items += 1;
+                        if level == 0 {
+                            non_null_items += 1;
+                        }
+                    }
+                }
+            } else {
+                visible_items += slice_levels;
+                non_null_items += slice_levels;
+            }
+            rows_desired -= take;
+        }
+        if rows_desired > 0 {
+            return Err(Error::invalid_input(format!(
+                "decoded_bytes requested {num_rows} rows from constant page, {rows_desired} short"
+            )));
+        }
+        Ok((level_count, visible_items, non_null_items))
+    }
+
+    fn estimate_items_bytes(&self, visible_items: u64, non_null_items: u64) -> Result<u64> {
+        let overflow = || Error::not_supported("decoded_bytes: constant page size overflowed u64");
+        let is_valid_scalar = self.scalar.len() == 1 && self.scalar.null_count() == 0;
+        let mut bytes = match self.scalar.data_type() {
+            DataType::Utf8 => {
+                let val_len = if is_valid_scalar {
+                    self.scalar
+                        .as_string_opt::<i32>()
+                        .map(|a| a.value(0).len() as u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let data = non_null_items.checked_mul(val_len).ok_or_else(overflow)?;
+                let offsets = visible_items
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(overflow)?;
+                data.checked_add(offsets).ok_or_else(overflow)?
+            }
+            DataType::LargeUtf8 => {
+                let val_len = if is_valid_scalar {
+                    self.scalar
+                        .as_string_opt::<i64>()
+                        .map(|a| a.value(0).len() as u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let data = non_null_items.checked_mul(val_len).ok_or_else(overflow)?;
+                let offsets = visible_items
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(overflow)?;
+                data.checked_add(offsets).ok_or_else(overflow)?
+            }
+            DataType::Binary => {
+                let val_len = if is_valid_scalar {
+                    self.scalar
+                        .as_binary_opt::<i32>()
+                        .map(|a| a.value(0).len() as u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let data = non_null_items.checked_mul(val_len).ok_or_else(overflow)?;
+                let offsets = visible_items
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(overflow)?;
+                data.checked_add(offsets).ok_or_else(overflow)?
+            }
+            DataType::LargeBinary => {
+                let val_len = if is_valid_scalar {
+                    self.scalar
+                        .as_binary_opt::<i64>()
+                        .map(|a| a.value(0).len() as u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let data = non_null_items.checked_mul(val_len).ok_or_else(overflow)?;
+                let offsets = visible_items
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(overflow)?;
+                data.checked_add(offsets).ok_or_else(overflow)?
+            }
+            DataType::Boolean => visible_items.div_ceil(8),
+            DataType::Null => 0,
+            DataType::FixedSizeBinary(width) => {
+                let w = u64::try_from(*width).map_err(|_| overflow())?;
+                visible_items.checked_mul(w).ok_or_else(overflow)?
+            }
+            dt => {
+                if let Some(w) = lance_arrow::DataTypeExt::byte_width_opt(dt) {
+                    visible_items.checked_mul(w as u64).ok_or_else(overflow)?
+                } else {
+                    return Err(Error::not_supported(format!(
+                        "decoded_bytes is not implemented for constant scalar type {dt:?}"
+                    )));
+                }
+            }
+        };
+        if self.def.is_some() || !is_valid_scalar {
+            bytes = bytes
+                .checked_add(visible_items.div_ceil(8))
+                .ok_or_else(overflow)?;
+        }
+        Ok(bytes)
+    }
+}
+
 impl crate::encodings::logical::primitive::StructuralPageDecoder for ConstantPageDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let (_level_count, visible_items, non_null_items) = self.count_planned_items(num_rows)?;
+        self.estimate_items_bytes(visible_items, non_null_items)
+    }
+
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        _bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        if num_rows == 0 {
+            return Ok(crate::decoder::RepeatedSizeEstimate::default());
+        }
+        let (level_count, visible_items, non_null_items) = self.count_planned_items(num_rows)?;
+        let bytes = self.estimate_items_bytes(visible_items, non_null_items)?;
+        Ok(crate::decoder::RepeatedSizeEstimate {
+            bytes,
+            // RepeatedSizeEstimate::max_items must include empty/null list markers so
+            // enclosing List/Struct layers bound their offset and validity buffers.
+            max_items: level_count.max(visible_items).max(num_rows),
+        })
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let drained_ranges = self.drain_ranges(num_rows);
 
@@ -649,5 +856,54 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("Boolean"));
         assert!(error.to_string().contains("UInt8"));
+    }
+
+    #[test]
+    fn constant_repeated_bytes_counts_empty_nested_list_levels() {
+        use crate::encodings::logical::primitive::StructuralPageDecoder as _;
+        use arrow_array::Int32Array;
+
+        // 32 rows of List<List<Int32>> where each outer row has 256 empty inner lists
+        // plus one singleton `[7]` => 257 levels per row (8,224 levels total), only 32
+        // visible leaf items. `max_items` MUST count all 8,224 levels so enclosing
+        // list decoders budget the ~32.9 KiB of inner offsets.
+        let rows = 32_u64;
+        let empties_per_row = 256_usize;
+        let max_rep = 2_u16;
+        let max_visible_def = 0_u16;
+        let mut rep = Vec::with_capacity(rows as usize * (empties_per_row + 1));
+        let mut def = Vec::with_capacity(rows as usize * (empties_per_row + 1));
+        for _ in 0..rows {
+            // First empty inner list starts the outer row (`rep = max_rep`).
+            rep.push(max_rep);
+            def.push(1); // empty inner list marker (> max_visible_def)
+            for _ in 1..empties_per_row {
+                rep.push(1); // next inner list within same outer row
+                def.push(1);
+            }
+            // Final singleton `[7]` within the same outer row.
+            rep.push(1);
+            def.push(0); // visible leaf item
+        }
+        let decoder = ConstantPageDecoder {
+            ranges: VecDeque::from([0..rows]),
+            scalar: Arc::new(Int32Array::from(vec![7_i32])),
+            rep: Some(ScalarBuffer::from(rep)),
+            def: Some(ScalarBuffer::from(def)),
+            def_meaning: Arc::from([
+                DefinitionInterpretation::EmptyableList,
+                DefinitionInterpretation::EmptyableList,
+                DefinitionInterpretation::AllValidItem,
+            ]),
+            max_rep,
+            max_visible_def,
+            cursor_row: 0,
+            cursor_level: 0,
+            num_rows: rows,
+        };
+        let estimate = decoder.decoded_repeated_bytes(rows, Some(32)).unwrap();
+        assert_eq!(estimate.max_items, rows * (empties_per_row as u64 + 1));
+        // 32 visible Int32 items * 4 bytes + validity bitmap (ceil(32/8) = 4 bytes)
+        assert_eq!(estimate.bytes, rows * 4 + rows.div_ceil(8));
     }
 }
