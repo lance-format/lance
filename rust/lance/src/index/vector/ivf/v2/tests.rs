@@ -5383,7 +5383,7 @@ async fn test_merge_existing_hnsw_segments_rejects_mismatched_build_params() {
 }
 
 #[tokio::test]
-async fn test_merge_index_metadata_reports_progress() {
+async fn test_merge_segments_reports_progress() {
     const INDEX_NAME: &str = "vector_idx";
 
     let test_dir = TempStrDir::default();

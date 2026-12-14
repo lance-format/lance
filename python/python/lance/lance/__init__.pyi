@@ -51,7 +51,6 @@ from ..fragment import (
     FragmentMetadata,
 )
 from ..progress import FragmentWriteProgress as FragmentWriteProgress
-from ..progress import IndexProgress as IndexProgress
 from ..types import ReaderLike as ReaderLike
 from ..udf import BatchUDF as BatchUDF
 from .bitmap import Bitmap as Bitmap
@@ -793,13 +792,6 @@ class _Dataset:
         *,
         with_position: bool = False,
         index_segments: Optional[List[str]] = None,
-    ): ...
-    def merge_index_metadata(
-        self,
-        index_uuid: str,
-        index_type: str,
-        batch_readhead: Optional[int] = None,
-        progress_callback: Optional[Callable[[IndexProgress], None]] = None,
     ): ...
     def merge_existing_index_segments(self, segments: List[Index]) -> Index: ...
     def commit_existing_index_segments(

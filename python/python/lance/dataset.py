@@ -86,7 +86,7 @@ from .dependencies import (
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .fragment import FragmentSlice, LanceFragment
-from .indices import IndexConfig, IndexSegment, SupportedDistributedIndices
+from .indices import IndexConfig, IndexSegment
 from .lance import (
     CleanupExplanation,
     CleanupStats,
@@ -5294,22 +5294,23 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
     ):
         """
-        This operation is no longer supported. Build independent segments with
-        :meth:`create_index_uncommitted`, optionally merge caller-defined
-        groups with :meth:`merge_existing_index_segments`, and publish them with
-        :meth:`commit_existing_index_segments`.
+        Deprecated. Build segments with :meth:`create_index_uncommitted`,
+        optionally merge them with :meth:`merge_existing_index_segments`,
+        then publish them with :meth:`commit_existing_index_segments`.
         """
-        # Normalize type
-        t = index_type.upper()
-
-        valid = {member.name for member in SupportedDistributedIndices}
-        if t not in valid:
-            raise NotImplementedError(
-                f"Only {', '.join(sorted(valid))} are supported, received {index_type}"
-            )
-
-        self._ds.merge_index_metadata(index_uuid, t, batch_readhead, progress_callback)
-        return None
+        migration = (
+            "Use create_index_uncommitted(), optionally "
+            "merge_existing_index_segments(), then commit_existing_index_segments()."
+        )
+        warnings.warn(
+            f"LanceDataset.merge_index_metadata() is deprecated. {migration}",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        raise ValueError(
+            f"{index_type} distributed indexing no longer supports "
+            f"merge_index_metadata. {migration}"
+        )
 
     def merge_existing_index_segments(self, segments: List[Index]) -> Index:
         """
