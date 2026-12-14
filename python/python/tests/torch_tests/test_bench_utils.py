@@ -27,6 +27,28 @@ def test_sort_tensor():
     )
 
 
+def test_sort_tensor_tied_neighbors():
+    distances = torch.tensor([[4.0, 1.0, 3.0, 0.0, 1.0, 2.0]])
+    ids = torch.tensor([[10, 11, 12, 13, 14, 15]])
+
+    values, neighbors = sort_tensors(distances, ids, 2)
+
+    assert values.tolist() == [[0.0, 1.0]]
+    assert neighbors[0, 0].item() == 13
+    assert neighbors[0, 1].item() in (11, 14)
+
+
+@pytest.mark.parametrize("k", [True, None])
+def test_sort_tensor_slice_stop(k):
+    distances = torch.tensor([[3.0, 1.0, 2.0, 0.0]])
+    ids = torch.tensor([[10, 11, 12, 13]])
+
+    values, neighbors = sort_tensors(distances, ids, k)
+
+    assert values.tolist() == [[0.0, 1.0, 2.0, 3.0][:k]]
+    assert neighbors.tolist() == [[13, 11, 12, 10][:k]]
+
+
 def test_ground_truth(tmp_path: Path):
     N = 1000
     NUM_QUERIES = 50
