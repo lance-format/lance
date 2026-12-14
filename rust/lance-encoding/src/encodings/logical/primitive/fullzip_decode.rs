@@ -2926,11 +2926,15 @@ impl DecodePageTask for FixedFullZipDecodeTask {
         let mut data_builder = DataBlockBuilder::with_capacity_estimate(estimated_size_bytes);
 
         if self.details.bytes_per_word() == 0 {
-            // Fast path, no need to unzip because there is no rep/def
-            //
-            // We decompress each buffer and add it to our output buffer
-            for task_item in self.data.into_iter() {
-                let PerValueDataBlock::Fixed(fixed_data) = task_item.data else {
+            let repdef = RepDefUnraveler::new(
+                None,
+                None,
+                self.details.def_meaning.clone(),
+                self.num_rows as u64,
+            );
+            let single = self.data.len() == 1;
+            for task_item in self.data {
+                let PerValueDataBlock::Fixed(mut fixed_data) = task_item.data else {
                     unreachable!()
                 };
                 let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor
@@ -2938,20 +2942,34 @@ impl DecodePageTask for FixedFullZipDecodeTask {
                     unreachable!()
                 };
                 debug_assert_eq!(fixed_data.num_values, task_item.rows_in_buf);
-                let decompressed = decompressor.decompress(fixed_data, task_item.rows_in_buf)?;
-                data_builder.append(&decompressed, 0..task_item.rows_in_buf)?;
+                let mut reuse = false;
+                if single && fixed_data.data.len() as u64 == estimated_size_bytes {
+                    // Keep slices intact for the codec. Only probe ownership of
+                    // a complete allocation, since custom owners can hide capacity.
+                    let input = fixed_data.data.into_buffer();
+                    fixed_data.data = if input.ptr_offset() == 0 && input.len() == input.capacity()
+                    {
+                        match input.into_mutable() {
+                            Ok(buffer) => {
+                                reuse = true;
+                                arrow_buffer::Buffer::from(buffer).into()
+                            }
+                            Err(input) => input.into(),
+                        }
+                    } else {
+                        input.into()
+                    };
+                }
+                let data = decompressor.decompress(fixed_data, task_item.rows_in_buf)?;
+                if reuse && data.num_values() == self.num_rows as u64 {
+                    return Ok(DecodedPage { data, repdef });
+                }
+                data_builder.append(&data, 0..task_item.rows_in_buf)?;
             }
-
-            let unraveler = RepDefUnraveler::new(
-                None,
-                None,
-                self.details.def_meaning.clone(),
-                self.num_rows as u64,
-            );
 
             Ok(DecodedPage {
                 data: data_builder.finish(),
-                repdef: unraveler,
+                repdef,
             })
         } else {
             // Slow path, unzipping needed
@@ -3044,7 +3062,8 @@ pub(super) mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        Array, FixedSizeListArray, Float32Array, StringArray, UInt8Array, make_array,
+        Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, StringArray, UInt8Array,
+        make_array,
     };
     use arrow_schema::{DataType, Field as ArrowField};
 
@@ -3321,8 +3340,11 @@ pub(super) mod tests {
         ));
     }
 
-    #[test]
-    fn test_fixed_fullzip_decode_preallocates_exact_output_size() {
+    #[rstest]
+    #[case::multiple(None)]
+    #[case::prefix(Some(0))]
+    #[case::suffix(Some(4096))]
+    fn test_fixed_fullzip_decode_preallocates_exact_output_size(#[case] start: Option<usize>) {
         #[derive(Debug)]
         struct IdentityFixedDecompressor;
 
@@ -3333,6 +3355,8 @@ pub(super) mod tests {
                 num_rows: u64,
             ) -> crate::Result<DataBlock> {
                 assert_eq!(data.num_values, num_rows);
+                assert_eq!(data.data.len(), num_rows as usize * 4);
+                assert!(data.data.iter().all(|&byte| byte == 7));
                 Ok(DataBlock::FixedWidth(data))
             }
 
@@ -3345,9 +3369,9 @@ pub(super) mod tests {
             }
         }
 
-        let make_item = |num_rows: u64| FullZipDecodeTaskItem {
+        let make_item = |num_rows: u64, data: LanceBuffer| FullZipDecodeTaskItem {
             data: PerValueDataBlock::Fixed(FixedWidthDataBlock {
-                data: LanceBuffer::from(vec![7_u8; num_rows as usize * 4]),
+                data,
                 bits_per_value: 32,
                 num_values: num_rows,
                 block_info: BlockInfo::new(),
@@ -3356,14 +3380,21 @@ pub(super) mod tests {
         };
 
         let num_rows = 512;
-        let decoded = decode_fixed_fullzip_no_levels(
-            Arc::new(IdentityFixedDecompressor),
-            vec![make_item(128), make_item(384)],
-            num_rows,
-            4,
-        );
-        let values = decoded.as_fixed_width_ref().unwrap();
         let expected_size = num_rows * 4;
+        let items = if let Some(start) = start {
+            let mut bytes = vec![0xff; expected_size + 4096];
+            bytes[start..start + expected_size].fill(7);
+            let slice = LanceBuffer::from(bytes).slice_with_length(start, expected_size);
+            vec![make_item(num_rows as u64, slice)]
+        } else {
+            vec![
+                make_item(128, LanceBuffer::from(vec![7; 128 * 4])),
+                make_item(384, LanceBuffer::from(vec![7; 384 * 4])),
+            ]
+        };
+        let decoded =
+            decode_fixed_fullzip_no_levels(Arc::new(IdentityFixedDecompressor), items, num_rows, 4);
+        let values = decoded.as_fixed_width_ref().unwrap();
         assert_eq!(values.data.len(), expected_size);
         assert_eq!(values.data.clone().into_buffer().capacity(), expected_size);
     }
@@ -3415,14 +3446,20 @@ pub(super) mod tests {
         assert_eq!(values.data.len(), num_rows * 4);
     }
 
-    #[test]
-    fn test_fixed_fullzip_real_fsl_preallocates_exact_output_size() {
+    #[rstest]
+    fn test_fixed_fullzip_real_fsl_reuses_only_compact_input(
+        #[values("owned", "shared", "custom", "prefix", "suffix")] ownership: &str,
+        #[values(false, true)] packed: bool,
+    ) {
         let num_rows = 64;
         let dimension = 32;
-        let items = Arc::new(Float32Array::from_iter_values(
-            (0..num_rows * dimension).map(|value| value as f32),
-        ));
-        let item_field = Arc::new(ArrowField::new("item", DataType::Float32, false));
+        let indices = 0..num_rows * dimension;
+        let items: ArrayRef = if packed {
+            Arc::new(BooleanArray::from_iter(indices.map(|i| Some(i % 3 == 0))))
+        } else {
+            Arc::new(Float32Array::from_iter_values(indices.map(|i| i as f32)))
+        };
+        let item_field = Arc::new(ArrowField::new("item", items.data_type().clone(), false));
         let sample = FixedSizeListArray::new(item_field, dimension as i32, items, None);
 
         let (data, compression) = PerValueCompressor::compress(
@@ -3434,7 +3471,37 @@ pub(super) mod tests {
             panic!("expected fixed-size-list compression");
         };
         let decompressor = ValueDecompressor::from_fsl(fsl.as_ref()).unwrap();
-        let expected_size = num_rows * dimension * size_of::<f32>();
+        let row_bytes = if packed {
+            dimension / 8
+        } else {
+            dimension * size_of::<f32>()
+        };
+        let expected_size = num_rows * row_bytes;
+        let PerValueDataBlock::Fixed(mut plane) = data else {
+            panic!("expected fixed-width value plane");
+        };
+        let mut owner = None;
+        plane.data = match ownership {
+            "owned" => plane.data.deep_copy(),
+            "shared" => plane.data,
+            "custom" => {
+                let mut bytes = plane.data.to_vec();
+                bytes.resize(expected_size + 4096, 0);
+                let backing: Arc<[u8]> = bytes.into();
+                owner = Some(Arc::downgrade(&backing));
+                LanceBuffer::reinterpret_slice(backing).slice_with_length(0, expected_size)
+            }
+            "prefix" | "suffix" => {
+                let start = if ownership == "prefix" { 0 } else { 4096 };
+                let mut bytes = vec![0; expected_size + 4096];
+                bytes[start..start + expected_size].copy_from_slice(&plane.data);
+                LanceBuffer::from(bytes).slice_with_length(start, expected_size)
+            }
+            _ => unreachable!(),
+        };
+        let alias = (ownership == "shared").then(|| plane.data.clone());
+        let input = plane.data.as_ptr();
+        let data = PerValueDataBlock::Fixed(plane);
         assert_eq!(
             FixedPerValueDecompressor::decoded_size_bytes(&decompressor, num_rows as u64),
             Some(expected_size as u64)
@@ -3447,10 +3514,13 @@ pub(super) mod tests {
                 rows_in_buf: num_rows as u64,
             }],
             num_rows,
-            dimension * size_of::<f32>(),
+            row_bytes,
         );
         let fsl = decoded.as_fixed_size_list_ref().unwrap();
         let values = fsl.child.as_fixed_width_ref().unwrap();
+        assert_eq!(values.data.as_ptr() == input, ownership == "owned");
+        assert!(owner.is_none_or(|weak| weak.upgrade().is_none()));
+        drop(alias);
         assert_eq!(values.data.len(), expected_size);
         assert_eq!(values.data.clone().into_buffer().capacity(), expected_size);
 

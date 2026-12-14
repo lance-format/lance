@@ -8,9 +8,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::{iter, vec};
 
-#[cfg(feature = "bitpacking")]
-use arrow_buffer::ArrowNativeType;
-use arrow_buffer::ScalarBuffer;
+use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 #[cfg(feature = "bitpacking")]
 use bytemuck::Pod;
 use bytes::Bytes;
@@ -32,10 +30,12 @@ use crate::compression::{BlockDecompressor, DecompressionStrategy, MiniBlockDeco
 use crate::data::{BlockInfo, FixedWidthDataBlock};
 use crate::data::{DataBlock, DataBlockBuilder, DictionaryDataBlock, VariableWidthBlock};
 use crate::decoder::{DecodePageTask, DecodedPage, StructuralPageDecoder};
+use crate::encodings::physical::binary::checked_legacy_offsets;
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::bitpacking::InlineBitpacking;
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::integer_bitpacking::IntegerMiniBlockDecompressor;
+use crate::encodings::physical::try_vec_with_capacity;
 use crate::format::metadata::compressive_encoding::Compression;
 use crate::format::{EncodingUtils, metadata};
 use crate::repdef::{DefinitionInterpretation, LevelBuffer, RepDefUnraveler, max_visible_level};
@@ -90,7 +90,65 @@ struct DecodeMiniBlockTask {
 }
 
 impl DecodeMiniBlockTask {
-    fn compact_single_binary_value(
+    // Rebase each validated table directly into the final offsets. Keep payload
+    // views until their exact combined size is known, then copy each just once.
+    fn join_binary_chunks<T: ArrowNativeType + Ord + Into<u64>>(
+        &self,
+        max_offset: u64,
+    ) -> Result<DataBlock> {
+        let count = self
+            .instructions
+            .iter()
+            .try_fold(1u64, |count, (_, chunk)| {
+                count
+                    .checked_add(chunk.items_in_chunk)
+                    .filter(|_| chunk.items_in_chunk < (chunk.data.len() / size_of::<T>()) as u64)
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named("binary mini-block", "invalid offset count")
+                    })
+            })?;
+        let mut offsets = try_vec_with_capacity::<T>(count, "binary offsets")?;
+        offsets.push(T::default());
+        let mut payloads = Vec::with_capacity(self.instructions.len());
+        let mut base = 0usize;
+        for (_, chunk) in &self.instructions {
+            let (_, _, buffers) = self.decode_chunk_sections(&chunk.data)?;
+            let [buffer] = buffers.as_slice() else {
+                return Err(Error::corrupt_file_named(
+                    "binary mini-block",
+                    "expected one value buffer",
+                ));
+            };
+            let table = checked_legacy_offsets::<T>(buffer, chunk.items_in_chunk)?;
+            let start = table[0].as_usize();
+            let len = table[table.len() - 1].as_usize() - start;
+            let end = base
+                .checked_add(len)
+                .filter(|&n| n <= isize::MAX as usize && n as u64 <= max_offset)
+                .ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "joined binary payload exceeds offset limit {max_offset}"
+                    ))
+                })?;
+            // Every intermediate offset is bounded by the checked last offset.
+            offsets.extend(
+                table[1..]
+                    .iter()
+                    .map(|&offset| T::usize_as((offset.as_usize() - start) + base)),
+            );
+            payloads.push(buffer.slice_with_length(start, len));
+            base = end;
+        }
+        Ok(DataBlock::VariableWidth(VariableWidthBlock {
+            data: LanceBuffer::concat(&payloads),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            num_values: count - 1,
+            bits_per_offset: (size_of::<T>() * 8) as u8,
+            block_info: Default::default(),
+        }))
+    }
+
+    fn compact_binary_values(
         mut values: VariableWidthBlock,
         input: LanceBuffer,
     ) -> VariableWidthBlock {
@@ -108,9 +166,22 @@ impl DecodeMiniBlockTask {
         // Release codec views before asking Arrow to prove unique, standard,
         // unsliced ownership. Capacity alone cannot prove ownership: custom
         // owners may hide a larger allocation behind a short visible slice.
-        values.offsets = values.offsets.deep_copy();
+        if values.num_values == 1 {
+            values.offsets = values.offsets.deep_copy();
+        }
         values.data = LanceBuffer::empty();
         let payload = match input.into_buffer().into_vec::<u8>() {
+            // Complete interleaved chunks have independent rebased offsets.
+            // Bound retained overhead to the stored offsets and chunk framing.
+            Ok(input)
+                if values.num_values > 1
+                    && input.capacity() == input.len()
+                    && input.len() - payload_len <= values.offsets.len().saturating_add(64) =>
+            {
+                values.data =
+                    LanceBuffer::from(input).slice_with_length(payload_range.start, payload_len);
+                return values;
+            }
             Ok(mut input) if input.capacity() <= payload_len.saturating_add(64) => {
                 input.copy_within(payload_range, 0);
                 input.truncate(payload_len);
@@ -1394,6 +1465,17 @@ impl DecodePageTask for DecodeMiniBlockTask {
             Ok((item_range, level_range))
         };
 
+        let binary_bits = if self.has_large_chunk
+            && self.num_buffers == 1
+            && self.rep_decompressor.is_none()
+            && self.def_decompressor.is_none()
+            && self.dictionary_data.is_none()
+            && self.structural_projection.is_none()
+        {
+            self.value_decompressor.interleaved_binary_offset_bits()
+        } else {
+            None
+        };
         let mut data = if self.instructions.len() == 1 && self.structural_projection.is_none() {
             let (instructions, chunk) = self.instructions.pop().unwrap();
             let (rep, def, value_buffers) = self.decode_chunk_sections(&chunk.data)?;
@@ -1409,7 +1491,8 @@ impl DecodePageTask for DecodeMiniBlockTask {
             )?;
             if self.value_decompressor.allocates_output() {
                 decoded
-            } else if num_values == 1
+            } else if (num_values == 1
+                || (binary_bits.is_some() && num_values == chunk.items_in_chunk))
                 && rep.is_none()
                 && def.is_none()
                 && self.dictionary_data.is_none()
@@ -1418,7 +1501,7 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 // A selected value may dominate a multi-value chunk. Reuse is
                 // safe only when the helper proves unique ownership and its
                 // retained-byte bound, regardless of the other values.
-                DataBlock::VariableWidth(Self::compact_single_binary_value(values, chunk.data))
+                DataBlock::VariableWidth(Self::compact_binary_values(values, chunk.data))
             } else {
                 // A codec view must not pin its input chunk. Size its compact
                 // copy after decoding the selection: estimating from the whole
@@ -1427,6 +1510,23 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 let mut builder = DataBlockBuilder::with_capacity_estimate(decoded.data_size());
                 builder.append(&decoded, 0..num_values)?;
                 builder.finish()
+            }
+        } else if let Some(bits) = binary_bits
+            && self.instructions.len() > 1
+            && self.instructions.iter().all(|(inst, chunk)| {
+                inst.rows_to_skip == 0
+                    && inst.chunk_instructions.rows_to_skip == 0
+                    && inst.rows_to_take == chunk.items_in_chunk
+            })
+        {
+            match bits {
+                32 => self.join_binary_chunks::<u32>(i32::MAX as u64)?,
+                64 => self.join_binary_chunks::<u64>(i64::MAX as u64)?,
+                _ => {
+                    return Err(Error::invalid_input(format!(
+                        "invalid binary offset width {bits}"
+                    )));
+                }
             }
         } else if let Some(projection) = &self.structural_projection {
             let mut total_items = 0_u64;
@@ -4033,6 +4133,129 @@ mod tests {
         }
     }
 
+    fn binary_decoder(
+        bits: u8,
+        large_header: bool,
+        chunks: Vec<(LanceBuffer, u64)>,
+    ) -> MiniBlockDecoder {
+        let num_rows = chunks.iter().map(|(_, rows)| *rows).sum();
+        let mut loaded_chunks = VecDeque::with_capacity(chunks.len());
+        let mut instructions = VecDeque::with_capacity(chunks.len());
+        for (chunk_idx, (data, rows)) in chunks.into_iter().enumerate() {
+            loaded_chunks.push_back(LoadedChunk {
+                data,
+                items_in_chunk: rows,
+                chunk_idx,
+            });
+            instructions.push_back(ChunkInstructions {
+                chunk_idx,
+                preamble: PreambleAction::Absent,
+                rows_to_skip: 0,
+                rows_to_take: rows,
+                take_trailer: false,
+            });
+        }
+        MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: None,
+            value_decompressor: Arc::new(BinaryMiniBlockDecompressor::new(bits).unwrap()),
+            def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+            loaded_chunks,
+            instructions,
+            offset_in_current_chunk: 0,
+            num_rows,
+            num_buffers: 1,
+            dictionary: None,
+            dictionary_max_value_size: Default::default(),
+            has_large_chunk: large_header,
+        }
+    }
+
+    #[rstest]
+    fn test_miniblock_binary_scan(
+        #[values(32, 64)] bits: u8,
+        #[values("owned", "custom", "prefix", "suffix", "joined")] mode: &str,
+    ) {
+        let first = binary_value_buffer(&[b"ab", b"", b"c"], bits);
+        let mut chunk = miniblock_chunk(&first, true);
+        let mut owner = None;
+        if mode == "custom" {
+            let mut bytes = chunk.to_vec();
+            bytes.resize(bytes.len() + 4096, 0);
+            let backing: Arc<[u8]> = bytes.into();
+            owner = Some(Arc::downgrade(&backing));
+            chunk = LanceBuffer::reinterpret_slice(backing).slice_with_length(0, chunk.len());
+        } else if matches!(mode, "prefix" | "suffix") {
+            let start = if mode == "prefix" { 0 } else { 4096 };
+            let mut bytes = vec![0xff; chunk.len() + 4096];
+            bytes[start..start + chunk.len()].copy_from_slice(&chunk);
+            chunk = LanceBuffer::from(bytes).slice_with_length(start, chunk.len());
+        }
+        let payload = chunk
+            .as_ptr()
+            .wrapping_add(MINIBLOCK_ALIGNMENT + 4 * usize::from(bits / 8));
+        let mut chunks = vec![(chunk, 3)];
+        let mut expected = vec![0u64, 2, 2, 3];
+        if mode == "joined" {
+            chunks.push((
+                miniblock_chunk(&binary_value_buffer(&[b"de", b"fgh"], bits), true),
+                2,
+            ));
+            expected.extend([5, 8]);
+        }
+        let mut decoder = binary_decoder(bits, true, chunks);
+        let rows = decoder.num_rows;
+        let planned = decoder.decoded_bytes(rows).unwrap();
+        let decoded = decoder.drain(rows).unwrap().decode().unwrap();
+        let values = decoded.data.as_variable_width_ref().unwrap();
+        assert_eq!(values.data.as_ptr() == payload, mode == "owned");
+        assert!(owner.is_none_or(|weak| weak.upgrade().is_none()));
+        assert_eq!(values.num_values, rows);
+        assert_eq!(values.bits_per_offset, bits);
+        assert_eq!(
+            values.data.as_ref(),
+            &b"abcdefgh"[..*expected.last().unwrap() as usize]
+        );
+        let offsets = if bits == 32 {
+            values
+                .offsets
+                .borrow_to_typed_view::<u32>()
+                .iter()
+                .copied()
+                .map(u64::from)
+                .collect::<Vec<_>>()
+        } else {
+            values.offsets.borrow_to_typed_view::<u64>().to_vec()
+        };
+        assert_eq!(offsets, expected);
+        let capacity = values.data.clone().into_buffer().capacity();
+        assert!(capacity as u64 <= planned);
+        assert!(decoded.data.data_size() <= planned);
+        let retained = capacity + values.offsets.clone().into_buffer().capacity();
+        assert!(retained as u64 <= 2 * planned);
+        if mode != "owned" {
+            assert_eq!(capacity, values.data.len());
+        }
+    }
+
+    #[test]
+    fn test_miniblock_binary_scan_checks_interior_offsets() {
+        let good = binary_value_buffer(&[b"ab", b"cd"], 32);
+        let mut bad = good.clone();
+        bad[4..8].copy_from_slice(&17u32.to_le_bytes());
+        let mut decoder = binary_decoder(
+            32,
+            true,
+            vec![
+                (miniblock_chunk(&good, true), 2),
+                (miniblock_chunk(&bad, true), 2),
+            ],
+        );
+        let error = decoder.drain(4).unwrap().decode().unwrap_err();
+        assert!(error.to_string().contains("offset at position 2 decreases"));
+    }
+
     #[rstest::rstest]
     fn test_miniblock_planned_binary_bytes_bound_partial_drain(
         #[values(32, 64)] bits_per_offset: u8,
@@ -4049,33 +4272,11 @@ mod tests {
         let chunk_data =
             miniblock_chunk(&binary_value_buffer(&slices, bits_per_offset), large_header);
         let chunk_size = chunk_data.len() as u64;
-        let mut decoder = MiniBlockDecoder {
-            structural_projection: None,
-            rep_decompressor: None,
-            def_decompressor: None,
-            value_decompressor: Arc::new(
-                BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap(),
-            ),
-            def_meaning: Arc::from([]),
-            loaded_chunks: VecDeque::from([LoadedChunk {
-                data: chunk_data,
-                items_in_chunk: values.len() as u64,
-                chunk_idx: 0,
-            }]),
-            instructions: VecDeque::from([ChunkInstructions {
-                chunk_idx: 0,
-                preamble: PreambleAction::Absent,
-                rows_to_skip: 0,
-                rows_to_take: values.len() as u64,
-                take_trailer: false,
-            }]),
-            offset_in_current_chunk: 0,
-            num_rows: values.len() as u64,
-            num_buffers: 1,
-            dictionary: None,
-            dictionary_max_value_size: Default::default(),
-            has_large_chunk: large_header,
-        };
+        let mut decoder = binary_decoder(
+            bits_per_offset,
+            large_header,
+            vec![(chunk_data, values.len() as u64)],
+        );
 
         let first = decoder.drain(2).unwrap().decode().unwrap();
         let planned = decoder.decoded_bytes(3).unwrap();
