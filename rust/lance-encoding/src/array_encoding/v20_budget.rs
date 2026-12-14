@@ -654,12 +654,98 @@ impl V20CodecMemoryPool {
             notified.await;
         }
     }
+
+    fn try_reserve_live_payload(self: &Arc<Self>, bytes: u64) -> Option<LivePayloadGuard> {
+        if bytes == 0 {
+            return Some(LivePayloadGuard {
+                live_payload_bytes: None,
+                codec_notify: None,
+                bytes: 0,
+            });
+        }
+        let mut cur = self.live_payload_bytes.load(Ordering::Acquire);
+        loop {
+            let used = self.used_codec_bytes.load(Ordering::Acquire);
+            let total = used.saturating_add(cur).saturating_add(bytes);
+            if total > self.pool_budget {
+                return None;
+            }
+            match self.live_payload_bytes.compare_exchange_weak(
+                cur,
+                cur + bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.record_peak_total(total);
+                    return Some(LivePayloadGuard {
+                        live_payload_bytes: Some(self.live_payload_bytes.clone()),
+                        codec_notify: Some(self.notify.clone()),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Reserves `bytes` directly in `live_payload_bytes` against the shared pool BEFORE
+    /// scheduling an eagerly-retained page payload (such as a V2.0 dictionary page).
+    ///
+    /// Unlike [`Self::reserve`], this guard does not occupy `used_codec_bytes`, so any
+    /// nested compressed-buffer decompression inside `schedule_ranges` remains strictly
+    /// acyclic (deadlock-free) while still accounting for the retained payload.
+    pub(crate) async fn reserve_live_payload(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<LivePayloadGuard> {
+        if bytes == 0 {
+            return Ok(LivePayloadGuard {
+                live_payload_bytes: None,
+                codec_notify: None,
+                bytes: 0,
+            });
+        }
+        if bytes > self.pool_budget {
+            return Err(Error::not_supported(format!(
+                "V2.0 page requires {bytes} retained bytes which exceeds shared memory budget {} bytes",
+                self.pool_budget
+            )));
+        }
+        loop {
+            let notified = self.notify.notified();
+            if let Some(guard) = self.try_reserve_live_payload(bytes) {
+                return Ok(guard);
+            }
+            if self.evict_idle_cursors() > 0
+                && let Some(guard) = self.try_reserve_live_payload(bytes)
+            {
+                return Ok(guard);
+            }
+            let used = self.used_codec_bytes.load(Ordering::Acquire);
+            let live = self.live_payload_bytes.load(Ordering::Acquire);
+            if used == 0 && live.saturating_add(bytes) > self.pool_budget {
+                return Err(Error::not_supported(format!(
+                    "V2.0 page requires {bytes} retained bytes with {live} live payload bytes, \
+                     exceeding shared memory budget {} bytes",
+                    self.pool_budget
+                )));
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Per-page controller registered with [`V20AdmissionController`] for one leaf column page.
 pub trait V20PageController: Send + Sync + std::fmt::Debug {
     /// Total logical rows covered by this scheduled page.
     fn num_rows(&self) -> u64;
+
+    /// Static lower bound on retained bytes that Phase 1 must eagerly materialize for
+    /// this page (non-zero for indivisible encodings such as V2.0 `Dictionary` pages).
+    fn eager_retained_bytes(&self) -> u64 {
+        0
+    }
 
     /// Phase 1: load only offsets / metadata needed to size rows starting at `rows_to_skip`
     /// covering at least `min_rows` rows (zero payload I/O). Controllers use `rows_to_skip`
@@ -902,6 +988,17 @@ impl V20AdmissionController {
             }
             out
         };
+        if self.config.pool_budget < u64::MAX {
+            let retained_sum = entries.iter().fold(0u64, |acc, (_, _, c)| {
+                acc.saturating_add(c.eager_retained_bytes())
+            });
+            if retained_sum > self.config.pool_budget {
+                return Err(Error::not_supported(format!(
+                    "V2.0 child pages require {retained_sum} retained bytes, which exceeds memory pool budget {} bytes",
+                    self.config.pool_budget
+                )));
+            }
+        }
         let futs: Vec<BoxFuture<'static, Result<()>>> = entries
             .into_iter()
             .map(|(skip, len, controller)| {
@@ -1073,6 +1170,10 @@ impl V20AdmissionController {
             return;
         }
         let now = self.live_payload_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.record_peak_live_payload(now);
+    }
+
+    fn record_peak_live_payload(&self, now: u64) {
         let mut peak = self.peak_live_payload_bytes.load(Ordering::Relaxed);
         while now > peak {
             match self.peak_live_payload_bytes.compare_exchange_weak(
@@ -1085,6 +1186,13 @@ impl V20AdmissionController {
                 Err(actual) => peak = actual,
             }
         }
+    }
+
+    pub(crate) async fn reserve_live_payload(&self, bytes: u64) -> Result<LivePayloadGuard> {
+        let guard = self.codec_pool.reserve_live_payload(bytes).await?;
+        let now = self.live_payload_bytes.load(Ordering::Acquire);
+        self.record_peak_live_payload(now);
+        Ok(guard)
     }
 
     #[cfg(test)]
@@ -1144,6 +1252,19 @@ impl V20AdmissionController {
         let active = self.active_pages(rows_drained);
         if active.is_empty() {
             return Ok(max_rows);
+        }
+
+        // Pre-check aggregate eagerly-retained bytes across all active pages (e.g. multiple
+        // projected V2.0 dictionary columns) BEFORE submitting any Phase-1 I/O.
+        let active_retained_sum = active.iter().fold(0u64, |acc, (_, _, c)| {
+            acc.saturating_add(c.eager_retained_bytes())
+        });
+        if self.config.pool_budget < u64::MAX && active_retained_sum > self.config.pool_budget {
+            return Err(Error::not_supported(format!(
+                "V2.0 active pages at offset {rows_drained} require {active_retained_sum} retained \
+                 bytes across projected columns, which exceeds memory pool budget {} bytes",
+                self.config.pool_budget
+            )));
         }
 
         // Phase 1: load offsets/metadata only for active column pages not already loaded.
@@ -5688,6 +5809,273 @@ mod tests {
         assert!(
             read_count <= PLAIN_SCAN_MAX_PREFETCH_ROWS as usize,
             "sparse uncompressed fixed-width first batch issued {read_count} reads (> 256)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_fixed_width_tasks_support_out_of_order_completion() {
+        use crate::encoder::{ArrayFieldEncodingStrategy, EncodingOptions, encode_batch};
+        use arrow_array::FixedSizeBinaryArray;
+
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "value",
+            DataType::FixedSizeBinary(512),
+            false,
+        )]));
+        let array =
+            FixedSizeBinaryArray::try_from_iter((0..1000).map(|i| vec![(i % 251) as u8; 512]))
+                .unwrap();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        let lance_schema = Arc::new(LanceSchema::try_from(schema.as_ref()).unwrap());
+        let encoded = encode_batch(
+            &batch,
+            lance_schema.clone(),
+            &ArrayFieldEncodingStrategy::new(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // 1) Deterministic out-of-order completion: second task before first task.
+        let config = SchedulerDecoderConfig {
+            decoder_plugins: Arc::new(DecoderPlugins::default()),
+            batch_size: 128,
+            batch_size_bytes: Some(64 * 1024),
+            io: TrackingMemIo::new(encoded.data.to_vec()),
+            cache: Arc::new(LanceCache::no_cache()),
+            decoder_config: DecoderConfig::default(),
+        };
+        let mut stream = crate::decoder::schedule_and_decode_with_v20_pool_budget(
+            encoded.page_table.clone(),
+            RequestedRows::Ranges(vec![0..1000]),
+            FilterExpression::no_filter(),
+            vec![0],
+            lance_schema.clone(),
+            config,
+            Some(8 * 1024 * 1024),
+        )
+        .await
+        .unwrap();
+        let first = stream.next().await.unwrap();
+        let second = stream.next().await.unwrap();
+        let b2 = second.task.await.unwrap();
+        let b1 = first.task.await.unwrap();
+        assert_eq!(b2.num_rows(), 127);
+        assert_eq!(b1.num_rows(), 127);
+        assert_eq!(
+            b1.column(0)
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap()
+                .value(0),
+            &[0u8; 512]
+        );
+        assert_eq!(
+            b2.column(0)
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap()
+                .value(0),
+            &[127u8; 512]
+        );
+        drop(stream);
+
+        // 2) Ordinary concurrent `.buffered(16)` file-reader style execution across full range.
+        let config2 = SchedulerDecoderConfig {
+            decoder_plugins: Arc::new(DecoderPlugins::default()),
+            batch_size: 128,
+            batch_size_bytes: Some(64 * 1024),
+            io: TrackingMemIo::new(encoded.data.to_vec()),
+            cache: Arc::new(LanceCache::no_cache()),
+            decoder_config: DecoderConfig::default(),
+        };
+        let stream2 = crate::decoder::schedule_and_decode_with_v20_pool_budget(
+            encoded.page_table,
+            RequestedRows::Ranges(vec![0..1000]),
+            FilterExpression::no_filter(),
+            vec![0],
+            lance_schema,
+            config2,
+            Some(8 * 1024 * 1024),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<RecordBatch> = stream2
+            .map(|t| t.task)
+            .buffered(16)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&schema, &batches).unwrap(),
+            batch
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_default_dictionary_respects_explicit_pool_before_payload() {
+        use crate::encoder::{ArrayFieldEncodingStrategy, EncodingOptions, encode_batch};
+        use arrow_array::builder::StringBuilder;
+
+        let num_rows = 100;
+        let value_bytes = 256 * 1024;
+        let values = (0..64)
+            .map(|i| {
+                let mut bytes = vec![b'a'; value_bytes];
+                bytes[0] = b'A' + (i % 26) as u8;
+                bytes[1] = b'a' + (i / 26) as u8;
+                String::from_utf8(bytes).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut builder = StringBuilder::with_capacity(num_rows, num_rows * value_bytes);
+        for row in 0..num_rows {
+            builder.append_value(&values[row % values.len()]);
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "value",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
+        let lance_schema = Arc::new(LanceSchema::try_from(schema.as_ref()).unwrap());
+        let encoded = encode_batch(
+            &batch,
+            lance_schema,
+            &ArrayFieldEncodingStrategy::new(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(encoded.page_table[0].page_infos.len(), 1);
+        assert!(matches!(
+            encoded.page_table[0].page_infos[0]
+                .encoding
+                .as_legacy()
+                .array_encoding,
+            Some(pb::array_encoding::ArrayEncoding::Dictionary(_))
+        ));
+        let io = TrackingMemIo::new(encoded.data.to_vec());
+        let result = decode_v20_with_pool(
+            schema.as_ref(),
+            encoded.page_table,
+            io.clone(),
+            RequestedRows::Ranges(vec![0..num_rows as u64]),
+            128,
+            Some(64 * 1024),
+            Some(1024 * 1024),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::NotSupported { .. })),
+            "expected NotSupported refusal for 16 MiB dictionary against 1 MiB pool, got {:?}",
+            result.as_ref().map(|b| b.len())
+        );
+        assert!(
+            io.max_single_read() <= 1024 * 1024,
+            "read {} bytes against a 1 MiB pool",
+            io.max_single_read()
+        );
+        assert_eq!(
+            io.max_single_read(),
+            0,
+            "oversized dictionary must be rejected BEFORE any payload I/O"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v20_multi_column_dictionaries_respect_shared_pool_and_complete_when_affordable() {
+        use crate::encoder::{ArrayFieldEncodingStrategy, EncodingOptions, encode_batch};
+        use arrow_array::{ArrayRef, builder::StringBuilder};
+
+        // 4 projected dictionary columns, each with 16 distinct 24 KiB strings (~384 KiB dict).
+        // Combined retained dictionary footprint is ~1.5 MiB:
+        // - Under a 1 MiB explicit pool -> rejected BEFORE any I/O across all 4 columns.
+        // - Under an 8 MiB explicit pool -> succeeds with out-of-order/concurrent tasks and
+        //   exact output parity.
+        let num_rows = 100usize;
+        let value_bytes = 24 * 1024;
+        let make_col = |col_idx: usize| -> ArrayRef {
+            let values: Vec<String> = (0..16)
+                .map(|i| {
+                    let mut bytes = vec![b'a' + (col_idx as u8); value_bytes];
+                    bytes[0] = b'A' + (i as u8);
+                    String::from_utf8(bytes).unwrap()
+                })
+                .collect();
+            let mut b = StringBuilder::with_capacity(num_rows, num_rows * value_bytes);
+            for r in 0..num_rows {
+                b.append_value(&values[r % values.len()]);
+            }
+            Arc::new(b.finish())
+        };
+        let schema = Arc::new(ArrowSchema::new(
+            (0..4)
+                .map(|i| ArrowField::new(format!("c{i}"), DataType::Utf8, false))
+                .collect::<Vec<_>>(),
+        ));
+        let batch =
+            RecordBatch::try_new(schema.clone(), (0..4).map(make_col).collect::<Vec<_>>()).unwrap();
+        let lance_schema = Arc::new(LanceSchema::try_from(schema.as_ref()).unwrap());
+        let encoded = encode_batch(
+            &batch,
+            lance_schema.clone(),
+            &ArrayFieldEncodingStrategy::new(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        for col in &encoded.page_table {
+            assert!(matches!(
+                col.page_infos[0].encoding.as_legacy().array_encoding,
+                Some(pb::array_encoding::ArrayEncoding::Dictionary(_))
+            ));
+        }
+
+        // Case 1: 1 MiB pool rejects the 1.5 MiB combined dictionaries before ANY I/O.
+        let io_reject = TrackingMemIo::new(encoded.data.to_vec());
+        let err = decode_v20_with_pool(
+            schema.as_ref(),
+            encoded.page_table.clone(),
+            io_reject.clone(),
+            RequestedRows::Ranges(vec![0..num_rows as u64]),
+            128,
+            Some(128 * 1024),
+            Some(1024 * 1024),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
+        assert_eq!(io_reject.max_single_read(), 0);
+
+        // Case 2: 8 MiB pool completes cleanly with concurrent `.buffered(8)` execution.
+        let io_ok = TrackingMemIo::new(encoded.data.to_vec());
+        let stream = crate::decoder::schedule_and_decode_with_v20_pool_budget(
+            encoded.page_table,
+            RequestedRows::Ranges(vec![0..num_rows as u64]),
+            FilterExpression::no_filter(),
+            vec![0, 1, 2, 3],
+            lance_schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::new(DecoderPlugins::default()),
+                batch_size: 16,
+                batch_size_bytes: Some(256 * 1024),
+                io: io_ok,
+                cache: Arc::new(LanceCache::no_cache()),
+                decoder_config: DecoderConfig::default(),
+            },
+            Some(8 * 1024 * 1024),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<RecordBatch> = stream
+            .map(|t| t.task)
+            .buffered(8)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&schema, &batches).unwrap(),
+            batch
         );
     }
 }

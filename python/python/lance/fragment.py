@@ -1094,9 +1094,14 @@ class LanceFragment(pa.dataset.Fragment):
             ``auto`` mode. Must be specified together with ``max_hash_rows``. The
             default is 1 GiB.
         external_memory_pool_bytes: int, optional
-            The DataFusion memory-pool size for the spillable sort-merge path. This does
-            not bound total process memory. If unset, the operation uses the
-            ``LANCE_MEM_POOL_SIZE`` environment variable or defaults to 256 MiB.
+            The memory-pool budget (in bytes) used for the spillable sort-merge
+            DataFusion pool and for LHS fragment-decode budgeting across both
+            ``hash`` and ``sort_merge`` strategies. This does not bound total
+            process memory or the in-memory RHS hash table. If an indivisible
+            legacy V1 row group or V2.0 single row/retained page exceeds this
+            budget, the update raises ``NotImplementedError`` before decoding it.
+            If unset, the operation uses ``LANCE_MEM_POOL_SIZE`` or a
+            container-aware default (up to 256 MiB).
         max_temp_directory_bytes: int, optional
             The maximum temporary spill-directory usage for the sort-merge path.
         skip_null: bool, default False

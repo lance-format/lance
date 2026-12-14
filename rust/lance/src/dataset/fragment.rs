@@ -877,15 +877,16 @@ impl FileFragment {
         if source_version != ConcreteFileVersion::V1 {
             return Ok(());
         }
-        let projection_names: Vec<&str> = columns
+        let projection_paths: Vec<String> = columns
             .iter()
             .map(String::as_str)
-            .filter(|c| *c != ROW_ADDR && *c != lance_core::ROW_ID)
+            .filter(|c| *c != ROW_ADDR && *c != lance_core::ROW_ID && *c != lance_core::ROW_OFFSET)
+            .map(|c| lance_core::datatypes::format_field_path_minimal(&[c]))
             .collect();
-        if projection_names.is_empty() {
+        if projection_paths.is_empty() {
             return Ok(());
         }
-        let read_schema = self.schema().project(&projection_names)?;
+        let read_schema = self.schema().project(&projection_paths)?;
         let v1_reader = self
             .core
             .open_v1_fragment_reader(&read_schema, &FragReadConfig::default())
@@ -3787,6 +3788,12 @@ pub(crate) mod tests {
         #[case] expected: RecordBatch,
         #[values(UpdateJoinStrategy::Hash, UpdateJoinStrategy::SortMerge)]
         strategy: UpdateJoinStrategy,
+        #[values(
+            LanceFileVersion::Legacy,
+            LanceFileVersion::V2_0,
+            LanceFileVersion::Stable
+        )]
+        data_storage_version: LanceFileVersion,
     ) {
         let data = arrow_array::record_batch!(
             ("id", Int64, [1, 2, 3, 4]),
@@ -3800,6 +3807,7 @@ pub(crate) mod tests {
                 "memory://",
                 Some(WriteParams {
                     max_rows_per_file: 2,
+                    data_storage_version: Some(data_storage_version),
                     ..Default::default()
                 }),
             )

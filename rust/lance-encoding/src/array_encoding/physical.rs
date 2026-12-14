@@ -175,6 +175,106 @@ fn decoder_from_packed_struct(
     ))
 }
 
+/// Static lower bound on retained memory (in bytes) when an encoding is scheduled
+/// eagerly across its full page (e.g. a V2.0 `Dictionary` page whose
+/// `DictionaryPageScheduler` always materializes all `num_dictionary_items` values
+/// up front). Computed solely from protobuf metadata and `PageBuffers` (zero I/O).
+///
+/// Returns `(retained_bytes_lower_bound, has_dictionary, fixed_byte_width)` where
+/// `fixed_byte_width` is `Some(byte_width)` when the encoding is a range-sliceable
+/// `pb::FixedSizeBinary` (optionally wrapped in `Nullable`).
+fn inspect_other_encoding(
+    encoding: &pb::ArrayEncoding,
+    buffers: &PageBuffers,
+) -> (u64, bool, Option<u64>) {
+    match encoding.array_encoding.as_ref().unwrap() {
+        pb::array_encoding::ArrayEncoding::Flat(flat) => {
+            let (_, size) = get_buffer(flat.buffer.as_ref().unwrap(), buffers);
+            (size, false, None)
+        }
+        pb::array_encoding::ArrayEncoding::Bitpacked(bitpacked) => {
+            let (_, size) = get_buffer(bitpacked.buffer.as_ref().unwrap(), buffers);
+            (size, false, None)
+        }
+        pb::array_encoding::ArrayEncoding::BitpackedForNonNeg(bitpacked) => {
+            let (_, size) = get_buffer(bitpacked.buffer.as_ref().unwrap(), buffers);
+            (size, false, None)
+        }
+        pb::array_encoding::ArrayEncoding::Nullable(basic) => {
+            match basic.nullability.as_ref().unwrap() {
+                pb::nullable::Nullability::NoNulls(no_nulls) => {
+                    inspect_other_encoding(no_nulls.values.as_ref().unwrap(), buffers)
+                }
+                pb::nullable::Nullability::SomeNulls(some_nulls) => {
+                    let (val_bytes, val_dict, val_fsb) =
+                        inspect_other_encoding(some_nulls.values.as_ref().unwrap(), buffers);
+                    let (null_bytes, null_dict, _) =
+                        inspect_other_encoding(some_nulls.validity.as_ref().unwrap(), buffers);
+                    (
+                        val_bytes.saturating_add(null_bytes),
+                        val_dict || null_dict,
+                        val_fsb,
+                    )
+                }
+                pb::nullable::Nullability::AllNulls(_) => (0, false, None),
+            }
+        }
+        pb::array_encoding::ArrayEncoding::FixedSizeList(fsl) => {
+            let (bytes, has_dict, _) = inspect_other_encoding(fsl.items.as_ref().unwrap(), buffers);
+            (bytes, has_dict, None)
+        }
+        pb::array_encoding::ArrayEncoding::List(list) => {
+            let (bytes, has_dict, _) =
+                inspect_other_encoding(list.offsets.as_ref().unwrap(), buffers);
+            (bytes, has_dict, None)
+        }
+        pb::array_encoding::ArrayEncoding::Binary(binary) => {
+            let (idx_bytes, idx_dict, _) =
+                inspect_other_encoding(binary.indices.as_ref().unwrap(), buffers);
+            let (val_bytes, val_dict, _) =
+                inspect_other_encoding(binary.bytes.as_ref().unwrap(), buffers);
+            (
+                idx_bytes.saturating_add(val_bytes),
+                idx_dict || val_dict,
+                None,
+            )
+        }
+        pb::array_encoding::ArrayEncoding::Fsst(fsst) => {
+            let (inner_bytes, has_dict, _) =
+                inspect_other_encoding(fsst.binary.as_ref().unwrap(), buffers);
+            // FSST symbol expansion is bounded by 8 bytes per input byte.
+            (
+                inner_bytes
+                    .saturating_mul(8)
+                    .saturating_add(fsst.symbol_table.len() as u64),
+                has_dict,
+                None,
+            )
+        }
+        pb::array_encoding::ArrayEncoding::Dictionary(dict) => {
+            let (idx_bytes, _, _) = inspect_other_encoding(dict.indices.as_ref().unwrap(), buffers);
+            let (item_bytes, _, _) = inspect_other_encoding(dict.items.as_ref().unwrap(), buffers);
+            (idx_bytes.saturating_add(item_bytes), true, None)
+        }
+        pb::array_encoding::ArrayEncoding::FixedSizeBinary(fsb) => {
+            let (bytes, has_dict, _) = inspect_other_encoding(fsb.bytes.as_ref().unwrap(), buffers);
+            (bytes, has_dict, Some(fsb.byte_width as u64))
+        }
+        pb::array_encoding::ArrayEncoding::PackedStruct(ps) => {
+            let (_, packed_size) = get_buffer(ps.buffer.as_ref().unwrap(), buffers);
+            let mut inner_sum = 0u64;
+            let mut has_dict = false;
+            for inner in &ps.inner {
+                let (b, d, _) = inspect_other_encoding(inner, buffers);
+                inner_sum = inner_sum.saturating_add(b);
+                has_dict |= d;
+            }
+            (packed_size.max(inner_sum), has_dict, None)
+        }
+        _ => (0, false, None),
+    }
+}
+
 /// Crate-private scheduler handle preserving concrete `BinaryPageScheduler` (and FSST
 /// wrapping `BinaryPageScheduler`) so V2.0 admission can defer payload reads without
 /// modifying the public `PageScheduler` trait.
@@ -188,6 +288,9 @@ pub enum V20PhysicalScheduler {
     Other {
         scheduler: Arc<dyn PageScheduler>,
         page_caches: V20PageCacheHandles,
+        retained_bytes_lower_bound: u64,
+        has_dictionary: bool,
+        fixed_byte_width: Option<u64>,
     },
 }
 
@@ -288,6 +391,8 @@ pub fn decoder_from_array_encoding_with_budget(
                 },
                 _ => {
                     let mut page_caches = V20PageCacheHandles::default();
+                    let (retained_bytes_lower_bound, has_dictionary, fixed_byte_width) =
+                        inspect_other_encoding(encoding, buffers);
                     let scheduler = Arc::from(decoder_from_array_encoding_boxed_with_caches(
                         encoding,
                         buffers,
@@ -299,12 +404,17 @@ pub fn decoder_from_array_encoding_with_budget(
                     V20PhysicalScheduler::Other {
                         scheduler,
                         page_caches,
+                        retained_bytes_lower_bound,
+                        has_dictionary,
+                        fixed_byte_width,
                     }
                 }
             }
         }
         _ => {
             let mut page_caches = V20PageCacheHandles::default();
+            let (retained_bytes_lower_bound, has_dictionary, fixed_byte_width) =
+                inspect_other_encoding(encoding, buffers);
             let scheduler = Arc::from(decoder_from_array_encoding_boxed_with_caches(
                 encoding,
                 buffers,
@@ -316,6 +426,9 @@ pub fn decoder_from_array_encoding_with_budget(
             V20PhysicalScheduler::Other {
                 scheduler,
                 page_caches,
+                retained_bytes_lower_bound,
+                has_dictionary,
+                fixed_byte_width,
             }
         }
     }

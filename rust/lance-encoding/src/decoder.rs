@@ -6936,6 +6936,209 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_fixed_fullzip_lists_recover_normal_batching_and_bound_narrow_to_wide() {
+        use arrow_array::builder::{
+            FixedSizeBinaryBuilder, FixedSizeListBuilder, Float32Builder, ListBuilder,
+        };
+
+        // 1) V2.2 FullZip `List<FixedSizeBinary(512)>` (~4 MiB over 8,192 rows) with a 16 MiB
+        // byte target MUST preserve normal batching rather than emitting 8,192 1-row batches.
+        let mut fsb_lists = ListBuilder::new(FixedSizeBinaryBuilder::new(512));
+        for row in 0_u64..8192 {
+            let mut value = [0_u8; 512];
+            value[..8].copy_from_slice(&row.to_le_bytes());
+            fsb_lists.values().append_value(value).unwrap();
+            fsb_lists.append(true);
+        }
+        let fsb_input =
+            RecordBatch::try_from_iter([("lists", Arc::new(fsb_lists.finish()) as ArrayRef)])
+                .unwrap();
+        let fsb_encoded = encode_structural_batch(&fsb_input).await;
+        let fsb_tasks = schedule_and_decode(
+            fsb_encoded.page_table,
+            RequestedRows::Ranges(vec![0..fsb_encoded.num_rows]),
+            FilterExpression::no_filter(),
+            fsb_encoded.top_level_columns,
+            fsb_encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 8192,
+                io: Arc::new(BufferScheduler::new(fsb_encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig::default(),
+                batch_size_bytes: Some(16 << 20),
+            },
+        )
+        .await
+        .unwrap();
+        let fsb_batches: Vec<RecordBatch> = fsb_tasks
+            .map(|task| task.task)
+            .buffered(4)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&fsb_input.schema(), &fsb_batches).unwrap(),
+            fsb_input
+        );
+        let max_fsb_rows = fsb_batches.iter().map(RecordBatch::num_rows).max().unwrap();
+        assert!(
+            max_fsb_rows > 128 && fsb_batches.len() <= 2,
+            "List<FixedSizeBinary(512)> degraded to {} batches (max {} rows)",
+            fsb_batches.len(),
+            max_fsb_rows
+        );
+
+        // 2) V2.2 FullZip `List<FixedSizeList<Float32, 128>>` (~4 MiB over 8,192 rows) MUST also
+        // batch normally under a 16 MiB target.
+        let mut fsl_lists = ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), 128));
+        for row in 0_u32..8192 {
+            let vals = fsl_lists.values().values();
+            for j in 0_u32..128 {
+                vals.append_value((row.wrapping_add(j)) as f32);
+            }
+            fsl_lists.values().append(true);
+            fsl_lists.append(true);
+        }
+        let fsl_input =
+            RecordBatch::try_from_iter([("vecs", Arc::new(fsl_lists.finish()) as ArrayRef)])
+                .unwrap();
+        let fsl_encoded = encode_structural_batch(&fsl_input).await;
+        let fsl_tasks = schedule_and_decode(
+            fsl_encoded.page_table,
+            RequestedRows::Ranges(vec![0..fsl_encoded.num_rows]),
+            FilterExpression::no_filter(),
+            fsl_encoded.top_level_columns,
+            fsl_encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 8192,
+                io: Arc::new(BufferScheduler::new(fsl_encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig::default(),
+                batch_size_bytes: Some(16 << 20),
+            },
+        )
+        .await
+        .unwrap();
+        let fsl_batches: Vec<RecordBatch> = fsl_tasks
+            .map(|task| task.task)
+            .buffered(4)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&fsl_input.schema(), &fsl_batches).unwrap(),
+            fsl_input
+        );
+        let max_fsl_rows = fsl_batches.iter().map(RecordBatch::num_rows).max().unwrap();
+        assert!(
+            max_fsl_rows > 128 && fsl_batches.len() <= 2,
+            "List<FixedSizeList<Float32, 128>> degraded to {} batches (max {} rows)",
+            fsl_batches.len(),
+            max_fsl_rows
+        );
+
+        // 3) Narrow-to-wide `List<FixedSizeList<Float32, 128>>` (row 0 = 1 vector = 512 B;
+        // rows 1..33 = 32 vectors = 16 KiB each) MUST stay bounded by `batch_size_bytes` even
+        // after row 0 populates narrow feedback.
+        let mut ntw_lists = ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), 128));
+        for row in 0_u32..33 {
+            let count = if row == 0 { 1 } else { 32 };
+            for k in 0..count {
+                let vals = ntw_lists.values().values();
+                for j in 0_u32..128 {
+                    vals.append_value((row * 1000 + k * 128 + j) as f32);
+                }
+                ntw_lists.values().append(true);
+            }
+            ntw_lists.append(true);
+        }
+        let ntw_input =
+            RecordBatch::try_from_iter([("vecs", Arc::new(ntw_lists.finish()) as ArrayRef)])
+                .unwrap();
+        let ntw_encoded = encode_structural_batch(&ntw_input).await;
+        let mut ntw_stream = schedule_and_decode(
+            ntw_encoded.page_table,
+            RequestedRows::Ranges(vec![0..ntw_encoded.num_rows]),
+            FilterExpression::no_filter(),
+            ntw_encoded.top_level_columns,
+            ntw_encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 1024,
+                io: Arc::new(BufferScheduler::new(ntw_encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig::default(),
+                batch_size_bytes: Some(64 * 1024),
+            },
+        )
+        .await
+        .unwrap();
+        let mut ntw_batches = Vec::new();
+        while let Some(task) = ntw_stream.next().await {
+            assert!(
+                task.num_rows <= 4,
+                "narrow-to-wide List<FixedSizeList> admitted {} rows under 64 KiB budget",
+                task.num_rows
+            );
+            ntw_batches.push(task.task.await.unwrap());
+        }
+        assert_eq!(
+            arrow_select::concat::concat_batches(&ntw_input.schema(), &ntw_batches).unwrap(),
+            ntw_input
+        );
+        assert!(ntw_batches.len() >= 10);
+
+        // 4) Nested `List<List<FixedSizeBinary(512)>>` with null items and empty inner lists.
+        let mut nested = ListBuilder::new(ListBuilder::new(FixedSizeBinaryBuilder::new(512)));
+        for row in 0_u64..32 {
+            // 16 empty inner lists + 1 inner list with [Some(512B), None]
+            for _ in 0..16 {
+                nested.values().append(true);
+            }
+            let mut value = [0_u8; 512];
+            value[..8].copy_from_slice(&row.to_le_bytes());
+            nested.values().values().append_value(value).unwrap();
+            nested.values().values().append_null();
+            nested.values().append(true);
+            nested.append(true);
+        }
+        let nested_input =
+            RecordBatch::try_from_iter([("nested", Arc::new(nested.finish()) as ArrayRef)])
+                .unwrap();
+        let nested_encoded = encode_structural_batch(&nested_input).await;
+        let nested_tasks = schedule_and_decode(
+            nested_encoded.page_table,
+            RequestedRows::Ranges(vec![0..nested_encoded.num_rows]),
+            FilterExpression::no_filter(),
+            nested_encoded.top_level_columns,
+            nested_encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 1024,
+                io: Arc::new(BufferScheduler::new(nested_encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig::default(),
+                batch_size_bytes: Some(32 * 1024),
+            },
+        )
+        .await
+        .unwrap();
+        let nested_batches: Vec<RecordBatch> = nested_tasks
+            .map(|t| t.task)
+            .buffered(4)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&nested_input.schema(), &nested_batches).unwrap(),
+            nested_input
+        );
+        assert!(nested_batches.len() >= 2);
+    }
+
     #[rstest::rstest]
     #[case::buffered(false)]
     #[case::drop_unpolled_probe(true)]

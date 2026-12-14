@@ -259,9 +259,16 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                 V20PhysicalScheduler::Other {
                     scheduler: other,
                     page_caches,
+                    retained_bytes_lower_bound,
+                    has_dictionary,
+                    fixed_byte_width,
                 } => {
                     const EAGER_FIXED_PAGE_THRESHOLD_BYTES: u64 = 64 * 1024;
-                    let fixed_bpr = fixed_width_bytes_per_row(&self.scheduler.data_type);
+                    let fixed_bpr = if *has_dictionary {
+                        None
+                    } else {
+                        fixed_width_bytes_per_row(&self.scheduler.data_type)
+                    };
                     if let Some(bpr) = fixed_bpr {
                         let cfg = admission.config();
                         let active_cols = admission.active_column_count().max(1) as u64;
@@ -279,6 +286,7 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                             let state = Arc::new(DeferredFixedWidthPageState {
                                 num_rows: num_rows_in_next,
                                 bytes_per_row: bpr,
+                                variable_byte_width: None,
                                 ranges_in_page,
                                 scheduler: other.clone(),
                                 payload_io,
@@ -308,19 +316,44 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                             );
                             (Some(physical_decoder), None)
                         }
+                    } else if !*has_dictionary && let Some(byte_width) = *fixed_byte_width {
+                        // FixedSizeBinary physical encoding for Utf8/Binary columns supports
+                        // exact row-range slicing without eagerly reading the full page.
+                        let bytes_per_offset = match self.scheduler.data_type {
+                            DataType::LargeBinary | DataType::LargeUtf8 => 8u64,
+                            _ => 4u64,
+                        };
+                        let state = Arc::new(DeferredFixedWidthPageState {
+                            num_rows: num_rows_in_next,
+                            bytes_per_row: byte_width.saturating_add(bytes_per_offset),
+                            variable_byte_width: Some(byte_width),
+                            ranges_in_page,
+                            scheduler: other.clone(),
+                            payload_io,
+                            top_level_row: priority.current_priority(),
+                            admission: Arc::downgrade(&admission),
+                            chunks: Mutex::new(BTreeMap::new()),
+                            page_caches: V20PageCacheGuard::new(page_caches.clone()),
+                        });
+                        admission.register_page(path, state.clone());
+                        let deferred: Box<dyn PrimitivePageDecoder> =
+                            Box::new(DeferredFixedWidthPageDecoder { state });
+                        (None, Some(Arc::from(deferred)))
                     } else {
-                        // Variable-width non-Binary physical encodings (e.g. Dictionary-encoded
-                        // Utf8/Binary or FixedSizeBinary): await the compact physical decoder
-                        // (dictionary + indices) in Phase 1 so Phase 2 queries exact expanded
-                        // decoded bytes via `PrimitivePageDecoder::variable_width_bytes`.
-                        let decoder_fut = other.schedule_ranges(
-                            &ranges_in_page,
-                            context.io(),
-                            priority.current_priority(),
-                        );
+                        // Eagerly-retained physical encodings (notably V2.0 Dictionary pages,
+                        // whose `DictionaryPageScheduler` materializes all dictionary items up
+                        // front): defer `schedule_ranges` until Phase 1 so `ensure_offsets_loaded`
+                        // checks and reserves `retained_bytes_lower_bound` against the shared
+                        // memory pool BEFORE submitting any payload I/O.
                         let state = Arc::new(DeferredVariableOtherPageState {
                             num_rows: num_rows_in_next,
-                            decoder_fut: tokio::sync::Mutex::new(Some(decoder_fut)),
+                            retained_bytes: *retained_bytes_lower_bound,
+                            ranges_in_page,
+                            scheduler: other.clone(),
+                            payload_io,
+                            top_level_row: priority.current_priority(),
+                            admission: Arc::downgrade(&admission),
+                            load_lock: tokio::sync::Mutex::new(()),
                             decoder_ready: Mutex::new(None),
                             page_caches: V20PageCacheGuard::new(page_caches.clone()),
                         });
@@ -657,6 +690,9 @@ struct LoadedFixedChunk {
 struct DeferredFixedWidthPageState {
     num_rows: u64,
     bytes_per_row: u64,
+    /// When set, this page uses `pb::FixedSizeBinary` for a variable-width `Utf8`/`Binary`
+    /// column and `variable_width_bytes` reports `num_rows * byte_width`.
+    variable_byte_width: Option<u64>,
     ranges_in_page: Vec<Range<u64>>,
     scheduler: Arc<dyn PageScheduler>,
     payload_io: Arc<dyn EncodingsIo>,
@@ -761,16 +797,38 @@ impl V20PageController for DeferredFixedWidthPageState {
             }
             let bytes = fetch_rows.saturating_mul(self.bytes_per_row);
             let guard = LivePayloadGuard::new(&self.admission, bytes);
-            self.chunks.lock().unwrap().insert(
-                rows_to_skip,
-                LoadedFixedChunk {
-                    start_row: rows_to_skip,
-                    end_row: fetch_end,
-                    decoder: Arc::from(decoder),
-                    remaining_rows: fetch_rows,
-                    _guard: guard,
-                },
-            );
+            let _dropped = {
+                let mut chunks = self.chunks.lock().unwrap();
+                // If an earlier readahead chunk extended past `rows_to_skip`, trim its
+                // unconsumed tail so chunks remain strictly disjoint and its remaining
+                // row count drops to zero as soon as its already-drained tasks finish.
+                let mut dropped = Vec::new();
+                if let Some((&prev_key, prev)) = chunks.range_mut(..rows_to_skip).next_back()
+                    && prev.end_row > rows_to_skip
+                {
+                    let abandoned = prev.end_row - rows_to_skip;
+                    prev.end_row = rows_to_skip;
+                    prev.remaining_rows = prev.remaining_rows.saturating_sub(abandoned);
+                    if prev.remaining_rows == 0
+                        && let Some(c) = chunks.remove(&prev_key)
+                    {
+                        dropped.push(c._guard);
+                    }
+                }
+                if let Some(prev) = chunks.insert(
+                    rows_to_skip,
+                    LoadedFixedChunk {
+                        start_row: rows_to_skip,
+                        end_row: fetch_end,
+                        decoder: Arc::from(decoder),
+                        remaining_rows: fetch_rows,
+                        _guard: guard,
+                    },
+                ) {
+                    dropped.push(prev._guard);
+                }
+                dropped
+            };
             Ok(())
         }
         .boxed()
@@ -793,12 +851,22 @@ struct DeferredFixedWidthPageDecoder {
     state: Arc<DeferredFixedWidthPageState>,
 }
 
-type DeferredPrimitiveDecoderFut = BoxFuture<'static, Result<Box<dyn PrimitivePageDecoder>>>;
+struct LoadedVariableOtherDecoder {
+    decoder: Arc<dyn PrimitivePageDecoder>,
+    remaining_rows: u64,
+    _guard: LivePayloadGuard,
+}
 
 struct DeferredVariableOtherPageState {
     num_rows: u64,
-    decoder_fut: tokio::sync::Mutex<Option<DeferredPrimitiveDecoderFut>>,
-    decoder_ready: Mutex<Option<Arc<dyn PrimitivePageDecoder>>>,
+    retained_bytes: u64,
+    ranges_in_page: Vec<Range<u64>>,
+    scheduler: Arc<dyn PageScheduler>,
+    payload_io: Arc<dyn EncodingsIo>,
+    top_level_row: u64,
+    admission: Weak<V20AdmissionController>,
+    load_lock: tokio::sync::Mutex<()>,
+    decoder_ready: Mutex<Option<LoadedVariableOtherDecoder>>,
     page_caches: V20PageCacheGuard,
 }
 
@@ -806,21 +874,31 @@ impl std::fmt::Debug for DeferredVariableOtherPageState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeferredVariableOtherPageState")
             .field("num_rows", &self.num_rows)
+            .field("retained_bytes", &self.retained_bytes)
             .finish()
     }
 }
 
 impl DeferredVariableOtherPageState {
     fn get_decoder(&self) -> Result<Arc<dyn PrimitivePageDecoder>> {
-        self.decoder_ready.lock().unwrap().clone().ok_or_else(|| {
-            Error::internal("V2.0 deferred variable page accessed before decoder was ready")
-        })
+        self.decoder_ready
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|loaded| loaded.decoder.clone())
+            .ok_or_else(|| {
+                Error::internal("V2.0 deferred variable page accessed before decoder was ready")
+            })
     }
 }
 
 impl V20PageController for DeferredVariableOtherPageState {
     fn num_rows(&self) -> u64 {
         self.num_rows
+    }
+
+    fn eager_retained_bytes(&self) -> u64 {
+        self.retained_bytes
     }
 
     fn ensure_offsets_loaded(
@@ -832,17 +910,26 @@ impl V20PageController for DeferredVariableOtherPageState {
             if self.decoder_ready.lock().unwrap().is_some() {
                 return Ok(());
             }
-            let mut guard = self.decoder_fut.lock().await;
+            let _lock = self.load_lock.lock().await;
             if self.decoder_ready.lock().unwrap().is_some() {
                 return Ok(());
             }
-            let Some(fut) = guard.take() else {
-                return Err(Error::internal(
-                    "V2.0 deferred variable page future missing before ready",
-                ));
+            // Admit and reserve the eagerly-retained page payload (e.g. a V2.0 dictionary)
+            // against the shared operation pool BEFORE submitting any payload I/O.
+            let guard = if let Some(adm) = self.admission.upgrade() {
+                adm.reserve_live_payload(self.retained_bytes).await?
+            } else {
+                LivePayloadGuard::new(&self.admission, self.retained_bytes)
             };
-            let decoder = fut.await?;
-            *self.decoder_ready.lock().unwrap() = Some(Arc::from(decoder));
+            let decoder = self
+                .scheduler
+                .schedule_ranges(&self.ranges_in_page, &self.payload_io, self.top_level_row)
+                .await?;
+            *self.decoder_ready.lock().unwrap() = Some(LoadedVariableOtherDecoder {
+                decoder: Arc::from(decoder),
+                remaining_rows: self.num_rows,
+                _guard: guard,
+            });
             Ok(())
         }
         .boxed()
@@ -894,7 +981,25 @@ struct DeferredVariableOtherPageDecoder {
 
 impl PrimitivePageDecoder for DeferredVariableOtherPageDecoder {
     fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
-        self.state.get_decoder()?.decode(rows_to_skip, num_rows)
+        let (decoder, _released_guard, release_caches) = {
+            let mut slot = self.state.decoder_ready.lock().unwrap();
+            let loaded = slot.as_mut().ok_or_else(|| {
+                Error::internal("V2.0 deferred variable page accessed before decoder was ready")
+            })?;
+            let decoder = loaded.decoder.clone();
+            loaded.remaining_rows = loaded.remaining_rows.saturating_sub(num_rows);
+            if loaded.remaining_rows == 0 {
+                let removed = slot.take().map(|l| l._guard);
+                (decoder, removed, true)
+            } else {
+                (decoder, None, false)
+            }
+        };
+        let block = decoder.decode(rows_to_skip, num_rows)?;
+        if release_caches {
+            self.state.release_page_caches();
+        }
+        Ok(block)
     }
 
     fn dictionary_len(&self) -> Option<u64> {
@@ -903,7 +1008,7 @@ impl PrimitivePageDecoder for DeferredVariableOtherPageDecoder {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|d| d.dictionary_len())
+            .and_then(|l| l.decoder.dictionary_len())
     }
 
     fn variable_width_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<Option<u64>> {
@@ -914,9 +1019,16 @@ impl PrimitivePageDecoder for DeferredVariableOtherPageDecoder {
 }
 
 impl PrimitivePageDecoder for DeferredFixedWidthPageDecoder {
+    fn variable_width_bytes(&self, _rows_to_skip: u64, num_rows: u64) -> Result<Option<u64>> {
+        Ok(self
+            .state
+            .variable_byte_width
+            .map(|width| num_rows.saturating_mul(width)))
+    }
+
     fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
         let end_row = rows_to_skip + num_rows;
-        let (start_row, decoder, _released_guards) = {
+        let (start_row, decoder, _released_guard) = {
             let mut chunks = self.state.chunks.lock().unwrap();
             let chunk_key = chunks
                 .range(..=rows_to_skip)
@@ -929,23 +1041,18 @@ impl PrimitivePageDecoder for DeferredFixedWidthPageDecoder {
                         "V2.0 deferred fixed-width page missing loaded chunk for rows {rows_to_skip}..{end_row}"
                     ))
                 })?;
-            let stale_keys: Vec<u64> = chunks.range(..chunk_key).map(|(&k, _)| k).collect();
-            let mut released_guards = Vec::with_capacity(stale_keys.len() + 1);
-            for k in stale_keys {
-                if let Some(c) = chunks.remove(&k) {
-                    released_guards.push(c._guard);
-                }
-            }
             let chunk = chunks.get_mut(&chunk_key).unwrap();
             let start = chunk.start_row;
             let decoder = chunk.decoder.clone();
             chunk.remaining_rows = chunk.remaining_rows.saturating_sub(num_rows);
-            if (chunk.remaining_rows == 0 || end_row >= chunk.end_row)
-                && let Some(c) = chunks.remove(&chunk_key)
-            {
-                released_guards.push(c._guard);
-            }
-            (start, decoder, released_guards)
+            // Release a chunk ONLY once every drained slice covering it has executed,
+            // preserving out-of-order and concurrent `ReadBatchTask` completion.
+            let released = if chunk.remaining_rows == 0 {
+                chunks.remove(&chunk_key).map(|c| c._guard)
+            } else {
+                None
+            };
+            (start, decoder, released)
         };
         decoder.decode(rows_to_skip - start_row, num_rows)
     }

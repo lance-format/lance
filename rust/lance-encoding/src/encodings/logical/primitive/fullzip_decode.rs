@@ -1420,6 +1420,63 @@ impl FixedFullZipDecoder {
             })
         }
     }
+
+    /// Walks control words across the next `num_rows` logical rows without mutating
+    /// cursor state, returning `(total_levels, visible_items)`.
+    fn scan_repeated_counts(&self, num_rows: u64) -> Result<(u64, u64)> {
+        let overflow = || Error::not_supported("Repeated zipped item count overflowed u64");
+        let bytes_per_word = self.details.bytes_per_word();
+        let mut rows_started = 0_u64;
+        let mut total_levels = 0_u64;
+        let mut visible_items = 0_u64;
+        let mut offset = self.offset_in_current;
+        for buf in &self.data {
+            while offset < buf.len() {
+                let bytes_avail = buf.len() - offset;
+                if bytes_per_word > bytes_avail {
+                    return Err(Error::corrupt_file_named(
+                        "fixed_full_zip",
+                        "truncated control word in decoded_bytes",
+                    ));
+                }
+                let control = self.details.ctrl_word_parser.parse_desc(
+                    &buf[offset..],
+                    self.details.max_rep,
+                    self.details.max_visible_def,
+                );
+                if control.is_new_row {
+                    if rows_started == num_rows {
+                        break;
+                    }
+                    rows_started += 1;
+                }
+                total_levels = total_levels.checked_add(1).ok_or_else(overflow)?;
+                let bytes_in_item = if control.is_visible {
+                    visible_items = visible_items.checked_add(1).ok_or_else(overflow)?;
+                    self.total_bytes_per_value
+                } else {
+                    bytes_per_word
+                };
+                if bytes_in_item > bytes_avail {
+                    return Err(Error::corrupt_file_named(
+                        "fixed_full_zip",
+                        "truncated item in decoded_bytes",
+                    ));
+                }
+                offset += bytes_in_item;
+            }
+            if rows_started == num_rows {
+                break;
+            }
+            offset = 0;
+        }
+        if rows_started < num_rows {
+            return Err(Error::invalid_input(format!(
+                "decoded_bytes requested {num_rows} rows, only {rows_started} available"
+            )));
+        }
+        Ok((total_levels, visible_items))
+    }
 }
 
 impl StructuralPageDecoder for FixedFullZipDecoder {
@@ -1455,55 +1512,7 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
                 });
         }
         let num_items = if self.details.ctrl_word_parser.has_rep() {
-            let bytes_per_word = self.details.bytes_per_word();
-            let mut rows_started = 0_u64;
-            let mut items = 0_u64;
-            let mut offset = self.offset_in_current;
-            for buf in &self.data {
-                while offset < buf.len() {
-                    let bytes_avail = buf.len() - offset;
-                    if bytes_per_word > bytes_avail {
-                        return Err(Error::corrupt_file_named(
-                            "fixed_full_zip",
-                            "truncated control word in decoded_bytes",
-                        ));
-                    }
-                    let control = self.details.ctrl_word_parser.parse_desc(
-                        &buf[offset..],
-                        self.details.max_rep,
-                        self.details.max_visible_def,
-                    );
-                    if control.is_new_row {
-                        if rows_started == num_rows {
-                            break;
-                        }
-                        rows_started += 1;
-                    }
-                    let bytes_in_item = if control.is_visible {
-                        items += 1;
-                        self.total_bytes_per_value
-                    } else {
-                        bytes_per_word
-                    };
-                    if bytes_in_item > bytes_avail {
-                        return Err(Error::corrupt_file_named(
-                            "fixed_full_zip",
-                            "truncated item in decoded_bytes",
-                        ));
-                    }
-                    offset += bytes_in_item;
-                }
-                if rows_started == num_rows {
-                    break;
-                }
-                offset = 0;
-            }
-            if rows_started < num_rows {
-                return Err(Error::invalid_input(format!(
-                    "decoded_bytes requested {num_rows} rows, only {rows_started} available"
-                )));
-            }
-            items
+            self.scan_repeated_counts(num_rows)?.1
         } else {
             num_rows
         };
@@ -1540,6 +1549,63 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
         if num_rows == 0 {
             return Ok(RepeatedSizeEstimate::default());
         }
+        let overflow = || Error::not_supported("Repeated zipped byte count overflowed u64");
+        if self.details.ctrl_word_parser.has_rep() {
+            let Some(expected_bits) = bits_per_value else {
+                return Err(Error::not_supported(
+                    "FixedFullZipDecoder only plans fixed-width repeated values",
+                ));
+            };
+            let bytes_per_word = self.details.bytes_per_word();
+            if self.details.is_padded
+                || bytes_per_word == 0
+                || self.total_bytes_per_value < bytes_per_word
+            {
+                return Err(Error::not_supported(
+                    "Repeated byte planning is unavailable for this fixed full-zip layout",
+                ));
+            }
+            let (total_levels, visible_items) = self.scan_repeated_counts(num_rows)?;
+            let max_items = total_levels.max(visible_items).max(num_rows);
+            let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
+                return Err(Error::internal(
+                    "FixedFullZipDecoder requires a fixed-width decompressor",
+                ));
+            };
+            let decompressed_visible = decompressor
+                .decoded_size_bytes(visible_items)
+                .or_else(|| {
+                    let bits = decompressor.bits_per_value();
+                    (bits > 0)
+                        .then(|| {
+                            visible_items
+                                .checked_mul(bits)
+                                .map(|total_bits| total_bits.div_ceil(8))
+                        })
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    Error::not_supported(
+                        "decoded_repeated_bytes: fixed full-zip decompressor does not report a reliable size"
+                            .to_string(),
+                    )
+                })?;
+            let stored_visible = visible_items
+                .checked_mul(self.bytes_per_value as u64)
+                .ok_or_else(overflow)?;
+            let mut bytes = decompressed_visible.max(stored_visible);
+            if expected_bits > 0 {
+                // Non-composite leaves (e.g. FixedSizeBinary / scalar primitives) materialize
+                // fixed-width placeholder slots for null leaf items as well as valid items;
+                // `max_items` bounds both valid and null leaf slots.
+                let all_slot_bytes = max_items
+                    .checked_mul(expected_bits)
+                    .ok_or_else(overflow)?
+                    .div_ceil(8);
+                bytes = bytes.max(all_slot_bytes);
+            }
+            return Ok(RepeatedSizeEstimate { bytes, max_items });
+        }
         if bits_per_value != Some(0)
             || self.details.def_meaning.as_ref() != [DefinitionInterpretation::AllValidItem]
             || self.details.bytes_per_word() != 0
@@ -1550,7 +1616,6 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
                 "Repeated byte planning is unavailable: expected a row-preserving fixed-width value plane",
             ));
         }
-        let overflow = || Error::not_supported("Repeated zipped byte count overflowed u64");
         let available = self
             .data
             .iter()

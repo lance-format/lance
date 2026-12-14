@@ -570,18 +570,37 @@ impl V20PageController for DeferredBinaryPageState {
             }
 
             let guard = LivePayloadGuard::new(&self.admission, payload_bytes);
-            self.chunks.lock().unwrap().insert(
-                rows_to_skip,
-                LoadedBinaryChunk {
-                    start_row: rows_to_skip,
-                    end_row,
-                    base_byte_offset,
-                    offsets: win,
-                    bytes_decoder,
-                    remaining_rows: num_rows,
-                    _guard: guard,
-                },
-            );
+            let _dropped = {
+                let mut chunks = self.chunks.lock().unwrap();
+                let mut dropped = Vec::new();
+                if let Some((&prev_key, prev)) = chunks.range_mut(..rows_to_skip).next_back()
+                    && prev.end_row > rows_to_skip
+                {
+                    let abandoned = prev.end_row - rows_to_skip;
+                    prev.end_row = rows_to_skip;
+                    prev.remaining_rows = prev.remaining_rows.saturating_sub(abandoned);
+                    if prev.remaining_rows == 0
+                        && let Some(c) = chunks.remove(&prev_key)
+                    {
+                        dropped.push(c._guard);
+                    }
+                }
+                if let Some(prev) = chunks.insert(
+                    rows_to_skip,
+                    LoadedBinaryChunk {
+                        start_row: rows_to_skip,
+                        end_row,
+                        base_byte_offset,
+                        offsets: win,
+                        bytes_decoder,
+                        remaining_rows: num_rows,
+                        _guard: guard,
+                    },
+                ) {
+                    dropped.push(prev._guard);
+                }
+                dropped
+            };
             Ok(())
         }
         .boxed()
