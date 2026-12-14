@@ -2175,21 +2175,8 @@ pub(super) fn empty_materialization_bytes(
     let bytes = match data_type {
         DataType::Null => return Ok(0),
         DataType::Boolean => buffer(rows.div_ceil(8))?,
-        // Placeholder conversion currently reserves stitch_offsets capacity in
-        // bytes as a count of offset elements. Preserve that retained allocation
-        // in this bound; ordinary all-null materialization does not rewrap it.
-        DataType::Utf8 | DataType::Binary => offsets(if mode != EmptyMaterialization::Null {
-            16
-        } else {
-            4
-        })?,
-        DataType::LargeUtf8 | DataType::LargeBinary => {
-            offsets(if mode != EmptyMaterialization::Null {
-                64
-            } else {
-                8
-            })?
-        }
+        DataType::Utf8 | DataType::Binary => offsets(4)?,
+        DataType::LargeUtf8 | DataType::LargeBinary => offsets(8)?,
         DataType::Dictionary(keys, values) => {
             let width = keys.byte_width_opt().ok_or_else(|| {
                 Error::not_supported(format!("Cannot size Dictionary key type {keys}"))

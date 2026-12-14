@@ -2565,11 +2565,14 @@ fn stitch_offsets<T: ArrowNativeType + std::ops::Add<Output = T> + std::ops::Sub
     if offsets.is_empty() {
         return (LanceBuffer::empty(), Vec::default());
     }
-    let len = offsets.iter().map(|b| b.len()).sum::<usize>();
+    let num_offsets = offsets
+        .iter()
+        .map(|buffer| buffer.len() / std::mem::size_of::<T>())
+        .sum::<usize>();
     // Note: we are making a copy here, even if there is only one input, because we want to
     // normalize that input if it doesn't start with zero.  This could be micro-optimized out
     // if needed.
-    let mut dest = Vec::with_capacity(len);
+    let mut dest = Vec::with_capacity(num_offsets);
     let mut byte_ranges = Vec::with_capacity(offsets.len());
 
     // We insert one leading 0 before processing any of the inputs
@@ -3608,6 +3611,11 @@ mod tests {
             vec![0, 5, 8],
             b"hellofoo",
         );
+        check(
+            vec![string.slice(1, 1), string2.slice(1, 0), string2.slice(1, 1)],
+            vec![0, 5, 8],
+            b"worldbar",
+        );
     }
 
     #[rstest]
@@ -3619,6 +3627,18 @@ mod tests {
     )]
     #[case::large_utf8(
         DataType::LargeUtf8,
+        Buffer::from_slice_ref([0_i64, 5, 10]),
+        64,
+        LanceBuffer::reinterpret_vec(vec![0_i64, 5])
+    )]
+    #[case::binary(
+        DataType::Binary,
+        Buffer::from_slice_ref([0_i32, 5, 10]),
+        32,
+        LanceBuffer::reinterpret_vec(vec![0_i32, 5])
+    )]
+    #[case::large_binary(
+        DataType::LargeBinary,
         Buffer::from_slice_ref([0_i64, 5, 10]),
         64,
         LanceBuffer::reinterpret_vec(vec![0_i64, 5])
@@ -3642,6 +3662,11 @@ mod tests {
 
         let data = data.as_variable_width().unwrap();
         assert_eq!(data.offsets, expected_offsets);
+        assert_eq!(
+            data.offsets.clone().into_buffer().capacity(),
+            expected_offsets.len(),
+            "offset capacity must be measured in bytes"
+        );
         assert_eq!(data.data, LanceBuffer::copy_slice(b"world"));
     }
 
