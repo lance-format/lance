@@ -816,6 +816,10 @@ and timestamp_col = timestamp '2021-01-01 00:00:00'
 and decimal_col = decimal(8,3) '1.000'
 ```
 
+A plain string compared with a date or timestamp column, such as
+`timestamp_col > '2021-01-01'`, is read as a date or a timestamp to match the
+column.
+
 A plain number in a comparison, `BETWEEN` or `IN` with a decimal column, such as
 `decimal_col < 0.055`, is compared exactly with the digits as written; it is not
 rounded to the column's scale or converted to a float. A number whose digits as
