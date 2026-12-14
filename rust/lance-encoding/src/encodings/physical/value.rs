@@ -17,7 +17,10 @@ use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_BYTES, MAX_MINIBLOCK_VALUES, MiniBlockChunk, MiniBlockCompressed,
     MiniBlockCompressionContext, MiniBlockCompressor,
 };
-use crate::encodings::physical::fixed_size_list::FixedSizeListShape;
+use crate::encodings::physical::block::CompressionConfig;
+use crate::encodings::physical::fixed_size_list::{
+    FixedSizeListShape, FixedSizeListValues, miniblock::ListLeafCodec,
+};
 use crate::format::EncodingUtils;
 use crate::format::metadata::compressive_encoding::Compression;
 use crate::format::metadata::{self, CompressiveEncoding};
@@ -619,10 +622,11 @@ impl MiniBlockCompressor for ValueEncoder {
     }
 }
 
-/// Raw fixed-size list values in unstable Lance 2.3 use a payload-free
-/// Constant leaf when all children are null.
-#[derive(Debug)]
-pub(crate) struct PlanarFixedSizeListEncoder;
+/// Planar lists compress whole rows and keep child validity outside the leaf codec.
+#[derive(Debug, Default)]
+pub(crate) struct PlanarFixedSizeListEncoder {
+    pub(crate) general: Option<CompressionConfig>,
+}
 
 impl MiniBlockCompressor for PlanarFixedSizeListEncoder {
     fn compress(
@@ -630,6 +634,13 @@ impl MiniBlockCompressor for PlanarFixedSizeListEncoder {
         context: MiniBlockCompressionContext,
         data: DataBlock,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        if let Some(config) = self.general
+            && let Some(values) = FixedSizeListValues::try_new(&data)?
+            && let Some(encoded) =
+                values.compress_miniblock_leaf(ListLeafCodec::General(config), context)?
+        {
+            return Ok(encoded);
+        }
         let DataBlock::FixedSizeList(fsl) = data else {
             return Err(Error::invalid_input(
                 "Expected fixed-size list values in the Planar mini-block encoder",

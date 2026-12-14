@@ -9,6 +9,7 @@ use lance_core::{Error, Result};
 use super::{FixedSizeListValues, validate_fixed_buffer};
 use crate::compression::{rle_is_applicable, rle_payload_lower_bound};
 use crate::compression_config::{AlpMode, BssMode, CompressionFieldParams};
+use crate::data::FixedWidthDataBlock;
 use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_BYTES, MAX_MINIBLOCK_VALUES, MiniBlockCompressed, MiniBlockCompressionContext,
 };
@@ -17,7 +18,8 @@ use crate::encodings::physical::block::{
     CompressionConfig, CompressionScheme, GeneralBufferCompressor,
 };
 use crate::encodings::physical::byte_stream_split::{
-    ByteStreamSplitEncoder, bss_mode_applies_to, should_use_bss, should_use_half_float_bss,
+    ByteStreamSplitEncoder, ListGeneralEncoder, bss_mode_applies_to, should_use_bss,
+    should_use_half_float_bss,
 };
 use crate::encodings::physical::rle::{RleEncoder, select_run_length_width};
 #[cfg(feature = "bitpacking")]
@@ -30,11 +32,32 @@ use crate::format::metadata::CompressiveEncoding;
 pub enum ListLeafCodec {
     Rle,
     Alp,
-    ByteStreamSplit(CompressionConfig),
+    /// General over split streams, or over Flat for single-byte items.
+    General(CompressionConfig),
     /// Each chunk packs its flattened items as one sequence. The leaf must have
     /// its masked items cleared, and is never wrapped in General compression.
     #[cfg(feature = "bitpacking")]
     Shifted(ShiftedBitpacking),
+}
+
+/// Explicit list compression is shared by layout selection and direct mini-block writes.
+pub(crate) fn explicit_list_compression(
+    leaf: &FixedWidthDataBlock,
+    is_half_float: bool,
+    params: &CompressionFieldParams,
+) -> Option<CompressionConfig> {
+    if params.bss != Some(BssMode::On) || params.axis_delta.is_some() {
+        return None;
+    }
+    let scheme = match params.compression.as_deref()? {
+        "lz4" => CompressionScheme::Lz4,
+        "zstd" => CompressionScheme::Zstd,
+        _ => return None,
+    };
+    (leaf.bits_per_value == 8
+        || should_use_bss(leaf, BssMode::On)
+        || (is_half_float && should_use_half_float_bss(leaf, BssMode::On)))
+    .then(|| CompressionConfig::new(scheme, params.compression_level))
 }
 
 /// Largest row that may use the default float split. Rows wider than 4 KiB use
@@ -52,8 +75,9 @@ impl FixedSizeListValues<'_> {
     ///
     /// `is_half_float` marks `Float16` and `lance.bfloat16` leaves, the only
     /// 16-bit values that may be split. With an explicit `lz4` or `zstd`
-    /// scheme, only ByteStreamSplit is tried. Otherwise RLE and ALP come first
-    /// when their estimates apply. For a float leaf whose BSS mode is not off
+    /// scheme, General wraps ByteStreamSplit or a single flat byte stream.
+    /// Otherwise RLE and ALP come first when their estimates apply. For a
+    /// float leaf whose BSS mode is not off
     /// (unless `skip_default_split` is set, e.g. when ShiftedBitpacking already
     /// gives strong lossless savings without general compression),
     /// ByteStreamSplit + LZ4 follows as the default split if
@@ -72,7 +96,10 @@ impl FixedSizeListValues<'_> {
         while let DataType::FixedSizeList(child, _) = leaf_type {
             leaf_type = child.data_type();
         }
-        let candidates = if let Some(scheme) = &params.compression {
+        let candidates = if params.bss == Some(BssMode::On) && params.compression.is_some() {
+            let config = explicit_list_compression(&self.leaf, is_half_float, params);
+            [config.map(ListLeafCodec::General), None, None]
+        } else if let Some(scheme) = &params.compression {
             // Wide integer tensors may already use per-row General or AxisDelta.
             // Leave that decision with the per-value encoder.
             let mode = params.bss.unwrap_or(BssMode::Auto);
@@ -84,7 +111,7 @@ impl FixedSizeListValues<'_> {
                 .ok()
                 .filter(|_| bss)
                 .map(|scheme| CompressionConfig::new(scheme, params.compression_level));
-            [config.map(ListLeafCodec::ByteStreamSplit), None, None]
+            [config.map(ListLeafCodec::General), None, None]
         } else {
             let is_float = matches!(leaf_type, DataType::Float32 | DataType::Float64);
             let split_allowed = cfg!(feature = "lz4")
@@ -113,7 +140,7 @@ impl FixedSizeListValues<'_> {
             [
                 rle.then_some(ListLeafCodec::Rle),
                 alp.then_some(ListLeafCodec::Alp),
-                split.map(ListLeafCodec::ByteStreamSplit),
+                split.map(ListLeafCodec::General),
             ]
         };
         Ok(candidates.into_iter().flatten())
@@ -135,7 +162,7 @@ impl FixedSizeListValues<'_> {
     ) -> Result<Option<CompressionConfig>> {
         let config = CompressionConfig::new(CompressionScheme::Lz4, None);
         let Some((rows, dimension)) =
-            self.plan_miniblock_leaf_rows(ListLeafCodec::ByteStreamSplit(config), context)?
+            self.plan_miniblock_leaf_rows(ListLeafCodec::General(config), context)?
         else {
             return Ok(None);
         };
@@ -162,7 +189,7 @@ impl FixedSizeListValues<'_> {
         let leaf_buffers = match codec {
             ListLeafCodec::Alp => 4,
             ListLeafCodec::Rle => 2,
-            ListLeafCodec::ByteStreamSplit(_) => 1,
+            ListLeafCodec::General(_) => 1,
             #[cfg(feature = "bitpacking")]
             ListLeafCodec::Shifted(_) => 1,
         };
@@ -260,8 +287,8 @@ impl FixedSizeListValues<'_> {
                         .compress_rows(&self.leaf, rows, dimension)?,
                 )
             }
-            ListLeafCodec::ByteStreamSplit(config) => {
-                ByteStreamSplitEncoder::new(self.leaf.bits_per_value as usize)
+            ListLeafCodec::General(config) => {
+                ListGeneralEncoder::new(self.leaf.bits_per_value as usize)
                     .compress_rows_with_general(&self.leaf, rows, dimension, config)?
             }
             #[cfg(feature = "bitpacking")]

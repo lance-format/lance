@@ -25,7 +25,10 @@ use lance_core::utils::parse::parse_env_as_bool;
 use lance_core::utils::tokio::spawn_cpu;
 
 use crate::buffer::LanceBuffer;
-use crate::compression::{CompressionStrategy, FixedPerValueDecompressor, compress_required_block};
+use crate::compression::{
+    CompressionStrategy, FixedPerValueDecompressor, compress_required_block,
+    try_planar_fixed_size_list_miniblock,
+};
 use crate::constants::{
     COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
     DICT_MAX_SIZE_META_KEY, DICT_SIZE_RATIO_META_KEY, DICT_VALUES_COMPRESSION_ENV_VAR,
@@ -1615,6 +1618,15 @@ impl PrimitiveStructuralEncoder {
 
         let compressor = if dictionary_data.is_some() {
             compression_strategy.create_dictionary_index_compressor(&field, &data)?
+        } else if matches!(&data, DataBlock::FixedSizeList(_))
+            && compression_strategy
+                .fixed_size_list_miniblock_params(&field)
+                .is_some()
+            && let Some(raw) = try_planar_fixed_size_list_miniblock(&data)
+        {
+            // Planar layout selection already compared the compressed page with
+            // raw storage. Retrying here could override its size decision.
+            raw
         } else {
             compression_strategy.create_miniblock_compressor(&field, &data)?
         };

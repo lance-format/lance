@@ -113,6 +113,38 @@ impl ByteStreamSplitEncoder {
     fn bytes_per_value(&self) -> usize {
         self.bits_per_value / 8
     }
+}
+
+/// General compression of whole list rows. A byte leaf already forms one
+/// stream, so it needs neither a transpose buffer nor a BSS descriptor.
+#[derive(Clone)]
+pub(crate) enum ListGeneralEncoder {
+    Flat8,
+    Split(ByteStreamSplitEncoder),
+}
+
+impl ListGeneralEncoder {
+    pub(crate) fn new(bits_per_value: usize) -> Self {
+        match bits_per_value {
+            8 => Self::Flat8,
+            bits => Self::Split(ByteStreamSplitEncoder::new(bits)),
+        }
+    }
+
+    fn bytes_per_value(&self) -> usize {
+        match self {
+            Self::Flat8 => 1,
+            Self::Split(encoder) => encoder.bytes_per_value(),
+        }
+    }
+
+    fn encoding(&self, config: CompressionConfig) -> Result<CompressiveEncoding> {
+        let leaf = match self {
+            Self::Flat8 => EncodingUtils::flat(8, None),
+            Self::Split(encoder) => EncodingUtils::byte_stream_split(encoder.bits_per_value as u64),
+        };
+        EncodingUtils::wrapped(config, leaf)
+    }
 
     fn compress_chunk_range(
         &self,
@@ -126,37 +158,49 @@ impl ByteStreamSplitEncoder {
         let byte_lo = chunk_lo * bytes_per_chunk;
         let byte_hi = (chunk_hi * bytes_per_chunk).min(data.len());
         let slice = &data[byte_lo..byte_hi];
-        let mut split = vec![0; bytes_per_chunk.min(slice.len())];
         let mut compressed = Vec::with_capacity(slice.len());
         let mut chunks = Vec::with_capacity(chunk_hi - chunk_lo);
-        for input in slice.chunks(bytes_per_chunk) {
-            let output = &mut split[..input.len()];
-            // SAFETY: input and output are separate buffers of equal length. Each
-            // contains a whole number of rows, and thus of fixed-width leaf values.
-            unsafe {
-                split_streams(
-                    input.as_ptr(),
-                    output.as_mut_ptr(),
-                    input.len() / self.bytes_per_value(),
-                    self.bytes_per_value(),
-                );
-            }
+        let mut compress = |input: &[u8]| -> Result<()> {
             let start = compressed.len();
-            compressor.compress(output, &mut compressed)?;
-            let bytes = u32::try_from(compressed.len() - start).map_err(|_| {
-                Error::invalid_input("FSL byte-stream-split buffer exceeds u32 bytes")
-            })?;
+            compressor.compress(input, &mut compressed)?;
+            let bytes = u32::try_from(compressed.len() - start)
+                .map_err(|_| Error::invalid_input("Compressed FSL buffer exceeds u32 bytes"))?;
             chunks.push(MiniBlockChunk {
                 buffer_sizes: vec![bytes],
                 log_num_values: MiniBlockChunk::log_for_fixed_width_chunk(
                     (input.len() / bytes_per_row) as u64,
                 ),
             });
+            Ok(())
+        };
+        let mut inputs = slice.chunks(bytes_per_chunk);
+        match self {
+            Self::Flat8 => inputs.try_for_each(compress)?,
+            Self::Split(encoder) => {
+                let width = encoder.bytes_per_value();
+                let mut split = vec![0; bytes_per_chunk.min(slice.len())];
+                for input in inputs {
+                    let output = &mut split[..input.len()];
+                    // SAFETY: input and output are separate buffers of equal length. Each
+                    // contains a whole number of rows, and thus of fixed-width leaf values.
+                    unsafe {
+                        split_streams(
+                            input.as_ptr(),
+                            output.as_mut_ptr(),
+                            input.len() / width,
+                            width,
+                        );
+                    }
+                    compress(output)?;
+                }
+            }
         }
         Ok((compressed, chunks))
     }
+}
 
-    /// Estimate the savings of [`Self::compress_rows_with_general`] from a few chunks.
+impl ByteStreamSplitEncoder {
+    /// Estimate the savings of list compression from a few chunks.
     ///
     /// Splits and compresses up to [`PROBE_WINDOWS`] windows taken at evenly spaced
     /// chunk starts, each at most [`PROBE_WINDOW_BYTES`] of the chunk, and returns
@@ -199,8 +243,10 @@ impl ByteStreamSplitEncoder {
         }
         Ok((raw_bytes, compressed.len()))
     }
+}
 
-    /// Split whole FSL rows into byte streams, then compress each split chunk independently.
+impl ListGeneralEncoder {
+    /// Compress independent chunks of whole FSL rows.
     pub(super) fn compress_rows_with_general(
         &self,
         data: &FixedWidthDataBlock,
@@ -224,10 +270,7 @@ impl ByteStreamSplitEncoder {
         if compressed.len() >= data.data.len() {
             return Ok(None);
         }
-        let encoding = EncodingUtils::wrapped(
-            config,
-            EncodingUtils::byte_stream_split(self.bits_per_value as u64),
-        )?;
+        let encoding = self.encoding(config)?;
         Ok(Some((
             MiniBlockCompressed {
                 data: vec![LanceBuffer::from(compressed)],
@@ -291,10 +334,7 @@ impl ByteStreamSplitEncoder {
             if compressed.len() >= total {
                 return Ok(None);
             }
-            let encoding = EncodingUtils::wrapped(
-                config,
-                EncodingUtils::byte_stream_split(self.bits_per_value as u64),
-            )?;
+            let encoding = self.encoding(config)?;
             return Ok(Some((
                 MiniBlockCompressed {
                     data: vec![LanceBuffer::from(compressed)],
@@ -346,10 +386,7 @@ impl ByteStreamSplitEncoder {
             Ok::<_, Error>((compressed, chunks))
         })
         .await?;
-        let encoding = EncodingUtils::wrapped(
-            config,
-            EncodingUtils::byte_stream_split(self.bits_per_value as u64),
-        )?;
+        let encoding = self.encoding(config)?;
         Ok(Some((
             MiniBlockCompressed {
                 data: vec![LanceBuffer::from(compressed)],
@@ -359,7 +396,9 @@ impl ByteStreamSplitEncoder {
             encoding,
         )))
     }
+}
 
+impl ByteStreamSplitEncoder {
     fn max_chunk_size(&self) -> usize {
         // For ByteStreamSplit, total bytes = bytes_per_value * chunk_size
         // MAX_MINIBLOCK_BYTES = 8186
@@ -1683,7 +1722,7 @@ mod tests {
             num_values: num_values as u64,
             block_info: BlockInfo::new(),
         };
-        let encoder = ByteStreamSplitEncoder::new(32);
+        let encoder = ListGeneralEncoder::new(32);
         let config = CompressionConfig::new(scheme, None);
 
         let seq = encoder
@@ -1760,7 +1799,7 @@ mod tests {
         let items_per_row = 1024usize;
         let rows = PARALLEL_MIN_BYTES / (items_per_row * 4);
         let raw = LanceBuffer::from(vec![0u8; PARALLEL_MIN_BYTES]);
-        let encoder = ByteStreamSplitEncoder::new(32);
+        let encoder = ListGeneralEncoder::new(32);
         let config = CompressionConfig::new(CompressionScheme::Lz4, None);
         let failing: Arc<dyn BufferCompressor> = Arc::new(FailingCompressor);
 
