@@ -303,8 +303,10 @@ async fn test_one_provider_imported_twice(#[values(false, true)] drop_first_impo
         (second, first)
     };
     drop(dropped);
+    // Keep the registry, and with it the remaining import, alive until the check below.
+    let registry = registry(kept);
     let (store, _) = ObjectStore::from_uri_and_params(
-        registry(kept),
+        registry.clone(),
         "fixture://bucket",
         &ObjectStoreParams::default(),
     )
@@ -321,6 +323,7 @@ async fn test_one_provider_imported_twice(#[values(false, true)] drop_first_impo
     assert_eq!(counters.dropped_providers.load(Ordering::SeqCst), 0);
 
     drop(store);
+    drop(registry);
     wait_until("the fixture dropped its provider", || {
         counters.dropped_providers.load(Ordering::SeqCst) == 1
     });
