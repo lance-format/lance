@@ -270,7 +270,9 @@ class KMeans:
                 chunk = chunk[valid_mask]
                 ids = ids[valid_mask]
 
-            total_dist += dists.nansum()
+            # A float16 batch sum can overflow before reaching total_dist.
+            sum_dtype = torch.float32 if dists.dtype == torch.float16 else None
+            total_dist += dists.nansum(dtype=sum_dtype)
             if ones.shape[0] < ids.shape[0]:
                 ones = torch.ones(len(ids), out=ones, device=self.device)
 

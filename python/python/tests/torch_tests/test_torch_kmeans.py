@@ -47,6 +47,17 @@ def test_kmeans_fit_sliced_fixed_size_list():
     assert model.centroids.tolist() == [[0, 1], [9, 0]]
 
 
+def test_kmeans_float16_total_distance():
+    # Each squared distance fits in float16, but their sum does not.
+    data = torch.tensor([[128, 0], [-128, 0], [0, 128], [0, -128]], dtype=torch.float16)
+    model = KMeans(1, centroids=torch.zeros_like(data[:1]), max_iters=3, device="cpu")
+
+    model.fit(data)
+
+    assert model.total_distance == 65536
+    assert model.centroids.dtype == torch.float16
+
+
 def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
     # For vectors with norm > 1 the dot distance (1 - x.y) sums to a negative
     # value, which must not be treated as converged before the first update.
