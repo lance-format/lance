@@ -1622,15 +1622,26 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
             .ok_or_else(|| {
                 Error::not_supported("Fixed zipped decompressor has no decoded-size bound")
             })?;
-        // The builder starts with an exact codec reservation or twice the zipped
-        // bytes. Geometric growth and Arrow rounding can retain additional space.
+        // Match the reservation selected by FixedFullZipDecodeTask. Control
+        // words can suppress values, so its reservation count can be smaller
+        // than max_items, which also includes empty/null markers.
+        let reservation_items = if self.details.bytes_per_word() == 0 {
+            num_rows
+        } else {
+            stored_bytes / self.total_bytes_per_value as u64
+        };
+        let reservation_bytes = decompressor
+            .decoded_size_bytes(reservation_items)
+            .or_else(|| stored_bytes.checked_mul(2))
+            .ok_or_else(overflow)?;
+        // Per-buffer growth can retain up to twice the decoded values in
+        // addition to unused reservations. Zero-width requests account for
+        // materialized values in the enclosing field, leaving one growth
+        // allowance here. Other requests account for both allowances here.
+        let growth_factor = if bits_per_value == Some(0) { 1 } else { 2 };
         let bytes = decoded_bytes
-            .checked_mul(2)
-            .and_then(|bytes| {
-                stored_bytes
-                    .checked_mul(2)
-                    .and_then(|stored| bytes.checked_add(stored))
-            })
+            .checked_mul(growth_factor)
+            .and_then(|bytes| bytes.checked_add(reservation_bytes))
             .and_then(|bytes| {
                 (self.details.def_meaning.len() as u64)
                     .checked_add(1)?
