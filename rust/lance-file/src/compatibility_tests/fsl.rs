@@ -15,7 +15,8 @@ use lance_encoding::{
     compression::BlockCompressor,
     compression_config::{AlpMode, CompressionFieldParams, CompressionParams},
     constants::{
-        AXIS_DELTA_META_KEY, BSS_META_KEY, COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY,
+        AXIS_DELTA_META_KEY, BSS_META_KEY, COMPRESSION_META_KEY, MINICHUNK_SIZE_META_KEY,
+        STRUCTURAL_ENCODING_META_KEY,
     },
     data::{BlockInfo, DataBlock, FixedWidthDataBlock},
     decoder::{ColumnInfo, PageEncoding, PageInfo},
@@ -2099,30 +2100,38 @@ async fn integer_fsl_writer_explicit_codec(
 }
 
 #[tokio::test]
-async fn integer_fsl_writer_preserves_pcodec_type_error() {
+async fn integer_fsl_writer_uses_pcodec_chunk_target() {
     let items = Arc::new(UInt64Array::from(integer_words(ROWS * 2048, 17)));
+    let validity = NullBuffer::from_iter((0..ROWS).map(|i| i != 5));
     let batch = integer_fsl_batch(
-        integer_fsl_array(&[2048], items, &[]),
-        HashMap::from([(COMPRESSION_META_KEY.to_owned(), "pcodec".to_owned())]),
+        integer_fsl_array(&[2048], items, &[Some(validity)]),
+        HashMap::from([
+            (COMPRESSION_META_KEY.to_owned(), "pcodec".to_owned()),
+            (
+                MINICHUNK_SIZE_META_KEY.to_owned(),
+                (4 * 2048 * 8).to_string(),
+            ),
+        ]),
     );
-    let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
     let fs = FsFixture::default();
-    let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
-    let mut writer =
-        versions::v2_3::create_writer(object_writer, schema, Default::default()).unwrap();
-    let error = async {
-        writer.write_batch(&batch).await?;
-        writer.finish().await
-    }
-    .await
-    .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-    assert!(
-        error
-            .to_string()
-            .contains("pcodec compression requires float16, float32 or float64"),
-        "{error}"
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let page = &reader.metadata().column_infos[0].page_infos[0];
+    let (_, values) = planar_values(page);
+    let pb23::value_plane::Codec::Chunked(chunked) = values else {
+        panic!("expected chunked pcodec, got {values:?}");
+    };
+    assert_eq!(
+        chunked.compression.as_ref().unwrap(),
+        &EncodingUtils::pcodec(EncodingUtils::fsl(
+            2048,
+            false,
+            EncodingUtils::flat(64, None)
+        ))
     );
+    // Four complete rows per chunk instead of two at the default 32 KiB.
+    assert_eq!(page.buffer_offsets_and_sizes[0].1, 3 * 4);
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
 }
 
 #[rstest]

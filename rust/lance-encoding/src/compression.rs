@@ -1056,7 +1056,8 @@ pub fn try_alp_miniblock(
 
 /// Select Pcodec compression when the field requests `compression=pcodec`.
 ///
-/// Pcodec applies to float16/float32/float64 values and fixed-size lists of them.
+/// Pcodec applies to integers, floats, dates, times, timestamps, durations,
+/// Decimal128, Decimal256 and fixed-size lists of these types.
 /// Requests for other types return an error. Lists with null items fall back to
 /// another encoding. For an eligible page, a build that omits the `pcodec` Cargo
 /// feature returns [`Error::NotSupported`].
@@ -1072,12 +1073,22 @@ pub fn try_pcodec_miniblock(
     while let DataType::FixedSizeList(item, _) = item_type {
         item_type = item.data_type().clone();
     }
-    if !matches!(
-        item_type,
-        DataType::Float16 | DataType::Float32 | DataType::Float64
-    ) {
+    if !item_type.is_integer()
+        && !item_type.is_floating()
+        && !matches!(
+            item_type,
+            DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(..)
+                | DataType::Duration(_)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        )
+    {
         return Err(Error::invalid_input(format!(
-            "pcodec compression requires float16, float32 or float64 values or fixed-size lists of them, \
+            "pcodec compression requires supported numeric or temporal values or fixed-size lists of them, \
              but field '{}' has type {}",
             field.name,
             field.data_type()
@@ -1094,9 +1105,9 @@ pub fn try_pcodec_miniblock(
     }
     #[cfg(feature = "pcodec")]
     {
-        Ok(Some(Box::new(PcodecMiniBlockEncoder::try_new(
-            params.compression_level,
-        )?)))
+        Ok(Some(Box::new(
+            PcodecMiniBlockEncoder::try_new(params.compression_level)?.with_item_type(&item_type),
+        )))
     }
     #[cfg(not(feature = "pcodec"))]
     {
