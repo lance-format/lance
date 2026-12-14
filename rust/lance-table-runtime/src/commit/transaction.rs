@@ -1399,13 +1399,7 @@ async fn commit_transaction_inner(
             }
             CommitError::OtherError(err) => {
                 if conditional_commit {
-                    if attempt.publication == ManifestPublication::NotPublished {
-                        return Err(Error::retryable_commit_conflict_source(
-                            target_version,
-                            Box::new(err),
-                        ));
-                    }
-                    return Err(Error::commit_status_unknown_source(
+                    return Err(Error::retryable_commit_conflict_source(
                         target_version,
                         Box::new(err),
                     ));
