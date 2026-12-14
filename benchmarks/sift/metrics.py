@@ -62,7 +62,7 @@ def test_dataset(
     query_vectors: ndarray
         Query vectors
     ground_truth: ndarray
-        Ground truth computed by brute force KNN
+        Lance row IDs returned by ground_truth for the same dataset version
     k: int
         Number of nearest neighbors to search for
     nprobes: int
@@ -81,6 +81,7 @@ def test_dataset(
         actual_sorted.append(ground_truth[i, :k])
         start = time.time()
         rs = dataset.to_table(
+            with_row_id=True,
             nearest={
                 "column": "vector",
                 "q": q,
@@ -91,7 +92,7 @@ def test_dataset(
         )
         end = time.time()
         tot += end - start
-        results.append(rs["id"].combine_chunks().to_numpy())
+        results.append(rs["_rowid"].combine_chunks().to_numpy())
     avg_latency = tot / ground_truth.shape[0]
     recalls = recall(np.array(actual_sorted), np.array(results))
     return recalls.mean(), avg_latency
