@@ -3577,22 +3577,37 @@ impl StorageOptions {
     }
 
     /// Create a new instance of [`StorageOptions`]
+    ///
+    /// Environment variables supply `allow_http`, `client_max_retries` and
+    /// `client_retry_timeout` only when the caller has not set them, in any case
+    /// or spelling the readers accept.
     pub fn new(options: HashMap<String, String>) -> Self {
         let mut options = options;
-        if let Ok(value) = std::env::var("AZURE_STORAGE_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
+        if !options
+            .keys()
+            .any(|key| key.to_ascii_lowercase().contains("allow_http"))
+        {
+            // AWS_ALLOW_HTTP wins over the Azure variables, as before.
+            let env_value = [
+                "AWS_ALLOW_HTTP",
+                "AZURE_STORAGE_USE_HTTP",
+                "AZURE_STORAGE_ALLOW_HTTP",
+            ]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok());
+            if let Some(value) = env_value {
+                options.insert("allow_http".into(), value);
+            }
         }
-        if let Ok(value) = std::env::var("AZURE_STORAGE_USE_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("AWS_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_MAX_RETRIES") {
-            options.insert("client_max_retries".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_RETRY_TIMEOUT") {
-            options.insert("client_retry_timeout".into(), value);
+        for (option, env_key) in [
+            ("client_max_retries", "OBJECT_STORE_CLIENT_MAX_RETRIES"),
+            ("client_retry_timeout", "OBJECT_STORE_CLIENT_RETRY_TIMEOUT"),
+        ] {
+            if !options.keys().any(|key| key.eq_ignore_ascii_case(option))
+                && let Ok(value) = std::env::var(env_key)
+            {
+                options.insert(option.into(), value);
+            }
         }
         Self(options)
     }
@@ -6642,6 +6657,49 @@ mod tests {
             store.read_one_all(&destination).await.unwrap().as_ref(),
             contents
         );
+    }
+
+    #[test]
+    #[serial(object_store_client_env)]
+    fn test_explicit_storage_options_override_environment_defaults() {
+        const ENV_KEYS: [&str; 3] = [
+            "OBJECT_STORE_CLIENT_MAX_RETRIES",
+            "OBJECT_STORE_CLIENT_RETRY_TIMEOUT",
+            "AWS_ALLOW_HTTP",
+        ];
+        let previous: Vec<_> = ENV_KEYS.map(std::env::var_os).into();
+        // SAFETY: this serialized test is the only test that mutates these
+        // environment variables, and it restores them before returning.
+        unsafe {
+            std::env::set_var("OBJECT_STORE_CLIENT_MAX_RETRIES", "1");
+            std::env::set_var("OBJECT_STORE_CLIENT_RETRY_TIMEOUT", "5");
+            std::env::set_var("AWS_ALLOW_HTTP", "true");
+        }
+
+        let explicit = StorageOptions::new(HashMap::from([
+            ("CLIENT_MAX_RETRIES".to_string(), "10".to_string()),
+            ("client_retry_timeout".to_string(), "60".to_string()),
+            ("aws_allow_http".to_string(), "false".to_string()),
+        ]));
+        let defaulted = StorageOptions::new(HashMap::new());
+
+        // SAFETY: restore the process environment before asserting.
+        unsafe {
+            for (key, value) in ENV_KEYS.iter().zip(previous) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+
+        assert_eq!(explicit.client_max_retries(), 10);
+        assert_eq!(explicit.client_retry_timeout(), 60);
+        assert!(!explicit.allow_http());
+        // The environment still supplies values the caller did not set.
+        assert_eq!(defaulted.client_max_retries(), 1);
+        assert_eq!(defaulted.client_retry_timeout(), 5);
+        assert!(defaulted.allow_http());
     }
 
     #[test]
