@@ -34,10 +34,18 @@ use crate::{Dataset, session::Session};
 /// write on automatic cleanup. A fast cleanup pass (the common case) still
 /// finishes and logs inline within this budget. A slow one -- e.g. listing a
 /// long manifest history on a throttled or high-latency object store -- is
-/// left running in the background instead of holding the caller's `add`/
-/// `delete` call for as long as the cleanup takes.
+/// cancelled instead of holding the caller's `add`/`delete` call for as long
+/// as the cleanup takes.
 ///
-/// Shortened under `#[cfg(test)]` so tests can exercise the background path
+/// Cleanup is cancelled, not backgrounded, past this budget: it never
+/// deletes anything after the triggering write has returned. A later
+/// operation (e.g. a `restore`) can republish a reference to a file that an
+/// in-progress cleanup pass already decided was an orphan; running the
+/// destructive part of cleanup only while its own commit's caller is still
+/// waiting keeps that decision from going stale underneath a write that has
+/// already succeeded.
+///
+/// Shortened under `#[cfg(test)]` so tests can exercise the cancellation path
 /// with an injected delay of tens of milliseconds instead of real seconds.
 #[cfg(not(test))]
 #[allow(clippy::redundant_pub_crate)] // re-exported crate-wide in `io::commit` for tests
@@ -46,13 +54,13 @@ pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_secs(5);
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_millis(200);
 
-/// Tables with a backgrounded auto-cleanup task currently running, keyed by
-/// base table URI. Bounds ownership of automatic cleanup to at most one
-/// in-flight background task per table: if a commit's cleanup is still
-/// running in the background when a later commit on the same table also
-/// exceeds [`AUTO_CLEANUP_INLINE_BUDGET`], the later commit leaves cleanup to
-/// the task already running rather than starting a second, uncoordinated
-/// sweep over the same manifest history.
+/// Tables with an auto-cleanup pass currently running, keyed by base table
+/// URI. Bounds ownership of automatic cleanup to at most one in-flight pass
+/// per table: if one commit's cleanup is still running (within its own
+/// inline budget) when another commit lands on the same table -- from a
+/// concurrent writer -- the second commit leaves cleanup to the pass already
+/// running rather than starting a second, uncoordinated sweep over the same
+/// manifest history.
 #[allow(clippy::redundant_pub_crate)] // re-exported crate-wide in `io::commit` for tests
 pub(crate) static CLEANUP_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -272,22 +280,18 @@ impl CommitLifecycleHook for LanceCommitHook {
                 return;
             }
         }
-        let manifest = manifest.clone();
-        let cleanup = tokio::spawn(async move {
-            let _guard = CleanupInFlightGuard(table_uri);
-            auto_cleanup_hook(&dataset, &manifest).await
-        });
+        let _guard = CleanupInFlightGuard(table_uri);
+        // Run cleanup directly (not spawned) so that timing out below drops
+        // -- and so cancels -- it, rather than detaching it to keep deleting
+        // files in the background after this function returns.
+        let cleanup = auto_cleanup_hook(&dataset, manifest);
         match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, cleanup).await {
-            Ok(Ok(Ok(Some(stats)))) => log::info!("Auto cleanup triggered: {:?}", stats),
-            Ok(Ok(Ok(None))) => {}
-            Ok(Ok(Err(e))) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
-            Ok(Err(join_err)) => log::warn!(
-                "Auto cleanup task panicked after a successful commit: {}",
-                join_err
-            ),
+            Ok(Ok(Some(stats))) => log::info!("Auto cleanup triggered: {:?}", stats),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
             Err(_) => log::warn!(
-                "Auto cleanup did not finish within {:?} of a successful commit; \
-                 it is continuing in the background instead of blocking the write",
+                "Auto cleanup did not finish within {:?} of a successful commit; cancelling \
+                 it instead of letting it keep deleting files after the write has returned",
                 AUTO_CLEANUP_INLINE_BUDGET
             ),
         }
