@@ -103,6 +103,9 @@ mod adaptive_probe;
 mod batch;
 mod batch_probe;
 mod batch_quantized;
+mod direct_take;
+#[cfg(test)]
+mod direct_take_tests;
 #[cfg(test)]
 mod empty_prefilter_tests;
 mod refine;
@@ -146,6 +149,7 @@ pub struct AnnIndexMetrics {
     index_metrics: IndexMetrics,
     partitions_searched: Count,
     segments_skipped: Count,
+    direct_take_rows: Count,
     baseline_metrics: BaselineMetrics,
 }
 
@@ -155,6 +159,7 @@ impl AnnIndexMetrics {
             index_metrics: IndexMetrics::new(metrics, partition),
             partitions_searched: metrics.new_count(PARTITIONS_SEARCHED_METRIC, partition),
             segments_skipped: metrics.new_count(INDEX_SEGMENTS_SKIPPED_METRIC, partition),
+            direct_take_rows: metrics.new_count(direct_take::DIRECT_TAKE_ROWS_METRIC, partition),
             baseline_metrics: BaselineMetrics::new(metrics, partition),
         }
     }
@@ -3886,6 +3891,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             })
             .try_flatten();
         let memory = PartitionSearchMemory::for_pool(context.memory_pool());
+        let memory_pool = context.memory_pool().clone();
         let pre_filter = build_prefilter(
             context,
             partition,
@@ -3898,6 +3904,14 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             },
             &self.metrics,
         )?;
+        let direct_take_vec_bytes = direct_take::plan_eligible_vector_byte_width(
+            ds.as_ref(),
+            &indices,
+            &query,
+            quantized_refine_factor,
+            self.external_mask.as_ref(),
+            pre_filter.as_ref(),
+        );
         let indices_by_uuid = Arc::new(
             indices
                 .iter()
@@ -3909,6 +3923,595 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let state = Arc::new(ANNIvfEarlySearchResults::new(indices.len(), query.k));
         let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
         let opened_indices = self.opened_indices.clone();
+
+        if let Some(vector_byte_width) = direct_take_vec_bytes {
+            let original_query = query.clone();
+            let direct_or_ivf = stream::once(async move {
+                let raw_segments: Vec<_> = per_index_stream.try_collect().await?;
+                if raw_segments.is_empty() {
+                    return Ok::<
+                        stream::BoxStream<'static, DataFusionResult<RecordBatch>>,
+                        DataFusionError,
+                    >(stream::empty().boxed());
+                }
+
+                struct PreparedSegment {
+                    part_ids: Arc<UInt32Array>,
+                    q_c_dists: Arc<Float32Array>,
+                    index_uuid: Uuid,
+                    index_metadata: IndexMetadata,
+                    segment_pre_filter: Arc<dyn PreFilter>,
+                    raw_index: Arc<dyn VectorIndex>,
+                    query: Query,
+                    policy_applied: bool,
+                }
+
+                let mut prepared = Vec::with_capacity(raw_segments.len());
+                for (part_ids, q_c_dists, index_uuid) in raw_segments {
+                    let index_metadata = indices_by_uuid
+                        .get(&index_uuid)
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(format!(
+                                "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
+                            ))
+                        })?
+                        .clone();
+                    let segment_pre_filter = prefilter_for_segment(
+                        ds.clone(),
+                        &index_metadata,
+                        pre_filter.clone(),
+                    )
+                    .await?;
+                    let cached_index = opened_indices
+                        .as_ref()
+                        .and_then(|cache| cache.lock().ok())
+                        .and_then(|mut guard| guard.remove(&index_uuid));
+                    let raw_index = if let Some(index) = cached_index {
+                        index
+                    } else {
+                        let _open_timer =
+                            IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
+                        ds.open_vector_index_for_query(&column, &index_uuid, &metrics.index_metrics)
+                            .await?
+                    };
+                    let mut seg_query = query.clone();
+                    if let Some(ef) = delta_efs.get(&index_uuid) {
+                        seg_query.ef = Some(*ef);
+                    }
+                    prepared.push(PreparedSegment {
+                        part_ids,
+                        q_c_dists,
+                        index_uuid,
+                        index_metadata,
+                        segment_pre_filter,
+                        raw_index,
+                        query: seg_query,
+                        policy_applied: false,
+                    });
+                }
+
+                let any_pre_transform = prepared.iter().any(|s| {
+                    s.raw_index
+                        .as_any()
+                        .is::<lance_index::vector::pretransform::PreTransformIndex>()
+                });
+                // Preserve streaming overlap whenever ANY segment would overlap partition
+                // I/O with a pending prefilter: either partition-parallel / non-shared-heap
+                // paths (`prepare_partition` try_join!) OR request-planned partition preloads
+                // (`IVFIndex::preloads_partitions`).
+                let would_lose_overlap = prepared.iter().any(|s| {
+                    let qp = effective_query_parallelism(
+                        &s.query,
+                        s.raw_index.as_ref(),
+                        target_partitions,
+                    );
+                    qp > 1
+                        || !s.raw_index.supports_batch_partition_search()
+                        || s.raw_index.preloads_partitions()
+                });
+
+                if !any_pre_transform && (!would_lose_overlap || pre_filter.is_ready()) {
+                    pre_filter.wait_for_ready().await?;
+                    if pre_filter.selects_nothing() {
+                        metrics.segments_skipped.add(prepared.len());
+                        return DataFusionResult::Ok(stream::empty().boxed());
+                    }
+                    if pre_filter.is_exact_mask() {
+                        let mask = pre_filter.mask();
+                        if let Some(m) = mask.max_len().map(|len| len as usize)
+                            && m > 0
+                            && m <= direct_take::MAX_DIRECT_TAKE_ROWS
+                            && m.saturating_mul(vector_byte_width)
+                                <= direct_take::MAX_DIRECT_TAKE_BYTES
+                        {
+                            let mut ivf_work = direct_take::IvfGuaranteedWork::default();
+                            for seg in &mut prepared {
+                                seg.query = normalize_query_for_index(
+                                    seg.raw_index.as_ref(),
+                                    seg.query.clone(),
+                                )?;
+                                let policy = AutoProbePolicy::from_env(
+                                    &seg.query,
+                                    seg.raw_index.as_ref(),
+                                    pre_filter.as_ref(),
+                                    seg.segment_pre_filter.as_ref(),
+                                )
+                                .await?;
+                                policy.apply(
+                                    &mut seg.query,
+                                    seg.q_c_dists.values(),
+                                    seg.raw_index.metric_type(),
+                                );
+                                seg.policy_applied = true;
+
+                                let min_probes =
+                                    seg.query.minimum_nprobes.min(seg.part_ids.len());
+                                if min_probes == 0 {
+                                    continue;
+                                }
+                                let cold_probes = seg
+                                    .raw_index
+                                    .count_cold_partitions(&seg.part_ids.values()[..min_probes]);
+                                let warm_probes = min_probes.saturating_sub(cold_probes);
+                                ivf_work.total_min_probes += min_probes;
+                                ivf_work.cold_min_probes += cold_probes;
+                                ivf_work.warm_min_probes += warm_probes;
+                                if cold_probes > 0
+                                    && let Ok(Some(payload_bytes)) =
+                                        seg.raw_index.ivf_partition_payload_bytes()
+                                {
+                                    let total_bytes: u64 = (0..min_probes)
+                                        .filter_map(|i| {
+                                            payload_bytes
+                                                .get(seg.part_ids.value(i) as usize)
+                                                .copied()
+                                        })
+                                        .sum();
+                                    ivf_work.cold_ivf_bytes =
+                                        ivf_work.cold_ivf_bytes.saturating_add(
+                                            total_bytes.saturating_mul(cold_probes as u64)
+                                                / (min_probes as u64),
+                                        );
+                                }
+                                if warm_probes > 0 {
+                                    let total_rows: usize = (0..min_probes)
+                                        .map(|i| {
+                                            seg.raw_index
+                                                .partition_size(seg.part_ids.value(i) as usize)
+                                        })
+                                        .sum();
+                                    ivf_work.warm_ivf_rows = ivf_work
+                                        .warm_ivf_rows
+                                        .saturating_add(
+                                            total_rows.saturating_mul(warm_probes) / min_probes,
+                                        );
+                                }
+                            }
+
+                            if let Some(take_io) = direct_take::estimate_take_io(
+                                ds.as_ref(),
+                                mask.as_ref(),
+                                m,
+                                vector_byte_width,
+                            ) {
+                                if direct_take::DirectTakeCostConfig::DEFAULT.should_direct_take(
+                                    m,
+                                    &take_io,
+                                    &ivf_work,
+                                ) {
+                                    let opened_pairs: Vec<(Uuid, Arc<dyn VectorIndex>)> = prepared
+                                        .iter()
+                                        .map(|s| (s.index_uuid, s.raw_index.clone()))
+                                        .collect();
+                                    let batch = direct_take::execute_direct_take(
+                                        ds,
+                                        &indices,
+                                        &opened_pairs,
+                                        &original_query,
+                                        mask.as_ref(),
+                                        vector_byte_width,
+                                        &metrics,
+                                        &memory_pool,
+                                    )
+                                    .await?;
+                                    return DataFusionResult::Ok(
+                                        stream::once(async move { Ok(batch) }).boxed(),
+                                    );
+                                }
+
+                                // Post-Wave-1 Tier 2 late-wave bypass:
+                                // Only buffers tiny Wave-1 output when the exact mask is tightly
+                                // clustered (<= 4 frags, <= 16 MiB), actual remaining probe budget
+                                // exists, the <= k shortcut will not handle it, and at least one
+                                // remaining late-wave partition is cold (0% overhead on warm-IVF,
+                                // scattered, unfiltered, or fixed-probe queries).
+                                let budget = LateSearchBudget::new(&mask, original_query.k)
+                                    .with_distance_range_of(&original_query);
+                                let has_cold_late_budget = take_io.distinct_fragments <= 4
+                                    && take_io.take_bytes <= direct_take::MAX_DIRECT_TAKE_BYTES
+                                    && !budget.emits_unseen_rows(0)
+                                    && prepared.iter().any(|seg| {
+                                        let max_p = seg
+                                            .query
+                                            .maximum_nprobes
+                                            .unwrap_or(seg.part_ids.len())
+                                            .min(seg.part_ids.len());
+                                        let min_p = seg.query.minimum_nprobes.min(max_p);
+                                        max_p > min_p
+                                            && seg.raw_index.count_cold_partitions(
+                                                &seg.part_ids.values()[min_p..max_p],
+                                            ) > 0
+                                    });
+                                if has_cold_late_budget {
+                                    struct Wave1SegmentState {
+                                        seg: PreparedSegment,
+                                        seg_mask: Option<Arc<RowAddrMask>>,
+                                        segment_pre_filter: Arc<dyn PreFilter>,
+                                        seg_memory: Option<SegmentSearchMemory>,
+                                    }
+
+                                    let mut wave1_states = Vec::with_capacity(prepared.len());
+                                    let mut early_streams = Vec::with_capacity(prepared.len());
+                                    for seg in prepared {
+                                        let seg_mask =
+                                            if restricted_segments.contains(&seg.index_uuid) {
+                                                segment_ownership_mask(&ds, &seg.index_metadata)
+                                                    .await?
+                                            } else {
+                                                None
+                                            };
+                                        let segment_pre_filter = if seg
+                                            .raw_index
+                                            .supports_prepared_partition_search()
+                                            && seg.query.k != 0
+                                            && seg.query.refine_factor != Some(0)
+                                            && !seg.segment_pre_filter.is_empty()
+                                            && !seg.segment_pre_filter.deletions_only()
+                                            && seg.segment_pre_filter.is_mask_equivalent()
+                                        {
+                                            let index = seg.raw_index.clone();
+                                            let partitions = seg.part_ids.clone();
+                                            let initial_probes =
+                                                seg.query.minimum_nprobes.min(partitions.len());
+                                            let partition_row_counts = move || {
+                                                (0..initial_probes)
+                                                    .map(|idx| {
+                                                        index.partition_size(
+                                                            partitions.value(idx) as usize,
+                                                        )
+                                                    })
+                                                    .collect()
+                                            };
+                                            let dataset_filter: Arc<dyn PreFilter> =
+                                                pre_filter.clone();
+                                            if Arc::ptr_eq(
+                                                &dataset_filter,
+                                                &seg.segment_pre_filter,
+                                            ) {
+                                                pre_filter.with_query_membership(
+                                                    seg.segment_pre_filter.clone(),
+                                                    partition_row_counts,
+                                                )
+                                            } else {
+                                                DatasetPreFilter::with_restricted_membership(
+                                                    seg.segment_pre_filter.clone(),
+                                                    partition_row_counts,
+                                                )
+                                            }
+                                        } else {
+                                            seg.segment_pre_filter.clone()
+                                        };
+                                        let seg_memory = memory
+                                            .as_ref()
+                                            .filter(|_| {
+                                                seg.raw_index.supports_prepared_partition_search()
+                                            })
+                                            .map(|m| SegmentSearchMemory::new(m.clone(), &seg.raw_index));
+                                        let early = Self::initial_search_with_rq_context(
+                                            seg.raw_index.clone(),
+                                            seg.query.clone(),
+                                            seg.part_ids.clone(),
+                                            seg.q_c_dists.clone(),
+                                            segment_pre_filter.clone(),
+                                            metrics.clone(),
+                                            state.clone(),
+                                            target_partitions,
+                                            seg_mask.clone(),
+                                            None,
+                                            None,
+                                            None,
+                                            seg_memory.clone(),
+                                        );
+                                        early_streams.push(early);
+                                        wave1_states.push(Wave1SegmentState {
+                                            seg,
+                                            seg_mask,
+                                            segment_pre_filter,
+                                            seg_memory,
+                                        });
+                                    }
+
+                                    let wave1_batches: Vec<RecordBatch> = stream::iter(
+                                        early_streams
+                                            .into_iter()
+                                            .map(Ok::<_, DataFusionError>),
+                                    )
+                                    .try_flatten_unordered(None)
+                                    .try_collect()
+                                    .await?;
+                                    // All segments' Wave-1 streams have completed above. Read
+                                    // the exact unique initial row count directly WITHOUT calling
+                                    // `state.wait_for_minimum_to_finish()`, so `deltas_remaining`
+                                    // stays intact for `late_search_with_rq_context` if Tier 2
+                                    // declines (preventing single- and multi-segment deadlocks).
+                                    let found_so_far = state.initial_ids.lock().unwrap().len();
+
+                                    if found_so_far >= budget.stop_at() {
+                                        return DataFusionResult::Ok(
+                                            stream::iter(wave1_batches.into_iter().map(Ok)).boxed(),
+                                        );
+                                    }
+
+                                    if !budget.emits_unseen_rows(found_so_far) {
+                                        let needed =
+                                            budget.stop_at().saturating_sub(found_so_far);
+                                        let rem_matching = m.saturating_sub(found_so_far).max(1);
+                                        let mut exp_cold_probes = 0usize;
+                                        let mut exp_cold_bytes = 0u64;
+                                        for ws in &wave1_states {
+                                            let max_p = ws
+                                                .seg
+                                                .query
+                                                .maximum_nprobes
+                                                .unwrap_or(ws.seg.part_ids.len())
+                                                .min(ws.seg.part_ids.len());
+                                            let min_p = ws.seg.query.minimum_nprobes.min(max_p);
+                                            let rem_p = max_p.saturating_sub(min_p);
+                                            if rem_p == 0 {
+                                                continue;
+                                            }
+                                            let horizon = ((needed as u64)
+                                                .saturating_mul(ws.seg.part_ids.len() as u64)
+                                                / (rem_matching as u64))
+                                                .clamp(1, rem_p as u64)
+                                                as usize;
+                                            let cold_h = ws.seg.raw_index.count_cold_partitions(
+                                                &ws.seg.part_ids.values()[min_p..min_p + horizon],
+                                            );
+                                            exp_cold_probes += cold_h;
+                                            if cold_h > 0
+                                                && let Ok(Some(payload_bytes)) =
+                                                    ws.seg.raw_index.ivf_partition_payload_bytes()
+                                            {
+                                                let total_bytes: u64 = (min_p..min_p + horizon)
+                                                    .filter_map(|i| {
+                                                        payload_bytes
+                                                            .get(ws.seg.part_ids.value(i) as usize)
+                                                            .copied()
+                                                    })
+                                                    .sum();
+                                                exp_cold_bytes = exp_cold_bytes.saturating_add(
+                                                    total_bytes.saturating_mul(cold_h as u64)
+                                                        / (horizon as u64),
+                                                );
+                                            }
+                                        }
+
+                                        if direct_take::DirectTakeCostConfig::DEFAULT
+                                            .should_direct_take_after_wave1(
+                                                m,
+                                                &take_io,
+                                                exp_cold_probes,
+                                                exp_cold_bytes,
+                                            )
+                                        {
+                                            // Discard ALL approximate Wave-1 batches so exact and
+                                            // approximate distances never mix!
+                                            drop(wave1_batches);
+                                            let opened_pairs: Vec<(Uuid, Arc<dyn VectorIndex>)> =
+                                                wave1_states
+                                                    .iter()
+                                                    .map(|ws| {
+                                                        (
+                                                            ws.seg.index_uuid,
+                                                            ws.seg.raw_index.clone(),
+                                                        )
+                                                    })
+                                                    .collect();
+                                            let batch = direct_take::execute_direct_take(
+                                                ds,
+                                                &indices,
+                                                &opened_pairs,
+                                                &original_query,
+                                                mask.as_ref(),
+                                                vector_byte_width,
+                                                &metrics,
+                                                &memory_pool,
+                                            )
+                                            .await?;
+                                            return DataFusionResult::Ok(
+                                                stream::once(async move { Ok(batch) }).boxed(),
+                                            );
+                                        }
+                                    }
+
+                                    // Tier 2 declined: emit Wave 1 results followed by standard
+                                    // late search across all segments.
+                                    let late_streams: Vec<_> = wave1_states
+                                        .into_iter()
+                                        .map(|ws| {
+                                            Self::late_search_with_rq_context(
+                                                ws.seg.raw_index,
+                                                ws.seg.query,
+                                                ws.seg.part_ids,
+                                                ws.seg.q_c_dists,
+                                                ws.segment_pre_filter,
+                                                pre_filter.clone(),
+                                                metrics.clone(),
+                                                state.clone(),
+                                                target_partitions,
+                                                ws.seg_mask,
+                                                None,
+                                                None,
+                                                None,
+                                                Some((ds.clone(), column.clone())),
+                                                ws.seg_memory,
+                                            )
+                                            .boxed()
+                                        })
+                                        .collect();
+                                    let late_merged = stream::iter(
+                                        late_streams
+                                            .into_iter()
+                                            .map(Ok::<_, DataFusionError>),
+                                    )
+                                    .try_flatten_unordered(None);
+                                    return DataFusionResult::Ok(
+                                        stream::iter(wave1_batches.into_iter().map(Ok))
+                                            .chain(late_merged)
+                                            .boxed(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fallback to standard IVF search over the already-opened segments.
+                let fallback = stream::iter(
+                    prepared
+                        .into_iter()
+                        .map(Ok::<PreparedSegment, DataFusionError>),
+                )
+                    .and_then(move |seg| {
+                        let ds = ds.clone();
+                        let column = column.clone();
+                        let metrics = metrics.clone();
+                        let pre_filter = pre_filter.clone();
+                        let state = state.clone();
+                        let restricted_segments = restricted_segments.clone();
+                        let memory = memory.clone();
+                        async move {
+                            let PreparedSegment {
+                                part_ids,
+                                q_c_dists,
+                                index_uuid,
+                                index_metadata,
+                                segment_pre_filter,
+                                raw_index,
+                                mut query,
+                                policy_applied,
+                            } = seg;
+                            if !policy_applied {
+                                query = normalize_query_for_index(raw_index.as_ref(), query)?;
+                                let policy = AutoProbePolicy::from_env(
+                                    &query,
+                                    raw_index.as_ref(),
+                                    pre_filter.as_ref(),
+                                    segment_pre_filter.as_ref(),
+                                )
+                                .await?;
+                                policy.apply(
+                                    &mut query,
+                                    q_c_dists.values(),
+                                    raw_index.metric_type(),
+                                );
+                            }
+                            let seg_mask = if restricted_segments.contains(&index_uuid) {
+                                segment_ownership_mask(&ds, &index_metadata).await?
+                            } else {
+                                None
+                            };
+                            let segment_pre_filter = if raw_index
+                                .supports_prepared_partition_search()
+                                && query.k != 0
+                                && query.refine_factor != Some(0)
+                                && !segment_pre_filter.is_empty()
+                                && !segment_pre_filter.deletions_only()
+                                && segment_pre_filter.is_mask_equivalent()
+                            {
+                                let index = raw_index.clone();
+                                let partitions = part_ids.clone();
+                                let initial_probes = query.minimum_nprobes.min(partitions.len());
+                                let partition_row_counts = move || {
+                                    (0..initial_probes)
+                                        .map(|idx| {
+                                            index.partition_size(partitions.value(idx) as usize)
+                                        })
+                                        .collect()
+                                };
+                                let dataset_filter: Arc<dyn PreFilter> = pre_filter.clone();
+                                if Arc::ptr_eq(&dataset_filter, &segment_pre_filter) {
+                                    pre_filter.with_query_membership(
+                                        segment_pre_filter,
+                                        partition_row_counts,
+                                    )
+                                } else {
+                                    DatasetPreFilter::with_restricted_membership(
+                                        segment_pre_filter,
+                                        partition_row_counts,
+                                    )
+                                }
+                            } else {
+                                segment_pre_filter
+                            };
+                            let memory = memory
+                                .filter(|_| raw_index.supports_prepared_partition_search())
+                                .map(|memory| SegmentSearchMemory::new(memory, &raw_index));
+                            let early_search = Self::initial_search_with_rq_context(
+                                raw_index.clone(),
+                                query.clone(),
+                                part_ids.clone(),
+                                q_c_dists.clone(),
+                                segment_pre_filter.clone(),
+                                metrics.clone(),
+                                state.clone(),
+                                target_partitions,
+                                seg_mask.clone(),
+                                None,
+                                None,
+                                None,
+                                memory.clone(),
+                            );
+                            let late_search = Self::late_search_with_rq_context(
+                                raw_index.clone(),
+                                query,
+                                part_ids,
+                                q_c_dists,
+                                segment_pre_filter,
+                                pre_filter,
+                                metrics,
+                                state,
+                                target_partitions,
+                                seg_mask,
+                                None,
+                                None,
+                                None,
+                                Some((ds, column)),
+                                memory,
+                            );
+                            DataFusionResult::Ok(early_search.chain(late_search).boxed())
+                        }
+                    })
+                    .try_flatten_unordered(None)
+                    .boxed();
+                DataFusionResult::Ok(fallback)
+            })
+            .try_flatten()
+            .finally(move || {
+                metrics_clone.index_metrics.flush_io();
+                metrics_clone
+                    .baseline_metrics
+                    .elapsed_compute()
+                    .add_duration(timer.elapsed());
+                metrics_clone.baseline_metrics.done();
+            })
+            .boxed();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                direct_or_ivf,
+            )));
+        }
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,

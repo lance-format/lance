@@ -90,7 +90,7 @@ pub enum PreFilterSource {
     None,
 }
 
-type SharedPreFilterFuture = Shared<BoxFuture<'static, CloneableResult<Arc<RowAddrMask>>>>;
+type SharedPreFilterFuture = Shared<BoxFuture<'static, CloneableResult<(Arc<RowAddrMask>, bool)>>>;
 
 struct SharedPreFilterEntry {
     context: std::sync::Weak<datafusion::execution::TaskContext>,
@@ -346,7 +346,7 @@ fn shared_prefilter_future(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
     dataset: Arc<Dataset>,
-) -> BoxFuture<'static, Result<Arc<RowAddrMask>>> {
+) -> BoxFuture<'static, Result<(Arc<RowAddrMask>, bool)>> {
     async move {
         let context_id = Arc::as_ptr(&context) as usize;
         let key = (context_id, partition);
@@ -378,16 +378,27 @@ fn shared_prefilter_future(
                         async move {
                             let result = async move {
                                 if is_scalar_index_query {
-                                    scalar_index_prefilter_loader(
-                                        &source, partition, context, dataset,
+                                    let exact_flag =
+                                        Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                    let mask = scalar_index_prefilter_loader_with_exactness(
+                                        &source,
+                                        partition,
+                                        context,
+                                        dataset,
+                                        Some(exact_flag.clone()),
                                     )?
                                     .load()
-                                    .await
+                                    .await?;
+                                    Ok((
+                                        mask,
+                                        exact_flag.load(std::sync::atomic::Ordering::Acquire),
+                                    ))
                                 } else {
                                     let stream = source.execute(partition, context)?;
-                                    Box::new(FilteredRowIdsToPrefilter::new(stream))
+                                    let mask = Box::new(FilteredRowIdsToPrefilter::new(stream))
                                         .load()
-                                        .await
+                                        .await?;
+                                    Ok((mask, true))
                                 }
                             }
                             .await;
@@ -417,6 +428,8 @@ fn shared_prefilter_future(
     .boxed()
 }
 
+type PreFilterMaskFuture = Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>;
+
 /// Resolve a prefilter source into the future that yields its mask, ANDing in
 /// the external row-address mask when the scan carries one.
 ///
@@ -430,7 +443,28 @@ fn prefilter_mask_future(
     external_mask: Option<Arc<RowAddrMask>>,
     metrics: &ExecutionPlanMetricsSet,
     dataset: Arc<Dataset>,
-) -> Result<Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>> {
+) -> Result<PreFilterMaskFuture> {
+    let (filter, _) = prefilter_mask_future_with_exactness(
+        context,
+        partition,
+        prefilter_source,
+        external_mask,
+        metrics,
+        dataset,
+    )?;
+    Ok(filter)
+}
+
+fn prefilter_mask_future_with_exactness(
+    context: Arc<datafusion::execution::TaskContext>,
+    partition: usize,
+    prefilter_source: &PreFilterSource,
+    external_mask: Option<Arc<RowAddrMask>>,
+    metrics: &ExecutionPlanMetricsSet,
+    dataset: Arc<Dataset>,
+) -> Result<(PreFilterMaskFuture, Arc<std::sync::atomic::AtomicBool>)> {
+    let exact_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_external_mask = external_mask.is_some();
     let mut shared_filter = None;
     let prefilter_loader = match &prefilter_source {
         PreFilterSource::FilteredRowIds(src_node) => {
@@ -445,6 +479,9 @@ fn prefilter_mask_future(
                 ));
                 None
             } else {
+                if !has_external_mask {
+                    exact_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 let stream = src_node.execute(partition, context)?;
                 // Attribute physical materialization to this FTS node. Shared loaders
                 // need a separate owner so racing consumers do not receive arbitrary metrics.
@@ -465,21 +502,34 @@ fn prefilter_mask_future(
                 ));
                 None
             } else {
-                Some(scalar_index_prefilter_loader(
-                    src_node, partition, context, dataset,
+                let target_flag = (!has_external_mask).then(|| exact_flag.clone());
+                Some(scalar_index_prefilter_loader_with_exactness(
+                    src_node,
+                    partition,
+                    context,
+                    dataset,
+                    target_flag,
                 )?)
             }
         }
         PreFilterSource::None => None,
     };
     if let Some(shared_filter) = shared_filter {
+        let flag_for_task = exact_flag.clone();
         let shared_filter = match external_mask {
-            Some(mask) => {
-                async move { Ok(Arc::new(mask.intersect_ref(&*shared_filter.await?))) }.boxed()
+            Some(mask) => async move {
+                let (loaded, _is_exact) = shared_filter.await?;
+                Ok(Arc::new(mask.intersect_ref(&loaded)))
             }
-            None => shared_filter,
+            .boxed(),
+            None => async move {
+                let (loaded, is_exact) = shared_filter.await?;
+                flag_for_task.store(is_exact, std::sync::atomic::Ordering::Release);
+                Ok(loaded)
+            }
+            .boxed(),
         };
-        return Ok(Some(shared_filter));
+        return Ok((Some(shared_filter), exact_flag));
     }
     let prefilter_loader = match external_mask {
         Some(mask) => {
@@ -487,7 +537,10 @@ fn prefilter_mask_future(
         }
         None => prefilter_loader,
     };
-    Ok(prefilter_loader.map(|loader| loader.load().in_current_span().boxed()))
+    Ok((
+        prefilter_loader.map(|loader| loader.load().in_current_span().boxed()),
+        exact_flag,
+    ))
 }
 
 pub(crate) fn build_prefilter(
@@ -499,7 +552,7 @@ pub(crate) fn build_prefilter(
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
 ) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
+    let (filter, exact_flag) = prefilter_mask_future_with_exactness(
         context,
         partition,
         prefilter_source,
@@ -507,7 +560,8 @@ pub(crate) fn build_prefilter(
         metrics,
         ds.clone(),
     )?;
-    let mut prefilter = DatasetPreFilter::new_with_filter_future(ds, index_meta, filter);
+    let mut prefilter = DatasetPreFilter::new_with_filter_future(ds, index_meta, filter)
+        .with_exact_mask(exact_flag);
     if let Some(overlay_block) = masks.overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }
@@ -788,6 +842,7 @@ pub(crate) struct SelectionVectorToPrefilter {
     stream: SendableRecordBatchStream,
     dataset: Arc<Dataset>,
     is_union: bool,
+    exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl SelectionVectorToPrefilter {
@@ -797,20 +852,38 @@ impl SelectionVectorToPrefilter {
         context: Arc<datafusion::execution::TaskContext>,
         dataset: Arc<Dataset>,
     ) -> Result<Self> {
+        Self::try_new_with_exactness(source, partition, context, dataset, None)
+    }
+
+    pub(crate) fn try_new_with_exactness(
+        source: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+        dataset: Arc<Dataset>,
+        exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self> {
         Ok(Self {
             stream: source.execute(partition, context)?,
             dataset,
             is_union: is_prefilter_union(source),
+            exact_flag,
         })
     }
 }
 
-struct ScalarIndexToPrefilter(BoxFuture<'static, Result<RowAddrMask>>);
+struct ScalarIndexToPrefilter {
+    future: BoxFuture<'static, Result<(RowAddrMask, bool)>>,
+    exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
 
 #[async_trait]
 impl FilterLoader for ScalarIndexToPrefilter {
     async fn load(self: Box<Self>) -> Result<Arc<RowAddrMask>> {
-        self.0.await.map(Arc::new)
+        let (mask, is_exact) = self.future.await?;
+        if let Some(flag) = self.exact_flag {
+            flag.store(is_exact, std::sync::atomic::Ordering::Release);
+        }
+        Ok(Arc::new(mask))
     }
 }
 
@@ -828,20 +901,34 @@ pub(crate) fn query_read_budget(
         .map(|budget| budget.reader(QueryId::of(context)))
 }
 
+#[cfg(test)]
 pub(crate) fn scalar_index_prefilter_loader(
     source: &Arc<dyn ExecutionPlan>,
     partition: usize,
     context: Arc<datafusion::execution::TaskContext>,
     dataset: Arc<Dataset>,
 ) -> Result<Box<dyn FilterLoader>> {
+    scalar_index_prefilter_loader_with_exactness(source, partition, context, dataset, None)
+}
+
+pub(crate) fn scalar_index_prefilter_loader_with_exactness(
+    source: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: Arc<datafusion::execution::TaskContext>,
+    dataset: Arc<Dataset>,
+    exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Box<dyn FilterLoader>> {
     if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
-        Ok(Box::new(ScalarIndexToPrefilter(
-            scalar.prefilter_mask_future(&context),
-        )))
+        Ok(Box::new(ScalarIndexToPrefilter {
+            future: scalar.prefilter_mask_with_exactness_future(&context),
+            exact_flag,
+        }))
     } else {
-        Ok(Box::new(SelectionVectorToPrefilter::try_new(
-            source, partition, context, dataset,
-        )?))
+        Ok(Box::new(
+            SelectionVectorToPrefilter::try_new_with_exactness(
+                source, partition, context, dataset, exact_flag,
+            )?,
+        ))
     }
 }
 
@@ -862,6 +949,7 @@ impl FilterLoader for SelectionVectorToPrefilter {
         };
         let (result, covered) =
             IndexExprResult::deserialize_with_legacy_domain(&batch, legacy_domain)?;
+        let is_exact = result.is_exact();
         let upper = match result.domain {
             MaskDomain::RowAddress => {
                 prefilter_upper_to_row_ids(&self.dataset, result.upper, &covered).await?
@@ -878,6 +966,9 @@ impl FilterLoader for SelectionVectorToPrefilter {
             }
             MaskDomain::RowId => result.upper,
         };
+        if let Some(flag) = self.exact_flag {
+            flag.store(is_exact, std::sync::atomic::Ordering::Release);
+        }
         Ok(Arc::new(upper))
     }
 }
@@ -2238,8 +2329,12 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(masks.windows(2).all(|pair| Arc::ptr_eq(&pair[0], &pair[1])));
-        assert_eq!(masks[0].allow_list().unwrap().is_empty(), is_empty);
+        assert!(
+            masks
+                .windows(2)
+                .all(|pair| Arc::ptr_eq(&pair[0].0, &pair[1].0))
+        );
+        assert_eq!(masks[0].0.allow_list().unwrap().is_empty(), is_empty);
     }
 
     #[test]
@@ -2394,7 +2489,7 @@ mod tests {
             .expect("replacement waiter should resume the shared source")
             .unwrap()
             .unwrap();
-        assert_eq!(mask.allow_list().unwrap().len(), Some(4));
+        assert_eq!(mask.0.allow_list().unwrap().len(), Some(4));
     }
 
     #[tokio::test]

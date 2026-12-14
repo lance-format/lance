@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::FutureExt;
 use futures::StreamExt;
@@ -215,6 +215,9 @@ pub struct DatasetPreFilter {
     // The first guaranteed-work budget, including a rejected None, is query-local.
     // A later delta retains fallback rather than repeating the proof.
     pub(super) query_membership: tokio::sync::OnceCell<MembershipPreparation>,
+    // True only when the query prefilter mask was proven exact (no residual
+    // recheck needed and not an upper-bound overestimate from e.g. ZoneMap/Bloom).
+    pub(super) is_exact_mask: Arc<AtomicBool>,
 }
 
 impl DatasetPreFilter {
@@ -296,6 +299,7 @@ impl DatasetPreFilter {
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
+            is_exact_mask: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -349,6 +353,7 @@ impl DatasetPreFilter {
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
+            is_exact_mask: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -383,6 +388,7 @@ impl DatasetPreFilter {
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
+            is_exact_mask: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -560,8 +566,36 @@ impl DatasetPreFilter {
             lookup_mask: _,
             probed_rows: _,
             query_membership: _,
+            is_exact_mask: _,
         } = self;
         filtered_ids.is_none() && deleted_fragments.is_none() && overlay_block.is_none()
+    }
+
+    /// Attach an exactness flag written by the filter loader before resolving.
+    pub(crate) fn with_exact_mask(mut self, is_exact_mask: Arc<AtomicBool>) -> Self {
+        self.is_exact_mask = is_exact_mask;
+        self
+    }
+
+    /// Whether the loaded prefilter mask is proven exact (not an upper-bound
+    /// overestimate). Must only be trusted after `wait_for_ready().await`.
+    pub(crate) fn is_exact_mask(&self) -> bool {
+        self.is_exact_mask.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking check for whether all async prerequisites of this prefilter
+    /// have already completed.
+    pub(crate) fn is_ready(&self) -> bool {
+        if self.final_mask.lock().unwrap().get().is_some() {
+            return true;
+        }
+        self.filtered_ids
+            .as_ref()
+            .is_none_or(|prereq| prereq.is_ready())
+            && self
+                .deleted_ids
+                .as_ref()
+                .is_none_or(|prereq| prereq.is_ready())
     }
 
     /// Sets the deleted fragment IDs to block during search.
@@ -909,6 +943,7 @@ mod test {
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
+            is_exact_mask: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1237,6 +1272,7 @@ mod test {
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
+            is_exact_mask: Arc::new(AtomicBool::new(false)),
         };
         let mut offsets = vec![u32::MAX];
         filter.filter_row_offsets_into(&rows[..8], &mut offsets);
@@ -1286,6 +1322,7 @@ mod test {
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
+            is_exact_mask: Arc::new(AtomicBool::new(false)),
         };
         let mut offsets = Vec::new();
         for probe in &probes {

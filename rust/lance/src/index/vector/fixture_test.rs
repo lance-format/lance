@@ -286,6 +286,7 @@ mod test {
                     lookup_mask: Default::default(),
                     probed_rows: Default::default(),
                     query_membership: tokio::sync::OnceCell::new(),
+                    is_exact_mask: Default::default(),
                 }),
                 &NoOpMetricsCollector,
             )

@@ -4103,6 +4103,50 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         }
     }
 
+    fn preloads_partitions(&self) -> bool {
+        Self::preloads_partitions(self)
+    }
+
+    fn count_cold_partitions(&self, partition_ids: &[u32]) -> usize {
+        let index_enabled = self.index_cache.is_enabled();
+        let raw_enabled = self.raw_cache.is_enabled();
+        if !index_enabled && !raw_enabled {
+            return partition_ids.len();
+        }
+        let mut cold = 0usize;
+        for &part_id in partition_ids {
+            let part_id = part_id as usize;
+            let index_probe = if index_enabled {
+                self.index_cache
+                    .probe_immediate_with_key(&IVFPartitionKey::<S, Q>::new(part_id))
+            } else {
+                lance_core::cache::ImmediateCacheLookup::Miss
+            };
+            if !matches!(index_probe, lance_core::cache::ImmediateCacheLookup::Miss) {
+                // Either confirmed Hit or Deferred (async/tiered backend -> conservatively warm).
+                continue;
+            }
+            if raw_enabled {
+                let codes_probe = self
+                    .raw_cache
+                    .probe_immediate_with_key(&PartitionCodesKey { partition: part_id });
+                if !matches!(codes_probe, lance_core::cache::ImmediateCacheLookup::Miss) {
+                    continue;
+                }
+                if self.storage.supports_rabit_planes() {
+                    let plane_probe = self
+                        .raw_cache
+                        .probe_immediate_with_key(&self.storage.plane_key(part_id, 0));
+                    if !matches!(plane_probe, lance_core::cache::ImmediateCacheLookup::Miss) {
+                        continue;
+                    }
+                }
+            }
+            cold += 1;
+        }
+        cold
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn search_partitions(
         self: Arc<Self>,
