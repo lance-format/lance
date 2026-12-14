@@ -147,7 +147,7 @@ impl MergeInsertJob {
         clippy::too_many_arguments,
         reason = "Partial updates carry operation-scoped spill resources and caller file-write parameters"
     )]
-    pub(super) async fn update_fragments(
+    pub(in crate::dataset::write) async fn update_fragments(
         dataset: Arc<Dataset>,
         source: SendableRecordBatchStream,
         target_bases_info: Option<Vec<TargetBaseInfo>>,
@@ -168,17 +168,19 @@ impl MergeInsertJob {
         // in-memory allowance would weaken the operation's bounded-memory
         // contract.
         let staged_source = analysis::replay(source, 0, spill_session_context).await?;
-        let counts = provider_to_stream(staged_source.clone())
-            .await?
-            .try_fold(MatchCounts::default(), |mut counts, batch| async move {
-                if may_move_rows {
+        let counts = if may_move_rows {
+            provider_to_stream(staged_source.clone())
+                .await?
+                .try_fold(MatchCounts::default(), |mut counts, batch| async move {
                     counts
                         .observe(&batch)
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                }
-                Ok::<_, DataFusionError>(counts)
-            })
-            .await?;
+                    Ok::<_, DataFusionError>(counts)
+                })
+                .await?
+        } else {
+            MatchCounts::default()
+        };
         let source = provider_to_stream(staged_source).await?;
         let source_schema = source.schema();
         let update_projection: Vec<usize> = source_schema

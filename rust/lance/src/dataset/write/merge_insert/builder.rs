@@ -223,10 +223,9 @@ impl MergeInsertBuilder {
     /// update of a MB-per-row table that is nearly always, and for a table whose
     /// columns are all narrow it may never be.
     ///
-    /// The per-fragment matched row count that decides this is only known once
-    /// the join has run, so the caller picks rather than the planner guessing.
-    ///
-    /// Default is [`MergeInsertWriteMode::Auto`], which rewrites whole rows.
+    /// Default is [`MergeInsertWriteMode::Auto`]. For eligible partial-schema
+    /// updates it compares the write costs using the match counts from the
+    /// join. Choose a specific write mode to override that decision.
     pub fn write_mode(&mut self, mode: MergeInsertWriteMode) -> &mut Self {
         self.params.write_mode = mode;
         self

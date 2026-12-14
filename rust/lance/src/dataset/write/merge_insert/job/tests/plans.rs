@@ -334,6 +334,7 @@ async fn test_source_stats_uses_optimized_target_projection(
             one_shot_provider(Box::pin(stream)).unwrap(),
             SourceProviderMode::OneShot,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -434,6 +435,7 @@ async fn test_source_stats_retry_crosses_target_byte_threshold() {
         source_mode,
         prepared_source: Some(prepared.clone()),
         attempt_count: Arc::new(AtomicU32::new(0)),
+        patch_replay: Arc::default(),
     };
     let (merged, stats) = execute_with_retry(
         executor,

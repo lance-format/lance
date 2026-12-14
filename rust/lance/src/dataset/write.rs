@@ -31,6 +31,7 @@ use super::blob::{BlobPayloadInventory, SidecarRewrite};
 use super::transaction::Transaction;
 use super::{DataFilePart, DataFileTarget};
 
+mod column_patch;
 mod commit;
 pub mod delete;
 mod insert;

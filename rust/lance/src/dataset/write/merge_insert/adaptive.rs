@@ -158,11 +158,25 @@ pub(super) async fn prefers_moving(
     for field in &supplied {
         collect_field_ids(field, &mut patched_ids);
     }
-    let patched_ids = &patched_ids;
+    let matched: Vec<_> = counts.fragments.iter().map(|(&id, &n)| (id, n)).collect();
+    Ok(estimate_write_bytes(dataset, &matched, &patched_ids, 0)
+        .await?
+        .is_some_and(|(patch, moved)| moved < patch))
+}
 
-    let matched: Vec<(u32, usize)> = counts.fragments.iter().map(|(&id, &n)| (id, n)).collect();
-    let prices: Vec<Option<(u128, u128)>> = stream::iter(matched)
-        .map(|(fragment_id, matched)| price_fragment(dataset, fragment_id, matched, patched_ids))
+/// Total stored-byte estimates for the matched fragments, or `None` for an
+/// incomplete estimate. Fixed-width updates can supply an uncompressed floor
+/// because a highly compressible old column can be overwritten with new values.
+pub(in crate::dataset::write) async fn estimate_write_bytes(
+    dataset: &Dataset,
+    matched: &[(u32, usize)],
+    patched_ids: &HashSet<i32>,
+    min_patch_width: usize,
+) -> Result<Option<(u128, u128)>> {
+    let prices: Vec<Option<(u128, u128)>> = stream::iter(matched.iter().copied())
+        .map(|(fragment_id, matched)| {
+            price_fragment(dataset, fragment_id, matched, patched_ids, min_patch_width)
+        })
         .buffer_unordered(dataset.table_state.object_store.io_parallelism())
         .try_collect()
         .await?;
@@ -171,12 +185,12 @@ pub(super) async fn prefers_moving(
     let mut move_bytes = 0;
     for price in prices {
         let Some((patch, moved)) = price else {
-            return Ok(false);
+            return Ok(None);
         };
         patch_bytes += patch;
         move_bytes += moved;
     }
-    Ok(move_bytes < patch_bytes)
+    Ok(Some((patch_bytes, move_bytes)))
 }
 
 /// The bytes patching and moving would write for one fragment, or `None` when
@@ -186,6 +200,7 @@ async fn price_fragment(
     fragment_id: u32,
     matched: usize,
     patched_ids: &HashSet<i32>,
+    min_patch_width: usize,
 ) -> Result<Option<(u128, u128)>> {
     let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
         Error::internal(format!(
@@ -201,7 +216,8 @@ async fn price_fragment(
         .iter()
         .filter(|(field_id, _)| patched_ids.contains(&(*field_id as i32)))
         .map(|(_, bytes)| *bytes as u128)
-        .sum();
+        .sum::<u128>()
+        .max(physical_rows as u128 * min_patch_width as u128);
     Ok(Some((
         patch,
         total * matched as u128 / physical_rows as u128,

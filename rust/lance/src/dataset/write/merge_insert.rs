@@ -105,13 +105,14 @@ use std::{
 
 use uuid::Uuid;
 
-mod adaptive;
+pub(super) mod adaptive;
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
 mod builder;
 mod exec;
 mod job;
+pub(super) use job::merge_insert_execution_options;
 mod logical_plan;
 mod merger;
 mod row_ids;
@@ -493,8 +494,8 @@ struct MergeInsertParams {
     // Controls whether to use indices for the merge operation. Default is true.
     // Setting to false forces a full table scan even if an index exists.
     use_index: bool,
-    // How the merged rows are written to disk. Default is `Auto`, which today
-    // always rewrites whole rows.
+    // How the merged rows are written to disk. Auto can adapt a partial-schema
+    // update to the size of the source columns and the number of matches.
     write_mode: MergeInsertWriteMode,
     // Controls how to handle duplicate source rows that match the same target row.
     source_dedupe_behavior: SourceDedupeBehavior,

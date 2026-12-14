@@ -5,17 +5,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod column_patch;
 mod staging;
 
 use super::cleanup_data_fragments;
+use super::column_patch::PatchReplay;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
 use crate::dataset::blob::logical_blob_field;
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
 };
-use crate::dataset::transaction::UpdateMode::RewriteRows;
-use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::scanner::Scanner;
+use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
+use crate::dataset::transaction::{Operation, Transaction, UpdatedFragmentOffsets};
 use crate::dataset::utils::make_rowid_capture_stream;
 use crate::{Dataset, io::exec::Planner};
 use crate::{Error, Result};
@@ -290,6 +293,7 @@ impl UpdateBuilder {
             conflict_retries: self.conflict_retries,
             retry_timeout: self.retry_timeout,
             write_version,
+            patch_replay: Arc::default(),
         })
     }
 }
@@ -309,6 +313,26 @@ pub struct UpdateData {
     new_fragments: Vec<Fragment>,
     affected_rows: RowAddrTreeMap,
     num_updated_rows: u64,
+    column_patch: Option<ColumnPatchData>,
+}
+
+impl UpdateData {
+    fn empty() -> Self {
+        Self {
+            removed_fragment_ids: vec![],
+            old_fragments: vec![],
+            new_fragments: vec![],
+            affected_rows: RowAddrTreeMap::new(),
+            num_updated_rows: 0,
+            column_patch: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ColumnPatchData {
+    fields_modified: Vec<u32>,
+    matched_offsets: UpdatedFragmentOffsets,
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +343,7 @@ pub struct UpdateJob {
     conflict_retries: u32,
     retry_timeout: Duration,
     write_version: ConcreteFileVersion,
+    patch_replay: Arc<PatchReplay>,
 }
 
 /// An update planned against one dataset version, so a retry after a
@@ -329,8 +354,7 @@ struct UpdatePlan {
     updates: Arc<BTreeMap<String, Assignment>>,
     /// Assigned columns holding blob v2 fields, as the dataset schema declares them.
     blob_columns: Arc<HashMap<String, Arc<Field>>>,
-    /// The top-level columns the update reads: all but the columns assigned
-    /// whole that no SET expression reads.
+    /// The top-level columns read to evaluate assignments and supply the writer.
     scan_schema: LanceSchema,
 }
 
@@ -345,6 +369,14 @@ enum Assignment {
 
 impl UpdatePlan {
     fn try_new(dataset: &Dataset, updates: &HashMap<Vec<String>, String>) -> Result<Self> {
+        Self::try_new_with_projection(dataset, updates, false)
+    }
+
+    fn try_new_with_projection(
+        dataset: &Dataset,
+        updates: &HashMap<Vec<String>, String>,
+        patch_columns: bool,
+    ) -> Result<Self> {
         let schema = dataset.schema();
         let assignments = updates
             .iter()
@@ -413,8 +445,8 @@ impl UpdatePlan {
                 .fields
                 .iter()
                 .filter(|field| {
-                    !assigned_columns.contains(field.name.as_str())
-                        || read_columns.contains(field.name.as_str())
+                    read_columns.contains(field.name.as_str())
+                        || (!patch_columns && !assigned_columns.contains(field.name.as_str()))
                 })
                 .cloned()
                 .collect(),
@@ -607,7 +639,8 @@ fn restore_nested_nullability(
 }
 
 impl UpdateJob {
-    pub async fn execute(self) -> Result<UpdateResult> {
+    pub async fn execute(mut self) -> Result<UpdateResult> {
+        self.patch_replay = Arc::default();
         let scope = OperationScope::start(ObservedOperation::Update, || None)?;
         let dataset = self.dataset.clone();
         let config = RetryConfig {
@@ -618,6 +651,21 @@ impl UpdateJob {
         let result = Box::pin(execute_with_retry(self, dataset, config, &scope.stages())).await?;
         scope.finish();
         Ok(result)
+    }
+
+    fn scan(&self) -> Scanner {
+        let mut scanner = self.dataset.scan();
+        let legacy_blob_ids = self
+            .dataset
+            .schema()
+            .fields_pre_order()
+            .filter(|field| field.is_blob() && !field.is_blob_v2())
+            .filter_map(|field| u32::try_from(field.id).ok())
+            .collect::<HashSet<_>>();
+        if !legacy_blob_ids.is_empty() {
+            scanner.blob_handling(BlobHandling::SomeBlobsBinary(legacy_blob_ids));
+        }
+        scanner
     }
 
     async fn execute_impl(self) -> Result<UpdateData> {
@@ -631,17 +679,22 @@ impl UpdateJob {
         } else {
             None
         };
-        let mut scanner = self.dataset.scan();
-        let legacy_blob_ids = self
-            .dataset
-            .schema()
-            .fields_pre_order()
-            .filter(|field| field.is_blob() && !field.is_blob_v2())
-            .filter_map(|field| u32::try_from(field.id).ok())
-            .collect::<HashSet<_>>();
-        if !legacy_blob_ids.is_empty() {
-            scanner.blob_handling(BlobHandling::SomeBlobsBinary(legacy_blob_ids));
-        }
+        let selected_rows = if self.patch_replay.check(&self.dataset).await? {
+            None
+        } else {
+            match column_patch::select(&self).await? {
+                column_patch::Strategy::NoMatches => return Ok(UpdateData::empty()),
+                column_patch::Strategy::Rows(selection) => selection,
+                column_patch::Strategy::Columns {
+                    selection,
+                    count,
+                    execution_options,
+                } => {
+                    return column_patch::execute(&self, selection, count, execution_options).await;
+                }
+            }
+        };
+        let mut scanner = self.scan();
         let use_row_addr_staging = self.dataset.manifest.uses_stable_row_ids()
             && self.dataset.supports_physical_row_selection();
         let has_blob_v2_columns = self
@@ -673,7 +726,9 @@ impl UpdateJob {
         }
         scanner.project_with_schema(&projection)?;
 
-        if let Some(expr) = &self.condition {
+        if let Some(selection) = selected_rows {
+            scanner.with_physical_row_addr_prefilter(selection);
+        } else if let Some(expr) = &self.condition {
             scanner.filter_expr(expr.clone());
         }
 
@@ -930,6 +985,7 @@ impl UpdateJob {
                 new_fragments,
                 affected_rows: RowAddrTreeMap::new(),
                 num_updated_rows: 0,
+                column_patch: None,
             });
         }
 
@@ -958,6 +1014,7 @@ impl UpdateJob {
             new_fragments,
             affected_rows,
             num_updated_rows,
+            column_patch: None,
         })
     }
 
@@ -1025,6 +1082,37 @@ impl UpdateJob {
             return Ok(UpdateResult {
                 new_dataset: dataset,
                 rows_updated: 0,
+            });
+        }
+
+        if let Some(patch) = update_data.column_patch {
+            let transaction = Transaction::new(
+                dataset.version_id(),
+                Operation::Update {
+                    removed_fragment_ids: vec![],
+                    updated_fragments: update_data.old_fragments,
+                    new_fragments: vec![],
+                    fields_modified: patch.fields_modified,
+                    mem_wal_dir_id: None,
+                    compacted_sstables: vec![],
+                    fields_for_preserving_frag_bitmap: vec![],
+                    update_mode: Some(RewriteColumns),
+                    inserted_rows_filter: None,
+                    updated_fragment_offsets: Some(patch.matched_offsets),
+                },
+                None,
+            );
+            let new_dataset = self
+                .patch_replay
+                .commit(
+                    dataset.clone(),
+                    CommitBuilder::new(dataset).with_inserted_row_count(0),
+                    transaction,
+                )
+                .await?;
+            return Ok(UpdateResult {
+                new_dataset: Arc::new(new_dataset),
+                rows_updated: update_data.num_updated_rows,
             });
         }
 
@@ -2203,6 +2291,56 @@ mod tests {
 
         let values = data["value"].as_primitive::<UInt32Type>().values();
         assert_eq!(values, &[99]);
+    }
+
+    #[tokio::test]
+    async fn narrow_patch_retries_after_a_competing_delete() {
+        let mut latest = crate::dataset::write::column_patch::tests::dataset(false, false).await;
+        let original = Arc::new(latest.clone());
+        let mut job = UpdateBuilder::new(original.clone())
+            .update_where("id < 1500")
+            .unwrap()
+            .set("flag", "id * 5")
+            .unwrap()
+            .build()
+            .unwrap();
+        let prepared = job.clone().execute_impl().await.unwrap();
+        assert!(prepared.column_patch.is_some());
+        let mut paths = Vec::new();
+        for fragment in &prepared.old_fragments {
+            let new_file = fragment.files.last().unwrap();
+            paths.push(
+                latest
+                    .table_state
+                    .base
+                    .clone()
+                    .join("data")
+                    .join(new_file.path.as_str()),
+            );
+        }
+
+        latest.delete("id = 17").await.unwrap();
+        let error = job.commit_impl(original, prepared).await.err().unwrap();
+        assert!(crate::io::commit::ConcurrentVersion::caused(&error));
+        for path in paths {
+            assert!(!latest.table_state.object_store.exists(&path).await.unwrap());
+        }
+        job.dataset = Arc::new(latest);
+        let replayed = job.clone().execute_impl().await.unwrap();
+        assert!(replayed.column_patch.is_none());
+        let result = job
+            .commit_impl(job.dataset.clone(), replayed)
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1500 - 7 - 1);
+        assert_eq!(
+            result
+                .new_dataset
+                .count_rows(Some("id = 17".into()))
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

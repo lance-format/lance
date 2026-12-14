@@ -27,7 +27,7 @@ use lance_datafusion::exec::LanceExecutionOptions;
 use roaring::RoaringTreemap;
 
 use crate::Dataset;
-use crate::dataset::transaction::UpdateMode::RewriteColumns;
+use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::write::WriteParams;
 use crate::dataset::write::merge_insert::assign_action::Action;
@@ -44,16 +44,15 @@ use super::MergeInsertMetrics;
 /// This is the v2 counterpart of the legacy in-place write path: the columns
 /// present in the source, excluding join keys, are written as new data files
 /// attached to the fragments that already hold the matched rows, and the old
-/// versions of those columns are tombstoned. Columns absent from the source
-/// are never read or written, which is what makes a narrow update of a wide
-/// table cheap.
+/// versions of those columns are tombstoned. When the patch wins, columns
+/// absent from the source stay in their original files.
 ///
 /// Compared to [`super::FullSchemaMergeInsertExec`] this node:
 /// - consumes only the source data columns plus `_rowaddr` / `_rowid` /
 ///   `__action` (the target's other columns never enter the plan, so the
 ///   target scan does not read them either)
-/// - produces no deletion vectors and keeps fragment ids stable
-/// - commits [`Operation::Update`] with [`RewriteColumns`]
+/// - preserves fragment ids and deletion vectors when the patch wins
+/// - lets adaptive callers move the matched rows instead if the join is sparse
 ///
 /// Row placement is resolved by [`MergeInsertJob::update_fragments`], which
 /// already sorts by row address, groups by fragment, and fills the rows a
@@ -69,14 +68,15 @@ pub struct InPlaceMergeInsertExec {
     source_skipped_duplicates: Arc<AtomicU64>,
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
-    /// The caller's write parameters, for the new fragments `update_fragments`
-    /// would write. Eligibility forbids inserts here, so none are expected.
+    /// The caller's write parameters for any fragments created by moving rows.
     write_params: Arc<WriteParams>,
+    adaptive: bool,
     update_if_deferred: bool,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     merge_stats: Arc<Mutex<Option<MergeStats>>>,
     transaction: Arc<Mutex<Option<Transaction>>>,
+    moved_rows: Arc<Mutex<Option<RoaringTreemap>>>,
 }
 
 impl std::fmt::Debug for InPlaceMergeInsertExec {
@@ -87,6 +87,7 @@ impl std::fmt::Debug for InPlaceMergeInsertExec {
             .field("params", &self.params)
             .field("source_skipped_duplicates", &self.source_skipped_duplicates)
             .field("spill_execution_options", &self.spill_execution_options)
+            .field("adaptive", &self.adaptive)
             .field("update_if_deferred", &self.update_if_deferred)
             .field("properties", &self.properties)
             .field("metrics", &self.metrics)
@@ -122,12 +123,23 @@ impl InPlaceMergeInsertExec {
             spill_session_context,
             spill_execution_options,
             write_params,
+            adaptive: false,
             update_if_deferred: false,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             merge_stats: Arc::new(Mutex::new(None)),
             transaction: Arc::new(Mutex::new(None)),
+            moved_rows: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn with_adaptive_write(mut self, adaptive: bool) -> Self {
+        self.adaptive = adaptive;
+        self
+    }
+
+    pub fn moved_rows(&self) -> Option<RoaringTreemap> {
+        self.moved_rows.lock().ok().and_then(|mut rows| rows.take())
     }
 
     /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
@@ -205,7 +217,13 @@ impl InPlaceMergeInsertExec {
         for dataset_field in self.dataset.schema().fields.iter() {
             if let Some(idx) = by_name.remove(dataset_field.name.as_str()) {
                 data_column_indices.push(idx);
-                output_fields.push(Arc::new(input_schema.field(idx).clone()));
+                let field = input_schema.field(idx).clone();
+                let field = if self.adaptive && !self.params.on.contains(&dataset_field.name) {
+                    field.with_nullable(dataset_field.nullable)
+                } else {
+                    field
+                };
+                output_fields.push(Arc::new(field));
             }
         }
 
@@ -387,9 +405,14 @@ impl DisplayAs for InPlaceMergeInsertExec {
                     super::when_matched_label(&self.params.when_matched, self.update_if_deferred);
                 write!(
                     f,
-                    "InPlaceMergeInsert: on=[{}], when_matched={}, mode=RewriteColumns",
+                    "InPlaceMergeInsert: on=[{}], when_matched={}, mode={}",
                     self.params.on.join(", "),
-                    when_matched
+                    when_matched,
+                    if self.adaptive {
+                        "AdaptiveColumns"
+                    } else {
+                        "RewriteColumns"
+                    }
                 )
             }
             datafusion::physical_plan::DisplayFormatType::TreeRender => {
@@ -436,11 +459,13 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
             write_params: self.write_params.clone(),
+            adaptive: self.adaptive,
             update_if_deferred: self.update_if_deferred,
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
             merge_stats: self.merge_stats.clone(),
             transaction: self.transaction.clone(),
+            moved_rows: self.moved_rows.clone(),
         }))
     }
 
@@ -481,6 +506,8 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let params = self.params.clone();
         let merge_stats_holder = self.merge_stats.clone();
         let transaction_holder = self.transaction.clone();
+        let moved_rows_holder = self.moved_rows.clone();
+        let adaptive = self.adaptive;
         let compacted_sstables = self.params.compacted_sstables.clone();
         let mem_wal_dir_id = self.params.mem_wal_dir_id.clone();
         let source_skipped_duplicates = self.source_skipped_duplicates.clone();
@@ -501,7 +528,8 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 new_fragments,
                 fields_modified,
                 matched_offsets,
-                ..
+                removed_fragment_ids,
+                moved_rows,
             } = MergeInsertJob::update_fragments(
                 dataset.clone(),
                 patch_stream,
@@ -511,52 +539,59 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 (current_version, params.write_version(&dataset)),
                 &params.on,
                 write_params,
-                false,
+                adaptive,
             )
             .await?;
 
-            // Eligibility forbids inserts and the join is therefore an inner
-            // join, so every row carries a target address and no row is routed
-            // to a new fragment.
-            debug_assert!(
-                new_fragments.is_empty(),
-                "in-place merge insert produced {} new fragment(s)",
-                new_fragments.len()
-            );
-
-            // Only the files this operation wrote count toward the metrics: an
-            // updated fragment keeps its pre-existing data files and carries the
-            // patch as the last one.
-            for fragment in &updated_fragments {
-                if let Some(data_file) = fragment.files.last()
-                    && let Some(size) = data_file.file_size_bytes.get()
-                {
-                    metrics.bytes_written.add(u64::from(size) as usize);
+            let moved = moved_rows.is_some();
+            if moved {
+                for file in new_fragments.iter().flat_map(|fragment| &fragment.files) {
+                    metrics.num_files_written.add(1);
+                    if let Some(size) = file.file_size_bytes.get() {
+                        metrics.bytes_written.add(u64::from(size) as usize);
+                    }
                 }
-                metrics.num_files_written.add(1);
+            } else {
+                // A patched fragment keeps its original files and appends the patch.
+                for fragment in &updated_fragments {
+                    if let Some(file) = fragment.files.last()
+                        && let Some(size) = file.file_size_bytes.get()
+                    {
+                        metrics.bytes_written.add(u64::from(size) as usize);
+                    }
+                    metrics.num_files_written.add(1);
+                }
             }
 
             let operation = Operation::Update {
-                removed_fragment_ids: Vec::new(),
+                removed_fragment_ids,
                 updated_fragments,
                 new_fragments,
                 fields_modified,
                 mem_wal_dir_id,
                 compacted_sstables,
-                // In-place patches leave every row where it was, so no index's
-                // fragment bitmap needs extending.
-                fields_for_preserving_frag_bitmap: vec![],
-                update_mode: Some(RewriteColumns),
+                fields_for_preserving_frag_bitmap: if moved {
+                    dataset
+                        .schema()
+                        .fields_pre_order()
+                        .map(|field| field.id as u32)
+                        .collect()
+                } else {
+                    vec![]
+                },
+                update_mode: Some(if moved { RewriteRows } else { RewriteColumns }),
                 inserted_rows_filter: None,
-                // Which rows were patched, so `build_manifest` re-stamps their
-                // `_row_last_updated_at_version` with the version this commit
-                // actually lands on rather than the one guessed above.
-                updated_fragment_offsets: Some(matched_offsets),
+                // Hand off physical offsets so the manifest can stamp the
+                // actual commit version after a rebase.
+                updated_fragment_offsets: (!moved).then_some(matched_offsets),
             };
             let transaction = Transaction::new(dataset.manifest.version, operation, None);
 
             if let Ok(mut guard) = transaction_holder.lock() {
                 guard.replace(transaction);
+            }
+            if let Ok(mut guard) = moved_rows_holder.lock() {
+                *guard = moved_rows;
             }
             // `FirstSeen` drops duplicate source rows before the join, so fold
             // that count in — this node only sees what survived.
