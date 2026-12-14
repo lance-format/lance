@@ -164,7 +164,7 @@ commit workflow.</p>
 <tr>
 <td><code>"hash"</code></td>
 <td><code>UpdateJoinStrategy::Hash</code></td>
-<td>Always builds the in-memory hash join. Hash thresholds, the external memory pool, and the temporary-disk limit do not constrain this strategy.</td>
+<td>Always builds the in-memory hash join for the RHS. Hash thresholds and the temporary-disk limit do not constrain this strategy, and <code>external_memory_pool_bytes</code> does not cap the in-memory RHS hash table, although LHS fragment decoding still honors the effective memory budget.</td>
 </tr>
 <tr>
 <td><code>"sort_merge"</code></td>
@@ -193,8 +193,8 @@ both of these conditions are true:</p>
 estimate includes Arrow buffers, join keys, and estimated per-row hash-table overhead, so it is not
 the serialized or on-disk size of the input. It is a selection estimate, not a hard memory limit.</p>
 <p>The external memory pool is not part of automatic strategy selection. Changing
-<code>external_memory_pool_bytes</code> controls the chosen sort-merge execution but does not change which
-strategy <code>auto</code> selects.</p>
+<code>external_memory_pool_bytes</code> controls the sort-merge DataFusion pool and LHS fragment-decode
+budgeting, but does not change which strategy <code>auto</code> selects.</p>
 <h2 id="python-usage">Python usage<a class="headerlink" href="#python-usage" title="Permanent link">&para;</a></h2>
 <p>The options are keyword arguments on <code>LanceFragment.update_columns</code>:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">MIB</span> <span class="o">=</span> <span class="mi">1024</span> <span class="o">*</span> <span class="mi">1024</span>
@@ -282,8 +282,8 @@ strategy <code>auto</code> selects.</p>
 <tr>
 <td><code>external_memory_pool_bytes</code></td>
 <td style="text-align: right;">See below</td>
-<td>Sort-merge</td>
-<td>Size of the DataFusion memory pool used by the external plan. It must be greater than zero.</td>
+<td>All strategies</td>
+<td>Size of the DataFusion memory pool used by sort-merge and the effective LHS fragment-decode budget for both hash and sort-merge. It must be greater than zero.</td>
 </tr>
 <tr>
 <td><code>max_temp_directory_bytes</code></td>
@@ -313,9 +313,23 @@ representations of the input. Required spill capacity can therefore be larger th
 in-memory execution.</p>
 </div>
 <h2 id="memory-behavior">Memory behavior<a class="headerlink" href="#memory-behavior" title="Permanent link">&para;</a></h2>
-<p><code>external_memory_pool_bytes</code> bounds memory registered by DataFusion operators. It does not place a
+<p><code>external_memory_pool_bytes</code> bounds memory registered by DataFusion operators (in <code>sort_merge</code>)
+and sets the LHS fragment-decode budget (in both <code>hash</code> and <code>sort_merge</code>). It does not place a
 hard bound on total resident set size (RSS). The process also contains input and output Arrow
 buffers, fragment readers and writers, runtime state, and memory retained by the system allocator.</p>
+<h3 id="legacy-format-oversized-unit-refusal">Legacy format oversized-unit refusal<a class="headerlink" href="#legacy-format-oversized-unit-refusal" title="Permanent link">&para;</a></h3>
+<p>When reading legacy Lance V1 fragments (whose row groups are indivisible) or legacy Lance V2.0
+fragments with an indivisible single row, compressed page, or eagerly-retained dictionary page
+that exceeds the effective memory budget, <code>update_columns</code> rejects the operation before reading
+or decoding the oversized payload instead of risking an out-of-memory kill:</p>
+<ul>
+<li><strong>Rust</strong>: returns <code>lance::Error::NotSupported</code>.</li>
+<li><strong>Python</strong>: raises <code>NotImplementedError</code>.</li>
+<li><strong>Java</strong>: throws <code>java.lang.UnsupportedOperationException</code>.</li>
+</ul>
+<p>To proceed on such legacy fragments, raise <code>external_memory_pool_bytes</code> (or <code>LANCE_MEM_POOL_SIZE</code>)
+to fit the indivisible unit, or rewrite the dataset/fragment to Lance V2.1+ format so rows can be
+streamed in bounded batches.</p>
 <p>On Linux systems using glibc, applications that need lower RSS can limit the number of allocator
 arenas before starting the process:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nv">MALLOC_ARENA_MAX</span><span class="o">=</span><span class="m">4</span><span class="w"> </span>python<span class="w"> </span>update_fragments.py
@@ -375,6 +389,7 @@ work. Plan memory and temporary-disk capacity for their combined usage.</p>
       <a class="ld-toc__h2" href="#rust-usage">Rust usage</a>
       <a class="ld-toc__h2" href="#configuration-reference">Configuration reference</a>
       <a class="ld-toc__h2" href="#memory-behavior">Memory behavior</a>
+      <a class="ld-toc__h3" href="#legacy-format-oversized-unit-refusal">Legacy format oversized-unit refusal</a>
       <a class="ld-toc__h2" href="#tuning-guidance">Tuning guidance</a>
       <a class="ld-toc__h2" href="#update-semantics-and-constraints">Update semantics and constraints</a>
     </aside>
