@@ -20,7 +20,6 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails, FragReuseVersion};
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::scalar::inverted::builder::is_staged_path;
 use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::{
@@ -1004,7 +1003,7 @@ pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<RoaringBitmap> {
-    unverified_coverage_at_commit(dataset, segment, None, None).await
+    unverified_coverage_at_commit(dataset, segment, None, None, &[]).await
 }
 
 pub(crate) async fn unverified_coverage_at_commit(
@@ -1012,8 +1011,17 @@ pub(crate) async fn unverified_coverage_at_commit(
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
     rebased_from: Option<u64>,
+    local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
-    unverified_coverage(dataset, segment, read_dataset, rebased_from, false).await
+    unverified_coverage(
+        dataset,
+        segment,
+        read_dataset,
+        rebased_from,
+        local_built_indices,
+        false,
+    )
+    .await
 }
 
 /// Check physical source coverage before an SRID+FRI commit or merge can
@@ -1026,6 +1034,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
     segment: &IndexMetadata,
     registered: &[IndexMetadata],
     published_v0: Option<&IndexMetadata>,
+    local_built_indices: &[IndexMetadata],
 ) -> Result<()> {
     let Some(coverage) = &segment.fragment_bitmap else {
         return Ok(());
@@ -1038,8 +1047,8 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
     {
         claimed -= direct;
     }
-    if let Some(built) = local_built_coverage(dataset, segment) {
-        claimed -= &built;
+    if let Some(built) = local_built_coverage(local_built_indices, segment) {
+        claimed -= built;
     }
     if claimed.is_empty() {
         return Ok(());
@@ -1184,6 +1193,7 @@ pub(super) async fn validate_srid_merge_sources(
     dataset: &Dataset,
     sources: &mut [IndexMetadata],
     registered: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
     prove_btree_coverage: bool,
 ) -> Result<RoaringBitmap> {
     let v0 = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
@@ -1209,7 +1219,8 @@ pub(super) async fn validate_srid_merge_sources(
             .as_ref()
             .map(std::slice::from_ref)
             .unwrap_or(registered);
-        validate_srid_fri_staged_coverage(dataset, source, known, None).await?;
+        validate_srid_fri_staged_coverage(dataset, source, known, None, local_built_indices)
+            .await?;
         historical_sources.push(historical);
     }
     if v0.is_some() {
@@ -1248,9 +1259,9 @@ pub(super) async fn validate_srid_merge_sources(
             unproven -= physical;
         }
         if source.dataset_version == dataset.manifest.version
-            && let Some(built) = local_built_coverage(dataset, source)
+            && let Some(built) = local_built_coverage(local_built_indices, source)
         {
-            unproven -= &built;
+            unproven -= built;
         }
         if !unproven.is_empty()
             && let Some(build) = staged_v0::validate_build(
@@ -1273,7 +1284,8 @@ pub(super) async fn validate_srid_merge_sources(
         // The non-remapping path already normalizes live coverage. Check it
         // here when a sibling's v0 rewrite can advance the output watermark.
         if remaps_sources {
-            let unverified = unverified_coverage(dataset, source, None, None, true).await?;
+            let unverified =
+                unverified_coverage(dataset, source, None, None, local_built_indices, true).await?;
             withdraw_unverified_coverage(source, &unverified);
         }
     }
@@ -1285,6 +1297,7 @@ async fn unverified_coverage(
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
     rebased_from: Option<u64>,
+    local_built_indices: &[IndexMetadata],
     merging: bool,
 ) -> Result<RoaringBitmap> {
     let Some(coverage) = &segment.fragment_bitmap else {
@@ -1296,7 +1309,7 @@ async fn unverified_coverage(
     }
     let rebased_build = rebased_from == Some(segment.dataset_version);
     if (rebased_build || segment.dataset_version == dataset.manifest.version)
-        && let Some(built) = local_built_coverage(dataset, segment)
+        && let Some(built) = local_built_coverage(local_built_indices, segment)
     {
         coverage -= built;
     }
@@ -1348,7 +1361,8 @@ async fn unverified_coverage(
     if let Some(record) = record
         && (record.0.snapshot_version != segment.dataset_version
             || rebased_build
-            || standalone_btree)
+            || standalone_btree
+            || segment_has_inverted_details(segment))
     {
         let direct_build = record.0.snapshot_version == segment.dataset_version;
         let comparison = if direct_build && rebased_build {
@@ -1507,37 +1521,20 @@ pub(super) const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
 
 tokio::task_local! {
     static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, LocalCoverageRecord>>;
-    static LOCAL_BUILT_INDICES: (String, Vec<IndexMetadata>);
-}
-
-/// Carry proof for files freshly built by this call and committed in the same
-/// task. A rebase can validate changes since that known build snapshot.
-pub(crate) fn with_local_built_indices<T>(
-    dataset_uri: String,
-    indices: Vec<IndexMetadata>,
-    commit: impl Future<Output = T>,
-) -> impl Future<Output = T> {
-    LOCAL_BUILT_INDICES.scope((dataset_uri, indices), commit)
 }
 
 pub(super) fn in_local_optimize_scope() -> bool {
     LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok()
 }
 
-fn local_built_coverage(dataset: &Dataset, segment: &IndexMetadata) -> Option<RoaringBitmap> {
-    LOCAL_BUILT_INDICES
-        .try_with(|(uri, indices)| {
-            (uri == dataset.uri())
-                .then(|| {
-                    indices
-                        .iter()
-                        .find(|built| same_physical_segment(built, segment))
-                })
-                .flatten()
-                .and_then(|built| built.fragment_bitmap.clone())
-        })
-        .ok()
-        .flatten()
+fn local_built_coverage<'a>(
+    local_built_indices: &'a [IndexMetadata],
+    segment: &IndexMetadata,
+) -> Option<&'a RoaringBitmap> {
+    local_built_indices
+        .iter()
+        .find(|built| same_physical_segment(built, segment))
+        .and_then(|built| built.fragment_bitmap.as_ref())
 }
 
 /// Keep writer evidence through validation and retries in a single optimize call.
@@ -1854,53 +1851,6 @@ async fn read_staged_coverage_record(
     Ok(Some((record, None)))
 }
 
-/// Verify the actual staging directory on both sides of a copy into a fresh UUID.
-/// A missing receipt or a store without comparable object identities can still
-/// finalize legacy files, but cannot transfer a covering population to the copy.
-pub(super) async fn verify_staged_fts_copy<T>(
-    dataset: &Dataset,
-    segment: &IndexMetadata,
-    copy: impl Future<Output = Result<T>>,
-) -> Result<(T, bool)> {
-    let Some((record, _)) = read_staged_coverage_record(dataset, segment).await? else {
-        return Ok((copy.await?, false));
-    };
-    let store = dataset.object_store_for_index(segment).await?;
-    let directory = dataset
-        .indice_files_dir(segment)?
-        .join(segment.uuid.to_string());
-    if !record.matches_segment(segment) {
-        return Err(Error::invalid_input(format!(
-            "Invalid staged FTS build receipt in {directory}"
-        )));
-    }
-    let verify = || async {
-        let mut files =
-            lance_table::format::list_index_files_with_sizes(&store, &directory).await?;
-        files.retain(|file| is_staged_path(&file.path));
-        let actual = staged_index_file_identities(&store, &directory, &files).await?;
-        if actual.len() != record.files.len()
-            || record
-                .files
-                .iter()
-                .zip(&actual)
-                .any(|(expected, found)| expected.conflicts_with(found))
-        {
-            return Err(Error::invalid_input(format!(
-                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
-            )));
-        }
-        Ok(record.files.iter().zip(&actual).all(|(expected, found)| {
-            expected.etag().zip(found.etag()).is_some()
-                || expected.version().zip(found.version()).is_some()
-        }))
-    };
-    let verified_before = verify().await?;
-    let output = copy.await?;
-    let verified_after = verify().await?;
-    Ok((output, verified_before && verified_after))
-}
-
 enum CoverageComparison {
     Rebased,
     Endpoints { overlay_watermark: Option<u64> },
@@ -1999,7 +1949,6 @@ async fn validate_staged_coverage_record(
     .await?;
     if record.files != actual_files {
         if segment_has_inverted_details(segment)
-            && record.files.iter().all(|file| !is_staged_path(&file.path))
             && (record.files.len() != actual_files.len()
                 || record
                     .files
@@ -2027,7 +1976,7 @@ pub(crate) async fn normalize_staged_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     for segment in segments {
-        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+        let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
@@ -2041,6 +1990,15 @@ pub(super) async fn normalize_staged_publication(
 ) -> Result<Option<Arc<CompactFragReuseIndex>>> {
     let mut recovered = None;
     for segment in segments {
+        // An unchanged snapshot proves row coverage, but the FTS files may
+        // have been removed or replaced between the build and publication.
+        if segment.dataset_version == dataset.manifest.version
+            && segment_has_inverted_details(segment)
+            && let Some((record, snapshot)) = read_staged_coverage_record(dataset, segment).await?
+        {
+            validate_staged_coverage_record(dataset, segment, &record, snapshot, Some(dataset))
+                .await?;
+        }
         let mut unverified = unverified_staged_coverage(dataset, segment).await?;
         if unverified.is_empty() {
             continue;
@@ -2145,7 +2103,7 @@ pub(super) async fn normalize_optimize_source_coverage(
             listing.contains(segment)
         };
         if !in_listing {
-            let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+            let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
             withdraw_unverified_coverage(segment, &unverified);
         }
     }

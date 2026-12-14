@@ -38,7 +38,7 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::provenance::plain_fts_merge_source_coverage;
-use super::segment::{merged_minor_version, written_minor_version};
+use super::segment::{merged_minor_version, needs_deletion_cleanup, written_minor_version};
 use super::vector::ivf::{
     IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, check_legacy_segment_readable,
     index_type_for_segmented_optimize, optimize_vector_indices, select_steady_state_rebalance,
@@ -955,17 +955,11 @@ pub(super) async fn rebuild_scalar_segment_from_rows<'a>(
 
 /// The index segments to rewrite in this optimize pass.
 ///
-/// Normally the trailing `num_indices_to_merge` segments. Under stable row ids,
-/// any *older* segment that still covers a fragment carrying deletions is added
-/// too: an update deletes a row's old copy (leaving a deletion vector) and
-/// rewrites it under the same row id, so its stale old-value postings survive
-/// until that segment is rewritten and filtered. Only the segments that actually
-/// cover a deleted-from fragment are pulled in -- clean segments in between are
-/// left untouched -- so an edit to old data does not force a full reindex.
-///
-/// The deletion check is conservative (any current deletion vector on a covered
-/// fragment), so a segment built after those deletions may be rewritten as a
-/// harmless no-op; it never leaves a stale segment behind (PR #7359).
+/// Normally the trailing `num_indices_to_merge` segments. Under stable row IDs,
+/// older segments that need deletion cleanup also join the merge when a fragment
+/// they cover has a deletion vector. The deletion check is conservative for
+/// those segments because it cannot tell whether they were built after the
+/// deletions.
 pub fn select_segments_to_merge<'a>(
     dataset: &Dataset,
     old_indices: &[&'a IndexMetadata],
@@ -977,31 +971,33 @@ pub fn select_segments_to_merge<'a>(
         .min(old_indices.len());
     let tail_start = old_indices.len() - num_to_merge;
 
-    // Address-style row ids mask stale postings at search time, and append mode
-    // (num_to_merge == 0) defers cleanup to a real merge; both keep the plain tail.
-    if num_to_merge == 0 || !dataset.manifest.uses_stable_row_ids() {
+    // Append mode defers cleanup. Only an SRID table with segments outside
+    // the requested tail can need any additional segments.
+    if num_to_merge == 0 || tail_start == 0 || !dataset.manifest.uses_stable_row_ids() {
         return old_indices[tail_start..].to_vec();
     }
 
     let deleted_frags: RoaringBitmap = dataset
-        .get_fragments()
+        .fragments()
         .iter()
-        .filter(|f| f.metadata().deletion_file.is_some())
-        .map(|f| f.id() as u32)
+        .filter(|f| f.deletion_file.is_some())
+        .map(|f| f.id as u32)
         .collect();
     if deleted_frags.is_empty() {
         return old_indices[tail_start..].to_vec();
     }
 
-    let mut selected = Vec::new();
-    for (i, idx) in old_indices.iter().enumerate() {
-        let covers_deleted = idx
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            .is_some_and(|eff| !eff.is_disjoint(&deleted_frags));
-        if i >= tail_start || covers_deleted {
-            selected.push(*idx);
-        }
-    }
+    let mut selected = old_indices[..tail_start]
+        .iter()
+        .copied()
+        .filter(|idx| {
+            needs_deletion_cleanup(idx)
+                && idx
+                    .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                    .is_some_and(|eff| !eff.is_disjoint(&deleted_frags))
+        })
+        .collect::<Vec<_>>();
+    selected.extend_from_slice(&old_indices[tail_start..]);
     selected
 }
 
@@ -7087,10 +7083,8 @@ mod tests {
         assert_eq!(fts_count, 25, "FTS index returned stale rows");
     }
 
-    /// Multi-segment variant (Jack Ye's repro, PR #7359): with one BTree segment
-    /// per fragment, default optimize merges only the tail segment. A stable-row-id
-    /// update to a row in an older segment's fragment must still drop that
-    /// segment's stale postings -- the merge has to reach back to cover it.
+    /// A stable-row-ID update to a row covered by an older BTree segment
+    /// must mask the old value even when default optimize merges only the tail.
     #[tokio::test]
     async fn test_optimize_btree_drops_stale_rows_across_segments_after_update() {
         use crate::dataset::UpdateBuilder;
@@ -8521,12 +8515,11 @@ mod tests {
         let mut dataset = res.new_dataset.as_ref().clone();
 
         let indexed_files = indexed_data_files(&dataset, "cat_idx").await;
+        // Explicitly select both segments to exercise the K-way merge.
         dataset
-            .optimize_indices(&OptimizeOptions::default())
+            .optimize_indices(&OptimizeOptions::merge(2))
             .await
             .unwrap();
-        // Two segments went in, so this exercised the K-way path rather than the
-        // single-segment `update` this change does not touch.
         assert_merged_not_rebuilt(&dataset, "cat_idx", &indexed_files).await;
 
         let dataset = DatasetBuilder::from_uri(test_uri).load().await.unwrap();

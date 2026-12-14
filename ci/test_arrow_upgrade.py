@@ -91,6 +91,21 @@ def test_diff_sees_a_move_between_crates_io_and_git():
     ]
 
 
+def test_diff_sees_a_path_patch_at_the_same_version():
+    published = ordering_crates(lockfile(("arrow-ord", "58.4.0")))
+    local = ordering_crates(
+        'version = 4\n[[package]]\nname = "arrow-ord"\nversion = "58.4.0"\n'
+    )
+
+    changes = diff(published, local)
+    assert changes == [
+        ("arrow-ord", {("58.4.0", None)}, {("58.4.0", "local path")}),
+    ]
+    assert "58.4.0 from local path" in summary_markdown(changes)
+    assert diff(local, published)
+    assert not diff(local, local)
+
+
 def test_diff_ignores_unrelated_bumps():
     base = ordering_crates(lockfile(("arrow-ord", "58.4.0"), ("tokio", "1.40.0")))
     head = ordering_crates(lockfile(("arrow-ord", "58.4.0"), ("tokio", "1.41.0")))

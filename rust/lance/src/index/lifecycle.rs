@@ -30,8 +30,7 @@ use lance_index::{
     metrics::NoOpMetricsCollector, optimize::OptimizeOptions,
 };
 use lance_table::format::{
-    IndexDetailsType, IndexMetadata, ManifestBuildConfig, is_detached_version,
-    list_index_files_with_sizes,
+    IndexDetailsType, IndexMetadata, is_detached_version, list_index_files_with_sizes,
 };
 use lance_table::io::commit::CommitConfig;
 use lance_table::system_index::frag_reuse::metadata::uses_tagged_fri;
@@ -42,6 +41,7 @@ use uuid::Uuid;
 
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
+use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use crate::index::append;
 use crate::index::create::CreateIndexBuilder;
@@ -65,12 +65,12 @@ use crate::index::scalar::{
     index_matches_criteria,
 };
 use crate::index::segment::{
-    index_is_usable, merged_minor_version, retain_committed_inverted_files,
-    segment_has_bitmap_details, segment_has_bloomfilter_details, segment_has_btree_details,
-    segment_has_fmindex_details, segment_has_inverted_details, segment_has_label_list_details,
-    segment_has_minhashlsh_details, segment_has_ngram_details, segment_has_rtree_details,
-    segment_has_vector_details, segment_has_zonemap_details, validate_segment_index_details,
-    validate_segment_metadata, validate_segment_params_compatible,
+    index_is_usable, merged_minor_version, segment_has_bitmap_details,
+    segment_has_bloomfilter_details, segment_has_btree_details, segment_has_fmindex_details,
+    segment_has_inverted_details, segment_has_label_list_details, segment_has_minhashlsh_details,
+    segment_has_ngram_details, segment_has_rtree_details, segment_has_vector_details,
+    segment_has_zonemap_details, validate_segment_index_details, validate_segment_metadata,
+    validate_segment_params_compatible,
 };
 use crate::index::statistics::{
     IndexDescriptionImpl, collect_index_segment_statistics, index_statistics_frag_reuse,
@@ -78,7 +78,7 @@ use crate::index::statistics::{
 };
 use crate::index::vector;
 use crate::index::vector::details::needs_vector_details_inference;
-use crate::io::commit::{ConcurrentVersion, check_versions_since_read, commit_attempt_budget};
+use crate::io::commit::{ConcurrentVersion, commit_attempt_budget};
 use crate::session::index_caches::{
     DerivedIndexListingKey, QueryIndexListing, QueryIndexListingKey,
 };
@@ -247,48 +247,9 @@ pub(super) async fn build_index_metadata_from_segments(
             dataset_version,
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
-        let finalized = if is_inverted_index {
-            let staged_files = (!file_metadata_sizes.is_empty()).then(|| {
-                file_metadata_sizes
-                    .iter()
-                    .map(
-                        |(path, &(size_bytes, meta_size))| lance_table::format::IndexFile {
-                            path: path.clone(),
-                            size_bytes,
-                            file_metadata_size_bytes: Some(meta_size),
-                        },
-                    )
-                    .collect()
-            });
-            let metadata = IndexMetadata {
-                uuid,
-                name: index_name.to_string(),
-                fields: fields.clone(),
-                covering_fields: covering_fields.clone(),
-                dataset_version,
-                fragment_bitmap: Some(fragment_bitmap.clone()),
-                index_details: Some(index_details.clone()),
-                index_version,
-                created_at: Some(chrono::Utc::now()),
-                base_id: None,
-                files: staged_files,
-                clustering_id,
-                metadata: metadata.clone(),
-                local_fragment_aliases: Default::default(),
-                minor_version,
-            };
-            crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
-                .await?
-        } else {
-            None
-        };
-        let mut files = match finalized {
-            Some(files) => files,
-            None => {
-                let index_dir = dataset.indices_dir().join(uuid.to_string());
-                list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
-            }
-        };
+        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let mut files =
+            list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
         files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
             if file.file_metadata_size_bytes.is_none()
@@ -299,7 +260,7 @@ pub(super) async fn build_index_metadata_from_segments(
             }
         }
         if is_inverted_index {
-            retain_committed_inverted_files(&mut files);
+            scalar::inverted::validate_segment_root(uuid, &files)?;
             if !covering_fields.is_empty() {
                 files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
             }
@@ -335,9 +296,19 @@ impl Dataset {
         source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<IndexMetadata> {
+        self.merge_existing_index_segments_with_built(source_segments, &[], progress)
+            .await
+    }
+
+    pub(super) async fn merge_existing_index_segments_with_built(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        local_built_indices: &[IndexMetadata],
+        progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    ) -> Result<IndexMetadata> {
         let copied = merged_minor_version(&source_segments);
         let (mut merged, built_from_rows) = self
-            .merge_segments_unstamped(source_segments, progress)
+            .merge_segments_unstamped(source_segments, local_built_indices, progress)
             .await?;
         // A copy holds its sources' layouts; a build from rows holds its own.
         let generation = if built_from_rows {
@@ -354,6 +325,7 @@ impl Dataset {
     async fn merge_segments_unstamped(
         &self,
         mut source_segments: Vec<IndexMetadata>,
+        local_built_indices: &[IndexMetadata],
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<(IndexMetadata, bool)> {
         validate_segment_metadata("uncommitted", &source_segments)?;
@@ -390,6 +362,7 @@ impl Dataset {
                     self,
                     &mut source_segments,
                     &registered,
+                    local_built_indices,
                     prove_btree_coverage,
                 )
                 .await?;
@@ -1088,8 +1061,9 @@ impl std::error::Error for NotAppliedAtReadVersion {
 /// (counted from 1) of `budget` ended in `outcome`: only when another writer
 /// committed first and an attempt is left. A failed write, an unknown outcome
 /// or any other result is returned as it is.
+#[cfg(test)]
 fn decides_again(outcome: &Result<()>, attempt: u32, budget: u32) -> bool {
-    attempt < budget && matches!(outcome, Err(error) if ConcurrentVersion::caused(error))
+    lance_table_runtime::commit::can_retry_on_conflict(outcome, attempt, budget)
 }
 
 /// This build refuses to open a segment a commit would retain, so its
@@ -2036,8 +2010,7 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
-        // A cached listing still belongs to the branch incarnation that
-        // supplied it. Validate the registration before serving a cache hit.
+        // Cached listings belong to the branch incarnation that supplied them.
         self.table_view()
             .ensure_branch_exists_for_index_read()
             .await?;
@@ -2112,75 +2085,57 @@ impl DatasetIndexExt for Dataset {
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
-        let entry = self.clone();
-        // A commit whose choice of segments rests on coverage derived from
-        // its snapshot lands only on that snapshot. When another writer
-        // commits first, the whole decision is made again on the latest
-        // version from the original segments, within the attempts the commit
-        // loop allows a rebasing commit.
-        let budget = commit_attempt_budget(&CommitConfig::default());
-        let result = async {
-            let mut attempt = 1;
-            loop {
-                let (transaction, requires_unchanged_snapshot) =
-                    decide_segment_commit(self, index_name, column, segments.clone()).await?;
-                if !requires_unchanged_snapshot {
-                    // The attempts left after earlier decisions, so all of
-                    // them share one budget.
-                    let commit_config = if attempt == 1 {
-                        CommitConfig::default()
-                    } else {
-                        CommitConfig {
-                            num_retries: budget - attempt + 1,
-                            ..CommitConfig::default()
+        let commit_config = CommitConfig::default();
+        let budget = commit_attempt_budget(&commit_config);
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let last_read_version = std::sync::atomic::AtomicU64::new(self.manifest.version);
+        let committed = Box::pin(
+            CommitBuilder::new(Arc::new(self.clone()))
+                .with_max_retries(commit_config.num_retries)
+                .with_experimental_composite_operations(true)
+                .execute_with_decision(|dataset| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    last_read_version.store(
+                        dataset.manifest.version,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let segments = segments.clone();
+                    async move {
+                        let (transaction, requires_unchanged_version) =
+                            decide_segment_commit(&dataset, index_name, column, segments).await?;
+                        let prepared = PreparedCommit::new(transaction);
+                        if requires_unchanged_version {
+                            Ok(CommitDecision::PinnedToReadVersion(prepared))
+                        } else {
+                            Ok(CommitDecision::Rebaseable(prepared))
                         }
-                    };
-                    return self
-                        .apply_commit(transaction, &Default::default(), &commit_config)
-                        .await;
-                }
-                let read_version = self.manifest.version;
-                let build_config = ManifestBuildConfig::default();
-                let outcome = self
-                    .apply_commit_with_expected_latest_version(
-                        transaction.clone(),
-                        &build_config,
-                        &Default::default(),
-                        Some(read_version),
-                    )
-                    .await;
-                if decides_again(&outcome, attempt, budget) {
-                    attempt += 1;
-                    // The next decision runs on exactly the versions checked
-                    // here; a conflict ends the call.
-                    *self = check_versions_since_read(self, &transaction, &build_config).await?;
-                    continue;
-                }
-                return match outcome {
-                    Err(error) if ConcurrentVersion::caused(&error) => {
-                        let version = match error.find_root() {
-                            Error::RetryableCommitConflict { version, .. } => *version,
-                            _ => read_version,
-                        };
-                        Err(Error::retryable_commit_conflict_source(
-                            version,
-                            Box::new(NotAppliedAtReadVersion {
-                                index_name: index_name.to_owned(),
-                                read_version,
-                                attempts: attempt,
-                                source: error,
-                            }),
-                        ))
                     }
-                    other => other,
+                }),
+        )
+        .await
+        .map_err(|error| {
+            let last_read_version = last_read_version.load(std::sync::atomic::Ordering::Relaxed);
+            let attempts = attempts.load(std::sync::atomic::Ordering::Relaxed);
+            if ConcurrentVersion::caused(&error) {
+                let version = match error.find_root() {
+                    Error::RetryableCommitConflict { version, .. } => *version,
+                    _ => last_read_version,
                 };
+                Error::retryable_commit_conflict_source(
+                    version,
+                    Box::new(NotAppliedAtReadVersion {
+                        index_name: index_name.to_owned(),
+                        read_version: last_read_version,
+                        attempts: attempts.min(budget),
+                        source: error,
+                    }),
+                )
+            } else {
+                error
             }
-        }
-        .await;
-        if result.is_err() {
-            *self = entry;
-        }
-        result
+        })?;
+        *self = committed;
+        Ok(())
     }
 
     async fn load_scalar_index<'a, 'b>(

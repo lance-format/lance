@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_file::version::ConcreteFileVersion;
+use lance_table::format::Fragment;
 
 #[rstest]
 #[case::batch(false)]
@@ -602,18 +604,15 @@ async fn test_rejected_append_keeps_the_previous_snapshot(
     let before = tx.staged_dataset().unwrap();
     let mut written = InsertBuilder::new(before.clone())
         .with_params(&append_params())
-        .execute_uncommitted(vec![id_batch([2])])
+        .write_uncommitted_fragments(vec![id_batch([2])])
         .await
         .unwrap();
-    let Operation::Append { fragments } = &mut written.operation else {
-        panic!("expected append");
-    };
-    corrupt(&mut fragments[0]);
+    corrupt(&mut written.fragments[0]);
     let error = tx.stage_append(written).unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains(rejection), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
-    assert_eq!(tx.state.steps.len(), 1);
+    assert_eq!(tx.state.changes.steps().len(), 1);
     tx.append(vec![id_batch([3])]).await.unwrap();
     let after = tx.staged_dataset().unwrap();
     assert_eq!(fragment_ids(&after), [0, 1, 2]);
@@ -642,8 +641,8 @@ async fn test_two_appends_allocate_distinct_local_fragment_ids_and_commit_togeth
     tx.append(vec![record_batch!(("id", Int32, [2])).unwrap()])
         .await
         .unwrap();
-    assert_eq!(tx.state.steps.len(), 2);
-    assert_eq!(tx.state.next_local_fragment_id, 2);
+    assert_eq!(tx.state.changes.steps().len(), 2);
+    assert_eq!(tx.state.changes.next_local_fragment_id(), 2);
     let staged = tx.staged_dataset().unwrap();
     assert_eq!(fragment_ids(&staged), [0, 1, 2]);
     assert_eq!(ids(&staged).await, [0, 1, 2]);
@@ -1279,7 +1278,7 @@ async fn test_blind_append_preserves_base_indices_across_concurrent_append() {
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     assert_eq!(tx.base_version(), base_version);
     assert!(tx.state.staged_dataset.is_none());
-    assert!(!tx.state.requires_original_version);
+    assert!(!tx.state.changes.requires_original_version());
 
     tx.append(vec![
         record_batch!(("id", Int32, [2, 3]), ("val", Int32, [30, 40])).unwrap(),
@@ -1288,7 +1287,7 @@ async fn test_blind_append_preserves_base_indices_across_concurrent_append() {
     .unwrap();
     assert_eq!(tx.base_version(), base_version);
     assert!(tx.state.staged_dataset.is_none());
-    assert!(!tx.state.requires_original_version);
+    assert!(!tx.state.changes.requires_original_version());
 
     let mut racer = dataset.begin_experimental_transaction().await.unwrap();
     racer
@@ -1467,18 +1466,15 @@ async fn test_append_refuses_a_fragment_its_actions_cannot_express(
     let before = tx.staged_dataset().unwrap();
     let mut written = InsertBuilder::new(before.clone())
         .with_params(&append_params())
-        .execute_uncommitted(vec![id_batch([2])])
+        .write_uncommitted_fragments(vec![id_batch([2])])
         .await
         .unwrap();
-    let Operation::Append { fragments } = &mut written.operation else {
-        panic!("expected append");
-    };
-    carry(&mut fragments[0]);
+    carry(&mut written.fragments[0]);
     let error = tx.stage_append(written).unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
     assert!(error.to_string().contains(carried_part), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
-    assert_eq!(tx.state.steps.len(), 1);
+    assert_eq!(tx.state.changes.steps().len(), 1);
     tx.append(vec![id_batch([3])]).await.unwrap();
     let committed = tx.commit().await.unwrap();
     assert_eq!(ids(&committed).await, [0, 1, 3]);
@@ -1499,20 +1495,17 @@ async fn test_unreserved_row_ids_leave_the_previous_snapshot() {
     let before = tx.staged_dataset().unwrap();
     let mut written = InsertBuilder::new(before.clone())
         .with_params(&append_params())
-        .execute_uncommitted(vec![id_batch([2])])
+        .write_uncommitted_fragments(vec![id_batch([2])])
         .await
         .unwrap();
-    let Operation::Append { fragments } = &mut written.operation else {
-        panic!("expected append");
-    };
     let assigned = dataset.manifest.next_row_id;
     let sequence = RowIdSequence::from(assigned..assigned + 1);
-    fragments[0].row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
+    written.fragments[0].row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
     let error = tx.stage_append(written).unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("reserved"), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
-    assert!(!tx.state.requires_original_version);
+    assert!(!tx.state.changes.requires_original_version());
     tx.append(vec![id_batch([3])]).await.unwrap();
     let committed = tx.commit().await.unwrap();
     assert_eq!(ids(&committed).await, [0, 1, 3]);
@@ -1583,14 +1576,14 @@ async fn test_repeated_appends_without_legacy_blob_never_rebuild_snapshot(
         .await
         .unwrap();
     let mut tx = dataset.begin_experimental_transaction().await.unwrap();
-    assert!(!tx.state.append_context_dirty);
+    assert!(!tx.state.changes.write_schema_dirty());
     tx.append(vec![id_batch([1])]).await.unwrap();
-    assert!(!tx.state.append_context_dirty);
+    assert!(!tx.state.changes.write_schema_dirty());
     assert!(tx.state.staged_dataset.is_none());
     assert!(Arc::ptr_eq(&tx.state.append_base, &tx.base));
 
     tx.append(vec![id_batch([2])]).await.unwrap();
-    assert!(!tx.state.append_context_dirty);
+    assert!(!tx.state.changes.write_schema_dirty());
     assert!(tx.state.staged_dataset.is_none());
     assert!(Arc::ptr_eq(&tx.state.append_base, &tx.base));
 
@@ -1638,7 +1631,7 @@ async fn test_legacy_blob_promotion_rebuilds_append_schema_once() {
     tx.append_with_params(vec![batch(1, b"first-v22")], &v22_params)
         .await
         .unwrap();
-    assert!(tx.state.append_context_dirty);
+    assert!(tx.state.changes.write_schema_dirty());
     assert!(tx.state.staged_dataset.is_none());
 
     // The second 2.2 append rebuilds the snapshot once so the writer sees
@@ -1647,7 +1640,7 @@ async fn test_legacy_blob_promotion_rebuilds_append_schema_once() {
     tx.append_with_params(vec![batch(2, b"second-v22")], &v22_params)
         .await
         .unwrap();
-    assert!(!tx.state.append_context_dirty);
+    assert!(!tx.state.changes.write_schema_dirty());
     assert!(tx.state.staged_dataset.is_none());
     assert!(
         tx.state
@@ -1664,7 +1657,7 @@ async fn test_legacy_blob_promotion_rebuilds_append_schema_once() {
     tx.append_with_params(vec![batch(3, b"third-v22")], &v22_params)
         .await
         .unwrap();
-    assert!(!tx.state.append_context_dirty);
+    assert!(!tx.state.changes.write_schema_dirty());
     assert!(tx.state.staged_dataset.is_none());
     assert!(Arc::ptr_eq(&tx.state.append_base, &promoted_base));
 

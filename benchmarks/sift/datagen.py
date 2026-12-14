@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
 #
 import argparse
-import struct
 
 import lance
 import numpy as np
 import pyarrow as pa
+from lance.arrow import BFloat16Array
 from ml_dtypes import bfloat16
+
+
+def read_fvecs(path, num_vectors, dimension):
+    if num_vectors <= 0 or dimension <= 0:
+        raise ValueError(
+            f"Expected positive sizes, got {num_vectors=} and {dimension=}"
+        )
+    record = np.dtype([("dimension", "<i4"), ("vector", "<f4", (dimension,))])
+    rows = np.fromfile(path, dtype=record, count=num_vectors)
+    if len(rows) != num_vectors:
+        raise ValueError(f"Expected {num_vectors} complete vectors, got {len(rows)}")
+    if not np.all(rows["dimension"] == dimension):
+        raise ValueError(f"Expected dimension {dimension} in every fvecs record")
+    return rows["vector"]
 
 
 def main():
@@ -56,49 +70,33 @@ def main():
     )
     args = parser.parse_args()
 
-    dt = {"f32": pa.float32(), "f16": pa.float16(), "bf16": lance.arrow.BFloat16Type()}[
-        args.datatype
-    ]
-    vector_dt = pa.list_(dt, args.dimension)
+    vectors = read_fvecs(args.data, args.num_vectors, args.dimension)
+    if args.datatype == "bf16":
+        values = BFloat16Array.from_numpy(vectors.astype(bfloat16).ravel())
+    else:
+        dtype = np.float16 if args.datatype == "f16" else np.float32
+        values = pa.array(np.asarray(vectors, dtype=dtype, order="C").ravel())
 
-    with open(args.data, mode="rb") as fobj:
-        buf = fobj.read()
-        data = np.array(
-            struct.unpack(
-                f"<{args.dimension * args.num_vectors}f",
-                buf[4 : 4 + 4 * args.num_vectors * args.dimension],
-            )
-        )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint32(), False),
+            pa.field("vector", pa.list_(values.type, args.dimension), False),
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [
+            pa.array(np.arange(args.num_vectors, dtype=np.uint32)),
+            pa.FixedSizeListArray.from_arrays(values, list_size=args.dimension),
+        ],
+        schema=schema,
+    )
 
-        if args.datatype == "f16":
-            data = data.astype(np.float16)
-        elif args.datatype == "bf16":
-            data = data.astype(bfloat16)
-        elif args.datatype == "f32":
-            data = data.astype(np.float32)
-
-        schema = pa.schema(
-            [
-                pa.field("id", pa.uint32(), False),
-                pa.field("vector", vector_dt, False),
-            ]
-        )
-        table = pa.Table.from_arrays(
-            [
-                pa.array(range(args.num_vectors), type=pa.uint32()),
-                pa.FixedSizeListArray.from_arrays(
-                    pa.array(data, type=dt), list_size=args.dimension
-                ),
-            ],
-            schema=schema,
-        )
-
-        lance.write_dataset(
-            table,
-            args.out,
-            max_rows_per_group=args.max_rows_per_group,
-            max_rows_per_file=args.max_rows_per_file,
-        )
+    lance.write_dataset(
+        table,
+        args.out,
+        max_rows_per_group=args.max_rows_per_group,
+        max_rows_per_file=args.max_rows_per_file,
+    )
 
 
 if __name__ == "__main__":

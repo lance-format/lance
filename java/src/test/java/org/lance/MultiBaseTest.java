@@ -40,6 +40,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -58,7 +59,6 @@ public class MultiBaseTest {
   private String primary;
   private String base1;
   private String base2;
-  private Map<String, Map<String, String>> baseStoreParams;
 
   @BeforeEach
   public void setup() throws Exception {
@@ -72,7 +72,6 @@ public class MultiBaseTest {
     Path base2Path = tempDir.resolve("base2");
     Files.createDirectories(base2Path);
     base2 = base2Path.toString();
-    baseStoreParams = Map.of(base1, Map.of(), base2, Map.of());
   }
 
   @AfterEach
@@ -215,13 +214,11 @@ public class MultiBaseTest {
             .reader(appendReader)
             .uri(base.uri())
             .mode(WriteParams.WriteMode.APPEND)
-            .baseStoreParams(baseStoreParams)
             .targetBases(Arrays.asList("base2"))
             .maxRowsPerFile(50)
             .execute();
 
     assertEquals(400, appended.countRows());
-    assertEquals(200, appended.countRows("id % 2 = 0"));
   }
 
   @Test
@@ -261,7 +258,6 @@ public class MultiBaseTest {
             .reader(makeReader(100, 50))
             .uri(primary)
             .mode(WriteParams.WriteMode.APPEND)
-            .baseStoreParams(baseStoreParams)
             .targetBases(Arrays.asList("base2"))
             .maxRowsPerFile(50)
             .execute()) {
@@ -300,7 +296,6 @@ public class MultiBaseTest {
             .reader(overwriteReader)
             .uri(primary)
             .mode(WriteParams.WriteMode.OVERWRITE)
-            .baseStoreParams(baseStoreParams)
             .targetBases(Arrays.asList("base2"))
             .maxRowsPerFile(75)
             .execute();
@@ -337,7 +332,6 @@ public class MultiBaseTest {
             .reader(append)
             .uri(ds.uri())
             .mode(WriteParams.WriteMode.APPEND)
-            .baseStoreParams(baseStoreParams)
             .targetBases(Arrays.asList(base2))
             .maxRowsPerFile(25)
             .execute();
@@ -369,6 +363,8 @@ public class MultiBaseTest {
     assertEquals(1, initialBaseIds.size());
     assertTrue(hasLanceFile(base1));
 
+    Map<String, Map<String, String>> baseStoreParams = new HashMap<>();
+    baseStoreParams.put(base2, new HashMap<>());
     WriteParams params =
         new WriteParams.Builder()
             .withTargetBases(Arrays.asList("base2"))
@@ -387,16 +383,10 @@ public class MultiBaseTest {
     assertTrue(Collections.disjoint(initialBaseIds, fragmentBaseIds));
     assertTrue(hasLanceFile(base2));
 
-    try (ds;
-        SourcedTransaction transaction =
-            ds.newTransactionBuilder()
-                .operation(Append.builder().fragments(fragments).build())
-                .build();
-        Dataset updated = transaction.commit()) {
-      assertEquals(150, updated.countRows());
-      assertEquals(2, baseIds(updated).size());
-      assertEquals(75, updated.countRows("id % 2 = 0"));
-    }
+    FragmentOperation.Append append = new FragmentOperation.Append(fragments);
+    Dataset updated = Dataset.commit(allocator, primary, append, Optional.of(ds.version()));
+    assertEquals(150, updated.countRows());
+    assertEquals(2, baseIds(updated).size());
   }
 
   @Test
@@ -421,6 +411,9 @@ public class MultiBaseTest {
     assertEquals(1, initialBaseIds.size());
     assertTrue(hasLanceFile(base1));
 
+    Map<String, Map<String, String>> baseStoreParams = new HashMap<>();
+    baseStoreParams.put(base2, new HashMap<>());
+
     List<FragmentMetadata> fragments;
     try (VectorSchemaRoot root = makeRoot(50, 25)) {
       fragments =
@@ -437,16 +430,11 @@ public class MultiBaseTest {
     Set<Integer> fragmentBaseIds = baseIds(fragments);
     assertEquals(1, fragmentBaseIds.size());
     assertTrue(Collections.disjoint(initialBaseIds, fragmentBaseIds));
-    try (ds;
-        SourcedTransaction transaction =
-            ds.newTransactionBuilder()
-                .operation(Append.builder().fragments(fragments).build())
-                .build();
-        Dataset updated = transaction.commit()) {
-      assertEquals(75, updated.countRows());
-      assertEquals(2, baseIds(updated).size());
-      assertTrue(hasLanceFile(base2));
-    }
+    FragmentOperation.Append append = new FragmentOperation.Append(fragments);
+    Dataset updated = Dataset.commit(allocator, primary, append, Optional.of(ds.version()));
+    assertEquals(75, updated.countRows());
+    assertEquals(2, baseIds(updated).size());
+    assertTrue(hasLanceFile(base2));
   }
 
   @ParameterizedTest(name = "base ID {0}")

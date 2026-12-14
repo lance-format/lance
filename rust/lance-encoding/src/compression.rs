@@ -68,8 +68,8 @@ use crate::{
             delta::DeltaDecompressor,
             dictionary::BlockDictionaryDecompressor,
             fsst::{
-                FsstMiniBlockDecompressor, FsstMiniBlockEncoder, FsstPerValueDecompressor,
-                FsstPerValueEncoder, fsst_beats_per_value_compression,
+                FsstBlockEncoder, FsstMiniBlockDecompressor, FsstMiniBlockEncoder,
+                FsstPerValueDecompressor, FsstPerValueEncoder, fsst_beats_per_value_compression,
             },
             general::{
                 FixedWidthGeneralBlockDecompressor, FixedWidthGeneralPerValueDecompressor,
@@ -1827,6 +1827,19 @@ pub fn try_general_block(
     Ok(Some(compressor))
 }
 
+/// Select FSST for explicitly requested variable-width dictionary blocks in Lance 2.3.
+pub fn try_fsst_block(
+    data: &DataBlock,
+    params: &CompressionFieldParams,
+) -> Option<Box<dyn BlockCompressor>> {
+    if matches!(data, DataBlock::VariableWidth(_)) && params.compression.as_deref() == Some("fsst")
+    {
+        Some(Box::new(FsstBlockEncoder))
+    } else {
+        None
+    }
+}
+
 /// Store fixed- and variable-width block values without block compression.
 pub fn try_raw_block(data: &DataBlock) -> Option<Box<dyn BlockCompressor>> {
     match data {
@@ -1867,6 +1880,12 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// Estimated inline + owned heap memory footprint of this decompressor.
     fn estimated_size_bytes(&self) -> usize {
         std::mem::size_of_val(self)
+    }
+
+    /// Offset width for a single buffer containing absolute offsets followed by raw bytes.
+    /// Only codecs with independently materialized output offsets may opt in.
+    fn interleaved_binary_offset_bits(&self) -> Option<u8> {
+        None
     }
 
     /// Decompress only `range` (`0 <= range.start <= range.end <= num_values`) from a mini-block
