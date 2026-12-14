@@ -28,19 +28,19 @@ A manifest describes a single version of the dataset.
 It contains the complete schema definition including nested fields, the list of data fragments comprising this version, 
 a monotonically increasing version number, and an optional reference to the index section that describes a list of index metadata.
 
-`table_uuid` identifies the table across versions and branches. A writer creating a table assigns
-a fresh, non-nil, 16-byte UUID v4 in the first committed manifest. This includes recreating a
-table at a previously used location and making an independent shallow or deep clone, even when
-the source has no UUID. A branch inherits its source table's UUID, including absence.
+`table_uuid` identifies a table across versions and branches. When creating a table, the writer
+assigns a fresh UUID in the first committed manifest. This applies to tables recreated at the
+same location and to independent shallow or deep clones, even if the source has no UUID.
+A branch inherits its source table's UUID, including absence.
 
 Subsequent commits, including overwrites and detached commits, preserve the table's identity.
 A restore keeps the current table's UUID and must reject a snapshot with a different non-null
 UUID. Older tables without a UUID remain unidentified. Two absent UUIDs do not establish that
 two snapshots belong to the same table.
 
-The UUID and [writer flag](versioning.md) `FLAG_TABLE_UUID` must both be present or both be
-absent. The reader flag must be clear. Writers that cannot preserve the UUID must refuse to
-write a table with this flag.
+The nil UUID is invalid. The UUID and [writer flag](versioning.md) `FLAG_TABLE_UUID` must both
+be present or both be absent. The reader flag must be clear. Writers that cannot preserve the
+UUID must refuse to write a table with this flag.
 
 `max_allocated_field_id` is optional. If a manifest sets it, the dataset uses non-reusable field IDs from
 that version onward. See [Field IDs](schema.md#field-ids).

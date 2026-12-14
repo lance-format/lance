@@ -1042,7 +1042,7 @@ pub struct Manifest {
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
     /// Persistent identity of this table, shared by its versions and branches.
-    /// Creation and independent shallow or deep clones assign a fresh UUID v4.
+    /// Writers assign a fresh UUID to each new table, including independent clones.
     /// Older tables without an identity leave this field and writer bit 26 unset.
     /// The field and writer bit must either both be present or both be absent.
     #[prost(message, optional, tag = "27")]
