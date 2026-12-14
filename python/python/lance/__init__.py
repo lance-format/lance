@@ -57,6 +57,7 @@ from .lance import (
     simd_info,
     tokenize,
 )
+from .lance import _ObjectStoreRegistry as ObjectStoreRegistry
 from .mem_wal import (
     CompactedSsTable,
     ExecutionPlan,
@@ -120,6 +121,7 @@ __all__ = [
     "LanceOperation",
     "LanceScanner",
     "MergeInsertBuilder",
+    "ObjectStoreRegistry",
     "ScanStatistics",
     "Transaction",
     "__version__",
@@ -243,8 +245,11 @@ def dataset(
           False. Cross-store reads never inherit primary credentials, and
           remote tables still reject local destinations.
     session : optional, lance.Session
-        A session to use for this dataset. This contains the caches used by the
-        across multiple datasets.
+        A session to use for this dataset. It holds the caches shared by the
+        datasets opened with it, and its ``store_registry`` (a
+        :class:`lance.ObjectStoreRegistry`) resolves the dataset URI to an
+        object store, so a URI whose scheme is registered there opens through
+        the registered provider.
     namespace_client : optional, LanceNamespace
         A namespace client from which to fetch table location and storage options.
         Use lance.namespace.connect() to create a namespace instance.

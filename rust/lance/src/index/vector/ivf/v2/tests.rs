@@ -6281,6 +6281,148 @@ async fn test_multivector_search_falls_back_to_xtr() {
     assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 10);
 }
 
+/// Unrefined XTR multivector search on IVF_HNSW_SQ must scale squared-L2
+/// quantized distances to cosine distance (`1 - cos`) rather than `2 * (1 - cos)`.
+#[tokio::test]
+async fn test_multivector_xtr_ivf_hnsw_sq_cosine_distance_scale() {
+    let test_dir = TempStrDir::default();
+    let (mut dataset, vectors) =
+        generate_multivec_test_dataset::<Float32Type>(test_dir.as_str(), 0.0..1.0).await;
+    let num_partitions = 2;
+    let params = VectorIndexParams::with_ivf_hnsw_sq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(num_partitions),
+        HnswBuildParams::default(),
+        SQBuildParams::default(),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let k = 10;
+    let query = vectors.value(0);
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest("vector", &query, k)
+        .unwrap()
+        .nprobes(num_partitions);
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("Warp:"), "{plan}");
+
+    let results = scanner.try_into_batch().await.unwrap();
+    let ground_truth = multivec_ground_truth(
+        &vectors,
+        query.as_ref(),
+        vectors.len(),
+        DistanceType::Cosine,
+    );
+    let expected_by_id: HashMap<u64, f32> = ground_truth.iter().map(|&(d, id)| (id, d)).collect();
+
+    let ids = results["id"].as_primitive::<UInt64Type>().values();
+    let distances = results[DIST_COL].as_primitive::<Float32Type>().values();
+    assert_eq!(ids.len(), k);
+    let mut checked_non_zero = false;
+    for (&id, &dist) in ids.iter().zip(distances.iter()) {
+        let expected = expected_by_id[&id];
+        if expected > 0.1 {
+            checked_non_zero = true;
+        }
+        assert!(
+            (dist - expected).abs() < 0.15,
+            "row {id}: XTR distance {dist} diverged from exact cosine distance {expected}"
+        );
+    }
+    assert!(
+        checked_non_zero,
+        "expected at least one non-zero-distance row in results"
+    );
+}
+
+/// XTR multivector search must apply `distance_range` to the combined
+/// document-level distance, not to individual per-token ANN searches.
+#[tokio::test]
+async fn test_multivector_xtr_distance_range_is_document_level() {
+    use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, ListBuilder};
+    let test_dir = TempStrDir::default();
+    let dim = 16;
+    let mut doc_builders =
+        ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), dim as i32));
+
+    // Create 32 rows of 2-token multivectors with known cosine distances to query [e0, e1]:
+    // - row 0: [e0, e1] -> token dists (0.0, 0.0), doc dist = 0.0 (below lower_bound 0.1)
+    // - row 1: [e0, 0.7*e1 + sqrt(1-0.49)*e2] -> token dists (0.0, 0.3), doc dist = 0.3 (in [0.1, 1.0))
+    // - rows 2..32: [e3, e4] -> token dists (1.0, 1.0), doc dist = 2.0 (above upper_bound 1.0)
+    let c = 0.7f32;
+    let s = (1.0f32 - c * c).sqrt();
+    for row in 0..32u64 {
+        let fsl = doc_builders.values();
+        for tok in 0..2 {
+            let values = fsl.values();
+            let mut vec = vec![0.0f32; dim];
+            match (row, tok) {
+                (0, 0) => vec[0] = 1.0,
+                (0, 1) => vec[1] = 1.0,
+                (1, 0) => vec[0] = 1.0,
+                (1, 1) => {
+                    vec[1] = c;
+                    vec[2] = s;
+                }
+                (_, 0) => vec[3] = 1.0,
+                _ => vec[4] = 1.0,
+            }
+            for v in vec {
+                values.append_value(v);
+            }
+            fsl.append(true);
+        }
+        doc_builders.append(true);
+    }
+
+    let vectors: ArrayRef = Arc::new(doc_builders.finish());
+    let ids: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..32));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("vector", vectors.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, vectors.clone()]).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(reader, test_dir.as_str(), None)
+        .await
+        .unwrap();
+
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::Cosine,
+        IvfBuildParams::new(2),
+        HnswBuildParams::default(),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let query = vectors.as_list::<i32>().value(0);
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest("vector", &query, 10)
+        .unwrap()
+        .nprobes(2)
+        .distance_range(Some(0.1), Some(1.0));
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("Warp:"), "{plan}");
+
+    let results = scanner.try_into_batch().await.unwrap();
+    let result_ids = results["id"].as_primitive::<UInt64Type>().values();
+    let result_dists = results[DIST_COL].as_primitive::<Float32Type>().values();
+
+    assert_eq!(result_ids, &[1]);
+    assert!(
+        (result_dists[0] - 0.3).abs() < 1e-4,
+        "expected doc distance ~0.3, got {}",
+        result_dists[0]
+    );
+}
+
 #[tokio::test]
 async fn test_ivf_pq_delete_all_rows_lifecycle() {
     let params = pq_matrix_params(1, DistanceType::L2, IndexFileVersion::V3);

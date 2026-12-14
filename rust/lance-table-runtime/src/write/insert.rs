@@ -22,7 +22,7 @@ use tracing::info;
 
 use crate::blob::{BlobPayloadInventory, prepared_to_logical_blob_schema};
 use crate::commit::{
-    CommitDestination, CommitIndexHook, CommitLifecycleHook, ManifestPublication,
+    CommitArtifacts, CommitDestination, CommitIndexHook, CommitLifecycleHook,
     validate_commit_handler_override,
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
@@ -36,9 +36,7 @@ use super::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook,
     WriteStats,
 };
-use super::{
-    cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
-};
+use super::{validate_and_resolve_target_bases_with_primary, write_fragments};
 
 /// Physical fragments and schema written by [`InsertBuilder`] without
 /// wrapping them in a [`Transaction`].
@@ -334,36 +332,27 @@ impl<'a> InsertBuilder<'a> {
 
         // A MemWAL retry may promote or reuse the same fixed name. Either
         // attempt's manifest can reference that file and its blob payloads.
-        let cleanup = self
-            .preassigned_data_file_name
-            .is_none()
-            .then(|| CommitCleanup::new(&transaction, context));
+        if self.preassigned_data_file_name.is_none() {
+            let fragments = match &transaction.operation {
+                Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
+                    fragments.clone()
+                }
+                _ => Vec::new(),
+            };
+            let artifacts = CommitArtifacts::new()
+                .with_data_fragments(fragments)
+                .with_target_bases(context.target_bases.clone())
+                .with_blob_payloads(context.created_blob_payloads.clone());
+            commit_builder = commit_builder.with_artifacts(artifacts);
+        }
 
         let stage = stages.start("commit");
-        let mut publication = ManifestPublication::NotPublished;
-        let result = Box::pin(commit_builder.execute_with_publication(
-            transaction,
-            self.lifecycle_hook.as_deref(),
-            Some(&mut publication),
-        ))
-        .await;
-        match result {
-            Ok(table) => {
-                stage.complete();
-                Ok(table)
-            }
-            Err(err) => {
-                // Only a conclusive verdict may reclaim: an unknown outcome may
-                // have landed, and so may a commit that landed and still
-                // reported an error.
-                if publication == ManifestPublication::NotPublished
-                    && let Some(cleanup) = cleanup
-                {
-                    cleanup.reclaim(context).await;
-                }
-                Err(err)
-            }
-        }
+        let table = Box::pin(
+            commit_builder.execute_with_lifecycle(transaction, self.lifecycle_hook.as_deref()),
+        )
+        .await?;
+        stage.complete();
+        Ok(table)
     }
 
     async fn write_uncommitted_fragments_impl(
@@ -734,48 +723,6 @@ struct WriteContext<'a> {
     target_bases: Option<Vec<TargetBaseInfo>>,
     /// The `_blobs/` payloads this write created; no fragment lists them.
     created_blob_payloads: Option<BlobPayloadInventory>,
-}
-
-/// The files one insert wrote, held so a commit that did not land can delete
-/// them. Nothing else names them once the write returns an error: the
-/// fragments are only in the transaction, and the `_blobs/` payloads are not
-/// part of any fragment's file list.
-struct CommitCleanup {
-    fragments: Vec<Fragment>,
-    target_bases: Option<Vec<TargetBaseInfo>>,
-    created_blob_payloads: Option<BlobPayloadInventory>,
-}
-
-impl CommitCleanup {
-    fn new(transaction: &Transaction, context: &WriteContext<'_>) -> Self {
-        let fragments = match &transaction.operation {
-            Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
-                fragments.clone()
-            }
-            _ => Vec::new(),
-        };
-        Self {
-            fragments,
-            target_bases: context.target_bases.clone(),
-            created_blob_payloads: context.created_blob_payloads.clone(),
-        }
-    }
-
-    /// Best effort: both helpers log their own failures and return nothing, so
-    /// the commit error stays the one the caller sees. A file left behind is
-    /// still unreferenced, and ordinary garbage collection reclaims it.
-    async fn reclaim(self, context: &WriteContext<'_>) {
-        cleanup_data_fragments(
-            &context.object_store,
-            &context.base_path,
-            self.target_bases.as_deref(),
-            &self.fragments,
-        )
-        .await;
-        if let Some(payloads) = self.created_blob_payloads {
-            payloads.delete_all().await;
-        }
-    }
 }
 
 /// A staged create returns a transaction, which cannot carry the

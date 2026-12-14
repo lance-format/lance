@@ -24,7 +24,7 @@ use crate::dataset::write::column_patch::{
 };
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{
-    CommitBuilder, write_fragments_internal, write_fragments_internal_impl,
+    CommitArtifacts, CommitBuilder, write_fragments_internal, write_fragments_internal_impl,
 };
 use crate::index::DatasetIndexExt;
 use crate::index::visibility::IndexVisibility;
@@ -2982,11 +2982,8 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
         // Update stats with the current attempt count
         data.stats.num_attempts = self.attempt_count.load(Ordering::SeqCst);
 
-        // The dataset argument is the refreshed per-attempt dataset (the same
-        // manifest execute_impl resolved against); keep a handle so conflict
-        // cleanup resolves bases added between attempts.
-        let cleanup_dataset = dataset.clone();
-        let mut commit_builder = CommitBuilder::new(dataset)
+        // This is the refreshed per-attempt snapshot used by execute_impl.
+        let mut commit_builder = CommitBuilder::new(dataset.clone())
             .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
             .with_inserted_row_count(data.stats.num_inserted_rows);
         if let Some(commit_retries) = self.job.params.commit_retries {
@@ -2999,7 +2996,7 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
         if fence {
             let dataset = self
                 .patch_replay
-                .commit(cleanup_dataset, commit_builder, data.transaction)
+                .commit(dataset, commit_builder, data.transaction)
                 .await?;
             return Ok((Arc::new(dataset), data.stats));
         }
@@ -3008,31 +3005,23 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
             Operation::Update { new_fragments, .. } => new_fragments.clone(),
             _ => Vec::new(),
         };
-        match commit_builder.execute(data.transaction).await {
-            Ok(new_dataset) => Ok((Arc::new(new_dataset), data.stats)),
-            Err(e) => {
-                // A retryable conflict discards this attempt and re-executes it,
-                // so its data files are provably uncommitted; remove them
-                // (including files routed to target bases, which version cleanup
-                // never scans). Other commit errors may be ambiguous about
-                // whether the manifest was written, so leave the files alone.
-                if matches!(e, Error::RetryableCommitConflict { .. }) && !new_fragments.is_empty() {
-                    let target_bases_info =
-                        resolve_target_bases(&cleanup_dataset, &self.job.params)
-                            .await
-                            .ok()
-                            .flatten();
-                    cleanup_data_fragments(
-                        &cleanup_dataset.table_state.object_store,
-                        &cleanup_dataset.table_state.base,
-                        target_bases_info.as_deref(),
-                        &new_fragments,
-                    )
-                    .await;
-                }
-                Err(e)
-            }
-        }
+        let target_bases_info = if new_fragments.is_empty() {
+            None
+        } else {
+            resolve_target_bases(&dataset, &self.job.params)
+                .await
+                .ok()
+                .flatten()
+        };
+        let new_dataset = commit_builder
+            .with_artifacts(
+                CommitArtifacts::new()
+                    .with_data_fragments(new_fragments)
+                    .with_target_bases(target_bases_info),
+            )
+            .execute(data.transaction)
+            .await?;
+        Ok((Arc::new(new_dataset), data.stats))
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {
