@@ -2315,6 +2315,11 @@ pub enum DataBlock {
 }
 
 impl DataBlock {
+    /// Share one immutable dictionary across drains. The Arrow buffers, including
+    /// any externally owned bytes, must remain immutable for all surviving clones.
+    /// Only exact offset clones carry the proof. Payload identity, length, count
+    /// and offset width are checked again because callers can replace public fields.
+    /// Keys and validity are specific to each gather and are never certified here.
     pub(crate) fn into_shared_dictionary(mut self) -> Arc<Self> {
         let values = match &mut self {
             Self::Nullable(nullable) => nullable.data.as_mut(),
@@ -5021,7 +5026,8 @@ mod tests {
 
     #[test]
     fn shared_dictionary_validates_once_across_drains() {
-        let mut block = variable_width_block(&[0, 2, 3, 4], b"\xc3\xa9x\xff");
+        // The unused offset suffix describes a different view splitting 'é'.
+        let mut block = variable_width_block(&[0, 2, 3, 4, 0, 1, 3], b"\xc3\xa9x\xff");
         block.num_values = 2;
         let dictionary = DataBlock::VariableWidth(block).into_shared_dictionary();
         let decode = |values: &DataBlock, data_type| {
@@ -5059,11 +5065,44 @@ mod tests {
         assert!(err.to_string().contains("utf-8"), "{err}");
 
         let mut changed = dictionary.as_ref().clone();
-        changed.as_variable_width_ref_mut().unwrap().offsets =
-            LanceBuffer::reinterpret_vec(vec![0_i32, 1, 3]);
+        let values = changed.as_variable_width_ref_mut().unwrap();
+        // A shorter view keeps the same address but no longer covers the last offset.
+        values.data = values.data.slice_with_length(0, 2);
+        let err = changed.into_arrow(DataType::Utf8, false).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("out of bounds"), "{err}");
+
+        let mut changed = dictionary.as_ref().clone();
+        let values = changed.as_variable_width_ref_mut().unwrap();
+        values.offsets = values
+            .offsets
+            .slice_with_length(4 * size_of::<i32>(), 3 * size_of::<i32>());
         let err = decode(&changed, DataType::Utf8).unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }));
         assert!(err.to_string().contains("utf-8"), "{err}");
+    }
+
+    #[test]
+    fn shared_nullable_large_utf8_validates_once_across_drains() {
+        let values = LargeStringArray::from(vec![Some("é"), None, Some("水")]);
+        let data_type = values.data_type().clone();
+        let dictionary = DataBlock::from_decoded_array(Arc::new(values)).into_shared_dictionary();
+        OFFSET_SCANS.set(0);
+        UTF8_SCANS.set(0);
+        for (keys, expected) in [([1_u8, 2], [None, Some("水")]), ([0, 1], [Some("é"), None])] {
+            let block = DictionaryDataBlock::from_parts(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::from(keys.to_vec()),
+                    bits_per_value: 8,
+                    num_values: 2,
+                    block_info: BlockInfo::new(),
+                },
+                dictionary.as_ref().clone(),
+            );
+            let array = LargeStringArray::from(block.into_arrow(data_type.clone(), false).unwrap());
+            assert_eq!(array, LargeStringArray::from(expected.to_vec()));
+        }
+        assert_eq!((OFFSET_SCANS.get(), UTF8_SCANS.get()), (1, 1));
     }
 
     #[test]
