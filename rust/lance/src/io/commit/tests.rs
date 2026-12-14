@@ -2211,9 +2211,16 @@ async fn test_append_idempotency_refuses_missing_history() {
         .await
         .unwrap();
 
+    let Operation::Append { fragments } = &transaction.operation else {
+        unreachable!()
+    };
+    let artifacts =
+        crate::dataset::write::CommitArtifacts::new().with_data_fragments(fragments.clone());
+
     let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
     let error = CommitBuilder::new(latest)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .with_artifacts(artifacts)
         .execute(transaction)
         .await
         .unwrap_err();
@@ -2222,6 +2229,10 @@ async fn test_append_idempotency_refuses_missing_history() {
     let latest = Dataset::open(tmp.as_str()).await.unwrap();
     assert_eq!(latest.version().version, 3);
     assert_eq!(latest.count_rows(None).await.unwrap(), 3);
+    assert_eq!(
+        latest.scan().try_into_batch().await.unwrap(),
+        simple_batch(&simple_schema(), vec![0, 1, 2]),
+    );
 }
 
 #[rstest::rstest]

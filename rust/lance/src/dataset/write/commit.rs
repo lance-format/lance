@@ -461,6 +461,10 @@ impl<'a> CommitBuilder<'a> {
 
     /// Attach uncommitted storage artifacts to reclaim best-effort if the commit
     /// is confirmed not to have published.
+    ///
+    /// Artifacts are not reclaimed when [`Self::with_append_idempotency_property`]
+    /// is set, because a replay may reference files already published by an
+    /// earlier attempt.
     #[doc(hidden)]
     pub fn with_artifacts(mut self, artifacts: CommitArtifacts) -> Self {
         self.inner = self.inner.with_artifacts(artifacts);

@@ -633,6 +633,10 @@ impl<'a> CommitBuilder<'a> {
 
     /// Attach uncommitted storage artifacts to reclaim best-effort if the commit
     /// is confirmed not to have published.
+    ///
+    /// Artifacts are not reclaimed when [`Self::with_append_idempotency_property`]
+    /// is set, because a replay may reference files already published by an
+    /// earlier attempt.
     pub fn with_artifacts(mut self, artifacts: CommitArtifacts) -> Self {
         if artifacts.reclaim_minted_index_dirs {
             self.reclaim_on_loss = ReclaimOnLoss::MintedIndexDirs;
@@ -739,7 +743,8 @@ impl<'a> CommitBuilder<'a> {
         if let Some(t) = timeout
             && t.is_zero()
         {
-            if let Some(artifacts) = self.artifacts.take()
+            if self.append_idempotency_property.is_none()
+                && let Some(artifacts) = self.artifacts.take()
                 && let Some((store, base)) = self.resolve_early_cleanup_target().await
             {
                 artifacts.reclaim(store.as_ref(), &base).await;
@@ -802,7 +807,14 @@ impl<'a> CommitBuilder<'a> {
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
     ) -> Result<Table> {
-        let artifacts = self.artifacts.take();
+        // Keyed idempotent appends may replay files already published by an
+        // earlier attempt, so `NotPublished` on this call never proves those
+        // files are unreferenced.
+        let artifacts = self
+            .append_idempotency_property
+            .is_none()
+            .then(|| self.artifacts.take())
+            .flatten();
         let early_target = if artifacts.is_some() {
             self.resolve_early_cleanup_target().await
         } else {
@@ -818,8 +830,7 @@ impl<'a> CommitBuilder<'a> {
                 &mut resolved_target,
             )
             .await;
-        if let Err(err) = &result
-            && err.append_already_committed_version().is_none()
+        if result.is_err()
             && *publication == ManifestPublication::NotPublished
             && let Some(artifacts) = artifacts
             && let Some((store, base)) = resolved_target.or(early_target)
