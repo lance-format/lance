@@ -16,6 +16,7 @@ use lance_table::io::manifest::ManifestDescribing;
 use std::borrow::Cow;
 use uuid::Uuid;
 
+use crate::blob::BlobPayloadInventory;
 use crate::paths::DATA_DIR;
 use crate::write::representation::TableRepresentation;
 use crate::write::schema::validate_decimal32_and_decimal64;
@@ -279,7 +280,9 @@ impl<'a> FragmentCreateBuilder<'a> {
         } else {
             None
         };
-        write_fragments_direct(
+        let created_blob_payloads =
+            writes_blob_v2(version).then(BlobPayloadInventory::for_write_failure_cleanup);
+        let result = write_fragments_direct(
             version,
             existing_dataset.as_ref(),
             object_store,
@@ -291,11 +294,18 @@ impl<'a> FragmentCreateBuilder<'a> {
             SeedCollector::disabled(),
             None,
             None,
-            None,
+            created_blob_payloads.clone(),
             false,
             None,
         )
-        .await
+        .await;
+        // A successful result hands these payloads to the caller for a later commit.
+        if result.is_err()
+            && let Some(payloads) = created_blob_payloads
+        {
+            payloads.delete_all().await;
+        }
+        result
     }
 
     async fn write_v1_impl(

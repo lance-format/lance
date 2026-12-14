@@ -920,11 +920,15 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Mutex;
 
+    use arrow_array::RecordBatchIterator;
+
     use super::super::{
         InsertBuilder, WriteProgressFn, file::open_current_writer, progress::WriteFragmentProgress,
     };
     use super::*;
+    use crate::TableBuilder;
     use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+    use crate::fragment::FragmentCreateBuilder;
     use lance_core::cache::LanceCache;
     use lance_core::datatypes::BlobKind;
     use lance_encoding::{
@@ -936,11 +940,13 @@ mod tests {
     use lance_file::{reader::FileReader, version::LanceFileVersion, writer::FileWriterOptions};
     use lance_io::{
         ReadBatchParams,
+        object_store::ObjectStoreParams,
         scheduler::{ScanScheduler, SchedulerConfig},
         stream::RecordBatchStreamAdapter,
         utils::CachedFileSize,
     };
-    use lance_table::format::DataFile;
+    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+    use lance_table::format::{BasePath, DataFile};
 
     fn dedicated_blob_batch(payloads: &[&[u8]]) -> RecordBatch {
         let mut blobs = BlobArrayBuilder::new(payloads.len());
@@ -1066,6 +1072,127 @@ mod tests {
             let blob = blob.as_ref().unwrap();
             assert_eq!(blob.kind(), BlobKind::Dedicated);
             assert_eq!(blob.read().await.unwrap().as_ref(), expected);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::worker_directory(WriteMode::Create, None)]
+    #[case::existing_table(WriteMode::Append, None)]
+    #[case::target_base(WriteMode::Append, Some(1))]
+    #[tokio::test]
+    async fn fragment_stream_error_reclaims_managed_payloads(
+        #[case] mode: WriteMode,
+        #[case] target_base_id: Option<u32>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let table_dir = temp.path().join("table");
+        let uri = table_dir.to_str().unwrap();
+        let target_dir = temp.path().join("target");
+        let target_uri = url::Url::from_directory_path(&target_dir)
+            .unwrap()
+            .to_string();
+        let mut params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_file: 2,
+            ..Default::default()
+        };
+        let write_dir = if let Some(base_id) = target_base_id {
+            params = params
+                .with_initial_bases(vec![BasePath::new(base_id, target_uri.clone(), None, true)])
+                .with_base_store_params(&target_uri, ObjectStoreParams::default())
+                .with_target_bases(vec![base_id]);
+            &target_dir
+        } else {
+            &table_dir
+        };
+        let managed_batch = |payloads: &[&[u8]]| {
+            let batch = dedicated_blob_batch(payloads);
+            let schema =
+                batch.schema_ref().as_ref().clone().with_metadata(
+                    [(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())].into(),
+                );
+            batch.with_schema(Arc::new(schema)).unwrap()
+        };
+        let committed_version = if matches!(mode, WriteMode::Append) {
+            let table = InsertBuilder::new(uri)
+                .with_params(&WriteParams {
+                    max_rows_per_file: 1,
+                    ..params.clone()
+                })
+                .execute(vec![managed_batch(&[
+                    b"committed first",
+                    b"committed second",
+                ])])
+                .await
+                .unwrap();
+            assert_eq!(table.count_fragments(), 2);
+            params.initial_bases = None;
+            Some(table.version_id())
+        } else {
+            None
+        };
+        params.mode = mode;
+        let (store, base) = ObjectStore::from_uri(write_dir.to_str().unwrap())
+            .await
+            .unwrap();
+        let blob_dir = base.clone().join("_blobs");
+        let committed_payloads = data_file_paths(&store, &blob_dir).await;
+        let builder = FragmentCreateBuilder::new(uri).write_params(&params);
+        let staged = managed_batch(&[b"previously staged"]);
+        let schema = staged.schema();
+        let fragments = builder
+            .write_fragments(RecordBatchIterator::new([Ok(staged)], schema))
+            .await
+            .unwrap();
+        assert_eq!(fragments.len(), 1);
+        let payloads = data_file_paths(&store, &blob_dir).await;
+        let staged_paths: Vec<_> = payloads.difference(&committed_payloads).collect();
+        assert_eq!(staged_paths.len(), 1);
+        let staged_path = staged_paths[0].clone();
+        let before = data_file_paths(&store, &base).await;
+
+        let batch = managed_batch(&[b"first payload", b"second payload", b"third payload"]);
+        let schema = batch.schema();
+        let stream = futures::stream::iter([Ok(batch)]).chain(futures::stream::once({
+            let store = store.clone();
+            async move {
+                let current_payloads = data_file_paths(&store, &blob_dir).await;
+                assert_eq!(current_payloads.difference(&payloads).count(), 3);
+                Err(Error::invalid_input("late batch failed"))
+            }
+        }));
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        let error = builder.write_fragments(stream).await.unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("late batch failed"), "{error}");
+        assert_eq!(data_file_paths(&store, &base).await, before);
+        assert_eq!(
+            store.read_one_all(&staged_path).await.unwrap().as_ref(),
+            b"previously staged"
+        );
+
+        if let Some(version) = committed_version {
+            let mut builder = TableBuilder::from_uri(uri);
+            if target_base_id.is_some() {
+                builder = builder.with_base_store_params(target_uri, ObjectStoreParams::default());
+            }
+            let table = builder.load().await.unwrap();
+            assert_eq!(table.version_id(), version);
+            assert_eq!(table.count_rows().await.unwrap(), 2);
+            let blobs = table.take_blobs_by_indices(&[0, 1], "blob").await.unwrap();
+            assert_eq!(blobs.len(), 2);
+            for (blob, expected) in blobs
+                .iter()
+                .zip([b"committed first".as_slice(), b"committed second"])
+            {
+                let blob = blob.as_ref().unwrap();
+                assert_eq!(blob.kind(), BlobKind::Managed);
+                assert_eq!(blob.read().await.unwrap().as_ref(), expected);
+            }
+        } else {
+            assert!(!table_dir.join("_versions").exists());
         }
     }
 
