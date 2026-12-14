@@ -84,6 +84,9 @@ def ground_truth(
     if _check_for_numpy(query) and isinstance(query, np.ndarray):
         query = torch.from_numpy(query)
     query = _to_device(query, device)
+    if query.requires_grad:
+        # Only row IDs are returned. A gradient graph would retain previous batches.
+        query = query.detach()
     metric_type = metric_type.lower()
     if metric_type not in ("l2", "cosine"):
         raise ValueError(f"Unknown metric type: {metric_type}")

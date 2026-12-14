@@ -67,6 +67,27 @@ def test_ground_truth(tmp_path: Path):
 
 
 @pytest.mark.parametrize("metric", ["L2", "cosine"])
+def test_ground_truth_does_not_save_batches_for_backward(tmp_path, metric):
+    vec = pa.array([[1, 0], [1, 1], [0, 1]], type=pa.list_(pa.float32(), 2))
+    ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path, max_rows_per_file=2)
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist()
+    query = torch.eye(2, requires_grad=True)
+    saved = []
+
+    def pack(tensor):
+        saved.append(tensor.shape)
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        ids = ground_truth(ds, "vec", query, metric, k=1, batch_size=2, device="cpu")
+
+    assert ids.tolist() == [[row_ids[0]], [row_ids[2]]]
+    assert not saved
+    query.sum().backward()
+    assert torch.equal(query.grad, torch.ones_like(query))
+
+
+@pytest.mark.parametrize("metric", ["L2", "cosine"])
 @pytest.mark.parametrize("all_null", [False, True])
 def test_ground_truth_excludes_null_vectors(tmp_path, metric, all_null):
     values = [None] * 4 if all_null else [[1, 0], None, [1, 1], [0, 1]]
