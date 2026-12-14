@@ -121,9 +121,11 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
             None,
         )
     };
+    // The protobuf width of timestamp.nanos can change between commits.
+    let clock = publication::fixed_clock();
     let first_transaction = update_config("other");
     let first_update = CommitBuilder::new(Arc::new(first.clone()))
-        .execute(first_transaction.clone())
+        .execute_with_lifecycle(first_transaction.clone(), Some(&clock))
         .await
         .unwrap();
     let mut second_transaction = update_config("touch");
@@ -131,7 +133,7 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
         second_transaction.uuid.clone_from(&first_transaction.uuid);
     }
     let second_update = CommitBuilder::new(Arc::new(second.clone()))
-        .execute(second_transaction.clone())
+        .execute_with_lifecycle(second_transaction.clone(), Some(&clock))
         .await
         .unwrap();
     let first_location = first_update.manifest_location();
