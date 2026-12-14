@@ -841,7 +841,7 @@
 
 
   // ------------------------------------------------------------- directory
-  var filter = { q: "", tier: "", all: false, sort: "name" };
+  var filter = { q: "", tier: "", all: false, sort: "no" };
   var PAGE = 48;
   function haystack(c) {
     return [c.name, c.login || "", c.title, c.affiliation, c.tier, c.roles || "", c.places.map(function (p) { return p[0]; }).join(" ")]
@@ -905,7 +905,7 @@
       sortBy(b.dataset.sort);
       apply();
     });
-    if (new URLSearchParams(location.search).get("sort") === "no") sortBy("no");
+    sortBy(new URLSearchParams(location.search).get("sort") === "name" ? "name" : "no");
     var want = new URLSearchParams(location.search).get("tier");
     if (want && /^(pmc|maintainer|contributor)$/.test(want)) {
       filter.tier = want;

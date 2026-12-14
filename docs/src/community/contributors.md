@@ -34,8 +34,8 @@ and the Maintainer and PMC rosters, and are updated each time the site is publis
       <button type="button" data-tier="contributor">Contributors</button>
     </div>
     <div class="lc-chips lc-sort" role="group" aria-label="Sort" data-lc-sort>
-      <button type="button" class="active" data-sort="name">A–Z</button>
-      <button type="button" data-sort="no">No.</button>
+      <button type="button" class="active" data-sort="no">No.</button>
+      <button type="button" data-sort="name">A–Z</button>
     </div>
   </div>
   <div class="lc-roster__bar">
