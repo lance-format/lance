@@ -162,6 +162,13 @@ struct StagedState {
     requires_original_version: bool,
 }
 
+pub struct StagedIndices {
+    pub(crate) metadata: Arc<Vec<IndexMetadata>>,
+    // Appends preserve existing fragments. Verify their index claims against
+    // the committed history, never against the synthetic STAGED_VERSION.
+    pub(crate) base: Arc<Dataset>,
+}
+
 impl Dataset {
     pub(crate) fn ensure_published(&self) -> Result<()> {
         if self.manifest.version == STAGED_VERSION {
@@ -172,7 +179,11 @@ impl Dataset {
         Ok(())
     }
 
-    fn with_staged_manifest(&self, mut manifest: Manifest, indices: Vec<IndexMetadata>) -> Self {
+    fn with_staged_manifest(
+        self: &Arc<Self>,
+        mut manifest: Manifest,
+        indices: Vec<IndexMetadata>,
+    ) -> Self {
         manifest.version = STAGED_VERSION;
         // Not a committed manifest. A fresh location keeps the snapshot out of
         // the committed manifest cache.
@@ -191,9 +202,12 @@ impl Dataset {
             identity: Some(identity),
             last_modified: None,
         };
-        let mut dataset = self.clone();
+        let mut dataset = self.as_ref().clone();
         dataset.set_manifest(Arc::new(manifest), location);
-        dataset.staged_indices = Some(Arc::new(indices));
+        dataset.staged_indices = Some(Arc::new(StagedIndices {
+            metadata: Arc::new(indices),
+            base: self.clone(),
+        }));
         dataset
     }
 

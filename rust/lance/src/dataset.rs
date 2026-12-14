@@ -266,10 +266,13 @@ pub struct Dataset {
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
+    /// Pin successful FTS coverage verification across planning and execution.
+    /// A build's historical transaction may disappear while a query is running.
+    pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
-    pub(crate) staged_indices: Option<Arc<Vec<IndexMetadata>>>,
+    pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -560,6 +563,7 @@ impl Dataset {
             session,
             index_cache,
             opened_vector_indices: Arc::default(),
+            fts_coverage_withdrawals: Arc::default(),
             filter_schema: Default::default(),
             staged_indices: None,
         }
@@ -616,6 +620,7 @@ impl Dataset {
             .set_manifest(&mut self.manifest, manifest, manifest_location);
         // Drop any cached live index references tied to the previous snapshot.
         self.opened_vector_indices = Arc::default();
+        self.fts_coverage_withdrawals = Arc::default();
         self.filter_schema = Default::default();
         self.staged_indices = None;
     }
