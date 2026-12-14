@@ -2279,7 +2279,7 @@ impl DeepSizeOf for MiniBlockCacheableState {
             + self
                 .dictionary
                 .as_ref()
-                .map(|dict| dict.data_size() as usize)
+                .map(|dict| dict.data_size() as usize + dict.dictionary_validation_size())
                 .unwrap_or(0)
     }
 }
@@ -3167,7 +3167,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                             num_items,
                         )?
                     };
-                    Some(Arc::new(decoded))
+                    Some(decoded.into_shared_dictionary())
                 }
                 (_, None) if self.structural_projection.is_some() => None,
                 (None, None) => None,
