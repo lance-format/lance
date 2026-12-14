@@ -42,6 +42,8 @@ mod update_map;
 mod validate;
 
 #[cfg(test)]
+mod mem_wal_schema_change_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 pub use builder::{Transaction, TransactionBuilder};
