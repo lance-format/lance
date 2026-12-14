@@ -124,7 +124,10 @@ def test_ground_truth_excludes_null_vectors(tmp_path, metric, all_null):
     assert ids.tolist() == [expected, expected[::-1]]
 
 
-def test_ground_truth_scans_all_fragments_on_distributed_rank(tmp_path, monkeypatch):
+@pytest.mark.parametrize("step", [1, -1], ids=["original", "reversed_numpy"])
+def test_ground_truth_scans_all_fragments_on_distributed_rank(
+    tmp_path, monkeypatch, step
+):
     data = np.eye(4, dtype=np.float32)
     vec = pa.FixedSizeListArray.from_arrays(data.ravel(), 4)
     ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path, max_rows_per_file=2)
@@ -135,8 +138,8 @@ def test_ground_truth_scans_all_fragments_on_distributed_rank(tmp_path, monkeypa
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
 
     # Each query's nearest neighbor is itself, including those on the other shard.
-    ids = ground_truth(ds, "vec", data, k=1, device="cpu")
-    assert ids.flatten().tolist() == row_ids
+    ids = ground_truth(ds, "vec", data[::step], k=1, device="cpu")
+    assert ids.flatten().tolist() == row_ids[::step]
 
 
 @pytest.mark.gpu
