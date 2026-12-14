@@ -387,10 +387,23 @@ impl IndexWrite {
 /// failure of the check.
 #[derive(Debug)]
 pub enum Verdict {
-    /// Nothing it depends on changed; it lands as it is.
-    Compatible,
+    /// Nothing it depends on changed; it lands once adapted as the
+    /// [`Rebase`] says.
+    Compatible(Rebase),
     /// It has to be planned again. Says what changed.
     Conflict(Conflict),
+}
+
+/// How a compatible pending transaction is adapted to land on the latest
+/// version.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Rebase {
+    /// Committed fields removed since it read. Files written into fragments
+    /// it mints leave them out (see
+    /// [`CompositeOperation::forget_dropped_fields`]). Taken from the commits
+    /// that removed them, not from the ids the latest schema has, since a
+    /// field added since may reuse a removed field's id.
+    pub dropped_fields: HashSet<i32>,
 }
 
 /// Why a pending transaction cannot land, in terms a user can be told: which

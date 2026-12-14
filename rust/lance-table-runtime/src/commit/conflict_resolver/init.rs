@@ -319,7 +319,7 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// Use the transaction's read snapshot for every CreateIndex check, and
-    /// for the fields an action set's finish finds dropped since it read. The
+    /// to name the fields an action set's conflict message mentions. The
     /// submitting handle may already be newer, hiding rewritten columns or
     /// removed fields when compared with the latest version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {

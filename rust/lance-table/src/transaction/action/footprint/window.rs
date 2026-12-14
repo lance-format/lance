@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -24,6 +24,9 @@ pub struct Window<'a> {
     since: &'a Manifest,
     latest: &'a Manifest,
     committed: Vec<Footprint>,
+    /// Committed fields any commit in the window removed. One may be back in
+    /// the latest schema under the same id, reused by a field added since.
+    removed_fields: HashSet<i32>,
     /// How many fragments the check looked up, so a test can pin that the
     /// cost follows what the transactions touch rather than the table.
     #[cfg(test)]
@@ -47,6 +50,7 @@ impl<'a> Window<'a> {
             since,
             latest,
             committed,
+            removed_fields: removed_before,
             #[cfg(test)]
             fragment_lookups: Cell::new(0),
         }
@@ -101,7 +105,9 @@ impl<'a> Window<'a> {
                 })
             }
             Part::FieldExists(id) => {
-                since.schema.field_by_id(*id).is_some() != latest.schema.field_by_id(*id).is_some()
+                self.removed_fields.contains(id)
+                    || since.schema.field_by_id(*id).is_some()
+                        != latest.schema.field_by_id(*id).is_some()
             }
             Part::FieldDefinition(id) => {
                 since.schema.field_by_id(*id).map(definition)
@@ -257,7 +263,9 @@ impl Footprint {
     /// `window`.
     pub fn check(&self, window: &Window<'_>) -> Verdict {
         match self.conflict_in(window) {
-            None => Verdict::Compatible,
+            None => Verdict::Compatible(Rebase {
+                dropped_fields: window.removed_fields.clone(),
+            }),
             Some(conflict) => Verdict::Conflict(conflict),
         }
     }

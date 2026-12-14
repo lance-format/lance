@@ -151,7 +151,7 @@ pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
 pub use footprint::{
-    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict, Window,
 };
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
@@ -167,7 +167,6 @@ pub use update_compacted_sstables::UpdateCompactedSsTables;
 
 use apply::ApplyResult;
 use lance_core::FieldId;
-use lance_core::datatypes::Schema;
 use lance_core::deepsize::DeepSizeOf;
 use std::collections::HashSet;
 
@@ -359,28 +358,23 @@ impl CompositeOperation {
         self.steps.iter().flat_map(|step| step.actions.iter())
     }
 
-    /// Unbind the fields dropped between `read` and `latest` from the files of
-    /// fragments this operation mints, removing any file left binding nothing.
+    /// Unbind `dropped_fields`, those a compatible check found removed since
+    /// this operation read (see [`Rebase`]), from the files of fragments it
+    /// mints, removing any file left binding nothing.
     ///
     /// A drop tombstones the field out of every fragment it finds, so the new
     /// fragments end up as the drop would have left them, and as a legacy
     /// `Append` landing over a `Project` leaves them. The column written for
     /// the field stays in the file, unread. Fields dropped from committed
     /// fragments are no concern of this: writing one conflicts.
-    pub fn forget_dropped_fields(&mut self, read: &Schema, latest: &Schema) {
-        let kept: HashSet<i32> = latest.fields_pre_order().map(|field| field.id).collect();
-        let dropped_ids: HashSet<i32> = read
-            .fields_pre_order()
-            .map(|field| field.id)
-            .filter(|id| !kept.contains(id))
-            .collect();
-        if dropped_ids.is_empty() {
+    pub fn forget_dropped_fields(&mut self, dropped_fields: &HashSet<i32>) {
+        if dropped_fields.is_empty() {
             return;
         }
         let dropped = |field: &FieldRef| {
             field
                 .committed()
-                .is_some_and(|id| dropped_ids.contains(&id))
+                .is_some_and(|id| dropped_fields.contains(&id))
         };
         for step in &mut self.steps {
             step.actions.retain_mut(|action| match action {

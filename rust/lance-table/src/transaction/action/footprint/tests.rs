@@ -473,7 +473,7 @@ fn outcome_at(read: &Manifest, ours: &Operation, theirs: &Operation) -> Outcome 
     let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), read);
     let window = Window::new(read, &latest, vec![Footprint::of(&committed, read)]);
     match pending.check(&window) {
-        Verdict::Compatible => Outcome::Lands,
+        Verdict::Compatible(_) => Outcome::Lands,
         Verdict::Conflict(_) => Outcome::Conflicts,
     }
 }
@@ -1071,10 +1071,33 @@ fn test_an_append_over_a_drop_and_an_add(
 ) {
     let verdict = verdict_over(&table(), &append(), theirs);
     let outcome = match verdict {
-        Verdict::Compatible => Lands,
+        Verdict::Compatible(_) => Lands,
         Verdict::Conflict(_) => Conflicts,
     };
     assert_eq!(outcome, expected);
+}
+
+/// A field added after a drop may reuse the dropped field's id, so the
+/// pending set is told what was dropped by the commits that dropped it, not
+/// by which ids the latest schema lacks.
+#[test]
+fn test_a_compatible_verdict_names_a_dropped_field_whose_id_was_reused() {
+    let add_reusing_c = |at: &Manifest| {
+        let mut schema = at.schema.clone();
+        let mut added = added_field("y", true);
+        added.id = C;
+        schema.fields.push(added);
+        Operation::Merge {
+            fragments: at.fragments.as_ref().clone(),
+            schema,
+            preserves_nullability: true,
+        }
+    };
+    let verdict = verdict_over(&table(), &append(), &[legacy_drop_c, add_reusing_c]);
+    let Verdict::Compatible(rebase) = verdict else {
+        panic!("{verdict:?}");
+    };
+    assert_eq!(rebase.dropped_fields, HashSet::from([C]));
 }
 
 /// Row ids a named operation's new fragments arrive carrying are claimed as
@@ -1119,7 +1142,7 @@ fn test_named_new_fragments_claim_their_row_ids(
         let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read);
         let committed = Footprint::of(&Transaction::new(read.version, theirs.clone(), None), &read);
         match pending.check(&Window::new(&read, &read, vec![committed])) {
-            Verdict::Compatible => Lands,
+            Verdict::Compatible(_) => Lands,
             Verdict::Conflict(_) => Conflicts,
         }
     };
@@ -1158,7 +1181,7 @@ fn test_reserved_row_ids_are_claimed_once() {
     ));
     assert!(matches!(
         supplying(&RoaringTreemap::from_iter([3u64])).check(&window),
-        Verdict::Compatible
+        Verdict::Compatible(_)
     ));
 }
 
@@ -1209,7 +1232,7 @@ fn test_a_window_of_several_commits() {
         .check(&window)
     };
 
-    assert!(matches!(pending(&replace_c(0)), Verdict::Compatible));
+    assert!(matches!(pending(&replace_c(0)), Verdict::Compatible(_)));
     assert!(matches!(pending(&replace_c(1)), Verdict::Conflict(_)));
     // The append is a fact of the window, not of the latest manifest alone.
     assert!(matches!(
@@ -1247,7 +1270,7 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
             &Transaction::new(read.version, pending.clone(), None),
             &read,
         );
-        let verdict = matches!(footprint.check(&window), Verdict::Compatible);
+        let verdict = matches!(footprint.check(&window), Verdict::Compatible(_));
         (verdict, window.fragment_lookups())
     };
 
@@ -1476,7 +1499,7 @@ fn by_footprints(ours: &Operation, theirs: &Operation) -> Outcome {
     let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read);
     let committed = Footprint::of(&Transaction::new(read.version, theirs.clone(), None), &read);
     match pending.check(&Window::new(&read, &read, vec![committed])) {
-        Verdict::Compatible => Lands,
+        Verdict::Compatible(_) => Lands,
         Verdict::Conflict(_) => Conflicts,
     }
 }
@@ -1605,7 +1628,7 @@ fn test_interleaved_row_ids_do_not_collide() {
     let window = Window::new(&read, &read, vec![supplying(&[10, 30])]);
     assert!(matches!(
         supplying(&[20, 40]).check(&window),
-        Verdict::Compatible
+        Verdict::Compatible(_)
     ));
 }
 
@@ -2073,7 +2096,7 @@ fn conflict(ours: &Operation, committed: &[Operation]) -> Conflict {
     let window = Window::new(&read, &latest, footprints);
     match Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read).check(&window) {
         Verdict::Conflict(conflict) => conflict,
-        Verdict::Compatible => panic!("{ours:?} lands after {committed:?}"),
+        Verdict::Compatible(_) => panic!("{ours:?} lands after {committed:?}"),
     }
 }
 

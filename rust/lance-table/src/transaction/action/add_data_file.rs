@@ -490,11 +490,11 @@ mod tests {
                 file.file = DataFile::new_unstarted("data/new.lance", ConcreteFileVersion::V1);
             }
         }
-        v1_append.forget_dropped_fields(&read.schema, &current.schema);
+        v1_append.forget_dropped_fields(&std::collections::HashSet::from([1]));
         assert!(land(&v1_append).is_err(), "a V1 file is not adapted");
 
         let mut append = append;
-        append.forget_dropped_fields(&read.schema, &current.schema);
+        append.forget_dropped_fields(&std::collections::HashSet::from([1]));
         let manifest = land(&append).unwrap();
         let added = manifest.fragments.last().unwrap();
         assert_eq!(

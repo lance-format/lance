@@ -907,11 +907,16 @@ async fn test_a_legacy_operation_against_an_action_txn(
 )]
 #[tokio::test]
 async fn test_a_legacy_operation_against_an_action_txn_by_order(
-    #[case] legacy: Operation,
+    #[case] mut legacy: Operation,
     #[case] action_over_legacy: bool,
     #[case] legacy_over_action: bool,
 ) {
     let dataset = test_dataset(10, 2).await;
+    // `committed_manifest` leaves the schema as it was, so a schema change
+    // here keeps every field rather than claim removals it never made.
+    if let Operation::Merge { schema, .. } | Operation::Project { schema, .. } = &mut legacy {
+        *schema = dataset.schema().clone();
+    }
     let legacy = Transaction::new_from_version(1, legacy);
     let action = tombstone_txn(0, 0);
 

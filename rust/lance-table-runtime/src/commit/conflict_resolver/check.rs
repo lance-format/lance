@@ -154,9 +154,9 @@ impl<'a> TransactionRebase<'a> {
     /// `since` to `latest`, holding it to what the commits in `committed` that
     /// `stated` picks did. The rest count toward the window but state nothing,
     /// so a change is never blamed on one commit while others could have made
-    /// it.
+    /// it. A compatible action set is adapted here as the verdict says.
     fn check_window(
-        &self,
+        &mut self,
         pending: &Footprint,
         since: &Manifest,
         latest: &Manifest,
@@ -181,7 +181,14 @@ impl<'a> TransactionRebase<'a> {
             })
             .collect();
         match pending.check(&Window::new(since, latest, footprints)) {
-            Verdict::Compatible => Ok(()),
+            Verdict::Compatible(rebase) => {
+                if let Operation::CompositeOperation(composite_operation) =
+                    &mut self.transaction.operation
+                {
+                    composite_operation.forget_dropped_fields(&rebase.dropped_fields);
+                }
+                Ok(())
+            }
             Verdict::Conflict(conflict) => {
                 let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
                 let version = conflict
