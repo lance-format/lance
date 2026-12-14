@@ -2535,8 +2535,11 @@ async fn test_default_reader_rejects_out_of_bounds_miniblock_offsets(
     );
 }
 
+#[rstest]
+#[case::row_batches(None)]
+#[case::byte_target(Some(32 * 1024))]
 #[tokio::test]
-async fn test_read_legacy_wrapped_bitpacked_levels() {
+async fn test_read_legacy_wrapped_bitpacked_levels(#[case] batch_size_bytes: Option<u64>) {
     use arrow_array::{Array, Float16Array, Int64Array, LargeListArray};
 
     let fs = FsFixture::default();
@@ -2557,7 +2560,10 @@ async fn test_read_legacy_wrapped_bitpacked_levels() {
         None,
         Arc::<DecoderPlugins>::default(),
         &test_cache(),
-        FileReaderOptions::default(),
+        FileReaderOptions {
+            batch_size_bytes,
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -2575,8 +2581,12 @@ async fn test_read_legacy_wrapped_bitpacked_levels() {
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
+            if batch_size_bytes.is_some() && batch_size == 8192 && range == (0..70065) {
+                assert!(batches.len() > range.len().div_ceil(batch_size as usize));
+            }
             let mut row = range.start;
             for batch in batches {
+                assert!((1..=batch_size as usize).contains(&batch.num_rows()));
                 let ids = batch
                     .column(0)
                     .as_any()
@@ -3666,6 +3676,394 @@ async fn test_read_reversed_range(#[case] version: ConcreteFileVersion) {
             );
             assert!(error.to_string().contains("reversed range"), "{error}");
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ByteBudgetReadMode {
+    Stream,
+    Tasks,
+}
+
+async fn read_byte_budget_batches(
+    reader: &FileReader,
+    params: ReadBatchParams,
+    row_limit: u32,
+    readahead: u32,
+    mode: ByteBudgetReadMode,
+) -> Vec<RecordBatch> {
+    let expected_schema = Arc::new(ArrowSchema::from(reader.schema().as_ref()));
+    let batches = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        match mode {
+            ByteBudgetReadMode::Stream => {
+                let stream = reader
+                    .read_stream(params, row_limit, readahead, FilterExpression::no_filter())
+                    .await
+                    .unwrap();
+                assert_eq!(stream.schema(), expected_schema);
+                stream.try_collect::<Vec<_>>().await.unwrap()
+            }
+            ByteBudgetReadMode::Tasks => {
+                let tasks = reader
+                    .read_tasks(params, row_limit, None, FilterExpression::no_filter())
+                    .await
+                    .unwrap();
+                tasks
+                    .map(|task| async move {
+                        let batch = task.task.await.unwrap();
+                        assert_eq!(batch.num_rows(), task.num_rows as usize);
+                        batch
+                    })
+                    .buffered(readahead as usize)
+                    .collect::<Vec<_>>()
+                    .await
+            }
+        }
+    })
+    .await
+    .expect("a byte-targeted read must make progress");
+    for batch in &batches {
+        assert!((1..=row_limit as usize).contains(&batch.num_rows()));
+        // File metadata is exposed by the stream schema; decoded batches retain
+        // the field definitions, including field metadata, without that footer map.
+        assert_eq!(batch.schema().fields(), expected_schema.fields());
+    }
+    batches
+}
+
+#[rstest]
+#[case::empty(0)]
+#[case::single_row(1)]
+#[case::nonempty(7)]
+#[tokio::test]
+async fn test_byte_budget_empty_file_and_selections(
+    #[case] rows: i64,
+    #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)] version: ConcreteFileVersion,
+    #[values(ByteBudgetReadMode::Stream, ByteBudgetReadMode::Tasks)] mode: ByteBudgetReadMode,
+) {
+    let input = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from((0..rows).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    let fs = FsFixture::default();
+    let inputs = (rows > 0).then(|| Ok(input.clone()));
+    write_lance_file(
+        RecordBatchIterator::new(inputs, input.schema()),
+        &fs,
+        version,
+        FileWriterOptions::default(),
+    )
+    .await;
+
+    for target in [None, Some(0), Some(1)] {
+        let reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions {
+                batch_size_bytes: target,
+                ..Default::default()
+            },
+        )
+        .await;
+        for selection in [
+            ReadBatchParams::Range(0..0),
+            ReadBatchParams::Range(rows as usize..rows as usize),
+            ReadBatchParams::Ranges(Arc::new([])),
+            ReadBatchParams::Indices(UInt32Array::from(Vec::<u32>::new())),
+        ] {
+            assert!(
+                read_byte_budget_batches(&reader, selection, 3, 4, mode)
+                    .await
+                    .is_empty()
+            );
+        }
+        // Empty reads must not poison a later read using the same reader.
+        let batches =
+            read_byte_budget_batches(&reader, ReadBatchParams::RangeFull, 3, 4, mode).await;
+        if rows == 0 {
+            assert!(batches.is_empty());
+        } else {
+            let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(actual.columns(), input.columns());
+            if target.is_some() {
+                // Even a target smaller than one value must make progress.
+                assert!(batches.iter().all(|batch| batch.num_rows() == 1));
+            }
+        }
+    }
+}
+
+#[rstest]
+#[case::miniblock(ConcreteFileVersion::V2_2, STRUCTURAL_ENCODING_MINIBLOCK)]
+#[case::dense_planar(ConcreteFileVersion::V2_3, STRUCTURAL_ENCODING_MINIBLOCK)]
+#[case::sparse_planar(ConcreteFileVersion::V2_3, STRUCTURAL_ENCODING_SPARSE)]
+#[tokio::test]
+async fn test_byte_budget_crosses_single_row_pages(
+    #[case] version: ConcreteFileVersion,
+    #[case] layout: &str,
+    #[values(ByteBudgetReadMode::Stream, ByteBudgetReadMode::Tasks)] mode: ByteBudgetReadMode,
+) {
+    let field = Field::new("id", DataType::Int64, true).with_metadata(HashMap::from([(
+        STRUCTURAL_ENCODING_META_KEY.to_owned(),
+        layout.to_owned(),
+    )]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let input = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from(
+            (0..19)
+                .map(|row| (!matches!(row, 3 | 12)).then_some(row))
+                .collect::<Vec<_>>(),
+        ))],
+    )
+    .unwrap();
+    let fs = FsFixture::default();
+    let page_rows = [1, 7, 1, 9, 1];
+    let mut start = 0;
+    let pages = page_rows.map(|rows| {
+        let page = Ok(input.slice(start, rows));
+        start += rows;
+        page
+    });
+    write_lance_file(
+        RecordBatchIterator::new(pages, schema),
+        &fs,
+        version,
+        FileWriterOptions {
+            data_cache_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    for target in [None, Some(1), Some(24), Some(4096)] {
+        let reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions {
+                batch_size_bytes: target,
+                ..Default::default()
+            },
+        )
+        .await;
+        for page_info in reader.metadata().column_infos[0].page_infos.iter() {
+            match &page_info.encoding {
+                PageEncoding::Structural(page) => {
+                    if page_info.num_rows == 1 {
+                        assert!(matches!(page.layout, Some(Layout::ConstantLayout(_))));
+                    } else {
+                        assert!(matches!(page.layout, Some(Layout::MiniBlockLayout(_))));
+                    }
+                }
+                PageEncoding::Planar(page) => {
+                    // Singleton pages are all valid and stay dense. Nulls in
+                    // both larger pages make their sparse structure nontrivial.
+                    assert_eq!(
+                        page.sparse().is_some(),
+                        layout == STRUCTURAL_ENCODING_SPARSE && page_info.num_rows > 1
+                    );
+                }
+                PageEncoding::Legacy(_) => panic!("expected structural pages"),
+            }
+        }
+        assert_eq!(
+            reader.metadata().column_infos[0]
+                .page_infos
+                .iter()
+                .map(|page| page.num_rows)
+                .collect::<Vec<_>>(),
+            page_rows.map(|rows| rows as u64)
+        );
+        let ranges = [0..1, 3..11, 12..14, 17..19];
+        let range_batches = ranges
+            .iter()
+            .map(|range| input.slice(range.start, range.len()))
+            .collect::<Vec<_>>();
+        let range_values = concat_batches(&input.schema(), &range_batches).unwrap();
+        let indices = UInt32Array::from(vec![0, 3, 7, 8, 9, 12, 17, 18]);
+        let taken = arrow_select::take::take(input.column(0), &indices, None).unwrap();
+        for (selection, expected) in [
+            (ReadBatchParams::RangeFull, input.column(0).clone()),
+            (ReadBatchParams::Range(7..10), input.column(0).slice(7, 3)),
+            (
+                ReadBatchParams::Ranges(
+                    ranges
+                        .map(|range| range.start as u64..range.end as u64)
+                        .into(),
+                ),
+                range_values.column(0).clone(),
+            ),
+            (ReadBatchParams::Indices(indices), taken),
+        ] {
+            let is_full_read = matches!(&selection, ReadBatchParams::RangeFull);
+            let batches = read_byte_budget_batches(&reader, selection, 8, 4, mode).await;
+            let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(actual.column(0), &expected);
+            assert_eq!(actual.schema().fields(), input.schema().fields());
+            if is_full_read && matches!(target, None | Some(4096)) {
+                // The first two batches span both singleton and larger pages.
+                assert_eq!(
+                    batches
+                        .iter()
+                        .map(RecordBatch::num_rows)
+                        .collect::<Vec<_>>(),
+                    [8, 8, 3]
+                );
+            }
+            if let Some(target) = target {
+                // This checks logical Int64 bytes, not the capacity of shared page buffers.
+                assert!(batches.iter().all(|batch| {
+                    batch.num_rows() == 1 || batch.num_rows() * 8 <= target as usize
+                }));
+            }
+        }
+    }
+}
+
+#[rstest]
+#[case::miniblock(ConcreteFileVersion::V2_2, STRUCTURAL_ENCODING_MINIBLOCK)]
+#[case::dense_planar(ConcreteFileVersion::V2_3, STRUCTURAL_ENCODING_MINIBLOCK)]
+#[case::sparse_planar(ConcreteFileVersion::V2_3, STRUCTURAL_ENCODING_SPARSE)]
+#[tokio::test]
+async fn test_byte_budget_feedback_across_variable_pages(
+    #[case] version: ConcreteFileVersion,
+    #[case] layout: &str,
+    #[values(DataType::Utf8, DataType::LargeBinary)] data_type: DataType,
+    #[values(1, 4)] readahead: u32,
+) {
+    const ROWS: usize = 1024;
+    const WIDE_START: usize = 128;
+    const WIDE_END: usize = 896;
+    const TARGET: u64 = 4096;
+    const ROW_LIMIT: u32 = 64;
+    let field = Field::new("value", data_type.clone(), true).with_metadata(HashMap::from([
+        (STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned()),
+        (COMPRESSION_META_KEY.to_owned(), "none".to_owned()),
+    ]));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::UInt32, false),
+        field,
+    ]));
+    let values = StringArray::from_iter((0..ROWS).map(|row| {
+        if row == WIDE_START {
+            Some("x".repeat(64 * 1024))
+        } else if row % 13 == 0 {
+            None
+        } else if row % 17 == 0 {
+            Some(String::new())
+        } else {
+            let width = if (WIDE_START..WIDE_END).contains(&row) {
+                512
+            } else {
+                8
+            };
+            Some(format!("{row:04}-{}", "v".repeat(width)))
+        }
+    }));
+    let input = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(UInt32Array::from((0..ROWS as u32).collect::<Vec<_>>())),
+            arrow_cast::cast(&values, &data_type).unwrap(),
+        ],
+    )
+    .unwrap();
+    let fs = FsFixture::default();
+    // Page boundaries differ from both the row cap and the width transitions.
+    write_lance_file(
+        RecordBatchIterator::new(
+            (0..ROWS)
+                .step_by(37)
+                .map(|start| Ok(input.slice(start, 37.min(ROWS - start)))),
+            schema,
+        ),
+        &fs,
+        version,
+        FileWriterOptions {
+            data_cache_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let reader = open_lance_file(
+        &fs,
+        Arc::<DecoderPlugins>::default(),
+        FileReaderOptions {
+            batch_size_bytes: Some(TARGET),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(reader.metadata().column_infos[1].page_infos.len() > 3);
+    for page in reader.metadata().column_infos[1].page_infos.iter() {
+        match &page.encoding {
+            PageEncoding::Structural(page) => {
+                assert!(matches!(page.layout, Some(Layout::MiniBlockLayout(_))));
+            }
+            PageEncoding::Planar(page) => {
+                assert_eq!(
+                    page.sparse().is_some(),
+                    layout == STRUCTURAL_ENCODING_SPARSE
+                );
+            }
+            PageEncoding::Legacy(_) => panic!("expected structural pages"),
+        }
+    }
+    let batches = read_byte_budget_batches(
+        &reader,
+        ReadBatchParams::RangeFull,
+        ROW_LIMIT,
+        readahead,
+        ByteBudgetReadMode::Stream,
+    )
+    .await;
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(actual.columns(), input.columns());
+    assert_eq!(actual.schema().fields(), input.schema().fields());
+    // A sudden large row may overshoot the approximate target. The wide region
+    // exceeds the readahead window so feedback can affect later batches even
+    // if the first four wide batches were planned before any finished decoding.
+    assert!(batches.iter().any(|batch| {
+        let ids = batch["id"].as_primitive::<UInt32Type>();
+        if ids.value(0) < (WIDE_START + 4 * ROW_LIMIT as usize) as u32
+            || ids.value(batch.num_rows() - 1) >= WIDE_END as u32
+        {
+            return false;
+        }
+        let value = &batch["value"];
+        let values_and_offsets = match data_type {
+            DataType::Utf8 => {
+                let offsets = value.as_string::<i32>().value_offsets();
+                (offsets.last().unwrap() - offsets[0]) as usize + std::mem::size_of_val(offsets)
+            }
+            DataType::LargeBinary => {
+                let offsets = value.as_binary::<i64>().value_offsets();
+                (offsets.last().unwrap() - offsets[0]) as usize + std::mem::size_of_val(offsets)
+            }
+            _ => unreachable!(),
+        };
+        // Count the selected values, offsets and validity, not the capacity of
+        // page buffers shared with other batches. The schema-only 60-row batch
+        // would exceed this target even without the oversized row.
+        let logical_bytes =
+            batch.num_rows() * 4 + values_and_offsets + batch.num_rows().div_ceil(8);
+        logical_bytes <= TARGET as usize
+    }));
+    for selection in [
+        ReadBatchParams::Range(WIDE_START..WIDE_START + 1),
+        ReadBatchParams::Indices(UInt32Array::from(vec![WIDE_START as u32])),
+    ] {
+        let batches = read_byte_budget_batches(
+            &reader,
+            selection,
+            ROW_LIMIT,
+            readahead,
+            ByteBudgetReadMode::Tasks,
+        )
+        .await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].columns(), input.slice(WIDE_START, 1).columns());
     }
 }
 
