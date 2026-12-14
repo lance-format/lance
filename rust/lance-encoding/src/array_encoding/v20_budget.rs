@@ -1269,23 +1269,26 @@ impl V20AdmissionController {
         // Pre-check aggregate eagerly-retained bytes across all active pages (e.g. multiple
         // projected V2.0 dictionary columns, including compressed dictionary buffers via
         // tiny header peeks) BEFORE submitting any Phase-1 payload I/O.
-        if self.config.pool_budget < u64::MAX {
+        let active_retained_sum = if self.config.pool_budget < u64::MAX {
             let retained_futs: Vec<BoxFuture<'_, Result<u64>>> = active
                 .iter()
                 .map(|(_, _, c)| c.resolve_eager_retained_bytes())
                 .collect();
             let retained_values = futures::future::try_join_all(retained_futs).await?;
-            let active_retained_sum = retained_values
+            let sum = retained_values
                 .into_iter()
                 .fold(0u64, |acc, b| acc.saturating_add(b));
-            if active_retained_sum > self.config.pool_budget {
+            if sum > self.config.pool_budget {
                 return Err(Error::not_supported(format!(
-                    "V2.0 active pages at offset {rows_drained} require {active_retained_sum} retained \
+                    "V2.0 active pages at offset {rows_drained} require {sum} retained \
                      bytes across projected columns, which exceeds memory pool budget {} bytes",
                     self.config.pool_budget
                 )));
             }
-        }
+            sum
+        } else {
+            0
+        };
 
         // Phase 1: load offsets/metadata only for active column pages not already loaded.
         let mut offset_futs = Vec::new();
@@ -1324,7 +1327,15 @@ impl V20AdmissionController {
             Ok(sum)
         };
 
-        let budget = self.config.batch_budget.min(self.config.pool_budget);
+        // Deduct eagerly-retained page payloads (e.g. active V2.0 dictionaries) from the
+        // explicit pool budget before sizing variable/binary/fixed payload batches so mixed
+        // dictionary + binary/fixed projections never exceed `pool_budget`.
+        let remaining_pool_budget = if self.config.pool_budget < u64::MAX {
+            self.config.pool_budget.saturating_sub(active_retained_sum)
+        } else {
+            u64::MAX
+        };
+        let budget = self.config.batch_budget.min(remaining_pool_budget);
         let avail_bytes = total_bytes_for(available_rows)?;
         let safe_rows = if avail_bytes <= budget {
             available_rows
@@ -1336,12 +1347,16 @@ impl V20AdmissionController {
             };
             if one_row_bytes > budget {
                 // When an explicit operation pool limit is active and even a single
-                // indivisible row exceeds that pool, fail cleanly BEFORE scheduling any
-                // payload I/O. Otherwise preserve 1-row forward progress.
-                if self.config.pool_budget < u64::MAX && one_row_bytes > self.config.pool_budget {
+                // indivisible row plus active retained payloads exceeds that pool, fail
+                // cleanly BEFORE scheduling any payload I/O. Otherwise preserve 1-row
+                // forward progress.
+                if self.config.pool_budget < u64::MAX
+                    && one_row_bytes.saturating_add(active_retained_sum) > self.config.pool_budget
+                {
                     return Err(Error::not_supported(format!(
-                        "V2.0 single row at offset {rows_drained} requires ~{one_row_bytes} bytes, \
-                         which exceeds memory pool budget {} bytes",
+                        "V2.0 single row at offset {rows_drained} requires ~{one_row_bytes} bytes \
+                         plus {active_retained_sum} retained bytes, which exceeds memory pool \
+                         budget {} bytes",
                         self.config.pool_budget
                     )));
                 }
@@ -6254,5 +6269,118 @@ mod tests {
         );
         drop(slice1_guard);
         assert_eq!(admission.live_payload_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_v20_mixed_dictionary_and_binary_respects_remaining_pool_before_payload() {
+        use crate::encoder::{ArrayFieldEncodingStrategy, EncodingOptions, encode_batch};
+        use arrow_array::{
+            ArrayRef,
+            builder::{LargeBinaryBuilder, StringBuilder},
+        };
+
+        // Two Utf8 dictionary columns (~384 KiB each => ~768 KiB retained) + one
+        // uncompressed LargeBinary column with 512 KiB rows (total ~1.25 MiB live for 1 row):
+        // - Under a 1 MiB explicit pool: MUST refuse cleanly BEFORE reading the 512 KiB
+        //   binary payload (`io.max_single_read() < 512 KiB`).
+        // - Under a 2 MiB explicit pool: MUST complete with exact output parity.
+        let num_rows = 100usize;
+        let dict_val_bytes = 24 * 1024;
+        let make_dict_col = |col_idx: usize| -> ArrayRef {
+            let values: Vec<String> = (0..16)
+                .map(|i| {
+                    let mut bytes = vec![b'a' + (col_idx as u8); dict_val_bytes];
+                    bytes[0] = b'A' + (i as u8);
+                    String::from_utf8(bytes).unwrap()
+                })
+                .collect();
+            let mut b = StringBuilder::with_capacity(num_rows, num_rows * dict_val_bytes);
+            for r in 0..num_rows {
+                b.append_value(&values[r % values.len()]);
+            }
+            Arc::new(b.finish())
+        };
+        let bin_val_bytes = 512 * 1024;
+        let mut bin_builder = LargeBinaryBuilder::with_capacity(num_rows, num_rows * bin_val_bytes);
+        for r in 0..num_rows {
+            let mut payload = vec![(r % 251) as u8; bin_val_bytes];
+            payload[..8].copy_from_slice(&(r as u64).to_le_bytes());
+            bin_builder.append_value(&payload);
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("d0", DataType::Utf8, false),
+            ArrowField::new("d1", DataType::Utf8, false),
+            ArrowField::new("blob", DataType::LargeBinary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                make_dict_col(0),
+                make_dict_col(1),
+                Arc::new(bin_builder.finish()) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let lance_schema = Arc::new(LanceSchema::try_from(schema.as_ref()).unwrap());
+        let encoded = encode_batch(
+            &batch,
+            lance_schema,
+            &ArrayFieldEncodingStrategy::new(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            encoded.page_table[0].page_infos[0]
+                .encoding
+                .as_legacy()
+                .array_encoding,
+            Some(pb::array_encoding::ArrayEncoding::Dictionary(_))
+        ));
+        assert!(matches!(
+            encoded.page_table[1].page_infos[0]
+                .encoding
+                .as_legacy()
+                .array_encoding,
+            Some(pb::array_encoding::ArrayEncoding::Dictionary(_))
+        ));
+
+        // 1) 1 MiB pool refuses before fetching the 512 KiB binary payload.
+        let io_reject = TrackingMemIo::new(encoded.data.to_vec());
+        let err = decode_v20_with_pool(
+            schema.as_ref(),
+            encoded.page_table.clone(),
+            io_reject.clone(),
+            RequestedRows::Ranges(vec![0..num_rows as u64]),
+            16,
+            Some(512 * 1024),
+            Some(1024 * 1024),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
+        assert!(
+            io_reject.max_single_read() < bin_val_bytes as u64,
+            "fetched {} bytes (>= 512 KiB binary payload) despite 768 KiB retained dictionaries in 1 MiB pool",
+            io_reject.max_single_read()
+        );
+
+        // 2) 2 MiB pool succeeds with exact output parity.
+        let io_ok = TrackingMemIo::new(encoded.data.to_vec());
+        let batches = decode_v20_with_pool(
+            schema.as_ref(),
+            encoded.page_table,
+            io_ok,
+            RequestedRows::Ranges(vec![0..num_rows as u64]),
+            16,
+            Some(512 * 1024),
+            Some(2 * 1024 * 1024),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&schema, &batches).unwrap(),
+            batch
+        );
     }
 }

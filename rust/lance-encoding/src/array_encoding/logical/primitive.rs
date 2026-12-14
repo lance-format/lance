@@ -349,6 +349,10 @@ impl SchedulingJob for PrimitiveFieldSchedulingJob<'_> {
                         let state = Arc::new(DeferredVariableOtherPageState {
                             num_rows: num_rows_in_next,
                             retained_bytes: *retained_bytes_lower_bound,
+                            is_direct_dictionary: matches!(
+                                self.scheduler.data_type,
+                                DataType::Dictionary(_, _)
+                            ),
                             compressed_buffers: compressed_buffers.clone(),
                             resolved_retained_bytes: std::sync::atomic::AtomicU64::new(0),
                             ranges_in_page,
@@ -790,6 +794,15 @@ impl V20PageController for DeferredFixedWidthPageState {
                 num_rows
             };
             let fetch_end = rows_to_skip + fetch_rows;
+            let bytes = fetch_rows.saturating_mul(self.bytes_per_row);
+            let pre_guard = if self.page_caches.is_empty()
+                && let Some(adm) = self.admission.upgrade()
+                && adm.config().pool_budget < u64::MAX
+            {
+                Some(adm.reserve_live_payload(bytes).await?)
+            } else {
+                None
+            };
             let sub_ranges = slice_row_ranges(&self.ranges_in_page, rows_to_skip, fetch_rows);
             let decoder = self
                 .scheduler
@@ -798,8 +811,15 @@ impl V20PageController for DeferredFixedWidthPageState {
             if !is_child_window && fetch_end >= self.num_rows {
                 self.release_page_caches();
             }
-            let bytes = fetch_rows.saturating_mul(self.bytes_per_row);
-            let guard = Arc::new(LivePayloadGuard::new(&self.admission, bytes));
+            let guard = if let Some(g) = pre_guard {
+                Arc::new(g)
+            } else if let Some(adm) = self.admission.upgrade()
+                && adm.config().pool_budget < u64::MAX
+            {
+                Arc::new(adm.reserve_live_payload(bytes).await?)
+            } else {
+                Arc::new(LivePayloadGuard::new(&self.admission, bytes))
+            };
             let _dropped = {
                 let mut chunks = self.chunks.lock().unwrap();
                 // If an earlier readahead chunk extended past `rows_to_skip`, trim its
@@ -863,6 +883,9 @@ struct LoadedVariableOtherDecoder {
 struct DeferredVariableOtherPageState {
     num_rows: u64,
     retained_bytes: u64,
+    /// True when the logical output type is `DataType::Dictionary(_, _)`, whose decoded
+    /// output shares the already-retained dictionary values zero-copy.
+    is_direct_dictionary: bool,
     compressed_buffers: Vec<(
         crate::encodings::physical::block::CompressionScheme,
         u64,
@@ -1025,6 +1048,13 @@ impl V20PageController for DeferredVariableOtherPageState {
     fn prefix_decoded_bytes(&self, rows_to_skip: u64, num_rows: u64) -> Result<u64> {
         if num_rows == 0 {
             return Ok(0);
+        }
+        if self.is_direct_dictionary {
+            // Output shares `decoded_dict` zero-copy (already charged in `eager_retained_bytes`);
+            // only the per-batch dictionary index buffer + validity bitmap are newly allocated.
+            return Ok(num_rows
+                .saturating_mul(8)
+                .saturating_add(num_rows.div_ceil(8)));
         }
         let decoder = self.get_decoder()?;
         let payload = match decoder.variable_width_bytes(rows_to_skip, num_rows)? {

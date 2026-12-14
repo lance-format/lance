@@ -547,6 +547,19 @@ impl V20PageController for DeferredBinaryPageState {
             let payload_bytes = end_byte_offset.saturating_sub(base_byte_offset);
             let coalesced = coalesce_physical_ranges(&win.phys_ranges[rel_start..rel_end]);
 
+            // For uncompressed buffers under an explicit memory pool, reserve the payload
+            // capacity BEFORE submitting payload I/O so mixed retained + binary projections
+            // cannot exceed `pool_budget`. Compressed buffers enforce transient codec pool
+            // admission inside `ValuePageScheduler`, then charge their live slice below.
+            let pre_guard = if self.page_caches.is_empty()
+                && let Some(adm) = self.admission.upgrade()
+                && adm.config().pool_budget < u64::MAX
+            {
+                Some(adm.reserve_live_payload(payload_bytes).await?)
+            } else {
+                None
+            };
+
             let bytes_decoder = if coalesced.is_empty() {
                 None
             } else {
@@ -569,7 +582,15 @@ impl V20PageController for DeferredBinaryPageState {
                 self.release_page_caches();
             }
 
-            let guard = Arc::new(LivePayloadGuard::new(&self.admission, payload_bytes));
+            let guard = if let Some(g) = pre_guard {
+                Arc::new(g)
+            } else if let Some(adm) = self.admission.upgrade()
+                && adm.config().pool_budget < u64::MAX
+            {
+                Arc::new(adm.reserve_live_payload(payload_bytes).await?)
+            } else {
+                Arc::new(LivePayloadGuard::new(&self.admission, payload_bytes))
+            };
             let _dropped = {
                 let mut chunks = self.chunks.lock().unwrap();
                 let mut dropped = Vec::new();
