@@ -520,6 +520,15 @@ impl<S: Scorer, D: WandDocuments> Wand<'_, S, D> {
         self.and_last_doc = None;
         self.invalidate_score_first_and_window();
         if self.operator == Operator::And {
+            // The split belongs to the window cleared above. A group at or past
+            // `target` is not moved below, so its other members come up here.
+            if self.is_member_split_active {
+                #[cfg(test)]
+                for posting in &self.lead {
+                    posting.count_seek_with_a_split();
+                }
+                self.end_member_splits();
+            }
             for posting in &mut self.lead {
                 if posting.doc().is_some_and(|doc| doc.doc_id() < target) {
                     posting.next(target);

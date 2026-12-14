@@ -51,6 +51,8 @@ pub(super) use doc_source::{AllModernDocuments, ModernVisibility};
 pub(super) use doc_source::{
     FlatDocuments, LegacyWandDocuments, ModernWandDocuments, WandDocuments,
 };
+#[cfg(test)]
+pub(super) use posting::MemberSplit;
 pub use posting::PostingIterator;
 pub(super) use posting::{
     GroupedTermScorer, ModernPostingValidator, validate_modern_posting_doc_ids,
@@ -246,6 +248,12 @@ struct AndWindowStats {
     pairwise_intersections: usize,
     windows_sliced: usize,
     windows_frequency_pruned: usize,
+    windows_with_non_essential_members: usize,
+    per_document_rejections: usize,
+    // Candidates on which split groups brought their non-essential members up.
+    member_catch_ups: usize,
+    // Groups whose members a window read for a split, past the zero-bound test.
+    groups_read_for_a_split: usize,
 }
 
 impl Eq for TailPosting {}
@@ -319,6 +327,13 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     score_first_and_enabled: bool,
     #[cfg(test)]
     disable_score_first_and: bool,
+    // Whether a group is split in the current conjunction window.
+    is_member_split_active: bool,
+    // Whether some group may be split in this search, decided in `new`.
+    has_splittable_groups: bool,
+    // The clauses' block bounds in the current window, one slot per clause,
+    // for the split; empty when no group may be split.
+    and_clause_bounds: Box<[f32]>,
     // Suffix sums of clause bounds for the current conjunction window. Entry
     // `i` bounds clauses `[i, num_terms)`, without subtracting prior bounds.
     score_first_and_suffix_bounds: SmallVec<[f64; 8]>,
@@ -412,6 +427,23 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         if operator == Operator::And {
             lead.sort_unstable_by_key(|posting| posting.cost());
         }
+        // `lead` keeps this order for the search, so the shortest clause (a
+        // group counted whole) is known here and each group's split decided once.
+        let mut has_splittable_groups = false;
+        if operator == Operator::And && has_grouped_terms && lead.len() >= 2 {
+            let shortest_clause_cost = lead.first().map_or(0, |posting| posting.cost());
+            for posting in &mut lead {
+                has_splittable_groups |= posting.allow_member_split(|least_member_cost| {
+                    conjunction::member_split_may_shorten(least_member_cost, shortest_clause_cost)
+                });
+            }
+        }
+        // Allocated once, so no window allocates, and charged in `with_memory`.
+        let and_clause_bounds = if has_splittable_groups {
+            vec![0.0; lead.len()].into_boxed_slice()
+        } else {
+            Box::default()
+        };
 
         let score_first_and_enabled = operator == Operator::And
             && matches!(lead.len(), 4 | 5)
@@ -462,6 +494,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             score_first_and_enabled,
             #[cfg(test)]
             disable_score_first_and: false,
+            is_member_split_active: false,
+            has_splittable_groups,
+            and_clause_bounds,
             score_first_and_suffix_bounds: SmallVec::new(),
             score_first_and_bounds_up_to: None,
             score_first_and_dense_range: None,
@@ -509,7 +544,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 Some(&scratch),
                 self.head.capacity() * size_of::<HeadPosting>()
                     + self.lead.capacity() * size_of::<Box<PostingIterator>>()
-                    + self.num_terms * size_of::<PostingIterator>(),
+                    + self.num_terms * size_of::<PostingIterator>()
+                    + self.and_clause_bounds.len() * size_of::<f32>(),
             )?;
             self.scratch = Some(scratch);
         }

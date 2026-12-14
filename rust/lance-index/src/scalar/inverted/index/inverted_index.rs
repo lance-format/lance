@@ -555,6 +555,8 @@ impl InvertedIndex {
                 token_set_format: part.token_set_format,
                 #[cfg(test)]
                 is_same_position_union_eager: false,
+                #[cfg(test)]
+                member_split_probe: None,
             }));
         }
         Ok(Some(Self {
@@ -631,6 +633,8 @@ impl InvertedIndex {
                 token_set_format: TokenSetFormat::Arrow,
                 #[cfg(test)]
                 is_same_position_union_eager: false,
+                #[cfg(test)]
+                member_split_probe: None,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
@@ -703,6 +707,8 @@ impl InvertedIndex {
                 token_set_format: TokenSetFormat::Arrow,
                 #[cfg(test)]
                 is_same_position_union_eager: false,
+                #[cfg(test)]
+                member_split_probe: None,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
