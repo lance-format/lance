@@ -33,6 +33,7 @@ pub struct LanceCommitHook {
     read_dataset: Option<Arc<Dataset>>,
     transaction_read_version: Option<u64>,
     initial_history_lock: Option<InitialHistoryLock>,
+    local_built_indices: Vec<IndexMetadata>,
 }
 
 impl LanceCommitHook {
@@ -42,6 +43,7 @@ impl LanceCommitHook {
             read_dataset: None,
             transaction_read_version: None,
             initial_history_lock: None,
+            local_built_indices: Vec::new(),
         }
     }
 
@@ -57,6 +59,11 @@ impl LanceCommitHook {
 
     pub(crate) fn with_initial_history_lock(mut self, lock: Option<InitialHistoryLock>) -> Self {
         self.initial_history_lock = lock;
+        self
+    }
+
+    pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
+        self.local_built_indices = indices;
         self
     }
 
@@ -136,6 +143,7 @@ impl CommitIndexHook for LanceCommitHook {
                     index,
                     self.read_dataset.as_deref(),
                     rebased_from,
+                    &self.local_built_indices,
                 )
                 .await?;
                 if !unverified.is_empty() {
@@ -155,6 +163,7 @@ impl CommitIndexHook for LanceCommitHook {
                             index,
                             Some(read_dataset),
                             None,
+                            &self.local_built_indices,
                         )
                         .await?
                         .is_empty()

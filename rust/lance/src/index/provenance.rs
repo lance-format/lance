@@ -981,7 +981,7 @@ pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<RoaringBitmap> {
-    unverified_coverage_at_commit(dataset, segment, None, None).await
+    unverified_coverage_at_commit(dataset, segment, None, None, &[]).await
 }
 
 pub(crate) async fn unverified_coverage_at_commit(
@@ -989,8 +989,17 @@ pub(crate) async fn unverified_coverage_at_commit(
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
     rebased_from: Option<u64>,
+    local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
-    unverified_coverage(dataset, segment, read_dataset, rebased_from, false).await
+    unverified_coverage(
+        dataset,
+        segment,
+        read_dataset,
+        rebased_from,
+        local_built_indices,
+        false,
+    )
+    .await
 }
 
 async fn unverified_coverage(
@@ -998,6 +1007,7 @@ async fn unverified_coverage(
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
     rebased_from: Option<u64>,
+    local_built_indices: &[IndexMetadata],
     merging: bool,
 ) -> Result<RoaringBitmap> {
     let Some(coverage) = &segment.fragment_bitmap else {
@@ -1028,18 +1038,10 @@ async fn unverified_coverage(
 
     let rebased_build = rebased_from == Some(segment.dataset_version);
     if rebased_build
-        && let Some(built) = LOCAL_BUILT_INDICES
-            .try_with(|(uri, indices)| {
-                if uri != dataset.uri() {
-                    return None;
-                }
-                indices
-                    .iter()
-                    .find(|built| same_physical_segment(built, segment))
-                    .and_then(|built| built.fragment_bitmap.clone())
-            })
-            .ok()
-            .flatten()
+        && let Some(built) = local_built_indices
+            .iter()
+            .find(|built| same_physical_segment(built, segment))
+            .and_then(|built| built.fragment_bitmap.as_ref())
     {
         coverage -= built;
     }
@@ -1211,17 +1213,6 @@ pub(super) const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
 
 tokio::task_local! {
     static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, LocalCoverageRecord>>;
-    static LOCAL_BUILT_INDICES: (String, Vec<IndexMetadata>);
-}
-
-/// Carry proof for files freshly built by this call and committed in the same
-/// task. A rebase can validate changes since that known build snapshot.
-pub(super) fn with_local_built_indices<T>(
-    dataset_uri: String,
-    indices: Vec<IndexMetadata>,
-    commit: impl Future<Output = T>,
-) -> impl Future<Output = T> {
-    LOCAL_BUILT_INDICES.scope((dataset_uri, indices), commit)
 }
 
 /// Keep writer evidence through validation and retries in a single optimize call.
@@ -1648,7 +1639,7 @@ pub(crate) async fn normalize_staged_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     for segment in segments {
-        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+        let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
@@ -1770,7 +1761,7 @@ pub(super) async fn normalize_optimize_source_coverage(
             listing.contains(segment)
         };
         if !in_listing {
-            let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+            let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
             withdraw_unverified_coverage(segment, &unverified);
         }
     }

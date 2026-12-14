@@ -40,7 +40,9 @@ pub(crate) mod seeds;
 pub mod update;
 
 pub use super::progress::{WriteProgressFn, WriteStats};
-pub use commit::{CommitBuilder, DEFAULT_COMMIT_TIMEOUT};
+pub use commit::{
+    CommitArtifacts, CommitBuilder, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+};
 pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;
 pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;

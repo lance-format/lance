@@ -7,6 +7,7 @@ use crate::{
     dataset::{
         Dataset,
         transaction::{Operation, TransactionBuilder},
+        write::{CommitArtifacts, CommitBuilder},
     },
     index::{
         DatasetIndexExt, IntoIndexSegment,
@@ -38,9 +39,7 @@ use lance_index::{
         inverted::tokenizer::InvertedIndexParams,
     },
 };
-use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
-use object_store::path::Path;
 use std::{collections::HashMap, future::IntoFuture, sync::Arc};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
@@ -76,36 +75,6 @@ fn resolved_inverted_params(params: &ScalarIndexParams) -> Result<InvertedIndexP
 
 fn scalar_params_from_inverted(params: &InvertedIndexParams) -> Result<ScalarIndexParams> {
     Ok(ScalarIndexParams::new("inverted".to_string()).with_params(&params.to_training_json()?))
-}
-
-/// Owns fresh output directories until the build returns them or attempts publication.
-/// Caller-supplied UUIDs can be shared with another build and must never enter this list.
-/// Cleanup is awaited on returned errors, not on drop: cancelling a build can
-/// leave background writers running, so its files remain for dataset cleanup.
-struct IndexBuildCleanup {
-    store: Arc<ObjectStore>,
-    directories: Vec<Path>,
-}
-
-impl IndexBuildCleanup {
-    fn new(dataset: &Dataset) -> Self {
-        Self {
-            store: dataset.table_state.object_store.clone(),
-            directories: Vec::new(),
-        }
-    }
-
-    async fn cleanup(self) {
-        for directory in self.directories {
-            if let Err(error) = self.store.remove_dir_all(directory.clone()).await
-                && !error.is_not_found()
-            {
-                warn!(
-                    "Failed to remove index directory '{directory}' after a failed build: {error}"
-                );
-            }
-        }
-    }
 }
 
 pub struct CreateIndexBuilder<'a> {
@@ -248,10 +217,10 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
-        let mut cleanup = IndexBuildCleanup::new(self.dataset);
+        let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.index_uuid.is_none() && self.preprocessed_data.is_none();
         let result = async {
-            let (index, observed) = self.execute_uncommitted_impl(&mut cleanup).await?;
+            let (index, observed) = self.execute_uncommitted_impl(&mut artifacts).await?;
             if can_record_build {
                 super::provenance::record_built_coverage(self.dataset, &index).await?;
             }
@@ -259,7 +228,12 @@ impl<'a> CreateIndexBuilder<'a> {
         }
         .await;
         if result.is_err() {
-            cleanup.cleanup().await;
+            artifacts
+                .reclaim(
+                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.base,
+                )
+                .await;
         }
         let (index_metadata, observed) = result?;
         observed.finish();
@@ -271,7 +245,7 @@ impl<'a> CreateIndexBuilder<'a> {
     /// the observation once the commit has succeeded.
     fn execute_uncommitted_impl<'b>(
         &'b mut self,
-        cleanup: &'b mut IndexBuildCleanup,
+        artifacts: &'b mut CommitArtifacts,
     ) -> BoxFuture<'b, Result<(IndexMetadata, ObservedBuild)>> {
         async move {
         if self.columns.len() != 1 {
@@ -518,7 +492,7 @@ impl<'a> CreateIndexBuilder<'a> {
         let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
         let index_dir = self.dataset.indices_dir().join(index_id.to_string());
         if self.index_uuid.is_none() {
-            cleanup.directories.push(index_dir);
+            artifacts.push_minted_index_dir(index_dir);
         } else if self
             .dataset
             .table_state
@@ -819,15 +793,53 @@ impl<'a> CreateIndexBuilder<'a> {
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
         self.dataset.ensure_published()?;
-        let mut cleanup = IndexBuildCleanup::new(self.dataset);
-        let result = self.execute_impl(&mut cleanup).await;
+        let mut artifacts = CommitArtifacts::new();
+        let result = self.execute_impl(&mut artifacts).await;
         if result.is_err() {
-            cleanup.cleanup().await;
+            artifacts
+                .reclaim(
+                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.base,
+                )
+                .await;
         }
         result
     }
 
-    async fn execute_impl(&mut self, cleanup: &mut IndexBuildCleanup) -> Result<IndexMetadata> {
+    async fn commit_built_indices(
+        &mut self,
+        new_indices: Vec<IndexMetadata>,
+        removed_indices: Vec<IndexMetadata>,
+        local_built_indices: Vec<IndexMetadata>,
+        artifacts: &mut CommitArtifacts,
+        caller_named_index_dir: bool,
+    ) -> Result<()> {
+        let read_version = new_indices[0].dataset_version;
+        let transaction = TransactionBuilder::new(
+            read_version,
+            Operation::CreateIndex {
+                new_indices,
+                removed_indices,
+            },
+        )
+        .transaction_properties(self.transaction_properties.clone())
+        .build();
+
+        // A caller-named directory may hold files written outside this call.
+        // Ownership of freshly minted directories moves to CommitBuilder, which
+        // reclaims them only when publication is confirmed NotPublished.
+        let commit_artifacts =
+            std::mem::take(artifacts).with_reclaim_minted_index_dirs(!caller_named_index_dir);
+        let committed = CommitBuilder::new(Arc::new(self.dataset.clone()))
+            .with_artifacts(commit_artifacts)
+            .with_local_built_indices(local_built_indices)
+            .execute(transaction)
+            .await?;
+        *self.dataset = committed;
+        Ok(())
+    }
+
+    async fn execute_impl(&mut self, artifacts: &mut CommitArtifacts) -> Result<IndexMetadata> {
         // Multi-segment FM-Index path: split whole-table builds into fragment groups.
         // Explicit fragment selections stay on the single-segment path.
         if self.fragments.is_none()
@@ -835,14 +847,14 @@ impl<'a> CreateIndexBuilder<'a> {
             && num_segments > 1
         {
             return self
-                .execute_multi_segment_fmindex(num_segments, cleanup)
+                .execute_multi_segment_fmindex(num_segments, artifacts)
                 .await;
         }
 
         let caller_named_index_dir = self.index_uuid.is_some();
         let can_record_build = !caller_named_index_dir && self.preprocessed_data.is_none();
         let (new_idx, observed) = self
-            .execute_uncommitted_impl(cleanup)
+            .execute_uncommitted_impl(artifacts)
             .instrument(tracing::info_span!("execute_uncommitted"))
             .await?;
         let index_uuid = new_idx.uuid;
@@ -856,38 +868,16 @@ impl<'a> CreateIndexBuilder<'a> {
         } else {
             vec![]
         };
-        let built_index = can_record_build.then(|| new_idx.clone());
-        let transaction = TransactionBuilder::new(
-            new_idx.dataset_version,
-            Operation::CreateIndex {
-                new_indices: vec![new_idx],
-                removed_indices,
-            },
-        )
-        .transaction_properties(self.transaction_properties.clone())
-        .build();
-
-        // A caller-named directory may hold files written outside this call.
-        // Publication can succeed despite an error. The commit layer now owns cleanup.
-        cleanup.directories.clear();
-        super::provenance::with_local_built_indices(
-            self.dataset.uri().to_owned(),
-            built_index.into_iter().collect(),
-            async {
-                if caller_named_index_dir {
-                    self.dataset
-                        .apply_commit(transaction, &Default::default(), &Default::default())
-                        .await
-                } else {
-                    self.dataset
-                        .apply_commit_reclaiming_minted_index_dirs(
-                            transaction,
-                            &Default::default(),
-                            &Default::default(),
-                        )
-                        .await
-                }
-            },
+        let built_indices: Vec<IndexMetadata> = can_record_build
+            .then(|| new_idx.clone())
+            .into_iter()
+            .collect();
+        self.commit_built_indices(
+            vec![new_idx],
+            removed_indices,
+            built_indices,
+            artifacts,
+            caller_named_index_dir,
         )
         .await?;
 
@@ -926,7 +916,7 @@ impl<'a> CreateIndexBuilder<'a> {
     async fn execute_multi_segment_fmindex(
         &mut self,
         num_segments: u32,
-        cleanup: &mut IndexBuildCleanup,
+        artifacts: &mut CommitArtifacts,
     ) -> Result<IndexMetadata> {
         // Validate column count: same check as execute_uncommitted
         if self.columns.len() != 1 {
@@ -1003,9 +993,8 @@ impl<'a> CreateIndexBuilder<'a> {
             .collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
-            cleanup
-                .directories
-                .push(self.dataset.indices_dir().join(segment_uuid.to_string()));
+            artifacts
+                .push_minted_index_dir(self.dataset.indices_dir().join(segment_uuid.to_string()));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1051,23 +1040,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 vec![]
             };
 
-            let transaction = TransactionBuilder::new(
-                self.dataset.manifest.version,
-                Operation::CreateIndex {
-                    new_indices,
-                    removed_indices,
-                },
-            )
-            .transaction_properties(self.transaction_properties.clone())
-            .build();
-
-            cleanup.directories.clear();
-            self.dataset
-                .apply_commit_reclaiming_minted_index_dirs(
-                    transaction,
-                    &Default::default(),
-                    &Default::default(),
-                )
+            self.commit_built_indices(new_indices, removed_indices, Vec::new(), artifacts, false)
                 .await?;
 
             let indices = self.dataset.load_indices_by_name(&index_name).await?;
@@ -1094,9 +1067,8 @@ impl<'a> CreateIndexBuilder<'a> {
         for chunk in all_fragment_ids.chunks(chunk_size) {
             let fragment_ids = chunk.to_vec();
             let segment_uuid = Uuid::new_v4();
-            cleanup
-                .directories
-                .push(self.dataset.indices_dir().join(segment_uuid.to_string()));
+            artifacts
+                .push_minted_index_dir(self.dataset.indices_dir().join(segment_uuid.to_string()));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1150,25 +1122,12 @@ impl<'a> CreateIndexBuilder<'a> {
             vec![]
         };
 
-        let transaction = TransactionBuilder::new(
-            self.dataset.manifest.version,
-            Operation::CreateIndex {
-                new_indices,
-                removed_indices,
-            },
-        )
-        .transaction_properties(self.transaction_properties.clone())
-        .build();
-
-        cleanup.directories.clear();
-        super::provenance::with_local_built_indices(
-            self.dataset.uri().to_owned(),
+        self.commit_built_indices(
+            new_indices,
+            removed_indices,
             built_indices,
-            self.dataset.apply_commit_reclaiming_minted_index_dirs(
-                transaction,
-                &Default::default(),
-                &Default::default(),
-            ),
+            artifacts,
+            false,
         )
         .await?;
 
