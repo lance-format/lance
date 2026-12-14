@@ -614,6 +614,64 @@ fn bench_get_many(c: &mut Criterion) {
     group.finish();
 }
 
+/// `get_many` over one fragment whose row ids encode as a bitmap.
+fn bench_get_many_merged_bitmap(c: &mut Criterion) {
+    // Above 2^20 non-range row ids the index probes instead of merging.
+    let span = num_rows().min(1 << 20);
+    let kept: Vec<u64> = (0..span).filter(|id| id % 4 != 0).collect();
+    let sequence = RowIdSequence::from(kept.as_slice());
+    assert!(matches!(
+        sequence.segments(),
+        [U64Segment::RangeWithBitmap { .. }]
+    ));
+    let index = RowIdIndex::new(&[FragmentRowIdIndex {
+        fragment_id: 0,
+        row_id_sequence: Arc::new(sequence),
+        deletion_vector: Arc::new(DeletionVector::default()),
+    }])
+    .unwrap();
+
+    let mut group = c.benchmark_group("row_id_index_get_many_merged_bitmap");
+    group.sample_size(10);
+    group.warm_up_time(std::time::Duration::from_secs(1));
+    group.measurement_time(std::time::Duration::from_secs(3));
+    for count in [1_000_usize, 10_000, 100_000, 1_000_000] {
+        if count > kept.len() {
+            continue;
+        }
+        for pattern in ["sequential", "random"] {
+            let mut rng = SmallRng::seed_from_u64(42);
+            let batches: Vec<Vec<u64>> = (0..4)
+                .map(|batch| match pattern {
+                    "sequential" => {
+                        let base = (batch * count) % (kept.len() - count + 1);
+                        kept[base..base + count].to_vec()
+                    }
+                    "random" => (0..count).map(|_| rng.random_range(0..span)).collect(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let expected: Vec<_> = batches[0]
+                .iter()
+                .map(|id| index.get(*id).unwrap())
+                .collect();
+            assert_eq!(index.get_many(&batches[0]).unwrap(), expected);
+            group.throughput(criterion::Throughput::Elements(count as u64));
+            group.bench_with_input(BenchmarkId::new(pattern, count), &batches, |b, batches| {
+                let mut next = 0;
+                b.iter(|| {
+                    let result = index
+                        .get_many(std::hint::black_box(&batches[next]))
+                        .unwrap();
+                    next = (next + 1) % batches.len();
+                    std::hint::black_box(result)
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 fn bench_row_id_serde(c: &mut Criterion) {
     let shapes = row_id_shapes(num_rows());
 
@@ -1235,13 +1293,14 @@ fn bench_broad_dataset_wide_mask(c: &mut Criterion) {
 criterion_group!(
     name = benches;
     config=Criterion::default().with_profiler(lance_testing::pprof::PProfProfiler::new(100, lance_testing::pprof::Output::Flamegraph(None)));
-    targets=bench_creation, bench_get_single, bench_get_many, bench_apply_row_id, bench_row_id_serde, bench_rechunk_sequences, bench_row_addr_tree_map, bench_row_id_select, bench_shot_table, bench_batch_lookup, bench_mask_to_offset_ranges_shapes, bench_bitmap_mask_density, bench_broad_dataset_wide_mask);
+    targets=bench_creation, bench_get_single, bench_get_many, bench_get_many_merged_bitmap, bench_apply_row_id, bench_row_id_serde, bench_rechunk_sequences, bench_row_addr_tree_map, bench_row_id_select, bench_shot_table, bench_batch_lookup, bench_mask_to_offset_ranges_shapes, bench_bitmap_mask_density, bench_broad_dataset_wide_mask);
 #[cfg(not(target_os = "linux"))]
 criterion_group!(
     benches,
     bench_creation,
     bench_get_single,
     bench_get_many,
+    bench_get_many_merged_bitmap,
     bench_apply_row_id,
     bench_row_id_serde,
     bench_rechunk_sequences,
