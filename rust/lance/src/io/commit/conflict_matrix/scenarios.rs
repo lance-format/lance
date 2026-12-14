@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Int32Array, RecordBatch, UInt64Array};
+use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema as LanceSchema;
@@ -22,15 +22,19 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{DataFile, Fragment};
+use lance_table::system_index::mem_wal::{
+    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, new_mem_wal_index_meta,
+};
 use lance_table::transaction::action::{
     Action, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
     AddIndexSegmentParts, AlterField, AssertCellsUnchanged, AssertUniqueKeys, CompositeOperation,
     ConfigUpdate, FieldRef, Ref, RefreshRowVersionMetadata, RemoveFragment, RowSelection,
-    SelectedRows, SetDeletionFile, TombstoneFieldData, UserStep,
+    SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables, UserStep,
 };
 use lance_table::transaction::{UpdateMap, UpdateMapEntry};
 
 use crate::Result;
+use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::transaction::{
     DataReplacementGroup, Operation, RewriteGroup, Transaction, UpdateMode, UpdatedFragmentOffsets,
 };
@@ -110,6 +114,11 @@ pub(super) enum Scenario {
     Merge,
     /// See [`Scenario::ProjectAlterNullability`].
     MergeAlterNullability,
+    /// A cast of `c` to `Int64`, which `alter_columns` commits as a `Merge`
+    /// that retires `c`'s field id and mints a new one under the same name.
+    /// The schema change a MemWAL cannot take, since rows still in the WAL
+    /// were written against the old field.
+    Cast,
     CreateIndex,
     Rewrite,
     Overwrite,
@@ -127,6 +136,12 @@ pub(super) enum Scenario {
     /// A new nullable column `e`, backed in every committed fragment: what a
     /// legacy add-column commits as a `Merge`.
     ActionAddColumn,
+    /// Attaching a MemWAL: a `CreateIndex` of the MemWAL system index, as
+    /// `initialize_mem_wal` commits it.
+    MemWalAttach,
+    /// Recording MemWAL compaction progress as `UpdateMemWalState`. Needs a
+    /// table that already has a MemWAL; see [`Scenario::needs_mem_wal`].
+    MemWalAdvance,
     /// [`Scenario::DataReplacement`]'s file as `TombstoneFieldData` +
     /// `AddDataFile`.
     ActionReplaceColumn,
@@ -155,6 +170,10 @@ pub(super) enum Scenario {
     /// fragment and an `AddFragment` + `AddDataFile` of the new one, none of
     /// them a data change.
     ActionRewrite,
+    /// [`Scenario::MemWalAttach`]'s index entry as an `AddIndexSegment`.
+    ActionMemWalAttach,
+    /// [`Scenario::MemWalAdvance`]'s progress as an `UpdateCompactedSsTables`.
+    ActionMemWalAdvance,
 }
 
 /// What a staged `theirs` touches, relative to what every `ours` in the matrix
@@ -217,7 +236,7 @@ impl Placement {
 }
 
 impl Scenario {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 33] = [
         Self::Append,
         Self::Delete,
         Self::DeleteWholeFragment,
@@ -229,11 +248,14 @@ impl Scenario {
         Self::ProjectAlterNullability,
         Self::Merge,
         Self::MergeAlterNullability,
+        Self::Cast,
         Self::CreateIndex,
         Self::Rewrite,
         Self::Overwrite,
         Self::Restore,
         Self::UpdateConfig,
+        Self::MemWalAttach,
+        Self::MemWalAdvance,
         Self::ActionAppend,
         Self::ActionUpdateConfig,
         Self::ActionAppendAndConfig,
@@ -246,6 +268,8 @@ impl Scenario {
         Self::ActionDeleteWholeFragment,
         Self::ActionUpdate,
         Self::ActionRewrite,
+        Self::ActionMemWalAttach,
+        Self::ActionMemWalAdvance,
     ];
 
     /// Two-letter column heading for the matrix grid in `cases`.
@@ -262,11 +286,14 @@ impl Scenario {
             Self::ProjectAlterNullability => "pa",
             Self::Merge => "mg",
             Self::MergeAlterNullability => "ma",
+            Self::Cast => "ct",
             Self::CreateIndex => "ci",
             Self::Rewrite => "rw",
             Self::Overwrite => "ow",
             Self::Restore => "rs",
             Self::UpdateConfig => "cf",
+            Self::MemWalAttach => "wa",
+            Self::MemWalAdvance => "wu",
             Self::ActionAppend => "va",
             Self::ActionUpdateConfig => "vc",
             Self::ActionAppendAndConfig => "v+",
@@ -279,6 +306,8 @@ impl Scenario {
             Self::ActionDeleteWholeFragment => "vf",
             Self::ActionUpdate => "vu",
             Self::ActionRewrite => "vw",
+            Self::ActionMemWalAttach => "vl",
+            Self::ActionMemWalAdvance => "vt",
         }
     }
 
@@ -295,11 +324,14 @@ impl Scenario {
             Self::ProjectAlterNullability => "project_alter_nullability",
             Self::Merge => "merge",
             Self::MergeAlterNullability => "merge_alter_nullability",
+            Self::Cast => "cast",
             Self::CreateIndex => "create_index",
             Self::Rewrite => "rewrite",
             Self::Overwrite => "overwrite",
             Self::Restore => "restore",
             Self::UpdateConfig => "update_config",
+            Self::MemWalAttach => "mem_wal_attach",
+            Self::MemWalAdvance => "mem_wal_advance",
             Self::ActionAppend => "action_append",
             Self::ActionUpdateConfig => "action_update_config",
             Self::ActionAppendAndConfig => "action_append_and_config",
@@ -312,6 +344,8 @@ impl Scenario {
             Self::ActionDeleteWholeFragment => "action_delete_whole_fragment",
             Self::ActionUpdate => "action_update",
             Self::ActionRewrite => "action_rewrite",
+            Self::ActionMemWalAttach => "action_mem_wal_attach",
+            Self::ActionMemWalAdvance => "action_mem_wal_advance",
         }
     }
 
@@ -335,6 +369,8 @@ impl Scenario {
             Self::ActionDeleteWholeFragment => vec![Self::DeleteWholeFragment],
             Self::ActionUpdate => vec![Self::UpdateRewriteRows],
             Self::ActionRewrite => vec![Self::Rewrite],
+            Self::ActionMemWalAttach => vec![Self::MemWalAttach],
+            Self::ActionMemWalAdvance => vec![Self::MemWalAdvance],
             legacy => vec![legacy],
         }
     }
@@ -345,6 +381,44 @@ impl Scenario {
     /// an older manifest, so row counts and overlay counts legitimately drop.
     pub fn replaces_state(self) -> bool {
         matches!(self, Self::Overwrite | Self::Restore)
+    }
+
+    /// Whether this operation records progress against a MemWAL, so the table
+    /// it runs on must already have one. A pair involving it runs on
+    /// [`fixture_for`]'s MemWAL fixture.
+    pub fn needs_mem_wal(self) -> bool {
+        matches!(self, Self::MemWalAdvance | Self::ActionMemWalAdvance)
+    }
+
+    /// Whether this operation is refused outright on a table that has a
+    /// MemWAL: a second attach, a restore, which cannot roll back shard
+    /// state, and a cast, which retires the field id rows still in the WAL
+    /// were written against.
+    fn refused_on_mem_wal(self) -> bool {
+        matches!(
+            self,
+            Self::MemWalAttach | Self::ActionMemWalAttach | Self::Restore | Self::Cast
+        )
+    }
+
+    fn attaches_mem_wal(self) -> bool {
+        matches!(self, Self::MemWalAttach | Self::ActionMemWalAttach)
+    }
+
+    /// Whether `ours` over `theirs` can be run at all. A pair that needs a
+    /// MemWAL cannot include an operation a MemWAL refuses: one side or the
+    /// other fails uncontended, which says nothing about conflicts.
+    ///
+    /// A restore over a concurrent attach, and a cast over a concurrent action
+    /// attach, are also excluded: conflict resolution admits them, and building
+    /// the manifest then refuses them with a non-conflict error, so they have
+    /// no conflict outcome to record.
+    pub fn applicable(ours: Self, theirs: Self) -> bool {
+        let mem_wal = ours.needs_mem_wal() || theirs.needs_mem_wal();
+        let refused = mem_wal && (ours.refused_on_mem_wal() || theirs.refused_on_mem_wal());
+        let refused_over_attach = (ours == Self::Restore && theirs.attaches_mem_wal())
+            || (ours == Self::Cast && theirs == Self::ActionMemWalAttach);
+        !(refused || refused_over_attach)
     }
 
     /// Whether this operation's conflict behaviour can depend on *which*
@@ -420,11 +494,26 @@ impl Scenario {
             Self::ProjectAlterNullability => stage_project(dataset, false).await,
             Self::Merge => stage_merge(dataset, true).await,
             Self::MergeAlterNullability => stage_merge(dataset, false).await,
+            Self::Cast => stage_cast(dataset).await,
             Self::CreateIndex => stage_create_index(dataset, fragment).await,
             Self::Rewrite => stage_rewrite(dataset, fragment).await,
             Self::Overwrite => stage_overwrite(dataset).await,
             Self::Restore => stage_restore(dataset).await,
             Self::UpdateConfig => stage_update_config(dataset).await,
+            Self::MemWalAttach => Ok(Staged::new(Transaction::new_from_version(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![mem_wal_index(dataset)?],
+                    removed_indices: vec![],
+                },
+            ))),
+            Self::MemWalAdvance => Ok(Staged::new(Transaction::new_from_version(
+                dataset.manifest.version,
+                Operation::UpdateMemWalState {
+                    compacted_sstables: vec![compacted_sstable()],
+                    dir_id: mem_wal_dir_id(dataset).await?,
+                },
+            ))),
             Self::ActionAppend => stage_action_append(dataset, false).await,
             Self::ActionUpdateConfig => stage_action_update_config(dataset).await,
             Self::ActionAppendAndConfig => stage_action_append(dataset, true).await,
@@ -442,6 +531,13 @@ impl Scenario {
                 as_action_set(dataset, stage_update_rewrite_rows(dataset, fragment).await?)
             }
             Self::ActionRewrite => as_action_set(dataset, stage_rewrite(dataset, fragment).await?),
+            Self::ActionMemWalAttach => stage_action_mem_wal_attach(dataset),
+            Self::ActionMemWalAdvance => Ok(stage_action_set(
+                dataset,
+                vec![Action::UpdateCompactedSsTables(
+                    UpdateCompactedSsTables::try_new_unchecked(vec![compacted_sstable()])?,
+                )],
+            )),
         }
     }
 }
@@ -662,8 +758,8 @@ async fn stage_action_add_column(dataset: &Arc<Dataset>) -> Result<Staged> {
         let rows = fragment
             .physical_rows
             .expect("the fixture's fragments know their row counts");
-        let values = (0..rows as i32).collect::<Vec<_>>();
-        let mut file = write_file(dataset, "add_column", schema.clone(), &values).await?;
+        let values = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+        let mut file = write_file(dataset, "add_column", schema.clone(), values).await?;
         file.fields = Default::default();
         actions.push(Action::AddDataFile(
             AddDataFile::try_new_unchecked(
@@ -1169,6 +1265,110 @@ async fn stage_create_index(dataset: &Arc<Dataset>, fragment: usize) -> Result<S
     )))
 }
 
+/// The MemWAL system index entry an attach commits, built the way
+/// `initialize_mem_wal` builds it. Its `dir_id` is fresh per call, as a real
+/// attach mints one.
+fn mem_wal_index(dataset: &Dataset) -> Result<lance_table::format::IndexMetadata> {
+    new_mem_wal_index_meta(
+        dataset.manifest.version,
+        MemWalIndexDetails {
+            dir_id: format!("{:08x}", rand::random::<u32>()),
+            ..Default::default()
+        },
+    )
+}
+
+fn stage_action_mem_wal_attach(dataset: &Dataset) -> Result<Staged> {
+    let index = mem_wal_index(dataset)?;
+    Ok(stage_action_set(
+        dataset,
+        vec![Action::AddIndexSegment(AddIndexSegment::try_new_unchecked(
+            AddIndexSegmentParts {
+                uuid: index.uuid,
+                name: MEM_WAL_INDEX_NAME.to_string(),
+                fields: Vec::new(),
+                covering_fields: Vec::new(),
+                index_details: index.index_details,
+                index_version: index.index_version,
+                minor_version: index.minor_version,
+                covered_fragments: None,
+                files: Vec::new(),
+                base: None,
+                created_at: index.created_at,
+                dataset_version: Some(index.dataset_version),
+                clustering_id: None,
+                metadata: Arc::new(index.metadata),
+                data_change: false,
+            },
+        )?)],
+    ))
+}
+
+/// The `dir_id` of the MemWAL the table carries, which an advance names.
+async fn mem_wal_dir_id(dataset: &Dataset) -> Result<String> {
+    Ok(dataset
+        .mem_wal_index_details()
+        .await?
+        .ok_or_else(|| crate::Error::invalid_input("the table has no MemWAL to advance"))?
+        .dir_id)
+}
+
+/// Compaction progress for a shard of its own. Each advance names a fresh
+/// shard, so two advances are two compactors on different shards rather than
+/// one generation published twice, which apply refuses outright.
+fn compacted_sstable() -> CompactedSsTable {
+    CompactedSsTable::new(uuid::Uuid::new_v4(), 1)
+}
+
+/// `c` retyped to `Int64` in every fragment, as `alter_columns` commits a cast:
+/// a `Merge` whose schema has a new field under the old name, backed by a new
+/// data file, with the old field's file dropped.
+async fn stage_cast(dataset: &Arc<Dataset>) -> Result<Staged> {
+    let old_id = field_id(dataset, "c")?;
+    let mut cast = LanceSchema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+        "c",
+        DataType::Int64,
+        true,
+    )]))?;
+    // The Arrow conversion numbers fields from 0; a cast mints a fresh id.
+    cast.fields[0].id = -1;
+    cast.set_field_id(Some(dataset.manifest.max_field_id()));
+    let mut schema = dataset.schema().clone();
+    let position = schema
+        .fields
+        .iter()
+        .position(|field| field.id == old_id)
+        .expect("c is a top-level field");
+    schema.fields[position] = cast.fields[0].clone();
+
+    let mut fragments = Vec::new();
+    for fragment in dataset.fragments().iter() {
+        let rows = fragment
+            .physical_rows
+            .expect("the fixture's fragments know their row counts") as i64;
+        let values: Vec<i64> = (0..rows).map(|row| row + 100).collect();
+        let file = write_file(
+            dataset,
+            "cast",
+            cast.clone(),
+            Arc::new(Int64Array::from(values)),
+        )
+        .await?;
+        let mut fragment = fragment.clone();
+        fragment.files.retain(|file| !file.fields.contains(&old_id));
+        fragment.files.push(file);
+        fragments.push(fragment);
+    }
+    Ok(Staged::new(Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::Merge {
+            fragments,
+            schema,
+            preserves_nullability: true,
+        },
+    )))
+}
+
 /// Compaction of fragment 0 into a freshly written fragment holding the same
 /// rows. Written through `InsertBuilder` so the new fragment has real files.
 async fn stage_rewrite(dataset: &Arc<Dataset>, fragment: usize) -> Result<Staged> {
@@ -1229,6 +1429,7 @@ async fn write_value_file(
     fields: &[&str],
     values: &[i32],
 ) -> Result<DataFile> {
+    let values = Arc::new(Int32Array::from(values.to_vec()));
     write_file(dataset, name, dataset.schema().project(fields)?, values).await
 }
 
@@ -1237,7 +1438,7 @@ async fn write_file(
     dataset: &Arc<Dataset>,
     name: &str,
     schema: LanceSchema,
-    values: &[i32],
+    values: ArrayRef,
 ) -> Result<DataFile> {
     let columns = schema.fields.len();
     // A fresh uuid per call, the way real writers name data files. `name` is
@@ -1259,9 +1460,7 @@ async fn write_file(
         lance_file::writer::FileWriterOptions::default(),
     )?;
     for column in 0..columns {
-        writer
-            .write_column(column, Arc::new(Int32Array::from(values.to_vec())))
-            .await?;
+        writer.write_column(column, values.clone()).await?;
     }
     let summary = writer.finish().await?;
 
@@ -1337,6 +1536,23 @@ pub(super) async fn fixture() -> Arc<Dataset> {
             .await
             .unwrap();
     }
+    Arc::new(dataset)
+}
+
+/// The dataset a pair runs on: [`fixture`], with a MemWAL attached through
+/// `initialize_mem_wal` when either side needs one to advance.
+pub(super) async fn fixture_for(scenarios: [Scenario; 2]) -> Arc<Dataset> {
+    let base = fixture().await;
+    if !scenarios.iter().any(|scenario| scenario.needs_mem_wal()) {
+        return base;
+    }
+    let mut dataset = Arc::unwrap_or_clone(base);
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .execute()
+        .await
+        .unwrap();
     Arc::new(dataset)
 }
 
