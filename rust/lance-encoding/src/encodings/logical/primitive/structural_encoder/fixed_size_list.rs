@@ -97,7 +97,7 @@ pub(in crate::encodings::logical::primitive) enum FixedSizeListFallback {
     Sparse {
         flat_is_chunked: bool,
         arrays: Vec<ArrayRef>,
-        positions: crate::encodings::logical::primitive::sparse::SparsePositionPlan,
+        positions: crate::encodings::logical::primitive::sparse::planar::LeafPositions,
     },
 }
 

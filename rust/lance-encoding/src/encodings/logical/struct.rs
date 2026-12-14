@@ -3025,6 +3025,41 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn sparse_null_fsl_with_valid_struct_children() {
+        let child = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Int32, false)),
+            Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef,
+        )]);
+        let vectors = FixedSizeListArray::new(
+            Arc::new(Field::new("item", child.data_type().clone(), false)),
+            2,
+            Arc::new(child),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let lists = ListArray::new(
+            Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 1, 3].into()),
+            Arc::new(vectors),
+            None,
+        );
+        let field =
+            Field::new("lists", lists.data_type().clone(), false).with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            )]));
+        check_nested_estimates(
+            field,
+            Arc::new(lists),
+            TestEncoding::StructuralSparse,
+            &[0..1],
+            NestedEstimateCase::StructuralFixedSizeList {
+                has_continuations: false,
+            },
+        )
+        .await;
+    }
+
     #[rstest::rstest]
     #[case::null_items(&[0..1])]
     #[case::empty_and_null_lists(&[1..3])]
