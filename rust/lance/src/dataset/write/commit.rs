@@ -8,7 +8,7 @@ use std::time::Duration;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::ClusteringDefinition;
+use lance_table::format::{ClusteringDefinition, IndexMetadata};
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
@@ -27,9 +27,12 @@ pub struct CommitBuilder<'a> {
     inner: RuntimeCommitBuilder<'a>,
     dataset: Option<Arc<Dataset>>,
     session: Option<Arc<Session>>,
+    local_built_indices: Vec<IndexMetadata>,
 }
 
-pub use lance_table_runtime::commit::DEFAULT_COMMIT_TIMEOUT;
+pub use lance_table_runtime::commit::{
+    CommitArtifacts, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+};
 
 impl<'a> CommitBuilder<'a> {
     pub fn new(dest: impl Into<WriteDestination<'a>>) -> Self {
@@ -38,11 +41,13 @@ impl<'a> CommitBuilder<'a> {
                 inner: RuntimeCommitBuilder::new(Arc::new(dataset.table_view().to_table())),
                 dataset: Some(dataset),
                 session: None,
+                local_built_indices: Vec::new(),
             },
             WriteDestination::Uri(uri) => Self {
                 inner: RuntimeCommitBuilder::new(uri),
                 dataset: None,
                 session: None,
+                local_built_indices: Vec::new(),
             },
         }
     }
@@ -454,6 +459,77 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Attach uncommitted storage artifacts to reclaim best-effort if the commit
+    /// is confirmed not to have published.
+    ///
+    /// Artifacts are not reclaimed when [`Self::with_append_idempotency_property`]
+    /// is set, because a replay may reference files already published by an
+    /// earlier attempt.
+    #[doc(hidden)]
+    pub fn with_artifacts(mut self, artifacts: CommitArtifacts) -> Self {
+        self.inner = self.inner.with_artifacts(artifacts);
+        self
+    }
+
+    pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
+        self.local_built_indices = indices;
+        self
+    }
+
+    /// Publish a transaction decided against the current table, re-running the
+    /// callback on the advanced version when a pinned decision hits a
+    /// concurrent commit within the attempt budget.
+    #[doc(hidden)]
+    pub async fn execute_with_decision<F, Fut>(self, decide: F) -> Result<Dataset>
+    where
+        F: FnMut(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<CommitDecision>>,
+    {
+        let Some(dataset) = self.dataset.as_ref() else {
+            return Err(crate::Error::invalid_input(
+                "execute_with_decision requires a Dataset destination",
+            ));
+        };
+        dataset.ensure_published()?;
+        let budget = self.inner.attempt_budget();
+        let template = self.clone();
+        let current = dataset.as_ref().clone();
+        lance_table_runtime::commit::run_decision_loop(
+            budget,
+            current,
+            |table| table.manifest.version,
+            decide,
+            move |table, prepared, max_retries, expected_latest_version| {
+                let mut builder = template.for_dataset(Arc::new(table));
+                if let Some(max_retries) = max_retries {
+                    builder = builder.with_max_retries(max_retries);
+                }
+                if !prepared.artifacts.is_empty() {
+                    builder = builder.with_artifacts(prepared.artifacts);
+                }
+                if let Some(expected) = expected_latest_version {
+                    builder = builder.with_expected_latest_version(expected);
+                }
+                builder.execute(prepared.transaction)
+            },
+            |table, tx| async move {
+                crate::io::commit::check_versions_since_read(&table, &tx, &Default::default()).await
+            },
+        )
+        .await
+    }
+
+    fn for_dataset(&self, dataset: Arc<Dataset>) -> Self {
+        Self {
+            inner: self
+                .inner
+                .for_table(Arc::new(dataset.table_view().to_table())),
+            dataset: Some(dataset),
+            session: self.session.clone(),
+            local_built_indices: self.local_built_indices.clone(),
+        }
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
         self.execute_with_initial_history_lock(transaction, None, None)
             .await
@@ -490,7 +566,8 @@ impl<'a> CommitBuilder<'a> {
         let hook = Arc::new(
             LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
                 .with_read_dataset(self.dataset, read_version)
-                .with_initial_history_lock(lock),
+                .with_initial_history_lock(lock)
+                .with_local_built_indices(self.local_built_indices),
         );
         let inner = self
             .inner
