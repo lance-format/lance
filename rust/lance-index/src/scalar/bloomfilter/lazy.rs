@@ -452,9 +452,47 @@ impl LazyBloomFilterData {
         self.num_zones
     }
 
+    pub(super) fn rebind(&self, store: Arc<dyn IndexStore>, cache: Option<&LanceCache>) -> Self {
+        let (scope, store_guard) = BloomCacheScope::from_store(store.as_ref());
+        let (weak_cache, admission) = match cache {
+            Some(c) if self.weak_cache.shares_backend_with(c) && scope == self.scope => {
+                (WeakLanceCache::from(c), self.admission.clone())
+            }
+            Some(c) => (WeakLanceCache::from(c), Arc::new(AdmissionState::new(c))),
+            None => (self.weak_cache.clone(), self.admission.clone()),
+        };
+        Self {
+            store,
+            weak_cache,
+            scope,
+            store_guard,
+            admission,
+            null_bitmap_buf_idx: self.null_bitmap_buf_idx,
+            num_zones: self.num_zones,
+            expected_filter_bytes: self.expected_filter_bytes,
+            read_batch_size: self.read_batch_size,
+            max_array_length: self.max_array_length,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn has_null_bitmap(&self) -> bool {
         self.null_bitmap_buf_idx.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_breaker_tripped(&self) -> bool {
+        self.admission.breaker_tripped()
+    }
+
+    #[cfg(test)]
+    pub(super) fn store_for_test(&self) -> Arc<dyn IndexStore> {
+        self.store.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn is_slab_resident_for_test(&self) -> bool {
+        self.get_cached_slab_if_resident().await.is_some()
     }
 
     /// Bounded streaming chunk size (`<= 8 MiB`, `<= 256` rows, `<= read_batch_size`).
@@ -1090,6 +1128,42 @@ fn compute_slab_entry_weight(
         .checked_add(key_bytes)
 }
 
+fn compute_row_major_entry_weight(
+    cumulative_payload_bytes: usize,
+    num_zones: usize,
+    key_bytes: usize,
+) -> Option<usize> {
+    let vec_bytes = num_zones.checked_mul(std::mem::size_of::<BloomFilterStatistics>())?;
+    cumulative_payload_bytes
+        .checked_add(vec_bytes)?
+        .checked_add(std::mem::size_of::<CachedBloomSlab>())?
+        .checked_add(key_bytes)
+}
+
+fn check_entry_weight_admissible(
+    actual_weight: usize,
+    admission: &AdmissionState,
+    weak_cache: &WeakLanceCache,
+) -> Result<()> {
+    let Some((live_cap, effective_max)) = admission.live_limits(weak_cache) else {
+        return Err(Error::invalid_input(format!(
+            "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} cache disabled"
+        )));
+    };
+    let fits_max = effective_max.is_none_or(|m| (actual_weight as u64) <= m);
+    let fits_cap = live_cap.is_none_or(|c| {
+        actual_weight
+            .checked_add(HANDLE_COEXISTENCE_RESERVE_BYTES)
+            .is_some_and(|t| t <= c)
+    });
+    if !fits_max || !fits_cap {
+        return Err(Error::invalid_input(format!(
+            "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} actual weight {actual_weight} exceeds live cache limits"
+        )));
+    }
+    Ok(())
+}
+
 fn is_slab_not_admissible_err(err: &Error) -> bool {
     err.to_string().contains(SLAB_NOT_ADMISSIBLE_ERR_PREFIX)
 }
@@ -1135,6 +1209,7 @@ async fn stream_and_transpose_slab(
     let mut has_null_bits = vec![0_u8; capacity_zones.div_ceil(8)];
     let mut slab: Option<(usize, usize, Vec<u8>)> = None; // (filter_bytes, num_blocks, data)
     let mut row_major: Option<Vec<BloomFilterStatistics>> = None;
+    let mut cumulative_row_major_bytes = 0usize;
     let mut global_z = 0usize;
 
     for start in (0..total_rows).step_by(read_batch_size) {
@@ -1149,12 +1224,19 @@ async fn stream_and_transpose_slab(
             }
             let cols = extract_validated_batch_columns(&batch, max_array_length)?;
 
-            // Validate every row in this batch first (and detect first-row actual filter length
-            // or any heterogeneous length mismatch).
+            // Validate every row in this batch first (and detect first-row actual filter length,
+            // exact batch payload bytes, and any heterogeneous length mismatch).
             let mut batch_homogeneous_len: Option<usize> = None;
             let mut heterogeneous_in_batch = false;
+            let mut batch_payload_bytes = 0usize;
             for row in 0..batch_rows {
                 let raw = validate_raw_filter_row(cols.data, row)?;
+                batch_payload_bytes =
+                    batch_payload_bytes.checked_add(raw.len()).ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} payload size overflow"
+                        ))
+                    })?;
                 match batch_homogeneous_len {
                     None => batch_homogeneous_len = Some(raw.len()),
                     Some(prev) if prev != raw.len() => heterogeneous_in_batch = true,
@@ -1167,49 +1249,63 @@ async fn stream_and_transpose_slab(
             // (never assuming metadata params match payload!), rechecking live cache admission
             // with checked arithmetic BEFORE allocating!
             if slab.is_none() && row_major.is_none() {
-                let Some(actual_payload_bytes) = total_rows.checked_mul(first_len) else {
-                    return Err(Error::invalid_input(format!(
-                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} payload size overflow"
-                    )));
-                };
-                let Some((live_cap, effective_max)) = admission.live_limits(weak_cache) else {
-                    return Err(Error::invalid_input(format!(
-                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} cache disabled"
-                    )));
-                };
-                let Some(actual_weight) =
-                    compute_slab_entry_weight(actual_payload_bytes, total_rows, key_bytes)
-                else {
-                    return Err(Error::invalid_input(format!(
-                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} weight overflow"
-                    )));
-                };
-                let fits_max = effective_max.is_none_or(|m| (actual_weight as u64) <= m);
-                let fits_cap = live_cap.is_none_or(|c| {
-                    actual_weight
-                        .checked_add(HANDLE_COEXISTENCE_RESERVE_BYTES)
-                        .is_some_and(|t| t <= c)
-                });
-                if !fits_max || !fits_cap {
-                    return Err(Error::invalid_input(format!(
-                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} actual weight {actual_weight} exceeds live cache limits"
-                    )));
-                }
                 if heterogeneous_in_batch {
+                    let actual_weight =
+                        compute_row_major_entry_weight(batch_payload_bytes, total_rows, key_bytes)
+                            .ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} weight overflow"
+                                ))
+                            })?;
+                    check_entry_weight_admissible(actual_weight, admission, weak_cache)?;
                     row_major = Some(Vec::with_capacity(total_rows));
                 } else {
+                    let Some(actual_payload_bytes) = total_rows.checked_mul(first_len) else {
+                        return Err(Error::invalid_input(format!(
+                            "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} payload size overflow"
+                        )));
+                    };
+                    let Some(actual_weight) =
+                        compute_slab_entry_weight(actual_payload_bytes, total_rows, key_bytes)
+                    else {
+                        return Err(Error::invalid_input(format!(
+                            "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} weight overflow"
+                        )));
+                    };
+                    check_entry_weight_admissible(actual_weight, admission, weak_cache)?;
                     let num_blocks = first_len / 32;
                     slab = Some((first_len, num_blocks, vec![0_u8; actual_payload_bytes]));
                 }
             }
 
             // If we already have a transposed slab, check if this batch introduces a different
-            // valid filter length; if so, reconstruct ALL 0..global_z previously transposed rows
-            // into `row_major` so zero rows are lost!
+            // valid filter length; if so, check cumulative actual weight BEFORE reconstructing
+            // ALL 0..global_z previously transposed rows into `row_major` so oversized legacy
+            // files fall back to streaming instead of bypassing cache admission!
             if let Some((expected_len, _, _)) = &slab
                 && (heterogeneous_in_batch || first_len != *expected_len)
             {
-                let (_, prev_blocks, prev_slab) = slab.take().unwrap();
+                let (prev_len, prev_blocks, prev_slab) = slab.take().unwrap();
+                let prev_payload_bytes = global_z.checked_mul(prev_len).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} payload size overflow"
+                    ))
+                })?;
+                let next_payload_bytes = prev_payload_bytes
+                    .checked_add(batch_payload_bytes)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} payload size overflow"
+                        ))
+                    })?;
+                let actual_weight =
+                    compute_row_major_entry_weight(next_payload_bytes, total_rows, key_bytes)
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} weight overflow"
+                            ))
+                        })?;
+                check_entry_weight_admissible(actual_weight, admission, weak_cache)?;
                 let mut reconstructed = reconstruct_zones_from_transposed(
                     &bounds,
                     &has_null_bits,
@@ -1219,10 +1315,27 @@ async fn stream_and_transpose_slab(
                     prev_blocks,
                 )?;
                 reconstructed.reserve(total_rows.saturating_sub(global_z));
+                cumulative_row_major_bytes = prev_payload_bytes;
                 row_major = Some(reconstructed);
             }
 
             if let Some(zones) = row_major.as_mut() {
+                let next_payload_bytes = cumulative_row_major_bytes
+                    .checked_add(batch_payload_bytes)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} payload size overflow"
+                        ))
+                    })?;
+                let actual_weight =
+                    compute_row_major_entry_weight(next_payload_bytes, total_rows, key_bytes)
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} weight overflow"
+                            ))
+                        })?;
+                check_entry_weight_admissible(actual_weight, admission, weak_cache)?;
+
                 for row in 0..batch_rows {
                     let raw = cols.data.value(row);
                     let bloom_filter = Sbbf::new(raw).map_err(|e| {
@@ -1237,6 +1350,7 @@ async fn stream_and_transpose_slab(
                         has_null: cols.has_null.value(row),
                         bloom_filter,
                     });
+                    cumulative_row_major_bytes += raw.len();
                     global_z += 1;
                 }
             } else if let Some((_, num_blocks, slab_buf)) = slab.as_mut() {

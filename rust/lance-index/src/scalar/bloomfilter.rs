@@ -10,7 +10,8 @@
 use crate::pb;
 use crate::scalar::expression::{BloomFilterQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
-    BasicTrainer, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering, TrainingRequest,
+    BasicTrainer, ScalarIndexCacheKey, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
+    TrainingRequest,
 };
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
@@ -249,6 +250,44 @@ impl BloomFilterIndex {
         self.lazy
             .as_ref()
             .map_or(self.zones.len(), |lazy| lazy.num_zones())
+    }
+
+    fn rebind_for_request(
+        &self,
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: Option<&LanceCache>,
+    ) -> Self {
+        debug_assert!(frag_reuse_index.is_none() || batch_remapper.is_none());
+        Self {
+            zones: self.zones.clone(),
+            number_of_items: self.number_of_items,
+            probability: self.probability,
+            null_rows: self.null_rows.clone(),
+            frag_reuse_index,
+            batch_remapper,
+            lazy: self
+                .lazy
+                .as_ref()
+                .map(|lazy| Box::new(lazy.rebind(store, cache))),
+        }
+    }
+
+    fn cache_snapshot_state(&self) -> Option<Self> {
+        // Lazy handles own no open IndexReaders; snapping off request-bound
+        // remappers lets the cache keep only a weak live handle so each
+        // subsequent request rebinds deferred I/O to its own scheduler/store.
+        self.lazy.as_ref()?;
+        Some(Self {
+            zones: Vec::new(),
+            number_of_items: self.number_of_items,
+            probability: self.probability,
+            null_rows: None,
+            frag_reuse_index: None,
+            batch_remapper: None,
+            lazy: self.lazy.clone(),
+        })
     }
 
     async fn materialize_for_maintenance(&self) -> Result<MaintenanceData<'_>> {
@@ -1944,6 +1983,73 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
             BloomFilterIndex::load_with_remapping(index_store, frag_reuse_index, cache).await?
                 as Arc<dyn ScalarIndex>,
         )
+    }
+
+    async fn get_from_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
+            return Ok(None);
+        };
+        let Some(cached) = entry.index_for_store(&index_store) else {
+            return Ok(None);
+        };
+        let bf = cached
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(Some(
+            Arc::new(bf.rebind_for_request(index_store, frag_reuse_index, None, Some(cache)))
+                as Arc<dyn ScalarIndex>,
+        ))
+    }
+
+    fn cache_snapshot(&self, index: &dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let bf = index
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(bf
+            .cache_snapshot_state()
+            .map(|snap| Arc::new(snap) as Arc<dyn ScalarIndex>))
+    }
+
+    fn rebind_with_remapping(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        let bf = index
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(Some(
+            Arc::new(bf.rebind_for_request(index_store, None, remapping, None))
+                as Arc<dyn ScalarIndex>,
+        ))
+    }
+
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        let bf = index
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(Some(
+            Arc::new(bf.rebind_for_request(index_store, None, remapping, Some(cache)))
+                as Arc<dyn ScalarIndex>,
+        ))
     }
 
     async fn load_statistics(

@@ -1684,3 +1684,197 @@ async fn test_corrupt_payload_fails_closed_across_search_prewarm_and_maintenance
         SearchResult::exact(RowAddrTreeMap::new())
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7. Deterministic nonresident-backend breaker activation, oversized
+//    heterogeneous cumulative-payload fallback, and plugin cache store rebind
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct NonRetainingCacheBackend {
+    capacity: usize,
+    get_or_insert_calls: Arc<AtomicUsize>,
+}
+
+#[lance_derive::async_trait]
+impl lance_core::cache::CacheBackend for NonRetainingCacheBackend {
+    async fn get(
+        &self,
+        _key: &lance_core::cache::InternalCacheKey,
+        _codec: Option<lance_core::cache::CacheCodec>,
+    ) -> Option<lance_core::cache::CacheEntry> {
+        None
+    }
+
+    async fn insert(
+        &self,
+        _key: &lance_core::cache::InternalCacheKey,
+        _entry: lance_core::cache::CacheEntry,
+        _size_bytes: usize,
+        _codec: Option<lance_core::cache::CacheCodec>,
+    ) {
+        // Deliberately drop every inserted entry to simulate non-retaining admission.
+    }
+
+    async fn get_or_insert<'a>(
+        &self,
+        _key: &lance_core::cache::InternalCacheKey,
+        loader: lance_core::cache::CacheLoader<'a>,
+        _codec: Option<lance_core::cache::CacheCodec>,
+    ) -> lance_core::Result<(lance_core::cache::CacheEntry, bool)> {
+        self.get_or_insert_calls.fetch_add(1, Ordering::Relaxed);
+        let (entry, _size) = loader.await?;
+        Ok((entry, false))
+    }
+
+    async fn clear(&self) {}
+
+    async fn num_entries(&self) -> usize {
+        0
+    }
+
+    async fn size_bytes(&self) -> usize {
+        0
+    }
+
+    fn capacity_bytes(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+}
+
+#[tokio::test]
+async fn test_deterministic_nonresident_backend_trips_circuit_breaker() {
+    let dir = TempObjDir::default();
+    let os = Arc::new(ObjectStore::local());
+    let store = build_sized_fixture(os, &dir, 16, 1000, 0.01).await;
+    let eager = load_eager_reference(store.clone()).await;
+
+    let loader_calls = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(NonRetainingCacheBackend {
+        capacity: 64 * 1024 * 1024,
+        get_or_insert_calls: loader_calls.clone(),
+    });
+    let cache = LanceCache::with_backend(backend);
+
+    let idx = BloomFilterIndex::load(store, None, &cache).await.unwrap();
+    let metrics = &NoOpMetricsCollector;
+    let q = BloomFilterQuery::Equals(ScalarValue::Int64(Some(500)));
+    let expected = eager.search(&q, metrics).await.unwrap();
+
+    assert!(
+        !idx.lazy.as_ref().unwrap().is_breaker_tripped(),
+        "breaker must start closed"
+    );
+
+    // Miss 1 -> slab inserted, post-insert residency check sees None (count = 1).
+    assert_eq!(idx.search(&q, metrics).await.unwrap(), expected);
+    assert_eq!(loader_calls.load(Ordering::Relaxed), 1);
+    assert!(!idx.lazy.as_ref().unwrap().is_breaker_tripped());
+
+    // Miss 2 -> post-insert residency check sees None again (count = 2 >= threshold) -> trips!
+    assert_eq!(idx.search(&q, metrics).await.unwrap(), expected);
+    assert_eq!(loader_calls.load(Ordering::Relaxed), 2);
+    assert!(
+        idx.lazy.as_ref().unwrap().is_breaker_tripped(),
+        "breaker must trip after 2 consecutive nonresident misses"
+    );
+
+    // Search 3 must bypass cache slab loader completely and stream via Path 1.
+    assert_eq!(idx.search(&q, metrics).await.unwrap(), expected);
+    assert_eq!(
+        loader_calls.load(Ordering::Relaxed),
+        2,
+        "after breaker trips, search must stream via Path 1 without invoking cache loader"
+    );
+}
+
+#[tokio::test]
+async fn test_heterogeneous_cross_batch_cumulative_payload_exceeding_cache_falls_back_to_streaming()
+{
+    let dir = TempObjDir::default();
+    let os = Arc::new(ObjectStore::local());
+    let store = make_local_store(os, &dir, Arc::new(LanceCache::no_cache()));
+
+    // Batch 0 (rows 0..256): tiny 32 B SBBFs -> first-row estimate = 320 * 32 B = 10 KiB
+    // (easily fits in a 512 KiB cache!).
+    // Batch 1 (rows 256..320): 64 rows of 16 KiB SBBFs = 1 MiB cumulative actual payload
+    // (> 512 KiB cache!). Must abort heterogeneous cache materialization and stream via Path 1!
+    let mut rows: Vec<RawBloomFilterRow> = Vec::with_capacity(320);
+    for i in 0..320_u64 {
+        let mut sbbf = if i < 256 {
+            Sbbf::with_ndv_fpp(1, 0.25).unwrap() // 32 B
+        } else {
+            Sbbf::with_ndv_fpp(8192, 0.00057).unwrap() // 32 KiB
+        };
+        sbbf.insert(&(i as i64 * 100));
+        rows.push((0, i * 2, 2, i == 270, Some(sbbf.to_bytes())));
+    }
+    assert_eq!(rows[0].4.as_ref().unwrap().len(), 32);
+    assert_eq!(rows[260].4.as_ref().unwrap().len(), 32 * 1024);
+
+    let params = BloomFilterIndexBuilderParams::new(1, 0.25);
+    write_raw_bloomfilter_file(store.as_ref(), &params, rows, None).await;
+
+    let eager = load_eager_reference(store.clone()).await;
+    // 512 KiB cache: easily admits `320 * 32 B = 10 KiB`, CANNOT admit `64 * 32 KiB = 2 MiB`!
+    let cache = shared_quick_cache(512 * 1024);
+    let idx = BloomFilterIndex::load(store, None, &cache).await.unwrap();
+    let metrics = &NoOpMetricsCollector;
+
+    for key in [0_i64, 100 * 100, 260 * 100, 319 * 100, 999_999] {
+        let q = BloomFilterQuery::Equals(ScalarValue::Int64(Some(key)));
+        let got = idx.search(&q, metrics).await.unwrap();
+        let exp = eager.search(&q, metrics).await.unwrap();
+        assert_eq!(got, exp, "streaming fallback parity mismatch for key={key}");
+    }
+    // prewarm() must also succeed gracefully without admitting an oversized heterogeneous entry
+    // (only tiny zone metadata for legacy IS NULL may be cached, never the 2 MiB payload slab).
+    idx.prewarm().await.unwrap();
+    assert!(
+        !idx.lazy.as_ref().unwrap().is_slab_resident_for_test().await,
+        "oversized heterogeneous file must not retain a slab in the 512 KiB cache"
+    );
+    assert!(
+        cache.size_bytes().await < 32 * 1024,
+        "cache must hold at most lightweight zone metadata, got {} bytes",
+        cache.size_bytes().await
+    );
+}
+
+#[tokio::test]
+async fn test_plugin_get_from_cache_rebinds_deferred_reads_to_current_request_store() {
+    use crate::scalar::registry::ScalarIndexPlugin;
+
+    let dir = TempObjDir::default();
+    let shared_os = Arc::new(ObjectStore::local());
+    let _ = build_sized_fixture(shared_os.clone(), &dir, 16, 1000, 0.01).await;
+
+    // Share the SAME ObjectStore across s1 and s2 so `is_same_storage_binding` is true
+    // while each store carries its own scheduler (matching statistics -> pruning sequence).
+    let cache = shared_quick_cache(16 * 1024 * 1024);
+    let plugin = BloomFilterIndexPlugin;
+    let details =
+        prost_types::Any::from_msg(&crate::pb::BloomFilterIndexDetails::default()).unwrap();
+
+    let s1 = make_local_store(shared_os.clone(), &dir, Arc::new(LanceCache::no_cache()));
+    let s2 = make_local_store(shared_os, &dir, Arc::new(LanceCache::no_cache()));
+
+    let idx1 = plugin
+        .load_index(s1.clone(), &details, 0, None, &cache)
+        .await
+        .unwrap();
+    plugin.put_in_cache(s1.clone(), &cache, idx1).await.unwrap();
+
+    // Subsequent request opens from cache with `s2` -> must hit cache AND rebind lazy store to `s2`.
+    let idx2 = plugin
+        .get_from_cache(s2.clone(), None, &cache)
+        .await
+        .unwrap()
+        .expect("must hit ScalarIndexCacheKey for same storage binding");
+    let bf2 = idx2.as_any().downcast_ref::<BloomFilterIndex>().unwrap();
+    let s2_dyn: Arc<dyn IndexStore> = s2;
+    assert!(
+        Arc::ptr_eq(&bf2.lazy.as_ref().unwrap().store_for_test(), &s2_dyn),
+        "get_from_cache must rebind lazy deferred I/O to the current request's IndexStore"
+    );
+}
