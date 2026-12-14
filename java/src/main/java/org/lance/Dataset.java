@@ -60,6 +60,7 @@ import org.lance.util.JsonUtils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -69,6 +70,7 @@ import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.DictionaryUtility;
 
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
@@ -78,6 +80,7 @@ import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -2084,14 +2087,29 @@ public class Dataset implements Closeable {
    * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
    * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
+   * <p>Dictionary fields use Arrow's message format. For example, a string dictionary with 16-bit
+   * indices has {@code field.getType()} equal to {@code Utf8} and {@code
+   * field.getDictionary().getIndexType()} equal to {@code Int16}.
+   *
    * @return the arrow schema
    */
   public Schema getSchema() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
+      try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator);
+          CDataDictionaryProvider dictionaries = new CDataDictionaryProvider()) {
         importFfiSchema(ffiArrowSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiArrowSchema, null);
+        Schema schema = Data.importSchema(allocator, ffiArrowSchema, dictionaries);
+        if (dictionaries.getDictionaryIds().isEmpty()) {
+          return schema;
+        }
+        // Keep the value types in the schema before closing the temporary dictionary vectors.
+        Set<Long> dictionaryIds = new HashSet<>();
+        List<Field> fields = new ArrayList<>(schema.getFields().size());
+        for (Field field : schema.getFields()) {
+          fields.add(DictionaryUtility.toMessageFormat(field, dictionaries, dictionaryIds));
+        }
+        return new Schema(fields, schema.getCustomMetadata());
       }
     }
   }
@@ -2099,7 +2117,8 @@ public class Dataset implements Closeable {
   private native void importFfiSchema(long arrowSchemaMemoryAddress);
 
   /**
-   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids.
+   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids. Dictionary fields
+   * expose the same value and index types as {@link #getSchema()}.
    *
    * @return the LanceSchema
    */

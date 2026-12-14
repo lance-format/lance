@@ -13,16 +13,9 @@ use lance_core::datatypes::{Field, Schema};
 
 impl IntoJava for Schema {
     fn into_java<'local>(self, env: &mut JNIEnv<'local>) -> Result<JObject<'local>> {
-        let jfield_list = env.new_object("java/util/ArrayList", "()V", &[])?;
-        for lance_field in self.fields.iter() {
-            let java_field = convert_to_java_field(env, lance_field)?;
-            env.call_method(
-                &jfield_list,
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[JValue::Object(&java_field)],
-            )?;
-        }
+        // Match Arrow Java's C Data importer: number dictionaries in schema traversal order.
+        let mut next_dictionary_id = 0;
+        let jfield_list = convert_fields(env, &self.fields, &mut next_dictionary_id)?;
         let metadata = to_java_map(env, &self.metadata)?;
         Ok(env.new_object(
             "org/lance/schema/LanceSchema",
@@ -32,15 +25,39 @@ impl IntoJava for Schema {
     }
 }
 
-pub fn convert_to_java_field<'local>(
+fn convert_to_java_field<'local>(
     env: &mut JNIEnv<'local>,
     lance_field: &Field,
+    next_dictionary_id: &mut i64,
 ) -> Result<JObject<'local>> {
     let name = env.new_string(&lance_field.name)?;
-    let children = convert_children_fields(env, lance_field)?;
     let metadata = to_java_map(env, &lance_field.metadata)?;
     let logical_type = env.new_string(lance_field.logical_type.to_string())?;
-    let arrow_type = convert_arrow_type(env, &lance_field.data_type())?;
+    let (arrow_type, dictionary) = match lance_field.data_type() {
+        DataType::Dictionary(index, value) => {
+            if !index.is_integer() {
+                return Err(Error::input_error(format!(
+                    "Invalid dictionary index type {index} for field '{}'",
+                    lance_field.name
+                )));
+            }
+            let index_type = convert_arrow_type(env, &index)?;
+            let encoding = env.new_object(
+                "org/apache/arrow/vector/types/pojo/DictionaryEncoding",
+                "(JZLorg/apache/arrow/vector/types/pojo/ArrowType$Int;)V",
+                &[
+                    JValue::Long(*next_dictionary_id),
+                    // Lance stores dictionaries as unordered.
+                    JValue::Bool(false.into()),
+                    JValue::Object(&index_type),
+                ],
+            )?;
+            *next_dictionary_id += 1;
+            (convert_arrow_type(env, &value)?, encoding)
+        }
+        data_type => (convert_arrow_type(env, &data_type)?, JObject::null()),
+    };
+    let children = convert_fields(env, &lance_field.children, next_dictionary_id)?;
     let ctor_sig = "(IILjava/lang/String;".to_owned()
         + "ZLjava/lang/String;"
         + "Lorg/apache/arrow/vector/types/pojo/ArrowType;"
@@ -59,7 +76,7 @@ pub fn convert_to_java_field<'local>(
             JValue::Bool(lance_field.nullable as jboolean),
             JValue::Object(&JObject::from(logical_type)),
             JValue::Object(&arrow_type),
-            JValue::Object(&JObject::null()),
+            JValue::Object(&dictionary),
             JValue::Object(&metadata),
             JValue::Object(&children),
             JValue::Bool(lance_field.is_unenforced_primary_key() as jboolean),
@@ -72,13 +89,14 @@ pub fn convert_to_java_field<'local>(
     Ok(field_obj)
 }
 
-fn convert_children_fields<'local>(
+fn convert_fields<'local>(
     env: &mut JNIEnv<'local>,
-    lance_field: &Field,
+    fields: &[Field],
+    next_dictionary_id: &mut i64,
 ) -> Result<JObject<'local>> {
     let children_list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    for lance_field in lance_field.children.iter() {
-        let field = convert_to_java_field(env, lance_field)?;
+    for lance_field in fields {
+        let field = convert_to_java_field(env, lance_field, next_dictionary_id)?;
         env.call_method(
             &children_list,
             "add",

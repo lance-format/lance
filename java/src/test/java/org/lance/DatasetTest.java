@@ -58,14 +58,19 @@ import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.LargeVarBinaryVector;
+import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.UInt1Vector;
 import org.apache.arrow.vector.UInt8Vector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.dictionary.Dictionary;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -91,6 +96,7 @@ import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.ClosedChannelException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -115,6 +121,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -1737,6 +1744,89 @@ public class DatasetTest {
           new TestUtils.ComplexTestDataset(allocator, datasetPath);
       dataset = testDataset.createEmptyDataset();
       assertEquals(testDataset.getSchema(), dataset.getLanceSchema().asArrowSchema());
+    }
+  }
+
+  @Test
+  void testDictionarySchema(@TempDir Path tempDir) throws IOException {
+    ArrowType.Int int16 = new ArrowType.Int(16, true);
+    DictionaryEncoding encoding = new DictionaryEncoding(0, false, int16);
+    String path = tempDir.resolve("dictionary").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      VarCharVector values = new VarCharVector("values", allocator);
+      try (DictionaryProvider.MapDictionaryProvider provider =
+              new DictionaryProvider.MapDictionaryProvider(new Dictionary(values, encoding));
+          VectorSchemaRoot root =
+              VectorSchemaRoot.of(
+                  new SmallIntVector("plain", allocator),
+                  new SmallIntVector("category", new FieldType(true, int16, encoding), allocator));
+          ArrowStreamWriter writer = new ArrowStreamWriter(root, provider, out)) {
+        values.setSafe(0, "red".getBytes(StandardCharsets.UTF_8));
+        values.setSafe(1, "blue".getBytes(StandardCharsets.UTF_8));
+        values.setValueCount(2);
+        SmallIntVector plain = (SmallIntVector) root.getVector("plain");
+        SmallIntVector category = (SmallIntVector) root.getVector("category");
+        for (int i = 0; i < 4; i++) {
+          plain.setSafe(i, i + 1);
+          category.setSafe(i, i % 2);
+        }
+        category.setNull(3);
+        root.setRowCount(4);
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+          Dataset written =
+              Dataset.write()
+                  .allocator(allocator)
+                  .uri(path)
+                  .reader(reader)
+                  .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+                  .maxRowsPerFile(2)
+                  .execute()) {
+        assertEquals(2, written.getFragments().size());
+      }
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        assertEquals(2, dataset.countRows("category = 'red'"));
+        assertEquals(1, dataset.countRows("category IS NULL"));
+        Schema schema = dataset.getSchema();
+        assertEquals(int16, schema.findField("plain").getType());
+        assertNull(schema.findField("plain").getDictionary());
+        Field category = schema.findField("category");
+        assertAll(
+            () -> assertEquals(encoding, category.getDictionary()),
+            () -> assertEquals(ArrowType.Utf8.INSTANCE, category.getType()),
+            () -> {
+              LanceSchema lanceSchema = dataset.getLanceSchema();
+              assertEquals(1, lanceSchema.fields().get(1).getId());
+              assertEquals(schema, lanceSchema.asArrowSchema());
+            });
+      }
+    }
+  }
+
+  @Test
+  void testNestedDictionarySchema(@TempDir Path tempDir) throws IOException {
+    DictionaryEncoding first = new DictionaryEncoding(0, false, new ArrowType.Int(8, true));
+    DictionaryEncoding second = new DictionaryEncoding(1, false, new ArrowType.Int(32, true));
+    Field child = new Field("label", new FieldType(true, ArrowType.Utf8.INSTANCE, first), null);
+    Field parent = new Field("info", FieldType.nullable(ArrowType.Struct.INSTANCE), List.of(child));
+    Field score =
+        new Field("score", new FieldType(true, new ArrowType.Int(64, true), second), null);
+    Schema schema = new Schema(List.of(parent, score), Map.of("source", "test"));
+    try (RootAllocator allocator = new RootAllocator();
+        ArrowReader reader = new SchemaOnlyReader(allocator, schema);
+        Dataset dataset =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(tempDir.resolve("nested").toString())
+                .reader(reader)
+                .execute()) {
+      assertEquals(schema, dataset.getSchema());
+      assertEquals(schema, dataset.getLanceSchema().asArrowSchema());
     }
   }
 
