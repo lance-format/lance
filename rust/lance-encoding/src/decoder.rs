@@ -5207,6 +5207,13 @@ pub struct RepeatedDictionarySizeEstimate {
 }
 
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
+    /// Bounds placeholder buffers and enclosing item counts for a structural-only
+    /// projection. `None` identifies an ordinary value decoder. The bound uses
+    /// loaded structure without accessing payloads or advancing the cursor.
+    fn decoded_projection_size(&self, _num_rows: u64) -> Result<Option<RepeatedSizeEstimate>> {
+        Ok(None)
+    }
+
     /// Bounds restored leaf and enclosing structural slots when the selected
     /// rows materialize only null values. Bytes account for structural allocation
     /// padding; field decoders add schema-based null buffers. `None` means this

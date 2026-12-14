@@ -1592,7 +1592,7 @@ impl MiniBlockDecoder {
         }
         // Sparse structure maps parent rows before delegating fixed-width
         // allocation bounds to a value plane with one stored item per row.
-        let is_flat_fixed_width = matches!(value_layout, RepeatedValueLayout::Plain(Some(0)))
+        let is_flat_fixed_width = matches!(value_layout, RepeatedValueLayout::Plain(_))
             && self.rep_decompressor.is_none()
             && self.def_decompressor.is_none()
             && self.def_meaning.as_ref() == [DefinitionInterpretation::AllValidItem];
@@ -1736,13 +1736,19 @@ impl MiniBlockDecoder {
             .ok_or_else(|| {
                 Error::not_supported("Repeated value bytes are unavailable or overflowed u64")
             })?;
-            // Reserve stored buffers per instruction, including repeated selections
-            // of a chunk. Generic offsets need their separate allocation allowance.
+            // Each instruction can retain its own builder allocation. Bound both
+            // the initial reservation (twice the stored bytes) and geometric
+            // growth of decoded values and offsets when that reserve is too small.
             estimate.bytes = self
                 .value_decompressor
                 .stored_chunk_allocation_overhead(chunk.items_in_chunk)
                 .and_then(|extra| bytes.checked_add(extra))
-                .and_then(|bytes| bytes.checked_add(chunk.data.len() as u64))
+                .and_then(|bytes| bytes.checked_mul(2))
+                .and_then(|bytes| {
+                    (chunk.data.len() as u64)
+                        .checked_mul(2)
+                        .and_then(|stored| bytes.checked_add(stored))
+                })
                 .and_then(|bytes| estimate.bytes.checked_add(bytes))
                 .ok_or_else(|| Error::not_supported("Repeated MiniBlock bytes overflowed u64"))?;
             // Empty/null lists contribute levels even when there are no leaf items.
@@ -1852,6 +1858,45 @@ impl MiniBlockDecoder {
 /// See [`MiniBlockScheduler`] for more details on the scheduling and decoding
 /// process for miniblock encoded data.
 impl StructuralPageDecoder for MiniBlockDecoder {
+    fn decoded_projection_size(
+        &self,
+        num_rows: u64,
+    ) -> Result<Option<crate::decoder::RepeatedSizeEstimate>> {
+        let Some(projection) = &self.structural_projection else {
+            return Ok(None);
+        };
+        let mut estimate = crate::decoder::RepeatedSizeEstimate::default();
+        if num_rows == 0 {
+            return Ok(Some(estimate));
+        }
+        self.visit_planned_chunks(num_rows, |_, chunk| {
+            let sections = DecodeMiniBlockTask::split_miniblock_chunk(
+                &chunk.data,
+                self.rep_decompressor.is_some(),
+                self.def_decompressor.is_some(),
+                self.num_buffers,
+                self.has_large_chunk,
+            )?;
+            let levels = DecodeMiniBlockTask::resolve_num_levels(
+                self.rep_decompressor.as_deref(),
+                sections.rep.as_ref(),
+                self.def_decompressor.as_deref(),
+                sections.def.as_ref(),
+                sections.num_levels,
+            )?;
+            estimate.max_items = estimate
+                .max_items
+                .checked_add(levels.max(chunk.items_in_chunk))
+                .ok_or_else(|| {
+                    Error::not_supported("Projected MiniBlock item count overflowed u64")
+                })?;
+            Ok(())
+        })?;
+        Ok(Some(
+            projection.estimate(estimate.max_items, self.def_meaning.len())?,
+        ))
+    }
+
     fn dictionary_len(&self) -> Option<u64> {
         self.dictionary
             .as_ref()
@@ -3433,15 +3478,19 @@ mod tests {
                 let indices = if has_dictionary { 4 * 8 } else { 0 };
                 assert_eq!(
                     estimate.bytes,
-                    dictionary_bytes + rows * (stored_bytes + indices)
+                    dictionary_bytes + rows * 2 * (stored_bytes + indices)
                 );
                 assert_eq!(estimate.max_items, rows * 4);
             }
         }
-        assert!(matches!(
-            decoder.decoded_repeated_bytes(1, Some(32)),
-            Err(lance_core::Error::NotSupported { .. })
-        ));
+        let fixed = decoder.decoded_repeated_bytes(1, Some(32));
+        if !is_nullable && !has_dictionary {
+            let estimate = fixed.unwrap();
+            assert_eq!(estimate.bytes, 2 * (stored_bytes + 4 * 4));
+            assert_eq!(estimate.max_items, 4);
+        } else {
+            assert!(matches!(fixed, Err(lance_core::Error::NotSupported { .. })));
+        }
         assert_eq!(decoder.offset_in_current_chunk, 0);
         assert_eq!(decoder.instructions.len(), 2);
         assert_eq!(decoder.loaded_chunks.len(), 1);
@@ -3573,7 +3622,7 @@ mod tests {
             assert_eq!(
                 estimate.bytes,
                 dictionary_bytes
-                    + per_chunk * num_chunks as u64
+                    + 2 * per_chunk * num_chunks as u64
                     + u64::from(is_nullable) * 3 * 64
                     + u64::from(bits_per_value == Some(1)) * 64
                     + u64::from(has_dictionary && bits_per_value == Some(0)) * 64
@@ -3592,7 +3641,7 @@ mod tests {
             assert_eq!(
                 retained.bytes,
                 dictionary_bytes
-                    + (64 * 8 + chunk.len() as u64) * num_chunks as u64
+                    + 2 * (64 * 8 + chunk.len() as u64) * num_chunks as u64
                     + u64::from(is_nullable) * 2 * 64
             );
             assert_eq!(
@@ -5041,8 +5090,7 @@ mod tests {
         });
         let mut page = dictionary_test_page(dictionary, &[0, 0, 0], false);
         let overhead = page.dictionary.as_ref().unwrap().data_size()
-            + 3 * 8
-            + page.loaded_chunks[0].data.len() as u64;
+            + 2 * (3 * 8 + page.loaded_chunks[0].data.len() as u64);
         let result = if repeated {
             page.def_meaning = Arc::from([
                 DefinitionInterpretation::AllValidItem,
@@ -5061,7 +5109,8 @@ mod tests {
         if let Some(max_value_size) = max_value_size {
             assert_eq!(
                 result.unwrap(),
-                3 * max_value_size + 4 * u64::from(bits_per_offset / 8)
+                (3 * max_value_size + 4 * u64::from(bits_per_offset / 8))
+                    * if repeated { 2 } else { 1 }
             );
         } else {
             let error = result.unwrap_err();

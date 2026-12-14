@@ -304,6 +304,7 @@ impl crate::encodings::logical::primitive::StructuralPageScheduler for ConstantP
     ) -> Result<Vec<PageLoadTask>> {
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
         let decoder = Box::new(ConstantPageDecoder {
+            structural_projection: self.structural_projection.clone(),
             ranges: VecDeque::from_iter(ranges.iter().cloned()),
             scalar: self.repdef.as_ref().unwrap().scalar.clone(),
             rep: self.repdef.as_ref().unwrap().rep.clone(),
@@ -323,8 +324,9 @@ impl crate::encodings::logical::primitive::StructuralPageScheduler for ConstantP
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ConstantPageDecoder {
+    structural_projection: Option<super::structure::StructuralProjection>,
     ranges: VecDeque<Range<u64>>,
     scalar: ArrayRef,
     rep: Option<ScalarBuffer<u16>>,
@@ -338,6 +340,34 @@ struct ConstantPageDecoder {
 }
 
 impl ConstantPageDecoder {
+    fn planned_items(&self, num_rows: u64) -> Result<u64> {
+        let mut cursor = self.clone();
+        let mut remaining = num_rows;
+        let mut items = 0_u64;
+        for range in &self.ranges {
+            let take = remaining.min(range.end - range.start);
+            if take == 0 {
+                continue;
+            }
+            cursor.skip_to_row(range.start)?;
+            let start = cursor.cursor_level;
+            cursor.skip_to_row(range.start + take)?;
+            items = items
+                .checked_add((cursor.cursor_level - start) as u64)
+                .ok_or_else(|| Error::not_supported("Constant item count overflowed u64"))?;
+            remaining -= take;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if remaining != 0 {
+            return Err(Error::invalid_input(format!(
+                "Constant planning requested {num_rows} rows but {remaining} are unavailable"
+            )));
+        }
+        Ok(items)
+    }
+
     fn drain_ranges(&mut self, num_rows: u64) -> Vec<Range<u64>> {
         let mut rows_desired = num_rows;
         let mut ranges = Vec::with_capacity(self.ranges.len());
@@ -591,6 +621,22 @@ impl crate::encodings::logical::primitive::StructuralPageDecoder for ConstantPag
         self.estimate_items_bytes(visible_items, non_null_items)
     }
 
+    fn decoded_projection_size(
+        &self,
+        num_rows: u64,
+    ) -> Result<Option<crate::decoder::RepeatedSizeEstimate>> {
+        let Some(projection) = &self.structural_projection else {
+            return Ok(None);
+        };
+        if num_rows == 0 {
+            return Ok(Some(crate::decoder::RepeatedSizeEstimate::default()));
+        }
+        let max_items = self.planned_items(num_rows)?;
+        Ok(Some(
+            projection.estimate(max_items, self.def_meaning.len())?,
+        ))
+    }
+
     fn decoded_repeated_bytes(
         &self,
         num_rows: u64,
@@ -599,14 +645,25 @@ impl crate::encodings::logical::primitive::StructuralPageDecoder for ConstantPag
         if num_rows == 0 {
             return Ok(crate::decoder::RepeatedSizeEstimate::default());
         }
-        let (level_count, visible_items, non_null_items) = self.count_planned_items(num_rows)?;
-        let bytes = self.estimate_items_bytes(visible_items, non_null_items)?;
-        Ok(crate::decoder::RepeatedSizeEstimate {
-            bytes,
-            // RepeatedSizeEstimate::max_items must include empty/null list markers so
-            // enclosing List/Struct layers bound their offset and validity buffers.
-            max_items: level_count.max(visible_items).max(num_rows),
-        })
+        let max_items = self.planned_items(num_rows)?;
+        // Taking a scalar repeats its payload; null restoration also needs
+        // offsets and validity even when the scalar has no payload buffers.
+        let bytes = (self.scalar.get_buffer_memory_size() as u64)
+            .checked_mul(max_items)
+            .and_then(|bytes| bytes.checked_mul(2))
+            .ok_or_else(|| Error::not_supported("Repeated constant buffers overflowed u64"))?
+            .checked_add(super::field::empty_materialization_bytes(
+                self.scalar.data_type(),
+                max_items,
+                super::field::EmptyMaterialization::Rewrapped,
+            )?)
+            .and_then(|bytes| {
+                (self.def_meaning.len() as u64)
+                    .checked_mul(64)?
+                    .checked_add(bytes)
+            })
+            .ok_or_else(|| Error::not_supported("Repeated constant buffers overflowed u64"))?;
+        Ok(crate::decoder::RepeatedSizeEstimate { bytes, max_items })
     }
 
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
@@ -832,10 +889,57 @@ impl DecodePageTask for DecodeConstantTask {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::BooleanArray;
+    use crate::decoder::StructuralPageDecoder;
+    use arrow_array::{BooleanArray, LargeBinaryArray, LargeStringArray, StringArray};
 
     use super::*;
     use crate::encodings::logical::primitive::StructuralPageScheduler;
+
+    #[rstest::rstest]
+    #[case::large_string(Arc::new(LargeStringArray::from(vec![""])) as ArrayRef)]
+    #[case::large_binary(Arc::new(LargeBinaryArray::from(vec![b"".as_slice()])) as ArrayRef)]
+    #[case::short_string(Arc::new(StringArray::from(vec!["abc"])) as ArrayRef)]
+    fn test_plan_decoded_bytes_repeated_constant(#[case] scalar: ArrayRef) {
+        let mut decoder = ConstantPageDecoder {
+            structural_projection: None,
+            scalar: scalar.clone(),
+            ranges: [2..102, 113..213].into(),
+            rep: None,
+            def: None,
+            def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+            max_rep: 0,
+            max_visible_def: 0,
+            cursor_row: 0,
+            cursor_level: 0,
+            num_rows: 200,
+        };
+        for rows in [1, 128, 71] {
+            assert_eq!(
+                decoder.decoded_repeated_bytes(0, None).unwrap(),
+                Default::default()
+            );
+            let bound = decoder.decoded_repeated_bytes(rows, None).unwrap();
+            assert_eq!(decoder.decoded_repeated_bytes(rows, None).unwrap(), bound);
+            let decoded = decoder.drain(rows).unwrap().decode().unwrap();
+            let array = arrow_array::make_array(
+                decoded
+                    .data
+                    .into_arrow(scalar.data_type().clone(), true)
+                    .unwrap(),
+            );
+            assert_eq!(array.len(), rows as usize);
+            assert!(
+                bound.bytes >= array.get_buffer_memory_size() as u64,
+                "planned {}, retained {}",
+                bound.bytes,
+                array.get_buffer_memory_size()
+            );
+        }
+        assert!(matches!(
+            decoder.decoded_repeated_bytes(1, None),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
 
     #[test]
     fn rejects_cached_scalar_with_different_data_type() {
@@ -885,7 +989,8 @@ mod tests {
             rep.push(1);
             def.push(0); // visible leaf item
         }
-        let decoder = ConstantPageDecoder {
+        let mut decoder = ConstantPageDecoder {
+            structural_projection: None,
             ranges: VecDeque::from([0..rows]),
             scalar: Arc::new(Int32Array::from(vec![7_i32])),
             rep: Some(ScalarBuffer::from(rep)),
@@ -904,6 +1009,17 @@ mod tests {
         let estimate = decoder.decoded_repeated_bytes(rows, Some(32)).unwrap();
         assert_eq!(estimate.max_items, rows * (empties_per_row as u64 + 1));
         // 32 visible Int32 items * 4 bytes + validity bitmap (ceil(32/8) = 4 bytes)
-        assert_eq!(estimate.bytes, rows * 4 + rows.div_ceil(8));
+        assert_eq!(
+            decoder.decoded_bytes(rows).unwrap(),
+            rows * 4 + rows.div_ceil(8)
+        );
+        assert_eq!(
+            decoder.decoded_repeated_bytes(rows, Some(32)).unwrap(),
+            estimate
+        );
+        let decoded = decoder.drain(rows).unwrap().decode().unwrap();
+        let array =
+            arrow_array::make_array(decoded.data.into_arrow(DataType::Int32, true).unwrap());
+        assert!(estimate.bytes >= array.get_buffer_memory_size() as u64);
     }
 }

@@ -2063,6 +2063,19 @@ pub trait FixedPerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// Decompress one or more values
     fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock>;
 
+    /// Whether every decoded value is explicitly all-null, independent of input.
+    /// This lets field planning account for schema-based null materialization.
+    fn is_all_null(&self) -> bool {
+        false
+    }
+
+    /// A conservative bound on decoded DataBlock buffers. Unlike
+    /// `decoded_size_bytes`, this need not describe an exact builder reservation.
+    /// Logical field restoration accounts for Arrow offsets and validity separately.
+    fn decoded_size_bound(&self, num_values: u64) -> Option<u64> {
+        self.decoded_size_bytes(num_values)
+    }
+
     /// Estimated inline + owned heap memory footprint of this decompressor.
     fn estimated_size_bytes(&self) -> usize {
         std::mem::size_of_val(self)
