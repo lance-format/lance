@@ -29,6 +29,7 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -140,19 +141,9 @@ public class Fragment {
   }
 
   /**
-   * Merge the new columns into this Fragment, will return the new fragment with the same
-   * FragmentId. This operation will perform a left-join with the right table (new data in stream)
-   * on the column specified by leftOn and rightOn. For every row in current fragment, the new
-   * column value is:
-   *
-   * <ol>
-   *   <li>if no matched row on the right side, null value.
-   *   <li>if there is exactly one corresponding row on the right side, column value of the matching
-   *       row.
-   *   <li>if there are multiple corresponding rows, column value of a random row.
-   * </ol>
-   *
-   * The returned Result will be further committed.
+   * Left-join new columns into this fragment. The right side must have unique keys. Unmatched left
+   * rows receive nulls and require nullable source value fields. Commit the returned fragment
+   * metadata and schema to publish the new columns.
    *
    * @param stream the input data stream
    * @param leftOn column name of current fragment to be joined on.
@@ -160,9 +151,37 @@ public class Fragment {
    * @return the fragment metadata and new schema.
    */
   public FragmentMergeResult mergeColumns(ArrowArrayStream stream, String leftOn, String rightOn) {
+    return mergeColumnsFromStream(stream, leftOn, rightOn, null);
+  }
+
+  /**
+   * Left-join new columns, for example {@code fragment.mergeColumns(values, "id", "key", target)}.
+   * Declare decimal targets as in {@link Dataset#addColumns(ArrowArrayStream, Schema, Optional)}.
+   * Exclude the right join key from the target. Commit the result using the schema from {@link
+   * LanceSchema#asArrowSchemaWithFieldIds()}.
+   *
+   * @param stream the source values and right join key
+   * @param leftOn the column name of the fragment's join key
+   * @param rightOn the column name of the stream's join key
+   * @param targetDecimalSchema names and types of the new narrow decimal columns
+   * @return the fragment metadata and new schema to commit
+   */
+  public FragmentMergeResult mergeColumns(
+      ArrowArrayStream stream, String leftOn, String rightOn, Schema targetDecimalSchema) {
+    return mergeColumnsFromStream(
+        stream, leftOn, rightOn, Dataset.validateTargetDecimalSchema(targetDecimalSchema));
+  }
+
+  private FragmentMergeResult mergeColumnsFromStream(
+      ArrowArrayStream stream, String leftOn, String rightOn, Schema targetDecimalSchema) {
     try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
       return nativeMergeColumns(
-          dataset, fragmentMetadata.getId(), stream.memoryAddress(), leftOn, rightOn);
+          dataset,
+          fragmentMetadata.getId(),
+          stream.memoryAddress(),
+          leftOn,
+          rightOn,
+          targetDecimalSchema);
     }
   }
 
@@ -171,7 +190,8 @@ public class Fragment {
       long fragmentId,
       long arrowStreamMemoryAddress,
       String leftOn,
-      String rightOn);
+      String rightOn,
+      Schema targetDecimalSchema);
 
   /**
    * Update existed columns into this Fragment, will return the new fragment with the same
@@ -249,14 +269,43 @@ public class Fragment {
    * @return the fragment metadata and new schema
    */
   public FragmentMergeResult addColumns(ArrowArrayStream stream, Optional<Long> batchSize) {
+    return addColumnsFromStream(stream, null, batchSize);
+  }
+
+  /**
+   * Append columns, for example {@code fragment.addColumns(values, target, Optional.empty())}.
+   * Declare decimal targets as in {@link Dataset#addColumns(ArrowArrayStream, Schema, Optional)}.
+   * Commit the result using the schema from {@link LanceSchema#asArrowSchemaWithFieldIds()}.
+   *
+   * @param stream one row per live fragment row in row address order
+   * @param targetDecimalSchema names and types of the new narrow decimal columns
+   * @param batchSize read batch size, or empty for the default
+   * @return the fragment metadata and new schema to commit
+   */
+  public FragmentMergeResult addColumns(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
+    return addColumnsFromStream(
+        stream, Dataset.validateTargetDecimalSchema(targetDecimalSchema), batchSize);
+  }
+
+  private FragmentMergeResult addColumnsFromStream(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
     try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
       return nativeAddColumnsByReader(
-          dataset, fragmentMetadata.getId(), stream.memoryAddress(), batchSize);
+          dataset,
+          fragmentMetadata.getId(),
+          stream.memoryAddress(),
+          batchSize,
+          targetDecimalSchema);
     }
   }
 
   private native FragmentMergeResult nativeAddColumnsByReader(
-      Dataset dataset, long fragmentId, long arrowStreamMemoryAddress, Optional<Long> batchSize);
+      Dataset dataset,
+      long fragmentId,
+      long arrowStreamMemoryAddress,
+      Optional<Long> batchSize,
+      Schema targetDecimalSchema);
 
   /**
    * Open a writer that stages new values for selected cells of this fragment.

@@ -66,6 +66,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -76,6 +77,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -98,8 +101,10 @@ import java.util.stream.Collectors;
  * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
  * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. Fragment
  * writes also accept these values when the target schema is supplied through {@link
- * WriteFragmentBuilder#schema(LanceSchema)}. A value outside the target precision throws {@link
- * IllegalArgumentException}. Input data that declares a Decimal32 or Decimal64 field throws {@link
+ * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts the same
+ * values when the new column types are declared through {@link #addColumns(ArrowArrayStream,
+ * Schema, Optional)}. A value outside the target precision throws {@link IllegalArgumentException}.
+ * Input data that declares a Decimal32 or Decimal64 field throws {@link
  * UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
@@ -978,14 +983,52 @@ public class Dataset implements Closeable {
    *     transform.
    */
   public void addColumns(ArrowArrayStream stream, Optional<Long> batchSize) {
+    addColumnsFromStream(stream, null, batchSize);
+  }
+
+  /**
+   * Add columns, for example {@code dataset.addColumns(values, target, Optional.empty())}. The
+   * target schema declares a subset of new top-level Decimal32 or Decimal64 columns and the stream
+   * supplies same-scale Decimal128 values. Empty targets infer all types from the input. Narrow
+   * decimals require data storage version 2.3 or later.
+   *
+   * @param stream one row per live row in fragment order, then row address order
+   * @param targetDecimalSchema names and types of the new narrow decimal columns
+   * @param batchSize read batch size, or empty for the default
+   * @throws IllegalArgumentException if the target is invalid or a value cannot be narrowed
+   */
+  public void addColumns(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
+    addColumnsFromStream(stream, validateTargetDecimalSchema(targetDecimalSchema), batchSize);
+  }
+
+  private void addColumnsFromStream(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      nativeAddColumnsByReader(stream.memoryAddress(), batchSize);
+      nativeAddColumnsByReader(stream.memoryAddress(), batchSize, targetDecimalSchema);
     }
   }
 
   private native void nativeAddColumnsByReader(
-      long arrowStreamMemoryAddress, Optional<Long> batchSize);
+      long arrowStreamMemoryAddress, Optional<Long> batchSize, Schema targetDecimalSchema);
+
+  static Schema validateTargetDecimalSchema(Schema targetDecimalSchema) {
+    Preconditions.checkArgument(targetDecimalSchema != null, "targetDecimalSchema is required");
+    CharsetEncoder utf8 = StandardCharsets.UTF_8.newEncoder();
+    for (Field field : targetDecimalSchema.getFields()) {
+      String name = field.getName();
+      Preconditions.checkArgument(
+          name != null && name.indexOf(0) < 0 && utf8.canEncode(name),
+          "Target decimal field names must be valid UTF-8 without NUL");
+      Preconditions.checkArgument(
+          field.getType() instanceof ArrowType.Decimal
+              && field.getDictionary() == null
+              && field.getChildren().isEmpty(),
+          "Target decimal field '" + name + "' must be a plain top-level decimal");
+    }
+    return targetDecimalSchema;
+  }
 
   /**
    * Add columns to the dataset.

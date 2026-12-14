@@ -17,7 +17,7 @@
 //! the narrowing once Arrow Java supports these widths
 //! (<https://github.com/apache/arrow-java/issues/1228>).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -35,10 +35,15 @@ use arrow_schema::{
 };
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use jni::JNIEnv;
+use jni::objects::JObject;
 use lance::Error as LanceError;
+use lance::datatypes::LogicalType;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 
 use crate::error::{Error, Result};
+use crate::ffi::JNIEnvExt;
+use crate::traits::import_vec_from_method;
 
 /// The type a Decimal128 `source` column is cast to so it matches a Decimal32 or
 /// Decimal64 `target` column, or `None` when `source` is not such a column.
@@ -353,6 +358,85 @@ pub(crate) fn narrow_reader_for_lance(
         }),
         None => reader,
     })
+}
+
+/// Validate explicit targets for new columns before consuming any batches.
+pub(crate) fn prepare_new_columns_reader(
+    env: &mut JNIEnv,
+    reader: impl RecordBatchReader + Send + 'static,
+    target_decimal_schema: &JObject,
+    right_on: Option<&str>,
+) -> Result<Box<dyn RecordBatchReader + Send>> {
+    let source = reader.schema();
+    reject_java_narrow_decimals(&source)?;
+    if target_decimal_schema.is_null() {
+        return Ok(Box::new(reader));
+    }
+
+    let mut names = HashSet::new();
+    let fields = import_vec_from_method(env, target_decimal_schema, "getFields", |env, field| {
+        let name = env.get_string_from_method(&field, "getName")?;
+        if !names.insert(name.clone()) {
+            return Err(Error::input_error(format!(
+                "Target decimal column '{name}' is declared more than once"
+            )));
+        }
+        if right_on == Some(name.as_str()) {
+            return Err(Error::input_error(format!(
+                "Target decimal column '{name}' is the right join key"
+            )));
+        }
+
+        // Read the Java ints directly. Arrow Java formats Decimal C Data types
+        // using the JVM's default formatting locale.
+        let decimal = env
+            .call_method(
+                &field,
+                "getType",
+                "()Lorg/apache/arrow/vector/types/pojo/ArrowType;",
+                &[],
+            )?
+            .l()?;
+        let bits = env.call_method(&decimal, "getBitWidth", "()I", &[])?.i()?;
+        let precision = env.call_method(&decimal, "getPrecision", "()I", &[])?.i()?;
+        let scale = env.call_method(&decimal, "getScale", "()I", &[])?.i()?;
+        let invalid_target = || {
+            Error::input_error(format!(
+                "Target decimal column '{name}' has invalid type Decimal{bits}({precision}, {scale})"
+            ))
+        };
+        let target_type = match (bits, u8::try_from(precision), i8::try_from(scale)) {
+            (32, Ok(precision), Ok(scale)) => DataType::Decimal32(precision, scale),
+            (64, Ok(precision), Ok(scale)) => DataType::Decimal64(precision, scale),
+            _ => return Err(invalid_target()),
+        };
+        LogicalType::try_from(&target_type).map_err(|err| {
+            Error::input_error(format!(
+                "Target decimal column '{name}' has invalid type {target_type}: {err}"
+            ))
+        })?;
+
+        let mut matches = source.fields().iter().filter(|field| field.name() == &name);
+        let source_field = matches.next().ok_or_else(|| {
+            Error::input_error(format!(
+                "Target decimal column '{name}' is missing from the input"
+            ))
+        })?;
+        if matches.next().is_some() {
+            return Err(Error::input_error(format!(
+                "Target decimal column '{name}' matches more than one input field"
+            )));
+        }
+        let source_type = source_field.data_type();
+        if narrowed_type_for_lance(source_type, &target_type).is_none() {
+            return Err(Error::input_error(format!(
+                "Column '{name}' cannot be narrowed from {source_type} to {target_type}: expected Decimal128 with the same scale"
+            )));
+        }
+
+        Ok(Field::new(name, target_type, true))
+    })?;
+    narrow_reader_for_lance(Box::new(reader), &Schema::new(fields))
 }
 
 /// Widens the reader's Decimal32/Decimal64 columns before it is exported to Java.

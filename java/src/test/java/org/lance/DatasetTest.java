@@ -18,6 +18,7 @@ import org.lance.file.FileWriteOptions;
 import org.lance.file.LanceFileReader;
 import org.lance.fragment.DataFile;
 import org.lance.fragment.DeletionFile;
+import org.lance.fragment.FragmentMergeResult;
 import org.lance.fragment.FragmentUpdateResult;
 import org.lance.index.Index;
 import org.lance.index.IndexCriteria;
@@ -38,6 +39,7 @@ import org.lance.ipc.ScanOptions;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.operation.Append;
+import org.lance.operation.Merge;
 import org.lance.operation.Overwrite;
 import org.lance.operation.ReserveFragments;
 import org.lance.operation.Update;
@@ -62,6 +64,7 @@ import org.apache.arrow.vector.UInt1Vector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.extension.OpaqueType;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
@@ -102,6 +105,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -4253,6 +4257,7 @@ public class DatasetTest {
    */
   private static final class SchemaOnlyReader extends ArrowReader {
     private final Schema schema;
+    private volatile boolean requestedBatch;
 
     SchemaOnlyReader(BufferAllocator allocator, Schema schema) {
       super(allocator);
@@ -4261,6 +4266,7 @@ public class DatasetTest {
 
     @Override
     public boolean loadNextBatch() {
+      requestedBatch = true;
       return false;
     }
 
@@ -4358,6 +4364,18 @@ public class DatasetTest {
                       ArrowArrayStream stream = exportStream(data, allocator)) {
                     dataset.addColumns(stream, Optional.empty());
                   }
+                }),
+        Arguments.of(
+            "addColumnsWithTarget",
+            (DatasetWriter)
+                (path, allocator, data) -> {
+                  try (Dataset dataset = Dataset.open(path, allocator);
+                      ArrowArrayStream stream = exportStream(data, allocator)) {
+                    dataset.addColumns(
+                        stream,
+                        new Schema(List.of(data.getSchema().findField("d"))),
+                        Optional.empty());
+                  }
                 }));
   }
 
@@ -4429,6 +4447,427 @@ public class DatasetTest {
     ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator);
     Data.exportArrayStream(allocator, reader, stream);
     return stream;
+  }
+
+  private static Dataset createDecimalBackfillDataset(
+      Path path, BufferAllocator allocator, String version, int rows, int rowsPerFile) {
+    ArrowType.Int intType = new ArrowType.Int(32, true);
+    Schema schema =
+        new Schema(
+            List.of(
+                Field.nullable("id", intType),
+                Field.nullable("obsolete", intType),
+                Field.nullable("kept", intType)));
+    String uri = path.toString();
+    Dataset empty =
+        Dataset.write()
+            .uri(uri)
+            .allocator(allocator)
+            .schema(schema)
+            .dataStorageVersion(version)
+            .execute();
+    if (rows == 0) {
+      return empty;
+    }
+    try (empty;
+        VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      IntVector ids = (IntVector) root.getVector("id");
+      IntVector obsolete = (IntVector) root.getVector("obsolete");
+      IntVector kept = (IntVector) root.getVector("kept");
+      for (int row = 0; row < rows; row++) {
+        ids.setSafe(row, row);
+        obsolete.setSafe(row, row);
+        kept.setSafe(row, 1000 + row);
+      }
+      root.setRowCount(rows);
+      List<FragmentMetadata> fragments =
+          Fragment.write()
+              .datasetUri(uri)
+              .allocator(allocator)
+              .data(root)
+              .mode(WriteParams.WriteMode.APPEND)
+              .dataStorageVersion(version)
+              .maxRowsPerFile(rowsPerFile)
+              .execute();
+      return Dataset.commit(
+          allocator, uri, new FragmentOperation.Append(fragments), Optional.of(empty.version()));
+    }
+  }
+
+  private static ArrowArrayStream decimalBackfillStream(
+      BufferAllocator allocator, boolean keyed, int rowsPerBatch, String... values)
+      throws IOException {
+    ArrowType.Int intType = new ArrowType.Int(32, true);
+    List<Field> fields = new ArrayList<>();
+    if (keyed) {
+      fields.add(Field.nullable("right_id", intType));
+    }
+    fields.add(Field.nullable("d", new ArrowType.Decimal(38, 2, 128)));
+    fields.add(Field.nullable("tag", intType));
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(fields), allocator);
+        ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+      root.allocateNew();
+      IntVector rightIds = (IntVector) root.getVector("right_id");
+      DecimalVector decimals = (DecimalVector) root.getVector("d");
+      IntVector tags = (IntVector) root.getVector("tag");
+      writer.start();
+      for (int offset = 0; offset < values.length; offset += rowsPerBatch) {
+        int rowCount = Math.min(rowsPerBatch, values.length - offset);
+        for (int row = 0; row < rowCount; row++) {
+          if (rightIds != null) {
+            rightIds.setSafe(row, offset + row);
+          }
+          String value = values[offset + row];
+          if (value == null) {
+            decimals.setNull(row);
+          } else {
+            decimals.setSafe(row, new BigDecimal(value));
+          }
+          tags.setSafe(row, 100 + offset + row);
+        }
+        root.setRowCount(rowCount);
+        writer.writeBatch();
+      }
+      writer.end();
+    }
+    ArrowStreamReader reader =
+        new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+    ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator);
+    Data.exportArrayStream(allocator, reader, stream);
+    return stream;
+  }
+
+  private static void addDecimalColumns(
+      Dataset dataset, String writer, ArrowArrayStream stream, Schema target) {
+    if (writer.equals("dataset")) {
+      dataset.addColumns(stream, target, Optional.of(1L));
+      return;
+    }
+    commitDecimalColumns(dataset, stageDecimalColumns(dataset, writer, stream, target));
+  }
+
+  private static FragmentMergeResult stageDecimalColumns(
+      Dataset dataset, String writer, ArrowArrayStream stream, Schema target) {
+    Fragment fragment = dataset.getFragments().get(0);
+    return writer.equals("merge")
+        ? fragment.mergeColumns(stream, "id", "right_id", target)
+        : fragment.addColumns(stream, target, Optional.of(1L));
+  }
+
+  private static void commitDecimalColumns(Dataset dataset, FragmentMergeResult result) {
+    Merge merge =
+        Merge.builder()
+            .fragments(List.of(result.getFragmentMetadata()))
+            .schema(result.getSchema().asArrowSchemaWithFieldIds())
+            .build();
+    try (Transaction transaction =
+            new Transaction.Builder().readVersion(dataset.version()).operation(merge).build();
+        Dataset committed = new CommitBuilder(dataset).execute(transaction)) {
+      assertEquals(dataset.version() + 1, committed.version());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"dataset, 32, 9", "fragment, 64, 18", "merge, 32, 9"})
+  void testAddDecimalColumnsWithTargetSchema(
+      String writer, int bitWidth, int precision, @TempDir Path tempDir) throws Exception {
+    Path path = tempDir.resolve("decimal_backfill");
+    boolean keyed = writer.equals("merge");
+    int rowsPerFile = writer.equals("dataset") ? 2 : 4;
+    ArrowType.Decimal targetType = new ArrowType.Decimal(precision, 2, bitWidth);
+    Schema target = new Schema(List.of(Field.nullable("d", targetType)));
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDecimalBackfillDataset(
+                path, allocator, LanceConstants.FILE_FORMAT_VERSION_NEXT, 4, rowsPerFile)) {
+      dataset.dropColumns(List.of("obsolete"));
+      if (!keyed) {
+        dataset.delete("id = 1");
+      }
+      long version = dataset.version();
+      try (ArrowArrayStream stream =
+          decimalBackfillStream(allocator, keyed, 2, "-12.34", null, "34.56")) {
+        addDecimalColumns(dataset, writer, stream, target);
+      }
+
+      try (Dataset committed = Dataset.open(path.toString(), allocator);
+          LanceScanner scanner = committed.newScan();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(version + 1, committed.version());
+        assertEquals(targetType, committed.getSchema().findField("d").getType());
+        assertEquals(new ArrowType.Int(32, true), committed.getSchema().findField("tag").getType());
+        assertArrayEquals(
+            new int[] {0, 2, 3, 4},
+            committed.getLanceSchema().fields().stream().mapToInt(LanceField::getId).toArray());
+        for (Fragment fragment : committed.getFragments()) {
+          assertTrue(
+              fragment.metadata().getFiles().stream()
+                  .anyMatch(file -> Arrays.equals(file.getFields(), new int[] {3, 4})));
+        }
+
+        List<String> rows = new ArrayList<>();
+        while (reader.loadNextBatch()) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          assertEquals(
+              new ArrowType.Decimal(precision, 2, 128), root.getSchema().findField("d").getType());
+          IntVector ids = (IntVector) root.getVector("id");
+          IntVector kept = (IntVector) root.getVector("kept");
+          DecimalVector decimals = (DecimalVector) root.getVector("d");
+          IntVector tags = (IntVector) root.getVector("tag");
+          for (int row = 0; row < root.getRowCount(); row++) {
+            rows.add(
+                ids.get(row)
+                    + "="
+                    + kept.get(row)
+                    + ","
+                    + decimals.getObject(row)
+                    + ","
+                    + tags.getObject(row));
+          }
+        }
+        Collections.sort(rows);
+        assertEquals(
+            keyed
+                ? List.of(
+                    "0=1000,-12.34,100", "1=1001,null,101", "2=1002,34.56,102", "3=1003,null,null")
+                : List.of("0=1000,-12.34,100", "2=1002,null,101", "3=1003,34.56,102"),
+            rows);
+      }
+    }
+  }
+
+  private static Set<Path> decimalBackfillFiles(Path path) throws IOException {
+    Path data = path.resolve("data");
+    if (!Files.exists(data)) {
+      return Set.of();
+    }
+    try (Stream<Path> files = Files.walk(data)) {
+      return files.filter(Files::isRegularFile).collect(Collectors.toSet());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "dataset, 32, 9, 10000000.00",
+    "fragment, 64, 18, 10000000000000000.00",
+    "merge, 32, 9, 10000000.00"
+  })
+  void testDecimalBackfillOverflowPreservesDataset(
+      String writer, int bitWidth, int precision, String overflow, @TempDir Path tempDir)
+      throws Exception {
+    Path path = tempDir.resolve("decimal_backfill_overflow");
+    int rowsPerFile = writer.equals("dataset") ? 2 : 4;
+    Schema target =
+        new Schema(List.of(Field.nullable("d", new ArrowType.Decimal(precision, 2, bitWidth))));
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDecimalBackfillDataset(
+                path, allocator, LanceConstants.FILE_FORMAT_VERSION_NEXT, 4, rowsPerFile)) {
+      long version = dataset.version();
+      Schema before = dataset.getSchema();
+      Set<Path> files = decimalBackfillFiles(path);
+      assertEquals(4 / rowsPerFile, dataset.getFragments().size());
+      try (ArrowArrayStream stream =
+          decimalBackfillStream(
+              allocator,
+              writer.equals("merge"),
+              rowsPerFile == 2 ? 2 : 1,
+              "1.00",
+              rowsPerFile == 2 ? "2.00" : overflow,
+              overflow,
+              "4.00")) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> addDecimalColumns(dataset, writer, stream, target));
+        assertTrue(
+            error.getMessage().contains("Column 'd' cannot be narrowed"), error.getMessage());
+        assertTrue(
+            error.getMessage().contains("Decimal" + bitWidth + "(" + precision + ", 2)"),
+            error.getMessage());
+      }
+      assertEquals(files, decimalBackfillFiles(path));
+      try (Dataset reopened = Dataset.open(path.toString(), allocator)) {
+        assertEquals(version, reopened.version());
+        assertEquals(before, reopened.getSchema());
+        assertEquals(4, reopened.countRows());
+      }
+    }
+  }
+
+  static Stream<Arguments> invalidDecimalBackfillTargets() {
+    ArrowType.Decimal decimal = new ArrowType.Decimal(9, 2, 32);
+    Field value = Field.nullable("d", decimal);
+    return Stream.of(
+        Arguments.of(new Schema(List.of(value, value)), "declared more than once"),
+        Arguments.of(new Schema(List.of(Field.nullable("missing", decimal))), "missing"),
+        Arguments.of(new Schema(List.of(Field.nullable("tag", decimal))), "expected Decimal128"),
+        Arguments.of(
+            new Schema(List.of(Field.nullable("d", new ArrowType.Decimal(9, 1, 32)))),
+            "same scale"),
+        Arguments.of(
+            new Schema(List.of(Field.nullable("d", new ArrowType.Decimal(9, 2, 16)))), "Decimal16"),
+        Arguments.of(
+            new Schema(List.of(Field.nullable("d", new ArrowType.Decimal(300, 2, 32)))),
+            "Decimal32(300, 2)"),
+        Arguments.of(
+            new Schema(List.of(Field.nullable("d", new ArrowType.Decimal(10, 2, 32)))),
+            "Decimal32(10, 2)"),
+        Arguments.of(
+            new Schema(List.of(Field.nullable("d", new ArrowType.Decimal(9, -1, 32)))), "negative"),
+        Arguments.of(
+            new Schema(List.of(Field.nullable("d", ArrowType.List.INSTANCE))),
+            "plain top-level decimal"),
+        Arguments.of(
+            new Schema(List.of(Field.nullable("d", new OpaqueType(decimal, "opaque", "test")))),
+            "plain top-level decimal"),
+        Arguments.of(new Schema(List.of(Field.nullable("d\0suffix", decimal))), "without NUL"),
+        Arguments.of(new Schema(List.of(Field.nullable("d" + (char) 0xd800, decimal))), "UTF-8"));
+  }
+
+  @ParameterizedTest(name = "{1}")
+  @MethodSource("invalidDecimalBackfillTargets")
+  void testInvalidDecimalBackfillTargetBeforeReading(
+      Schema target, String message, @TempDir Path tempDir) throws Exception {
+    Path path = tempDir.resolve("invalid_target");
+    Schema source =
+        new Schema(
+            List.of(
+                Field.nullable("d", new ArrowType.Decimal(38, 2, 128)),
+                Field.nullable("tag", new ArrowType.Int(32, true))));
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDecimalBackfillDataset(
+                path, allocator, LanceConstants.FILE_FORMAT_VERSION_NEXT, 0, 1);
+        ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+      SchemaOnlyReader reader = new SchemaOnlyReader(allocator, source);
+      Data.exportArrayStream(allocator, reader, stream);
+      long version = dataset.version();
+      try {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> dataset.addColumns(stream, target, Optional.empty()));
+        assertTrue(error.getMessage().contains(message), error.getMessage());
+        assertFalse(reader.requestedBatch);
+        assertEquals(version, dataset.version());
+      } finally {
+        if (stream.snapshot().release != 0) {
+          stream.release();
+        }
+      }
+    }
+  }
+
+  @Test
+  void testMergeJoinKeyCannotBeDeclaredAsNewDecimalColumn(@TempDir Path tempDir) throws Exception {
+    Path path = tempDir.resolve("merge_key");
+    Schema target =
+        new Schema(List.of(Field.nullable("right_id", new ArrowType.Decimal(9, 2, 32))));
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDecimalBackfillDataset(
+                path, allocator, LanceConstants.FILE_FORMAT_VERSION_NEXT, 1, 1);
+        ArrowArrayStream stream = decimalBackfillStream(allocator, true, 1, "1.00")) {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> dataset.getFragments().get(0).mergeColumns(stream, "id", "right_id", target));
+      assertTrue(error.getMessage().contains("right join key"), error.getMessage());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1})
+  void testDecimalBackfillRequiresVersion23(int rows, @TempDir Path tempDir) throws Exception {
+    Path path = tempDir.resolve("decimal_backfill_v22");
+    Schema target = new Schema(List.of(Field.nullable("d", new ArrowType.Decimal(9, 2, 32))));
+    String[] values = rows == 0 ? new String[0] : new String[] {"1.00"};
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDecimalBackfillDataset(path, allocator, "2.2", rows, 1);
+        ArrowArrayStream stream = decimalBackfillStream(allocator, false, 1, values)) {
+      long version = dataset.version();
+      Schema before = dataset.getSchema();
+      Set<Path> files = decimalBackfillFiles(path);
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> dataset.addColumns(stream, target, Optional.empty()));
+      assertTrue(
+          error.getMessage().contains("require data storage version 2.3"), error.getMessage());
+      assertEquals(files, decimalBackfillFiles(path));
+      try (Dataset reopened = Dataset.open(path.toString(), allocator)) {
+        assertEquals(version, reopened.version());
+        assertEquals(before, reopened.getSchema());
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"dataset", "fragment", "merge"})
+  void testDecimalBackfillTargetIsIndependentOfFormatLocale(String writer, @TempDir Path tempDir)
+      throws Exception {
+    Path path = tempDir.resolve("locale_backfill");
+    boolean keyed = writer.equals("merge");
+    ArrowType.Decimal targetType = new ArrowType.Decimal(18, 2, 64);
+    Schema target = new Schema(List.of(Field.nullable("d", targetType)));
+    try (BufferAllocator allocator = new RootAllocator();
+        ArrowArrayStream input = decimalBackfillStream(allocator, keyed, 1, "12.34");
+        Dataset source =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(tempDir.resolve("locale_source").toString())
+                .stream(input)
+                .execute();
+        Dataset dataset =
+            createDecimalBackfillDataset(
+                path, allocator, LanceConstants.FILE_FORMAT_VERSION_NEXT, 1, 1);
+        LanceScanner scanner = source.newScan();
+        ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+      scanner.exportArrowStream(stream.memoryAddress());
+      Locale original = Locale.getDefault(Locale.Category.FORMAT);
+      FragmentMergeResult result = null;
+      try {
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"));
+        if (writer.equals("dataset")) {
+          dataset.addColumns(stream, target, Optional.empty());
+        } else {
+          result = stageDecimalColumns(dataset, writer, stream, target);
+        }
+      } finally {
+        Locale.setDefault(Locale.Category.FORMAT, original);
+      }
+      if (result != null) {
+        commitDecimalColumns(dataset, result);
+      }
+      try (Dataset reopened = Dataset.open(path.toString(), allocator);
+          LanceScanner resultScan = reopened.newScan();
+          ArrowReader resultReader = resultScan.scanBatches()) {
+        assertEquals(targetType, reopened.getSchema().findField("d").getType());
+        assertTrue(resultReader.loadNextBatch());
+        VectorSchemaRoot root = resultReader.getVectorSchemaRoot();
+        assertEquals(new ArrowType.Decimal(18, 2, 128), root.getSchema().findField("d").getType());
+        assertEquals(new BigDecimal("12.34"), ((DecimalVector) root.getVector("d")).getObject(0));
+      }
+    }
+  }
+
+  @Test
+  void testEmptyDecimalTargetAndAllNullDecimalColumn(@TempDir Path tempDir) throws Exception {
+    Path path = tempDir.resolve("empty_decimal_target");
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDecimalBackfillDataset(
+                path, allocator, LanceConstants.FILE_FORMAT_VERSION_NEXT, 1, 1);
+        ArrowArrayStream stream = decimalBackfillStream(allocator, false, 1, "12.34")) {
+      dataset.addColumns(stream, new Schema(List.of()), Optional.empty());
+      assertEquals(new ArrowType.Decimal(38, 2, 128), dataset.getSchema().findField("d").getType());
+      ArrowType.Decimal narrow = new ArrowType.Decimal(9, 2, 32);
+      dataset.addColumns(new Schema(List.of(Field.nullable("all_null", narrow))));
+      assertEquals(narrow, dataset.getSchema().findField("all_null").getType());
+    }
   }
 
   /** Returns every row as a sorted {@code "id=d"} string, so duplicated ids stay visible. */

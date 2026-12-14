@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET};
-use crate::arrow_compat::reject_java_narrow_decimals;
+use crate::arrow_compat::prepare_new_columns_reader;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -225,10 +225,17 @@ pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsByReader(
     java_dataset: JObject,
     arrow_array_stream_addr: jlong,
     batch_size: JObject, // Optional<Long>
+    target_decimal_schema: JObject,
 ) {
     ok_or_throw_without_return!(
         env,
-        inner_add_columns_by_reader(&mut env, java_dataset, arrow_array_stream_addr, batch_size)
+        inner_add_columns_by_reader(
+            &mut env,
+            java_dataset,
+            arrow_array_stream_addr,
+            batch_size,
+            target_decimal_schema,
+        )
     )
 }
 
@@ -237,13 +244,13 @@ fn inner_add_columns_by_reader(
     java_dataset: JObject,
     arrow_array_stream_addr: jlong,
     batch_size: JObject, // Optional<Long>
+    target_decimal_schema: JObject,
 ) -> Result<()> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
 
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
-
-    let transform = NewColumnTransform::Reader(Box::new(reader));
+    let reader = prepare_new_columns_reader(env, reader, &target_decimal_schema, None)?;
+    let transform = NewColumnTransform::Reader(reader);
 
     let batch_size = match env.get_long_opt(&batch_size)? {
         Some(value) => Some(
