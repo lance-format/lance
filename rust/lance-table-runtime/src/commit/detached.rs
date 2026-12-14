@@ -27,7 +27,9 @@ use super::publish::{
     write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{maybe_timeout, timeout_error};
-use super::transaction::{build_config_for_attempt, finish_built_manifest, prepare_attempt};
+use super::transaction::{
+    build_config_for_attempt, commit_attempt_budget, finish_built_manifest, prepare_attempt,
+};
 use super::{CommitHooks, CommitTransactionOptions};
 
 async fn do_commit_detached_transaction(
@@ -112,7 +114,8 @@ async fn do_commit_detached_transaction(
             cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
         }
     };
-    while backoff.attempt() < commit_config.num_retries {
+    let num_attempts = commit_attempt_budget(commit_config);
+    while backoff.attempt() < num_attempts {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
         let attempt_build_config =
@@ -281,6 +284,9 @@ async fn do_commit_detached_transaction(
                                 .into(),
                         ));
                     }
+                }
+                if backoff.attempt() + 1 == num_attempts {
+                    break;
                 }
                 if start.elapsed() > retry_timeout {
                     cleanup_if_unpublished(may_still_land).await;

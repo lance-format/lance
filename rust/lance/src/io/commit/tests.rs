@@ -3689,7 +3689,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         None,
     );
     let commit_config = CommitConfig {
-        num_retries: 1,
+        num_retries: 0,
         ..Default::default()
     };
     let error = commit_transaction(

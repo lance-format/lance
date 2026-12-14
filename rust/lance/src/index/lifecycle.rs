@@ -2020,15 +2020,11 @@ impl DatasetIndexExt for Dataset {
                 let (transaction, requires_unchanged_snapshot) =
                     decide_segment_commit(self, index_name, column, segments.clone()).await?;
                 if !requires_unchanged_snapshot {
-                    // The attempts left after earlier decisions, so all of
-                    // them share one budget.
-                    let commit_config = if attempt == 1 {
-                        CommitConfig::default()
-                    } else {
-                        CommitConfig {
-                            num_retries: budget - attempt + 1,
-                            ..CommitConfig::default()
-                        }
+                    // This decision still gets its first attempt. Only the
+                    // remaining attempts after that one count as retries.
+                    let commit_config = CommitConfig {
+                        num_retries: budget - attempt,
+                        ..CommitConfig::default()
                     };
                     return self
                         .apply_commit(transaction, &Default::default(), &commit_config)

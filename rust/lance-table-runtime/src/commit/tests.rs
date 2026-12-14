@@ -697,7 +697,9 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
     let initial = Arc::new(test_commit_table(2, 1).await);
     let staged = append_transaction(&initial, "staged.lance", &[2]).await;
     let handler = Arc::new(ConflictHandler {
-        conflicts: 2,
+        // Exhaust the full budget of `with_max_retries(2) + 1` attempts so the
+        // resubmission still runs out of retries rather than succeeding.
+        conflicts: 3,
         ..Default::default()
     });
     let builder = CommitBuilder::new(initial.clone())
@@ -739,9 +741,9 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
             "{error}"
         );
         assert!(error.to_string().contains("after 2 retries"), "{error}");
-        assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 3);
         if let Some(logs) = logs {
-            assert_eq!(logs.len(), 2, "{logs:?}");
+            assert_eq!(logs.len(), 3, "{logs:?}");
             assert_conflict_log(
                 &logs[0],
                 log::Level::Debug,
@@ -749,11 +751,110 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
             );
             assert_conflict_log(
                 &logs[1],
+                log::Level::Debug,
+                "Manifest commit conflict retry attempts=2 versions_advanced=0 elapsed_ms=",
+            );
+            assert_conflict_log(
+                &logs[2],
                 log::Level::Info,
-                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=2 versions_advanced=0 elapsed_ms=",
+                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=3 versions_advanced=0 elapsed_ms=",
             );
         }
     }
+}
+
+// `num_retries` promises retries after the first attempt (the builder doc and
+// the sibling `execute_with_retry_and_stages` loop both read it that way), so
+// `with_max_retries(n)` buys n+1 total attempts. These tests pin that budget on
+// both commit loops. They are named so they stay outside the
+// `standalone_manifest_` child-process subset of
+// `manifest_commit_logs_in_isolated_process`.
+
+/// One injected conflict then `with_max_retries(1)` must leave exactly one
+/// retry: the commit succeeds on the second attempt.
+#[tokio::test]
+async fn max_retries_buys_retries_after_the_first_attempt() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler::default());
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_commit_handler(handler.clone())
+        .with_max_retries(1)
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(committed.version_id(), 2);
+    assert_eq!(committed.count_fragments(), 2);
+}
+
+/// `num_retries == 0` keeps its strict one-attempt behavior: a single attempt,
+/// zero retries, and the exhaustion message reports zero retries performed.
+#[rstest::rstest]
+#[case::attached(false, 2)]
+#[case::detached(true, 0)]
+#[tokio::test]
+async fn zero_retries_makes_a_single_attempt(#[case] detached: bool, #[case] version: u64) {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: u32::MAX,
+        ..Default::default()
+    });
+    let error = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(detached)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(0)
+        .with_retry_timeout(Duration::ZERO)
+        .execute(staged)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::CommitConflict { version: actual, .. } if actual == version),
+        "{error}"
+    );
+    assert!(error.to_string().contains("after 0 retries"), "{error}");
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+}
+
+/// The detached loop's random-version collision retry shares the
+/// `num_retries` knob and must buy the same n+1 attempts: one injected
+/// conflict then one retry commits.
+#[tokio::test]
+async fn detached_num_retries_buys_retries_after_the_first_attempt() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler::default());
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(1)
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(committed.count_fragments(), 2);
+}
+
+/// Even with zero retries a detached commit still makes its single first
+/// attempt instead of failing before trying.
+#[tokio::test]
+async fn detached_zero_retries_makes_a_single_attempt() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 0,
+        ..Default::default()
+    });
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(0)
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(committed.count_fragments(), 2);
 }
 
 #[rstest::rstest]
@@ -887,7 +988,12 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
     assert!(object_store.exists(&transaction_file).await.unwrap());
 
     let error = CommitBuilder::new(Arc::new(committed.clone()))
-        .with_commit_handler(Arc::new(ConflictHandler::default()))
+        .with_commit_handler(Arc::new(ConflictHandler {
+            // Conflict on every attempt of the `with_max_retries(1) + 1`
+            // budget so the resubmission still loses after its one retry.
+            conflicts: 2,
+            ..Default::default()
+        }))
         .with_max_retries(1)
         .execute(staged)
         .await
@@ -930,9 +1036,12 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
         .unwrap();
     assert_eq!(recorded.uuid, staged.uuid);
 
-    // The resubmission writes its transaction file, then conclusively loses
-    // publication at a different version and cleans up its own file.
-    let handler = Arc::new(ConflictHandler::default());
+    // Inject a conflict on both attempts. The earlier committed version must
+    // still be readable through its spilled transaction file.
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
     let destination = if is_detached { &initial } else { &committed };
     let error = CommitBuilder::new(Arc::new(destination.clone()))
         .with_detached(is_detached)
@@ -943,7 +1052,7 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
         .unwrap_err();
     assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
     assert!(error.to_string().contains("after 1 retries"), "{error}");
-    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
     assert_eq!(
         initial.latest_version_id().await.unwrap(),
         if is_detached {
