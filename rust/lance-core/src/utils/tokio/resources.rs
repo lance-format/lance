@@ -24,10 +24,6 @@ use super::{global_cpu_runtime, spawn_cpu};
 /// runtime task handles, pool registration, and reservation owners inside the
 /// operation's pool rather than as an unbounded per-task runtime allowance.
 const TASK_CONTROL_HEADROOM_BYTES: usize = 4096;
-/// Inline values need pool registration and owner headers, without the runtime
-/// task handles and pending-future storage reserved by dispatched work.
-const INLINE_CONTROL_HEADROOM_BYTES: usize = 1024;
-
 struct TaskMemory {
     _input_owner: Arc<dyn Send + Sync>,
     _control: Box<dyn Send + Sync>,
@@ -39,7 +35,6 @@ struct TaskMemory {
 #[doc(hidden)]
 pub struct CpuTaskResources {
     _workspace: Box<dyn MemoryLease>,
-    workspace_bytes: usize,
     reserved_bytes: usize,
     // Keep task control charged through workspace/owner destruction.
     _input_and_control: Arc<TaskMemory>,
@@ -54,126 +49,6 @@ pub struct MemoryOwned<T> {
 }
 
 impl<T> MemoryOwned<T> {
-    /// Prepare a small value inline, admitting control space and its backing
-    /// allocations before calling `create`. Use [`cpu_task_with_resources`] for
-    /// substantial CPU work; the same ownership rules apply to both paths.
-    ///
-    /// `backing_bytes` must cover the creation's peak temporary and result backing
-    /// allocations. Existing inputs need separate owners if the result retains
-    /// them. The callback should do short CPU work without I/O or waits.
-    ///
-    /// ```
-    /// # use lance_core::{Result, utils::{memory::MemoryReserver, tokio::MemoryOwned}};
-    /// fn allocate(pool: &dyn MemoryReserver) -> Result<MemoryOwned<Vec<u8>>> {
-    ///     MemoryOwned::try_new(pool, "index metadata", 128, || Ok(vec![0_u8; 128]))
-    /// }
-    /// ```
-    #[doc(hidden)]
-    pub fn try_new(
-        pool: &dyn MemoryReserver,
-        stage: &str,
-        backing_bytes: usize,
-        create: impl FnOnce() -> Result<T>,
-    ) -> Result<Self> {
-        let control_bytes = size_of::<T>()
-            .checked_add(INLINE_CONTROL_HEADROOM_BYTES)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "inline allocation control size overflow: stage={stage}, value_bytes={}",
-                    size_of::<T>(),
-                ))
-            })?;
-        let reserved_bytes = control_bytes.checked_add(backing_bytes).ok_or_else(|| {
-            Error::invalid_input(format!("inline allocation total size overflow: control_bytes={control_bytes}, backing_bytes={backing_bytes}"))
-        })?;
-        let control = pool.reserve("inline allocation control", control_bytes)?;
-        let workspace = pool.reserve_lease(stage, backing_bytes)?;
-        let value = create()?;
-        Ok(Self {
-            value,
-            resources: CpuTaskResources {
-                _input_and_control: Arc::new(TaskMemory {
-                    _input_owner: Arc::new(()),
-                    _control: control,
-                }),
-                _workspace: workspace,
-                workspace_bytes: backing_bytes,
-                reserved_bytes,
-            },
-        })
-    }
-
-    /// Fill a pre-admitted output on the CPU pool, retaining its reservations
-    /// outside the callback through errors, panics, and cancelled awaits.
-    ///
-    /// `temporary_bytes` admits additional workspace that can be freed when the
-    /// callback finishes. The returned value keeps this output's original
-    /// workspace and control, and releases temporary/input owners on
-    /// the async driver. The output's inline envelope cannot grow. The initial
-    /// value and callback captures must contain pure CPU data; retain native
-    /// I/O and reservation owners through `input_owner` instead.
-    ///
-    /// ```
-    /// # use std::sync::Arc;
-    /// # use lance_core::{Result, utils::{memory::MemoryReserver, tokio::MemoryOwned}};
-    /// # async fn example(pool: Arc<dyn MemoryReserver>) -> Result<()> {
-    /// let output = MemoryOwned::<Option<Vec<u8>>>::try_new(
-    ///     pool.as_ref(), "copied output", 1024, || Ok(None))?;
-    /// let output = output.into_cpu_task(pool, "copy", 0, Arc::new(()),
-    ///     |_| Ok(vec![7_u8; 1024]))?.await?;
-    /// assert_eq!(output.value().len(), 1024);
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[doc(hidden)]
-    pub fn into_cpu_task<U, F>(
-        self,
-        pool: Arc<dyn MemoryReserver>,
-        stage: &'static str,
-        temporary_bytes: usize,
-        input_owner: Arc<dyn Send + Sync>,
-        work: F,
-    ) -> Result<ResourceCpuTask<U>>
-    where
-        T: Send + 'static,
-        U: Send + 'static,
-        F: FnOnce(T) -> Result<U> + Send + 'static,
-    {
-        if size_of::<MemoryOwned<U>>() > size_of::<Self>() {
-            return Err(Error::invalid_input(format!(
-                "memory-owned CPU conversion increases inline size: input_bytes={}, output_bytes={}",
-                size_of::<Self>(),
-                size_of::<MemoryOwned<U>>(),
-            )));
-        }
-        let (value, resources) = self.into_parts();
-        // The existing inline-control allowance covers these two small Arc
-        // headers. Task admission separately covers closure/future storage.
-        let resources = Arc::new(resources);
-        let owners = Arc::new((input_owner, resources.clone()));
-        let task =
-            cpu_task_with_resources(pool, stage, temporary_bytes, owners, move || work(value))?;
-        Ok(Box::pin(async move {
-            let result = task.await?;
-            let (value, temporary) = result.into_parts();
-            drop(temporary);
-            MemoryOwned::from_shared_resources(value, resources)
-        }))
-    }
-
-    fn from_shared_resources(value: T, resources: Arc<CpuTaskResources>) -> Result<Self> {
-        match Arc::try_unwrap(resources) {
-            Ok(resources) => Ok(Self { value, resources }),
-            Err(resources) => {
-                drop(value);
-                drop(resources);
-                Err(Error::internal(
-                    "completed CPU output still has temporary reservation owners",
-                ))
-            }
-        }
-    }
-
     /// This value's control and workspace reservations, excluding separately
     /// retained input/schema/model owners. Count an owner only once when sharing
     /// it with `Arc`. This measures reserved allowance, not physical allocation.
@@ -187,40 +62,6 @@ impl<T> MemoryOwned<T> {
     #[doc(hidden)]
     pub fn reserved_bytes(&self) -> usize {
         self.resources.reserved_bytes
-    }
-
-    /// Release temporary workspace in the async driver after CPU completion.
-    /// `backing_bytes` must cover every backing allocation and slice still
-    /// dependent on this owner. Control/input/schema owners remain charged.
-    /// Return `false` if the backend retains the larger original allowance.
-    /// Growing is rejected without changing the value or its reservations.
-    ///
-    /// ```
-    /// # use lance_core::{Result, utils::tokio::MemoryOwned};
-    /// fn retain(mut value: MemoryOwned<Vec<u8>>) -> Result<MemoryOwned<Vec<u8>>> {
-    ///     value.try_shrink_workspace(value.value().capacity())?;
-    ///     Ok(value)
-    /// }
-    /// ```
-    #[doc(hidden)]
-    pub fn try_shrink_workspace(&mut self, backing_bytes: usize) -> Result<bool> {
-        let released = self.resources.workspace_bytes.checked_sub(backing_bytes)
-            .ok_or_else(|| Error::invalid_input(format!(
-                "memory-owned workspace cannot grow: requested_bytes={backing_bytes}, reserved_bytes={}",
-                self.resources.workspace_bytes,
-            )))?;
-        let reserved_bytes = self
-            .resources
-            .reserved_bytes
-            .checked_sub(released)
-            .ok_or_else(|| Error::internal("memory-owned reservation accounting underflow"))?;
-        if self.resources._workspace.try_shrink(backing_bytes)? {
-            self.resources.workspace_bytes = backing_bytes;
-            self.resources.reserved_bytes = reserved_bytes;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
     }
 
     /// Borrow the result while retaining all of its reservations. Any derived
@@ -300,7 +141,6 @@ impl<T: Send + 'static, F: FnOnce() -> Result<T> + Send + 'static> PendingWork<F
             resources: CpuTaskResources {
                 _input_and_control: self.memory,
                 _workspace: workspace,
-                workspace_bytes: self.workspace_bytes,
                 reserved_bytes: self.reserved_bytes,
             },
         };
@@ -441,53 +281,4 @@ where
         result
     }
     .boxed())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::tests::CpuTestPool;
-    use super::*;
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    struct DropProbe {
-        other_owner: Arc<Mutex<Option<Arc<CpuTaskResources>>>>,
-        used: Arc<AtomicUsize>,
-    }
-
-    impl Drop for DropProbe {
-        fn drop(&mut self) {
-            // Simulate another task releasing the last competing owner while
-            // this value's destructor still needs its admitted workspace.
-            drop(self.other_owner.lock().unwrap().take());
-            assert!(self.used.load(Ordering::Relaxed) > 0);
-        }
-    }
-
-    #[test]
-    fn shared_cpu_result_drops_value_before_error_owner() {
-        let pool = CpuTestPool {
-            used: Arc::default(),
-            limit: 16 << 10,
-        };
-        let other_owner = Arc::new(Mutex::new(None));
-        let output = MemoryOwned::try_new(&pool, "test output", 1024, || {
-            Ok(DropProbe {
-                other_owner: other_owner.clone(),
-                used: pool.used.clone(),
-            })
-        })
-        .unwrap();
-        let (value, resources) = output.into_parts();
-        let resources = Arc::new(resources);
-        *other_owner.lock().unwrap() = Some(resources.clone());
-        let error = MemoryOwned::from_shared_resources(value, resources)
-            .err()
-            .unwrap();
-        assert!(matches!(error, Error::Internal { .. }));
-        assert!(error.to_string().contains("temporary reservation owners"));
-        assert_eq!(pool.used.load(Ordering::Relaxed), 0);
-    }
 }

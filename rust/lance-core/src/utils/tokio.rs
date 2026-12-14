@@ -1361,78 +1361,6 @@ mod tests {
         assert_eq!(pool.used.load(Ordering::Acquire), 0);
     }
 
-    #[rstest]
-    #[case::success(false)]
-    #[case::error(true)]
-    #[tokio::test]
-    async fn test_resource_cpu_precharged_output_releases_temporary_inputs(#[case] fail: bool) {
-        let pool = Arc::new(CpuTestPool {
-            used: Arc::default(),
-            limit: 64 * 1024,
-        });
-        let input = Arc::new(
-            MemoryOwned::try_new(pool.as_ref(), "input", 8192, || Ok(vec![7_u8; 16])).unwrap(),
-        );
-        let output =
-            MemoryOwned::<Option<Vec<u8>>>::try_new(pool.as_ref(), "output", 64, || Ok(None))
-                .unwrap();
-        let work_input = input.clone();
-        let task = output
-            .into_cpu_task(pool.clone(), "precharged output", 4096, input, move |_| {
-                if fail {
-                    Err(Error::execution("copy failed"))
-                } else {
-                    Ok(work_input.value().clone())
-                }
-            })
-            .unwrap();
-        let output = task.await;
-        if let Ok(output) = &output {
-            assert_eq!(pool.used.load(Ordering::Acquire), output.reserved_bytes());
-        }
-        if fail {
-            let error = output.err().unwrap();
-            assert!(matches!(error, Error::Execution { .. }));
-            assert!(error.to_string().contains("copy failed"));
-        } else {
-            assert_eq!(output.unwrap().value().as_slice(), &[7_u8; 16]);
-        }
-        assert_eq!(pool.used.load(Ordering::Acquire), 0);
-    }
-
-    #[tokio::test]
-    async fn test_resource_cpu_precharged_output_panic_releases_on_driver() {
-        let pool = Arc::new(CpuTestPool {
-            used: Arc::default(),
-            limit: 64 * 1024,
-        });
-        let dropped_on_cpu = Arc::new(AtomicBool::new(false));
-        let output =
-            MemoryOwned::<Option<Vec<u8>>>::try_new(pool.as_ref(), "output", 64, || Ok(None))
-                .unwrap();
-        let task = output
-            .into_cpu_task(
-                pool.clone(),
-                "panicking output",
-                4096,
-                Arc::new(CpuOwnerDropObserver(dropped_on_cpu.clone())),
-                |_| -> Result<Vec<u8>> {
-                    RESOURCE_CPU_WORKER.set(true);
-                    panic!("precharged output panic");
-                },
-            )
-            .unwrap();
-        let panic = tokio::spawn(async move { task.await.map(drop) })
-            .await
-            .unwrap_err()
-            .into_panic();
-        assert_eq!(
-            *panic.downcast::<&str>().unwrap(),
-            "precharged output panic"
-        );
-        assert_eq!(pool.used.load(Ordering::Acquire), 0);
-        assert!(!dropped_on_cpu.load(Ordering::Acquire));
-    }
     #[tokio::test]
     async fn test_resource_cpu_task_large_inline_result_fits() {
         let pool = Arc::new(CpuTestPool {
@@ -1449,131 +1377,23 @@ mod tests {
         drop(result);
         assert_eq!(pool.used.load(Ordering::Relaxed), 0);
     }
-    #[rstest]
-    #[case::success(false)]
-    #[case::error(true)]
-    #[test]
-    fn test_inline_memory_owned_value(#[case] fail_creation: bool) {
-        let pool = CpuTestPool {
-            used: Arc::default(),
-            limit: 16 * 1024,
-        };
-        let value = MemoryOwned::try_new(&pool, "inline metadata", 128, || {
-            if fail_creation {
-                Err(Error::execution("inline creation failed"))
-            } else {
-                Ok(vec![7_u8; 128])
-            }
-        });
-        if fail_creation {
-            let error = value.err().unwrap();
-            assert!(matches!(error, Error::Execution { .. }));
-            assert!(error.to_string().contains("inline creation failed"));
-        } else {
-            let value = value.unwrap();
-            assert_eq!(value.value(), &[7_u8; 128]);
-            assert!(pool.used.load(Ordering::Relaxed) > 128);
-            let (value, resources) = value.into_parts();
-            drop(value);
-            assert!(pool.used.load(Ordering::Relaxed) > 128);
-            drop(resources);
-        }
-        assert_eq!(pool.used.load(Ordering::Relaxed), 0);
-    }
 
-    #[rstest]
-    #[case::control(16, "inline allocation control")]
-    #[case::backing(2048, "inline metadata")]
     #[test]
-    fn test_inline_memory_owned_admission_precedes_allocation(
-        #[case] limit: usize,
-        #[case] stage: &str,
-    ) {
-        let pool = CpuTestPool {
-            used: Arc::default(),
-            limit,
-        };
-        let error = MemoryOwned::<Vec<u8>>::try_new(&pool, "inline metadata", 4096, || {
-            panic!("allocation must not run before admission")
-        })
-        .err()
-        .unwrap();
-        assert!(matches!(error, Error::Execution { .. }));
-        assert!(error.to_string().contains(stage));
-        assert_eq!(pool.used.load(Ordering::Relaxed), 0);
-    }
-    #[test]
-    fn test_resource_cpu_task_refuses_larger_output_envelope() {
-        let pool = Arc::new(CpuTestPool {
-            used: Arc::default(),
-            limit: 16 * 1024,
-        });
-        let value = MemoryOwned::try_new(pool.as_ref(), "small output", 0, || Ok(0_u8)).unwrap();
-        let error = value
-            .into_cpu_task(
-                pool.clone(),
-                "larger output",
-                0,
-                Arc::new(()),
-                |_| -> Result<[u8; 8192]> {
-                    panic!("larger result must be rejected before dispatch")
-                },
-            )
-            .err()
-            .unwrap();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("inline size"));
-        assert_eq!(pool.used.load(Ordering::Relaxed), 0);
-    }
-
-    #[rstest::rstest]
-    #[case::inline(false)]
-    #[case::cpu(true)]
-    #[test]
-    fn test_memory_owned_total_allowance_overflow(#[case] cpu: bool) {
+    fn test_resource_cpu_task_total_allowance_overflow() {
         let pool = Arc::new(CpuTestPool {
             used: Arc::default(),
             limit: usize::MAX,
         });
-        let result = if cpu {
-            cpu_task_with_resources(
-                pool.clone(),
-                "overflow",
-                usize::MAX,
-                Arc::new(()),
-                || -> Result<()> { panic!("overflow must fail before CPU dispatch") },
-            )
-            .map(drop)
-        } else {
-            MemoryOwned::try_new(pool.as_ref(), "overflow", usize::MAX, || -> Result<()> {
-                panic!("overflow must fail before allocation")
-            })
-            .map(drop)
-        };
-        let error = result.unwrap_err();
+        let result = cpu_task_with_resources(
+            pool.clone(),
+            "overflow",
+            usize::MAX,
+            Arc::new(()),
+            || -> Result<()> { panic!("overflow must fail before CPU dispatch") },
+        );
+        let error = result.err().unwrap();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("total size overflow"));
-        assert_eq!(pool.used.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn test_memory_owned_fixed_lease_retains_original_allowance() {
-        let pool = CpuTestPool {
-            used: Arc::default(),
-            limit: 16 * 1024,
-        };
-        let mut value =
-            MemoryOwned::try_new(&pool, "fixed workspace", 1024, || Ok(vec![1_u8; 128])).unwrap();
-        let reserved = value.reserved_bytes();
-        assert!(!value.try_shrink_workspace(128).unwrap());
-        assert_eq!(value.reserved_bytes(), reserved);
-        assert_eq!(pool.used.load(Ordering::Relaxed), reserved);
-        let error = value.try_shrink_workspace(1025).unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("workspace cannot grow"));
-        assert_eq!(value.value(), &[1_u8; 128]);
-        assert_eq!(pool.used.load(Ordering::Relaxed), reserved);
-        drop(value);
         assert_eq!(pool.used.load(Ordering::Relaxed), 0);
     }
 
