@@ -3509,7 +3509,7 @@ mod integration_tests {
 
         // The base version read before compaction still needs generation 1.
         assert_eq!(
-            read_lsm(before_compaction, &snapshot, &dir_id).await,
+            Box::pin(read_lsm(before_compaction, &snapshot, &dir_id)).await,
             (
                 vec![
                     (1, "gen1_1".to_string()),
@@ -3522,7 +3522,7 @@ mod integration_tests {
             )
         );
         assert_eq!(
-            read_lsm(Arc::new(after_compaction), &snapshot, &dir_id).await,
+            Box::pin(read_lsm(Arc::new(after_compaction), &snapshot, &dir_id)).await,
             (
                 vec![(2, "gen2_2".to_string()), (3, "base_3".to_string())],
                 2,
