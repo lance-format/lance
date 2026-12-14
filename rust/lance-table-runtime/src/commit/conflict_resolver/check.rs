@@ -220,11 +220,16 @@ impl<'a> TransactionRebase<'a> {
                         Ok(())
                     }
                 }
-                Operation::DataReplacement { replacements, .. } => {
-                    if replacements
-                        .iter()
-                        .map(|r| r.0)
-                        .any(|id| self.modified_fragment_ids.contains(&id))
+                Operation::DataReplacement {
+                    replacements,
+                    data_change,
+                } => {
+                    // A repack preserves the values read by the delete and
+                    // the physical offsets used by its deletion vector.
+                    if *data_change
+                        && replacements
+                            .iter()
+                            .any(|replacement| self.modified_fragment_ids.contains(&replacement.0))
                     {
                         Err(self.retryable_conflict_err(other_transaction, other_version))
                     } else {

@@ -73,6 +73,20 @@ impl<'a> TransactionRebase<'a> {
 
     async fn finish_delete_update(mut self, dataset: &Table) -> Result<Transaction> {
         self.check_row_history(dataset).await?;
+        if let Operation::Delete {
+            updated_fragments, ..
+        } = &mut self.transaction.operation
+        {
+            for updated in updated_fragments {
+                if let Some(current) = dataset.manifest.find_present_fragment(updated.id)
+                    && updated.files != current.files
+                {
+                    // The manifest applies only the deletion file to the current
+                    // fragment. Record its file layout for later conflict checks.
+                    updated.files.clone_from(&current.files);
+                }
+            }
+        }
         if dataset.manifest.uses_stable_row_ids()
             && let Operation::Update {
                 updated_fragments,
