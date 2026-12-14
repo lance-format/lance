@@ -27,6 +27,7 @@ use lance_table::format::overlay::staleness::{
 };
 use lance_table::format::{DataFile, Fragment, IndexMetadata};
 use lance_table::system_index::is_system_index;
+use lance_table_runtime::Table;
 use lance_table_runtime::commit::load_all_indices_from_metadata;
 use object_store::path::Path;
 use prost::Message;
@@ -343,22 +344,68 @@ impl Dataset {
         self.collect_index_scan_statistics(&names, options).await
     }
 
+    /// Inspect every registered data index at this snapshot.
+    ///
+    /// Indices are returned in order of first registration in the stored
+    /// index section. System indices are not included. Unlike
+    /// `load_indices`, this includes indices that the query listing
+    /// omits, such as one whose segments cover no live fragment after a
+    /// rewrite (reported with empty coverage when coverage derivation is
+    /// requested) or one this build cannot read. Read costs and options are
+    /// the same as for [Self::index_scan_statistics]; by default, only the
+    /// pinned manifest may be read.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::index::{IndexScanStatistics, IndexScanStatisticsOptions};
+    /// # async fn inspect(dataset: &Dataset) -> Result<Vec<IndexScanStatistics>> {
+    /// dataset.list_index_scan_statistics(IndexScanStatisticsOptions::default()).await
+    /// # }
+    /// ```
+    pub async fn list_index_scan_statistics(
+        &self,
+        options: IndexScanStatisticsOptions,
+    ) -> Result<Vec<IndexScanStatistics>> {
+        validate_scan_options(options)?;
+        let table = self.table_view().to_table();
+        let registered = table.load_index_metadata().await?;
+        let mut seen = HashSet::new();
+        let names = registered
+            .iter()
+            .filter(|segment| !is_system_index(segment))
+            .map(|segment| segment.name.as_str())
+            .filter(|name| seen.insert(*name))
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.collect_registered_scan_statistics(&table, &registered, &names, options)
+            .await
+    }
+
     async fn collect_index_scan_statistics(
         &self,
         names: &[&str],
         options: IndexScanStatisticsOptions,
     ) -> Result<Vec<IndexScanStatistics>> {
-        if options.include_partition_bytes && !options.include_segment_stats {
-            return Err(Error::invalid_input(
-                "include_partition_bytes requires include_segment_stats",
-            ));
-        }
+        validate_scan_options(options)?;
         if names.is_empty() {
             return Ok(Vec::new());
         }
         let table = self.table_view().to_table();
         let registered = table.load_index_metadata().await?;
-        let groups = group_registered_indices(&registered, names)?;
+        self.collect_registered_scan_statistics(&table, &registered, names, options)
+            .await
+    }
+
+    async fn collect_registered_scan_statistics(
+        &self,
+        table: &Table,
+        registered: &Arc<Vec<IndexMetadata>>,
+        names: &[&str],
+        options: IndexScanStatisticsOptions,
+    ) -> Result<Vec<IndexScanStatistics>> {
+        let groups = group_registered_indices(registered, names)?;
         let has_reuse = registered
             .iter()
             .any(|segment| segment.name == FRAG_REUSE_INDEX_NAME);
@@ -366,7 +413,7 @@ impl Dataset {
             if (options.include_segment_stats || options.include_coverage_gaps) && has_reuse {
                 let hook = crate::io::commit::LanceCommitHook::new(self.session.clone());
                 let indices =
-                    load_all_indices_from_metadata(&table, registered.clone(), Some(&hook)).await?;
+                    load_all_indices_from_metadata(table, registered.clone(), Some(&hook)).await?;
                 Some(self.derive_index_listing(indices).await?)
             } else {
                 None
@@ -508,6 +555,15 @@ impl Dataset {
         }
         Ok(stats)
     }
+}
+
+fn validate_scan_options(options: IndexScanStatisticsOptions) -> Result<()> {
+    if options.include_partition_bytes && !options.include_segment_stats {
+        return Err(Error::invalid_input(
+            "include_partition_bytes requires include_segment_stats",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_scan_group(segments: &[&IndexMetadata], context: &str) -> Result<()> {
