@@ -56,10 +56,10 @@ use lance_file::reader::ReadEstimates;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
-use lance_table::format::DataFile;
+use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::ReadBatchFut;
 
-use crate::fragment::{FileFragment, FragReadConfig, GenericFileReader};
+use crate::fragment::{FileFragment, FragReadConfig, FragmentReadContext, GenericFileReader};
 use crate::read_budget::DecodedColumnWidths;
 
 /// The plan for merging one field's overlays into one batch: which source (base or
@@ -420,7 +420,17 @@ impl OverlayReadPlanner {
 /// from the newest overlay covering any descendant field. Each contributing overlay
 /// *file* appears once in `files`, shared by every atomic field it covers.
 pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<OverlayReadPlanner> {
-    let overlays = &fragment.metadata().overlays;
+    plan_overlays_for_schema(fragment.schema(), fragment.metadata(), projection)
+}
+
+/// Plan `fragment`'s overlay resolution for a projection from schema and coverage metadata
+/// alone, without constructing a [`Table`](crate::Table) or [`FileFragment`].
+pub fn plan_overlays_for_schema(
+    full_schema: &Schema,
+    fragment: &Fragment,
+    projection: &Schema,
+) -> Result<OverlayReadPlanner> {
+    let overlays = &fragment.overlays;
     debug_assert!(
         overlays
             .windows(2)
@@ -440,7 +450,6 @@ pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<Ove
         atomic_field_id: i32,
         is_value_projected: bool,
     }
-    let full_schema = fragment.schema();
     let mut atomic_field_infos: Vec<AtomicFieldInfo> = Vec::new();
     let mut leaf_to_atomic_field: HashMap<i32, usize> = HashMap::new();
     for projected_top in &projection.fields {
@@ -860,6 +869,28 @@ pub async fn resolve_overlays(
     read_config: &FragReadConfig,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<Vec<LoadedAtomicField>> {
+    resolve_overlays_with_context(
+        planner,
+        selection,
+        fragment.read_context(),
+        fragment.metadata(),
+        read_config,
+        io_stats,
+    )
+    .await
+}
+
+/// Like [`resolve_overlays`], opening overlay files through a commit-free
+/// [`FragmentReadContext`] and [`Fragment`] metadata without [`Table`](crate::Table)
+/// or [`FileFragment`].
+pub async fn resolve_overlays_with_context(
+    planner: &OverlayReadPlanner,
+    selection: &OverlayReadSelection,
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    read_config: &FragReadConfig,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> Result<Vec<LoadedAtomicField>> {
     // A file is opened only if some atomic field it covers has cells among the requested rows.
     // This is the row-selection pruning: overlays outside the read are skipped.
     let mut file_needed = vec![false; planner.files.len()];
@@ -893,8 +924,9 @@ pub async fn resolve_overlays(
                         .as_ref()
                         .map(|reader| PlannedOverlayFile::reader_with_stats(reader, io_stats)));
                 }
-                Ok(fragment
+                Ok(ctx
                     .open_reader(
+                        fragment,
                         &file.data_file,
                         Some(&file.open_projection),
                         read_config,
@@ -937,10 +969,11 @@ pub async fn resolve_overlays(
 /// Ranking the ends of each range maps it to a dense range in the overlay file
 /// without enumerating the selected rows. Include possibly shadowed values so
 /// budgeting need not build per-row routing before the read is admitted.
-pub(crate) async fn estimate_overlay_reads(
+pub(crate) async fn estimate_overlay_reads_with_context(
     planner: &OverlayReadPlanner,
     ranges: &[Range<u64>],
-    fragment: &FileFragment,
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
     read_config: &FragReadConfig,
     io_stats: Option<&Arc<dyn IoStatsRecorder>>,
     widths: Option<&DecodedColumnWidths>,
@@ -966,15 +999,15 @@ pub(crate) async fn estimate_overlay_reads(
                 let reader = file
                     .estimate_reader
                     .get_or_try_init(|| async {
-                        fragment
-                            .open_overlay_reader_for_estimate(
-                                &file.data_file,
-                                &file.open_projection,
-                                read_config,
-                                io_stats.cloned(),
-                            )
-                            .await
-                            .map(|reader| reader.map(Arc::from))
+                        ctx.open_overlay_reader_for_estimate(
+                            fragment,
+                            &file.data_file,
+                            &file.open_projection,
+                            read_config,
+                            io_stats.cloned(),
+                        )
+                        .await
+                        .map(|reader| reader.map(Arc::from))
                     })
                     .await?;
                 let Some(reader) = reader else {
