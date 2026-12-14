@@ -76,7 +76,7 @@ impl<'a> Window<'a> {
     }
 
     /// Whether `part` differs between the `since` and the latest manifest.
-    fn changed(&self, part: &Part) -> bool {
+    pub(super) fn changed(&self, part: &Part) -> bool {
         let (since, latest) = (self.since, self.latest);
         match part {
             Part::FragmentExists(id) => {
