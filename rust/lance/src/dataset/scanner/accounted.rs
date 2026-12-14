@@ -37,7 +37,7 @@ impl Scanner {
             .as_deref()
             .unwrap_or_else(|| self.dataset.fragments().as_slice());
         if store.scheme() != "file"
-            || !store.range_readers_may_pin_local_files()
+            || !store.has_direct_local_paths()
             || self.filter.expr_filter.is_some()
             || self.filter.query_filter.is_some()
             || self.nearest.is_some()

@@ -18,9 +18,8 @@ use super::read_exact_at;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
-use super::{LocalObjectReader, open_reader_file};
+use super::{LocalObjectReader, to_local_path};
 use crate::{
-    object_store::rooted_local::RootedLocal,
     traits::{ByteStream, buffer_length},
     utils::tracking_store::IOTracker,
 };
@@ -56,7 +55,6 @@ impl LocalObjectReader {
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
         pool: Arc<dyn MemoryReserver>,
-        root: Option<Arc<RootedLocal>>,
     ) -> lance_core::Result<Box<dyn crate::traits::Reader>> {
         let bytes = path
             .as_ref()
@@ -68,7 +66,7 @@ impl LocalObjectReader {
         let path = path.clone();
         let reader_pool = pool.clone();
         io_task_with_resources(pool, "local file open", move || {
-            let file = open_reader_file(&path, root.as_deref(), false).map_err(|error| {
+            let file = File::open(to_local_path(&path)).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     Error::not_found(path.to_string())
                 } else {

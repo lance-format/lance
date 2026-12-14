@@ -3267,9 +3267,7 @@ mod tests {
             use_lite_scheduler: Some(lite),
             ..SchedulerConfig::new(4096)
         };
-        let root = Path::from_filesystem_path(directory.path()).unwrap();
-        let store = Arc::new(ObjectStore::local()).scoped_to(&root).unwrap();
-        let scheduler = ScanScheduler::new(store, config)
+        let scheduler = ScanScheduler::new(Arc::new(ObjectStore::local()), config)
             .with_memory_reserver(pool.clone())
             .unwrap();
         let mut reader = scheduler
