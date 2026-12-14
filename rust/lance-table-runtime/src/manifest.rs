@@ -1427,6 +1427,15 @@ fn unquote_etag(etag: &str) -> &str {
         .unwrap_or(etag)
 }
 
+/// Compare two strong manifest ETags for the given object-store scheme.
+///
+/// Azure Blob XML listings return bare ETags while HTTP GET/HEAD/PUT return the
+/// same validator wrapped in quotes.
+pub fn manifest_etags_match(scheme: &str, expected: &str, observed: &str) -> bool {
+    expected == observed
+        || (matches!(scheme, "az" | "abfss") && unquote_etag(expected) == unquote_etag(observed))
+}
+
 fn catch_up_snapshot_location<'a>(
     scheme: &str,
     listed: &'a ManifestLocation,
@@ -1439,12 +1448,7 @@ fn catch_up_snapshot_location<'a>(
     let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
     let mut expected_lfs_oid = None;
     let same_etag = match (expected, observed) {
-        (Some(expected), Some(observed)) if expected == observed => true,
-        // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
-        (Some(expected), Some(observed))
-            if matches!(scheme, "az" | "abfss")
-                && unquote_etag(expected) == unquote_etag(observed) =>
-        {
+        (Some(expected), Some(observed)) if manifest_etags_match(scheme, expected, observed) => {
             true
         }
         // The Hub lists an LFS SHA-256 OID. Its download can report a Xet hash instead.

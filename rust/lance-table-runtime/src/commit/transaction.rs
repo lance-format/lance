@@ -818,6 +818,21 @@ async fn ensure_base_manifest_unchanged(
     observed_latest: Option<&ManifestLocation>,
     observed_base: Option<&ManifestLocation>,
 ) -> Result<()> {
+    ensure_base_manifest_unchanged_for_scheme(
+        base.state.object_store.scheme(),
+        base,
+        observed_latest,
+        observed_base,
+    )
+    .await
+}
+
+pub(super) async fn ensure_base_manifest_unchanged_for_scheme(
+    scheme: &str,
+    base: &Table,
+    observed_latest: Option<&ManifestLocation>,
+    observed_base: Option<&ManifestLocation>,
+) -> Result<()> {
     let expected = &base.state.manifest_location;
     let Some(observed_base) = observed_base else {
         // The listing covered every version >= expected.version. If no version
@@ -891,11 +906,13 @@ async fn ensure_base_manifest_unchanged(
     };
 
     match current_etag.as_deref() {
-        Some(current) if current != expected_etag => Err(Error::prerequisite_failed(format!(
-            "the manifest of version {} was replaced since this transaction read it: the \
-             dataset was recreated at this location",
-            expected.version
-        ))),
+        Some(current) if !crate::manifest::manifest_etags_match(scheme, expected_etag, current) => {
+            Err(Error::prerequisite_failed(format!(
+                "the manifest of version {} was replaced since this transaction read it: the \
+                 dataset was recreated at this location",
+                expected.version
+            )))
+        }
         _ => Ok(()),
     }
 }
