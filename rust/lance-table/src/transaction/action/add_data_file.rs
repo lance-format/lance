@@ -3,7 +3,7 @@
 
 //! Add a data file to a fragment.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::{DataFile, pb, pb_actions};
@@ -134,7 +134,7 @@ impl AddDataFile {
         self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let fragment_id = state.resolve_fragment(self.fragment)?;
         if self.data_change {
             state.reject_data_change_to_rearranged(fragment_id, "AddDataFile")?;
@@ -247,11 +247,21 @@ impl AddDataFile {
 
     /// The data of every committed field the file backs, in the fragment it is
     /// attached to. A file backing only minted fields writes nothing.
+    ///
+    /// TODO: in a minted fragment, adapt to a drop that landed first by
+    /// leaving the field out of the file, except in a legacy V1 file, whose
+    /// reader places columns by field position.
+    ///
+    /// New values also supersede the field's overlays in a committed fragment;
+    /// see [`Footprint::supersede_overlays`].
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        footprint.write_field_data(
+            self.fragment,
+            self.field_ids.iter().copied(),
+            self.data_change,
+        );
         if self.data_change {
-            footprint.write_field_data(self.fragment, self.field_ids.iter().copied());
-        } else {
-            footprint.move_field_data(self.fragment, self.field_ids.iter().copied());
+            footprint.supersede_overlays(self.fragment, self.field_ids.iter().copied());
         }
     }
 }

@@ -105,8 +105,9 @@ impl DocType {
 /// Lance full text search tokenizer.
 ///
 /// Search text and indexed documents can require different tokenization. For JSON:
-/// 1. Query text is a triplet <path,type,value>, something like `a.b,str,123`. We shouldn't use
-///    json in search, because it would be too complicated.
+/// 1. Legacy query text uses `path,type,value` triplets separated by `;`.
+///    [`MatchQuery::with_json_path`](crate::scalar::inverted::query::MatchQuery::with_json_path)
+///    keeps literal string queries separate from their JSON paths.
 /// 2. Document text is a json string.
 pub trait LanceTokenizer: Send + Sync + std::fmt::Debug {
     /// Tokenize query text for search.
@@ -134,6 +135,19 @@ pub trait LanceTokenizer: Send + Sync + std::fmt::Debug {
     }
     /// Clone the tokenizer.
     fn box_clone(&self) -> Box<dyn LanceTokenizer>;
+    /// Return a tokenizer when explicit fuzzy queries require a different syntax.
+    /// Text reuses the configured analyzer. JSON restricts queries to triplets.
+    ///
+    /// ```
+    /// use lance_index::scalar::InvertedIndexParams;
+    ///
+    /// let tokenizer = InvertedIndexParams::code().split_identifiers(true).build()?;
+    /// assert!(tokenizer.explicit_fuzzy_query_tokenizer().is_none());
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn explicit_fuzzy_query_tokenizer(&self) -> Option<Box<dyn LanceTokenizer>> {
+        None
+    }
     /// Get document type.
     fn doc_type(&self) -> DocType;
     /// Get the JSON tokenization mode, if this tokenizer handles JSON documents.
@@ -243,6 +257,7 @@ pub struct JsonTokenizer {
     tokenizer: TextAnalyzer,
     mode: JsonTokenizerMode,
     disable_cross_array_unnest: bool,
+    is_legacy_query_syntax: bool,
 }
 
 impl JsonTokenizer {
@@ -251,7 +266,25 @@ impl JsonTokenizer {
             tokenizer,
             mode: JsonTokenizerMode::SingleDocument,
             disable_cross_array_unnest: false,
+            is_legacy_query_syntax: false,
         }
+    }
+
+    /// Restrict search queries to the legacy triplet syntax.
+    ///
+    /// Explicit fuzzy search uses this mode because its value-prefix handling
+    /// cannot safely expand terms for arbitrary JSON paths.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::tokenizer::document_tokenizer::JsonTokenizer;
+    /// use lance_tokenizer::{SimpleTokenizer, TextAnalyzer};
+    ///
+    /// let analyzer = TextAnalyzer::builder(SimpleTokenizer::default()).build();
+    /// let tokenizer = JsonTokenizer::new(analyzer).with_legacy_query_syntax();
+    /// ```
+    pub fn with_legacy_query_syntax(mut self) -> Self {
+        self.is_legacy_query_syntax = true;
+        self
     }
 
     #[doc(hidden)]
@@ -284,6 +317,10 @@ impl std::fmt::Debug for JsonTokenizer {
 
 impl LanceTokenizer for JsonTokenizer {
     fn token_stream_for_search<'a>(&'a mut self, query_text: &'a str) -> BoxTokenStream<'a> {
+        if self.is_legacy_query_syntax && query_text.starts_with(JSON_QUERY_PREFIX) {
+            return BoxTokenStream::new(OwnedTokenStream::new(Vec::new()))
+                .with_error("json_path requires fuzziness=0 and prefix_length=0");
+        }
         match flatten_triplet(query_text, self.mode, &mut self.tokenizer) {
             Ok(tokens) => BoxTokenStream::new(OwnedTokenStream::new(tokens)),
             Err(error) => BoxTokenStream::new(OwnedTokenStream::new(Vec::new())).with_error(error),
@@ -337,9 +374,42 @@ impl LanceTokenizer for JsonTokenizer {
         DocType::Json
     }
 
+    fn explicit_fuzzy_query_tokenizer(&self) -> Option<Box<dyn LanceTokenizer>> {
+        Some(Box::new(self.clone().with_legacy_query_syntax()))
+    }
+
     fn json_tokenizer_mode(&self) -> Option<JsonTokenizerMode> {
         Some(self.mode)
     }
+}
+
+// The reserved type cannot start a valid legacy triplet, so existing queries
+// never change meaning when this structured form is recognized.
+const JSON_QUERY_PREFIX: &str = ",json,";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonStringQuery {
+    json_path: String,
+    query: String,
+}
+
+pub(crate) fn is_json_path_query(text: &str) -> bool {
+    // Ordinary text can start with this prefix. Validate the payload before
+    // treating the query as a JSON-path match.
+    text.strip_prefix(JSON_QUERY_PREFIX)
+        .is_some_and(|payload| serde_json::from_str::<JsonStringQuery>(payload).is_ok())
+}
+
+pub(crate) fn encode_json_query(json_path: &str, query: &str) -> lance_core::Result<String> {
+    let query = JsonStringQuery {
+        json_path: json_path.to_owned(),
+        query: query.to_owned(),
+    };
+    Ok(format!(
+        "{JSON_QUERY_PREFIX}{}",
+        serde_json::to_string(&query)?
+    ))
 }
 
 fn flatten_triplet(
@@ -348,7 +418,19 @@ fn flatten_triplet(
     tokenizer: &mut TextAnalyzer,
 ) -> Result<Vec<Token>, String> {
     let mut token_vec = Vec::new();
-    let mut idx = 0;
+    if let Some(payload) = text.strip_prefix(JSON_QUERY_PREFIX) {
+        let query: JsonStringQuery = serde_json::from_str(payload)
+            .map_err(|error| format!("Invalid structured JSON FTS query: {error}"))?;
+        append_query_tokens(
+            &query.json_path,
+            "str",
+            &query.query,
+            mode,
+            tokenizer,
+            &mut token_vec,
+        )?;
+        return Ok(token_vec);
+    }
 
     for triple in text.split(';') {
         let parts: Vec<&str> = triple.splitn(3, ',').collect();
@@ -358,53 +440,59 @@ fn flatten_triplet(
         let field = parts[0];
         let v_type = parts[1];
         let value = parts[2];
-        let (field, index_tokens) = match mode {
-            JsonTokenizerMode::SingleDocument => (field.to_string(), Vec::new()),
-            JsonTokenizerMode::FlattenedSubDocs => normalize_flattened_json_path(field)?,
-        };
+        append_query_tokens(field, v_type, value, mode, tokenizer, &mut token_vec)?;
+    }
+    Ok(token_vec)
+}
 
-        for index_token in index_tokens {
+fn append_query_tokens(
+    field: &str,
+    v_type: &str,
+    value: &str,
+    mode: JsonTokenizerMode,
+    tokenizer: &mut TextAnalyzer,
+    token_vec: &mut Vec<Token>,
+) -> Result<(), String> {
+    let (field, index_tokens) = match mode {
+        JsonTokenizerMode::SingleDocument => (field.to_string(), Vec::new()),
+        JsonTokenizerMode::FlattenedSubDocs => normalize_flattened_json_path(field)?,
+    };
+
+    for index_token in index_tokens {
+        token_vec.push(Token {
+            offset_from: 0,
+            offset_to: 0,
+            position: token_vec.len(),
+            text: index_token,
+            position_length: 1,
+        });
+    }
+
+    match v_type {
+        "number" | "bool" | "null" => {
             token_vec.push(Token {
                 offset_from: 0,
                 offset_to: 0,
-                position: idx,
-                text: index_token,
+                position: token_vec.len(),
+                text: format!("{},{},{}", field, v_type, value),
                 position_length: 1,
             });
-            idx += 1;
         }
-
-        match v_type {
-            "number" | "bool" | "null" => {
-                let token = Token {
+        "str" => {
+            let mut tokens = tokenizer.token_stream(value);
+            while let Some(token) = tokens.next() {
+                token_vec.push(Token {
                     offset_from: 0,
                     offset_to: 0,
-                    position: idx,
-                    text: format!("{},{},{}", field, v_type, value),
+                    position: token_vec.len(),
+                    text: format!("{},{},{}", field, v_type, token.text),
                     position_length: 1,
-                };
-                token_vec.push(token);
-                idx += 1;
-            }
-            "str" => {
-                let mut tokens = tokenizer.token_stream(value);
-                while let Some(token) = tokens.next() {
-                    token_vec.push(Token {
-                        offset_from: 0,
-                        offset_to: 0,
-                        position: idx,
-                        text: format!("{},{},{}", field, v_type, token.text),
-                        position_length: 1,
-                    });
-                    idx += 1;
-                }
-            }
-            _ => {
-                return Err(format!("Invalid triple type: {}", v_type));
+                });
             }
         }
+        _ => return Err(format!("Invalid triple type: {}", v_type)),
     }
-    Ok(token_vec)
+    Ok(())
 }
 
 fn normalize_flattened_json_path(path: &str) -> Result<(String, Vec<String>), String> {
@@ -676,7 +764,7 @@ impl TokenStream for OwnedTokenStream {
 
 #[cfg(test)]
 mod tests {
-    use crate::scalar::inverted::query::try_collect_query_tokens;
+    use crate::scalar::inverted::query::{MatchQuery, try_collect_query_tokens};
     use crate::scalar::inverted::tokenizer::document_tokenizer::{
         DocType, JsonTokenizer, JsonTokenizerMode, LanceTokenizer, flatten_json, flatten_triplet,
     };
@@ -684,7 +772,7 @@ mod tests {
     use lance_arrow::ARROW_EXT_NAME_KEY;
     use lance_arrow::json::{ARROW_JSON_EXT_NAME, json_field};
     use lance_core::Error;
-    use lance_tokenizer::{SimpleTokenizer, TextAnalyzer, Token};
+    use lance_tokenizer::{RawTokenizer, SimpleTokenizer, TextAnalyzer, Token};
     use rstest::rstest;
     use serde_json::Value;
     use std::collections::HashMap;
@@ -781,8 +869,88 @@ mod tests {
     }
 
     #[rstest]
+    #[case::semicolon("code", "x;y")]
+    #[case::comma_key("a,b", "getUserName")]
+    #[case::unicode("名,前", "文字;列")]
+    #[case::root("", "root; value,")]
+    #[case::prefix("code", r#",json,{"query":"foo;bar"}"#)]
+    fn test_structured_json_query_matches_document_tokens(
+        #[case] json_path: &str,
+        #[case] text: &str,
+    ) {
+        let query = MatchQuery::new(text.to_string())
+            .with_json_path(json_path)
+            .unwrap();
+        let serialized = serde_json::to_string(&query).unwrap();
+        let restored: MatchQuery = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(query, restored);
+
+        let document = if json_path.is_empty() {
+            serde_json::json!(text)
+        } else {
+            serde_json::json!({json_path: text})
+        };
+        let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(JsonTokenizer::new(
+            TextAnalyzer::builder(RawTokenizer::default()).build(),
+        ));
+        let documents = tokenizer
+            .token_streams_for_doc(&document.to_string())
+            .unwrap();
+        let tokens = try_collect_query_tokens(&restored.terms, &mut tokenizer).unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(tokens.len(), documents[0].len());
+        for (index, token) in documents[0].iter().enumerate() {
+            assert_eq!(tokens.get_token(index), token.text);
+            assert_eq!(tokens.position(index) as usize, token.position);
+        }
+    }
+
+    #[rstest]
+    #[case::fuzzy(Some(1), 0, "fuzziness=1")]
+    #[case::automatic(None, 0, "fuzziness=None")]
+    #[case::prefix(Some(0), 1, "prefix_length=1")]
+    fn test_structured_json_query_rejects_fuzzy_options(
+        #[case] fuzziness: Option<u32>,
+        #[case] prefix_length: u32,
+        #[case] expected: &str,
+    ) {
+        let error = MatchQuery::new("x;y".to_string())
+            .with_fuzziness(fuzziness)
+            .with_prefix_length(prefix_length)
+            .with_json_path("a,b")
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    #[test]
+    fn test_fuzzy_json_keeps_analyzer_and_rejects_structured_input() {
+        let query = MatchQuery::new("x;y".to_string())
+            .with_json_path("a,b")
+            .unwrap();
+        let tokenizer = JsonTokenizer::new(TextAnalyzer::builder(RawTokenizer::default()).build());
+        let mut tokenizer = tokenizer.explicit_fuzzy_query_tokenizer().unwrap();
+        let error = try_collect_query_tokens(&query.terms, &mut tokenizer)
+            .err()
+            .expect("legacy query syntax must reject structured queries");
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("json_path requires fuzziness=0"));
+        let tokens = try_collect_query_tokens("code,str,Fox Den", &mut tokenizer).unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens.get_token(0), "code,str,Fox Den");
+    }
+
+    #[rstest]
     #[case::missing_type("brown", "Invalid triple format: brown")]
     #[case::invalid_type("title,string,brown", "Invalid triple type: string")]
+    #[case::empty_payload(",json,", "Invalid structured JSON FTS query")]
+    #[case::malformed_payload(",json,{", "Invalid structured JSON FTS query")]
+    #[case::missing_path(r#",json,{"query":"x;y"}"#, "missing field")]
+    #[case::non_string_path(r#",json,{"json_path":1,"query":"x;y"}"#, "expected a string")]
+    #[case::unknown_option(
+        r#",json,{"json_path":"code","query":"x;y","extra":true}"#,
+        "unknown field"
+    )]
     fn test_invalid_json_search_query(#[case] query: &str, #[case] expected_message: &str) {
         let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(JsonTokenizer::new(
             TextAnalyzer::builder(SimpleTokenizer::default()).build(),
@@ -819,17 +987,48 @@ mod tests {
         ]
     )]
     #[case::wildcard("foo[*].bar[*],str,y", &["foo..bar.,str,y"])]
-    fn test_flattened_json_search_paths(#[case] query: &str, #[case] expected_tokens: &[&str]) {
+    fn test_flattened_json_search_paths(
+        #[case] query: &str,
+        #[case] expected_tokens: &[&str],
+        #[values(false, true)] structured: bool,
+    ) {
         let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(
             JsonTokenizer::new(TextAnalyzer::builder(SimpleTokenizer::default()).build())
                 .with_mode(JsonTokenizerMode::FlattenedSubDocs),
         );
-        let tokens = try_collect_query_tokens(query, &mut tokenizer).unwrap();
+        let query = if structured {
+            MatchQuery::new("y".to_string())
+                .with_json_path(query.strip_suffix(",str,y").unwrap())
+                .unwrap()
+                .terms
+        } else {
+            query.to_string()
+        };
+        let tokens = try_collect_query_tokens(&query, &mut tokenizer).unwrap();
         let actual_tokens = (0..tokens.len())
             .map(|index| tokens.get_token(index))
             .collect::<Vec<_>>();
 
         assert_eq!(actual_tokens, expected_tokens);
+    }
+
+    #[test]
+    fn test_structured_flattened_json_search_path_with_comma() {
+        let query = MatchQuery::new("x;y".to_string())
+            .with_json_path("foo[0].a,b")
+            .unwrap();
+        let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(
+            JsonTokenizer::new(TextAnalyzer::builder(RawTokenizer::default()).build())
+                .with_mode(JsonTokenizerMode::FlattenedSubDocs),
+        );
+        let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer).unwrap();
+        let actual = (0..tokens.len())
+            .map(|index| (tokens.get_token(index), tokens.position(index)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            vec![("foo$idx,number,0", 0), ("foo..a,b,str,x;y", 1)]
+        );
     }
 
     #[rstest]

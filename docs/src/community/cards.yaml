@@ -1,0 +1,242 @@
+# Extra details for the contributor cards on community/contributors/, keyed by
+# GitHub handle. Everything is optional; the cards fill in what's missing from
+# the git history and the rosters (pmc.yaml, maintainers.md).
+#
+#   name:        how the name is written on the card (e.g. given name first)
+#   company:     employer, shown as "Guild" (falls back to the roster's affiliation)
+#   logo:        company logo for their card, a file in community/cards/ (a white or
+#                light version, since the cards are dark). People whose roster
+#                affiliation is LanceDB get cards/lancedb.svg without an entry.
+#   card:        the collectible card image from their PMC announcement (the
+#                skill's _card.png), offered as "Save collectible card"
+#   chibi:       knight illustration, a file in community/cards/ (maintainer and
+#                PMC cards show it; without one they show the GitHub photo)
+#   maintainer:  when they became a maintainer (JUN 2026); read from the roster's
+#                history when left out
+#   pmc:         when they joined the PMC (NOV 2026); likewise
+#   founding:    false to show their roster join date instead of FOUNDING
+#   roles:       ecosystem roles (falls back to the roster's Ecosystem Roles)
+#   emails:      other commit emails of theirs that GitHub can't tie to their account
+#                (e.g. a work address in Co-authored-by lines), so they get one card
+#
+# Keep this in step with the Lance Maintainer & PMC announcement graphics.
+
+# ---- PMC
+bubblecal:
+  chibi: cards/bubblecal.jpg
+  card: cards/bubblecal-card.png
+calvinqi:
+  logo: cards/harvey.svg
+  chibi: cards/calvinqi.jpg
+  card: cards/calvinqi-card.png
+changhiskhan:
+  chibi: cards/changhiskhan.jpg
+  card: cards/changhiskhan-card.png
+chebbychefneq:
+  logo: cards/jump-trading.png
+  chibi: cards/chebbychefneq.jpg
+  card: cards/chebbychefneq-card.png
+dennyglee:
+  logo: cards/databricks.svg
+  chibi: cards/dennyglee.jpg
+  card: cards/dennyglee-card.png
+dowjones226:
+  logo: cards/netflix.svg
+  chibi: cards/dowjones226.jpg
+  card: cards/dowjones226-card.png
+eddyxu:
+  chibi: cards/eddyxu.jpg
+  card: cards/eddyxu-card.png
+ethanrosenthal:
+  logo: cards/runway.svg
+  chibi: cards/ethanrosenthal.jpg
+  card: cards/ethanrosenthal-card.png
+jackye1995:
+  chibi: cards/jackye1995.jpg
+  card: cards/jackye1995-card.png
+kafonek:
+  logo: cards/runway.svg
+  chibi: cards/kafonek.jpg
+  card: cards/kafonek-card.png
+luciferyang:
+  name: Jie Yang
+  company: Baidu AI Cloud Group
+  logo: cards/baidu-ai-cloud.png
+  chibi: cards/luciferyang.jpg
+  card: cards/luciferyang-card.png
+luqqiu:
+  chibi: cards/luqqiu.jpg
+  card: cards/luqqiu-card.png
+majin1102:
+  company: ByteDance Volcano Engine
+  logo: cards/volcano-engine.svg
+  chibi: cards/majin1102.jpg
+  card: cards/majin1102-card.png
+onigiriisabunny:
+  chibi: cards/onigiriisabunny.jpg
+  card: cards/onigiriisabunny-card.png
+pablete:
+  logo: cards/netflix.svg
+  chibi: cards/pablete.jpg
+  card: cards/pablete-card.png
+prrao87:
+  logo: cards/hdc-labs.png
+  chibi: cards/prrao87.jpg
+  card: cards/prrao87-card.png
+saintbacchus:
+  logo: cards/alibaba.svg
+  chibi: cards/saintbacchus.jpg
+  card: cards/saintbacchus-card.png
+timsaucer:
+  logo: cards/rerun.svg
+  chibi: cards/timsaucer.jpg
+  card: cards/timsaucer-card.png
+westonpace:
+  chibi: cards/westonpace.jpg
+  card: cards/westonpace-card.png
+wjones127:
+  chibi: cards/wjones127.jpg
+  card: cards/wjones127-card.png
+wkalt:
+  chibi: cards/wkalt.jpg
+  card: cards/wkalt-card.png
+xuanwo:
+  chibi: cards/xuanwo.jpg
+  card: cards/xuanwo-card.png
+yanghua:
+  logo: cards/bytedance.png
+  chibi: cards/yanghua.jpg
+  card: cards/yanghua-card.png
+zhangyue19921010:
+  name: Yue Zhang
+  company: ByteDance Volcano Engine
+  logo: cards/volcano-engine.svg
+  chibi: cards/zhangyue19921010.jpg
+  card: cards/zhangyue19921010-card.png
+
+# ---- Maintainers
+akelad:
+  logo: cards/enam.svg
+  chibi: cards/akelad.jpg
+amankishore:
+  logo: cards/niteshift.svg
+  chibi: cards/amankishore.jpg
+ankitvij-db:
+  logo: cards/databricks.svg
+  chibi: cards/ankitvij-db.jpg
+ayushexel:
+  chibi: cards/ayushexel.jpg
+beinan:
+  logo: cards/microsoft-ai.svg
+  chibi: cards/beinan.jpg
+bryanck:
+  logo: cards/netflix.svg
+  chibi: cards/bryanck.jpg
+ccmao1130:
+  logo: cards/lancedb.svg
+  chibi: cards/ccmao1130.jpg
+chenkovsky:
+  logo: cards/miracleplus.png
+  chibi: cards/chenkovsky.jpg
+chunxutang:
+  chibi: cards/chunxutang.jpg
+giusedroid:
+  logo: cards/aws.svg
+  chibi: cards/giusedroid.jpg
+hamersaw:
+  chibi: cards/hamersaw.jpg
+  emails: [dan.rammer@lancedb.com]
+haochengliu:
+  logo: cards/seven-research.svg
+  chibi: cards/haochengliu.jpg
+jiachengdb:
+  logo: cards/google.svg
+  chibi: cards/jiachengdb.jpg
+jiaoew1991:
+  logo: cards/luma-ai.svg
+  chibi: cards/jiaoew1991.jpg
+jja725:
+  logo: cards/uber.svg
+  chibi: cards/jja725.jpg
+jleibs:
+  logo: cards/genesis-ai.svg
+  chibi: cards/jleibs.jpg
+kevinshaffermorrison:
+  logo: cards/supabase.svg
+  chibi: cards/kevinshaffermorrison.jpg
+mattbasta:
+  logo: cards/runway.svg
+  chibi: cards/mattbasta.jpg
+noahshpak:
+  logo: cards/meta.svg
+  chibi: cards/noahshpak.jpg
+nrothgit:
+  logo: cards/meta.svg
+  chibi: cards/nrothgit.jpg
+re-n-y:
+  chibi: cards/re-n-y.jpg
+timothycarambat:
+  logo: cards/anythingllm.png
+  chibi: cards/timothycarambat.jpg
+tydunn:
+  chibi: cards/tydunn.jpg
+walterddr:
+  logo: cards/google-deepmind.svg
+  chibi: cards/walterddr.jpg
+wojiaodoubao:
+  chibi: cards/wojiaodoubao.jpg
+  emails: [lijinglun@bytedance.com]
+
+# ---- Contributors: other commit emails, so each person has one card
+apoc:
+  emails: [miroslav.drbal@gendigital.com]
+bryancluo:
+  emails: [bryancluo@tencent.com]
+burlacio:
+  emails: [burlacio@adobe.com]
+clearlove10-c:
+  emails: [clearlvli@tencent.com]
+cwj0bzxg:
+  emails: [roenchen@tencent.com]
+dcfocus:
+  emails: [allen.cheng@uber.com, dacheng@allens-macbook-pro.local]
+deeps1991:
+  emails: [deepthi.srinivasan@lancedb.com]
+fangbo:
+  emails: [fangbo.0511@bytedance.com]
+farazshaikh:
+  emails: [farazshaikh@gmail.com]
+helloluyifeng:
+  emails: [yifeng.lu@bytedance.com]
+hfutatzhanghb:
+  emails: [zhanghaobo@kanzhun.com]
+jerryjch:
+  emails: [jingh@adobe.com]
+julianyg:
+  emails: [yuang@xiaopeng.com]
+kaiqijinwow:
+  emails: [jinkaiqijason@gmail.com]
+leiyuou:
+  emails: [leiyuou@126.com, leiyuou@leidemacbook-pro.local]
+lipeh1:
+  emails: [lipeihan@eazytec.com]
+ppei-wang:
+  emails: [wangpeipei05@baidu.com]
+qianzhu:
+  emails: [qian@eto.ai]
+shlok-temp:
+  emails: [shlok.nemani@hilabs.com]
+smarra:
+  emails: [smarando@adobe.com]
+upczsh:
+  emails: [zhaoshuaihua@kingsoft.com]
+vishrayk:
+  emails: [vishal@gmail.com]
+wzloic:
+  emails: [loicwu@tencent.com]
+xloya:
+  emails: [xiaojiebao@xiaomi.com]
+yuchen-pipi:
+  emails: [yu.chen@databricks.com]
+ziwenzhang:
+  emails: [zzw.data@bytedance.com]

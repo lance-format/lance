@@ -229,7 +229,7 @@ class TensorDataset(torch.utils.data.Dataset):
             raise StopIteration
         start = idx * self._batch_size
         end = min((idx + 1) * self._batch_size, self._data.shape[0])
-        return self._data[start:end, :]
+        return self._data[start:end]
 
 
 def concat_batches(bs):
@@ -300,9 +300,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
             The names of the column to read, by default None, which means reading all
             columns.
         filter : str, optional
-            If set, only rows that match the filter will be read.  Currently, this
-            can only be used when doing a full scan (`sampler` is None and
-            shard_granularity is None or "fragment" and `samples` is None)
+            Yield rows matching this predicate. To shuffle matching rows across
+            ranks each epoch, pass a :class:`lance.sampler.ShardedBatchSampler`
+            with ``materialize_row_ids=True`` and ``randomize=True`` and call
+            ``sampler.set_epoch(epoch)`` before iterating.
         cache : str or bool, optional
             If set true, the dataset will be cached on disk from the first iteration.
             The following iterations will read from the cache.

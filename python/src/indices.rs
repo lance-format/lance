@@ -491,18 +491,16 @@ pub fn transform_vectors(
     lance_index::vector::pq::validate_codebook_value_type(&codebook.value_type(), &value_type)
         .infer_error()?;
     let distance_type = parse_distance_type(distance_type)?;
-    // The IVF transform normalizes the vectors for Cosine, so the codes are
-    // computed with L2, as every other PQ build does.
-    let pq_distance_type = match distance_type {
-        DistanceType::Cosine => DistanceType::L2,
-        other => other,
-    };
+    // Codes go to the nearest codeword by L2 for every metric, as every other
+    // PQ build does (the IVF transform has already normalized the vectors for
+    // Cosine). The metric itself is what `load_shuffled_vectors` writes into
+    // the index and what search uses.
     let pq = ProductQuantizer::new(
         num_subvectors as usize,
         num_bits,
         dimension,
         codebook,
-        pq_distance_type,
+        DistanceType::L2,
     );
     rt().block_on(
         Some(py),
@@ -717,7 +715,7 @@ async fn do_load_shuffled_vectors(
     let fragment_bitmap = fragments_of_row_ids(&ds, column, distance_type, &row_ids)
         .await
         .infer_error()?;
-    let metadata = IndexMetadata {
+    let mut metadata = IndexMetadata {
         uuid: index_id,
         name: index_name.to_string(),
         fields: vec![ds.schema().field(column).unwrap().id],
@@ -733,7 +731,10 @@ async fn do_load_shuffled_vectors(
         files: Some(files),
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
+    metadata.minor_version = lance::index::current_minor_version(&metadata).unwrap_or_default();
     ds.commit_existing_index_segments(index_name, column, vec![metadata])
         .await
         .infer_error()?;

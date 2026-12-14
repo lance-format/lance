@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::dataset::blob::test_util::{
-    BlobTestFixture, complete_blob_v2_array, complete_blob_v2_field,
+    BlobTestFixture, TrackedExternalBlob, complete_blob_v2_array, complete_blob_v2_field,
     create_multi_base_blob_v2_fixture, managed_blob_schema, nested_blob_v2_batch,
+    nested_blob_v2_batch_with_field,
 };
 use crate::dataset::blob::{BlobFile, BlobRangeRequest, BlobReadRange};
 use crate::{
@@ -1054,6 +1055,7 @@ async fn managed_clone_preserves_existing_retention_contract(
     )
     .await
     .unwrap();
+    source = crate::dataset::blob::test_util::with_legacy_blob_reads(&source).await;
     source.delete("id IN (1, 3, 5)").await.unwrap();
     source
         .update_schema_metadata([(MANAGED_BLOBS_META_KEY, opt_in)])
@@ -4079,7 +4081,7 @@ struct TestHfStoreProvider {
 }
 
 #[cfg(feature = "huggingface")]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for TestHfStoreProvider {
     async fn new_store(
         &self,
@@ -4227,8 +4229,8 @@ async fn test_blob_v2_revision_pinned_hf_bases_isolate_reads() {
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
             initial_bases: Some(vec![
-                BasePath::new(1, base_a, None, false),
-                BasePath::new(2, base_b, None, false),
+                BasePath::new(1, base_a.clone(), None, false),
+                BasePath::new(2, base_b.clone(), None, false),
             ]),
             store_params: Some(store_params.clone()),
             session: Some(session.clone()),
@@ -4269,7 +4271,8 @@ async fn test_blob_v2_revision_pinned_hf_bases_isolate_reads() {
     let dataset = Arc::new(
         DatasetBuilder::from_uri(&dataset_dir)
             .with_session(session)
-            .with_store_params(store_params)
+            .with_base_store_params(&base_a, store_params.scoped_to_base(Some(1)).into_owned())
+            .with_base_store_params(&base_b, store_params.scoped_to_base(Some(2)).into_owned())
             .load()
             .await
             .unwrap(),
@@ -4397,7 +4400,7 @@ impl std::fmt::Display for HeadProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for HeadProbeStore {
     async fn put_opts(
         &self,
@@ -4554,10 +4557,14 @@ async fn test_external_blob_unknown_sizes_are_resolved_once_and_concurrently(#[c
 
     let probe = Arc::new(HeadProbe::default());
     let dataset = DatasetBuilder::from_uri(&dataset_dir)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(probe.clone()),
-            ..Default::default()
-        })
+        .with_allow_external_blob_outside_bases(true)
+        .with_base_store_params(
+            external_dir.path_str(),
+            ObjectStoreParams {
+                object_store_wrapper: Some(probe.clone()),
+                ..Default::default()
+            },
+        )
         .load()
         .await
         .map(Arc::new)
@@ -4731,6 +4738,117 @@ async fn test_blob_v2_external_mapped_to_registered_base(
         0
     };
     assert_eq!(size_queries, expected_size_queries, "{stats:?}");
+}
+
+#[tokio::test]
+async fn test_deep_clone_preserves_registered_external_blob_bases() {
+    let test_dir = TempDir::default();
+    let source_uri = format!("{}/source", test_dir.path_str());
+    let shallow_uri = format!("{}/shallow", test_dir.path_str());
+    let target_uri = format!("{}/target", test_dir.path_str());
+    let first = TrackedExternalBlob::new(7, "first", b"00alpha11");
+    let second = TrackedExternalBlob::new(42, "second", b"999bravo00");
+    let external_blobs = [&first, &second];
+    let values = complete_blob_v2_array(
+        vec![None, None],
+        vec![Some(first.uri.clone()), Some(second.uri.clone())],
+        vec![Some(2), Some(3)],
+        vec![Some(5), Some(5)],
+        None,
+    );
+    let (schema, batch) =
+        nested_blob_v2_batch_with_field(complete_blob_v2_field("blob", true), values);
+    let mut source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &source_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            initial_bases: Some(
+                external_blobs
+                    .iter()
+                    .map(|blob| blob.base.clone())
+                    .collect(),
+            ),
+            base_store_params: Some(
+                external_blobs
+                    .iter()
+                    .map(|blob| (blob.base.path.clone(), blob.store_params()))
+                    .collect(),
+            ),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!source.manifest.has_managed_blobs());
+    let mut shallow = source
+        .shallow_clone(&shallow_uri, source.version().version, None)
+        .await
+        .unwrap();
+    assert!(
+        shallow
+            .manifest
+            .base_paths
+            .values()
+            .any(|base| base.is_dataset_root)
+    );
+
+    for blob in external_blobs {
+        let _ = blob.tracker.incremental_stats();
+    }
+    let cloned = shallow
+        .deep_clone(&target_uri, shallow.version().version, None)
+        .await
+        .unwrap();
+    for blob in external_blobs {
+        blob.assert_no_payload_io();
+    }
+
+    let reopened = DatasetBuilder::from_uri(&target_uri)
+        .with_base_store_params(&first.base.path, first.store_params())
+        .with_base_store_params(&second.base.path, second.store_params())
+        .load()
+        .await
+        .unwrap();
+    for dataset in [cloned, reopened] {
+        let dataset = Arc::new(dataset);
+        let blobs = dataset
+            .take_blobs_by_indices(&[0, 1], "info.blob")
+            .await
+            .unwrap();
+        assert_eq!(blobs.len(), external_blobs.len());
+        assert_eq!(dataset.manifest.base_paths.len(), external_blobs.len());
+        for ((blob, external), expected) in
+            blobs.iter().zip(external_blobs).zip([b"alpha", b"bravo"])
+        {
+            let blob = blob.as_ref().unwrap();
+            assert_eq!(blob.kind(), BlobKind::External);
+            assert_eq!(blob.base_id(), Some(external.base.id));
+            assert_eq!(blob.read().await.unwrap().as_ref(), expected);
+            assert_eq!(
+                dataset.manifest.base_paths[&external.base.id],
+                external.base
+            );
+            let stats = external.tracker.incremental_stats();
+            lance_io::assert_io_gt!(stats, read_bytes, 0);
+        }
+        assert!(
+            dataset
+                .fragments()
+                .iter()
+                .all(|fragment| fragment.files.iter().all(|file| file.base_id.is_none()))
+        );
+    }
+
+    let error = Dataset::open(&target_uri).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("authorize its prefix with base_store_params"),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -5446,6 +5564,7 @@ async fn write_blob_dataset(uri: &str, batch: RecordBatch, bases: Vec<BasePath>)
 /// reopened with the source's directory removed, so every value it reads is
 /// its own.
 async fn copy_without_source(source: Arc<Dataset>, target_uri: &str) -> Arc<Dataset> {
+    let source = Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&source).await);
     let stream = source.scan_blobs_as_logical().await.unwrap();
     let schema = stream.schema();
     let batches: Vec<_> = stream.try_collect().await.unwrap();
@@ -5453,7 +5572,13 @@ async fn copy_without_source(source: Arc<Dataset>, target_uri: &str) -> Arc<Data
     assert!(logical.column_by_name(lance_core::ROW_ADDR).is_none());
     write_blob_dataset(target_uri, logical, vec![]).await;
     std::fs::remove_dir_all(source.uri()).unwrap();
-    Arc::new(Dataset::open(target_uri).await.unwrap())
+    Arc::new(
+        DatasetBuilder::from_uri(target_uri)
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap(),
+    )
 }
 
 /// Every blob of `dataset`'s column picked by `column`, read as bytes.

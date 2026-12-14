@@ -30,6 +30,7 @@ use crate::{
     dataset::{Dataset, transaction::Operation},
     index::{
         DatasetIndexExt,
+        append::is_definition_only_segment,
         frag_reuse::{OpenPurpose, SegmentRemappingPlan},
         vector::{
             open_index_file,
@@ -133,7 +134,8 @@ pub async fn validate_committed_vector_segments(
     // Actions can introduce fields and base paths in the same commit, so
     // resolve their final segments through the manifest being published.
     let proposed_dataset = matches!(operation, Operation::CompositeOperation(_))
-        .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())));
+        .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())))
+        .transpose()?;
     let dataset = proposed_dataset.as_ref().unwrap_or(dataset);
     let operation = operation.name();
     for segment in proposed_indices {
@@ -259,6 +261,33 @@ impl CacheKey for VectorFileTypeKey {
 }
 
 impl Dataset {
+    pub(crate) async fn vector_index_types_for_segments(
+        &self,
+        column: &str,
+        segments: &[TableIndexMetadata],
+    ) -> Result<Vec<IndexType>> {
+        Ok(self
+            .vector_index_capabilities_for_segments(column, segments)
+            .await?
+            .into_iter()
+            .map(|(index_type, _)| index_type)
+            .collect())
+    }
+
+    /// Physical index type and shared batch support for the selected segments.
+    pub(crate) async fn vector_index_capabilities_for_segments(
+        &self,
+        column: &str,
+        segments: &[TableIndexMetadata],
+    ) -> Result<Vec<(IndexType, bool)>> {
+        let uuids = segments
+            .iter()
+            .filter(|segment| !is_definition_only_segment(segment))
+            .map(|segment| segment.uuid)
+            .collect::<Vec<_>>();
+        self.vector_index_capabilities(column, &uuids).await
+    }
+
     /// Returns the physical index types of the query-visible segments on `column`,
     /// in the order of the supplied UUIDs. A UUID outside this snapshot's query
     /// listing or belonging to another column is an error.
@@ -267,6 +296,19 @@ impl Dataset {
     /// without loading IVF centroids, partitions, or quantizers. Older formats and
     /// index extensions report their type through the ordinary query opener.
     pub async fn vector_index_types(&self, column: &str, uuids: &[Uuid]) -> Result<Vec<IndexType>> {
+        Ok(self
+            .vector_index_capabilities(column, uuids)
+            .await?
+            .into_iter()
+            .map(|(index_type, _)| index_type)
+            .collect())
+    }
+
+    async fn vector_index_capabilities(
+        &self,
+        column: &str,
+        uuids: &[Uuid],
+    ) -> Result<Vec<(IndexType, bool)>> {
         if uuids.is_empty() {
             return Ok(Vec::new());
         }
@@ -289,7 +331,8 @@ impl Dataset {
                         "Vector index segment {uuid} does not belong to column '{column}'"
                     )));
                 }
-                self.query_vector_segment_type(column, segment).await
+                self.query_vector_segment_capabilities(column, segment)
+                    .await
             }
         };
         // A legacy segment can require a full open. Limit the number of these a
@@ -301,11 +344,11 @@ impl Dataset {
             .await
     }
 
-    async fn query_vector_segment_type(
+    async fn query_vector_segment_capabilities(
         &self,
         column: &str,
         segment: &TableIndexMetadata,
-    ) -> Result<IndexType> {
+    ) -> Result<(IndexType, bool)> {
         let store = self.object_store_for_index(segment).await?;
         let path = self
             .indice_files_dir(segment)?
@@ -348,17 +391,25 @@ impl Dataset {
             })
             .await?;
         match *file_type {
-            Some(index_type) => Ok(index_type),
-            None => Ok(self
-                .open_vector_index_from_metadata_with_plan(
-                    column,
-                    segment,
-                    None,
-                    OpenPurpose::Query,
-                    &NoOpMetricsCollector,
-                )
-                .await?
-                .index_type()),
+            Some(index_type) => Ok((
+                index_type,
+                matches!(
+                    index_type,
+                    IndexType::IvfFlat | IndexType::IvfPq | IndexType::IvfSq | IndexType::IvfRq
+                ),
+            )),
+            None => {
+                let index = self
+                    .open_vector_index_from_metadata_with_plan(
+                        column,
+                        segment,
+                        None,
+                        OpenPurpose::Query,
+                        &NoOpMetricsCollector,
+                    )
+                    .await?;
+                Ok((index.index_type(), index.supports_batch_partition_search()))
+            }
         }
     }
 }

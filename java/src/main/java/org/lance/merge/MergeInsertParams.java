@@ -270,8 +270,9 @@ public class MergeInsertParams {
    * each row's bytes the source columns occupy: nearly always for a KB-scale update of a MB-per-row
    * table, possibly never for a table of narrow columns.
    *
-   * <p>Default is {@link MergeWriteMode#Auto}: the write mode is chosen by the engine, typically
-   * rewriting whole rows.
+   * <p>Default is {@link MergeWriteMode#Auto}: the engine prices both strategies from the stored
+   * column sizes of the matched fragments and chooses one for the whole merge, rewriting whole rows
+   * only where that writes fewer bytes.
    *
    * @param writeMode How the merged rows are written.
    * @return This MergeInsertParams instance
@@ -458,14 +459,16 @@ public class MergeInsertParams {
   /**
    * How a merge insert writes the merged rows.
    *
-   * <p>The caller chooses rather than the engine because which mode writes fewer bytes depends on
-   * the fraction of each fragment's rows the source matches, which is only known once the join has
-   * run.
+   * <p>Which mode writes fewer bytes depends on the fraction of each fragment's rows the source
+   * matches, which is only known once the join has run; {@link #Auto} prices them then.
    */
   public enum MergeWriteMode {
     /**
-     * Let the engine choose, typically rewriting whole rows. A partial-schema update whose join key
-     * carries a scalar index may instead patch columns on the indexed path that predates this enum.
+     * Let the engine choose. A partial-schema merge is priced both ways from the stored column
+     * sizes of its matched fragments: patch columns or move the matched rows into new fragments,
+     * whichever writes fewer bytes in total (a tie patches). Inserts, stable row ids, blob columns,
+     * V1 files, and sources that name only part of a struct stay on patch. Moving gives up index
+     * coverage of the new fragments, as {@link #RewriteRows} does. Other merges rewrite whole rows.
      */
     Auto,
 

@@ -6,8 +6,165 @@
 use super::*;
 use crate::dataset::builder::DatasetBuilder;
 use crate::utils::test::FailingProxyStore;
+use lance_core::ROW_ADDR;
 use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_io::object_store::ObjectStoreParams;
+
+#[rstest]
+#[case::current(false)]
+#[case::stale(true)]
+#[tokio::test]
+async fn test_remap_segments_after_concurrent_update(#[case] is_stale: bool) {
+    let mut batches = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .col("value", lance_datagen::array::step::<Int32Type>())
+        .col("other", lance_datagen::array::step::<Int32Type>())
+        .col(
+            "vec",
+            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(8)),
+        )
+        .into_reader_rows(RowCount::from(200), BatchCount::from(2));
+    let batch = batches.next().unwrap().unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::ZoneMap,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let options = CompactionOptions {
+        defer_index_remap: true,
+        ..Default::default()
+    };
+
+    // The first deferred compaction must itself rebase over an update.
+    let mut compactor = dataset.clone();
+    UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id % 5 = 0")
+        .unwrap()
+        .set("value", "-1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    compact_files(&mut compactor, options.clone(), None)
+        .await
+        .unwrap();
+    let mut dataset = compactor;
+    let batch = batches.next().unwrap().unwrap().slice(0, 100);
+    dataset
+        .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+        .await
+        .unwrap();
+    if dataset.frag_reuse_index().await.unwrap().is_some() {
+        remapping::remap_column_index(&mut dataset, &["id"], None)
+            .await
+            .unwrap();
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    }
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    compact_files(&mut dataset, options, None).await.unwrap();
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id % 5 = 0")
+        .unwrap()
+        .set("other", "-1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut dataset = (*updated.new_dataset).clone();
+    dataset.optimize_indices(&Default::default()).await.unwrap();
+    let segments = load_all_indices(&dataset).await.unwrap();
+    let segments = segments
+        .iter()
+        .filter(|index| index.name == "vec_idx")
+        .collect::<Vec<_>>();
+    assert_eq!(segments.len(), 2);
+
+    let mut remapper = dataset.clone();
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id % 5 = 0")
+        .unwrap()
+        .set("value", "-2")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let current_segments = load_all_indices(&updated.new_dataset).await.unwrap();
+    assert!(
+        current_segments
+            .iter()
+            .all(|index| index.uuid != segments[1].uuid),
+        "the update removes the empty delta before the remap rebases"
+    );
+    if !is_stale {
+        remapper = (*updated.new_dataset).clone();
+    }
+    remapping::remap_column_index(&mut remapper, &["vec"], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        remapper.manifest.version,
+        updated.new_dataset.manifest.version + 1,
+        "only the surviving segment needs a remap commit"
+    );
+    let segments_after = load_all_indices(&remapper).await.unwrap();
+    assert_eq!(
+        segments_after
+            .iter()
+            .filter(|index| index.name == "vec_idx")
+            .count(),
+        1
+    );
+    assert!(
+        segments
+            .iter()
+            .all(|before| segments_after.iter().all(|after| before.uuid != after.uuid)),
+        "the surviving segment is remapped and the empty delta stays removed"
+    );
+    cleanup_frag_reuse_index(&mut remapper).await.unwrap();
+    assert_eq!(remapper.count_rows(None).await.unwrap(), 300);
+    assert_eq!(
+        remapper
+            .count_rows(Some("value = -2".into()))
+            .await
+            .unwrap(),
+        60,
+        "the concurrent update must survive the remap"
+    );
+    let query = vec![0.0; 8];
+    assert_eq!(
+        exact_knn_ids(&remapper, &query, 10, true).await,
+        exact_knn_ids(&remapper, &query, 10, false).await,
+        "IVF_FLAT must retain exact recall after remapping and cleanup"
+    );
+}
 
 #[rstest]
 #[case::missing_lookup(false)]
@@ -1273,13 +1430,19 @@ async fn test_read_inverted_index_with_defer_index_remap() {
 /// posting lists (out-of-bounds `num_tokens`, wrong/stale row ids). The
 /// tombstone-preserve-positions load path must keep results correct in the
 /// FRI window and after the physical remap + trim.
+#[rstest]
+#[case::plain(false, false)]
+#[case::covered(true, false)]
+#[case::covered_stable_ids(true, true)]
 #[tokio::test]
-async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
+async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
+    #[case] covered: bool,
+    #[case] stable: bool,
+) {
     // Enough surviving docs for several compressed posting-list blocks
     // (BLOCK_SIZE = 128), split across several fragments so compaction has
     // real work — but no larger.
     const ROWS: i32 = 1200;
-    const DELETED: i32 = 400;
 
     // Every row contains "lance", so the term matches all live rows; `id`
     // tells us exactly which rows survive.
@@ -1294,12 +1457,15 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
         vec![Arc::new(ids) as ArrayRef, Arc::new(docs) as ArrayRef],
     )
     .unwrap();
+    let tail = batch.slice(0, 1);
     let schema_ref = batch.schema();
     let stream = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema_ref);
+    let dir = TempStrDir::default();
     let mut dataset = Dataset::write(
         stream,
-        "memory://test/table",
+        &dir,
         Some(WriteParams {
+            enable_stable_row_ids: stable,
             max_rows_per_file: 200, // 6 fragments
             ..Default::default()
         }),
@@ -1307,20 +1473,23 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
     .await
     .unwrap();
 
+    let mut params = InvertedIndexParams::default();
+    if covered {
+        params.covering_columns.push("id".into());
+    }
     dataset
         .create_index(
             &["doc"],
             IndexType::Inverted,
             Some("doc_idx".into()),
-            &InvertedIndexParams::default(),
+            &params,
             false,
         )
         .await
         .unwrap();
 
-    // Delete a prefix, then deferred-compact so the deletions are
-    // materialized into the fragment-reuse index the index is read through.
-    dataset.delete(&format!("id < {DELETED}")).await.unwrap();
+    // Delete interleaved rows in each fragment so postings and payload have gaps.
+    dataset.delete("id % 3 = 0").await.unwrap();
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -1341,8 +1510,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
         "deferred compaction must leave a fragment-reuse index"
     );
 
-    // FTS "lance" → sorted surviving ids. Projecting `id` forces a take, so
-    // a stale row address would error or return a wrong/dead row.
+    // Return all surviving business IDs through the public scanner.
     async fn search_ids(dataset: &Dataset) -> Vec<i32> {
         let mut scanner = dataset.scan();
         scanner
@@ -1372,7 +1540,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
         ids
     }
 
-    let expected = (DELETED..ROWS).collect::<Vec<_>>();
+    let mut expected = (0..ROWS).filter(|id| id % 3 != 0).collect::<Vec<_>>();
 
     // FRI window: index read through the reuse index.
     let during = search_ids(&dataset).await;
@@ -1381,10 +1549,124 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
         "FRI-window FTS must return exactly the surviving rows (no resurrection, no loss, no stale rows)"
     );
 
+    // A named remap can update only the destination fragments of the FTS
+    // segment. Keep another index and an unindexed matching row across it.
+    let before = dataset
+        .load_index_by_name("doc_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut sibling = None;
+    if covered {
+        create_scalar_index(&mut dataset, "id", false).await;
+        sibling = dataset.load_index_by_name("scalar").await.unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        expected.insert(0, 0);
+    }
+    // On the covered path, prove that remapping uses only the stored payload.
+    let base = std::path::Path::new(dir.as_str());
+    if covered {
+        std::fs::rename(base.join("data"), base.join("offline")).unwrap();
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
     // Physical remap + trim: must still be correct.
     remapping::remap_column_index(&mut dataset, &["doc"], Some("doc_idx".into()))
         .await
         .unwrap();
+    if let Some(sibling) = sibling {
+        std::fs::rename(base.join("offline"), base.join("data")).unwrap();
+        let after = dataset
+            .load_index_by_name("doc_idx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(before.uuid, after.uuid);
+        assert_eq!(after.covering_fields, before.covering_fields);
+        assert_eq!(after.results_are_row_addrs(), stable);
+        {
+            use crate::dataset::index::LanceIndexStoreExt;
+            use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
+            let store = LanceIndexStore::from_dataset_for_existing(&dataset, &after)
+                .await
+                .unwrap();
+            let identity = if stable { ROW_ADDR } else { ROW_ID };
+            let mut scan = dataset.scan();
+            scan.project(&["id"]).unwrap();
+            scan.with_row_address();
+            let rows = scan.try_into_batch().await.unwrap();
+            let truth: HashMap<u64, i32> = rows[ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(
+                    rows["id"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied(),
+                )
+                .collect();
+            let mut stored = Vec::new();
+            for file in after
+                .files
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|file| file.path.ends_with("_docs.lance"))
+            {
+                let reader = store.open_index_file(&file.path).await.unwrap();
+                let schema = reader.schema();
+                let declared = schema.metadata["covering_field_ids"]
+                    .split(',')
+                    .map(|text| text.parse::<i32>().unwrap())
+                    .collect::<Vec<_>>();
+                let position = declared
+                    .iter()
+                    .position(|id| *id == before.covering_fields[0])
+                    .unwrap();
+                let name = &schema.fields[schema.fields.len() - declared.len() + position].name;
+                let batch = reader
+                    .read_range(0..reader.num_rows(), Some(&[identity, name.as_str()]))
+                    .await
+                    .unwrap();
+                let addresses = batch[identity].as_primitive::<UInt64Type>().values();
+                let values = batch[name].as_primitive::<Int32Type>().values();
+                for (address, value) in addresses.iter().zip(values.iter()) {
+                    assert_eq!(truth.get(address), Some(value));
+                }
+                stored.extend_from_slice(values);
+            }
+            stored.sort_unstable();
+            assert_eq!(
+                stored,
+                expected[1..],
+                "unindexed tail must stay outside remap"
+            );
+        }
+        let tail = dataset.fragments().last().unwrap().id as u32;
+        assert!(!after.fragment_bitmap.as_ref().unwrap().contains(tail));
+        assert_eq!(
+            sibling.uuid,
+            dataset
+                .load_index_by_name("scalar")
+                .await
+                .unwrap()
+                .unwrap()
+                .uuid
+        );
+        let version = dataset.manifest.version;
+        remapping::remap_column_index(&mut dataset, &["doc"], Some("doc_idx".into()))
+            .await
+            .unwrap();
+        assert_eq!(version, dataset.manifest.version);
+    }
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
     let after = search_ids(&dataset).await;
     assert_eq!(

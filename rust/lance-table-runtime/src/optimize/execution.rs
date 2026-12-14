@@ -11,7 +11,11 @@ use std::borrow::Cow;
 use std::ops::AddAssign;
 use std::sync::Arc;
 
-use super::binary_copy;
+use super::binary_copy::{self, BinaryCopyInput, BinaryCopyInputs};
+use super::budget::{
+    ActiveBatchReservation, ConstrainedCompactionPolicy, acquire_compaction_permit,
+    estimate_metadata_batch_size,
+};
 use super::planning::{
     CompactionMode, CompactionOptions, CompactionPlan, CompactionPlanWithOutputBases,
     CompactionTaskKind, TaskData, needs_row_addrs, validate_rewrite_output_base,
@@ -31,7 +35,7 @@ use crate::rowids::{
 };
 use crate::write::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, cleanup_data_fragments,
-    write_fragments,
+    write_fragments_with_v1_buffer_accounting,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
@@ -39,9 +43,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Field as LanceField;
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, Result};
-use lance_file::reader::FileReader as LFReader;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::feature_flags::managed_blobs_enabled;
 use lance_table::format::{Fragment, RowDatasetVersionSequence};
@@ -91,6 +93,18 @@ pub async fn can_use_binary_copy(
     options: &CompactionOptions,
     fragments: &[Fragment],
 ) -> bool {
+    prepare_binary_copy(dataset, options, fragments, 0)
+        .await
+        .is_some()
+}
+
+async fn prepare_binary_copy<'a>(
+    dataset: &Table,
+    options: &CompactionOptions,
+    fragments: &'a [Fragment],
+    budget: usize,
+) -> Option<BinaryCopyInputs<'a>> {
+    let mut inputs = BinaryCopyInputs::new(fragments, budget);
     let version = options.write_version(dataset);
     let check = async {
         if version == ConcreteFileVersion::V1
@@ -98,12 +112,15 @@ pub async fn can_use_binary_copy(
         {
             return Ok(false);
         }
-        can_use_binary_copy_current(dataset, options, fragments).await
+        can_use_binary_copy_current(dataset, options, &mut inputs).await
     };
-    check.await.unwrap_or_else(|err| {
-        log::warn!("Binary copy disabled due to error: {}", err);
-        false
-    })
+    check
+        .await
+        .unwrap_or_else(|err| {
+            log::warn!("Binary copy disabled due to error: {}", err);
+            false
+        })
+        .then_some(inputs)
 }
 
 fn first_binary_copy_version_mismatch(
@@ -124,8 +141,9 @@ fn first_binary_copy_version_mismatch(
 async fn can_use_binary_copy_current(
     dataset: &Table,
     options: &CompactionOptions,
-    fragments: &[Fragment],
+    inputs: &mut BinaryCopyInputs<'_>,
 ) -> Result<bool> {
+    let fragments = inputs.fragments;
     if matches!(options.compaction_mode(), CompactionMode::Reencode) {
         log::debug!("Binary copy disabled: compaction mode is Reencode");
         return Ok(false);
@@ -193,23 +211,8 @@ async fn can_use_binary_copy_current(
                 return Ok(false);
             }
 
-            // check file global buffer
-            let object_store = match data_file.base_id {
-                Some(base_id) => dataset.object_store(Some(base_id)).await?,
-                None => dataset.state.object_store.clone(),
-            };
-            let full_path = dataset
-                .data_file_dir(data_file)?
-                .clone()
-                .join(data_file.path.as_str());
-            let scan_scheduler = ScanScheduler::new(
-                object_store.clone(),
-                SchedulerConfig::max_bandwidth(&object_store),
-            );
-            let file_scheduler = scan_scheduler
-                .open_file_with_priority(&full_path, 0, &data_file.file_size_bytes)
-                .await?;
-            let file_meta = LFReader::read_all_metadata(&file_scheduler).await?;
+            let input = BinaryCopyInput::open(dataset, data_file).await?;
+            let file_meta = &input.metadata;
             if file_meta.column_infos.len() != expected_column_count {
                 log::debug!(
                     "Binary copy disabled: data file '{}' in fragment {} has {} physical columns, expected {} for the current schema",
@@ -229,8 +232,8 @@ async fn can_use_binary_copy_current(
             // dropped.
             if file_meta.file_buffers.len() > 1
                 && let Err(e) = binary_copy::seed_carry::extract_source_seeds(
-                    &file_meta,
-                    &file_scheduler,
+                    file_meta,
+                    &input.scheduler,
                     data_file,
                 )
                 .await
@@ -241,6 +244,7 @@ async fn can_use_binary_copy_current(
                 );
                 return Ok(false);
             }
+            inputs.retain(data_file, input);
         }
     }
 
@@ -403,7 +407,7 @@ pub(super) async fn resolve_rewrite_output_base(
     Ok(TargetBaseInfo {
         base_id,
         object_store: dataset.object_store(Some(base_id)).await?,
-        base_dir: base.extract_path(dataset.state.session.store_registry())?,
+        base_dir: dataset.view().blob_base_path(Some(base_id))?,
         is_dataset_root: base.is_dataset_root,
     })
 }
@@ -606,6 +610,28 @@ async fn rewrite_files(
     created_blob_payloads: Option<BlobPayloadInventory>,
     target_base: Option<&TargetBaseInfo>,
 ) -> Result<RewriteResult> {
+    rewrite_files_with_policy(
+        dataset,
+        task,
+        options,
+        hooks,
+        created_blob_payloads,
+        target_base,
+        ConstrainedCompactionPolicy::current(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rewrite_files_with_policy(
+    dataset: &Table,
+    task: &TaskData,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+    target_base: Option<&TargetBaseInfo>,
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
+) -> Result<RewriteResult> {
     let mut metrics = CompactionMetrics::default();
     let write_version = options.write_version(dataset);
     validate_write_version(
@@ -624,6 +650,11 @@ async fn rewrite_files(
             repacked_files: None,
         });
     }
+
+    let _compaction_permit = match constrained_policy {
+        Some(policy) => Some(acquire_compaction_permit(policy.max_concurrent_tasks).await),
+        None => None,
+    };
 
     let previous_writer_version = &dataset.manifest.writer_version;
     // The versions of Lance prior to when we started writing the writer version
@@ -666,9 +697,17 @@ async fn rewrite_files(
         fragments.len()
     );
     let mode = options.compaction_mode();
-    let can_binary_copy =
-        target_base.is_none() && can_use_binary_copy(dataset, options, &fragments).await;
-    if !can_binary_copy && matches!(mode, CompactionMode::ForceBinaryCopy) {
+    let binary_inputs = if target_base.is_none() {
+        let budget = if constrained_policy.is_some() {
+            0
+        } else {
+            options.binary_copy_read_batch_bytes.unwrap_or(usize::MAX)
+        };
+        prepare_binary_copy(dataset, options, &fragments, budget).await
+    } else {
+        None
+    };
+    if binary_inputs.is_none() && matches!(mode, CompactionMode::ForceBinaryCopy) {
         if let Some((path, actual)) = first_binary_copy_version_mismatch(&fragments, write_version)?
         {
             return Err(Error::not_supported_source(
@@ -684,21 +723,28 @@ async fn rewrite_files(
     }
     let mut row_ids_rx: Option<std::sync::mpsc::Receiver<CapturedRowIds>> = None;
     let mut reader: Option<SendableRecordBatchStream> = None;
+    let mut active_reservation = ActiveBatchReservation::default();
+    let mut v1_buffer_accounting = None;
 
     let mut sidecars = None;
-    if !can_binary_copy {
+    if binary_inputs.is_none() {
         let RewriteReader {
             batches,
             row_ids,
             has_blob_v2,
+            active_reservation: reader_reservation,
+            v1_buffer_accounting: reader_v1_accounting,
         } = prepare_reader(
             dataset,
             &fragments,
             options.batch_size,
             options.io_buffer_size,
             capture_row_addrs,
+            constrained_policy,
         )?;
         row_ids_rx = row_ids;
+        active_reservation = reader_reservation;
+        v1_buffer_accounting = reader_v1_accounting;
 
         let mut rows_read = 0;
         let schema = batches.schema();
@@ -723,7 +769,8 @@ async fn rewrite_files(
                 schema.as_ref(),
                 false,
                 supports_prepared,
-            )?;
+            )?
+            .with_batch_reservation(active_reservation.clone());
             if supports_prepared && !managed_blobs_enabled(dataset.schema())? {
                 let context = Arc::new(SidecarRewrite::default());
                 rewrite_plan = rewrite_plan.with_sidecar_rewrite(context.clone());
@@ -731,10 +778,17 @@ async fn rewrite_files(
             }
             let rewrite_plan = Arc::new(rewrite_plan);
             let transformed_schema = rewrite_plan.output_schema().clone();
+            let batch_reservation = active_reservation.clone();
             let transformed = reader_with_progress.and_then(move |batch| {
                 let dataset = dataset_arc.clone();
                 let rewrite_plan = rewrite_plan.clone();
-                async move { rewrite_plan.transform_batch(&dataset, batch).await }
+                let batch_reservation = batch_reservation.clone();
+                async move {
+                    let transformed = rewrite_plan.transform_batch(&dataset, batch).await?;
+                    batch_reservation
+                        .update_bytes(crate::blob::unique_batch_memory_size(&transformed) as u64);
+                    Ok(transformed)
+                }
             });
             reader = Some(Box::pin(RecordBatchStreamAdapter::new(
                 transformed_schema,
@@ -795,16 +849,36 @@ async fn rewrite_files(
     };
     let max_rows_per_file = file_row_counts.first().copied().unwrap_or(1);
 
+    let mut file_writer_options = options.file_writer_options();
+    if file_writer_options.data_cache_bytes.is_none()
+        && let Some(policy) = constrained_policy
+    {
+        file_writer_options.data_cache_bytes = Some(policy.writer_data_cache_bytes);
+    }
+    let max_rows_per_group = if write_version == ConcreteFileVersion::V1
+        && let Some(policy) = constrained_policy
+    {
+        let metadata_rows = estimate_metadata_batch_size(
+            &fragments,
+            dataset.schema(),
+            options.max_rows_per_group,
+            policy.batch_size_bytes,
+        );
+        options.max_rows_per_group.min(metadata_rows).max(1)
+    } else {
+        options.max_rows_per_group
+    };
+
     let mut params = WriteParams {
         max_rows_per_file,
-        max_rows_per_group: options.max_rows_per_group,
+        max_rows_per_group,
         mode: WriteMode::Append,
         // External blobs may reference URIs outside the dataset's base_paths
         // (e.g. absolute file:// URIs with base_id == 0). Without this flag
         // the writer would reject such blobs.
         allow_external_blob_outside_bases: true,
         data_storage_version: Some(write_version.to_selector()),
-        file_writer_options: Some(options.file_writer_options()),
+        file_writer_options: Some(file_writer_options),
         ..Default::default()
     };
     if let Some(max_bytes_per_file) = options.max_bytes_per_file {
@@ -815,13 +889,22 @@ async fn rewrite_files(
         params.enable_stable_row_ids = true;
     }
 
-    let lineage_plan = if can_binary_copy {
+    let lineage_plan = if let Some(inputs) = binary_inputs {
+        let constrained_binary_copy_cap = constrained_policy.map(|policy| {
+            options
+                .binary_copy_read_batch_bytes
+                .unwrap_or(16 * 1024 * 1024)
+                .min(policy.io_buffer_bytes as usize)
+        });
+        let binary_copy_read_batch_bytes =
+            constrained_binary_copy_cap.or(options.binary_copy_read_batch_bytes);
         new_fragments = binary_copy::rewrite_files_binary_copy(
             write_version,
             dataset,
-            &fragments,
+            inputs,
             &params,
-            options.binary_copy_read_batch_bytes,
+            binary_copy_read_batch_bytes,
+            constrained_binary_copy_cap,
             hooks.write_seeds.as_deref(),
         )
         .await?;
@@ -880,7 +963,12 @@ async fn rewrite_files(
                 {
                     let fields = spill.schema_fields()?;
                     let columns = spill.take_columns(&mut lineages);
-                    stream = append_row_lineage_columns(stream, &fields, columns);
+                    stream = append_row_lineage_columns_with_reservation(
+                        stream,
+                        &fields,
+                        columns,
+                        Some(active_reservation.clone()),
+                    );
                     // The writer stores only the columns its schema lists.
                     write_schema.fields.extend(fields);
                 }
@@ -892,7 +980,7 @@ async fn rewrite_files(
             }
             None => None,
         };
-        let (frags, _) = write_fragments(
+        let (frags, _) = write_fragments_with_v1_buffer_accounting(
             write_version,
             Some(dataset),
             dataset.state.object_store.clone(),
@@ -908,6 +996,7 @@ async fn rewrite_files(
                 seed_hook: hooks.write_seeds.as_deref(),
                 ..Default::default()
             },
+            v1_buffer_accounting,
         )
         .await?;
         new_fragments = frags;
@@ -1329,6 +1418,15 @@ pub fn append_row_lineage_columns(
     fields: &[LanceField],
     columns: Vec<Vec<u64>>,
 ) -> SendableRecordBatchStream {
+    append_row_lineage_columns_with_reservation(stream, fields, columns, None)
+}
+
+fn append_row_lineage_columns_with_reservation(
+    stream: SendableRecordBatchStream,
+    fields: &[LanceField],
+    columns: Vec<Vec<u64>>,
+    batch_reservation: Option<ActiveBatchReservation>,
+) -> SendableRecordBatchStream {
     let mut arrow_fields = stream.schema().fields().to_vec();
     arrow_fields.extend(fields.iter().map(|field| Arc::new(ArrowField::from(field))));
     let schema = Arc::new(ArrowSchema::new(arrow_fields));
@@ -1352,7 +1450,11 @@ pub fn append_row_lineage_columns(
             arrays.push(Arc::new(arrow_array::UInt64Array::from(batch_values)) as ArrayRef);
         }
         offset += rows;
-        Ok(RecordBatch::try_new(batch_schema.clone(), arrays)?)
+        let output = RecordBatch::try_new(batch_schema.clone(), arrays)?;
+        if let Some(reservation) = &batch_reservation {
+            reservation.update_bytes(crate::blob::unique_batch_memory_size(&output) as u64);
+        }
+        Ok(output)
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
 }

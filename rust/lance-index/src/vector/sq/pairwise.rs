@@ -530,6 +530,8 @@ mod x86 {
                 for (i, out) in out.iter_mut().enumerate() {
                     // SAFETY: row `i` is in bounds.
                     let row = unsafe { codes.as_ptr().add(i * dim) };
+                    // SAFETY: check_shapes guarantees dim bytes in every row and
+                    // sums[i] is the matching row sum; this function enables dot's features.
                     let dot = unsafe { dot(anchor.as_ptr(), row, dim, sums[i]) };
                     *out = (anchor_squares + squares[i] - 2 * dot) as f32 * scale;
                 }
@@ -575,6 +577,8 @@ mod x86 {
                 for (i, out) in out.iter_mut().enumerate() {
                     // SAFETY: row `i` is in bounds.
                     let row = unsafe { codes.as_ptr().add(i * dim) };
+                    // SAFETY: check_shapes guarantees dim bytes in every row and
+                    // sums[i] is the matching row sum; this function enables dot's features.
                     let dot = unsafe { dot(anchor.as_ptr(), row, dim, sums[i]) };
                     *out = terms.distance(dot, sums[i]);
                 }

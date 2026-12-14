@@ -22,8 +22,11 @@ mod minhash;
 mod ordered;
 pub mod pagination;
 mod pagination_exec;
+mod pagination_fts;
 mod plan;
+mod sort_view;
 mod source;
+mod split;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
@@ -31,6 +34,8 @@ mod vector;
 pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use lance_index::scalar::inverted::FtsSearchAfter;
+pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
@@ -42,6 +47,7 @@ pub use pagination::{
     decode_page_token_snapshot_version, encode_page_token,
 };
 pub use source::TakeOperation;
+pub use split::SplitOptions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -581,6 +587,9 @@ pub struct Scanner {
     /// the smaller row count selected by either limit.
     batch_size_bytes: Option<u64>,
 
+    /// Caller estimates used by the read budget where page metadata has no width.
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
+
     /// Number of batches to decode concurrently
     batch_readahead: usize,
 
@@ -607,6 +616,14 @@ pub struct Scanner {
     /// is unordered since we are just going to reorder it anyways, unless an
     /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
+
+    /// Allow the scanner's explicit sort to use Arrow View keys.
+    use_sort_key_views: bool,
+
+    /// Optional byte cap on individual input batches handed to `SortExec`
+    /// during value-sorted index training (protects formats without byte-bounded
+    /// decode and wide/dictionary/view columns from exhausting small sort pools).
+    sort_input_batch_bytes: Option<usize>,
 
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.
@@ -1185,7 +1202,6 @@ mod tests {
         use arrow_array::types::UInt64Type;
         use arrow_array::{Int32Array, RecordBatchIterator, StringArray};
         use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
-        use async_trait::async_trait;
         use datafusion::logical_expr::Expr;
         use datafusion::scalar::ScalarValue;
         use futures::TryStreamExt;
@@ -1193,6 +1209,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
+        use lance_derive::async_trait;
         use lance_file::version::LanceFileVersion;
         use lance_index::IndexType;
         use lance_index::metrics::NoOpMetricsCollector;
@@ -1222,6 +1239,14 @@ mod tests {
 
             fn provides_exact_answer(&self) -> bool {
                 false
+            }
+
+            fn current_minor_version(
+                &self,
+                _index_version: u32,
+                _index_details: &prost_types::Any,
+            ) -> Option<u32> {
+                Some(0)
             }
 
             fn version(&self) -> u32 {

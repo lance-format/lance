@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::search_memory::{
+    FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
+};
+use datafusion_execution::memory_pool::MemoryReservation;
 use std::sync::Weak;
 
 #[derive(Debug)]
@@ -44,6 +48,8 @@ pub(super) struct ModernSearchRequest<'a> {
     /// Dictionary lookups already done for `tokens` while preparing the
     /// query's statistics, when they were resolved against this segment.
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
+    pub(super) locations: Option<&'a mut FtsSearchResults<(u64, u32)>>,
+    pub(super) memory: Option<Arc<FtsSearchMemory>>,
 }
 
 /// Per-partition token ids of a prepared query's unique terms, recorded while
@@ -281,14 +287,17 @@ pub(super) fn push_scored_key(
     limit: usize,
     key: u64,
     score: f32,
-) {
+    memory: Option<&MemoryReservation>,
+) -> Result<()> {
     let document = RankedScoredDoc(ScoredDoc::new(key, score));
     if candidates.len() < limit {
+        reserve_heap(candidates, memory)?;
         candidates.push(Reverse(document));
     } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
         candidates.pop();
         candidates.push(Reverse(document));
     }
+    Ok(())
 }
 
 pub(super) fn push_scored_partition_doc(
@@ -296,99 +305,129 @@ pub(super) fn push_scored_partition_doc(
     limit: usize,
     document: PartitionDocId,
     score: f32,
-) {
+    memory: Option<&MemoryReservation>,
+) -> Result<()> {
     let document = ScoredPartitionDoc::new(document, score);
     if candidates.len() < limit {
+        reserve_heap(candidates, memory)?;
         candidates.push(Reverse(document));
     } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
         candidates.pop();
         candidates.push(Reverse(document));
     }
+    Ok(())
 }
 
 pub(super) fn rescore_partition_candidates<C>(
     partition: PartitionCandidates<C>,
     scorer: &MemBM25Scorer,
 ) -> Vec<(C, f32)> {
+    rescore_partition_candidates_with_memory(partition, scorer, None, None, None)
+        .expect("rescore without reservations cannot exhaust a memory pool")
+        .rows
+}
+
+pub(super) fn rescore_partition_candidates_with_memory<C>(
+    partition: PartitionCandidates<C>,
+    scorer: &MemBM25Scorer,
+    memory: Option<&FtsSearchMemory>,
+    candidate_memory: Option<MemoryReservation>,
+    _idf_memory: Option<MemoryReservation>,
+) -> Result<FtsSearchResults<(C, f32)>> {
     let PartitionCandidates {
         idf_by_position,
         grouped_expansions,
         candidates,
     } = partition;
     let mut position_scores = smallvec::SmallVec::<[f32; 16]>::new();
+    let scratch = memory.map(FtsSearchMemory::reservation);
+    if idf_by_position.len() > position_scores.inline_size() {
+        reserve_bytes(scratch.as_ref(), idf_by_position.len() * size_of::<f32>())?;
+    }
     position_scores.resize(idf_by_position.len(), 0.0);
     if grouped_expansions.is_empty() {
-        return candidates
-            .into_iter()
-            .map(
-                |DocCandidate {
-                     document,
-                     freqs,
-                     doc_length,
-                     ..
-                 }| {
-                    position_scores.fill(0.0);
-                    for (term_index, freq) in freqs {
-                        debug_assert!((term_index as usize) < idf_by_position.len());
-                        position_scores[term_index as usize] += idf_by_position
-                            [term_index as usize]
-                            * scorer.doc_weight(freq, doc_length);
-                    }
-                    let score = position_scores
-                        .iter()
-                        .fold(0.0_f32, |sum, score| sum + *score);
-                    (document, score)
-                },
-            )
-            .collect();
-    }
-
-    let grouped_positions = grouped_expansions
-        .iter()
-        .map(|group| group.position)
-        .collect::<HashSet<_>>();
-
-    candidates
-        .into_iter()
-        .map(
+        let scored = candidates.into_iter().map(
             |DocCandidate {
                  document,
-                 posting_doc_id,
                  freqs,
                  doc_length,
              }| {
                 position_scores.fill(0.0);
+                let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
                 for (term_index, freq) in freqs {
-                    if grouped_positions.contains(&term_index) {
-                        continue;
-                    }
                     debug_assert!((term_index as usize) < idf_by_position.len());
                     position_scores[term_index as usize] +=
                         idf_by_position[term_index as usize] * scorer.doc_weight(freq, doc_length);
                 }
-                for group in &grouped_expansions {
-                    debug_assert!((group.position as usize) < position_scores.len());
-                    let grouped_score = group
-                        .terms
-                        .iter()
-                        .filter_map(|term| {
-                            term.frequency(posting_doc_id).map(|freq| {
-                                term.query_weight() * scorer.doc_weight(freq, doc_length)
-                            })
-                        })
-                        .fold(0.0_f32, |sum, score| sum + score);
-                    position_scores[group.position as usize] += grouped_score;
+                if let Some(reservation) = &candidate_memory {
+                    reservation.shrink(frequency_bytes);
                 }
-                // Fold in term-index order, the same left-to-right order WAND
-                // used to admit this document. Scoring a different order here
-                // could publish a score the admission threshold never saw.
                 let score = position_scores
                     .iter()
                     .fold(0.0_f32, |sum, score| sum + *score);
                 (document, score)
             },
-        )
-        .collect()
+        );
+        return FtsSearchResults::collect(scored, memory);
+    }
+
+    // into_loaded numbers the alternatives of every group consecutively after
+    // the query positions, so one table maps an alternative's term index to
+    // its group's position and its own query weight.
+    let first_member = grouped_expansions[0].first_term_index;
+    let num_members = grouped_expansions
+        .iter()
+        .map(|group| group.query_weights.len())
+        .sum();
+    let mut members = FtsSearchResults::with_capacity(num_members, memory)?;
+    for group in &grouped_expansions {
+        debug_assert_eq!(
+            group.first_term_index as usize,
+            first_member as usize + members.len(),
+            "same-position alternatives must be numbered consecutively"
+        );
+        members.rows.extend(
+            group
+                .query_weights
+                .iter()
+                .map(|&query_weight| (group.position, query_weight)),
+        );
+    }
+    debug_assert!(idf_by_position.len() <= first_member as usize);
+
+    let scored = candidates.into_iter().map(
+        |DocCandidate {
+             document,
+             freqs,
+             doc_length,
+         }| {
+            position_scores.fill(0.0);
+            let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
+            for (term_index, freq) in freqs {
+                // A group records only its alternatives on the document, in
+                // member order, so each position sums the same terms in the
+                // same order as the grouped clause's own score.
+                let (position, query_weight) = match term_index.checked_sub(first_member) {
+                    Some(member) => members[member as usize],
+                    None => (term_index, idf_by_position[term_index as usize]),
+                };
+                debug_assert!((position as usize) < idf_by_position.len());
+                position_scores[position as usize] +=
+                    query_weight * scorer.doc_weight(freq, doc_length);
+            }
+            if let Some(reservation) = &candidate_memory {
+                reservation.shrink(frequency_bytes);
+            }
+            // Fold in term-index order, the same left-to-right order WAND
+            // used to admit this document. Scoring a different order here
+            // could publish a score the admission threshold never saw.
+            let score = position_scores
+                .iter()
+                .fold(0.0_f32, |sum, score| sum + *score);
+            (document, score)
+        },
+    );
+    FtsSearchResults::collect(scored, memory)
 }
 
 #[derive(Debug)]
@@ -435,8 +474,14 @@ impl LoadedPostings {
     }
 }
 
+/// Query weights of the alternatives that share one AND or phrase position.
+/// On a candidate it is on, the alternative at index `i` records its frequency
+/// under term index `first_term_index + i`, which follows every query
+/// position; an alternative not on the candidate records nothing.
 #[derive(Debug)]
 pub(super) struct GroupedExpansionTerms {
     pub(super) position: u32,
-    pub(super) terms: Arc<[GroupedTermScorer]>,
+    pub(super) first_term_index: u32,
+    pub(super) query_weights: Arc<[f32]>,
+    pub(super) _terms_memory: Option<MemoryReservation>,
 }

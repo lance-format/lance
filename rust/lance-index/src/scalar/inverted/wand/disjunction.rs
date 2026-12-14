@@ -97,7 +97,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
 
-            while !self.floor_mode.accepts_score(lead_score, self.threshold) {
+            while self.threshold > 0.0 && !self.floor_mode.accepts_score(lead_score, self.threshold)
+            {
                 if score_sum_cannot_compete(
                     lead_score,
                     self.tail_upper_bound_sum(),
@@ -215,13 +216,17 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         match self.operator {
             Operator::And => {
                 possible_matches >= self.num_terms
-                    && !self
+                    && (self.threshold <= 0.0
+                        || !self
+                            .floor_mode
+                            .rejects_upper_bound(f64::from(sum), self.threshold))
+            }
+            Operator::Or => {
+                self.threshold <= 0.0
+                    || !self
                         .floor_mode
                         .rejects_upper_bound(f64::from(sum), self.threshold)
             }
-            Operator::Or => !self
-                .floor_mode
-                .rejects_upper_bound(f64::from(sum), self.threshold),
         }
     }
 

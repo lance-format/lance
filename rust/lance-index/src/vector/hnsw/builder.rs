@@ -2253,10 +2253,10 @@ mod tests {
         UInt64Array,
     };
     use arrow_schema::{Schema, SchemaRef};
-    use async_trait::async_trait;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::utils::address::RowAddress;
     use lance_core::{Error, Result, deepsize::DeepSizeOf};
+    use lance_derive::async_trait;
     use lance_file::versions::v1::{
         reader::FileReader as V1FileReader,
         writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},

@@ -3,7 +3,7 @@
 
 //! Tombstone the data-file binding of committed fields within one fragment.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState, TOMBSTONED_FIELD};
+use super::apply::{ApplyError, ApplyResult, TOMBSTONED_FIELD, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
@@ -70,7 +70,7 @@ impl TombstoneFieldData {
         &self.field_ids
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let fragment_id = state.resolve_fragment(self.fragment)?;
         if self.data_change {
             state.reject_data_change_to_rearranged(fragment_id, "TombstoneFieldData")?;
@@ -159,12 +159,16 @@ impl TombstoneFieldData {
     }
 
     /// The data of each named field in this fragment, and nothing else: another
-    /// field's data in the same fragment is untouched.
+    /// field's data in the same fragment is untouched. New values also
+    /// supersede the fields' overlays; see [`Footprint::supersede_overlays`].
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        footprint.write_field_data(
+            self.fragment,
+            self.field_ids.iter().copied(),
+            self.data_change,
+        );
         if self.data_change {
-            footprint.write_field_data(self.fragment, self.field_ids.iter().copied());
-        } else {
-            footprint.move_field_data(self.fragment, self.field_ids.iter().copied());
+            footprint.supersede_overlays(self.fragment, self.field_ids.iter().copied());
         }
     }
 }

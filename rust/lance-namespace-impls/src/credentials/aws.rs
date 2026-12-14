@@ -8,11 +8,11 @@
 
 use std::collections::HashMap;
 
-use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_sdk_sts::Client as StsClient;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use lance_core::Result;
+use lance_derive::async_trait;
 use lance_io::object_store::uri_to_url;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::Identity;

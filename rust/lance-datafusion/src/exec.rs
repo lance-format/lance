@@ -14,12 +14,16 @@ use chrono::{DateTime, Utc};
 
 use arrow_schema::Schema as ArrowSchema;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::execution::memory_pool::PeakRecordingPool;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
     dataframe::DataFrame,
-    execution::{TaskContext, context::SessionContext},
+    execution::{
+        TaskContext,
+        context::{SessionConfig, SessionContext},
+        memory_pool::{MemoryLimit, PeakRecordingPool},
+        runtime_env::RuntimeEnv,
+    },
     logical_expr::LogicalPlan,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -125,10 +129,50 @@ impl ExecutionPlan for TracedExec {
 }
 
 pub fn new_session_context(options: &LanceExecutionOptions) -> SessionContext {
-    let ctx =
-        SessionContext::new_with_config_rt(new_session_config(options), new_runtime_env(options));
-    register_functions(&ctx);
-    ctx
+    session_with_lance_functions(new_session_config(options), new_runtime_env(options))
+}
+
+/// Creates an uncached Lance session using the caller's DataFusion runtime.
+///
+/// Lance builds the session configuration and registers its functions. The runtime
+/// supplies the memory pool, spill policy, and other runtime services. With
+/// spilling enabled in the runtime, sort headroom uses the pool's reported limit, or
+/// `options.mem_pool_size()` if the pool has no known finite limit.
+///
+/// ```
+/// use std::sync::Arc;
+/// use datafusion::execution::runtime_env::RuntimeEnv;
+/// use lance_datafusion::exec::{LanceExecutionOptions, new_session_context_with_runtime};
+///
+/// # fn example(runtime: Arc<RuntimeEnv>) {
+/// let options = LanceExecutionOptions::default();
+/// let session = new_session_context_with_runtime(&options, runtime.clone());
+/// assert!(Arc::ptr_eq(&session.runtime_env(), &runtime));
+/// # }
+/// ```
+pub fn new_session_context_with_runtime(
+    options: &LanceExecutionOptions,
+    runtime: Arc<RuntimeEnv>,
+) -> SessionContext {
+    let mut sizing_options = options.clone();
+    // The runtime owns spilling policy. Size sort headroom below from the same
+    // pool and disk manager the sort will execute with.
+    sizing_options.use_spilling = false;
+    let mut config = new_session_config(&sizing_options);
+    if runtime.disk_manager.tmp_files_enabled() {
+        if let MemoryLimit::Finite(limit) = runtime.memory_pool.memory_limit() {
+            sizing_options.mem_pool_size = Some(limit as u64);
+        }
+        config =
+            config.with_sort_spill_reservation_bytes(sizing_options.sort_spill_reservation_bytes());
+    }
+    session_with_lance_functions(config, runtime)
+}
+
+fn session_with_lance_functions(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> SessionContext {
+    let session = SessionContext::new_with_config_rt(config, runtime);
+    register_functions(&session);
+    session
 }
 
 /// Build a fresh operation-owned session that records DataFusion pool reservations.
@@ -141,10 +185,10 @@ pub fn new_session_context_with_memory_tracking(
     let mut runtime = Arc::try_unwrap(new_runtime_env(options))
         .map_err(|_| Error::internal("new operation runtime unexpectedly shared"))?;
     runtime.memory_pool = Arc::new(PeakRecordingPool::new(runtime.memory_pool));
-    let context =
-        SessionContext::new_with_config_rt(new_session_config(options), Arc::new(runtime));
-    register_functions(&context);
-    Ok(context)
+    Ok(session_with_lance_functions(
+        new_session_config(options),
+        Arc::new(runtime),
+    ))
 }
 
 /// Cache key for session contexts based on resolved configuration values.
@@ -157,35 +201,77 @@ struct SessionContextCacheKey {
 }
 
 impl SessionContextCacheKey {
-    fn from_options(options: &LanceExecutionOptions) -> Self {
+    fn from_options(options: &LanceExecutionOptions, filter_function_generation: u64) -> Self {
         Self {
             mem_pool_size: options.mem_pool_size(),
             max_temp_directory_size: options.max_temp_directory_size(),
             target_partition: options.target_partition,
-            filter_function_generation: filter_function_generation(),
+            filter_function_generation,
         }
     }
 }
 
 struct CachedSessionContext {
     context: SessionContext,
-    last_access: std::time::Instant,
+    last_access: Instant,
 }
 
-fn get_session_cache() -> &'static Mutex<HashMap<SessionContextCacheKey, CachedSessionContext>> {
-    static SESSION_CACHE: OnceLock<Mutex<HashMap<SessionContextCacheKey, CachedSessionContext>>> =
-        OnceLock::new();
-    SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct SessionContextCache {
+    capacity: usize,
+    entries: Mutex<HashMap<SessionContextCacheKey, CachedSessionContext>>,
 }
 
-fn get_max_cache_size() -> usize {
+impl SessionContextCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_create(
+        &self,
+        options: &LanceExecutionOptions,
+        filter_function_generation: u64,
+        now: impl FnOnce() -> Instant,
+    ) -> SessionContext {
+        let key = SessionContextCacheKey::from_options(options, filter_function_generation);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.last_access = now();
+            return entry.context.clone();
+        }
+
+        if entries.len() >= self.capacity
+            && let Some(lru_key) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&lru_key);
+        }
+
+        let context = new_session_context(options);
+        entries.insert(
+            key,
+            CachedSessionContext {
+                context: context.clone(),
+                last_access: now(),
+            },
+        );
+        context
+    }
+}
+
+fn get_session_cache() -> &'static SessionContextCache {
     const DEFAULT_CACHE_SIZE: usize = 4;
-    static MAX_CACHE_SIZE: OnceLock<usize> = OnceLock::new();
-    *MAX_CACHE_SIZE.get_or_init(|| {
-        std::env::var("LANCE_SESSION_CACHE_SIZE")
+    static SESSION_CACHE: OnceLock<SessionContextCache> = OnceLock::new();
+    SESSION_CACHE.get_or_init(|| {
+        let capacity = std::env::var("LANCE_SESSION_CACHE_SIZE")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_CACHE_SIZE)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_CACHE_SIZE);
+        SessionContextCache::new(capacity)
     })
 }
 
@@ -196,36 +282,7 @@ pub fn get_session_context(options: &LanceExecutionOptions) -> SessionContext {
         return new_session_context(options);
     }
 
-    let key = SessionContextCacheKey::from_options(options);
-    let mut cache = get_session_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    // If key exists, update access time and return
-    if let Some(entry) = cache.get_mut(&key) {
-        entry.last_access = std::time::Instant::now();
-        return entry.context.clone();
-    }
-
-    // Evict least recently used entry if cache is full
-    if cache.len() >= get_max_cache_size()
-        && let Some(lru_key) = cache
-            .iter()
-            .min_by_key(|(_, v)| v.last_access)
-            .map(|(k, _)| k.clone())
-    {
-        cache.remove(&lru_key);
-    }
-
-    let context = new_session_context(options);
-    cache.insert(
-        key,
-        CachedSessionContext {
-            context: context.clone(),
-            last_access: std::time::Instant::now(),
-        },
-    );
-    context
+    get_session_cache().get_or_create(options, filter_function_generation(), Instant::now)
 }
 
 /// Returns a new task context to execute one plan with `options`.
@@ -370,10 +427,20 @@ pub async fn analyze_plan_report_with_context(
     options: LanceExecutionOptions,
     context: Arc<TaskContext>,
 ) -> Result<ExecutionAnalysis> {
+    let plan = into_single_partition(plan);
     let memory_pool = context.memory_pool().clone();
+    let captured: Arc<Mutex<Option<ExecutionDiagnostics>>> = Arc::new(Mutex::new(None));
+    let captured_cb = Arc::clone(&captured);
     let start = Instant::now();
     let result = async {
-        let mut stream = execute_plan_with_context(plan.clone(), options, context)?;
+        let mut stream = execute_plan_with_diagnostics(
+            plan.clone(),
+            options,
+            context,
+            Arc::new(move |diag| {
+                *captured_cb.lock().unwrap() = Some(diag.clone());
+            }),
+        )?;
         while let Some(batch) = stream.next().await {
             batch?;
         }
@@ -381,10 +448,17 @@ pub async fn analyze_plan_report_with_context(
     }
     .await;
     let elapsed = start.elapsed();
-    let mut summary = ExecutionSummaryCounts::default();
-    collect_execution_metrics(plan.as_ref(), &mut summary);
+    let diag = captured.lock().unwrap().take();
+    let (summary, operators) = if let Some(diag) = diag {
+        (diag.summary, diag.operators)
+    } else {
+        let mut summary = ExecutionSummaryCounts::default();
+        collect_execution_metrics(plan.as_ref(), &mut summary);
+        (summary, collect_operator_metrics(plan.as_ref()))
+    };
+    let formatted_plan = format_plan_with_executed_operators(plan.clone(), &operators);
     Ok(ExecutionAnalysis {
-        plan: format_plan(plan.clone()),
+        plan: formatted_plan,
         outcome: if result.is_ok() {
             ExecutionOutcome::Complete
         } else {
@@ -395,7 +469,7 @@ pub async fn analyze_plan_report_with_context(
         pool_peak_reserved_bytes: PeakRecordingPool::from_pool(memory_pool.as_ref())
             .map(|pool| pool.max_reserved()),
         summary,
-        operators: collect_operator_metrics(plan.as_ref()),
+        operators,
     })
 }
 
@@ -422,10 +496,9 @@ pub async fn analyze_plan_with_context(
             .build(),
     );
 
-    let session_ctx = get_session_context(&options);
     let task_context = match task_context {
         Some(task_context) => task_context,
-        None => get_task_context(&session_ctx, &options)?,
+        None => get_task_context(&get_session_context(&options), &options)?,
     };
     assert_eq!(analyze.properties().partitioning.partition_count(), 1);
     let mut stream = analyze
@@ -442,6 +515,147 @@ pub async fn analyze_plan_with_context(
 }
 
 pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
+    format_plan_with_executed_operators(plan, &[])
+}
+
+fn format_executed_operator_metrics(metrics: &[ExecutionMetric]) -> String {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug)]
+    enum AggregatedValue {
+        Count(usize),
+        PeakMemoryBytes(usize),
+        Time(Duration),
+    }
+
+    type MetricKey = (String, Vec<(String, String)>);
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct GaugeEntry {
+        name: String,
+        labels: Vec<(String, String)>,
+        partition: Option<usize>,
+        value: usize,
+    }
+
+    let mut aggregated: BTreeMap<MetricKey, AggregatedValue> = BTreeMap::new();
+    let mut gauges: Vec<GaugeEntry> = Vec::new();
+
+    for metric in metrics {
+        match metric.value {
+            ExecutionMetricValue::Count(v) => {
+                aggregated
+                    .entry((metric.name.clone(), metric.labels.clone()))
+                    .and_modify(|existing| {
+                        if let AggregatedValue::Count(sum) = existing {
+                            *sum = sum.saturating_add(v);
+                        }
+                    })
+                    .or_insert(AggregatedValue::Count(v));
+            }
+            ExecutionMetricValue::PeakMemoryBytes(v) => {
+                aggregated
+                    .entry((metric.name.clone(), metric.labels.clone()))
+                    .and_modify(|existing| {
+                        if let AggregatedValue::PeakMemoryBytes(peak) = existing {
+                            *peak = (*peak).max(v);
+                        }
+                    })
+                    .or_insert(AggregatedValue::PeakMemoryBytes(v));
+            }
+            ExecutionMetricValue::Time(d) => {
+                aggregated
+                    .entry((metric.name.clone(), metric.labels.clone()))
+                    .and_modify(|existing| {
+                        if let AggregatedValue::Time(sum) = existing {
+                            *sum = sum.saturating_add(d);
+                        }
+                    })
+                    .or_insert(AggregatedValue::Time(d));
+            }
+            ExecutionMetricValue::Gauge(v) => {
+                gauges.push(GaugeEntry {
+                    name: metric.name.clone(),
+                    labels: metric.labels.clone(),
+                    partition: metric.partition,
+                    value: v,
+                });
+            }
+        }
+    }
+
+    let format_name = |name: &str, labels: &[(String, String)]| -> String {
+        if labels.is_empty() {
+            name.to_owned()
+        } else {
+            let label_str = labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name}{{{label_str}}}")
+        }
+    };
+
+    let mut formatted: Vec<String> = aggregated
+        .into_iter()
+        .map(|((name, labels), value)| {
+            let val = match value {
+                AggregatedValue::Count(v) | AggregatedValue::PeakMemoryBytes(v) => v.to_string(),
+                AggregatedValue::Time(d) => format!("{d:?}"),
+            };
+            format!("{}={val}", format_name(&name, &labels))
+        })
+        .collect();
+
+    gauges.sort();
+    for entry in gauges {
+        let mut display = format_name(&entry.name, &entry.labels);
+        if let Some(partition) = entry.partition {
+            display.push_str(&format!("[{partition}]"));
+        }
+        formatted.push(format!("{display}={}", entry.value));
+    }
+
+    formatted.join(", ")
+}
+
+fn collect_rebuilt_paths(
+    plan: &Arc<dyn ExecutionPlan>,
+    path: &mut Vec<usize>,
+    executed_by_path: &HashMap<&[usize], &OperatorMetrics>,
+    rebuilt_paths: &mut std::collections::HashSet<Vec<usize>>,
+) -> bool {
+    let mut rebuilt = executed_by_path
+        .get(path.as_slice())
+        .is_some_and(|op| op.name != plan.name());
+    for (idx, child) in plan.children().into_iter().enumerate() {
+        path.push(idx);
+        if collect_rebuilt_paths(child, path, executed_by_path, rebuilt_paths) {
+            rebuilt = true;
+        }
+        path.pop();
+    }
+    if rebuilt {
+        rebuilt_paths.insert(path.clone());
+    }
+    rebuilt
+}
+
+fn format_plan_with_executed_operators(
+    plan: Arc<dyn ExecutionPlan>,
+    executed_operators: &[OperatorMetrics],
+) -> String {
+    let executed_by_path: HashMap<&[usize], &OperatorMetrics> = executed_operators
+        .iter()
+        .map(|op| (op.path.as_slice(), op))
+        .collect();
+    let mut rebuilt_paths = std::collections::HashSet::new();
+    if !executed_by_path.is_empty() {
+        let mut path = Vec::new();
+        collect_rebuilt_paths(&plan, &mut path, &executed_by_path, &mut rebuilt_paths);
+    }
+
     /// A visitor which calculates additional metrics for all the plans.
     struct CalculateVisitor {
         highest_index: usize,
@@ -515,11 +729,14 @@ pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
     }
 
     /// A visitor which prints out all the plans.
-    struct PrintVisitor {
+    struct PrintVisitor<'a> {
         highest_index: usize,
         indent: usize,
+        path: Vec<usize>,
+        executed_by_path: &'a HashMap<&'a [usize], &'a OperatorMetrics>,
+        rebuilt_paths: &'a std::collections::HashSet<Vec<usize>>,
     }
-    impl PrintVisitor {
+    impl PrintVisitor<'_> {
         fn write_output(
             &mut self,
             plan: &Arc<dyn ExecutionPlan>,
@@ -529,50 +746,68 @@ pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
             self.highest_index += 1;
             write!(f, "{:indent$}", "", indent = self.indent * 2)?;
 
-            // Format the plan description
-            let displayable =
-                datafusion::physical_plan::display::DisplayableExecutionPlan::new(plan.as_ref());
-            let plan_str = displayable.one_line().to_string();
-            let plan_str = plan_str.trim();
+            let executed = self.executed_by_path.get(self.path.as_slice()).copied();
+            let is_rebuilt = self.rebuilt_paths.contains(self.path.as_slice());
 
-            // Write operator with elapsed time inserted after the name
-            match calcs.index_to_elapsed.get(&self.highest_index) {
-                Some(elapsed) => match plan_str.find(": ") {
-                    Some(i) => write!(
-                        f,
-                        "{}: elapsed={elapsed:?}, {}",
-                        &plan_str[..i],
-                        &plan_str[i + 2..]
-                    )?,
-                    None => write!(f, "{plan_str}, elapsed={elapsed:?}")?,
-                },
-                None => write!(f, "{plan_str}")?,
-            }
-
-            if let Some(metrics) = plan.metrics() {
-                let metrics = metrics
-                    .aggregate_by_name()
-                    .sorted_for_display()
-                    .timestamps_removed();
-
-                write!(f, ", metrics=[{metrics}]")?;
+            if let Some(executed) = executed.filter(|op| op.name != plan.name()) {
+                let metrics_str = format_executed_operator_metrics(&executed.metrics);
+                writeln!(f, "{}, metrics=[{metrics_str}]", executed.name)?;
             } else {
-                write!(f, ", metrics=[]")?;
+                // Format the plan description
+                let displayable = datafusion::physical_plan::display::DisplayableExecutionPlan::new(
+                    plan.as_ref(),
+                );
+                let plan_str = displayable.one_line().to_string();
+                let plan_str = plan_str.trim();
+
+                // Write operator with elapsed time inserted after the name
+                match calcs.index_to_elapsed.get(&self.highest_index) {
+                    Some(elapsed) => match plan_str.find(": ") {
+                        Some(i) => write!(
+                            f,
+                            "{}: elapsed={elapsed:?}, {}",
+                            &plan_str[..i],
+                            &plan_str[i + 2..]
+                        )?,
+                        None => write!(f, "{plan_str}, elapsed={elapsed:?}")?,
+                    },
+                    None => write!(f, "{plan_str}")?,
+                }
+
+                if is_rebuilt {
+                    let metrics_str = executed
+                        .map(|op| format_executed_operator_metrics(&op.metrics))
+                        .unwrap_or_default();
+                    write!(f, ", metrics=[{metrics_str}]")?;
+                } else if let Some(metrics) = plan.metrics() {
+                    let metrics = metrics
+                        .aggregate_by_name()
+                        .sorted_for_display()
+                        .timestamps_removed();
+
+                    write!(f, ", metrics=[{metrics}]")?;
+                } else {
+                    write!(f, ", metrics=[]")?;
+                }
+                writeln!(f)?;
             }
-            writeln!(f)?;
             self.indent += 1;
-            for child in plan.children() {
+            for (idx, child) in plan.children().into_iter().enumerate() {
+                self.path.push(idx);
                 self.write_output(child, f, calcs)?;
+                self.path.pop();
             }
             self.indent -= 1;
             std::fmt::Result::Ok(())
         }
     }
     // A wrapper which prints out a plan.
-    struct PrintWrapper {
+    struct PrintWrapper<'a> {
         plan: Arc<dyn ExecutionPlan>,
+        executed_by_path: HashMap<&'a [usize], &'a OperatorMetrics>,
+        rebuilt_paths: std::collections::HashSet<Vec<usize>>,
     }
-    impl fmt::Display for PrintWrapper {
+    impl fmt::Display for PrintWrapper<'_> {
         fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
             let mut calcs = CalculateVisitor {
                 highest_index: 0,
@@ -582,11 +817,18 @@ pub fn format_plan(plan: Arc<dyn ExecutionPlan>) -> String {
             let mut prints = PrintVisitor {
                 highest_index: 0,
                 indent: 0,
+                path: Vec::new(),
+                executed_by_path: &self.executed_by_path,
+                rebuilt_paths: &self.rebuilt_paths,
             };
             prints.write_output(&self.plan, f, &calcs)
         }
     }
-    let wrapper = PrintWrapper { plan };
+    let wrapper = PrintWrapper {
+        plan,
+        executed_by_path,
+        rebuilt_paths,
+    };
     format!("{}", wrapper)
 }
 
@@ -697,16 +939,16 @@ pub async fn provider_to_stream(
 mod tests {
     use super::*;
     use arrow_array::record_batch;
-    use datafusion::execution::memory_pool::{MemoryConsumer, PeakRecordingPool};
+    use datafusion::execution::{
+        memory_pool::{GreedyMemoryPool, MemoryConsumer, PeakRecordingPool},
+        runtime_env::RuntimeEnvBuilder,
+    };
     use datafusion_common::DataFusionError;
 
     use datafusion::execution::memory_pool::MemoryLimit;
     use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
     use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
     use futures::stream;
-
-    // Serialize cache tests since they share global state
-    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[tokio::test]
     async fn test_structured_analysis_reports_execution_failure() {
@@ -786,38 +1028,23 @@ mod tests {
 
     #[test]
     fn test_session_context_cache() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let cache = get_session_cache();
-
-        // Clear any existing entries from other tests
-        cache.lock().unwrap().clear();
-
-        // Create first session with default options
-        let opts1 = LanceExecutionOptions::default();
-        let _ctx1 = get_session_context(&opts1);
-
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 1);
-        }
-
-        // Same options should reuse cached session (no new entry)
-        let _ctx1_again = get_session_context(&opts1);
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 1);
-        }
-
-        // Different non-spilling options should create a new entry.
-        let opts2 = LanceExecutionOptions {
+        let cache = SessionContextCache::new(2);
+        let options = LanceExecutionOptions {
+            mem_pool_size: Some(1024),
             target_partition: Some(1),
             ..Default::default()
         };
-        let _ctx2 = get_session_context(&opts2);
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 2);
-        }
+        let first = cache.get_or_create(&options, 0, Instant::now);
+        let reused = cache.get_or_create(&options, 0, Instant::now);
+        assert!(Arc::ptr_eq(&first.state_ref(), &reused.state_ref()));
+
+        let other_options = LanceExecutionOptions {
+            target_partition: Some(2),
+            ..options
+        };
+        let other = cache.get_or_create(&other_options, 0, Instant::now);
+        assert!(!Arc::ptr_eq(&first.state_ref(), &other.state_ref()));
+        assert_eq!(other.copied_config().target_partitions(), 2);
     }
 
     #[test]
@@ -856,20 +1083,21 @@ mod tests {
 
     #[test]
     fn test_registered_filter_function_survives_cache_eviction() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let cache = get_session_cache();
-        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cache = SessionContextCache::new(1);
+        let options = LanceExecutionOptions::default();
+        let previous = cache.get_or_create(&options, filter_function_generation(), Instant::now);
 
         crate::udf::register_filter_function(test_udf("test_filter_udf_echo")).unwrap();
+        let generation = filter_function_generation();
+        let session = cache.get_or_create(&options, generation, Instant::now);
+        assert!(!Arc::ptr_eq(&previous.state_ref(), &session.state_ref()));
 
-        let default_options = LanceExecutionOptions::default();
-        let _session = get_session_context(&default_options);
         let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
             "s",
             arrow_schema::DataType::Utf8,
             false,
         )]));
-        let planner = crate::planner::Planner::new(schema.clone());
+        let planner = crate::planner::Planner::new_with_session(schema.clone(), session.clone());
         let expr = planner.parse_expr("test_filter_udf_echo(s)").unwrap();
         let physical = planner.create_physical_expr(&expr).unwrap();
         let batch = arrow_array::RecordBatch::try_new(
@@ -880,17 +1108,15 @@ mod tests {
         let result = physical.evaluate(&batch).unwrap().into_array(2).unwrap();
         assert_eq!(result.as_ref(), batch.column(0).as_ref());
 
-        for i in 0..4 {
-            let options = LanceExecutionOptions {
-                mem_pool_size: Some((i + 1) as u64 * 3_000_000_001),
-                ..Default::default()
-            };
-            let _ = get_session_context(&options);
-        }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
-
+        let other_options = LanceExecutionOptions {
+            target_partition: Some(1),
+            ..options.clone()
+        };
+        cache.get_or_create(&other_options, generation, Instant::now);
+        let recreated = cache.get_or_create(&options, generation, Instant::now);
+        assert!(!Arc::ptr_eq(&session.state_ref(), &recreated.state_ref()));
         assert!(
-            crate::planner::Planner::new(schema)
+            crate::planner::Planner::new_with_session(schema, recreated)
                 .parse_expr("test_filter_udf_echo(s)")
                 .is_ok()
         );
@@ -898,11 +1124,7 @@ mod tests {
 
     #[test]
     fn test_register_filter_function_rejects_conflicts() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let generation = crate::udf::filter_function_generation();
-
         crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap();
-        assert_eq!(crate::udf::filter_function_generation(), generation + 1);
 
         let err =
             crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap_err();
@@ -919,7 +1141,6 @@ mod tests {
     #[test]
     fn test_register_filter_function_rejects_alias_collisions() {
         use arrow_array::cast::AsArray;
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
 
         let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
             "s",
@@ -991,8 +1212,6 @@ mod tests {
 
     #[test]
     fn test_register_filter_function_rejects_reserved_names() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-
         for name in [
             crate::planner::IS_VALID_FUNCTION,
             crate::planner::CAST_LIST_F16_FUNCTION,
@@ -1065,72 +1284,30 @@ mod tests {
 
     #[test]
     fn test_session_context_cache_lru_eviction() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let cache = get_session_cache();
-
-        // Clear any existing entries from other tests
-        cache.lock().unwrap().clear();
-
-        // Create 4 different configurations to fill the cache
-        let configs: Vec<LanceExecutionOptions> = (0..4)
-            .map(|i| LanceExecutionOptions {
-                mem_pool_size: Some((i + 1) as u64 * 1024 * 1024),
+        let cache = SessionContextCache::new(2);
+        let mut now = Instant::now();
+        let mut lookup = |mem_pool_size| {
+            now += Duration::from_millis(1);
+            let options = LanceExecutionOptions {
+                mem_pool_size: Some(mem_pool_size),
                 ..Default::default()
-            })
-            .collect();
-
-        for config in &configs {
-            let _ctx = get_session_context(config);
-        }
-
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 4);
-        }
-
-        // Access config[0] to make it more recently used than config[1]
-        // (config[0] was inserted first, so without this access it would be evicted)
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let _ctx = get_session_context(&configs[0]);
-
-        // Add a 5th configuration - should evict config[1] (now least recently used)
-        let opts5 = LanceExecutionOptions {
-            mem_pool_size: Some(5 * 1024 * 1024),
-            ..Default::default()
+            };
+            cache.get_or_create(&options, 0, || now).state_ref()
         };
-        let _ctx5 = get_session_context(&opts5);
 
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 4);
+        let first = lookup(1024);
+        let second = lookup(2048);
+        lookup(1024);
+        let third = lookup(4096);
 
-            // config[0] should still be present (was accessed recently)
-            let key0 = SessionContextCacheKey::from_options(&configs[0]);
-            assert!(
-                cache_guard.contains_key(&key0),
-                "config[0] should still be cached after recent access"
-            );
-
-            // config[1] should be evicted (was least recently used)
-            let key1 = SessionContextCacheKey::from_options(&configs[1]);
-            assert!(
-                !cache_guard.contains_key(&key1),
-                "config[1] should have been evicted"
-            );
-
-            // New config should be present
-            let key5 = SessionContextCacheKey::from_options(&opts5);
-            assert!(
-                cache_guard.contains_key(&key5),
-                "new config should be cached"
-            );
-        }
+        // The hit on the first entry makes the second entry the eviction victim.
+        assert!(Arc::ptr_eq(&first, &lookup(1024)));
+        assert!(Arc::ptr_eq(&third, &lookup(4096)));
+        assert!(!Arc::ptr_eq(&second, &lookup(2048)));
     }
 
     #[test]
     fn test_task_context_per_execution() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-
         let default_options = LanceExecutionOptions::default();
         let session_ctx = get_session_context(&default_options);
         let task_ctx = get_task_context(&session_ctx, &default_options).unwrap();
@@ -1300,9 +1477,36 @@ mod tests {
         }
     }
 
-    // Regression: analyze must run under a caller-provided TaskContext so nodes
-    // that read a session-config extension at execute time see it. Without the
-    // context the node's execution error must be propagated.
+    #[test]
+    fn caller_runtime_is_isolated_from_session_cache() {
+        let options = LanceExecutionOptions {
+            target_partition: Some(2),
+            mem_pool_size: Some(1024 * 1024),
+            ..Default::default()
+        };
+        let cached = get_session_context(&options);
+        let runtime_with_limit = |bytes| {
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes)))
+                .build_arc()
+                .unwrap()
+        };
+        let first = runtime_with_limit(3000);
+        let second = runtime_with_limit(6000);
+        for (runtime, reservation) in [(first, 1000), (second, 2000)] {
+            let session = new_session_context_with_runtime(&options, runtime.clone());
+            assert!(Arc::ptr_eq(&session.runtime_env(), &runtime));
+            assert!(!Arc::ptr_eq(&cached.runtime_env(), &runtime));
+            let config = session.copied_config();
+            assert_eq!(config.target_partitions(), 2);
+            assert_eq!(
+                config.options().execution.sort_spill_reservation_bytes,
+                reservation
+            );
+        }
+    }
+
+    // Analyze must pass the caller's session-config extensions to the plan.
     #[tokio::test]
     async fn test_analyze_plan_uses_provided_task_context() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1354,6 +1558,136 @@ mod tests {
         assert!(
             executed.load(Ordering::SeqCst),
             "supplied context must be forwarded so the node executes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_analyze_plan_report_reports_rewritten_byte_bounded_sort_metrics() {
+        use arrow_array::{RecordBatch, StringArray, UInt64Array};
+        use arrow_schema::{DataType, Field, SortOptions};
+        use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr, expressions::Column};
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("value", DataType::Utf8, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let mut batches = Vec::new();
+        for i in (0..6u64).rev() {
+            let mut s = format!("rep_{i:02}_");
+            s.push_str(&"q".repeat(4 * 1024 * 1024 - s.len()));
+            batches.push(Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![s.as_str()])),
+                    Arc::new(UInt64Array::from(vec![i])),
+                ],
+            )
+            .unwrap()));
+        }
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches),
+        ));
+        let capped = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::new(stream)),
+            4 * 1024 * 1024,
+        ));
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("value", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        };
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+        // Wrap the rewritten sort in a ProjectionExec parent whose `with_new_children`
+        // allocates a fresh ExecutionPlanMetricsSet during the rewrite.
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    (
+                        Arc::new(Column::new("value", 0)) as Arc<dyn PhysicalExpr>,
+                        "value".to_owned(),
+                    ),
+                    (
+                        Arc::new(Column::new("_rowaddr", 1)) as Arc<dyn PhysicalExpr>,
+                        "_rowaddr".to_owned(),
+                    ),
+                ],
+                sort,
+            )
+            .unwrap(),
+        );
+
+        let report = analyze_plan_report(
+            plan,
+            LanceExecutionOptions {
+                mem_pool_size: Some(20 * 1024 * 1024),
+                use_spilling: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.outcome, ExecutionOutcome::Complete);
+        assert!(
+            report.summary.spill_count().unwrap_or(0) > 0,
+            "analyze_plan_report must collect spills from rewritten ByteBoundedSortExec"
+        );
+        let proj_op = report
+            .operators
+            .iter()
+            .find(|op| op.name == "ProjectionExec")
+            .expect("analyze_plan_report operators must include rebuilt ProjectionExec parent");
+        let proj_output_rows = proj_op
+            .metrics
+            .iter()
+            .find_map(|m| match (m.name.as_str(), &m.value) {
+                ("output_rows", ExecutionMetricValue::Count(n)) => Some(*n),
+                _ => None,
+            })
+            .expect("ProjectionExec operator metrics must record output_rows");
+        assert_eq!(proj_output_rows, 6);
+        let proj_plan_line = report
+            .plan
+            .lines()
+            .find(|line| line.contains("ProjectionExec"))
+            .expect("report.plan must include ProjectionExec parent");
+        assert!(
+            proj_plan_line.contains(&format!("output_rows={proj_output_rows}")),
+            "report.plan ProjectionExec line must match executed output_rows={proj_output_rows}, got:\n{}",
+            report.plan
+        );
+        let sort_op = report
+            .operators
+            .iter()
+            .find(|op| op.name == "ByteBoundedSortExec")
+            .expect("analyze_plan_report operators must include rewritten ByteBoundedSortExec");
+        let has_intermediate = sort_op.metrics.iter().any(|m| {
+            m.name == "intermediate_merge_runs_written"
+                && matches!(m.value, ExecutionMetricValue::Count(n) if n > 0)
+        });
+        assert!(
+            has_intermediate,
+            "analyze_plan_report must include positive intermediate_merge_runs_written: {:?}",
+            sort_op.metrics
+        );
+        assert!(
+            report.plan.contains("ByteBoundedSortExec"),
+            "report.plan must name the executed ByteBoundedSortExec, got:\n{}",
+            report.plan
+        );
+        assert!(
+            !report.plan.contains("SortExec:"),
+            "report.plan must not report an idle SortExec after rewrite, got:\n{}",
+            report.plan
+        );
+        assert!(
+            report.plan.contains("intermediate_merge_runs_written="),
+            "report.plan must include executed ByteBoundedSortExec metrics, got:\n{}",
+            report.plan
         );
     }
 }

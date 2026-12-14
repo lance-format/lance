@@ -1150,6 +1150,14 @@ mod multi_column_planner {
             true
         }
 
+        fn current_minor_version(
+            &self,
+            _index_version: u32,
+            _index_details: &prost_types::Any,
+        ) -> Option<u32> {
+            Some(0)
+        }
+
         fn version(&self) -> u32 {
             0
         }
@@ -2290,11 +2298,11 @@ async fn test_opt_b_named_branch_recreation_checks_branch_existence() {
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
     let (mut main_ds, _) = generate_test_dataset::<Float32Type>(test_uri, 0.0..1.0).await;
-    let branch_ds = main_ds.create_branch("feature", 1u64, None).await.unwrap();
-    let branch_uri = branch_ds.uri().to_string();
+    main_ds.create_branch("feature", 1u64, None).await.unwrap();
 
     let session = Arc::new(crate::session::Session::new(0, 0, Default::default()));
-    let opened = crate::DatasetBuilder::from_uri(&branch_uri)
+    let opened = crate::DatasetBuilder::from_uri(test_uri)
+        .with_branch("feature", None)
         .with_session(session)
         .load()
         .await

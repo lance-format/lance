@@ -721,6 +721,14 @@ pub fn decode_page_token(token: &str) -> Result<Option<PageTokenV1>, PaginationE
             message: "page token contains invalid query fingerprint".to_owned(),
         });
     }
+    if let CursorState::FtsSearchAfter { score_bits, .. } = parsed.cursor {
+        let score = f32::from_bits(score_bits);
+        if !score.is_finite() || score_bits == (-0.0_f32).to_bits() {
+            return Err(PaginationError::InvalidPageToken {
+                message: format!("page token contains invalid FTS score_bits (0x{score_bits:08x})"),
+            });
+        }
+    }
     Ok(Some(parsed))
 }
 

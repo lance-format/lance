@@ -468,7 +468,7 @@ fn build_params_of(params: &HnswBuildParams) -> BuildParams {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for HnswMemIndex {
     fn columns(&self) -> &[String] {
         std::slice::from_ref(&self.column)
@@ -714,7 +714,7 @@ pub struct HnswParams {
 #[derive(Debug, Default)]
 pub struct HnswMemIndexPlugin;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for HnswMemIndexPlugin {
     fn name(&self) -> &str {
         "Hnsw"

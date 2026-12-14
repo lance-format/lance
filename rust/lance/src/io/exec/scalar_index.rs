@@ -23,7 +23,6 @@ use crate::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
@@ -55,6 +54,7 @@ use lance_datafusion::{
         SCALAR_INDEX_SER_TIME_METRIC,
     },
 };
+use lance_derive::async_trait;
 use lance_index::{
     Index, IndexType,
     metrics::MetricsCollector,
@@ -228,7 +228,7 @@ impl ScalarIndex for FragmentScopedScalarIndex {
     }
 }
 
-struct ScopedScalarIndexLoader<'a> {
+pub(crate) struct ScopedScalarIndexLoader<'a> {
     dataset: &'a Dataset,
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
@@ -236,7 +236,7 @@ struct ScopedScalarIndexLoader<'a> {
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    fn for_expr(
+    pub(crate) fn for_expr(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
@@ -401,16 +401,28 @@ pub struct ScalarIndexExec {
     result_format: IndexExprResultWireFormat,
     fragment_scope: Option<Arc<RoaringBitmap>>,
     segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
+    /// Row-level index coverage over the scan scope, as
+    /// `(indexed_rows, scan_rows)`. `None` when the planner did not supply
+    /// coverage (e.g. an exec constructed directly in a test).
+    row_coverage: Option<(u64, u64)>,
 }
 
 impl DisplayAs for ScalarIndexExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(f, "ScalarIndexQuery: query={}", self.expr)
+                write!(f, "ScalarIndexQuery: query={}", self.expr)?;
+                if let Some((indexed, total)) = self.row_coverage {
+                    write!(f, ", indexed_rows={indexed}/{total}")?;
+                }
+                Ok(())
             }
             DisplayFormatType::TreeRender => {
-                write!(f, "ScalarIndexQuery\nquery={}", self.expr)
+                write!(f, "ScalarIndexQuery\nquery={}", self.expr)?;
+                if let Some((indexed, total)) = self.row_coverage {
+                    write!(f, "\nindexed_rows={indexed}/{total}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -436,6 +448,7 @@ impl ScalarIndexExec {
             result_format,
             fragment_scope: None,
             segment_uuids: None,
+            row_coverage: None,
         }
     }
 
@@ -457,6 +470,25 @@ impl ScalarIndexExec {
     /// ```
     pub fn with_fragment_scope(mut self, fragments: RoaringBitmap) -> Self {
         self.fragment_scope = Some(Arc::new(fragments));
+        self
+    }
+
+    /// Report row-level index coverage in `explain_plan`.
+    ///
+    /// `indexed_rows` is the number of live rows in fragments the index can
+    /// answer for; `scan_rows` is the number of live rows in the scan scope.
+    /// Both come from manifest row counts at plan time, so no extra I/O is
+    /// needed and no format change is involved.
+    ///
+    /// ```
+    /// # use lance::io::exec::scalar_index::ScalarIndexExec;
+    /// # fn covered(exec: ScalarIndexExec) {
+    /// let exec = exec.with_row_coverage(64, 10064);
+    /// assert_eq!(exec.row_coverage(), Some((64, 10064)));
+    /// # }
+    /// ```
+    pub fn with_row_coverage(mut self, indexed_rows: u64, scan_rows: u64) -> Self {
+        self.row_coverage = Some((indexed_rows, scan_rows));
         self
     }
 
@@ -499,6 +531,12 @@ impl ScalarIndexExec {
         self.fragment_scope.as_deref()
     }
 
+    /// Index coverage reported in `explain_plan`, as
+    /// `(indexed_rows, scan_rows)`.
+    pub fn row_coverage(&self) -> Option<(u64, u64)> {
+        self.row_coverage
+    }
+
     /// Explicit scalar segment selection to preserve across a codec round trip.
     /// `None` searches all committed segments whose coverage intersects the scope.
     /// See [`Self::with_segment_uuids`] for an example.
@@ -533,14 +571,18 @@ impl ScalarIndexExec {
     ///
     /// This is only used when the physical prefilter input is this node itself.
     /// Wrapped or data-rechecked inputs must still execute their complete stream.
-    pub(crate) fn prefilter_mask_future(&self) -> BoxFuture<'static, Result<RowAddrMask>> {
+    pub(crate) fn prefilter_mask_future(
+        &self,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> BoxFuture<'static, Result<RowAddrMask>> {
         let expr = self.expr.clone();
         let dataset = self.dataset.clone();
         let plan_metrics = self.metrics.clone();
         let fragment_scope = self.fragment_scope.clone();
         let segment_uuids = self.segment_uuids.clone();
+        let metrics =
+            IndexMetrics::new(&plan_metrics, 0).with_read_budget(&dataset.session, context);
         async move {
-            let metrics = IndexMetrics::new(&plan_metrics, 0);
             let (mask, domain) = {
                 let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
                 let _timer = search_time.timer();
@@ -622,11 +664,11 @@ impl ScalarIndexExec {
         expr: ScalarIndexExpr,
         dataset: Arc<Dataset>,
         plan_metrics: ExecutionPlanMetricsSet,
+        metrics: IndexMetrics,
         result_format: IndexExprResultWireFormat,
         fragment_scope: Option<Arc<RoaringBitmap>>,
         segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
     ) -> Result<RecordBatch> {
-        let metrics = IndexMetrics::new(&plan_metrics, 0);
         let query_result = {
             let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
             let _timer = search_time.timer();
@@ -727,12 +769,13 @@ impl ExecutionPlan for ScalarIndexExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<datafusion::execution::context::TaskContext>,
+        context: Arc<datafusion::execution::context::TaskContext>,
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
         let batch_fut = Self::do_execute(
             self.expr.clone(),
             self.dataset.clone(),
             self.metrics.clone(),
+            IndexMetrics::new(&self.metrics, 0).with_read_budget(&self.dataset.session, &context),
             self.result_format,
             self.fragment_scope.clone(),
             self.segment_uuids.clone(),
@@ -1671,7 +1714,8 @@ impl ExecutionPlan for MapIndexExec {
         // stream ends, so this state is not covered by per-batch reservations.
         let candidate_reservation = MemoryConsumer::new(MAP_INDEX_CANDIDATES_MEMORY_CONSUMER)
             .register(context.memory_pool());
-        let mut metrics = IndexMetrics::new(&self.metrics, partition);
+        let mut metrics = IndexMetrics::new(&self.metrics, partition)
+            .with_read_budget(&self.dataset.session, &context);
         if let Some(scope) = context
             .session_config()
             .get_extension::<crate::dataset::write::merge_insert::analysis::AnalysisScope>(
@@ -2020,7 +2064,10 @@ impl ExecutionPlan for MaterializeIndexExec {
         partition: usize,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
-        let metrics = Arc::new(IndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            IndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let batch_fut = Self::do_execute(
             self.expr.clone(),
             self.dataset.clone(),
@@ -2673,7 +2720,9 @@ mod tests {
             IndexExprResultWireFormat::TwoMask,
         );
         assert_eq!(
-            plan.prefilter_mask_future().await.unwrap(),
+            plan.prefilter_mask_future(&Arc::new(datafusion::execution::TaskContext::default()))
+                .await
+                .unwrap(),
             RowAddrMask::from_allowed([0, 8, 9, 10, 11].into_iter().collect()),
         );
     }
@@ -2714,7 +2763,10 @@ mod tests {
                 schema.fields().len(),
             );
 
-            let typed = plan.prefilter_mask_future().await.unwrap();
+            let typed = plan
+                .prefilter_mask_future(&Arc::new(datafusion::execution::TaskContext::default()))
+                .await
+                .unwrap();
             let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
             assert_eq!(stream.schema(), schema);
             let batches = stream.try_collect::<Vec<_>>().await.unwrap();
@@ -2784,7 +2836,10 @@ mod tests {
         // fall back to an unrestricted scalar index search.
         let plan = ScalarIndexExec::new(dataset, query, IndexExprResultWireFormat::TwoMask)
             .with_segment_uuids(Arc::new(HashSet::new()));
-        let typed_error = plan.prefilter_mask_future().await.unwrap_err();
+        let typed_error = plan
+            .prefilter_mask_future(&Arc::new(datafusion::execution::TaskContext::default()))
+            .await
+            .unwrap_err();
         assert!(matches!(typed_error, lance_core::Error::Internal { .. }));
         assert!(typed_error.to_string().contains("no usable index"));
         let wire_error = plan
@@ -2851,7 +2906,10 @@ mod tests {
         // A typed prefilter consumes only the upper bound. Keep its count,
         // without claiming a lower bound or a serialized output it never built.
         let typed = ScalarIndexExec::new(dataset, less_than_47, IndexExprResultWireFormat::TwoMask);
-        typed.prefilter_mask_future().await.unwrap();
+        typed
+            .prefilter_mask_future(&Arc::new(datafusion::execution::TaskContext::default()))
+            .await
+            .unwrap();
         let metrics = typed.metrics().unwrap();
         assert_eq!(
             metrics

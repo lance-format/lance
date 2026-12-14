@@ -819,7 +819,7 @@ mod tests {
         accepted: usize,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl SpillStore for GatedStore {
         async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
             let (inner, spill) = self.inner.new_spill().await?;
@@ -870,7 +870,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl Writer for GatedWriter {
         async fn tell(&mut self) -> Result<usize> {
             self.inner.tell().await

@@ -166,7 +166,7 @@ fn compact_payload(buffer: bytes::Bytes) -> bytes::Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct Backing {

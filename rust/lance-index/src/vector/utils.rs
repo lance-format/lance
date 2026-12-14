@@ -219,6 +219,8 @@ const PREFETCH_MAX_CACHE_LINES: usize = 8;
 pub(crate) fn do_prefetch<T>(ptrs: Range<*const T>) {
     // TODO use rust intrinsics instead of x86 intrinsics
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: all callers pass as_ptr_range() from a live slice. The capped
+    // offsets stay inside that allocation, and SSE is baseline on x86_64.
     unsafe {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         const CACHE_LINE_SIZE: usize = 64;

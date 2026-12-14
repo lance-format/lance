@@ -2,11 +2,20 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::search_memory::{CacheBacking, PostingAllocations};
 
-/// New type just to allow Positions implement DeepSizeOf so it can be put
-/// in the cache.
+/// The cached position stream and the serialized backing for a disk hit.
 #[derive(Clone)]
-pub struct Positions(pub(in super::super) CompressedPositionStorage);
+pub struct Positions(
+    pub(in super::super) CompressedPositionStorage,
+    pub(in super::super) Option<CacheBacking>,
+);
+
+impl Positions {
+    pub(in super::super) fn new(storage: CompressedPositionStorage) -> Self {
+        Self(storage, None)
+    }
+}
 
 /// Charge retained Arrow allocations once per cached group, including unused
 /// capacity and array objects. A slice keeps its backing allocation alive.
@@ -402,6 +411,18 @@ impl SharedPositionStream {
     pub fn size(&self) -> usize {
         self.block_offsets.len() * std::mem::size_of::<u32>() + self.retained_bytes
     }
+
+    pub(super) fn add_allocations(
+        &self,
+        allocations: &mut PostingAllocations,
+        backing: Option<CacheBacking>,
+    ) {
+        allocations.add(
+            self.block_offsets.as_ptr() as usize,
+            2 * size_of::<usize>() + size_of_val(self.block_offsets.as_ref()),
+        );
+        allocations.add_buffer(self.bytes.as_ptr() as usize, self.retained_bytes, backing);
+    }
 }
 
 /// A group of consecutive posting lists held in a single cache entry, in row
@@ -436,6 +457,7 @@ pub(super) struct PackedMultiBlockStates {
     pub(super) slots: Box<[u32]>,
     /// Shared lazily decoded block-head arrays, aligned with `slots`.
     pub(super) first_docs: Arc<[OnceLock<Box<[u32]>>]>,
+    first_docs_bytes: usize,
     /// Shared lazily decoded impact skip data, aligned with `slots` when `IMPACT_COL` exists.
     pub(super) impacts: Option<Box<[OnceLock<ImpactSkipData>]>>,
 }
@@ -471,6 +493,7 @@ pub(in super::super) struct PackedPostingListGroup {
     pub(super) single_block_impact_cache: Option<Arc<SingleBlockImpactCache>>,
     pub(super) first_docs_state_capacity_bytes: usize,
     pub(super) impact_state_capacity_bytes: usize,
+    pub(in super::super) cache_backing: Option<CacheBacking>,
 }
 
 /// Position of the named column after checking that it is a non-null
@@ -664,6 +687,9 @@ impl PostingListGroup {
                 (
                     Some(Arc::new(PackedMultiBlockStates {
                         slots,
+                        first_docs_bytes: 2 * size_of::<usize>()
+                            + size_of_val(first_docs.as_ref())
+                            + multi_block_posting_blocks * size_of::<u32>(),
                         first_docs,
                         impacts,
                     })),
@@ -718,6 +744,7 @@ impl PostingListGroup {
                 single_block_impact_cache,
                 first_docs_state_capacity_bytes,
                 impact_state_capacity_bytes,
+                cache_backing: None,
             }),
         })
     }
@@ -842,9 +869,11 @@ impl PostingListGroup {
                     None
                 };
                 let first_docs = match (multi_idx, group.multi_block_states.as_ref()) {
-                    (Some(idx), Some(states)) => {
-                        FirstDocsState::packed(states.first_docs.clone(), idx)
-                    }
+                    (Some(idx), Some(states)) => FirstDocsState::packed(
+                        states.first_docs.clone(),
+                        idx,
+                        states.first_docs_bytes,
+                    ),
                     _ => FirstDocsState::inline_for_blocks(blocks.len()),
                 };
                 let impacts =
@@ -888,7 +917,8 @@ impl PostingListGroup {
                         group.block_size,
                         impacts,
                         first_docs,
-                    ),
+                    )
+                    .with_cache_backing(group.cache_backing),
                 )))
             }
         }

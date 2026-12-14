@@ -255,6 +255,54 @@ If a local branch deletion reports a path conflict and the branch is still liste
 
 !!! note
 
-    Branches hold references to data files. Lance ensures that cleanup does not delete files still referenced by any branch.
+    When cleaning a parent branch, Lance retains files needed by descendant
+    branches in the same dataset root. This protection does not discover shallow
+    clones at separate dataset URIs.
 
     Delete unused branches to allow their referenced files to be cleaned up by `cleanup_old_versions()`.
+
+## Shallow clones and cleanup
+
+!!! warning
+
+    A shallow clone shares its source's data files. The source does not track
+    external clones, so running `cleanup_old_versions()` on the source can delete
+    files the clone still needs. The clone's next read of those files then fails
+    with a not-found error. The same limitation applies to automatic cleanup.
+
+Prefer a [branch](#branches) when both lines of work can share a dataset root.
+For a shallow clone at a separate URI, create a tag on the source **before**
+cloning and retain that tag for as long as the clone needs the shared files:
+
+```python
+import lance
+
+source = lance.dataset("./source.lance")
+source.tags.create("clone-snapshot", (None, source.version))
+clone = source.shallow_clone("./clone.lance", "clone-snapshot")
+
+# Keep tagged snapshots while cleaning other old versions on the source.
+source.cleanup_old_versions(error_if_tagged_old_versions=False)
+```
+
+Coordinate tag creation and cloning with source cleanup: a tag cannot recover
+files that cleanup has already removed or selected for deletion. For a named
+source branch, tag its explicit `(branch_name, version)` reference instead.
+`error_if_tagged_old_versions=False` skips tagged versions; it does not authorize
+deleting them. Its default, `True`, stops cleanup if a tagged version would
+otherwise qualify for removal.
+
+Do not move or delete the source tag while the clone still depends on it. A tag
+in the clone protects only the clone's own history; it does not protect files
+on the source. If the source itself shares files with another dataset, retain
+the corresponding tags on every dataset that owns shared files as well.
+The source data must remain available: tags do not protect against deleting
+the source storage or forcibly deleting a source branch.
+
+After deleting the clone, or replacing it with an independent copy made with
+`deep_clone()`, release the tag so source cleanup can reclaim the files:
+
+```python
+# Only after no clone needs this snapshot's shared files.
+source.tags.delete("clone-snapshot")
+```

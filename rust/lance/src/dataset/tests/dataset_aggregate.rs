@@ -1294,7 +1294,7 @@ async fn test_scanner_count_rows_with_indexed_filter() {
         plan.clone(),
         "AggregateExec: mode=Final, gby=[], aggr=[count(Int32(1))]
   CountFromMask
-    ScalarIndexQuery: query=[x < 50]@x_idx(BTree)",
+    ScalarIndexQuery: query=[x < 50]@x_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1353,7 +1353,7 @@ async fn test_scanner_count_rows_with_indexed_filter_stable_row_ids() {
         plan.clone(),
         "AggregateExec: mode=Final, gby=[], aggr=[count(Int32(1))]
   CountFromMask
-    ScalarIndexQuery: query=[x < 100]@x_idx(BTree)",
+    ScalarIndexQuery: query=[x < 100]@x_idx(BTree), indexed_rows=98/98",
     )
     .await
     .unwrap();
@@ -1432,7 +1432,7 @@ async fn test_scanner_count_rows_indexed_filter_stable_row_ids_after_compaction(
         plan.clone(),
         "AggregateExec: mode=Final, gby=[], aggr=[count(Int32(1))]
   CountFromMask
-    ScalarIndexQuery: query=[x < 100]@x_idx(BTree)",
+    ScalarIndexQuery: query=[x < 100]@x_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1508,7 +1508,7 @@ async fn test_scanner_count_rows_with_partial_index_coverage() {
   CoalescePartitionsExec
     UnionExec
       CountFromMask
-        ScalarIndexQuery: query=[x < 1000]@x_idx(BTree)
+        ScalarIndexQuery: query=[x < 1000]@x_idx(BTree), indexed_rows=100/150
       AggregateExec: mode=Partial, gby=[], aggr=[count(Int32(1))]
         LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=x < Int64(1000), refine_filter=--",
     )

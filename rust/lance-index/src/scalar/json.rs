@@ -11,7 +11,6 @@ use std::{
 
 use arrow_array::{Array, ArrayRef, LargeBinaryArray, RecordBatch, StructArray, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
-use async_trait::async_trait;
 use datafusion_common::{
     Column as DFColumn, DataFusionError, ScalarValue,
     config::ConfigOptions,
@@ -37,11 +36,15 @@ use datafusion_physical_plan::{
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance_arrow::json::{JsonEncoding, JsonValues, json_field};
 use lance_core::deepsize::DeepSizeOf;
-use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_core::memory::cgroup_memory_limit_bytes;
+use lance_datafusion_exec::exec::{
+    HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, execute_plan,
+};
 use lance_datafusion_exec::udf::json::{
     JsonbType, json_extract_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
     json_get_string_udf,
 };
+use lance_derive::async_trait;
 use lance_table::format::IndexDetailsType;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -60,7 +63,7 @@ use crate::{
     registry::IndexPluginRegistry,
     scalar::{
         AnyQuery, BloomFilterQuery, CreatedIndex, IndexStore, RowIdRemapper, SargableQuery,
-        ScalarIndex, SearchOptions, SearchResult, TextQuery, UpdateCriteria,
+        ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult, TextQuery, UpdateCriteria,
         expression::{IndexedExpression, ScalarIndexExpr, ScalarIndexSearch, ScalarQueryParser},
         registry::{
             BasicTrainer, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
@@ -84,10 +87,18 @@ pub const JSON_ROW_ID_DOMAIN_VERSION: u32 = 0;
 pub const JSON_ROW_ADDR_DOMAIN_VERSION: u32 = 1;
 
 const JSON_INDEX_VERSION: u32 = JSON_ROW_ADDR_DOMAIN_VERSION;
+/// The minor version of what the JSON index writes around its target index.
+const JSON_MINOR_VERSION: u32 = 0;
 
 /// Memory budget for batches retained while looking for the first non-null value.
 /// The current batch and the spill I/O buffers are additional.
 const JSON_TYPE_INFERENCE_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Overrides cgroup memory limit for JSON training sort tests without mutating env vars.
+    static TEST_JSON_SORT_MEMORY_LIMIT: u64;
+}
 
 /// The version a build predating `JsonIndexDetails::target_index_version` used
 /// when loading the target, for the targets whose format has changed since.
@@ -475,16 +486,13 @@ impl ScalarIndex for JsonIndex {
         }
     }
 
-    fn derive_index_params(&self) -> Result<super::ScalarIndexParams> {
+    fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let target_params = self.target_index.derive_index_params()?;
-        let target_data_type = self.resolve_target_data_type()?;
         let params = JsonIndexParameters {
-            target_index_type: target_params.index_type,
-            target_index_parameters: target_params.params,
-            target_data_type,
-            path: self.path.clone(),
+            target_data_type: self.resolve_target_data_type()?,
+            ..JsonIndexParameters::new(self.path.clone(), target_params)
         };
-        Ok(super::ScalarIndexParams::new("json".to_string()).with_params(&params))
+        Ok(params.into())
     }
 
     fn training_data_type(&self) -> Option<DataType> {
@@ -506,6 +514,36 @@ pub struct JsonIndexParameters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_data_type: Option<JsonIndexTargetType>,
     path: String,
+}
+
+impl JsonIndexParameters {
+    /// Index the scalar values at `path` with the specified target index and its options.
+    /// The initial build infers the scalar type from the data. Use the same path literal
+    /// in query predicates.
+    ///
+    /// Convert the result to [`ScalarIndexParams`] for use with [`IndexType::Scalar`].
+    ///
+    /// ```
+    /// use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams, json::JsonIndexParameters};
+    ///
+    /// let target = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
+    /// let params: ScalarIndexParams = JsonIndexParameters::new("status", target).into();
+    /// assert_eq!(params.index_type, "json");
+    /// ```
+    pub fn new(path: impl Into<String>, target: ScalarIndexParams) -> Self {
+        Self {
+            target_index_type: target.index_type,
+            target_index_parameters: target.params,
+            target_data_type: None,
+            path: path.into(),
+        }
+    }
+}
+
+impl From<JsonIndexParameters> for ScalarIndexParams {
+    fn from(params: JsonIndexParameters) -> Self {
+        Self::new("json".to_string()).with_params(&params)
+    }
 }
 
 /// The target index type named by a JSON index's own serialized parameters
@@ -1493,16 +1531,23 @@ impl JsonIndexPlugin {
                 .collect::<Vec<_>>(),
         ));
         let stream_schema = output_schema.clone();
+        let is_constrained_cgroup =
+            lance_core::memory::constrained_cgroup_limit_bytes(cgroup_memory_limit_bytes())
+                .is_some();
         let converted = data.map(move |batch_result| {
             let batch = batch_result?;
-            Self::convert_batch_by_type(
+            let out = Self::convert_batch_by_type(
                 batch,
                 output_schema.clone(),
                 &passthrough_indices,
                 &target_type,
                 &path,
             )
-            .map_err(DataFusionError::from)
+            .map_err(DataFusionError::from)?;
+            if is_constrained_cgroup && out.get_array_memory_size() >= 1024 * 1024 {
+                lance_core::memory::trim_glibc_heap();
+            }
+            Ok(out)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             stream_schema,
@@ -1520,7 +1565,45 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        let input = Arc::new(OneShotExec::new(data));
+        #[cfg(test)]
+        let memory_limit = TEST_JSON_SORT_MEMORY_LIMIT
+            .try_with(|limit| *limit)
+            .ok()
+            .or_else(cgroup_memory_limit_bytes);
+        #[cfg(not(test))]
+        let memory_limit = cgroup_memory_limit_bytes();
+        let has_explicit_pool =
+            std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
+        let mut options = LanceExecutionOptions {
+            use_spilling: true,
+            ..Default::default()
+        };
+        let is_constrained = memory_limit
+            .and_then(|l| lance_core::memory::constrained_cgroup_limit_bytes(Some(l)))
+            .is_some();
+        if let Some(limit) = memory_limit
+            && !has_explicit_pool
+            && options.use_spilling()
+        {
+            let pool_cap = if is_constrained {
+                (limit / 5).max(1)
+            } else {
+                (limit / 4).max(1)
+            };
+            options.mem_pool_size = Some(options.mem_pool_size().min(pool_cap));
+        }
+        let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
+            Arc::new(OneShotExec::new(data));
+        if options.use_spilling() && (is_constrained || has_explicit_pool) {
+            let effective_pool = options.mem_pool_size();
+            let max_input_bytes =
+                usize::try_from((effective_pool / 6).clamp(1, 16 << 20)).unwrap_or(16 << 20);
+            input = Arc::new(HardCapBatchSizeExec::new(input, max_input_bytes));
+            if is_constrained {
+                options.batch_size =
+                    Some((effective_pool / (256 * 1024)).clamp(128, 8192) as usize);
+            }
+        }
         let value_idx = input.schema().index_of(VALUE_COLUMN_NAME)?;
         let sort_expr = PhysicalSortExpr {
             expr: Arc::new(Column::new(VALUE_COLUMN_NAME, value_idx)),
@@ -1530,13 +1613,7 @@ impl JsonIndexPlugin {
             },
         };
         let plan = Arc::new(SortExec::new([sort_expr].into(), input));
-        execute_plan(
-            plan,
-            LanceExecutionOptions {
-                use_spilling: true,
-                ..Default::default()
-            },
-        )
+        execute_plan(plan, options)
     }
 }
 
@@ -1820,6 +1897,29 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
     fn attach_registry(&self, registry: Arc<IndexPluginRegistry>) {
         let mut reg_ref = self.registry.lock().unwrap();
         *reg_ref = Some(registry);
+    }
+
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        // The files are the target index's, so its minor version counts too.
+        let target = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())
+            .ok()
+            .and_then(|details| {
+                let target = details.target_details?;
+                let registry = self.registry().ok()?;
+                let plugin = registry.get_plugin_by_details(&target).ok()?;
+                let target_version = details.target_index_version.unwrap_or(plugin.version());
+                Some(plugin.current_minor_version(target_version, &target))
+            });
+        match target {
+            // The target type no longer writes its version.
+            Some(None) => None,
+            Some(Some(target)) => Some(JSON_MINOR_VERSION + target),
+            None => Some(JSON_MINOR_VERSION),
+        }
     }
 
     fn version(&self) -> u32 {
@@ -4626,5 +4726,56 @@ mod tests {
             result,
             SearchResult::at_most(RowAddrTreeMap::from_iter([1u64 << 32])),
         );
+    }
+
+    #[tokio::test]
+    async fn test_json_sort_stream_by_value_8x12mib_constrained_intermediate_merge() {
+        use arrow_array::{StringArray, UInt64Array};
+        use futures::stream;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
+            Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let key_len = 12 * 1024 * 1024;
+        let mut batches = Vec::with_capacity(8);
+        for i in (0..8u64).rev() {
+            let mut k = format!("jk{i:02}_");
+            k.extend(std::iter::repeat_n(
+                (b'a' + i as u8) as char,
+                key_len - k.len(),
+            ));
+            batches.push(Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(k)])),
+                    Arc::new(UInt64Array::from(vec![5000 + i])),
+                ],
+            )
+            .unwrap()));
+        }
+        let input: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
+        let sorted = TEST_JSON_SORT_MEMORY_LIMIT
+            .scope(
+                256 * 1024 * 1024,
+                JsonIndexPlugin::sort_stream_by_value(input),
+            )
+            .await
+            .unwrap();
+        let out: Vec<RecordBatch> = sorted.try_collect().await.unwrap();
+        let got_addrs: Vec<u64> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got_addrs, (5000..5008u64).collect::<Vec<_>>());
     }
 }

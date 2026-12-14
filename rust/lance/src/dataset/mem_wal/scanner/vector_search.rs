@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use arrow_array::FixedSizeListArray;
+use arrow_schema::DataType;
 use arrow_schema::SchemaRef;
 use arrow_schema::SortOptions;
 use datafusion::physical_expr::expressions::Column;
@@ -21,17 +22,23 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
 use lance_core::datatypes::OnMissing;
 use lance_core::{Error, Result};
+use lance_index::IndexType;
 use tracing::instrument;
 
 use crate::dataset::Dataset;
+use crate::index::DatasetIndexExt;
+use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::vector::details::vector_index_distance_scales;
+use crate::index::vector::utils::get_vector_type;
 use crate::io::exec::TakeExec;
+use crate::io::exec::knn::scale_distance;
 
 use super::collector::LsmDataSourceCollector;
 use super::data_source::LsmDataSource;
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::projection::{
     DISTANCE_COLUMN, build_scanner_projection, canonical_output_schema, null_columns,
-    project_to_canonical, scale_distance, validate_projection_names, wants_row_id,
+    project_to_canonical, validate_projection_names, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
 use crate::session::Session;
@@ -172,9 +179,8 @@ fn sstable_distance_scale(distance_type: lance_linalg::distance::DistanceType) -
 }
 
 /// Name of the index the scanner would answer a `distance_type` search on
-/// `column` with, judged from segment metadata alone. Mirrors the scanner's own
-/// choice: keyed on the column, a known type, and a compatible metric (a legacy
-/// segment without details keeps the index, as it always has). `None` means the
+/// `column` with. For cosine, resolve missing metric details the same way as
+/// the scanner so the scale follows the index the scanner will use. `None` means the
 /// scanner has nothing to select and searches flat, which reports exact rather
 /// than index-scaled distances.
 async fn usable_vector_index(
@@ -182,16 +188,32 @@ async fn usable_vector_index(
     column: &str,
     distance_type: lance_linalg::distance::DistanceType,
 ) -> Result<Option<String>> {
-    use crate::index::DatasetIndexExt;
-
     let column_id = dataset.schema().field_id(column)?;
-    Ok(dataset.load_indices().await?.iter().find_map(|index| {
-        (index.fields.first() == Some(&column_id)
+    let indices = dataset.load_indices().await?;
+    for index in indices.iter().filter(|index| {
+        index.fields.first() == Some(&column_id)
             && crate::index::segment::index_type_is_known(index)
-            && crate::index::vector::details::metric_type_from_index_metadata(index)
-                .is_none_or(|metric| metric == distance_type))
-        .then(|| index.name.clone())
-    }))
+            && (distance_type != lance_linalg::distance::DistanceType::Cosine
+                || crate::index::segment::segment_may_be_vector(index))
+    }) {
+        let metric = match crate::index::vector::details::metric_type_from_index_metadata(index) {
+            None if distance_type == lance_linalg::distance::DistanceType::Cosine => Some(
+                dataset
+                    .open_vector_index(
+                        column,
+                        &index.uuid,
+                        &lance_index::metrics::NoOpMetricsCollector,
+                    )
+                    .await?
+                    .metric_type(),
+            ),
+            metric => metric,
+        };
+        if metric.is_none_or(|metric| metric == distance_type) {
+            return Ok(Some(index.name.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the segments of index `name` cover every fragment of `dataset`.
@@ -205,9 +227,6 @@ async fn usable_vector_index(
 /// scanner reads unknown coverage as full coverage; this does the same, so those
 /// writers keep the index they always got.
 async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<bool> {
-    use crate::index::DatasetIndexExt;
-    use crate::index::loading::DatasetIndexInternalExt;
-
     let unknown_coverage = dataset
         .load_indices_by_name(name)
         .await?
@@ -217,6 +236,26 @@ async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<boo
         return Ok(true);
     }
     Ok(dataset.unindexed_fragments(name).await?.is_empty())
+}
+
+/// Whether the scanner converts this index's approximate cosine scores.
+async fn scanner_normalizes_cosine(dataset: &Dataset, column: &str, name: &str) -> Result<bool> {
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let segments = dataset.load_indices_by_name(name).await?;
+    let types = dataset
+        .vector_index_types_for_segments(column, &segments)
+        .await?;
+    if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
+        // List queries bypass the dense scanner projection. The existing
+        // IVF_RQ WARP path already returns scores in cosine units.
+        return Ok(types.contains(&IndexType::IvfRq));
+    }
+    let (_, output_scale) = vector_index_distance_scales(
+        lance_linalg::distance::DistanceType::Cosine,
+        types,
+        &segments,
+    );
+    Ok(output_scale != 1.0)
 }
 
 impl LsmVectorSearchPlanner {
@@ -303,8 +342,7 @@ impl LsmVectorSearchPlanner {
     }
 
     /// Report unrefined distances, and take the distance range, as `scale`
-    /// times the exact distance. Cosine SQ/PQ indexes report `2 * (1 - cos)`,
-    /// so `2.0` matches such a base. Ignored when refining; defaults to `1.0`.
+    /// times the exact distance. Ignored when refining; defaults to `1.0`.
     pub fn with_distance_scale(mut self, scale: f32) -> Self {
         self.distance_scale = scale;
         self
@@ -676,20 +714,27 @@ impl LsmVectorSearchPlanner {
                 // The base may have no vector index on the column, one whose
                 // metric differs from the query's, or one that misses part of the
                 // base: `fast_search` returns nothing for the rows it cannot see,
-                // so search the base flat instead. An indexed base already
-                // reports on the plan's scale (see `with_distance_scale`); a flat
-                // one reports exact distances.
-                let indexed =
-                    match usable_vector_index(dataset, &self.vector_column, self.distance_type)
-                        .await?
-                    {
-                        Some(name) => index_covers_all_fragments(dataset, &name).await?,
-                        None => false,
-                    };
-                let scale = if indexed {
-                    1.0
+                // so search the base flat instead. Translate normalized cosine
+                // and flat scans from their metric's units to the plan scale.
+                let index_name =
+                    usable_vector_index(dataset, &self.vector_column, self.distance_type).await?;
+                let indexed = match index_name.as_deref() {
+                    Some(name) => index_covers_all_fragments(dataset, name).await?,
+                    None => false,
+                };
+                let normalized_cosine = if indexed
+                    && refine_factor.is_none()
+                    && self.distance_type == lance_linalg::distance::DistanceType::Cosine
+                    && let Some(name) = index_name.as_deref()
+                {
+                    scanner_normalizes_cosine(dataset, &self.vector_column, name).await?
                 } else {
+                    false
+                };
+                let scale = if !indexed || normalized_cosine {
                     self.arm_scale(refine_factor, 1.0)
+                } else {
+                    1.0
                 };
                 scanner.distance_range(
                     self.distance_range.0.map(|lower| lower / scale),
@@ -791,13 +836,21 @@ impl LsmVectorSearchPlanner {
                 scanner.nearest(&vector_column, query_arr.as_ref(), k)?;
                 // A generation flushed while the column was not maintained has
                 // no index on it, so the scanner searches it flat.
-                let indexed = usable_vector_index(&dataset, &vector_column, self.distance_type)
-                    .await?
-                    .is_some();
-                let native_scale = if indexed {
-                    sstable_distance_scale(self.distance_type)
-                } else {
-                    1.0
+                let index_name =
+                    usable_vector_index(&dataset, &vector_column, self.distance_type).await?;
+                let indexed = index_name.is_some();
+                let native_scale = match index_name.as_deref() {
+                    None => 1.0,
+                    Some(name)
+                        if refine_factor.is_none()
+                            && self.distance_type
+                                == lance_linalg::distance::DistanceType::Cosine
+                            && scanner_normalizes_cosine(&dataset, &vector_column, name)
+                                .await? =>
+                    {
+                        1.0
+                    }
+                    Some(_) => sstable_distance_scale(self.distance_type),
                 };
                 let scale = self.arm_scale(refine_factor, native_scale);
                 scanner.distance_range(
@@ -3510,6 +3563,349 @@ mod tests {
         .unwrap()
     }
 
+    #[rstest::rstest]
+    #[case::zone_map_only(false)]
+    #[case::zone_map_and_ivf_flat(true)]
+    #[tokio::test]
+    async fn test_cosine_mem_wal_skips_zone_map_on_vector_column(#[case] with_ivf: bool) {
+        use crate::index::vector::VectorIndexParams;
+        use arrow_array::Float32Array;
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::{
+            IndexType,
+            scalar::{BuiltinIndexType, ScalarIndexParams},
+        };
+        use lance_linalg::distance::DistanceType;
+
+        let schema = create_vector_schema();
+        let rows = batch_rows(&schema, &[(1, [0.0, 1.0, 0.0, 0.0])]);
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        base.create_index(
+            &["vector"],
+            IndexType::ZoneMap,
+            Some("vector_zones".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            false,
+        )
+        .await
+        .unwrap();
+        let appended = batch_rows(&schema, &[(2, [0.8, 0.6, 0.0, 0.0])]);
+        base.append(
+            RecordBatchIterator::new([Ok(appended)], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        if with_ivf {
+            base.create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_ann".into()),
+                &VectorIndexParams::ivf_flat(1, DistanceType::Cosine),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+
+        let query = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 0.0]),
+            4,
+        )
+        .unwrap();
+        let flat = base
+            .scan()
+            .nearest("vector", single_query_array(&query).as_ref(), 1)
+            .unwrap()
+            .distance_metric(DistanceType::Cosine)
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected = collect_id_dist(&[flat]);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].0, 2);
+        assert!((expected[0].1 - 0.2).abs() < 1e-6);
+
+        let plan = LsmVectorSearchPlanner::new(
+            LsmDataSourceCollector::new(Arc::new(base), vec![]),
+            vec!["id".into()],
+            schema,
+            "vector".into(),
+            DistanceType::Cosine,
+        )
+        .plan_search(&query, 1, 1, None, false, 1.0)
+        .await
+        .unwrap();
+        let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert_eq!(plan_text.contains("ANNSubIndex:"), with_ivf, "{plan_text}");
+        let batches = plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = collect_id_dist(&batches);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].0, expected[0].0);
+        assert!((actual[0].1 - expected[0].1).abs() < 1e-6);
+    }
+
+    #[rstest::rstest]
+    #[case::rq(false)]
+    #[case::sq(true)]
+    #[tokio::test]
+    async fn test_cosine_scanner_mem_wal_indexed_base_matches_active_arm(#[case] use_sq: bool) {
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
+        use crate::index::{DatasetIndexExt, vector::VectorIndexParams};
+        use arrow_array::{ArrayRef, Float32Array};
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::{
+            IndexType,
+            vector::{
+                bq::{RQBuildParams, RQRotationType},
+                ivf::IvfBuildParams,
+                sq::builder::SQBuildParams,
+            },
+        };
+        use lance_linalg::distance::DistanceType;
+
+        const DIM: usize = 32;
+        let vectors = |coordinates: &[f32]| {
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values(coordinates.iter().flat_map(|&x| {
+                    let mut vector = [0.0; DIM];
+                    vector[0] = x;
+                    vector[1] = (1.0 - x * x).sqrt();
+                    vector
+                })),
+                DIM as i32,
+            )
+            .unwrap()
+        };
+        let batch = |ids: [i32; 2], coordinates: &[f32]| {
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef),
+                ("vector", Arc::new(vectors(coordinates))),
+            ])
+            .unwrap()
+        };
+        let base_rows = batch([1, 3], &[1.0, 0.59]);
+        let schema = base_rows.schema();
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(base_rows)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
+        let params = if use_sq {
+            VectorIndexParams::with_ivf_sq_params(
+                DistanceType::Cosine,
+                ivf,
+                SQBuildParams::default(),
+            )
+        } else {
+            VectorIndexParams::with_ivf_rq_params(
+                DistanceType::Cosine,
+                ivf,
+                RQBuildParams::with_rotation_type(8, RQRotationType::Fast),
+            )
+        };
+        base.create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(2));
+        let active_rows = batch([2, 4], &[0.65, 0.35]);
+        batch_store.append(active_rows.clone()).unwrap();
+        let index_store = IndexStore::new();
+        index_store
+            .insert_with_batch_position(&active_rows, 0, Some(0))
+            .unwrap();
+        // An active arm with no PK lookup keeps the base in approximate
+        // mode. A nonempty PK lookup would cause the planner to refine it.
+        let active = InMemoryMemTableRef {
+            batch_store,
+            index_store: Arc::new(index_store),
+            schema: schema.clone(),
+            generation: 1,
+        };
+        let base = Arc::new(base);
+        let query = vectors(&[1.0]);
+        for scale in [1.0, 2.0] {
+            for range in [(None, None), (Some(0.30 * scale), Some(0.50 * scale))] {
+                let collector = LsmDataSourceCollector::new(base.clone(), vec![])
+                    .with_in_memory_memtables(
+                        uuid::Uuid::new_v4(),
+                        InMemoryMemTables {
+                            active: active.clone(),
+                            frozen: vec![],
+                        },
+                    );
+                let plan = LsmVectorSearchPlanner::new(
+                    collector,
+                    vec!["id".to_string()],
+                    schema.clone(),
+                    "vector".to_string(),
+                    DistanceType::Cosine,
+                )
+                .with_distance_scale(scale)
+                .with_distance_range(range.0, range.1)
+                .plan_search(&query, 4, 1, None, false, 1.0)
+                .await
+                .unwrap();
+                let batches: Vec<RecordBatch> = plan
+                    .execute(0, SessionContext::new().task_ctx())
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let rows = collect_id_dist(&batches);
+                let all = [(1, 0.0), (2, 0.35), (3, 0.41), (4, 0.65)];
+                let expected = if range.0.is_some() {
+                    &all[1..3]
+                } else {
+                    &all[..]
+                };
+                assert_eq!(
+                    rows.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                    expected.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                    "scale={scale}, range={range:?}, rows={rows:?}",
+                );
+                for ((id, distance), (_, exact)) in rows.into_iter().zip(expected) {
+                    assert!(
+                        (distance - exact * scale).abs() < 0.01 * scale,
+                        "scale={scale}, id={id}, distance={distance}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::xtr_hnsw_sq(false)]
+    #[case::warp_rq(true)]
+    #[tokio::test]
+    async fn test_mem_wal_multivector_cosine_preserves_arm_scale(#[case] use_rq: bool) {
+        use arrow_array::{Array, ArrayRef, Float32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::IndexType;
+        use lance_index::vector::{
+            bq::{RQBuildParams, RQRotationType},
+            hnsw::builder::HnswBuildParams,
+            ivf::IvfBuildParams,
+            sq::builder::SQBuildParams,
+        };
+        use lance_linalg::distance::DistanceType;
+
+        use crate::index::vector::VectorIndexParams;
+
+        const DIM: usize = 32;
+        let vectors = |cosines: &[f32]| {
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values(cosines.iter().flat_map(|&x| {
+                    let mut vector = [0.0; DIM];
+                    vector[0] = x;
+                    vector[1] = (1.0 - x * x).sqrt();
+                    vector
+                })),
+                DIM as i32,
+            )
+            .unwrap()
+        };
+        let tokens = Arc::new(vectors(&[1.0, 0.9, 0.6]));
+        let docs = ListArray::new(
+            Arc::new(Field::new("item", tokens.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            tokens,
+            None,
+        );
+        let rows = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("vector", Arc::new(docs) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = rows.schema();
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let metric = DistanceType::Cosine;
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
+        let params = if use_rq {
+            VectorIndexParams::with_ivf_rq_params(
+                metric,
+                ivf,
+                RQBuildParams::with_rotation_type(8, RQRotationType::Fast),
+            )
+        } else {
+            VectorIndexParams::with_ivf_hnsw_sq_params(
+                metric,
+                ivf,
+                HnswBuildParams::default(),
+                SQBuildParams::default(),
+            )
+        };
+        base.create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let query = vectors(&[1.0]);
+        let planner = LsmVectorSearchPlanner::new(
+            LsmDataSourceCollector::new(Arc::new(base), vec![]),
+            vec!["id".to_string()],
+            schema,
+            "vector".to_string(),
+            metric,
+        )
+        .with_distance_scale(2.0);
+        let (planner, expected): (_, &[(i32, f32)]) = if use_rq {
+            (
+                planner.with_distance_range(Some(0.7), Some(0.9)),
+                &[(2, 0.8)],
+            )
+        } else {
+            (planner, &[(0, 0.0), (1, 0.2), (2, 0.8)])
+        };
+        let plan = planner
+            .plan_search(&query, 3, 1, None, false, 1.0)
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let scores = collect_id_dist(&batches);
+        assert_eq!(scores.len(), expected.len(), "{scores:?}");
+        for ((id, distance), &(expected_id, expected_distance)) in scores.into_iter().zip(expected)
+        {
+            assert_eq!(id, expected_id);
+            assert!((distance - expected_distance).abs() < 0.02);
+        }
+    }
+
     /// Collect (id, distance) pairs from a KNN result stream.
     fn collect_id_dist(batches: &[RecordBatch]) -> Vec<(i32, f32)> {
         let mut rows = Vec::new();
@@ -3637,8 +4033,7 @@ mod tests {
         );
     }
 
-    /// SSTable `IVF_HNSW_SQ` reports cosine as `2 * (1 - cos)` and the memtable
-    /// reports it exactly; both must land on the requested scale.
+    /// The SSTable and active memtable must share the requested cosine scale.
     #[tokio::test]
     async fn test_vector_search_cosine_arms_share_one_scale() {
         use crate::dataset::mem_wal::index::IndexStore;
@@ -3754,7 +4149,7 @@ mod tests {
         assert_on_scale(
             &search(2.0, None, (None, None)).await,
             2.0,
-            "SQ/PQ base scale",
+            "caller-declared scale",
         );
         // Refining reports exact distances whatever the scale.
         assert_on_scale(&search(2.0, Some(1), (None, None)).await, 1.0, "refined");

@@ -405,6 +405,14 @@ pub fn get_vector_type(
     ))
 }
 
+// Multivector columns use cosine distance for training and index builds.
+pub(super) fn vector_shape_supports_metric(
+    vector_type: &DataType,
+    distance_type: DistanceType,
+) -> bool {
+    !matches!(vector_type, DataType::List(_)) || distance_type == DistanceType::Cosine
+}
+
 /// Returns the default distance type for the given vector element type.
 pub fn default_distance_type_for(element_type: &arrow_schema::DataType) -> DistanceType {
     match element_type {
@@ -774,6 +782,20 @@ pub(crate) async fn sample_unseen_training_data(
         Some(still_needed),
     )
     .await
+}
+
+// Quantizers operate on normalized coordinates for cosine. Sampling has already
+// excluded nulls, and normalization can produce non-finite values.
+pub(super) fn prepare_quantizer_training_data(
+    data: FixedSizeListArray,
+    distance_type: DistanceType,
+) -> Result<FixedSizeListArray> {
+    let data = if distance_type == DistanceType::Cosine {
+        lance_linalg::kernels::normalize_fsl_owned(data)?
+    } else {
+        data
+    };
+    filter_finite_training_data(data)
 }
 
 /// Filter out non-finite vectors from sampled training data.

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::metrics::{Held, get_or_load};
 use lance_core::cache::CacheLoadOrigin;
 
 /// Extract per-token shared position streams directly from a raw chunk batch
@@ -44,7 +45,7 @@ fn extract_shared_positions_and_strip_columns(
         drop(batch);
         positions.push((
             chunk_start,
-            Positions(CompressedPositionStorage::SharedStream(
+            Positions::new(CompressedPositionStorage::SharedStream(
                 SharedPositionStream::from_arrow(codec, block_offsets, payload),
             )),
         ));
@@ -66,7 +67,7 @@ fn extract_shared_positions_and_strip_columns(
             let end_offset = offsets.value_offsets()[slot + 1] as usize;
             positions.push((
                 chunk_start + slot as u32,
-                Positions(CompressedPositionStorage::SharedStream(
+                Positions::new(CompressedPositionStorage::SharedStream(
                     SharedPositionStream::new(
                         codec,
                         values.values()[start_offset..end_offset].to_vec(),
@@ -416,7 +417,9 @@ impl PostingListReader {
                 warm_cache
                     .insert_with_key(
                         &PositionKey { token_id },
-                        Arc::new(Positions(CompressedPositionStorage::SharedStream(stream))),
+                        Arc::new(Positions::new(CompressedPositionStorage::SharedStream(
+                            stream,
+                        ))),
                     )
                     .await;
                 return self.read_chunk_batch(tok_start, tok_end, false).await;
@@ -693,7 +696,7 @@ impl PostingListReader {
 
     /// Loop-invariant inputs shared by every chunk build: the metadata vecs
     /// (`Arc`d so chunks share them without re-cloning) plus codec/layout.
-    fn chunk_build_state(&self) -> ChunkBuildState {
+    pub(super) fn chunk_build_state(&self) -> ChunkBuildState {
         let (offsets, max_scores, lengths) = match &self.metadata {
             PostingMetadata::LegacyV1 {
                 offsets,
@@ -718,7 +721,7 @@ impl PostingListReader {
     /// Read one token-row chunk and build its posting lists off the runtime thread.
     /// Shared buffers are retained only by that chunk's returned posting lists;
     /// callers bound the number of concurrently retained chunks.
-    async fn build_chunk_postings(
+    pub(super) async fn build_chunk_postings(
         &self,
         tok_start: usize,
         tok_end: usize,
@@ -968,7 +971,10 @@ impl PostingListReader {
     ) {
         if with_position && let Some(positions) = posting_list.take_positions() {
             warm_cache
-                .insert_with_key(&PositionKey { token_id }, Arc::new(Positions(positions)))
+                .insert_with_key(
+                    &PositionKey { token_id },
+                    Arc::new(Positions::new(positions)),
+                )
                 .await;
         }
     }
@@ -1094,11 +1100,26 @@ impl PostingListReader {
     /// is not available in metadata, so those reads stay at one token per batch.
     /// For row-based legacy indexes, persisted posting row offsets provide the
     /// best available bound.
-    fn posting_read_chunk_ranges(
+    pub(super) fn posting_read_chunk_ranges(
         &self,
         max_tokens: usize,
         max_list_children: u64,
         with_position: bool,
+    ) -> Result<Vec<(usize, usize)>> {
+        self.posting_read_chunk_ranges_with_byte_target(
+            max_tokens,
+            max_list_children,
+            with_position,
+            None,
+        )
+    }
+
+    pub(super) fn posting_read_chunk_ranges_with_byte_target(
+        &self,
+        max_tokens: usize,
+        max_list_children: u64,
+        with_position: bool,
+        target_chunk_bytes: Option<u64>,
     ) -> Result<Vec<(usize, usize)>> {
         if with_position
             && matches!(&self.metadata, PostingMetadata::V2 { .. })
@@ -1109,11 +1130,27 @@ impl PostingListReader {
                 .collect());
         }
 
+        let weighted_budget = target_chunk_bytes.and_then(|target_bytes| {
+            let file_size_bytes = self.posting_data_size_bytes();
+            let PostingMetadata::V2 { metadata } = &self.metadata else {
+                return None;
+            };
+            let loaded = metadata.get()?;
+            let total_postings: u64 = loaded.lengths.iter().map(|&len| u64::from(len)).sum();
+            (target_bytes > 0 && file_size_bytes > 0 && total_postings > 0).then_some((
+                loaded.lengths.as_slice(),
+                file_size_bytes,
+                total_postings,
+                target_bytes,
+            ))
+        });
+
         let mut ranges = Vec::new();
         let mut tok_start = 0usize;
         while tok_start < self.len() {
             let mut tok_end = tok_start;
             let mut list_children = 0u64;
+            let mut chunk_bytes = 0u64;
             while tok_end < self.len() && tok_end - tok_start < max_tokens {
                 let next_children = self.max_list_children_for_token(tok_end, with_position);
                 if next_children > max_list_children {
@@ -1125,6 +1162,17 @@ impl PostingListReader {
                     && list_children.saturating_add(next_children) > max_list_children
                 {
                     break;
+                }
+                if let Some((lengths, file_size_bytes, total_postings, target_bytes)) =
+                    weighted_budget
+                {
+                    let next_bytes =
+                        estimated_token_bytes(lengths[tok_end], file_size_bytes, total_postings);
+                    if tok_end > tok_start && chunk_bytes.saturating_add(next_bytes) > target_bytes
+                    {
+                        break;
+                    }
+                    chunk_bytes = chunk_bytes.saturating_add(next_bytes);
                 }
                 list_children = list_children.saturating_add(next_children);
                 tok_end += 1;
@@ -1197,12 +1245,36 @@ impl PostingListReader {
         }
     }
 
+    /// The columns a token's positions are read from.
+    fn position_columns(&self) -> &'static [&'static str] {
+        match self.positions_layout {
+            PositionsLayout::None => &[],
+            PositionsLayout::LegacyPerDoc => &[POSITION_COL],
+            PositionsLayout::SharedStream(_) => {
+                &[COMPRESSED_POSITION_COL, POSITION_BLOCK_OFFSET_COL]
+            }
+        }
+    }
+
     pub(super) async fn read_positions(
         &self,
         token_id: u32,
         metrics: &dyn MetricsCollector,
-    ) -> Result<CompressedPositionStorage> {
-        let result = self.index_cache.get_or_insert_with_key_hit(PositionKey { token_id }, || async move {
+    ) -> Result<Held<Positions>> {
+        let estimate = || async {
+            if self.position_columns().is_empty() {
+                return Ok(0);
+            }
+            self.reader
+                .get()
+                .await?
+                .estimate_read(
+                    &[self.posting_list_range(token_id)],
+                    Some(self.position_columns()),
+                )
+                .await
+        };
+        let result = get_or_load(&self.index_cache, PositionKey { token_id }, metrics, estimate, || async move {
             let positions = match self.positions_layout {
                 PositionsLayout::None => {
                     return Err(Error::invalid_input(
@@ -1212,8 +1284,9 @@ impl PostingListReader {
                 PositionsLayout::LegacyPerDoc => {
                     let batch = self
                         .reader
-                        .get().await?
-                        .read_range(self.posting_list_range(token_id), Some(&[POSITION_COL]))
+                        .for_query(Some(metrics))
+                        .await?
+                        .read_range(self.posting_list_range(token_id), Some(self.position_columns()))
                         .await
                         .map_err(|e| match e {
                             Error::Schema { .. } => Error::invalid_input("position is not found but required for phrase queries, try recreating the index with position".to_owned()),
@@ -1224,20 +1297,18 @@ impl PostingListReader {
                     )
                 }
                 PositionsLayout::SharedStream(codec) => {
-                    if whole_positions::enabled() && !self.is_legacy_layout() {
-                        let reader = self.reader.get().await?;
-                        if let Some(stream) = whole_positions::try_read(
-                            reader.as_ref(), token_id, codec,
-                        ).await? {
-                            return Ok(Positions(CompressedPositionStorage::SharedStream(stream)));
-                        }
+                    let reader = self.reader.for_query(Some(metrics)).await?;
+                    if whole_positions::enabled()
+                        && !self.is_legacy_layout()
+                        && let Some(stream) =
+                            whole_positions::try_read(reader.as_ref(), token_id, codec).await?
+                    {
+                        return Ok(Positions::new(CompressedPositionStorage::SharedStream(stream)));
                     }
-                    let batch = self
-                        .reader
-                        .get().await?
+                    let batch = reader
                         .read_range(
                             self.posting_list_range(token_id),
-                            Some(&[COMPRESSED_POSITION_COL, POSITION_BLOCK_OFFSET_COL]),
+                            Some(self.position_columns()),
                         )
                         .await
                         .map_err(|e| match e {
@@ -1259,14 +1330,14 @@ impl PostingListReader {
                     ))
                 }
             };
-            Result::Ok(Positions(positions))
+            Result::Ok(Positions::new(positions))
         }).await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
         let (positions, _) = result?;
-        Ok(positions.0.clone())
+        Ok(positions)
     }
 
     fn posting_list_range(&self, token_id: u32) -> Range<usize> {
@@ -1283,7 +1354,7 @@ impl PostingListReader {
         }
     }
 
-    fn posting_columns(&self, with_position: bool) -> Vec<&'static str> {
+    pub(super) fn posting_columns(&self, with_position: bool) -> Vec<&'static str> {
         let mut base_columns = if self.is_legacy_layout() {
             vec![ROW_ID, FREQUENCY_COL]
         } else {

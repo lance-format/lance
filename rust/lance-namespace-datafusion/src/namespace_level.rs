@@ -150,7 +150,7 @@ impl NamespaceLevel {
 mod tests {
     use super::*;
 
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use lance_namespace::models::{ListNamespacesResponse, ListTablesResponse};
 
     /// A namespace that returns one name per page, as a server may when it

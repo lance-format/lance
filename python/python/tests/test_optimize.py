@@ -5,6 +5,7 @@ import multiprocessing
 import pickle
 import random
 import re
+import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -270,6 +271,78 @@ def test_compact_files_source_budgets(tmp_path: Path):
         dataset.optimize.compact_files(source_budget_mode="invalid")
 
 
+def test_plan_with_budget_idle_and_blocked(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "ds", max_rows_per_file=2
+    )
+    caps = {"max_source_rows": 1, "max_source_fragments": 1, "max_source_bytes": 1}
+    idle = Compaction.plan_with_budget(ds, {**caps, "target_rows_per_fragment": 2})
+    blocked = Compaction.plan_with_budget(ds, {**caps, "target_rows_per_fragment": 4})
+    assert idle.plan.tasks == blocked.plan.tasks == []
+    assert idle.source_budget.candidate_tasks == 0
+    assert not idle.source_budget.is_blocked and not idle.source_budget.budget_exhausted
+    assert idle.source_budget.limiting_budgets == ()
+    assert idle.source_budget.next_task_source_rows is None
+
+    budget = blocked.source_budget
+    assert budget.is_blocked and budget.budget_exhausted
+    assert (budget.candidate_tasks, budget.selected_tasks) == (2, 0)
+    assert (budget.selected_source_rows, budget.selected_source_fragments) == (0, 0)
+    assert budget.selected_source_bytes == idle.source_budget.selected_source_bytes == 0
+    assert (budget.next_task_source_rows, budget.next_task_source_fragments) == (4, 2)
+    assert budget.next_task_source_bytes == sum(
+        f.metadata.files[0].file_size_bytes for f in ds.get_fragments()[:2]
+    )
+    assert budget.limiting_budgets == ("fragments", "rows", "bytes")
+
+
+@pytest.mark.parametrize("mode", ["hard", "soft"])
+def test_plan_with_budget_runs_admitted_tasks(tmp_path, mode):
+    data = pa.table({"id": range(8)})
+    ds = lance.write_dataset(data, tmp_path / "ds", max_rows_per_file=2)
+    options = {"target_rows_per_fragment": 4, "source_budget_mode": mode}
+    if mode == "hard":
+        options["max_source_rows"] = 4
+    else:
+        options["max_source_bytes"] = 1
+    plan, budget = Compaction.plan_with_budget(ds, options)
+    assert plan == Compaction.plan(ds, options)
+    assert plan.read_version == ds.version
+    assert (budget.selected_tasks, budget.candidate_tasks) == (1, 2)
+    assert budget.budget_exhausted and not budget.is_blocked
+    assert (budget.selected_source_rows, budget.selected_source_fragments) == (4, 2)
+    assert (budget.next_task_source_rows, budget.next_task_source_fragments) == (4, 2)
+    assert budget.next_task_source_bytes is None
+    if mode == "hard":
+        assert budget.limiting_budgets == ("rows",)
+        assert budget.selected_source_bytes is None
+    else:
+        assert budget.limiting_budgets == ("bytes",)
+        assert budget.selected_source_bytes > 1
+
+    (task,) = pickle.loads(pickle.dumps(plan)).tasks
+    Compaction.commit(ds, [task.execute(ds)])
+    assert lance.dataset(ds.uri).to_table().sort_by("id") == data
+    remaining = Compaction.plan_with_budget(ds, options)
+    assert remaining.source_budget.selected_tasks == 1
+    assert not remaining.source_budget.budget_exhausted
+
+
+def test_plan_with_budget_unrecorded_source_bytes(tmp_path):
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.7.5/with_deletions"
+    ds = lance.dataset(shutil.copytree(fixture, tmp_path / "ds"))
+    options = {"max_source_bytes": 1, "materialize_deletions_threshold": 0}
+    with pytest.raises(OSError, match="no size recorded"):
+        Compaction.plan_with_budget(ds, options)
+    _, budget = Compaction.plan_with_budget(
+        ds, {**options, "source_budget_mode": "soft"}
+    )
+    assert (budget.candidate_tasks, budget.selected_tasks) == (1, 1)
+    assert budget.selected_source_rows == 90
+    assert budget.selected_source_bytes is None
+    assert not budget.budget_exhausted and not budget.is_blocked
+
+
 def test_compact_files_max_source_fragments(tmp_path: Path):
     rows_per_fragment = 256 * 1024
     dataset = lance.write_dataset(
@@ -346,6 +419,13 @@ def test_compact_files_reclaims_dead_columns(tmp_path: Path):
     assert not Compaction.plan(dataset, {"target_rows_per_fragment": 4}).tasks
     opts: CompactionOptions = {"reclaim_dead_columns": True, "scope": "repack_columns"}
     plan = Compaction.plan(dataset, opts)
+    reported = Compaction.plan_with_budget(dataset, opts)
+    assert reported.plan == plan
+    assert (
+        reported.source_budget.candidate_tasks
+        == reported.source_budget.selected_tasks
+        == 2
+    )
     assert [task.kind for task in plan.tasks] == ["repack_columns"] * 2
     assert [task.repack_files for task in plan.tasks] == [[[0]]] * 2
 
@@ -376,7 +456,7 @@ def test_compact_files_reclaims_dead_columns(tmp_path: Path):
     assert lance.dataset(uri).to_table() == expected
 
 
-@pytest.mark.parametrize("api", ["optimizer", "plan"])
+@pytest.mark.parametrize("api", ["optimizer", "plan", "plan_with_budget"])
 @pytest.mark.parametrize(
     "options, message",
     [
@@ -396,7 +476,9 @@ def test_reclaim_dead_columns_rejects_incompatible_options(
         if api == "optimizer":
             dataset.optimize.compact_files(reclaim_dead_columns=True, **options)
         else:
-            Compaction.plan(dataset, dict(reclaim_dead_columns=True, **options))
+            getattr(Compaction, api)(
+                dataset, dict(reclaim_dead_columns=True, **options)
+            )
     assert dataset.version == version
     assert set(data_dir.iterdir()) == files
 
@@ -1662,6 +1744,21 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
     else:
         assert plan.tasks
         assert metrics.fragments_removed == 2
+
+
+def test_optimize_indices_upgrade_option(tmp_path: Path):
+    """An upgrade reaches every entry point; nothing is behind at minor 0."""
+    uri = str(tmp_path / "dataset")
+    dataset = lance.write_dataset(pa.table({"id": range(64)}), uri)
+    dataset.start_tracking_index_minor_versions()
+    dataset.create_scalar_index("id", "BTREE", name="id_idx")
+    [segment] = dataset.describe_indices()[0].segments
+    assert dataset.stats.index_stats("id_idx")["num_segments_behind"] == 0
+
+    dataset.optimize.optimize_indices(max_rows_to_upgrade=1)
+    plan = OptimizeIndices.plan(dataset, {"max_rows_to_upgrade": 1})
+    assert not plan.tasks
+    assert [s.uuid for s in dataset.describe_indices()[0].segments] == [segment.uuid]
 
 
 def test_optimize_indices_rejects_unknown_options(tmp_path: Path):

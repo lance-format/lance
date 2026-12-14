@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::Arc;
+
+use arrow_buffer::{ArrowNativeType, BooleanBuffer};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, join_all},
+};
+use lance_core::{Error, utils::tokio::spawn_cpu};
 use log::trace;
 
 use crate::{
@@ -14,17 +22,18 @@ use crate::{
     encodings::{
         logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock},
         logical::primitive::miniblock::{
-            MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor,
+            MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor,
         },
         physical::{
-            block::{CompressionConfig, GeneralBufferCompressor},
+            block::{
+                BufferCompressor, CompressionConfig, GeneralBufferCompressor, LargePagesInFlight,
+                PARALLEL_MIN_BYTES, chunk_bounds, stitch_chunks,
+            },
             value::ValueEncoder,
         },
     },
     format::{EncodingUtils, metadata::CompressiveEncoding},
 };
-use arrow_buffer::ArrowNativeType;
-use lance_core::Error;
 
 /// Compress fixed-width rows independently, retaining their logical type description.
 #[derive(Debug)]
@@ -32,9 +41,57 @@ pub(crate) struct FixedWidthGeneralPerValueCompressor {
     compression: CompressionConfig,
 }
 
+enum FixedWidthCompressStage {
+    Done((PerValueDataBlock, CompressiveEncoding)),
+    Pending {
+        data: FixedWidthDataBlock,
+        encoding: CompressiveEncoding,
+    },
+}
+
+fn validate_fixed_width_rows(data: &FixedWidthDataBlock) -> Result<(usize, usize)> {
+    let width = usize::try_from(data.bits_per_value / 8)
+        .map_err(|_| Error::invalid_input("Per-row byte width exceeds usize"))?;
+    let rows = usize::try_from(data.num_values)
+        .map_err(|_| Error::invalid_input("Per-row value count exceeds usize"))?;
+    if !data.bits_per_value.is_multiple_of(8) || rows.checked_mul(width) != Some(data.data.len()) {
+        return Err(Error::invalid_input(format!(
+            "Invalid fixed-width rows: {} values, {} bits per value, {} bytes",
+            data.num_values,
+            data.bits_per_value,
+            data.data.len()
+        )));
+    }
+    rows.checked_add(1)
+        .ok_or_else(|| Error::invalid_input("Per-row offset count exceeds usize"))?;
+    Ok((rows, width))
+}
+
 impl FixedWidthGeneralPerValueCompressor {
     pub(crate) fn new(compression: CompressionConfig) -> Self {
         Self { compression }
+    }
+
+    fn compress_rows_serial(
+        data: &FixedWidthDataBlock,
+        compressor: &dyn BufferCompressor,
+        rows: usize,
+        width: usize,
+    ) -> Result<VariableWidthBlock> {
+        let mut compressed = Vec::with_capacity(data.data.len());
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.push(0_u64);
+        for row in 0..rows {
+            compressor.compress(&data.data[row * width..(row + 1) * width], &mut compressed)?;
+            offsets.push(compressed.len() as u64);
+        }
+        Ok(VariableWidthBlock {
+            data: LanceBuffer::from(compressed),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            bits_per_offset: 64,
+            num_values: data.num_values,
+            block_info: BlockInfo::new(),
+        })
     }
 
     /// Frame already encoded fixed-width rows without running their child codec again.
@@ -43,41 +100,77 @@ impl FixedWidthGeneralPerValueCompressor {
         encoding: CompressiveEncoding,
         compression: CompressionConfig,
     ) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
-        let width = usize::try_from(data.bits_per_value / 8)
-            .map_err(|_| Error::invalid_input("Per-row byte width exceeds usize"))?;
-        let rows = usize::try_from(data.num_values)
-            .map_err(|_| Error::invalid_input("Per-row value count exceeds usize"))?;
-        if !data.bits_per_value.is_multiple_of(8)
-            || rows.checked_mul(width) != Some(data.data.len())
-        {
-            return Err(Error::invalid_input(format!(
-                "Invalid fixed-width rows: {} values, {} bits per value, {} bytes",
-                data.num_values,
-                data.bits_per_value,
-                data.data.len()
-            )));
-        }
+        let (rows, width) = validate_fixed_width_rows(&data)?;
         let compressor = GeneralBufferCompressor::get_compressor(compression)?;
-        let mut compressed = Vec::with_capacity(data.data.len());
-        let num_offsets = rows
-            .checked_add(1)
-            .ok_or_else(|| Error::invalid_input("Per-row offset count exceeds usize"))?;
-        let mut offsets = Vec::with_capacity(num_offsets);
-        offsets.push(0_u64);
-        for row in 0..rows {
-            compressor.compress(&data.data[row * width..(row + 1) * width], &mut compressed)?;
-            offsets.push(compressed.len() as u64);
-        }
+        let compressed = Self::compress_rows_serial(&data, compressor.as_ref(), rows, width)?;
         Ok((
-            PerValueDataBlock::Variable(VariableWidthBlock {
-                data: LanceBuffer::from(compressed),
-                offsets: LanceBuffer::reinterpret_vec(offsets),
-                bits_per_offset: 64,
-                num_values: data.num_values,
-                block_info: BlockInfo::new(),
-            }),
+            PerValueDataBlock::Variable(compressed),
             EncodingUtils::wrapped(compression, encoding)?,
         ))
+    }
+
+    /// Asynchronous counterpart of [`Self::compress_encoded`] that fans out
+    /// independent row ranges across the CPU pool for large pages.
+    pub(crate) async fn compress_encoded_async(
+        data: FixedWidthDataBlock,
+        encoding: CompressiveEncoding,
+        compression: CompressionConfig,
+    ) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
+        let compressor: Arc<dyn BufferCompressor> =
+            Arc::from(GeneralBufferCompressor::get_compressor(compression)?);
+        let wrapped_encoding = EncodingUtils::wrapped(compression, encoding)?;
+        let compressed = Self::compress_rows_async(data, compressor).await?;
+        Ok((PerValueDataBlock::Variable(compressed), wrapped_encoding))
+    }
+
+    async fn compress_rows_async(
+        data: FixedWidthDataBlock,
+        compressor: Arc<dyn BufferCompressor>,
+    ) -> Result<VariableWidthBlock> {
+        let (rows, width) = validate_fixed_width_rows(&data)?;
+        let total = data.data.len();
+        let in_flight = LargePagesInFlight::enter(total);
+        let num_tasks = in_flight.parallelism(total);
+        if num_tasks <= 1 || rows <= 1 {
+            return spawn_cpu(move || {
+                Self::compress_rows_serial(&data, compressor.as_ref(), rows, width)
+            })
+            .await;
+        }
+
+        let num_values = data.num_values;
+        let data = Arc::new(data);
+        let rows_per_task = rows.div_ceil(num_tasks);
+        let mut tasks = Vec::with_capacity(num_tasks);
+        let mut lo = 0;
+        while lo < rows {
+            let hi = (lo + rows_per_task).min(rows);
+            let compressor = compressor.clone();
+            let chunk_data = data.clone();
+            tasks.push(spawn_cpu(move || {
+                let mut out = Vec::with_capacity((hi - lo) * width);
+                let mut ends = Vec::with_capacity(hi - lo);
+                for row in lo..hi {
+                    compressor
+                        .compress(&chunk_data.data[row * width..(row + 1) * width], &mut out)?;
+                    ends.push(out.len());
+                }
+                Ok::<_, Error>((out, ends))
+            }));
+            lo = hi;
+        }
+        let parts = join_all(tasks)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let (compressed, offsets) = spawn_cpu(move || stitch_chunks::<u64>(parts)).await?;
+        Ok(VariableWidthBlock {
+            data: LanceBuffer::from(compressed),
+            offsets,
+            bits_per_offset: 64,
+            num_values,
+            block_info: BlockInfo::new(),
+        })
     }
 }
 
@@ -90,6 +183,41 @@ impl PerValueCompressor for FixedWidthGeneralPerValueCompressor {
             ));
         };
         Self::compress_encoded(data, encoding, self.compression)
+    }
+
+    fn compress_with_validity_async(
+        self: Arc<Self>,
+        data: DataBlock,
+        _validity: Option<BooleanBuffer>,
+    ) -> BoxFuture<'static, Result<(PerValueDataBlock, CompressiveEncoding)>> {
+        async move {
+            let compression = self.compression;
+            let stage = spawn_cpu(move || {
+                let (data, encoding) =
+                    PerValueCompressor::compress(&ValueEncoder::default(), data)?;
+                let PerValueDataBlock::Fixed(data) = data else {
+                    return Err(Error::invalid_input(
+                        "Per-row general compression requires fixed-width rows",
+                    ));
+                };
+                if data.data.len() < PARALLEL_MIN_BYTES {
+                    return Ok(FixedWidthCompressStage::Done(Self::compress_encoded(
+                        data,
+                        encoding,
+                        compression,
+                    )?));
+                }
+                Ok(FixedWidthCompressStage::Pending { data, encoding })
+            })
+            .await?;
+            match stage {
+                FixedWidthCompressStage::Done(result) => Ok(result),
+                FixedWidthCompressStage::Pending { data, encoding } => {
+                    Self::compress_encoded_async(data, encoding, compression).await
+                }
+            }
+        }
+        .boxed()
     }
 }
 
@@ -264,12 +392,198 @@ impl GeneralMiniBlockCompressor {
     pub fn new(inner: Box<dyn MiniBlockCompressor>, compression: CompressionConfig) -> Self {
         Self { inner, compression }
     }
+
+    fn compress_inner_serial(
+        inner_compressed: MiniBlockCompressed,
+        inner_encoding: CompressiveEncoding,
+        compression: CompressionConfig,
+        compressor: &dyn BufferCompressor,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let first_buffer = &inner_compressed.data[0];
+        let mut compressed_first_buffer = Vec::new();
+        let mut new_chunks = Vec::with_capacity(inner_compressed.chunks.len());
+        let mut offset = 0usize;
+        let mut total_original_size = 0usize;
+
+        for chunk in &inner_compressed.chunks {
+            let chunk_first_buffer_size = chunk.buffer_sizes[0] as usize;
+
+            let chunk_data = &first_buffer.as_ref()[offset..offset + chunk_first_buffer_size];
+            total_original_size += chunk_first_buffer_size;
+
+            let compressed_start = compressed_first_buffer.len();
+            compressor.compress(chunk_data, &mut compressed_first_buffer)?;
+            let compressed_size = u32::try_from(compressed_first_buffer.len() - compressed_start)
+                .map_err(|_| {
+                Error::invalid_input("General mini-block compressed chunk exceeds u32 bytes")
+            })?;
+
+            let mut new_buffer_sizes = chunk.buffer_sizes.clone();
+            new_buffer_sizes[0] = compressed_size;
+
+            new_chunks.push(MiniBlockChunk {
+                buffer_sizes: new_buffer_sizes,
+                log_num_values: chunk.log_num_values,
+            });
+
+            offset += chunk_first_buffer_size;
+        }
+
+        let compressed_total_size = compressed_first_buffer.len();
+        if compressed_total_size >= total_original_size {
+            return Ok((inner_compressed, inner_encoding));
+        }
+
+        trace!(
+            "First buffer compressed from {} to {} bytes (ratio: {:.2})",
+            total_original_size,
+            compressed_total_size,
+            compressed_total_size as f32 / total_original_size as f32
+        );
+
+        let mut final_buffers = vec![LanceBuffer::from(compressed_first_buffer)];
+        final_buffers.extend(inner_compressed.data.into_iter().skip(1));
+
+        let compressed_result = MiniBlockCompressed {
+            data: final_buffers,
+            chunks: new_chunks,
+            num_values: inner_compressed.num_values,
+        };
+
+        let encoding = EncodingUtils::wrapped(compression, inner_encoding)?;
+        Ok((compressed_result, encoding))
+    }
+
+    async fn compress_inner_with_compressor_async(
+        inner_compressed: MiniBlockCompressed,
+        inner_encoding: CompressiveEncoding,
+        compression: CompressionConfig,
+        compressor: Arc<dyn BufferCompressor>,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        if inner_compressed.data.is_empty()
+            || inner_compressed.data[0].len() < MIN_BUFFER_SIZE_FOR_COMPRESSION
+        {
+            return Ok((inner_compressed, inner_encoding));
+        }
+
+        let total_bytes = inner_compressed.data[0].len();
+        let in_flight = LargePagesInFlight::enter(total_bytes);
+        let num_tasks = in_flight.parallelism(total_bytes);
+        if num_tasks <= 1 || inner_compressed.chunks.len() <= 1 {
+            return spawn_cpu(move || {
+                Self::compress_inner_serial(
+                    inner_compressed,
+                    inner_encoding,
+                    compression,
+                    compressor.as_ref(),
+                )
+            })
+            .await;
+        }
+
+        let num_chunks = inner_compressed.chunks.len();
+        let mut chunk_offsets = Vec::with_capacity(num_chunks + 1);
+        let mut offset = 0_u64;
+        chunk_offsets.push(0_u64);
+        for chunk in &inner_compressed.chunks {
+            let chunk_size = u64::from(*chunk.buffer_sizes.first().ok_or_else(|| {
+                Error::internal("General mini-block chunk is missing its first buffer size")
+            })?);
+            offset = offset
+                .checked_add(chunk_size)
+                .ok_or_else(|| Error::internal("General mini-block chunk offsets overflow u64"))?;
+            chunk_offsets.push(offset);
+        }
+        let total_original_size = usize::try_from(offset)
+            .map_err(|_| Error::internal("General mini-block input size overflows usize"))?;
+        if total_original_size > total_bytes {
+            return Err(Error::internal(format!(
+                "General mini-block chunk sizes ({total_original_size}) exceed first buffer length ({total_bytes})"
+            )));
+        }
+        if total_original_size == 0 {
+            return Ok((inner_compressed, inner_encoding));
+        }
+
+        let bounds = chunk_bounds(&chunk_offsets, num_tasks);
+        let first_buffer = inner_compressed.data[0].clone();
+        let chunk_offsets = Arc::new(chunk_offsets);
+        let mut tasks = Vec::with_capacity(bounds.len().saturating_sub(1));
+        for window in bounds.windows(2) {
+            let (lo, hi) = (window[0], window[1]);
+            let compressor = compressor.clone();
+            let first_buffer = first_buffer.clone();
+            let chunk_offsets = chunk_offsets.clone();
+            tasks.push(spawn_cpu(move || {
+                let range_bytes = (chunk_offsets[hi] - chunk_offsets[lo]) as usize;
+                let mut out = Vec::with_capacity(range_bytes);
+                let mut sizes = Vec::with_capacity(hi - lo);
+                for idx in lo..hi {
+                    let start = chunk_offsets[idx] as usize;
+                    let end = chunk_offsets[idx + 1] as usize;
+                    let compressed_start = out.len();
+                    compressor.compress(&first_buffer.as_ref()[start..end], &mut out)?;
+                    let compressed_size =
+                        u32::try_from(out.len() - compressed_start).map_err(|_| {
+                            Error::invalid_input(
+                                "General mini-block compressed chunk exceeds u32 bytes",
+                            )
+                        })?;
+                    sizes.push(compressed_size);
+                }
+                Ok::<_, Error>((out, sizes))
+            }));
+        }
+
+        let parts = join_all(tasks)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let compressed_total_size: usize = parts.iter().map(|(out, _)| out.len()).sum();
+        if compressed_total_size >= total_original_size {
+            return Ok((inner_compressed, inner_encoding));
+        }
+
+        trace!(
+            "First buffer compressed from {} to {} bytes (ratio: {:.2})",
+            total_original_size,
+            compressed_total_size,
+            compressed_total_size as f32 / total_original_size as f32
+        );
+
+        let encoding = EncodingUtils::wrapped(compression, inner_encoding)?;
+        spawn_cpu(move || {
+            let mut compressed_first_buffer = Vec::with_capacity(compressed_total_size);
+            let mut new_chunks = Vec::with_capacity(num_chunks);
+            let mut old_chunks = inner_compressed.chunks.into_iter();
+            for (part, sizes) in parts {
+                compressed_first_buffer.extend_from_slice(&part);
+                for size in sizes {
+                    let mut chunk = old_chunks.next().ok_or_else(|| {
+                        Error::internal("General mini-block chunk count mismatch during stitch")
+                    })?;
+                    chunk.buffer_sizes[0] = size;
+                    new_chunks.push(chunk);
+                }
+            }
+            let mut final_buffers = Vec::with_capacity(inner_compressed.data.len());
+            final_buffers.push(LanceBuffer::from(compressed_first_buffer));
+            final_buffers.extend(inner_compressed.data.into_iter().skip(1));
+            Ok((
+                MiniBlockCompressed {
+                    data: final_buffers,
+                    chunks: new_chunks,
+                    num_values: inner_compressed.num_values,
+                },
+                encoding,
+            ))
+        })
+        .await
+    }
 }
 
 /// Minimum buffer size to consider for compression
 const MIN_BUFFER_SIZE_FOR_COMPRESSION: usize = 4 * 1024;
-
-use super::super::logical::primitive::miniblock::MiniBlockChunk;
 
 impl MiniBlockCompressor for GeneralMiniBlockCompressor {
     fn compress(
@@ -288,64 +602,44 @@ impl MiniBlockCompressor for GeneralMiniBlockCompressor {
             return Ok((inner_compressed, inner_encoding));
         }
 
-        // We'll compress each chunk's portion of the first buffer independently
-        let first_buffer = &inner_compressed.data[0];
-        let mut compressed_first_buffer = Vec::new();
-        let mut new_chunks = Vec::with_capacity(inner_compressed.chunks.iter().len());
-        let mut offset = 0usize;
-        let mut total_original_size = 0usize;
-
         let compressor = GeneralBufferCompressor::get_compressor(self.compression)?;
+        Self::compress_inner_serial(
+            inner_compressed,
+            inner_encoding,
+            self.compression,
+            compressor.as_ref(),
+        )
+    }
 
-        for chunk in &inner_compressed.chunks {
-            let chunk_first_buffer_size = chunk.buffer_sizes[0] as usize;
+    fn prefers_async(&self, page: &DataBlock) -> bool {
+        page.data_size() >= PARALLEL_MIN_BYTES as u64
+    }
 
-            let chunk_data = &first_buffer.as_ref()[offset..offset + chunk_first_buffer_size];
-            total_original_size += chunk_first_buffer_size;
-
-            let compressed_start = compressed_first_buffer.len();
-            compressor.compress(chunk_data, &mut compressed_first_buffer)?;
-            let compressed_size = compressed_first_buffer.len() - compressed_start;
-
-            // Create new chunk with updated first buffer size
-            let mut new_buffer_sizes = chunk.buffer_sizes.clone();
-            new_buffer_sizes[0] = compressed_size as u32;
-
-            new_chunks.push(MiniBlockChunk {
-                buffer_sizes: new_buffer_sizes,
-                log_num_values: chunk.log_num_values,
-            });
-
-            offset += chunk_first_buffer_size;
+    fn compress_async(
+        self: Arc<Self>,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>> {
+        async move {
+            let this = self.clone();
+            let (inner_compressed, inner_encoding) =
+                spawn_cpu(move || this.inner.compress(context, page)).await?;
+            if inner_compressed.data.is_empty()
+                || inner_compressed.data[0].len() < MIN_BUFFER_SIZE_FOR_COMPRESSION
+            {
+                return Ok((inner_compressed, inner_encoding));
+            }
+            let compressor: Arc<dyn BufferCompressor> =
+                Arc::from(GeneralBufferCompressor::get_compressor(self.compression)?);
+            Self::compress_inner_with_compressor_async(
+                inner_compressed,
+                inner_encoding,
+                self.compression,
+                compressor,
+            )
+            .await
         }
-
-        // Check if compression was effective
-        let compressed_total_size = compressed_first_buffer.len();
-        if compressed_total_size >= total_original_size {
-            // Compression didn't help, return original
-            return Ok((inner_compressed, inner_encoding));
-        }
-
-        trace!(
-            "First buffer compressed from {} to {} bytes (ratio: {:.2})",
-            total_original_size,
-            compressed_total_size,
-            compressed_total_size as f32 / total_original_size as f32
-        );
-
-        // Build final buffers: compressed first buffer + remaining original buffers
-        let mut final_buffers = vec![LanceBuffer::from(compressed_first_buffer)];
-        final_buffers.extend(inner_compressed.data.into_iter().skip(1));
-
-        let compressed_result = MiniBlockCompressed {
-            data: final_buffers,
-            chunks: new_chunks,
-            num_values: inner_compressed.num_values,
-        };
-
-        // Return compressed encoding
-        let encoding = EncodingUtils::wrapped(self.compression, inner_encoding)?;
-        Ok((compressed_result, encoding))
+        .boxed()
     }
 }
 
@@ -450,14 +744,17 @@ mod tests {
     use crate::data::{BlockInfo, FixedWidthDataBlock};
     use crate::encodings::physical::binary::{BinaryMiniBlockDecompressor, BinaryMiniBlockEncoder};
     use crate::encodings::physical::block::CompressionScheme;
+    use crate::encodings::physical::byte_stream_split::ByteStreamSplitEncoder;
     use crate::encodings::physical::fsst::FsstMiniBlockDecompressor;
     use crate::encodings::physical::rle::RleEncoder;
     use crate::encodings::physical::value::ValueEncoder;
     use crate::format::metadata;
     use crate::format::metadata::compressive_encoding::Compression;
     use arrow_array::{
-        ArrayRef, FixedSizeListArray, Float64Array, Int32Array, LargeStringArray, StringArray,
+        ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int32Array, LargeStringArray,
+        StringArray, UInt32Array,
     };
+    use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field};
     use std::sync::Arc;
 
@@ -1207,5 +1504,215 @@ mod tests {
                 // Empty data might not be supported by ValueEncoder
             }
         }
+    }
+
+    #[derive(Debug)]
+    struct FailingBufferCompressor {
+        config: CompressionConfig,
+    }
+
+    impl BufferCompressor for FailingBufferCompressor {
+        fn compress(&self, _input_buf: &[u8], _output_buf: &mut Vec<u8>) -> Result<()> {
+            Err(Error::internal("injected compression failure"))
+        }
+
+        fn decompress(&self, _input_buf: &[u8], _output_buf: &mut Vec<u8>) -> Result<()> {
+            Err(Error::internal("injected decompression failure"))
+        }
+
+        fn config(&self) -> CompressionConfig {
+            self.config
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::zstd_large(CompressionScheme::Zstd, true, false)]
+    #[case::zstd_large_nulls(CompressionScheme::Zstd, true, true)]
+    #[case::zstd_small(CompressionScheme::Zstd, false, false)]
+    #[case::lz4_large(CompressionScheme::Lz4, true, false)]
+    #[case::lz4_large_nulls(CompressionScheme::Lz4, true, true)]
+    #[case::lz4_small(CompressionScheme::Lz4, false, true)]
+    #[test_log::test(tokio::test)]
+    async fn test_fixed_width_per_value_parallel_matches_sequential(
+        #[case] scheme: CompressionScheme,
+        #[case] above_threshold: bool,
+        #[case] has_child_nulls: bool,
+    ) {
+        let dim = 2048usize;
+        // 1152 * 2048 * 4 = 9 MiB (> PARALLEL_MIN_BYTES); 16 rows = 128 KiB (< PARALLEL_MIN_BYTES).
+        let rows = if above_threshold { 1152 } else { 16 };
+        let values = (0..rows * dim)
+            .map(|i| ((i % 257) * 13 + (i / dim)) as u32)
+            .collect::<Vec<_>>();
+        let child_nulls =
+            has_child_nulls.then(|| NullBuffer::from_iter((0..rows * dim).map(|i| (i % 19) != 0)));
+        let child: ArrayRef = Arc::new(UInt32Array::new(values.into(), child_nulls));
+        let array: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::UInt32, has_child_nulls)),
+            dim as i32,
+            child,
+            None,
+        ));
+        let data = DataBlock::from_array(array.clone());
+        let compression = CompressionConfig::new(scheme, None);
+        let compressor = Arc::new(FixedWidthGeneralPerValueCompressor::new(compression));
+
+        let (seq_block, seq_encoding) = compressor.compress(data.clone()).unwrap();
+        let (async_block, async_encoding) = compressor
+            .compress_with_validity_async(data, None)
+            .await
+            .unwrap();
+
+        assert_eq!(seq_encoding, async_encoding);
+        let (PerValueDataBlock::Variable(seq_var), PerValueDataBlock::Variable(async_var)) =
+            (seq_block, async_block)
+        else {
+            panic!("expected variable-width compressed rows");
+        };
+        assert_eq!(seq_var.bits_per_offset, async_var.bits_per_offset);
+        assert_eq!(seq_var.num_values, async_var.num_values);
+        assert_eq!(seq_var.data.as_ref(), async_var.data.as_ref());
+        assert_eq!(seq_var.offsets.as_ref(), async_var.offsets.as_ref());
+
+        let decoder = DefaultDecompressionStrategy::default()
+            .create_variable_per_value_decompressor(&async_encoding)
+            .unwrap();
+        let decoded = decoder.decompress(async_var).unwrap();
+        assert_eq!(
+            decoded.into_arrow(array.data_type().clone(), true).unwrap(),
+            array.to_data()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::zstd_compressible(CompressionScheme::Zstd, true)]
+    #[case::lz4_compressible(CompressionScheme::Lz4, true)]
+    #[case::lz4_incompressible(CompressionScheme::Lz4, false)]
+    #[test_log::test(tokio::test)]
+    async fn test_general_miniblock_parallel_matches_sequential(
+        #[case] scheme: CompressionScheme,
+        #[case] compressible: bool,
+    ) {
+        // 2,359,296 f32 values = 9 MiB (> PARALLEL_MIN_BYTES) across 2,304 4 KiB chunks.
+        let num_values = 2304 * 1024usize;
+        let values: Vec<f32> = if compressible {
+            (0..num_values)
+                .map(|i| 1.0 + ((i % 64) as f32) * 0.001)
+                .collect()
+        } else {
+            let mut state = 0x1234_5678_9abc_def0_u64;
+            (0..num_values)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    f32::from_bits(state as u32)
+                })
+                .collect()
+        };
+        let array: ArrayRef = Arc::new(Float32Array::from(values));
+        let data = DataBlock::from_array(array.clone());
+        let compression = CompressionConfig::new(scheme, None);
+        let compressor = Arc::new(GeneralMiniBlockCompressor::new(
+            Box::new(ByteStreamSplitEncoder::new(32)),
+            compression,
+        ));
+        assert!(compressor.prefers_async(&data));
+        let small = DataBlock::from_array(Float32Array::from(vec![1.0_f32; 1024]));
+        assert!(!compressor.prefers_async(&small));
+
+        let (seq_compressed, seq_encoding) = compressor
+            .compress(miniblock_context(), data.clone())
+            .unwrap();
+        let (async_compressed, async_encoding) = compressor
+            .clone()
+            .compress_async(miniblock_context(), data)
+            .await
+            .unwrap();
+
+        assert_eq!(seq_encoding, async_encoding);
+        assert_eq!(
+            matches!(async_encoding.compression, Some(Compression::General(_))),
+            compressible
+        );
+        assert_eq!(seq_compressed.num_values, async_compressed.num_values);
+        assert_eq!(seq_compressed.data.len(), async_compressed.data.len());
+        for (a, b) in seq_compressed.data.iter().zip(&async_compressed.data) {
+            assert_eq!(a.as_ref(), b.as_ref());
+        }
+        assert_eq!(seq_compressed.chunks.len(), async_compressed.chunks.len());
+        for (a, b) in seq_compressed.chunks.iter().zip(&async_compressed.chunks) {
+            assert_eq!(a.buffer_sizes, b.buffer_sizes);
+            assert_eq!(a.log_num_values, b.log_num_values);
+        }
+
+        let strategy = DefaultDecompressionStrategy::default();
+        let decoder = strategy
+            .create_miniblock_decompressor(&async_encoding, &strategy)
+            .unwrap();
+        let mut byte_offset = 0usize;
+        let mut val_offset = 0u64;
+        for chunk in &async_compressed.chunks {
+            let chunk_vals = chunk.num_values(val_offset, async_compressed.num_values);
+            let size = chunk.buffer_sizes[0] as usize;
+            let slice = async_compressed.data[0].slice_with_length(byte_offset, size);
+            let decoded = decoder.decompress(vec![slice], chunk_vals).unwrap();
+            assert_eq!(
+                decoded.into_arrow(DataType::Float32, true).unwrap(),
+                array
+                    .slice(val_offset as usize, chunk_vals as usize)
+                    .to_data()
+            );
+            byte_offset += size;
+            val_offset += chunk_vals;
+        }
+        assert_eq!(val_offset, async_compressed.num_values);
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_parallel_general_compressors_release_guard_on_error() {
+        let failing: Arc<dyn BufferCompressor> = Arc::new(FailingBufferCompressor {
+            config: CompressionConfig::new(CompressionScheme::Lz4, None),
+        });
+
+        // 1. FixedWidthGeneralPerValueCompressor error path over >= PARALLEL_MIN_BYTES.
+        let raw = LanceBuffer::from(vec![42u8; PARALLEL_MIN_BYTES]);
+        let rows = (PARALLEL_MIN_BYTES / 8192) as u64;
+        let block = FixedWidthDataBlock {
+            data: raw.clone(),
+            bits_per_value: 8192 * 8,
+            num_values: rows,
+            block_info: BlockInfo::new(),
+        };
+        let err = FixedWidthGeneralPerValueCompressor::compress_rows_async(block, failing.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("injected compression failure"));
+
+        // 2. GeneralMiniBlockCompressor error path over >= PARALLEL_MIN_BYTES.
+        let chunk_size = 8192u32;
+        let num_chunks = PARALLEL_MIN_BYTES / chunk_size as usize;
+        let chunks = (0..num_chunks)
+            .map(|i| MiniBlockChunk {
+                buffer_sizes: vec![chunk_size],
+                log_num_values: if i + 1 == num_chunks { 0 } else { 11 },
+            })
+            .collect::<Vec<_>>();
+        let inner = MiniBlockCompressed {
+            data: vec![raw],
+            chunks,
+            num_values: num_chunks as u64 * 2048,
+        };
+        let err = GeneralMiniBlockCompressor::compress_inner_with_compressor_async(
+            inner,
+            EncodingUtils::flat(32, None),
+            CompressionConfig::new(CompressionScheme::Lz4, None),
+            failing,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("injected compression failure"));
     }
 }

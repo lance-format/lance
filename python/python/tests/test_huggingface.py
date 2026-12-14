@@ -92,3 +92,17 @@ def test_write_hf_dataset_with_indices_mapping(tmp_path: Path):
     ):
         ds = lance.write_dataset(view, tmp_path / f"ds{i}.lance")
         assert ds.to_table()["id"].to_pylist() == list(view["id"])
+
+
+def test_write_hf_dataset_with_explicit_schema(tmp_path: Path):
+    source = datasets.Dataset.from_dict({"id": [0, 1, 2, 3, 4]})
+    selected = source.select([4, 1, 4, 0])
+    schema = pa.schema([("id", pa.int32())])
+    expected = pa.table({"id": [4, 1, 4, 0]}, schema=schema)
+
+    ds = lance.write_dataset(selected, tmp_path, schema=schema, max_rows_per_file=2)
+    assert ds.to_table().equals(expected, check_metadata=True)
+
+    ds = lance.write_dataset(selected, tmp_path, schema=schema, mode="append")
+    expected_append = pa.concat_tables([expected, expected])
+    assert ds.to_table().equals(expected_append, check_metadata=True)

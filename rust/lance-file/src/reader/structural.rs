@@ -4,7 +4,6 @@
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use arrow_schema::DataType;
-use async_trait::async_trait;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
@@ -12,6 +11,7 @@ use lance_core::{
         BLOB_DESC_TYPE, BlobV2Layout, Field, NullabilityComparison, Schema, SchemaCompareOptions,
     },
 };
+use lance_derive::async_trait;
 use lance_encoding::{
     EncodingsIo,
     decoder::{ColumnInfo, PageEncoding, PageInfo},

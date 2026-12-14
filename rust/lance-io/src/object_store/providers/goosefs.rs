@@ -412,7 +412,7 @@ impl GooseFsStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for GooseFsStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
@@ -480,17 +480,24 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
         let operator = Operator::from_iter::<GooseFs>(config_map).map_err(|e| {
             Error::invalid_input(format!("Failed to create GooseFS operator: {:?}", e))
         })?;
-        let opendal_store = finish_opendal_store(operator, storage_options.client_max_retries());
+        let store = finish_opendal_store(operator, storage_options.client_max_retries());
+        let directory_store = Arc::new(store.directory_view());
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(store);
 
         Ok(ObjectStore {
             scheme: "goosefs".to_string(),
-            inner: Arc::new(opendal_store),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
+            directory_store: Some((directory_store, Arc::downgrade(&inner))),
+            inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(false),
@@ -502,6 +509,7 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }

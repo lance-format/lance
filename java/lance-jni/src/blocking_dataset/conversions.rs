@@ -2,17 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET};
-use crate::error::{Error, Result};
+use crate::error::{Error, JavaExceptionClass, Result};
 use crate::ffi::JNIEnvExt;
-use crate::namespace::{
-    BlockingDirectoryNamespace, BlockingRestNamespace, create_java_lance_namespace,
-};
+use crate::namespace::{BlockingDirectoryNamespace, create_java_lance_namespace};
 use crate::traits::{FromJObjectWithEnv, IntoJava};
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JValue};
 use jni::sys::jlong;
 use lance::dataset::Version;
 use lance::table::format::BasePath;
+use lance::table::format::ClusteringDefinition;
 use lance::table::format::WriterVersion;
 use lance_namespace::LanceNamespace;
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
@@ -62,6 +61,47 @@ impl IntoJava for &BasePath {
                 JValue::Object(&name),
                 JValue::Object(&path),
                 JValue::Bool(self.is_dataset_root.into()),
+            ],
+        )?)
+    }
+}
+
+impl FromJObjectWithEnv<ClusteringDefinition> for JObject<'_> {
+    fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<ClusteringDefinition> {
+        let java_id = env.call_method(self, "getId", "()J", &[])?.j()?;
+        let id = u32::try_from(java_id).map_err(|_| {
+            Error::input_error(format!(
+                "ClusteringDefinition.id must be within the unsigned 32-bit range, got {java_id}"
+            ))
+        })?;
+        let columns_obj = env
+            .call_method(self, "getColumns", "()Ljava/util/List;", &[])?
+            .l()?;
+        let columns = env.get_integers(&columns_obj)?;
+        let provider = env.get_string_from_method(self, "getProvider")?;
+        let version = env.get_u64_bits_from_method(self, "getVersion")?;
+        Ok(ClusteringDefinition {
+            id,
+            columns,
+            provider,
+            version,
+        })
+    }
+}
+
+impl IntoJava for &ClusteringDefinition {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let columns = crate::index::int_list(env, self.columns.iter().copied())?;
+        let provider = env.new_string(&self.provider)?;
+        Ok(env.new_object(
+            "org/lance/ClusteringDefinition",
+            "(JLjava/util/List;Ljava/lang/String;J)V",
+            &[
+                JValue::Long(i64::from(self.id)),
+                JValue::Object(&columns),
+                JValue::Object(&provider),
+                // Unsigned on the Java side: the bits round-trip unchanged.
+                JValue::Long(self.version as i64),
             ],
         )?)
     }
@@ -233,9 +273,22 @@ pub(crate) fn extract_namespace_info(
             unsafe { &*(native_handle as *const BlockingDirectoryNamespace) };
         dir_namespace_client.inner.clone()
     } else if is_rest_namespace(env, namespace_obj)? {
-        let native_handle = get_native_namespace_handle(env, namespace_obj)?;
-        let rest_namespace_client = unsafe { &*(native_handle as *const BlockingRestNamespace) };
-        rest_namespace_client.inner.clone()
+        // RestNamespace hands over an owned reference taken under its read lock, so a concurrent
+        // close() cannot free the handle before we own the client. A closed namespace returns 0
+        // instead of throwing: a pending Java exception would be cleared when the caller's Arrow
+        // FFI inputs are released on the error path.
+        let client = env
+            .call_method(namespace_obj, "cloneNativeClient", "()J", &[])?
+            .j()?;
+        if client == 0 {
+            return Err(Error::new(
+                "RestNamespace not initialized or already closed".to_string(),
+                JavaExceptionClass::IllegalStateException,
+            ));
+        }
+        // Safety: cloneClientNative returns a pointer from Box::into_raw of this exact type, and
+        // ownership is transferred to us.
+        *unsafe { Box::from_raw(client as *mut Arc<dyn LanceNamespace>) }
     } else {
         create_java_lance_namespace(env, namespace_obj)?
     };

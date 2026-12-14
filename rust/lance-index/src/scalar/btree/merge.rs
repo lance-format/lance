@@ -20,13 +20,14 @@ use lance_datafusion_exec::{
     chunker::chunk_concat_stream,
     exec::{LanceExecutionOptions, OneShotExec, execute_plan},
 };
+use lance_index_utils::filter_keeps_nothing;
 use lance_io::scheduler::SchedulerConfig;
 use tokio::sync::Semaphore;
 
 use super::{
     BTREE_PAGES_NAME, BTREE_ROW_ADDR_DOMAIN_VERSION, BTREE_ROW_ID_DOMAIN_VERSION, BTreeIndex,
-    LazyIndexReader, filter_keeps_nothing, filter_row_ids, merge_io_buffer_size, remap_row_ids,
-    remap_row_ids_batch, train_btree_index,
+    LazyIndexReader, filter_row_ids, merge_io_buffer_size, remap_row_ids, remap_row_ids_batch,
+    train_btree_index,
 };
 use crate::{
     pbold,

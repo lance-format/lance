@@ -670,10 +670,12 @@ mod tests {
             priority: 0,
             bits_per_offset: 32,
             cached_state: None,
-            enable_cache: false,
+            cache_policy: ZippedCachePolicy::None,
             allow_simple_sharding: false,
             structural_projection: Some(projection.clone()),
             structural_cache: Some(WeakLanceCache::from(&structural_cache)),
+            value_tile_cache: None,
+            in_flight_tiles: Default::default(),
         };
         let expected = selected.clone().map(|row| row % 3 != 1).collect::<Vec<_>>();
         for is_cached in [false, true] {

@@ -16,13 +16,16 @@ use std::{collections::HashMap, sync::Arc};
 
 use super::{DirectoryNamespace, manifest};
 
-enum SnapshotCache<'a> {
-    Default,
-    Isolated,
-    Branch(&'a BranchIdentifier),
+enum SnapshotSelection<'a> {
+    Version,
+    TaggedVersion,
+    Branch {
+        name: &'a str,
+        identifier: &'a BranchIdentifier,
+    },
 }
 
-/// Opens a snapshot at the physical location established by the namespace.
+/// Opens snapshots within the table location resolved by the namespace.
 pub(super) struct SnapshotReader<'a> {
     pub(super) table_path: &'a Path,
     pub(super) storage_options: Option<&'a HashMap<String, String>>,
@@ -88,28 +91,24 @@ impl SnapshotReader<'_> {
         let dataset = match (request.tag.as_deref(), branch) {
             // Keep named-reference resolution out of shallow and ordinary version lookups.
             (Some(tag), _) => Box::pin(self.open_tag(table_uri, tag)).await?,
-            (None, Some(name)) => Box::pin(self.open_branch(table_uri, name, version)).await?,
+            (None, Some(name)) => {
+                Box::pin(async {
+                    let refs = self.table_refs(table_uri).await?;
+                    self.open_branch(table_uri, &refs, name, version).await
+                })
+                .await?
+            }
             (None, None) => {
                 let dataset = self
-                    .open_version(table_uri, version, SnapshotCache::Default)
+                    .open_version(table_uri, version, SnapshotSelection::Version)
                     .await?;
-                match dataset.manifest().branch.as_deref() {
-                    Some(_) if request.branch.is_some() => {
-                        return Err(NamespaceError::Unsupported {
-                            message: format!("The main branch is outside the table '{table_uri}'"),
-                        }
-                        .into());
+                if request.branch.is_some() && dataset.manifest().branch.is_some() {
+                    return Err(NamespaceError::Unsupported {
+                        message: format!("The main branch is outside the table '{table_uri}'"),
                     }
-                    Some(name) => {
-                        let expected = dataset
-                            .branch_identifier()
-                            .await
-                            .map_err(|err| Self::describe_branch_error(err, name, table_uri))?;
-                        self.open_verified_branch(table_uri, name, version, &expected)
-                            .await?
-                    }
-                    None => dataset,
+                    .into());
                 }
+                dataset
             }
         };
         let version_info = dataset.version();
@@ -133,13 +132,13 @@ impl SnapshotReader<'_> {
 
     async fn open_version(
         &self,
-        uri: &str,
+        table_uri: &str,
         version: Option<u64>,
-        cache: SnapshotCache<'_>,
+        selection: SnapshotSelection<'_>,
     ) -> Result<Dataset> {
-        let mut builder = self.configured_builder(uri);
+        let mut builder = self.configured_builder(table_uri);
         if let Some(session) = self.session
-            && (!matches!(cache, SnapshotCache::Default)
+            && (!matches!(selection, SnapshotSelection::Version)
                 || self
                     .table_path
                     .parts()
@@ -148,27 +147,31 @@ impl SnapshotReader<'_> {
             // An ordinary table and a branch can successively occupy the same
             // path below a tree directory. Main tags and legacy branch refs
             // also have no generation UUID to distinguish earlier occupants.
-            let generation = match cache {
-                SnapshotCache::Branch(id) => id
+            let generation = match selection {
+                SnapshotSelection::Branch { identifier, .. } => identifier
                     .version_mapping
                     .last()
                     .filter(|(version, _)| *version > 0)
                     .map(|(_, uuid)| uuid.as_str()),
-                SnapshotCache::Default | SnapshotCache::Isolated => None,
+                SnapshotSelection::Version | SnapshotSelection::TaggedVersion => None,
             };
             builder = builder.with_session(session.with_cache_identity(generation).into());
         }
-        let builder = match version {
-            Some(version) => builder.with_version(version),
-            None => builder,
+        let builder = match (selection, version) {
+            // The namespace selected the table root. Keep that binding while
+            // resolving the branch, including when main's latest version is unreadable.
+            (SnapshotSelection::Branch { name, .. }, version) => builder.with_branch(name, version),
+            (_, Some(version)) => builder.with_version(version),
+            (_, None) => builder,
         };
         builder.load().await.map_err(|err| {
-            let message = format!("Failed to open table '{uri}' with version {version:?}: {err}");
+            let message =
+                format!("Failed to open table '{table_uri}' with version {version:?}: {err}");
             Self::describe_version_error(err, message)
         })
     }
 
-    async fn table_refs(&self, table_uri: &str) -> Result<(BranchLocation, Refs)> {
+    async fn table_refs(&self, table_uri: &str) -> Result<Refs> {
         let (store, path, handler) = self
             .configured_builder(table_uri)
             .build_object_store()
@@ -178,12 +181,11 @@ impl SnapshotReader<'_> {
             path,
             branch: None,
         };
-        let refs = Refs::new(store, handler, root.clone());
-        Ok((root, refs))
+        Ok(Refs::new(store, handler, root))
     }
 
     async fn open_tag(&self, table_uri: &str, tag: &str) -> Result<Dataset> {
-        let (root, refs) = self.table_refs(table_uri).await?;
+        let refs = self.table_refs(table_uri).await?;
         let tag_error = |err| match err {
             Error::IO { .. } => DirectoryNamespace::classify_storage_error(err),
             _ => DirectoryNamespace::map_tag_error(err, tag, table_uri),
@@ -203,56 +205,22 @@ impl SnapshotReader<'_> {
             }
             Ok(())
         };
-        let target = match refs.tags().get(tag).await {
-            Ok(target) => target,
-            Err(missing @ Error::RefNotFound { .. })
-                if self
-                    .table_path
-                    .parts()
-                    .any(|part| part.as_ref() == BRANCH_DIR) =>
-            {
-                // A directly listed branch stores its tags at the owning table's root.
-                // Establish ownership from its manifest before looking outside the listing.
-                let listed = self
-                    .open_version(table_uri, None, SnapshotCache::Isolated)
-                    .await?;
-                let Some(owner) = listed.manifest().branch.as_deref() else {
-                    return Err(tag_error(missing));
-                };
-                let expected = listed
-                    .branch_identifier()
-                    .await
-                    .map_err(|err| Self::describe_branch_error(err, owner, table_uri))?;
-                let target = listed.tags().get(tag).await.map_err(tag_error)?;
-                if target.branch.as_deref() != Some(owner) {
-                    return Err(NamespaceError::Unsupported {
-                        message: format!("Tag '{tag}' points outside the branch '{owner}'"),
-                    }
-                    .into());
-                }
-                let snapshot = self
-                    .open_verified_branch(table_uri, owner, Some(target.version), &expected)
-                    .await?;
-                confirm_target(&snapshot, &target).await?;
-                return Ok(snapshot);
-            }
-            Err(err) => return Err(tag_error(err)),
-        };
+        // A catalog entry may name a physical branch prefix. The resolved
+        // location bounds ref lookup even when the branch has an owning table.
+        let target = refs.tags().get(tag).await.map_err(tag_error)?;
         if let Some(branch) = DirectoryNamespace::normalized_branch(target.branch.as_deref())? {
-            let expected = refs
-                .branches()
-                .get_identifier(Some(branch))
-                .await
-                .map_err(|err| Self::describe_branch_error(err, branch, table_uri))?;
-            let location = root.find_branch(Some(branch))?;
             let snapshot = self
-                .open_verified_branch(&location.uri, branch, Some(target.version), &expected)
+                .open_branch(table_uri, &refs, branch, Some(target.version))
                 .await?;
             confirm_target(&snapshot, &target).await?;
             return Ok(snapshot);
         }
         let snapshot = self
-            .open_version(table_uri, Some(target.version), SnapshotCache::Isolated)
+            .open_version(
+                table_uri,
+                Some(target.version),
+                SnapshotSelection::TaggedVersion,
+            )
             .await?;
         if snapshot.manifest().branch.is_some() {
             return Err(NamespaceError::Unsupported {
@@ -264,7 +232,11 @@ impl SnapshotReader<'_> {
         // Compare the manifests on both sides of the confirming tag read.
         confirm_target(&snapshot, &target).await?;
         let current = self
-            .open_version(table_uri, Some(target.version), SnapshotCache::Isolated)
+            .open_version(
+                table_uri,
+                Some(target.version),
+                SnapshotSelection::TaggedVersion,
+            )
             .await?;
         if current.manifest() != snapshot.manifest() {
             return Err(NamespaceError::ConcurrentModification {
@@ -277,61 +249,34 @@ impl SnapshotReader<'_> {
         Ok(snapshot)
     }
 
-    /// Resolve the branch ref before opening its snapshot. The default branch's
-    /// latest manifest may require reader features that the selected branch does not.
+    /// Bind the cache to the branch generation before loading the snapshot.
     async fn open_branch(
         &self,
         table_uri: &str,
+        refs: &Refs,
         branch: &str,
         version: Option<u64>,
     ) -> Result<Dataset> {
-        let (root, refs) = self.table_refs(table_uri).await?;
         let map_error = |err| Self::describe_branch_error(err, branch, table_uri);
-        let (location, expected) = match refs.branches().get_identifier(Some(branch)).await {
-            Ok(identifier) => (root.find_branch(Some(branch))?, identifier),
-            Err(err @ Error::RefNotFound { .. }) => {
-                // A table listed directly beneath a tree directory may itself
-                // be a branch. Establish its owner from the selected snapshot
-                // before using that owner's identifier to validate the read.
-                let listed = BranchLocation {
-                    branch: Some(branch.to_owned()),
-                    ..root
-                };
-                if listed.find_main().is_err() {
-                    return Err(map_error(err));
-                }
-                let selected = self
-                    .open_version(table_uri, version, SnapshotCache::Isolated)
-                    .await?;
-                if selected.manifest().branch.as_deref() != Some(branch) {
-                    return Err(map_error(err));
-                }
-                let identifier = selected.branch_identifier().await.map_err(map_error)?;
-                (listed, identifier)
-            }
-            Err(err) => return Err(map_error(err)),
-        };
-        self.open_verified_branch(&location.uri, branch, version, &expected)
+        let expected = refs
+            .branches()
+            .get_identifier(Some(branch))
             .await
-    }
-
-    async fn open_verified_branch(
-        &self,
-        uri: &str,
-        branch: &str,
-        version: Option<u64>,
-        expected: &BranchIdentifier,
-    ) -> Result<Dataset> {
+            .map_err(map_error)?;
         let dataset = self
-            .open_version(uri, version, SnapshotCache::Branch(expected))
+            .open_version(
+                table_uri,
+                version,
+                SnapshotSelection::Branch {
+                    name: branch,
+                    identifier: &expected,
+                },
+            )
             .await?;
-        let actual = dataset
-            .branch_identifier()
-            .await
-            .map_err(|err| Self::describe_branch_error(err, branch, uri))?;
-        if dataset.manifest().branch.as_deref() != Some(branch) || &actual != expected {
+        let actual = dataset.branch_identifier().await.map_err(map_error)?;
+        if actual != expected {
             return Err(NamespaceError::ConcurrentModification {
-                message: format!("Branch '{branch}' changed while describing '{uri}'"),
+                message: format!("Branch '{branch}' changed while describing '{table_uri}'"),
             }
             .into());
         }
@@ -352,6 +297,7 @@ impl SnapshotReader<'_> {
                 NamespaceError::TableVersionNotFound { message }.into()
             }
             Error::NotSupported { .. } => NamespaceError::Unsupported { message }.into(),
+            Error::InvalidInput { .. } => NamespaceError::InvalidInput { message }.into(),
             _ if manifest::ManifestNamespace::is_not_found_load_error(&err) => {
                 NamespaceError::TableVersionNotFound { message }.into()
             }

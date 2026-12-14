@@ -417,17 +417,23 @@ pub(super) fn search_page_like_prefix(
     null_prefix: usize,
     prefix: &ScalarValue,
 ) -> Option<(usize, usize)> {
-    let (start, end) = match prefix {
-        ScalarValue::Utf8(Some(s)) if values.data_type() == &DataType::Utf8 => (
-            prefix.clone(),
+    let s = match prefix {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => s.as_str(),
+        _ => return None,
+    };
+    let (start, end) = match values.data_type() {
+        DataType::Utf8 => (
+            ScalarValue::Utf8(Some(s.to_owned())),
             compute_next_prefix(s).map(|n| ScalarValue::Utf8(Some(n))),
         ),
-        ScalarValue::LargeUtf8(Some(s)) if values.data_type() == &DataType::LargeUtf8 => (
-            prefix.clone(),
+        DataType::LargeUtf8 => (
+            ScalarValue::LargeUtf8(Some(s.to_owned())),
             compute_next_prefix(s).map(|n| ScalarValue::LargeUtf8(Some(n))),
         ),
-        ScalarValue::Utf8View(Some(s)) if values.data_type() == &DataType::Utf8View => (
-            prefix.clone(),
+        DataType::Utf8View => (
+            ScalarValue::Utf8View(Some(s.to_owned())),
             compute_next_prefix(s).map(|n| ScalarValue::Utf8View(Some(n))),
         ),
         _ => return None,

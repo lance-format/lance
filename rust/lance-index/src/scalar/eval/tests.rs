@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow_array::Float64Array;
-use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use futures::future::BoxFuture;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_derive::async_trait;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use roaring::RoaringBitmap;
 use tokio::sync::{Barrier, Notify};

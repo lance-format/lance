@@ -23,6 +23,8 @@ fn test_mem_wal_install_conflicts_with_merge() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let column_index = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
@@ -120,6 +122,8 @@ fn test_create_index_conflicts_only_on_same_name() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let index1 = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
@@ -199,6 +203,8 @@ fn test_create_index_conflicts_only_on_same_name() {
                     files: None,
                     clustering_id: None,
                     metadata: Default::default(),
+                    local_fragment_aliases: Default::default(),
+                    minor_version: 0,
                 }],
                 removed_indices: vec![],
             },
@@ -249,6 +255,8 @@ fn test_create_index_conflicts_with_concurrent_drop(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let drop_operation = Operation::CreateIndex {
         new_indices: vec![],
@@ -316,6 +324,8 @@ fn test_concurrent_index_drops_are_compatible() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let drop_operation = Operation::CreateIndex {
         new_indices: vec![],
@@ -363,6 +373,8 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let replaced = index(Uuid::new_v4());
     let concurrently_removed = index(Uuid::new_v4());
@@ -419,6 +431,8 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let frag_reuse_index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -434,6 +448,8 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let rewrite = Transaction::new(
         1,
@@ -508,7 +524,9 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         base_id: None,
         files: None,
         clustering_id: None,
+        local_fragment_aliases: Default::default(),
         metadata: Default::default(),
+        minor_version: 0,
     };
     let json_segment = |fragment, target_url: &str| {
         let target_details = prost_types::Any {
@@ -603,6 +621,8 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let frag_reuse_index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -618,6 +638,8 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
 
     // The rewrite's own `old_fragments` are what the SRID inference reads:
@@ -739,29 +761,6 @@ fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
     )])
 }
 
-/// Assert the verdict holds whichever transaction is the one rebasing.
-async fn assert_conflict(dataset: &Table, a: Transaction, b: Transaction, expected: bool) {
-    for (ours, theirs) in [(a.clone(), b.clone()), (b, a)] {
-        let mut rebase = TransactionRebase::try_new(dataset, ours, None)
-            .await
-            .unwrap();
-        assert_eq!(rebase.check_txn(&theirs, 2).is_err(), expected);
-    }
-}
-
-#[tokio::test]
-async fn test_action_txns_on_disjoint_coordinates_do_not_conflict() {
-    let dataset = test_dataset(10, 2).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(1, 0), false).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(0, 1), false).await;
-}
-
-#[tokio::test]
-async fn test_action_txns_writing_the_same_field_data_conflict() {
-    let dataset = test_dataset(10, 2).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(0, 0), true).await;
-}
-
 /// A named operation on the other side conflicts whatever it names, even
 /// when it plainly touches nothing the action set does. Footprints are only
 /// defined over actions, so there is nothing to compare a post-image
@@ -866,6 +865,130 @@ async fn test_a_legacy_operation_conflicts_with_an_action_txn(#[case] legacy: Op
             "{ours_name} against {}: expected a retryable conflict, got {result:?}",
             theirs.operation
         );
+    }
+}
+
+/// Commit each transaction in turn on top of `dataset`, each read at the
+/// version before it. Returns the latest dataset.
+async fn commit_each(dataset: &Table, transactions: Vec<fn(u64) -> Transaction>) -> Table {
+    let mut current = dataset.clone();
+    for transaction in transactions {
+        current = CommitBuilder::new(Arc::new(current.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(transaction(current.manifest.version))
+            .await
+            .unwrap();
+    }
+    current
+}
+
+fn table_metadata_update(key: &str) -> UpdateMap {
+    UpdateMap {
+        update_entries: vec![(key, Some("v")).into()],
+        replace: false,
+    }
+}
+
+fn action_table_metadata_txn(read_version: u64, key: &str) -> Transaction {
+    Transaction::new_from_version(
+        read_version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "step",
+            vec![TxnAction::ConfigUpdate(
+                lance_table::transaction::action::ConfigUpdate::default()
+                    .with_table_metadata(table_metadata_update(key)),
+            )],
+        )])),
+    )
+}
+
+/// An action set catching up is checked once against every commit since it
+/// read, conflicting only if one touched its key.
+#[rstest::rstest]
+#[case::one_touches_its_key(|version| action_table_metadata_txn(version, "a"), true)]
+#[case::all_touch_other_keys(|version| action_table_metadata_txn(version, "d"), false)]
+#[tokio::test]
+async fn test_an_action_catch_up_is_checked_against_every_commit(
+    #[case] third: fn(u64) -> Transaction,
+    #[case] conflicts: bool,
+) {
+    let read = test_dataset(10, 2).await;
+    commit_each(
+        &read,
+        vec![
+            |version| action_table_metadata_txn(version, "b"),
+            |version| action_table_metadata_txn(version, "c"),
+            third,
+        ],
+    )
+    .await;
+    let (latest, transactions) = crate::commit::transactions::load_and_sort_new_transactions(
+        &read,
+        crate::commit::TransactionReadSource::SessionCache,
+    )
+    .await
+    .unwrap();
+    let mut rebase = TransactionRebase::try_new(
+        &read,
+        action_table_metadata_txn(read.manifest.version, "a"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let committed: Vec<(u64, &Transaction)> = transactions
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
+    let result = rebase.check_txns(&read.manifest, &latest.manifest, &committed);
+    if conflicts {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "expected a retryable conflict on the shared key, got {result:?}",
+        );
+    } else {
+        result.unwrap();
+    }
+}
+
+/// A named operation in the window has no footprint, so an action set
+/// catching up across it retries; the error names that operation, not the
+/// last commit.
+#[tokio::test]
+async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
+    let read = test_dataset(10, 2).await;
+    let named = Transaction::new_from_version(
+        read.manifest.version,
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        },
+    );
+    let actions = action_table_metadata_txn(read.manifest.version + 1, "b");
+    let mut rebase = TransactionRebase::try_new(
+        &read,
+        action_table_metadata_txn(read.manifest.version, "a"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let named_version = read.manifest.version + 1;
+    let result = rebase.check_txns(
+        &read.manifest,
+        &read.manifest,
+        &[(named_version, &named), (named_version + 1, &actions)],
+    );
+    match result {
+        Err(Error::RetryableCommitConflict {
+            version, source, ..
+        }) => {
+            assert_eq!(version, named_version);
+            assert!(source.to_string().contains("UpdateConfig"), "{source}");
+        }
+        other => panic!("expected a retryable conflict, got {other:?}"),
     }
 }
 

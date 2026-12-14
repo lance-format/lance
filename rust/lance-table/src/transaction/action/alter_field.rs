@@ -3,9 +3,9 @@
 
 //! Alter facets of an existing field in place.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
-use super::{Coordinate, FieldRef, Footprint};
+use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -62,7 +62,7 @@ impl AlterField {
         self.nullable
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let field_id = state.resolve_schema_field(self.field, "AlterField")?;
         let missing = || {
             ApplyError::rejected(format!(
@@ -94,25 +94,20 @@ impl AlterField {
         false
     }
 
-    /// The field's definition, and the name a rename takes -- a name is a
-    /// coordinate whether a field is added under it or moved to it.
+    /// The field's definition, which no concurrent writer may change; a name
+    /// taken since fails the apply, which is a retryable conflict.
     ///
     /// Tightening to non-nullable is only valid against the values it read,
-    /// and applying it does not look at any. Values written since, or rows
-    /// added that leave the field unset, may hold nulls -- in this field or,
-    /// through a struct, in an ancestor or descendant, which the footprint
-    /// cannot tell apart from any other field. Landing first, it
-    /// makes the field required like a non-nullable add does, which fences a
-    /// stale append whether or not that append names the field -- including a
-    /// field minted in this set, which no other writer can name.
+    /// and applying it does not look at any, so rows inserted since conflict,
+    /// as do values written for the field or a struct relative. Landing first,
+    /// it changes
+    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), which
+    /// fences a stale writer of values whether or not it names the field.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.write_field_definition(self.field);
         if self.nullable == Some(false) {
             footprint.require_no_values_written(self.field);
             footprint.add_required_column();
-        }
-        if let Some(name) = &self.name {
-            footprint.write(Coordinate::FieldName(name.clone()));
         }
     }
 }

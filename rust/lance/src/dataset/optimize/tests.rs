@@ -50,7 +50,6 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Field as ArrowField, Schema, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::{BLOB_META_KEY, FixedSizeListArrayExt};
 use lance_core::Error;
@@ -60,6 +59,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGeneratorExt, BatchCount, Dimension, RowCount};
+use lance_derive::async_trait;
 use lance_file::reader::FileReader as LFReader;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::version::LanceFileVersion;

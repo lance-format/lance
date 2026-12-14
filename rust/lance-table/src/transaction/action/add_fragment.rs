@@ -3,9 +3,9 @@
 
 //! Add a new, empty fragment.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
-use super::{Coordinate, Footprint, Ref};
+use super::{Footprint, Ref};
 use crate::format::{Fragment, RowIdMeta, pb, pb_actions};
 use crate::rowids::read_row_ids;
 use crate::rowids::version::RowDatasetVersionMeta;
@@ -51,7 +51,14 @@ pub struct AddFragmentParts {
     /// off the fragments it merged, since moving a row does not update it.
     pub last_updated_at_version_meta: Option<RowDatasetVersionMeta>,
     pub created_at_version_meta: Option<RowDatasetVersionMeta>,
-    /// `false` marks a pure rearrangement, e.g. a compaction rewrite. On a
+    /// `false` marks a pure rearrangement, e.g. a compaction rewrite: no
+    /// logical row changes, so a change-data-capture reader may skip the
+    /// fragment. Its rows may only be ones moved out of fragments the same
+    /// operation removes with `data_change = false`
+    /// ([`RemoveFragment::new_unchecked`](super::RemoveFragment::new_unchecked)).
+    /// Rows that survive a data-change removal are new to such a reader, so
+    /// they must arrive in a fragment added with `true`. Conflict resolution
+    /// counts a `false` fragment as no new rows. On a
     /// dataset with stable row ids such a fragment must carry all three
     /// lineage sequences, since its rows keep their identity. No action in the
     /// same operation may change such a fragment's values.
@@ -84,8 +91,9 @@ impl AddFragment {
     /// * A lineage sequence given as [`Column`](RowIdMeta::Column) is held by
     ///   the file the operation binds that column to, one entry per row.
     /// * If `data_change` is `false`, every row is one already in the dataset,
-    ///   moved here unchanged, and any lineage sequence given is the one the
-    ///   row already had.
+    ///   moved here unchanged out of a fragment the operation removes with
+    ///   `data_change = false`, and any lineage sequence given is the one the
+    ///   row already had. See [`AddFragmentParts::data_change`].
     ///
     /// Breaking the contract is not undefined behavior, but it commits a table
     /// whose reads fail or return the wrong rows.
@@ -104,13 +112,13 @@ impl AddFragment {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         if !self.parts.data_change && state.uses_stable_row_ids() {
             self.check_carries_lineage()?;
         }
         // Checked here so a later decode failure is always committed state's.
         if let Some(RowIdMeta::Inline(data)) = &self.parts.row_id_meta {
-            read_row_ids(data).map_err(ApplyError::Rejected)?;
+            read_row_ids(data).map_err(ApplyError::rejection)?;
         }
         let id = state.add_fragment_id(self.parts.id)?;
         if !self.parts.data_change {
@@ -167,47 +175,29 @@ impl AddFragment {
         self.parts.data_change
     }
 
-    /// No coordinate for a local token: the fragment does not exist in the read
-    /// version, so no concurrent writer can be naming it.
+    /// The fragment id needs no part: apply rejects a reserved id already in
+    /// use, so the second operation to spend it retries.
     ///
-    /// A committed id does write one. A reservation is meant to be one writer's
-    /// alone, but nothing in the format enforces that, so two operations handed
-    /// the same range would otherwise each add a fragment at the same id and
-    /// the second commit would silently win.
+    /// Row ids it carries are claimed as an exact set, so two operations
+    /// spending one reservation collide. Ids that cannot be read, from a
+    /// sequence that does not decode or is spilled to a file, make the
+    /// footprint opaque, since it must over-report rather than under-report;
+    /// see <https://github.com/lance-format/lance/issues/11276>.
     ///
-    /// Row ids the fragment arrives carrying are claimed as an exact set, so
-    /// two operations spending one reservation collide. A sequence that does
-    /// not decode takes the table exclusively: apply rejects it anyway, and a
-    /// footprint must not under-report. A spilled sequence lives in a file
-    /// this cannot read, so its ids are unknown and it takes the table
-    /// exclusively too: claiming nothing would let two operations that spend
-    /// one reservation both land with the same ids. That over-reports the
-    /// conflict, which a footprint must do rather than under-report; see
-    /// <https://github.com/lance-format/lance/issues/11276>.
-    ///
-    /// Either form records that rows arrive, which is the one thing about an
-    /// added fragment a concurrent
-    /// [`AssertUniqueKeys`](super::AssertUniqueKeys) has to know. A fragment
-    /// that is not a data change holds rows that were already in the dataset --
-    /// a compaction rewrite -- and brings in no new key.
+    /// A data change records that new rows arrive, for a concurrent
+    /// [`AssertUniqueKeys`](super::AssertUniqueKeys) or a column made required.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.add_rows();
-        if let Some(id) = self.parts.id.committed() {
-            footprint.write(Coordinate::FragmentExistence(id));
-        }
+        footprint.add_rows(self.parts.data_change);
         match &self.parts.row_id_meta {
             Some(RowIdMeta::Inline(data)) => match read_row_ids(data) {
                 Ok(sequence) => footprint.supply_row_ids(&sequence.to_treemap()),
-                Err(_) => footprint.take_exclusive(),
+                Err(_) => footprint.mark_opaque(),
             },
             // The ids are a hidden column of a data file, which a footprint
             // cannot read. Their set is unknown, so no exact claim can be
             // made and none must be silently skipped.
-            Some(RowIdMeta::Column) => footprint.take_exclusive(),
+            Some(RowIdMeta::Column) => footprint.mark_opaque(),
             None => {}
-        }
-        if self.parts.data_change {
-            footprint.insert_rows();
         }
     }
 }

@@ -100,6 +100,7 @@ public class Compaction {
           compactionOptions.getMaxDataFilesPerFragment(),
           compactionOptions.getScope(),
           compactionOptions.getDataCacheBytes(),
+          compactionOptions.getIoBufferSize(),
           groups);
     }
   }
@@ -211,5 +212,6 @@ public class Compaction {
       Optional<Long> maxDataFilesPerFragment,
       Optional<String> scope,
       Optional<Long> dataCacheBytes,
+      Optional<Long> ioBufferSize,
       List<CompactionGroup> groups);
 }

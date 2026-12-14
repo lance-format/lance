@@ -253,8 +253,45 @@ impl SparsePositionPlan {
                 && other.contains(start + step * (len - 1))
                 && (len == 1 || step.is_multiple_of(other_step)));
         }
-        Ok(match self {
-            Self::Explicit(values) => values.iter().all(|value| other.contains(*value)),
+        if let (Self::Explicit(left), Self::Explicit(right)) = (self, other) {
+            if left.len() == right.len() {
+                return Ok(left == right);
+            }
+            if left.len().saturating_mul(16) < right.len() {
+                return Ok(left.iter().all(|value| right.binary_search(value).is_ok()));
+            }
+            let mut right_idx = 0;
+            for &value in left {
+                while right_idx < right.len() && right[right_idx] < value {
+                    right_idx += 1;
+                }
+                if right_idx == right.len() || right[right_idx] != value {
+                    return Ok(false);
+                }
+                right_idx += 1;
+            }
+            return Ok(true);
+        }
+        Ok(match (self, other) {
+            (Self::Explicit(values), _) => values.iter().all(|value| other.contains(*value)),
+            (Self::Arithmetic { start, step, len }, Self::Explicit(right)) => {
+                if len.saturating_mul(16) < right.len() as u64 {
+                    (0..*len).all(|i| right.binary_search(&(start + step * i)).is_ok())
+                } else {
+                    let mut right_idx = 0;
+                    for i in 0..*len {
+                        let value = start + step * i;
+                        while right_idx < right.len() && right[right_idx] < value {
+                            right_idx += 1;
+                        }
+                        if right_idx == right.len() || right[right_idx] != value {
+                            return Ok(false);
+                        }
+                        right_idx += 1;
+                    }
+                    true
+                }
+            }
             _ => {
                 let (start, step, len) = self.progression().expect("non-empty metadata positions");
                 (0..len).all(|i| other.contains(start + step * i))
@@ -280,9 +317,20 @@ impl SparsePositionPlan {
             } else {
                 (right, left)
             };
-            return Ok(smaller
-                .iter()
-                .all(|value| larger.binary_search(value).is_err()));
+            if smaller.len().saturating_mul(16) < larger.len() {
+                return Ok(smaller
+                    .iter()
+                    .all(|value| larger.binary_search(value).is_err()));
+            }
+            let (mut i, mut j) = (0, 0);
+            while i < smaller.len() && j < larger.len() {
+                match smaller[i].cmp(&larger[j]) {
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => return Ok(false),
+                }
+            }
+            return Ok(true);
         }
         if let Self::Explicit(values) = self {
             return Ok(values.iter().all(|value| !other.contains(*value)));
@@ -356,6 +404,9 @@ impl SparseValiditySet {
     fn append_to(&self, validity: &mut BooleanBufferBuilder, num_slots: u64) -> Result<()> {
         self.positions.validate_domain(num_slots, "validity")?;
         let num_slots_usize = usize_from_u64(num_slots, "validity slot count")?;
+        validity.len().checked_add(num_slots_usize).ok_or_else(|| {
+            Error::invalid_input_source("Sparse structural validity length overflows usize".into())
+        })?;
         match (self.meaning, &self.positions) {
             (SparseValidityMeaning::NullPositions, SparsePositionPlan::Empty) => {
                 validity.append_n(num_slots_usize, true);
@@ -385,12 +436,24 @@ impl SparseValiditySet {
                     default_valid,
                 );
             }
-            (_, SparsePositionPlan::Explicit(_) | SparsePositionPlan::Arithmetic { .. }) => {
-                let mut cursor = SparseValidityCursor::new(self, num_slots, "validity")?;
-                for slot in 0..num_slots {
-                    validity.append(cursor.is_valid(slot)?);
+            (meaning, SparsePositionPlan::Explicit(positions)) => {
+                let base = validity.len();
+                let default_valid = matches!(meaning, SparseValidityMeaning::NullPositions);
+                let stored_valid = !default_valid;
+                validity.append_n(num_slots_usize, default_valid);
+                for &pos in positions {
+                    validity.set_bit(base + pos as usize, stored_valid);
                 }
-                cursor.finish()?;
+            }
+            (meaning, SparsePositionPlan::Arithmetic { start, step, len }) => {
+                let base = validity.len();
+                let default_valid = matches!(meaning, SparseValidityMeaning::NullPositions);
+                let stored_valid = !default_valid;
+                validity.append_n(num_slots_usize, default_valid);
+                for idx in 0..*len {
+                    let pos = start + step * idx;
+                    validity.set_bit(base + pos as usize, stored_valid);
+                }
             }
         }
         Ok(())
@@ -468,96 +531,6 @@ impl SparsePositionPlan {
     }
 }
 
-struct SparsePositionCursor<'a> {
-    set: &'a SparsePositionPlan,
-    explicit: Option<std::iter::Peekable<std::slice::Iter<'a, u64>>>,
-}
-
-impl<'a> SparsePositionCursor<'a> {
-    fn new(set: &'a SparsePositionPlan, domain_len: u64, label: &str) -> Result<Self> {
-        set.validate_domain(domain_len, label)?;
-        let explicit = match set {
-            SparsePositionPlan::Explicit(positions) => Some(positions.iter().peekable()),
-            _ => None,
-        };
-        Ok(Self { set, explicit })
-    }
-
-    fn contains(&mut self, slot: u64) -> Result<bool> {
-        Ok(match self.set {
-            SparsePositionPlan::Empty => false,
-            SparsePositionPlan::All { .. } => true,
-            SparsePositionPlan::Range { start, len } => {
-                slot >= *start && slot < start.saturating_add(*len)
-            }
-            SparsePositionPlan::Arithmetic { .. } => self.set.contains(slot),
-            SparsePositionPlan::Explicit(_) => {
-                let iter = self.explicit.as_mut().ok_or_else(|| {
-                    Error::internal("Sparse structural explicit cursor is missing".to_string())
-                })?;
-                if let Some(position) = iter.peek()
-                    && **position < slot
-                {
-                    return Err(Error::invalid_input_source(
-                        format!(
-                            "Sparse structural explicit position {} was skipped before slot {}",
-                            **position, slot
-                        )
-                        .into(),
-                    ));
-                }
-                if iter.peek().is_some_and(|position| **position == slot) {
-                    iter.next();
-                    true
-                } else {
-                    false
-                }
-            }
-        })
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        if let Some(iter) = self.explicit.as_mut()
-            && let Some(position) = iter.next()
-        {
-            return Err(Error::invalid_input_source(
-                format!(
-                    "Sparse structural explicit position {} was not consumed",
-                    position
-                )
-                .into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-struct SparseValidityCursor<'a> {
-    meaning: SparseValidityMeaning,
-    positions: SparsePositionCursor<'a>,
-}
-
-impl<'a> SparseValidityCursor<'a> {
-    fn new(validity: &'a SparseValiditySet, domain_len: u64, label: &str) -> Result<Self> {
-        Ok(Self {
-            meaning: validity.meaning,
-            positions: SparsePositionCursor::new(&validity.positions, domain_len, label)?,
-        })
-    }
-
-    fn is_valid(&mut self, slot: u64) -> Result<bool> {
-        let is_stored = self.positions.contains(slot)?;
-        Ok(match self.meaning {
-            SparseValidityMeaning::NullPositions => !is_stored,
-            SparseValidityMeaning::ValidPositions => is_stored,
-        })
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        self.positions.finish()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SparseCountPlan {
     Empty,
@@ -614,21 +587,6 @@ impl SparseCountPlan {
                     + offsets.len() * std::mem::size_of::<u64>()
             }
             Self::Empty | Self::Constant { .. } => 0,
-        }
-    }
-
-    pub(crate) fn materialize(&self) -> Result<Vec<u64>> {
-        match self {
-            Self::Empty => Ok(Vec::new()),
-            Self::Constant { value, len } => {
-                let len = usize::try_from(*len).map_err(|_| {
-                    Error::invalid_input_source(
-                        "Sparse structural count set length exceeds usize::MAX".into(),
-                    )
-                })?;
-                Ok(vec![*value; len])
-            }
-            Self::Explicit { counts, .. } => Ok(counts.to_vec()),
         }
     }
 
@@ -1028,86 +986,166 @@ impl SparseStructuralUnraveler {
             ));
         }
 
-        let mut current_offset = offsets
-            .last()
-            .map(|offset| offset.as_usize() as u64)
-            .unwrap_or(0);
-        if offsets.is_empty() {
-            offsets.push(Self::to_offset(current_offset)?);
-        }
+        let num_slots_usize = usize_from_u64(*num_slots, "list slot count")?;
+        let base_len = if offsets.is_empty() { 1 } else { offsets.len() };
+        let final_len = base_len.checked_add(num_slots_usize).ok_or_else(|| {
+            Error::invalid_input_source(
+                "Sparse structural list offset length overflows usize".into(),
+            )
+        })?;
+        let current_offset = match offsets.last() {
+            Some(offset) => offset.to_usize().ok_or_else(|| {
+                Error::invalid_input_source(
+                    "Sparse structural list prefix offset is negative or exceeds usize::MAX".into(),
+                )
+            })? as u64,
+            None => 0,
+        };
+        let final_offset = current_offset
+            .checked_add(*num_child_slots)
+            .ok_or_else(|| {
+                Error::invalid_input_source("Sparse structural list offsets overflow u64".into())
+            })?;
+        let cur_offset_t = Self::to_offset::<T>(current_offset)?;
+        let _ = Self::to_offset::<T>(final_offset)?;
 
         if non_empty_positions.is_empty() {
+            layer_validity
+                .positions
+                .validate_domain(*num_slots, "list validity")?;
             if let Some(validity) = validity {
                 layer_validity.append_to(validity, *num_slots)?;
             }
-            let offset = Self::to_offset(current_offset)?;
-            let new_len = offsets
-                .len()
-                .checked_add(usize_from_u64(*num_slots, "list slot count")?)
-                .ok_or_else(|| {
-                    Error::invalid_input_source(
-                        "Sparse structural list offset length overflows usize".into(),
-                    )
-                })?;
-            offsets.resize(new_len, offset);
+            if offsets.is_empty() {
+                offsets.push(cur_offset_t);
+            }
+            offsets.resize(final_len, cur_offset_t);
             self.consume_current_layer()?;
             return Ok(());
         }
 
-        let non_empty_positions = non_empty_positions.materialize()?;
-        let counts = counts.materialize()?;
-        let mut non_empty_iter = non_empty_positions
-            .iter()
-            .copied()
-            .zip(counts.iter().copied())
-            .peekable();
-        let mut validity_cursor =
-            SparseValidityCursor::new(layer_validity, *num_slots, "list validity")?;
-        let mut validity = validity;
-        for slot in 0..*num_slots {
-            let is_valid = validity_cursor.is_valid(slot)?;
-            if let Some(validity) = validity.as_mut() {
-                validity.append(is_valid);
-            }
-
-            if non_empty_iter
-                .peek()
-                .is_some_and(|(non_empty_pos, _)| *non_empty_pos == slot)
-            {
-                let (_, count) = non_empty_iter.next().ok_or_else(|| {
-                    Error::invalid_input_source(
-                        "Sparse structural list position is missing its child count".into(),
-                    )
-                })?;
-                if !is_valid {
-                    return Err(Error::invalid_input_source(
-                        format!(
-                            "Sparse structural list slot {} is both invalid and non-empty",
-                            slot
-                        )
-                        .into(),
-                    ));
-                }
-                current_offset = current_offset.checked_add(count).ok_or_else(|| {
-                    Error::invalid_input_source(
-                        "Sparse structural list offsets overflow u64".into(),
-                    )
-                })?;
-            }
-            offsets.push(Self::to_offset(current_offset)?);
-        }
-        validity_cursor.finish()?;
-        if let Some((extra_pos, _)) = non_empty_iter.next() {
+        if !layer_validity.contains_only_valid_positions(non_empty_positions, *num_slots)? {
             return Err(Error::invalid_input_source(
-                format!(
-                    "Sparse structural non-empty position {} is outside layer with {} slots",
-                    extra_pos, num_slots
-                )
-                .into(),
+                "Sparse structural list contains a slot that is both invalid and non-empty".into(),
             ));
         }
 
+        if let Some(validity) = validity {
+            layer_validity.append_to(validity, *num_slots)?;
+        }
+        offsets.reserve(final_len - offsets.len());
+        if offsets.is_empty() {
+            offsets.push(cur_offset_t);
+        }
+
+        Self::fill_offsets_for_plan(
+            offsets,
+            num_slots_usize,
+            current_offset,
+            cur_offset_t,
+            non_empty_positions,
+            counts,
+        )?;
+
         self.consume_current_layer()?;
+        Ok(())
+    }
+
+    fn fill_offsets_for_plan<T: ArrowNativeType>(
+        offsets: &mut Vec<T>,
+        num_slots: usize,
+        current_offset: u64,
+        cur_offset_t: T,
+        non_empty_positions: &SparsePositionPlan,
+        counts: &SparseCountPlan,
+    ) -> Result<()> {
+        match counts {
+            SparseCountPlan::Empty => Ok(()),
+            SparseCountPlan::Constant { value, len } => Self::fill_offsets_for_positions(
+                offsets,
+                num_slots,
+                current_offset,
+                cur_offset_t,
+                non_empty_positions,
+                std::iter::repeat_n(*value, *len as usize),
+            ),
+            SparseCountPlan::Explicit { counts, .. } => Self::fill_offsets_for_positions(
+                offsets,
+                num_slots,
+                current_offset,
+                cur_offset_t,
+                non_empty_positions,
+                counts.iter().copied(),
+            ),
+        }
+    }
+
+    fn fill_offsets_for_positions<T: ArrowNativeType>(
+        offsets: &mut Vec<T>,
+        num_slots: usize,
+        current_offset: u64,
+        cur_offset_t: T,
+        non_empty_positions: &SparsePositionPlan,
+        counts: impl Iterator<Item = u64>,
+    ) -> Result<()> {
+        match non_empty_positions {
+            SparsePositionPlan::Empty => Ok(()),
+            SparsePositionPlan::All { len } => Self::fill_offsets_from_entries(
+                offsets,
+                num_slots,
+                current_offset,
+                cur_offset_t,
+                (0..*len).zip(counts),
+            ),
+            SparsePositionPlan::Range { start, len } => Self::fill_offsets_from_entries(
+                offsets,
+                num_slots,
+                current_offset,
+                cur_offset_t,
+                (*start..*start + *len).zip(counts),
+            ),
+            SparsePositionPlan::Arithmetic { start, step, len } => Self::fill_offsets_from_entries(
+                offsets,
+                num_slots,
+                current_offset,
+                cur_offset_t,
+                (0..*len).map(|idx| start + step * idx).zip(counts),
+            ),
+            SparsePositionPlan::Explicit(positions) => Self::fill_offsets_from_entries(
+                offsets,
+                num_slots,
+                current_offset,
+                cur_offset_t,
+                positions.iter().copied().zip(counts),
+            ),
+        }
+    }
+
+    fn fill_offsets_from_entries<T: ArrowNativeType>(
+        offsets: &mut Vec<T>,
+        num_slots: usize,
+        mut current_offset: u64,
+        mut cur_offset_t: T,
+        entries: impl Iterator<Item = (u64, u64)>,
+    ) -> Result<()> {
+        let mut prev_slot = 0usize;
+        for (pos, count) in entries {
+            let pos_usize = pos as usize;
+            let gap = pos_usize - prev_slot;
+            if gap > 0 {
+                offsets.resize(offsets.len() + gap, cur_offset_t);
+            }
+            current_offset = current_offset.checked_add(count).ok_or_else(|| {
+                Error::invalid_input_source("Sparse structural list offsets overflow u64".into())
+            })?;
+            cur_offset_t = Self::to_offset(current_offset)?;
+            offsets.push(cur_offset_t);
+            prev_slot = pos_usize + 1;
+        }
+        let tail = num_slots - prev_slot;
+        if tail > 0 {
+            offsets.resize(offsets.len() + tail, cur_offset_t);
+        }
         Ok(())
     }
 }
@@ -2660,5 +2698,249 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::explicit_nulls(
+        0,
+        10,
+        null_set(SparsePositionPlan::Explicit(vec![0, 3, 9])),
+        vec![false, true, true, false, true, true, true, true, true, false]
+    )]
+    #[case::explicit_valids_unaligned_base(
+        5,
+        10,
+        valid_set(SparsePositionPlan::Explicit(vec![0, 4, 9])),
+        vec![true, false, false, false, true, false, false, false, false, true]
+    )]
+    #[case::arithmetic_valids_cross_word(
+        65,
+        10,
+        valid_set(SparsePositionPlan::Arithmetic { start: 1, step: 3, len: 3 }),
+        vec![false, true, false, false, true, false, false, true, false, false]
+    )]
+    #[case::arithmetic_nulls_unaligned_base(
+        7,
+        8,
+        null_set(SparsePositionPlan::Arithmetic { start: 0, step: 2, len: 4 }),
+        vec![false, true, false, true, false, true, false, true]
+    )]
+    fn append_to_preserves_prefix_and_sets_expected_bits(
+        #[case] prefix_len: usize,
+        #[case] num_slots: u64,
+        #[case] set: SparseValiditySet,
+        #[case] expected_suffix: Vec<bool>,
+    ) {
+        let mut builder = BooleanBufferBuilder::new(prefix_len + num_slots as usize);
+        let prefix: Vec<bool> = (0..prefix_len).map(|i| i % 3 == 0).collect();
+        for &bit in &prefix {
+            builder.append(bit);
+        }
+        set.append_to(&mut builder, num_slots).unwrap();
+        let actual: Vec<bool> = builder.finish().iter().collect();
+        let mut expected = prefix;
+        expected.extend(expected_suffix);
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::explicit_const_counts(
+        10,
+        SparsePositionPlan::Explicit(vec![0, 4, 5, 9]),
+        SparseCountPlan::constant(3, 4),
+        valid_set(SparsePositionPlan::Explicit(vec![0, 2, 4, 5, 9])),
+        vec![0, 3, 3, 3, 3, 6, 9, 9, 9, 9, 12],
+        vec![true, false, true, false, true, true, false, false, false, true]
+    )]
+    #[case::arithmetic_explicit_counts(
+        8,
+        SparsePositionPlan::Arithmetic { start: 1, step: 2, len: 3 },
+        SparseCountPlan::from_counts(vec![2, 1, 4]).unwrap(),
+        null_set(SparsePositionPlan::Explicit(vec![0, 4])),
+        vec![0, 0, 2, 2, 3, 3, 7, 7, 7],
+        vec![false, true, true, true, false, true, true, true]
+    )]
+    #[case::range_const_counts(
+        6,
+        SparsePositionPlan::range(2, 3),
+        SparseCountPlan::constant(2, 3),
+        valid_set(SparsePositionPlan::range(1, 4)),
+        vec![0, 0, 0, 2, 4, 6, 6],
+        vec![false, true, true, true, true, false]
+    )]
+    #[case::all_explicit_counts(
+        4,
+        SparsePositionPlan::all(4),
+        SparseCountPlan::from_counts(vec![1, 2, 3, 4]).unwrap(),
+        null_set(SparsePositionPlan::Empty),
+        vec![0, 1, 3, 6, 10],
+        vec![true, true, true, true]
+    )]
+    fn unravel_offsets_bulk_matches_expected(
+        #[case] num_slots: u64,
+        #[case] non_empty_positions: SparsePositionPlan,
+        #[case] counts: SparseCountPlan,
+        #[case] validity_set: SparseValiditySet,
+        #[case] expected_offsets: Vec<i32>,
+        #[case] expected_validity: Vec<bool>,
+    ) {
+        let num_child_slots = counts.sum().unwrap();
+        let plan = SparseStructuralPlan {
+            layers: vec![SparseStructuralLayerPlan::List {
+                num_slots,
+                num_child_slots,
+                non_empty_positions,
+                counts,
+                validity: validity_set,
+            }],
+            num_visible_items: num_child_slots,
+        };
+        let mut unraveler = SparseStructuralUnraveler::new(plan);
+        let mut offsets = Vec::<i32>::new();
+        let mut validity = BooleanBufferBuilder::new(num_slots as usize);
+        unraveler
+            .unravel_offsets(&mut offsets, Some(&mut validity))
+            .unwrap();
+        assert_eq!(offsets, expected_offsets);
+        assert_eq!(
+            validity.finish().iter().collect::<Vec<_>>(),
+            expected_validity
+        );
+    }
+
+    #[test]
+    fn unravel_offsets_appends_to_existing_offsets_and_validity() {
+        let plan = SparseStructuralPlan {
+            layers: vec![SparseStructuralLayerPlan::List {
+                num_slots: 5,
+                num_child_slots: 5,
+                non_empty_positions: SparsePositionPlan::Explicit(vec![1, 3]),
+                counts: SparseCountPlan::from_counts(vec![3, 2]).unwrap(),
+                validity: valid_set(SparsePositionPlan::Explicit(vec![1, 3])),
+            }],
+            num_visible_items: 5,
+        };
+        let mut unraveler = SparseStructuralUnraveler::new(plan);
+        let mut offsets = vec![0_i32, 10];
+        let mut validity = BooleanBufferBuilder::new(6);
+        validity.append(true);
+        unraveler
+            .unravel_offsets(&mut offsets, Some(&mut validity))
+            .unwrap();
+        assert_eq!(offsets, vec![0, 10, 10, 13, 13, 15, 15]);
+        assert_eq!(
+            validity.finish().iter().collect::<Vec<_>>(),
+            vec![true, false, true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn unravel_offsets_rejects_invalid_non_empty_and_overflow_without_partial_mutation() {
+        let invalid_plan = SparseStructuralPlan {
+            layers: vec![SparseStructuralLayerPlan::List {
+                num_slots: 5,
+                num_child_slots: 3,
+                non_empty_positions: SparsePositionPlan::Explicit(vec![1, 3]),
+                counts: SparseCountPlan::from_counts(vec![1, 2]).unwrap(),
+                validity: null_set(SparsePositionPlan::Explicit(vec![3])),
+            }],
+            num_visible_items: 3,
+        };
+        let mut unraveler = SparseStructuralUnraveler::new(invalid_plan);
+        let mut offsets = vec![0_i32];
+        let mut validity = BooleanBufferBuilder::new(5);
+        let err = unraveler
+            .unravel_offsets(&mut offsets, Some(&mut validity))
+            .unwrap_err();
+        assert_invalid_input_contains(err, "both invalid and non-empty");
+        assert_eq!(offsets, vec![0]);
+        assert_eq!(validity.len(), 0);
+
+        let overflow_plan = SparseStructuralPlan {
+            layers: vec![SparseStructuralLayerPlan::List {
+                num_slots: 2,
+                num_child_slots: 1,
+                non_empty_positions: SparsePositionPlan::Explicit(vec![1]),
+                counts: SparseCountPlan::constant(1, 1),
+                validity: null_set(SparsePositionPlan::Empty),
+            }],
+            num_visible_items: 1,
+        };
+        let mut unraveler = SparseStructuralUnraveler::new(overflow_plan);
+        let mut offsets = vec![0_i32, i32::MAX];
+        let err = unraveler.unravel_offsets(&mut offsets, None).unwrap_err();
+        assert_invalid_input_contains(err, "does not fit the Arrow offset type");
+        assert_eq!(offsets, vec![0, i32::MAX]);
+    }
+
+    #[test]
+    fn explicit_subset_and_disjoint_cover_equal_small_and_two_pointer_paths() {
+        let large: Vec<u64> = (0..100).map(|i| i * 2).collect();
+        let large_plan = SparsePositionPlan::Explicit(large.clone());
+        let same_plan = SparsePositionPlan::Explicit(large);
+        let small_sub = SparsePositionPlan::Explicit(vec![0, 50, 198]);
+        let small_not_sub = SparsePositionPlan::Explicit(vec![0, 51, 198]);
+        let medium_sub = SparsePositionPlan::Explicit((0..20).map(|i| i * 4).collect());
+        let medium_disjoint = SparsePositionPlan::Explicit((0..20).map(|i| i * 2 + 1).collect());
+        let mut overlap_sorted: Vec<u64> = (0..20).map(|i| i * 2 + 1).chain([10]).collect();
+        overlap_sorted.sort_unstable();
+        let medium_overlap = SparsePositionPlan::Explicit(overlap_sorted);
+
+        assert!(large_plan.is_subset_of(&same_plan, 200).unwrap());
+        assert!(small_sub.is_subset_of(&large_plan, 200).unwrap());
+        assert!(!small_not_sub.is_subset_of(&large_plan, 200).unwrap());
+        assert!(medium_sub.is_subset_of(&large_plan, 200).unwrap());
+        assert!(!medium_disjoint.is_subset_of(&large_plan, 200).unwrap());
+
+        assert!(medium_disjoint.is_disjoint(&large_plan, 200).unwrap());
+        assert!(!medium_overlap.is_disjoint(&large_plan, 200).unwrap());
+        assert!(
+            SparsePositionPlan::Explicit(vec![1, 3])
+                .is_disjoint(&large_plan, 200)
+                .unwrap()
+        );
+        assert!(
+            !SparsePositionPlan::Explicit(vec![1, 4])
+                .is_disjoint(&large_plan, 200)
+                .unwrap()
+        );
+
+        let arith_sub = SparsePositionPlan::Arithmetic {
+            start: 4,
+            step: 8,
+            len: 20,
+        };
+        let arith_small_sub = SparsePositionPlan::Arithmetic {
+            start: 4,
+            step: 16,
+            len: 3,
+        };
+        let arith_not_sub = SparsePositionPlan::Arithmetic {
+            start: 1,
+            step: 8,
+            len: 20,
+        };
+        assert!(arith_sub.is_subset_of(&large_plan, 200).unwrap());
+        assert!(arith_small_sub.is_subset_of(&large_plan, 200).unwrap());
+        assert!(!arith_not_sub.is_subset_of(&large_plan, 200).unwrap());
+    }
+
+    #[test]
+    fn unravel_offsets_rejects_negative_prefix_offset() {
+        let plan = SparseStructuralPlan {
+            layers: vec![SparseStructuralLayerPlan::List {
+                num_slots: 2,
+                num_child_slots: 1,
+                non_empty_positions: SparsePositionPlan::Explicit(vec![1]),
+                counts: SparseCountPlan::constant(1, 1),
+                validity: null_set(SparsePositionPlan::Empty),
+            }],
+            num_visible_items: 1,
+        };
+        let mut unraveler = SparseStructuralUnraveler::new(plan);
+        let mut offsets = vec![-1_i32];
+        let err = unraveler.unravel_offsets(&mut offsets, None).unwrap_err();
+        assert_invalid_input_contains(err, "negative or exceeds usize::MAX");
+        assert_eq!(offsets, vec![-1]);
     }
 }

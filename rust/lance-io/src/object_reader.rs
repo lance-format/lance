@@ -1077,7 +1077,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStore for PartialBodyStore {
         async fn put_opts(
             &self,
@@ -1303,7 +1303,7 @@ mod tests {
 
     // The sink accepts shared chunks without copying their contents. A ranged
     // copy should neither query the destination offset nor close the writer.
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl Writer for tokio::io::Sink {
         async fn tell(&mut self) -> Result<usize> {
             unreachable!("ranged copy queried the destination offset")

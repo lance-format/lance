@@ -42,6 +42,8 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.beans.Introspector;
 import java.nio.file.Path;
@@ -111,6 +113,67 @@ public class TransactionTest {
   }
 
   @Test
+  public void testCreateIndexRoundTripsLocalFragmentAliases(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("create_index_local_fragment_aliases").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+
+      try (Dataset dataset = testDataset.createEmptyDataset()) {
+        assertEquals(1, dataset.version());
+      }
+
+      try (Dataset ignored = testDataset.write(1, 5)) {}
+
+      Index originalIndex;
+      long readVersion;
+      try (Dataset dataset = testDataset.write(2, 5)) {
+        ScalarIndexParams scalarParams = ScalarIndexParams.create("btree", "{\"zone_size\": 2048}");
+        IndexParams indexParams = IndexParams.builder().setScalarIndexParams(scalarParams).build();
+        dataset.createIndex(
+            IndexOptions.builder(Collections.singletonList("id"), IndexType.BTREE, indexParams)
+                .withIndexName("btree_id_index")
+                .build());
+        CreateIndex op = (CreateIndex) dataset.readTransaction().orElseThrow().operation();
+        originalIndex = op.getNewIndices().get(0);
+        readVersion = dataset.version();
+      }
+
+      Map<Long, Long> aliases = Collections.singletonMap(0L, 1L);
+      Index aliasedIndex =
+          Index.builder()
+              .uuid(originalIndex.uuid())
+              .name(originalIndex.name())
+              .fields(originalIndex.fields())
+              .datasetVersion(originalIndex.datasetVersion())
+              .indexVersion(originalIndex.indexVersion())
+              .fragments(Collections.singletonList(1))
+              .localFragmentAliases(aliases)
+              .build();
+
+      try (Dataset dataset = Dataset.open(datasetPath, allocator);
+          Transaction txn =
+              new Transaction.Builder()
+                  .readVersion(readVersion)
+                  .operation(
+                      CreateIndex.builder()
+                          .withNewIndices(Collections.singletonList(aliasedIndex))
+                          .withRemovedIndices(Collections.singletonList(originalIndex))
+                          .build())
+                  .build();
+          Dataset committed = new CommitBuilder(dataset).execute(txn)) {
+        assertEquals(readVersion + 1, committed.version());
+      }
+
+      try (Dataset reopened = Dataset.open(datasetPath, allocator)) {
+        CreateIndex op = (CreateIndex) reopened.readTransaction().orElseThrow().operation();
+        assertEquals(1, op.getNewIndices().size());
+        assertEquals(aliases, op.getNewIndices().get(0).localFragmentAliases());
+      }
+    }
+  }
+
+  @Test
   public void testCommitToUri(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testCommitToUri").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
@@ -138,6 +201,51 @@ public class TransactionTest {
             assertTrue(operation.getInitialBases().isEmpty());
             assertTrue(operation.configUpsertValues().isEmpty());
           }
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testAppendIdempotency(boolean useUri, @TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("append_idempotency").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset = new TestUtils.SimpleTestDataset(allocator, path);
+      try (Dataset base = testDataset.createEmptyDataset();
+          Transaction first =
+              new Transaction.Builder()
+                  .readVersion(base.version())
+                  .operation(
+                      Append.builder().fragments(List.of(testDataset.createNewFragment(2))).build())
+                  .transactionProperties(Map.of("job_id", "a"))
+                  .build();
+          Transaction second =
+              new Transaction.Builder()
+                  .readVersion(base.version())
+                  .operation(
+                      Append.builder().fragments(List.of(testDataset.createNewFragment(3))).build())
+                  .transactionProperties(Map.of("job_id", "b"))
+                  .build()) {
+        CommitBuilder builder =
+            useUri ? new CommitBuilder(path, allocator) : new CommitBuilder(base);
+        builder.appendIdempotencyProperty("missing");
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> builder.execute(first));
+        assertTrue(error.getMessage().contains("missing"));
+
+        builder.appendIdempotencyProperty("job_id");
+        try (Dataset a = builder.execute(first);
+            Dataset b = builder.execute(second)) {
+          assertEquals(2, a.version());
+          assertEquals(3, b.version());
+        }
+        AppendAlreadyCommittedException replay =
+            assertThrows(AppendAlreadyCommittedException.class, () -> builder.execute(first));
+        assertEquals(2, replay.getCommittedVersion());
+        try (Dataset latest = Dataset.open(path, allocator)) {
+          assertEquals(3, latest.version());
+          assertEquals(5, latest.countRows());
         }
       }
     }

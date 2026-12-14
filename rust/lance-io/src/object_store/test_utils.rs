@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 
 use super::StorageOptionsProvider;
 use lance_core::Result;
@@ -37,7 +37,7 @@ pub struct RecordingConnector {
 struct NotFound(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::client::HttpService for NotFound {
     async fn call(
         &self,

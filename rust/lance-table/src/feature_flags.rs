@@ -156,10 +156,10 @@ pub const FLAG_ROW_ADDR_INDICES: u64 = 1 << 18;
 /// (`DeletionFile.inline`) rather than in a file under `_deletions/`. A reader
 /// without this flag would look for a file that does not exist.
 pub const FLAG_INLINE_DELETIONS: u64 = 1 << 19;
-/// Reserved for local fragment aliases (`IndexMetadata.local_fragment_aliases`).
+/// Local fragment aliases (`IndexMetadata.local_fragment_aliases`).
 /// Both reader and writer bits are required while any retained index segment
-/// has aliases. The flag is non-sticky and unsupported until reader and
-/// index maintenance support lands.
+/// has aliases. The flag is non-sticky and currently supported for scalar
+/// indexes that implement batch row-id remapping.
 pub const FLAG_LOCAL_FRAGMENT_ALIASES: u64 = 1 << 20;
 /// Some fragment sets `DeletionFile.path` instead of deriving the path from `fragment_id`.
 /// The reader bit is set while any fragment sets `path`, and the writer bit remains set
@@ -196,8 +196,12 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
+/// The table records `IndexMetadata.minor_version`; set only on request
+/// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
+/// not record minor versions would drop or misstate them.
+pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 25;
+pub const FLAG_UNKNOWN: u64 = 1 << 26;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -232,6 +236,9 @@ const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
 // the previous `FLAG_UNKNOWN` boundary guarantees.
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
+// Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -239,8 +246,10 @@ pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_ZONE_WRITE_SEEDS
     | FLAG_DECIMAL32_AND_DECIMAL64;
 pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
-pub(crate) const STICKY_WRITER_FLAGS: u64 =
-    STICKY_PAIRED_FLAGS | FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS;
+pub(crate) const STICKY_WRITER_FLAGS: u64 = STICKY_PAIRED_FLAGS
+    | FLAG_NON_REUSABLE_FIELD_IDS
+    | FLAG_DELETION_FILE_PATHS
+    | FLAG_INDEX_MINOR_VERSIONS;
 pub(crate) const COVERING_FLAGS: u64 =
     FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
 
@@ -376,6 +385,9 @@ pub(crate) fn validate_written_auto_cleanup_interval(
 
 /// Prefix of the dataset config keys that control zone write seeds.
 pub const ZONE_WRITE_SEEDS_CONFIG_PREFIX: &str = "lance.zone_write_seeds.";
+/// Table config key that opts a table into [`FLAG_INDEX_MINOR_VERSIONS`] when
+/// set to `"true"`. Removing it later does not clear the flag.
+pub const INDEX_MINOR_VERSIONS_KEY: &str = "lance.index.track_minor_versions";
 /// Dataset config key that enables zone map seeds for columns without a
 /// seeded ZoneMap index (`"true"` / `"false"`).
 pub const ZONE_WRITE_SEEDS_ENABLED_KEY: &str = "lance.zone_write_seeds.enabled";
@@ -607,7 +619,9 @@ pub fn apply_feature_flags(
     // metadata, which `build_manifest` derives from the index list.
     let object_metadata = manifest.writer_feature_flags & FLAG_OBJECT_METADATA;
     let deletion_file_paths_writer = manifest.writer_feature_flags & FLAG_DELETION_FILE_PATHS;
+    let index_minor_versions = manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS;
     let sticky_paired_flags = validated_sticky_paired_flags(manifest)?;
+    let local_fragment_aliases = manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES;
     let non_reusable_field_ids = manifest.max_allocated_field_id.is_some();
     if non_reusable_field_ids {
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
@@ -720,7 +734,10 @@ pub fn apply_feature_flags(
 
     manifest.reader_feature_flags |= covering_flags;
     manifest.writer_feature_flags |= covering_flags;
+    manifest.reader_feature_flags |= local_fragment_aliases;
+    manifest.writer_feature_flags |= local_fragment_aliases;
     manifest.writer_feature_flags |= row_addr_indices;
+    manifest.writer_feature_flags |= index_minor_versions;
     manifest.reader_feature_flags |= sticky_paired_flags;
     manifest.writer_feature_flags |= sticky_paired_flags;
 
@@ -743,6 +760,23 @@ pub fn apply_decimal32_and_decimal64_feature_flag(manifest: &mut Manifest) {
     if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
         manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
         manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+    }
+}
+
+/// Set or clear the local-fragment-alias bit from the index list.
+///
+/// Call this after [`apply_feature_flags`]. The reset keeps a bit already
+/// present, so a later write without the index list does not drop it. This
+/// call clears the bit when the last aliased segment is gone.
+pub fn apply_local_fragment_alias_flag(manifest: &mut Manifest, indices: &[IndexMetadata]) {
+    manifest.reader_feature_flags &= !FLAG_LOCAL_FRAGMENT_ALIASES;
+    manifest.writer_feature_flags &= !FLAG_LOCAL_FRAGMENT_ALIASES;
+    if indices
+        .iter()
+        .any(|index| !index.local_fragment_aliases.is_empty())
+    {
+        manifest.reader_feature_flags |= FLAG_LOCAL_FRAGMENT_ALIASES;
+        manifest.writer_feature_flags |= FLAG_LOCAL_FRAGMENT_ALIASES;
     }
 }
 
@@ -778,11 +812,42 @@ pub fn apply_index_object_metadata_flag(
     manifest: &mut Manifest,
     indices: &[crate::format::IndexMetadata],
 ) {
-    if indices
-        .iter()
-        .any(|index| index.clustering_id.is_some() || !index.metadata.is_empty())
-    {
+    if indices.iter().any(|index| {
+        index.clustering_id.is_some()
+            || !index.metadata.is_empty()
+            || index.stores_fts_fragment_membership()
+    }) {
         manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
+    }
+}
+
+/// Whether writers record index minor versions in `manifest`'s table.
+pub fn tracks_index_minor_versions(manifest: &Manifest) -> bool {
+    manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS != 0
+}
+
+/// Set [`FLAG_INDEX_MINOR_VERSIONS`] when the operation itself (`written`) sets
+/// [`INDEX_MINOR_VERSIONS_KEY`]; an inherited key is not an opt-in. Drops every
+/// minor version from a table that has not opted in. Runs beside
+/// [`apply_index_object_metadata_flag`] on every path that publishes an index section.
+pub fn apply_index_minor_versions(
+    manifest: &mut Manifest,
+    indices: &mut [crate::format::IndexMetadata],
+    written: bool,
+) {
+    if written
+        && manifest
+            .config
+            .get(INDEX_MINOR_VERSIONS_KEY)
+            .map(String::as_str)
+            == Some("true")
+    {
+        manifest.writer_feature_flags |= FLAG_INDEX_MINOR_VERSIONS;
+    }
+    if !tracks_index_minor_versions(manifest) {
+        for index in indices {
+            index.minor_version = 0;
+        }
     }
 }
 
@@ -799,7 +864,8 @@ pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifes
     validate_non_reusable_field_id_flags(source)?;
     destination.reader_feature_flags |= sticky_flags;
     destination.writer_feature_flags |= sticky_flags
-        | (source.writer_feature_flags & (FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS));
+        | (source.writer_feature_flags
+            & (FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS | FLAG_INDEX_MINOR_VERSIONS));
     Ok(())
 }
 
@@ -907,13 +973,14 @@ fn supported_flags_when(
         FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS,
         frag_reuse_with_stable_row_ids_enabled,
     );
-    // Reserved, not implemented: see the flag's doc comment.
-    mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
-    mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, false);
+    mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, true);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
+    // Reserved, not implemented: see the flag's doc comment.
+    mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
+    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
     supported
 }
 
@@ -1358,7 +1425,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 25);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1405,6 +1472,22 @@ mod tests {
         apply_feature_flags(&mut manifest, false, false).unwrap();
         assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
         assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+    }
+
+    #[test]
+    fn covering_fts_membership_sets_the_object_metadata_flag() {
+        let mut index = crate::transaction::test_support::sample_index_metadata("fts");
+        index.index_details = Some(std::sync::Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
+            value: vec![],
+        }));
+        index.index_version = 4;
+        let mut manifest = empty_manifest();
+        apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index));
+        assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+        index.covering_fields.push(1);
+        apply_index_object_metadata_flag(&mut manifest, &[index]);
+        assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
 
     #[test]
@@ -1576,7 +1659,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 25);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -1789,8 +1872,8 @@ mod tests {
     #[test]
     fn test_local_fragment_aliases_are_paired_and_not_sticky() {
         assert_eq!(FLAG_LOCAL_FRAGMENT_ALIASES, 1 << 20);
-        assert!(!can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
-        assert!(!can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
         assert_eq!(STICKY_PAIRED_FLAGS & FLAG_LOCAL_FRAGMENT_ALIASES, 0);
 
         for (reader, writer) in [
@@ -1812,12 +1895,19 @@ mod tests {
         manifest.reader_feature_flags = FLAG_LOCAL_FRAGMENT_ALIASES;
         manifest.writer_feature_flags = FLAG_LOCAL_FRAGMENT_ALIASES;
         validate_paired_feature_flags(&manifest).unwrap();
-        let error = ensure_can_read_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
-        let error = ensure_can_write_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        ensure_can_read_manifest(&manifest).unwrap();
+        ensure_can_write_manifest(&manifest).unwrap();
 
         apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_ne!(
+            manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
+            0
+        );
+        assert_ne!(
+            manifest.writer_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
+            0
+        );
+        apply_local_fragment_alias_flag(&mut manifest, &[]);
         assert_eq!(
             manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
             0
@@ -2401,6 +2491,60 @@ mod tests {
         assert_ne!(destination.reader_feature_flags & !(128 - 1), 0);
     }
 
+    #[test]
+    fn test_index_minor_versions_are_opt_in_and_sticky() {
+        assert_eq!(FLAG_INDEX_MINOR_VERSIONS, 1 << 25);
+        let segment = || crate::format::IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: vec![],
+            name: "idx".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 2,
+        };
+        let mut manifest = empty_manifest();
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, false);
+        assert_eq!(manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
+        assert_eq!(indices[0].minor_version, 0);
+
+        // An inherited key, e.g. written by an older client, is not an opt-in.
+        manifest
+            .config
+            .insert(INDEX_MINOR_VERSIONS_KEY.to_string(), "true".to_string());
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, false);
+        assert_eq!(manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
+        assert_eq!(indices[0].minor_version, 0);
+
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, true);
+        assert_eq!(indices[0].minor_version, 2);
+        assert_eq!(manifest.writer_feature_flags, FLAG_INDEX_MINOR_VERSIONS);
+
+        // Later operations keep recording without writing the key again.
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, false);
+        assert_eq!(indices[0].minor_version, 2);
+        ensure_can_read_manifest(&manifest).unwrap();
+        ensure_can_write_manifest(&manifest).unwrap();
+
+        // Removing the key does not clear the flag.
+        manifest.config.clear();
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_ne!(manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
+        assert_eq!(manifest.reader_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
+    }
+
     fn empty_manifest() -> Manifest {
         use crate::format::DataStorageFormat;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -2432,12 +2576,12 @@ mod tests {
     #[test]
     fn test_deletion_file_paths_flag() {
         assert_eq!(FLAG_LOCAL_FRAGMENT_ALIASES, 1 << 20);
-        assert!(!can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
-        assert!(!can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 25);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

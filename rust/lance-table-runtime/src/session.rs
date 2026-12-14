@@ -18,7 +18,7 @@ use crate::caches::GlobalMetadataCache;
 /// references and gives controlled services an error without local opt-in advice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnregisteredExternalBlobPolicy {
-    /// Resolve absolute URIs using this session's providers and credentials.
+    /// Permit callers to opt into reading unregistered External blobs.
     #[default]
     Allow,
     /// Reject `base_id == 0` before parsing its URI or accessing storage.

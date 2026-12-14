@@ -277,12 +277,25 @@ class LanceScannerFullTextSearchTest {
     throw new AssertionError("FTS statistics must identify their logical index");
   }
 
-  @Test
-  void testMatchQuery() throws Exception {
-    runFtsQuery(
-        "memory://fts_java_match",
-        FullTextQuery.match("hello", "doc", DocumentGranularity.ROW),
-        2L);
+  @ParameterizedTest
+  @MethodSource("matchQueries")
+  void testMatchQuery(FullTextQuery query, long expectedTotal) throws Exception {
+    runFtsQuery("memory://fts_java_match", query, expectedTotal);
+  }
+
+  static Stream<Arguments> matchQueries() {
+    return Stream.of(
+        Arguments.of(FullTextQuery.match("hello", "doc", DocumentGranularity.ROW), 2L),
+        Arguments.of(FullTextQuery.match("cello", "doc"), 0L),
+        Arguments.of(FullTextQuery.match("cello", "doc", DocumentGranularity.ROW), 0L),
+        Arguments.of(
+            FullTextQuery.match(
+                "cello", "doc", 1.0f, Optional.of(0), 50, FullTextQuery.Operator.OR, 0),
+            0L),
+        Arguments.of(
+            FullTextQuery.match(
+                "cello", "doc", 1.0f, Optional.empty(), 50, FullTextQuery.Operator.OR, 0),
+            2L));
   }
 
   @ParameterizedTest

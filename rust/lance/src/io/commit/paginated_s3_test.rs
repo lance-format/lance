@@ -73,7 +73,7 @@ impl WrappingObjectStore for PaginatedS3 {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PaginatedListStore for PaginatedS3 {
     async fn list_paginated(
         &self,

@@ -407,12 +407,12 @@ mod tests {
     use arrow_array::types::{UInt8Type, UInt32Type};
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::Schema;
-    use async_trait::async_trait;
     use lance_core::{
         ROW_ADDR,
         datatypes::{BlobHandling, BlobKind, OnMissing, Projection},
         utils::tempfile::TempDir,
     };
+    use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
     use lance_io::object_store::ObjectStoreProvider;
     #[cfg(feature = "azure")]
@@ -424,7 +424,7 @@ mod tests {
         BlobArrayBuilder, BlobMaterializationContext, blob_field,
         materialize_blob_v2_binary_batch_with_admission,
     };
-    use crate::{InsertBuilder, WriteParams};
+    use crate::{InsertBuilder, TableBuilder, WriteParams};
 
     #[derive(Debug)]
     struct ReferenceProbeProvider;
@@ -636,6 +636,11 @@ mod tests {
             assert_eq!(desc.column(4).as_string::<i32>().value(0), expected_uri);
         }
 
+        let table = TableBuilder::from_uri(table.uri())
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap();
         let output_schema = Projection::empty(Arc::new(table.schema().clone()))
             .union_columns(["blob"], OnMissing::Error)
             .unwrap()

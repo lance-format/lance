@@ -1318,6 +1318,13 @@ pub struct IndexMetadata {
     /// fragments the segment covers, exactly as for an unsupported index_version.
     #[prost(uint64, tag = "15")]
     pub index_feature_flags: u64,
+    /// Minor version of this segment's layout within its index_version: a
+    /// staleness signal for maintenance that readers ignore. Absent reads as 0.
+    /// Recorded only in a manifest that sets writer flag 1 << 25
+    /// (FLAG_INDEX_MINOR_VERSIONS), and absent otherwise. See "Minor version" in
+    /// the index format specification.
+    #[prost(uint32, optional, tag = "16")]
+    pub minor_version: ::core::option::Option<u32>,
 }
 impl ::prost::Name for IndexMetadata {
     const NAME: &'static str = "IndexMetadata";
@@ -2155,6 +2162,16 @@ pub mod transaction {
             /// Empty if file sizes are not available (e.g. older writers).
             #[prost(message, repeated, tag = "5")]
             pub new_index_files: ::prost::alloc::vec::Vec<super::super::IndexFile>,
+            /// The minor version of the new index segment's layout, to record as
+            /// its IndexMetadata.minor_version. A writer that carries the old
+            /// segment's contents over states the lower of the old segment's minor
+            /// version and its own latest; one that rewrote them in its latest layout
+            /// states that layout's.
+            ///
+            /// Absent when the writer did not state one: the new segment then
+            /// records minor version 0. Not used when new_id equals old_id.
+            #[prost(uint32, optional, tag = "6")]
+            pub new_minor_version: ::core::option::Option<u32>,
         }
         impl ::prost::Name for RewrittenIndex {
             const NAME: &'static str = "RewrittenIndex";

@@ -7,8 +7,8 @@ pub mod batch_store;
 pub mod flush;
 pub mod scanner;
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{ops::RangeInclusive, sync::Arc};
 
 use arrow_array::{Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema as ArrowSchema;
@@ -95,6 +95,9 @@ pub struct MemTable {
     /// Reserved SSTable/data-file identity for this generation.
     target: Option<MemTableDataTarget>,
 
+    /// The original WAL for a reserved target, before schema reconciliation.
+    replayed_target: Option<ReplayedDataTarget>,
+
     /// Shared by the generation-scoped Blob preprocessor and replay recovery.
     blob_id_allocator: BlobIdAllocator,
 
@@ -130,6 +133,11 @@ pub struct MemTable {
     /// Created when the memtable is frozen and set with a value when the flush completes.
     /// Used by backpressure to wait for oldest memtable flush completion.
     memtable_flush_completion: std::sync::Mutex<Option<WatchableOnceCell<DurabilityResult>>>,
+}
+
+pub(super) struct ReplayedDataTarget {
+    pub(super) positions: RangeInclusive<u64>,
+    pub(super) schemas: Vec<Arc<ArrowSchema>>,
 }
 
 /// Cached Dataset with timestamp for eventual consistency.
@@ -312,6 +320,7 @@ impl MemTable {
             cached_dataset: RwLock::new(None),
             generation,
             target,
+            replayed_target: None,
             blob_id_allocator: BlobIdAllocator::new(1),
             pk_bloom_filter,
             pk_field_ids,
@@ -805,6 +814,24 @@ impl MemTable {
 
     pub(crate) fn target(&self) -> Option<&MemTableDataTarget> {
         self.target.as_ref()
+    }
+
+    pub(super) fn record_replayed_target(&mut self, position: u64, schema: Arc<ArrowSchema>) {
+        if let Some(replay) = self.replayed_target.as_mut() {
+            replay.positions = *replay.positions.start()..=position;
+            if !replay.schemas.contains(&schema) {
+                replay.schemas.push(schema);
+            }
+        } else {
+            self.replayed_target = Some(ReplayedDataTarget {
+                positions: position..=position,
+                schemas: vec![schema],
+            });
+        }
+    }
+
+    pub(super) fn replayed_target(&self) -> Option<&ReplayedDataTarget> {
+        self.replayed_target.as_ref()
     }
 
     pub(crate) fn blob_id_allocator(&self) -> BlobIdAllocator {

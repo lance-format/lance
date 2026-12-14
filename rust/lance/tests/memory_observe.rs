@@ -897,7 +897,7 @@ struct TestWarmer {
     fail: bool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl SsTableWarmer for TestWarmer {
     async fn warm(&self, _path: &str) -> lance::Result<()> {
         if self.fail {

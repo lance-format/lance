@@ -3,9 +3,9 @@
 
 //! Mint a new base path.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::Footprint;
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
-use super::{Coordinate, Footprint};
 use crate::format::{BasePath, pb, pb_actions};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -35,7 +35,7 @@ impl AddBase {
         &self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let id = state.mint_base(self.local)?;
 
         // Two separate uniqueness rules, reported separately: a caller that
@@ -70,14 +70,9 @@ impl AddBase {
         false
     }
 
-    /// The base id is minted, but the name and location are not: both must be
-    /// unique, so two operations claiming either collide. An unset name claims
-    /// nothing -- it is an optional alias, not a name to share.
+    /// The base id is minted, but the name and location are not.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        if let Some(name) = &self.base.name {
-            footprint.write(Coordinate::BaseName(name.clone()));
-        }
-        footprint.write(Coordinate::BaseLocation(self.base.path.clone()));
+        footprint.add_base(&self.base);
     }
 }
 

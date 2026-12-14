@@ -13,10 +13,10 @@ use std::io::BufReader;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lance_core::Result;
+use lance_derive::async_trait;
 use lance_io::object_store::uri_to_url;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::Identity;

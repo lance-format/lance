@@ -122,6 +122,7 @@ async fn test_config_storage_options() {
     let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
         .storage_option("option1", "value1")
         .storage_option("option2", "value2")
+        .vend_input_storage_options(true)
         .build()
         .await
         .unwrap();
@@ -166,13 +167,14 @@ async fn test_no_storage_options_without_vendor() {
     let schema = create_test_schema();
     let ipc_data = create_test_ipc_data(&schema);
 
-    // create_table
+    // create_table should not return the namespace's credentials without a vendor
     let mut create_req = CreateTableRequest::new();
     create_req.id = Some(vec!["t1".to_string()]);
-    namespace
+    let resp = namespace
         .create_table(create_req, bytes::Bytes::from(ipc_data))
         .await
         .unwrap();
+    assert!(resp.storage_options.is_none());
 
     // describe_table should not return storage options without a vendor
     let mut desc_req = DescribeTableRequest::new();
@@ -203,12 +205,14 @@ async fn test_no_storage_options_without_vendor_manifest() {
     let schema = create_test_schema();
     let ipc_data = create_test_ipc_data(&schema);
 
+    // create_table through manifest should not return the namespace's credentials
     let mut create_req = CreateTableRequest::new();
     create_req.id = Some(vec!["t1".to_string()]);
-    namespace
+    let resp = namespace
         .create_table(create_req, bytes::Bytes::from(ipc_data))
         .await
         .unwrap();
+    assert!(resp.storage_options.is_none());
 
     // describe_table through manifest should not return storage options without a vendor
     let mut desc_req = DescribeTableRequest::new();

@@ -4,7 +4,7 @@
 //! Reserve a range of fragment ids for a later writer.
 
 use super::Footprint;
-use super::apply::{ApplyResult, ApplyState};
+use super::apply::{ApplyResult, WorkingManifest};
 use crate::format::pb_actions;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -43,7 +43,7 @@ impl ReserveFragmentIds {
         self.count
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         state.reserve_fragment_ids(self.count)
     }
 
@@ -52,11 +52,9 @@ impl ReserveFragmentIds {
         false
     }
 
-    /// Nothing. Ids come off a monotonic counter, so two operations reserving
-    /// at once get disjoint ranges rather than colliding, and a reserved id is
-    /// not a coordinate until a fragment claims it -- at which point
-    /// [`AddFragment`](super::AddFragment) writes its existence, so two writers
-    /// spending the same reservation are caught there.
+    /// Nothing. Ids come off a monotonic counter, so concurrent reservations
+    /// get disjoint ranges; spending one is checked by
+    /// [`AddFragment`](super::AddFragment).
     pub(super) fn footprint(&self, _footprint: &mut Footprint) {}
 }
 

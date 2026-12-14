@@ -49,7 +49,15 @@ pub async fn publish_manifest(store: &ObjectStore, base: &Path, manifest: &mut M
 
 /// Build a committed in-memory table using the standalone writer entry point.
 pub async fn test_commit_table(num_rows: usize, num_fragments: usize) -> crate::Table {
-    let uri = "memory://";
+    test_commit_table_at_uri("memory://", num_rows, num_fragments).await
+}
+
+/// Build a committed table at `uri` using the standalone writer entry point.
+pub async fn test_commit_table_at_uri(
+    uri: &str,
+    num_rows: usize,
+    num_fragments: usize,
+) -> crate::Table {
     let session = std::sync::Arc::new(crate::TableSession::default());
     let (store, base) =
         ObjectStore::from_uri_and_params(session.store_registry(), uri, &Default::default())

@@ -30,8 +30,10 @@ use lance_core::datatypes::{
 };
 use lance_core::{Error, Result};
 
-use super::{collect_blob_v2_descriptor_files, preserve_managed_descriptors, read_blob_files};
+use super::managed::preserve_managed_descriptors_with_reservation;
+use super::{collect_blob_v2_descriptor_files, read_blob_files};
 use crate::Table;
+use crate::optimize::budget::ActiveBatchReservation;
 
 /// Classification for one blob v2 row during rewrite.
 ///
@@ -179,6 +181,7 @@ fn external_blob_uri(base_uri: &str, relative_path: &str) -> Result<String> {
 ///
 /// Reads blob data lazily using row addresses to avoid materializing all blob
 /// payloads in memory at once.
+#[allow(clippy::too_many_arguments)]
 async fn descriptor_to_logical_blob_array(
     dataset: &Table,
     blob_field_id: u32,
@@ -187,6 +190,7 @@ async fn descriptor_to_logical_blob_array(
     classification: &RowClassification,
     row_addrs: &[u64],
     field_name: &str,
+    batch_reservation: Option<&ActiveBatchReservation>,
 ) -> Result<StructArray> {
     if struct_arr.len() != row_addrs.len() {
         return Err(Error::internal(format!(
@@ -222,14 +226,6 @@ async fn descriptor_to_logical_blob_array(
         collect_blob_v2_descriptor_files(dataset, blob_field_id, descriptions, &data_row_addrs)
             .await?
     };
-    // One planned read for the batch coalesces neighbouring payloads and keeps
-    // requests in flight, instead of a round trip per row. Consume it as a
-    // stream so packed and dedicated payloads, which can be large, are copied
-    // into the builder one at a time rather than all held at once.
-    let mut payloads = read_blob_files(blob_files.iter().map(Option::as_ref))
-        .try_into_stream()
-        .await?;
-
     let data_capacity =
         classification
             .data_blob_indices
@@ -256,6 +252,18 @@ async fn descriptor_to_logical_blob_array(
                     ))
                 })
             })?;
+
+    if let Some(reservation) = batch_reservation {
+        reservation.grow_by(data_capacity as u64);
+    }
+
+    // One planned read for the batch coalesces neighbouring payloads and keeps
+    // requests in flight, instead of a round trip per row. Consume it as a
+    // stream so packed and dedicated payloads, which can be large, are copied
+    // into the builder one at a time rather than all held at once.
+    let mut payloads = read_blob_files(blob_files.iter().map(Option::as_ref))
+        .try_into_stream()
+        .await?;
 
     let num_rows = struct_arr.len();
     let mut data_builder = LargeBinaryBuilder::with_capacity(num_rows, data_capacity);
@@ -538,6 +546,7 @@ impl BlobV2FieldRewritePlan {
         dataset: &'a Table,
         array: ArrayRef,
         row_addrs: Arc<[u64]>,
+        batch_reservation: Option<&'a ActiveBatchReservation>,
     ) -> BoxFuture<'a, Result<ArrayRef>> {
         async move {
             match self {
@@ -554,9 +563,27 @@ impl BlobV2FieldRewritePlan {
                         Some(BlobV2Layout::Descriptor) => {
                             if matches!(output_field.data_type(), ArrowDataType::Struct(fields) if BlobV2Layout::classify(fields) == Some(BlobV2Layout::Prepared)) {
                                 if let Some(sidecars) = sidecars {
-                                    return sidecars.prepare(dataset, *field_id, struct_arr, &row_addrs, output_field).await;
+                                    return sidecars
+                                        .prepare(
+                                            dataset,
+                                            *field_id,
+                                            struct_arr,
+                                            &row_addrs,
+                                            output_field,
+                                            batch_reservation,
+                                        )
+                                        .await;
                                 }
-                                return preserve_managed_descriptors(dataset, *field_id, struct_arr, &row_addrs, output_field, None).await;
+                                return preserve_managed_descriptors_with_reservation(
+                                    dataset,
+                                    *field_id,
+                                    struct_arr,
+                                    &row_addrs,
+                                    output_field,
+                                    None,
+                                    batch_reservation,
+                                )
+                                .await;
                             }
                             let descriptor =
                                 BlobV2Descriptor::try_from_struct(struct_arr, field_name)?;
@@ -570,6 +597,7 @@ impl BlobV2FieldRewritePlan {
                                 &classification,
                                 row_addrs.as_ref(),
                                 field_name,
+                                batch_reservation,
                             )
                             .await?;
                             Ok(Arc::new(logical) as ArrayRef)
@@ -605,7 +633,12 @@ impl BlobV2FieldRewritePlan {
                     for (child, child_array) in children.iter().zip(struct_arr.columns()) {
                         child_arrays.push(
                             child
-                                .transform(dataset, child_array.clone(), row_addrs.clone())
+                                .transform(
+                                    dataset,
+                                    child_array.clone(),
+                                    row_addrs.clone(),
+                                    batch_reservation,
+                                )
                                 .await?,
                         );
                     }
@@ -631,6 +664,7 @@ impl BlobV2FieldRewritePlan {
                         child,
                         array.as_list::<i32>(),
                         row_addrs,
+                        batch_reservation,
                     )
                     .await
                 }
@@ -643,6 +677,7 @@ impl BlobV2FieldRewritePlan {
                         child,
                         array.as_list::<i64>(),
                         row_addrs,
+                        batch_reservation,
                     )
                     .await
                 }
@@ -658,6 +693,7 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     child: &BlobV2FieldRewritePlan,
     list_array: &GenericListArray<O>,
     row_addrs: Arc<[u64]>,
+    batch_reservation: Option<&ActiveBatchReservation>,
 ) -> Result<ArrayRef> {
     let list_array = if list_array.null_count() > 0 {
         list_array.filter_garbage_nulls()
@@ -701,7 +737,12 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
 
     let values = list_array.values().slice(values_start, values_len);
     let values = child
-        .transform(dataset, values, Arc::<[u64]>::from(child_row_addrs))
+        .transform(
+            dataset,
+            values,
+            Arc::<[u64]>::from(child_row_addrs),
+            batch_reservation,
+        )
         .await?;
     let list_array = GenericListArray::<O>::try_new(
         child.output_field().clone(),
@@ -719,6 +760,7 @@ pub struct BlobV2BatchRewritePlan {
     row_addr_idx: usize,
     columns: Vec<(usize, BlobV2FieldRewritePlan)>,
     output_schema: SchemaRef,
+    batch_reservation: Option<ActiveBatchReservation>,
 }
 
 impl BlobV2BatchRewritePlan {
@@ -773,7 +815,13 @@ impl BlobV2BatchRewritePlan {
                 output_fields,
                 input_schema.metadata().clone(),
             )),
+            batch_reservation: None,
         })
+    }
+
+    pub(crate) fn with_batch_reservation(mut self, reservation: ActiveBatchReservation) -> Self {
+        self.batch_reservation = Some(reservation);
+        self
     }
 
     /// Build the prepared rewrite used by ordinary sidecar compaction.
@@ -833,6 +881,7 @@ impl BlobV2BatchRewritePlan {
                         dataset,
                         batch.column(*column_idx).clone(),
                         row_addrs.clone(),
+                        self.batch_reservation.as_ref(),
                     )
                     .await?,
             );

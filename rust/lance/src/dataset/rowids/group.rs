@@ -211,9 +211,9 @@ async fn try_resolve_with_threshold(
     // snapshot (e.g. after deletions or small incremental appends). Avoid hashing
     // large inline sequences when no live group exists and the budget rejects build.
     let live = dataset
-        .session()
+        .session
         .row_id_fragment_registry
-        .live_groups(&dataset.table_state.uri)?;
+        .live_groups(dataset.index_cache.namespace())?;
     let mut source_keys: Option<Vec<InternalCacheKey>> = None;
     if !live.is_empty() {
         let keys = compute_source_keys(dataset, fragments).await?;
@@ -460,10 +460,9 @@ async fn maybe_build_group(
         return Ok(None);
     }
     let group_key = group_identity(&sorted_sources);
-    let build_lock = dataset
-        .session()
-        .row_id_fragment_registry
-        .for_group(&dataset.table_state.uri, group_key)?;
+    let registry = &dataset.session.row_id_fragment_registry;
+    let namespace = dataset.index_cache.namespace();
+    let build_lock = registry.for_group(namespace, group_key)?;
     let mut slot = build_lock.lock().await;
     if let Some(resident) = dataset
         .index_cache
@@ -506,11 +505,7 @@ async fn maybe_build_group(
         .await
         .is_some()
     {
-        dataset.session().row_id_fragment_registry.register_group(
-            &dataset.table_state.uri,
-            group_key,
-            &group,
-        )?;
+        registry.register_group(namespace, group_key, &group)?;
         *slot = Some(Arc::downgrade(&group));
     }
     Ok(Some((group_key, group)))
@@ -1169,6 +1164,45 @@ mod tests {
         ds
     }
 
+    #[test]
+    fn group_registry_respects_cache_identity() {
+        let session = Session::default();
+        let first = session.with_cache_identity(Some("first"));
+        let second = session.with_cache_identity(Some("second"));
+        let first_namespace = first.index_cache.for_dataset("memory://").namespace();
+        let second_namespace = second.index_cache.for_dataset("memory://").namespace();
+
+        let sources = vec![InternalCacheKey::from_bytes([0; 16])];
+        let key = group_identity(&sources);
+        let group = Arc::new(MergedSourceGroup {
+            sources,
+            lookup: GroupLookup::Sparse {
+                ids: Vec::new(),
+                addrs: Vec::new(),
+                overflow: HashMap::new(),
+            },
+        });
+        let first_registry = &first.row_id_fragment_registry;
+        let second_registry = &second.row_id_fragment_registry;
+        let first_build = first_registry.for_group(first_namespace, key).unwrap();
+        let second_build = second_registry.for_group(second_namespace, key).unwrap();
+        assert!(!Arc::ptr_eq(&first_build, &second_build));
+
+        first_registry
+            .register_group(first_namespace, key, &group)
+            .unwrap();
+        let live = first_registry.live_groups(first_namespace).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, key);
+        assert!(Arc::ptr_eq(&live[0].1, &group));
+        assert!(
+            second_registry
+                .live_groups(second_namespace)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn dense_group_reuses_across_updates_deletes_and_timetravel() {
         // 80 fragments > GROUP_OVERLAP_THRESHOLD (64), 32 rows each -> 2560 rows.
@@ -1187,7 +1221,7 @@ mod tests {
         let groups_v0 = ds0
             .session()
             .row_id_fragment_registry
-            .live_groups(&ds0.table_state.uri)
+            .live_groups(ds0.index_cache.namespace())
             .unwrap();
         assert_eq!(groups_v0.len(), 1);
         let group_ptr = Arc::as_ptr(&groups_v0[0].1);
@@ -1221,7 +1255,7 @@ mod tests {
         let groups_v1 = ds1
             .session()
             .row_id_fragment_registry
-            .live_groups(&ds1.table_state.uri)
+            .live_groups(ds1.index_cache.namespace())
             .unwrap();
         assert_eq!(groups_v1.len(), 1);
         assert_eq!(Arc::as_ptr(&groups_v1[0].1), group_ptr);
@@ -1241,7 +1275,7 @@ mod tests {
         let groups = ds
             .session()
             .row_id_fragment_registry
-            .live_groups(&ds.table_state.uri)
+            .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert!(
             groups.is_empty(),
@@ -1261,7 +1295,7 @@ mod tests {
         let groups = ds
             .session()
             .row_id_fragment_registry
-            .live_groups(&ds.table_state.uri)
+            .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert!(
             groups.is_empty(),
@@ -1276,7 +1310,7 @@ mod tests {
         let groups = ds
             .session()
             .row_id_fragment_registry
-            .live_groups(&ds.table_state.uri)
+            .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert_eq!(groups.len(), 1);
         let weak = Arc::downgrade(&groups[0].1);
@@ -1354,7 +1388,7 @@ mod tests {
         let groups = ds
             .session()
             .row_id_fragment_registry
-            .live_groups(&ds.table_state.uri)
+            .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert!(
             groups.is_empty(),

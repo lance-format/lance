@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::search_memory::{CacheBacking, PostingAllocations};
+use datafusion_execution::memory_pool::MemoryReservation;
+use lance_io::read_budget::Reservation;
 
 #[derive(Debug, Clone, DeepSizeOf)]
 #[allow(clippy::large_enum_variant)]
@@ -11,6 +14,14 @@ pub enum PostingList {
 }
 
 impl PostingList {
+    /// Keeps the read charge for this query view's bytes while it is held.
+    /// Legacy plain lists are read without an estimate, so carry none.
+    pub(in super::super) fn hold_read(&mut self, charge: Option<Reservation>) {
+        if let (Self::Compressed(posting), Some(charge)) = (self, charge) {
+            posting.read_charges.push(Arc::new(charge));
+        }
+    }
+
     pub fn from_batch(
         batch: &RecordBatch,
         max_score: Option<f32>,
@@ -109,7 +120,15 @@ impl PostingList {
             },
             Self::Compressed(posting) => {
                 posting.positions = Some(positions);
+                posting.position_backing = None;
             }
+        }
+    }
+
+    pub(super) fn set_cached_positions(&mut self, positions: &Positions) {
+        self.set_positions(positions.0.clone());
+        if let Self::Compressed(posting) = self {
+            posting.position_backing = positions.1;
         }
     }
 
@@ -317,6 +336,7 @@ pub(super) enum FirstDocsState {
     Packed {
         states: Arc<[OnceLock<Box<[u32]>>]>,
         slot: usize,
+        bytes: usize,
     },
 }
 
@@ -332,9 +352,14 @@ impl Clone for FirstDocsState {
                 }
                 Self::InlineSingle(cloned)
             }
-            Self::Packed { states, slot } => Self::Packed {
+            Self::Packed {
+                states,
+                slot,
+                bytes,
+            } => Self::Packed {
                 states: states.clone(),
                 slot: *slot,
+                bytes: *bytes,
             },
         }
     }
@@ -354,9 +379,28 @@ impl FirstDocsState {
         }
     }
 
-    pub(super) fn packed(states: Arc<[OnceLock<Box<[u32]>>]>, slot: usize) -> Self {
+    pub(super) fn packed(states: Arc<[OnceLock<Box<[u32]>>]>, slot: usize, bytes: usize) -> Self {
         debug_assert!(slot < states.len());
-        Self::Packed { states, slot }
+        Self::Packed {
+            states,
+            slot,
+            bytes,
+        }
+    }
+
+    fn add_allocation(&self, block_count: usize, allocations: &mut PostingAllocations) {
+        match self {
+            Self::Standalone(state) => allocations.add(
+                Arc::as_ptr(state) as usize,
+                2 * size_of::<usize>()
+                    + size_of_val(state.as_ref())
+                    + block_count * size_of::<u32>(),
+            ),
+            Self::Packed { states, bytes, .. } => {
+                allocations.add(states.as_ptr() as usize, *bytes);
+            }
+            Self::InlineEmpty | Self::InlineSingle(_) => {}
+        }
     }
 
     fn capacity_bytes(
@@ -366,7 +410,7 @@ impl FirstDocsState {
     ) -> usize {
         let state = match self {
             Self::Standalone(state) => state.as_ref(),
-            Self::Packed { states, slot } => &states[*slot],
+            Self::Packed { states, slot, .. } => &states[*slot],
             Self::InlineEmpty | Self::InlineSingle(_) => return 0,
         };
         if context.mark_seen(state as *const _ as usize) {
@@ -385,10 +429,12 @@ impl FirstDocsState {
                 Self::Packed {
                     states: lhs_states,
                     slot: lhs_slot,
+                    ..
                 },
                 Self::Packed {
                     states: rhs_states,
                     slot: rhs_slot,
+                    ..
                 },
             ) => std::ptr::eq(&lhs_states[*lhs_slot], &rhs_states[*rhs_slot]),
             _ => false,
@@ -398,6 +444,12 @@ impl FirstDocsState {
 
 #[derive(Debug, Clone)]
 pub struct CompressedPostingList {
+    // Only a query view carries pins. Drop them before the allocation identities
+    // can be reused by a later read.
+    query_pins: Option<Arc<[Arc<MemoryReservation>]>>,
+    // A query view's read charges, kept while no cache keeps its bytes in RAM
+    // and no pin accounts for them.
+    read_charges: Vec<Arc<Reservation>>,
     pub max_score: f32,
     pub length: u32,
     // each binary is a block of compressed data
@@ -411,6 +463,8 @@ pub struct CompressedPostingList {
     // First doc id per block, baked lazily and shared across per-query clones
     // of the cached list. See `block_first_docs`.
     first_docs: FirstDocsState,
+    cache_backing: Option<CacheBacking>,
+    position_backing: Option<CacheBacking>,
 }
 
 impl PartialEq for CompressedPostingList {
@@ -465,6 +519,10 @@ impl CompressedPostingList {
             positions,
             impacts,
             first_docs: FirstDocsState::standalone(),
+            cache_backing: None,
+            position_backing: None,
+            query_pins: None,
+            read_charges: Vec::new(),
         }
     }
 
@@ -491,7 +549,45 @@ impl CompressedPostingList {
             positions: None,
             impacts,
             first_docs,
+            cache_backing: None,
+            position_backing: None,
+            query_pins: None,
+            read_charges: Vec::new(),
         }
+    }
+
+    pub(in super::super) fn with_cache_backing(mut self, backing: Option<CacheBacking>) -> Self {
+        self.cache_backing = backing;
+        self.position_backing = backing;
+        self
+    }
+
+    pub(in super::super) fn allocations(&self) -> PostingAllocations {
+        let mut allocations = PostingAllocations::default();
+        allocations.add_array(&self.blocks, self.cache_backing);
+        self.first_docs
+            .add_allocation(self.blocks.len(), &mut allocations);
+        if let Some(impacts) = &self.impacts {
+            allocations.add_array(impacts.entries(), self.cache_backing);
+            let (address, bytes) = impacts.retained_allocation();
+            allocations.add(address, bytes);
+        }
+        match &self.positions {
+            Some(CompressedPositionStorage::SharedStream(stream)) => {
+                stream.add_allocations(&mut allocations, self.position_backing);
+            }
+            Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                allocations.add_array(positions, self.position_backing);
+            }
+            None => {}
+        }
+        allocations
+    }
+
+    pub(in super::super) fn pin_for_query(&mut self, pins: Vec<Arc<MemoryReservation>>) {
+        self.query_pins = Some(pins.into());
+        // The pins now account for the bytes.
+        self.read_charges.clear();
     }
 
     /// Block sizes are validated powers of two, so per-doc hot loops derive
@@ -563,6 +659,10 @@ impl CompressedPostingList {
             positions,
             impacts,
             first_docs: FirstDocsState::standalone(),
+            cache_backing: None,
+            position_backing: None,
+            query_pins: None,
+            read_charges: Vec::new(),
         })
     }
 
@@ -676,7 +776,7 @@ impl CompressedPostingList {
                     .collect::<Vec<_>>()
                     .into_boxed_slice()
             }),
-            FirstDocsState::Packed { states, slot } => states[*slot].get_or_init(|| {
+            FirstDocsState::Packed { states, slot, .. } => states[*slot].get_or_init(|| {
                 (0..self.blocks.len())
                     .map(|block_idx| self.decode_block_first_doc(block_idx))
                     .collect::<Vec<_>>()

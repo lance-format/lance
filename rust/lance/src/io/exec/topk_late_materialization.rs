@@ -822,6 +822,76 @@ mod tests {
         assert_eq!(run(rewritten).await, expected);
     }
 
+    #[tokio::test]
+    async fn retains_caller_width_for_the_sort_key() {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_file::version::LanceFileVersion;
+
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::dataset::scanner::DecodedColumnWidths;
+        use crate::session::Session;
+
+        const WIDTH: u64 = 128 * 1024;
+        let dir = TempStrDir::default();
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("value", Utf8, ["d", "c", "b", "a"])
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(Session::default().with_read_memory_limit(16 * 1024 * 1024));
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+                .with_session(session.clone())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let mut widths = DecodedColumnWidths::default();
+        widths
+            .insert(dataset.schema().field("value").unwrap(), WIDTH as f64)
+            .unwrap();
+        let read = Arc::new(
+            FilteredReadExec::try_new(
+                dataset.clone(),
+                FilteredReadOptions::basic_full_read(&dataset),
+                None,
+            )
+            .unwrap()
+            .with_decoded_column_widths(widths),
+        );
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("value", &read.schema()).unwrap(),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ordering, read).with_fetch(Some(1)));
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+
+        assert_eq!(reads(&rewritten), [["value", "_rowid"]]);
+        let result = run(rewritten).await;
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(
+            result["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            3
+        );
+        assert_eq!(result["value"].as_string::<i32>().value(0), "a");
+        let budget = session.read_budget().unwrap().stats();
+        assert!(budget.peak_reserved_bytes >= WIDTH, "{budget:?}");
+    }
+
     #[rstest]
     #[tokio::test]
     async fn preserves_aliases_and_filter_columns(#[values(false, true)] is_partitioned: bool) {

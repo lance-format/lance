@@ -6,9 +6,10 @@
 //! 0.5.6 with `default-features = false, features = ["databend"]`, which is
 //! the configuration Lance used before vendoring.
 
-use lance_jsonb::OwnedJsonb;
 use lance_jsonb::RawJsonb;
+use lance_jsonb::from_raw_jsonb;
 use lance_jsonb::parse_value;
+use lance_jsonb::{Object, OwnedJsonb, Value};
 
 fn decode_hex(hex: &str) -> Vec<u8> {
     (0..hex.len())
@@ -264,4 +265,24 @@ fn test_serialize_truncated_payload_is_an_error(#[case] bytes: Vec<u8>) {
     let raw = RawJsonb::new(&bytes);
     assert!(serde_json::to_string(&raw).is_err());
     assert_eq!(raw.to_string(), String::from_utf8_lossy(&bytes).to_string());
+}
+
+/// The binary reader accepts values already stored beyond the text limit.
+#[rstest::rstest]
+#[case::array(|value| Value::Array(vec![value]), "[", "]")]
+#[case::object(|value| Value::Object(Object::from([("a".to_owned(), value)])), "{\"a\":", "}")]
+fn test_stored_values_past_the_parse_limit_still_decode(
+    #[case] wrap: fn(Value<'static>) -> Value<'static>,
+    #[case] open: &str,
+    #[case] close: &str,
+) {
+    let depth = 128;
+    let text = format!("{}null{}", open.repeat(depth), close.repeat(depth));
+    let value = (0..depth).fold(Value::Null, |value, _| wrap(value));
+    let bytes = value.to_vec();
+    let raw = RawJsonb::new(&bytes);
+
+    assert_eq!(raw.try_to_string().unwrap(), text);
+    let value: serde_json::Value = from_raw_jsonb(&raw).unwrap();
+    assert_eq!(serde_json::to_string(&value).unwrap(), text);
 }

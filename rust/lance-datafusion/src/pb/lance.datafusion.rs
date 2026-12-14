@@ -20,6 +20,14 @@ pub struct TableIdentifier {
     #[prost(map = "string, string", tag = "5")]
     pub storage_options:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    /// The sender's bound table root and named branch. These fields appear
+    /// together for a branch selected under an authorized table root. The uri
+    /// remains the physical branch URI. With both fields absent, reads are
+    /// scoped to uri.
+    #[prost(string, optional, tag = "6")]
+    pub table_root_uri: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "7")]
+    pub branch: ::core::option::Option<::prost::alloc::string::String>,
 }
 impl ::prost::Name for TableIdentifier {
     const NAME: &'static str = "TableIdentifier";

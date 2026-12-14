@@ -2,9 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
+use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
+use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
+use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
+
+mod search_union;
 
 const UNICODE_LEVENSHTEIN_STATE_LIMIT: usize = 10_000;
 
@@ -710,6 +716,10 @@ pub struct InvertedPartition {
     /// documents use typed, independently-loaded lengths and addresses.
     pub(in super::super) docs: PartitionDocumentStore,
     pub(super) token_set_format: TokenSetFormat,
+    /// Test oracle: merge same-position postings up front, as legacy lists
+    /// must, so tests can compare the lazy group with the eager union.
+    #[cfg(test)]
+    pub(super) is_same_position_union_eager: bool,
 }
 
 impl InvertedPartition {
@@ -735,6 +745,28 @@ impl InvertedPartition {
         self.store.as_ref()
     }
 
+    pub(in super::super) fn store_arc(&self) -> Arc<dyn IndexStore> {
+        self.store.clone()
+    }
+
+    pub(in super::super) fn token_set_format(&self) -> TokenSetFormat {
+        self.token_set_format
+    }
+
+    pub(in super::super) fn format_version(&self) -> Result<InvertedListFormatVersion> {
+        self.inverted_list.reader.format_version()
+    }
+
+    pub(in super::super) async fn can_copy_unchanged(
+        &self,
+        filter: Option<&crate::scalar::OldIndexDataFilter>,
+    ) -> Result<bool> {
+        match self.docs.modern() {
+            Some(docs) => docs.can_copy_unchanged(filter).await,
+            None => Ok(false),
+        }
+    }
+
     pub fn is_legacy(&self) -> bool {
         self.inverted_list.is_legacy_layout()
     }
@@ -753,7 +785,8 @@ impl InvertedPartition {
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(usize, Vec<usize>)> {
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let num_rows = docs.num_distinct_rows();
         let one_document_per_row = num_rows == docs.len();
         let is_legacy = self.is_legacy();
@@ -809,7 +842,8 @@ impl InvertedPartition {
                     .to_string(),
             ));
         };
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let mut total_tokens = 0u64;
         let mut stale = RoaringTreemap::new();
         for address in addresses {
@@ -910,10 +944,12 @@ impl InvertedPartition {
     ) -> Result<Self> {
         let docs_path_owned = docs_path.to_string();
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -935,10 +971,12 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: Arc::new(tokens),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
+            #[cfg(test)]
+            is_same_position_union_eager: false,
         })
     }
 
@@ -956,10 +994,12 @@ impl InvertedPartition {
         let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(&token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                &token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -981,10 +1021,12 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: tokens.into(),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
+            #[cfg(test)]
+            is_same_position_union_eager: false,
         })
     }
 
@@ -1408,10 +1450,10 @@ impl InvertedPartition {
         options: PostingLoadOptions,
     ) -> Result<LoadedPostings> {
         match self
-            .fetch_posting_lists(tokens, params, operator, metrics, options, None)
+            .fetch_posting_lists(tokens, params, operator, metrics, options, None, None)
             .await?
         {
-            Some(fetched) => fetched.into_loaded(tokens, impact_scorer),
+            Some(fetched) => fetched.into_loaded(tokens, impact_scorer, None),
             None => Ok(LoadedPostings::empty()),
         }
     }
@@ -1422,6 +1464,7 @@ impl InvertedPartition {
     /// `term_ids`, when present, replaces the dictionary lookup of every final
     /// token with ids resolved earlier against this partition's dictionary.
     #[instrument(name = "load_posting_lists", level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn fetch_posting_lists(
         &self,
         tokens: &Tokens,
@@ -1430,6 +1473,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         options: PostingLoadOptions,
         term_ids: Option<PartitionTermIds<'_>>,
+        memory: Option<&FtsSearchMemory>,
     ) -> Result<Option<FetchedPostings>> {
         let PostingLoadOptions {
             read_policy: requested_read_policy,
@@ -1510,7 +1554,7 @@ impl InvertedPartition {
         // A leaf usually reads a handful of postings; joining them directly
         // avoids a stream task allocation per read. Larger expansions keep the
         // store's read concurrency bound.
-        let loaded_postings = if token_count <= io_parallelism {
+        let mut loaded_postings = if token_count <= io_parallelism {
             futures::future::try_join_all(reads).await?
         } else {
             stream::iter(reads)
@@ -1531,13 +1575,42 @@ impl InvertedPartition {
             return Ok(None);
         }
 
-        // Only AND and phrase merge same-position postings; OR scores each
-        // expansion separately and never needs union lengths.
-        let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
+        if let Some(memory) = memory {
+            // The joined leaf first has a complete view of its backing here.
+            // The preceding source reads and decoder staging belong to the reader.
+            let allocations = loaded_postings
+                .iter()
+                .map(|(_, _, _, posting)| match posting {
+                    PostingList::Compressed(posting) => posting.allocations(),
+                    PostingList::Plain(_) => Default::default(),
+                })
+                .collect::<Vec<_>>();
+            let pins = memory.pin_postings(&allocations)?;
+            for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
+                if let PostingList::Compressed(posting) = posting {
+                    posting.pin_for_query(pins);
+                }
+            }
+        }
+
+        // Only legacy lists are still merged up front for AND and phrase; OR
+        // and compressed lists iterate each alternative separately.
+        #[cfg(not(test))]
+        let is_same_position_union_eager = false;
+        #[cfg(test)]
+        let is_same_position_union_eager = self.is_same_position_union_eager;
+        let docs_for_union = if has_same_position
+            && (is_and_query || is_phrase_query)
+            && (is_same_position_union_eager
+                || loaded_postings
+                    .iter()
+                    .any(|(_, _, _, posting)| matches!(posting, PostingList::Plain(_))))
+        {
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
                 PartitionDocumentStore::Modern(documents) => {
-                    LoadedDocLengths::Modern(documents.lengths().await?)
+                    LoadedDocLengths::Modern(documents.lengths_with_io_stats(io_stats).await?)
                 }
             })
         } else {
@@ -1551,6 +1624,8 @@ impl InvertedPartition {
             is_phrase_query,
             exact_scoring_required,
             docs_for_union,
+            #[cfg(test)]
+            is_same_position_union_eager,
         }))
     }
 
@@ -1565,6 +1640,7 @@ impl InvertedPartition {
         impact_scorer: Option<Arc<MemBM25Scorer>>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
     ) -> Result<Vec<DocCandidate<u64>>> {
         let documents = LegacyWandDocuments::new(docs, mask);
         self.bm25_search_with_documents(
@@ -1576,11 +1652,16 @@ impl InvertedPartition {
             None,
             metrics,
             shared_threshold,
+            search_after,
+            &[],
+            None,
+            None,
         )
     }
 
     /// `shared_norm_addends` is used only with `impact_scorer`, and must be
     /// shared only by searches that pass the same impact scorer.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bm25_search_modern(
         &self,
@@ -1594,6 +1675,40 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
     ) -> Result<Vec<DocCandidate<DocId>>> {
+        self.bm25_search_modern_with_search_after(
+            lengths,
+            visibility,
+            params,
+            operator,
+            postings,
+            impact_scorer,
+            shared_norm_addends,
+            metrics,
+            shared_threshold,
+            None,
+            &[],
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bm25_search_modern_with_search_after(
+        &self,
+        lengths: &DocLengths,
+        visibility: &DocVisibility,
+        params: &FtsSearchParams,
+        operator: Operator,
+        postings: Vec<PostingIterator>,
+        impact_scorer: Option<Arc<MemBM25Scorer>>,
+        shared_norm_addends: SharedNormAddends,
+        metrics: &dyn MetricsCollector,
+        shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
+        memory: Option<&FtsSearchMemory>,
+        candidates: Option<&MemoryReservation>,
+    ) -> Result<Vec<DocCandidate<DocId>>> {
         if visibility.is_all() {
             let documents = ModernWandDocuments::all(lengths);
             self.bm25_search_with_documents(
@@ -1605,6 +1720,10 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                search_after,
+                tiebreak_coordinates,
+                memory,
+                candidates,
             )
         } else {
             let documents = ModernWandDocuments::filtered(lengths, visibility);
@@ -1617,6 +1736,10 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                search_after,
+                tiebreak_coordinates,
+                memory,
+                candidates,
             )
         }
     }
@@ -1633,6 +1756,10 @@ impl InvertedPartition {
         shared_norm_addends: Option<SharedNormAddends>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
+        memory: Option<&FtsSearchMemory>,
+        candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         if postings.is_empty() {
             return Ok(Vec::new());
@@ -1644,12 +1771,22 @@ impl InvertedPartition {
             if let Some(shared_norm_addends) = shared_norm_addends {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
             }
-            wand.search(params, metrics)?
+            if let Some(search_after) = search_after {
+                wand = wand.with_search_after(search_after);
+            }
+            wand.with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?
+                .search(params, metrics)?
         } else {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold);
-            wand.search(params, metrics)?
+            if let Some(search_after) = search_after {
+                wand = wand.with_search_after(search_after);
+            }
+            wand.with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?
+                .search(params, metrics)?
         };
         Ok(hits)
     }
@@ -1739,11 +1876,24 @@ impl InvertedPartition {
         builder
             .posting_lists
             .reserve_exact(self.inverted_list.len());
+        let effective_chunk_tokens = chunk_tokens_override.or_else(|| {
+            let target =
+                crate::scalar::inverted::builder::constrained_posting_read_chunk_target_bytes(
+                    lance_core::memory::cgroup_memory_limit_bytes(),
+                );
+            (target < POSTING_READ_CHUNK_TARGET_BYTES).then(|| {
+                posting_read_chunk_tokens_for_target(
+                    self.inverted_list.len(),
+                    self.inverted_list.posting_data_size_bytes(),
+                    target,
+                )
+            })
+        });
         let chunk_count = self
             .inverted_list
             .for_each_posting_list_chunked(
                 self.inverted_list.has_positions(),
-                chunk_tokens_override,
+                effective_chunk_tokens,
                 max_list_children_override,
                 legacy_position_concurrency,
                 |posting_list| {
@@ -1755,6 +1905,175 @@ impl InvertedPartition {
             )
             .await?;
         Ok((builder, chunk_count))
+    }
+
+    /// Stream-rewrite a modern compressed partition directly to `dest_store`
+    /// without materializing all `PostingListBuilder`s in memory simultaneously.
+    ///
+    /// Returns `Ok(None)` if `old_data_filter` removes every document in the
+    /// partition. Peak memory is bounded by `DocSet + TokenSet +
+    /// max(read_chunk, largest_single_token_posting) +
+    /// 2 * largest_single_token_remap + write_batch + write_buffer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) async fn stream_filter_rewrite_to(
+        self,
+        dest_store: &dyn IndexStore,
+        partition_id: u64,
+        posting_path: &str,
+        token_path: &str,
+        doc_path: &str,
+        format_version: InvertedListFormatVersion,
+        old_data_filter: Option<&crate::scalar::OldIndexDataFilter>,
+        posting_batch_bytes: usize,
+        posting_batch_rows: usize,
+        read_chunk_target_bytes: u64,
+    ) -> Result<Option<Vec<crate::scalar::IndexFile>>> {
+        if self.is_legacy() {
+            return Err(Error::internal(
+                "stream_filter_rewrite_to requires a modern compressed FTS partition".to_owned(),
+            ));
+        }
+        let block_size = self.inverted_list.block_size();
+        validate_format_version_block_size(format_version, block_size)?;
+        let source_codec = self.inverted_list.posting_tail_codec();
+        let target_codec = format_version.posting_tail_codec();
+        if source_codec != target_codec {
+            return Err(Error::index(format!(
+                "cannot rewrite FTS partition {}: incompatible posting tail codec {source_codec:?}; target format {format_version:?} requires {target_codec:?}",
+                self.id
+            )));
+        }
+
+        let mut docs = self.docs.load_build_docset().await?;
+        let removed = if let Some(filter) = old_data_filter {
+            let mut mapping = HashMap::new();
+            for (row_id, _) in docs.iter() {
+                let keep = match filter {
+                    crate::scalar::OldIndexDataFilter::Fragments { to_keep, .. } => {
+                        to_keep.contains((*row_id >> 32) as u32)
+                    }
+                    crate::scalar::OldIndexDataFilter::RowIds(valid_row_ids) => {
+                        valid_row_ids.contains(*row_id)
+                    }
+                    crate::scalar::OldIndexDataFilter::RowAddresses {
+                        to_keep,
+                        deleted_rows,
+                        ..
+                    } => {
+                        to_keep.contains(
+                            lance_core::utils::address::RowAddress::from(*row_id).fragment_id(),
+                        ) && !deleted_rows.contains(*row_id)
+                    }
+                };
+                if !keep {
+                    mapping.insert(*row_id, None);
+                }
+            }
+            if mapping.is_empty() {
+                Vec::new()
+            } else {
+                docs.remap(&lance_core::utils::row_addr_remap::RowAddrRemap::direct(
+                    mapping,
+                ))
+            }
+        } else {
+            Vec::new()
+        };
+        if docs.is_empty() {
+            return Ok(None);
+        }
+
+        let with_position = self.inverted_list.has_positions();
+        let schema = inverted_list_schema_for_version_with_block_size(
+            with_position,
+            format_version,
+            block_size,
+        );
+        self.inverted_list.ensure_metadata_loaded().await?;
+        let chunk_ranges = self
+            .inverted_list
+            .posting_read_chunk_ranges_with_byte_target(
+                POSTING_READ_MAX_CHUNK_TOKENS,
+                POSTING_READ_MAX_LIST_CHILDREN,
+                with_position,
+                Some(read_chunk_target_bytes),
+            )?;
+        let state = self.inverted_list.chunk_build_state();
+
+        let mut writer = dest_store
+            .new_index_file(posting_path, schema.clone())
+            .await?;
+        let mut batch_builder = PostingListBatchBuilder::new(
+            schema,
+            with_position,
+            format_version,
+            posting_batch_rows.max(1),
+        );
+        let mut removed_token_ids = Vec::new();
+        for (tok_start, tok_end) in chunk_ranges {
+            let chunk_postings = self
+                .inverted_list
+                .build_chunk_postings(
+                    tok_start,
+                    tok_end,
+                    with_position,
+                    &state,
+                    ChunkPostingMode::Merge,
+                )
+                .await?;
+            for (token_id, posting_list) in chunk_postings {
+                let mut pb = posting_list.into_builder(&docs);
+                if !removed.is_empty() {
+                    pb.remap(&removed);
+                }
+                if pb.is_empty() {
+                    removed_token_ids.push(token_id);
+                    continue;
+                }
+                pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
+                if batch_builder.len() >= posting_batch_rows.max(1)
+                    || batch_builder.payload_bytes() >= posting_batch_bytes
+                {
+                    let batch = batch_builder.finish()?;
+                    writer.write_record_batch(batch).await?;
+                }
+            }
+        }
+        if !batch_builder.is_empty() {
+            let batch = batch_builder.finish()?;
+            writer.write_record_batch(batch).await?;
+        }
+        let posting_file = writer.finish().await?;
+        drop(writer);
+        drop(batch_builder);
+        drop(self.inverted_list);
+
+        let token_set_format = self.token_set_format;
+        let mut tokens = Arc::unwrap_or_clone(self.tokens);
+        if !removed_token_ids.is_empty() {
+            tokens.remap(&removed_token_ids);
+        }
+        let token_batch =
+            lance_core::utils::tokio::spawn_cpu(move || tokens.to_batch(token_set_format)).await?;
+        let mut token_writer = dest_store
+            .new_index_file(token_path, token_batch.schema())
+            .await?;
+        token_writer.write_record_batch(token_batch).await?;
+        let token_file = token_writer.finish().await?;
+        drop(token_writer);
+
+        let doc_file = InnerBuilder::write_docs_inner(
+            partition_id,
+            docs.identity_column(),
+            dest_store,
+            &docs,
+            doc_path,
+            None,
+            None,
+        )
+        .await?;
+
+        Ok(Some(vec![posting_file, token_file, doc_file]))
     }
 
     #[cfg(test)]
@@ -1783,8 +2102,10 @@ pub(super) struct FetchedPostings {
     is_phrase_query: bool,
     exact_scoring_required: bool,
     /// Scoring lengths for unioning same-position postings. Present only for
-    /// AND and phrase leaves that have same-position postings.
+    /// AND and phrase leaves whose same-position postings are merged up front.
     docs_for_union: Option<LoadedDocLengths>,
+    #[cfg(test)]
+    is_same_position_union_eager: bool,
 }
 
 impl FetchedPostings {
@@ -1860,6 +2181,7 @@ impl FetchedPostings {
         self,
         tokens: &Tokens,
         impact_scorer: &MemBM25Scorer,
+        memory: Option<&FtsSearchMemory>,
     ) -> Result<LoadedPostings> {
         let Self {
             postings: loaded_postings,
@@ -1868,6 +2190,8 @@ impl FetchedPostings {
             is_phrase_query,
             exact_scoring_required,
             docs_for_union,
+            #[cfg(test)]
+            is_same_position_union_eager,
         } = self;
         let has_same_position = loaded_postings
             .windows(2)
@@ -1903,13 +2227,14 @@ impl FetchedPostings {
                             posting,
                             num_docs,
                         );
-                        if needs_scorer_upper_bound {
+                        let posting = if needs_scorer_upper_bound {
                             posting.with_scorer_upper_bound()
                         } else {
                             posting
-                        }
+                        };
+                        posting.with_memory(memory)
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>>>()?,
                 grouped_expansions: Vec::new(),
                 impact_safe,
                 exact_scoring_required,
@@ -1961,7 +2286,8 @@ impl FetchedPostings {
                     query_weight,
                     posting,
                     num_docs,
-                );
+                )
+                .with_memory(memory)?;
                 postings.push(if needs_scorer_upper_bound {
                     posting.with_scorer_upper_bound()
                 } else {
@@ -1978,8 +2304,23 @@ impl FetchedPostings {
             });
         }
 
-        // WAND's AND mode treats every iterator as required, so expansions from
-        // one original query position must be merged before scoring.
+        // WAND's AND mode treats every iterator as required, so the
+        // alternatives at one query position form one clause that is on a
+        // document when any of them is. Compressed alternatives are iterated
+        // lazily, each with its own block skipping and bounds; legacy lists
+        // are merged into one posting up front.
+        #[cfg(not(test))]
+        let is_same_position_union_eager = false;
+        // Each alternative of a group records its frequency on a candidate
+        // under its own term index, numbered after every query position.
+        let mut next_term_index = loaded_postings
+            .iter()
+            .map(|(_, _, position, _)| *position)
+            .max()
+            .map_or(Some(0), |position| position.checked_add(1))
+            .ok_or_else(|| {
+                Error::index("same-position query positions exceed the u32 term index range")
+            })?;
         let mut grouped_postings = Vec::new();
         let mut grouped_expansions = Vec::new();
         let mut iter = loaded_postings.into_iter().peekable();
@@ -1994,25 +2335,102 @@ impl FetchedPostings {
 
             let (token_id, token_index, posting) = if group.len() == 1 {
                 group.pop().expect("single-item group must exist")
+            } else if !is_same_position_union_eager
+                && group
+                    .iter()
+                    .all(|(_, _, posting)| matches!(posting, PostingList::Compressed(_)))
+            {
+                let token = tokens.get_token(group[0].1).to_owned();
+                let first_term_index = next_term_index;
+                let mut query_weights = FtsSearchResults::with_capacity(group.len(), memory)?;
+                let mut members = FtsSearchResults::with_capacity(group.len(), memory)?;
+                for (member_token_id, member_token_index, posting) in group {
+                    if posting.is_empty() {
+                        continue;
+                    }
+                    let member_token = tokens.get_token(member_token_index);
+                    let query_weight = impact_scorer.query_weight(member_token);
+                    let needs_scorer_upper_bound = !posting.has_impacts();
+                    let member = PostingIterator::with_query_weight(
+                        member_token.to_owned(),
+                        member_token_id,
+                        next_term_index,
+                        query_weight,
+                        posting,
+                        num_docs,
+                    )
+                    .with_memory(memory)?;
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
+                    query_weights.rows.push(query_weight);
+                    members.rows.push(if needs_scorer_upper_bound {
+                        member.with_scorer_upper_bound()
+                    } else {
+                        member
+                    });
+                }
+                // The rescore reads the weights after the group's iterators are
+                // dropped, so they keep their own reservation; the group's
+                // `with_memory` reserves the slice that holds its members.
+                let terms_memory = memory.map(FtsSearchMemory::reservation);
+                reserve_bytes(
+                    terms_memory.as_ref(),
+                    2 * size_of::<usize>() + query_weights.len() * size_of::<f32>(),
+                )?;
+                let (query_weights, _weights_memory) = query_weights.into_parts();
+                let (members, _members_memory) = members.into_parts();
+                let Some(posting) =
+                    PostingIterator::same_position_union(token, token_id, position, members)
+                else {
+                    return Ok(LoadedPostings::empty());
+                };
+                grouped_expansions.push(GroupedExpansionTerms {
+                    position,
+                    first_term_index,
+                    query_weights: query_weights.into(),
+                    _terms_memory: terms_memory,
+                });
+                grouped_postings.push(posting.with_memory(memory)?);
+                continue;
             } else {
                 let token_id = group[0].0;
                 let token = tokens.get_token(group[0].1).to_owned();
-                let terms = group
-                    .iter()
-                    .map(|(_, token_index, posting)| {
-                        GroupedTermScorer::new(
+                let first_term_index = next_term_index;
+                let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
+                for (_, token_index, posting) in &group {
+                    terms.rows.push(
+                        GroupedTermScorer::for_query(
                             impact_scorer.query_weight(tokens.get_token(*token_index)),
                             posting,
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                            memory,
+                        )?
+                        .with_term_index(next_term_index),
+                    );
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
+                }
+                // Two `Arc` slices: the term scorers the union posting scores
+                // with, and the query weights the rescore reads.
+                let terms_memory = memory.map(FtsSearchMemory::reservation);
+                reserve_bytes(
+                    terms_memory.as_ref(),
+                    2 * size_of::<usize>()
+                        + terms.len() * size_of::<GroupedTermScorer>()
+                        + 2 * size_of::<usize>()
+                        + terms.len() * size_of::<f32>(),
+                )?;
+                let (terms, _vec_memory) = terms.into_parts();
                 let terms = Arc::<[GroupedTermScorer]>::from(terms);
                 let score_upper_bound =
                     GroupedScoreUpperBound::new(terms.iter().map(GroupedTermScorer::query_weight));
                 let query_weight = score_upper_bound.query_weight;
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
-                    terms: terms.clone(),
+                    first_term_index,
+                    query_weights: terms.iter().map(GroupedTermScorer::query_weight).collect(),
+                    _terms_memory: terms_memory,
                 });
                 let postings = group
                     .into_iter()
@@ -2021,13 +2439,24 @@ impl FetchedPostings {
                 let docs = docs_for_union.as_ref().ok_or_else(|| {
                     Error::index("union docs were not loaded for grouped query terms".to_string())
                 })?;
-                let posting = InvertedPartition::union_posting_lists(
-                    postings,
-                    docs,
-                    is_phrase_query,
-                    score_upper_bound,
-                    impact_scorer,
-                )?;
+                let posting = if let Some(memory) = memory {
+                    InvertedPartition::union_compressed_posting_lists_with_memory(
+                        postings,
+                        docs,
+                        is_phrase_query,
+                        score_upper_bound,
+                        impact_scorer,
+                        memory,
+                    )?
+                } else {
+                    InvertedPartition::union_posting_lists(
+                        postings,
+                        docs,
+                        is_phrase_query,
+                        score_upper_bound,
+                        impact_scorer,
+                    )?
+                };
                 if posting.is_empty() && (is_and_query || is_phrase_query) {
                     return Ok(LoadedPostings::empty());
                 }
@@ -2040,7 +2469,8 @@ impl FetchedPostings {
                         posting,
                         num_docs,
                     )
-                    .with_grouped_terms(terms),
+                    .with_grouped_terms(terms)
+                    .with_memory(memory)?,
                 );
                 continue;
             };
@@ -2061,7 +2491,8 @@ impl FetchedPostings {
                 query_weight,
                 posting,
                 num_docs,
-            );
+            )
+            .with_memory(memory)?;
             grouped_postings.push(if needs_scorer_upper_bound {
                 posting.with_scorer_upper_bound()
             } else {
@@ -2110,6 +2541,7 @@ mod tests {
             is_phrase_query: false,
             exact_scoring_required: false,
             docs_for_union: None,
+            is_same_position_union_eager: false,
         };
         let retained = fetched.retained_bytes();
         assert!(retained >= backing);
