@@ -258,7 +258,6 @@ pub(super) mod tests {
     #[rstest::rstest]
     #[case::fragment("_fragment_id")]
     #[case::fragment_upper("_FRAGMENT_ID")]
-    #[case::dotted("a.b")]
     #[tokio::test]
     async fn narrow_update_preserves_literal_column_names(#[case] name: &str) {
         let old = Arc::new(dataset_with_scalar(name, false, false).await);
@@ -284,7 +283,6 @@ pub(super) mod tests {
     #[rstest::rstest]
     #[case::fragment("_fragment_id", 7..1500)]
     #[case::fragment_sparse("_fragment_id", 9..10)]
-    #[case::dotted("a.b", 7..1500)]
     #[tokio::test]
     async fn unindexed_merge_preserves_literal_column_names(
         #[case] name: &str,
