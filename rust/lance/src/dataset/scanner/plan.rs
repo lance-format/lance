@@ -59,6 +59,7 @@ use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
+use crate::dataset::fragment_slice::has_repeated_fragment_ids;
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
@@ -1096,6 +1097,12 @@ impl Scanner {
                 .data_storage_format
                 .lance_file_format()
                 == lance_file::version::ConcreteFileVersion::V1;
+
+            // The V2 reader stores one range set per fragment ID. A page that
+            // covers several occurrences can need a different range for each.
+            if !is_v1 && self.fragments.is_some() && has_repeated_fragment_ids(fragments) {
+                return Ok(None);
+            }
 
             // V2 range planning is independent of row-ID encoding. Manifest live-row counts
             // remove whole fragments first; filtered read loads deletion vectors only for the
