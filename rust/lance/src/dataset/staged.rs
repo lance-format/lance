@@ -9,24 +9,13 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_file::version::ConcreteFileVersion;
-use lance_table::format::{
-    DataFile, Fragment, IndexMetadata, Manifest, RowIdMeta, is_detached_version,
-};
+use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
-use lance_table::rowids::read_row_ids;
-use lance_table::transaction::action::{
-    Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
-    UserStep, WorkingManifest,
-};
+use lance_table::transaction::StagedChanges;
 use uuid::Uuid;
 
-use super::transaction::{Operation, Transaction};
-use super::{
-    CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams,
-    WrittenFragments,
-};
-use crate::datatypes::Schema;
+use super::write::WrittenFragments;
+use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
@@ -130,39 +119,29 @@ impl StagedCommitBuilder {
     /// writes, and for a commit whose outcome is unknown.
     pub async fn execute(self) -> Result<Dataset> {
         let StagedTransaction { base, id, state } = self.transaction;
-        if state.steps.is_empty() {
+        let requires_original_version = state.changes.requires_original_version();
+        let Some(transaction) =
+            state
+                .changes
+                .into_transaction(id, None, self.transaction_properties.map(Arc::new))
+        else {
             return Ok(base.as_ref().clone());
-        }
+        };
         let mut commit = self.commit;
-        if state.requires_original_version {
+        if requires_original_version {
             commit = commit.with_expected_latest_version(base.manifest.version);
         }
-        let mut transaction = Transaction::new(
-            base.manifest.version,
-            Operation::CompositeOperation(CompositeOperation::new(state.steps)),
-            None,
-        );
-        transaction.uuid = id;
-        transaction.transaction_properties = self.transaction_properties.map(Arc::new);
         commit.execute(transaction).await
     }
 }
 
 struct StagedState {
-    steps: Vec<UserStep>,
-    working: WorkingManifest,
+    changes: StagedChanges,
     staged_dataset: Option<Arc<Dataset>>,
-    /// Last dataset snapshot whose schema matches the working state. Starts at
-    /// `base` and advances when [`StagedTransaction::staged_dataset`] builds a
-    /// snapshot.
+    /// Last staged view whose schema matches the working manifest. Starts at
+    /// `base` and advances when a staged step changes the effective write
+    /// schema (for example, legacy blob promotion).
     append_base: Arc<Dataset>,
-    /// The next append must write against a rebuilt snapshot because a staged
-    /// 2.2 or newer data file promoted a legacy blob field.
-    append_context_dirty: bool,
-    next_local_fragment_id: u32,
-    /// Scan already handed out row ids, or a step cannot be replayed onto a
-    /// newer version.
-    requires_original_version: bool,
 }
 
 pub struct StagedIndices {
@@ -226,7 +205,7 @@ impl Dataset {
             )));
         }
         let indices = load_all_indices(self).await?;
-        let working = WorkingManifest::at_read_version(
+        let changes = StagedChanges::new(
             self.manifest.clone(),
             Arc::unwrap_or_clone(indices),
             &ManifestBuildConfig::default(),
@@ -235,13 +214,9 @@ impl Dataset {
         Ok(StagedTransaction {
             id: Uuid::new_v4().to_string(),
             state: StagedState {
-                steps: Vec::new(),
-                working,
+                changes,
                 staged_dataset: None,
                 append_base: base.clone(),
-                append_context_dirty: false,
-                next_local_fragment_id: 0,
-                requires_original_version: false,
             },
             base,
         })
@@ -268,19 +243,23 @@ impl StagedTransaction {
         if let Some(cached) = self.state.staged_dataset.as_ref() {
             return Ok(cached.clone());
         }
-        let (manifest, indices) = self.state.working.build_manifest()?;
+        let (manifest, indices) = self.state.changes.built_manifest()?;
+        self.state.changes.clear_write_schema_dirty();
         let built = Arc::new(self.base.with_staged_manifest(manifest, indices));
         self.state.staged_dataset = Some(built.clone());
         self.state.append_base = built.clone();
-        self.state.append_context_dirty = false;
         Ok(built)
     }
 
     fn append_dataset(&mut self) -> Result<Arc<Dataset>> {
-        if !self.state.append_context_dirty {
+        if !self.state.changes.write_schema_dirty() {
             return Ok(self.state.append_base.clone());
         }
-        self.staged_dataset()
+        let (manifest, indices) = self.state.changes.built_manifest()?;
+        self.state.changes.clear_write_schema_dirty();
+        let built = Arc::new(self.base.with_staged_manifest(manifest, indices));
+        self.state.append_base = built.clone();
+        Ok(built)
     }
 
     /// Scan the uncommitted snapshot.
@@ -289,7 +268,7 @@ impl StagedTransaction {
     /// even if the returned scanner is never polled.
     pub fn scan(&mut self) -> Result<Scanner> {
         let dataset = self.staged_dataset()?;
-        self.state.requires_original_version = true;
+        self.state.changes.pin_base_version();
         Ok(dataset.scan())
     }
 
@@ -383,37 +362,13 @@ impl StagedTransaction {
     }
 
     fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
-        if !matches!(written.mode, WriteMode::Append) {
-            return Err(Error::internal(format!(
-                "Uncommitted append for staged transaction {} returned {:?}",
-                self.id, written.mode
-            )));
-        }
-        let fragments = written.fragments;
-        if fragments.is_empty() {
+        if written.fragments.is_empty() {
             return Ok(());
         }
-        let start = self.state.next_local_fragment_id;
-        let next_local_fragment_id = local_fragment_id(start, fragments.len())?;
-        let mut actions = Vec::new();
-        for (offset, fragment) in fragments.into_iter().enumerate() {
-            let local_id = local_fragment_id(start, offset)?;
-            actions.extend(actions_for_appended_fragment(
-                Ref::Local(local_id),
-                fragment,
-            )?);
-        }
-        let step = UserStep::new("append", actions);
-        let pins_base_version = step_pins_base_version(&step, &self.base.manifest)?;
-        let promotes_legacy_blob =
-            step_promotes_legacy_blob(&self.state.append_base.manifest.schema, &step.actions);
-        let next_working = self.state.working.apply_step_checked(&step)?;
-        self.state.working = next_working;
-        self.state.steps.push(step);
+        self.state
+            .changes
+            .stage_appended_fragments(written.fragments)?;
         self.state.staged_dataset = None;
-        self.state.append_context_dirty |= promotes_legacy_blob;
-        self.state.next_local_fragment_id = next_local_fragment_id;
-        self.state.requires_original_version |= pins_base_version;
         Ok(())
     }
 
@@ -447,175 +402,6 @@ fn append_params() -> WriteParams {
     WriteParams {
         mode: WriteMode::Append,
         ..Default::default()
-    }
-}
-
-fn local_fragment_id(start: u32, added_fragments: usize) -> Result<u32> {
-    let added = u32::try_from(added_fragments).map_err(|_| {
-        Error::invalid_input(format!(
-            "Staged append adds {added_fragments} fragments, which does not fit in a local fragment id"
-        ))
-    })?;
-    start.checked_add(added).ok_or_else(|| {
-        Error::invalid_input(format!(
-            "Staged append already holds {start} local fragment ids and this step adds {added_fragments}"
-        ))
-    })
-}
-
-/// Lower one fragment from an uncommitted append into actions.
-///
-/// The fragment is taken apart field by field. A new field fails to compile
-/// until it is carried onto [`AddFragment`] or refused here.
-fn actions_for_appended_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Action>> {
-    let Fragment {
-        id: _,
-        files,
-        overlays,
-        deletion_file,
-        row_id_meta,
-        physical_rows,
-        last_updated_at_version_meta,
-        created_at_version_meta,
-        clustering_id,
-        metadata,
-    } = fragment;
-    let first_path = files.first().map_or("<none>", |file| file.path.as_str());
-    if !overlays.is_empty() {
-        return Err(unstageable_fragment("overlays", first_path));
-    }
-    if deletion_file.is_some() {
-        return Err(unstageable_fragment("deletion_file", first_path));
-    }
-    if clustering_id.is_some() {
-        return Err(unstageable_fragment("clustering_id", first_path));
-    }
-    if !metadata.is_empty() {
-        return Err(unstageable_fragment("metadata", first_path));
-    }
-    let physical_rows = physical_rows.ok_or_else(|| {
-        Error::invalid_input(format!(
-            "Fragment written for append must record physical rows. Its first data file is {first_path}"
-        ))
-    })?;
-    let physical_rows = u64::try_from(physical_rows).map_err(|_| {
-        Error::invalid_input(format!(
-            "Fragment written for append has {physical_rows} physical rows, which does not fit in u64. Its first data file is {first_path}"
-        ))
-    })?;
-    let mut actions = vec![Action::AddFragment(AddFragment::new_unchecked(
-        AddFragmentParts {
-            id,
-            physical_rows,
-            row_id_meta,
-            last_updated_at_version_meta,
-            created_at_version_meta,
-            data_change: true,
-        },
-    ))];
-    for file in files {
-        actions.push(Action::AddDataFile(data_file_action(id, file)?));
-    }
-    Ok(actions)
-}
-
-fn unstageable_fragment(part: &str, first_path: &str) -> Error {
-    Error::not_supported(format!(
-        "Staged append cannot stage a new fragment that carries {part}. Its first data file is {first_path}"
-    ))
-}
-
-fn data_file_action(fragment: Ref, file: DataFile) -> Result<AddDataFile> {
-    let field_ids = file
-        .fields
-        .iter()
-        .copied()
-        .map(FieldRef::Committed)
-        .collect();
-    let base = file
-        .base_id
-        .map(|base_id| Ref::Committed(u64::from(base_id)));
-    let file = DataFile {
-        fields: Arc::<[i32]>::from([]),
-        base_id: None,
-        ..file
-    };
-    AddDataFile::try_new_unchecked(fragment, file, field_ids, base, true)
-}
-
-fn step_pins_base_version(step: &UserStep, manifest: &Manifest) -> Result<bool> {
-    for action in &step.actions {
-        let Action::AddFragment(add_fragment) = action else {
-            continue;
-        };
-        if preassigned_row_ids_pin_base(manifest, add_fragment.parts().row_id_meta.as_ref())? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// A spilled row-id column is not readable here, so a rebase could mint the
-/// same ids again. Inline ids at or past the counter are rejected by apply.
-/// Inline ids below the counter were already reserved and can move forward.
-fn preassigned_row_ids_pin_base(
-    manifest: &Manifest,
-    row_id_meta: Option<&RowIdMeta>,
-) -> Result<bool> {
-    if !manifest.uses_stable_row_ids() {
-        return Ok(false);
-    }
-    match row_id_meta {
-        None => Ok(false),
-        Some(RowIdMeta::Column) => Ok(true),
-        Some(RowIdMeta::Inline(encoded)) => {
-            let sequence = read_row_ids(encoded.bytes())?;
-            Ok(sequence
-                .row_id_range()
-                .is_some_and(|range| *range.end() >= manifest.next_row_id))
-        }
-    }
-}
-
-/// A 2.2 or newer file promotes an unpromoted legacy blob field when the
-/// manifest is assembled, so the next append must write against the rebuilt
-/// schema.
-fn step_promotes_legacy_blob(schema: &Schema, actions: &[Action]) -> bool {
-    if !schema
-        .fields_pre_order()
-        .any(|field| field.is_blob() && !field.is_blob_v2())
-    {
-        return false;
-    }
-    actions.iter().any(|action| {
-        let Action::AddDataFile(add_file) = action else {
-            return false;
-        };
-        if !add_file
-            .file()
-            .file_version()
-            .is_ok_and(file_can_promote_legacy_blob)
-        {
-            return false;
-        }
-        add_file
-            .field_ids()
-            .iter()
-            .any(|field_ref| match *field_ref {
-                FieldRef::Committed(field_id) => schema
-                    .field_by_id(field_id)
-                    .is_some_and(|field| field.is_blob() && !field.is_blob_v2()),
-                FieldRef::Local(_) => false,
-            })
-    })
-}
-
-/// 2.2 is the first file version that can promote a legacy blob field when the
-/// manifest is assembled.
-fn file_can_promote_legacy_blob(version: ConcreteFileVersion) -> bool {
-    match version {
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => false,
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => true,
     }
 }
 
