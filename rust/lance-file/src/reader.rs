@@ -3045,7 +3045,7 @@ impl FileReader {
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
-        Box::pin(self.core.read_stream_for_projection(
+        let stream = Box::pin(self.core.read_stream_for_projection(
             params,
             batch_size,
             batch_readahead,
@@ -3053,7 +3053,16 @@ impl FileReader {
             filter,
             StreamMode::ByteViews,
         ))
-        .await
+        .await?;
+        let schema = stream.schema();
+        if schema.metadata.is_empty() {
+            return Ok(stream);
+        }
+        // The root StructArray carries field metadata only. Attach the view
+        // stream's schema metadata without copying the decoded columns.
+        let output = schema.clone();
+        let batches = stream.map(move |batch| Ok(batch?.with_schema(output.clone())?));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
     }
 
     /// Prefer inline decode for a small structural read, even when it spans

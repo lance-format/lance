@@ -36,7 +36,7 @@ pub(super) fn schema(input: &Schema) -> SchemaRef {
 }
 
 #[derive(Debug)]
-pub(crate) struct ByteViewTask {
+pub struct ByteViewTask {
     pub tasks: Vec<Box<dyn DecodePageTask>>,
     pub data_type: DataType,
     pub should_validate: bool,
