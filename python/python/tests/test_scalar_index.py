@@ -1066,6 +1066,52 @@ def test_fts_none_options_preserve_nullable_settings(
     assert sorted(result["id"].to_pylist()) == expected_ids
 
 
+@pytest.mark.parametrize("preserve_original", [True, False])
+def test_code_analyzer_acronym_plurals(tmp_path, preserve_original):
+    camel = "userIDs parseURLs fetchAPIs IPv6Address"
+    snake = "user_ids parse_urls fetch_apis ipv_6_address"
+    ds = lance.write_dataset(
+        pa.table({"id": range(5), "code": [camel, "ids user", None, "", snake]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    ds.create_scalar_index(
+        "code",
+        "INVERTED",
+        analyzer="code",
+        split_identifiers=True,
+        preserve_original=preserve_original,
+        with_position=True,
+    )
+    ds.insert(pa.table({"id": [5], "code": [camel]}))
+    for optimized in (False, True):
+        if optimized:
+            ds.optimize.optimize_indices()
+        ds = lance.dataset(tmp_path)
+        for text in [
+            "userIDs",
+            "userIds",
+            "user_ids",
+            "parseUrls",
+            "fetchApis",
+            "ipv_6_address",
+        ]:
+            phrase = PhraseQuery(text, "code")
+            rows = ds.to_table(columns=["id"], full_text_query=phrase)
+            assert sorted(rows["id"].to_pylist()) == [0, 4, 5], text
+            query = MatchQuery(text, "code", operator=FullTextOperator.AND, fuzziness=0)
+            rows = ds.to_table(columns=["id"], full_text_query=query)
+            expected = (
+                [0, 1, 4, 5]
+                if text in ("userIDs", "userIds", "user_ids")
+                else [0, 4, 5]
+            )
+            assert sorted(rows["id"].to_pylist()) == expected, text
+        for term, expected in [("url", [0, 5]), ("api", [0, 5]), ("ds", [])]:
+            rows = ds.to_table(columns=["id"], full_text_query=MatchQuery(term, "code"))
+            assert sorted(rows["id"].to_pylist()) == expected, term
+
+
 @pytest.mark.parametrize("block_size", [128, 256])
 def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_size):
     table = pa.table({"code": ["GetUserName", "GetUserEmail", "user"]})

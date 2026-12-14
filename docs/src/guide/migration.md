@@ -22,6 +22,14 @@ increments the shared major version number.
   with the original options. Indices with the default `split_identifiers=False`
   need no rebuild. See [Maintain full-text indexes](full_text_search.md#maintain-full-text-indexes).
 
+* The code analyzer also keeps plural acronyms together when splitting
+  identifiers. A query for `user_ids` now matches `userIDs`, and both `URL`
+  and `URLs` match `parseURLs`. It also keeps `IPv` together in `IPv6Address`.
+  Rebuild existing code indices with `split_identifiers=True` and the same
+  options as above. With either value of `preserve_original`, AND and phrase
+  queries can miss older rows until the rebuild because their stored subwords
+  and positions differ.
+
 * Full-text dataset searches previously treated Python's `fuzziness=None` and
   Java's `Optional.empty()` as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact
