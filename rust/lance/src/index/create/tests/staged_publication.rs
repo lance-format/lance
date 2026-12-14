@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::index::provenance::STAGED_COVERAGE_FILE;
+use crate::utils::test::copy_test_data_to_tmp;
+use lance_index::scalar::inverted::METADATA_FILE;
 
 async fn write_staged_publication_fixture(uri: &str) -> Dataset {
     let batch = create_text_batch(0, 20);
@@ -56,6 +58,62 @@ async fn stage_fts_fragment(dataset: &mut Dataset, fragment: u32) -> IndexMetada
         .execute_uncommitted()
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn test_fts_rejects_staging_only_segment() {
+    let mut dataset = write_staged_publication_fixture("memory://").await;
+    let mut segment = stage_fts_fragment(&mut dataset, 0).await;
+    let directory = dataset.indices_dir().join(segment.uuid.to_string());
+    let store = &dataset.table_state.object_store;
+    // Recreate the v15 worker layout without a build receipt or root metadata.
+    store
+        .delete(&directory.clone().join(STAGED_COVERAGE_FILE))
+        .await
+        .unwrap();
+    let staging = directory.clone().join("staging");
+    for file in segment.files.as_mut().unwrap() {
+        let src = directory.clone().join(file.path.as_str());
+        if file.path == METADATA_FILE {
+            file.path = format!("part_0_{METADATA_FILE}");
+        }
+        store
+            .rename(&src, &staging.clone().join(file.path.as_str()))
+            .await
+            .unwrap();
+        file.path = format!("staging/{}", file.path);
+    }
+
+    let version = dataset.version_id();
+    let merge = dataset
+        .merge_existing_index_segments(vec![segment.clone()])
+        .await
+        .unwrap_err();
+    let commit = dataset
+        .commit_existing_index_segments("text_idx", "text", vec![segment])
+        .await
+        .unwrap_err();
+    for error in [merge, commit] {
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("no root metadata.lance"),
+            "{error}"
+        );
+    }
+    assert_eq!(dataset.version_id(), version);
+}
+
+#[tokio::test]
+async fn test_fts_accepts_legacy_segment_root() {
+    let dir = copy_test_data_to_tmp("0.27.0/legacy_fts_index").unwrap();
+    let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let directory = dataset.indices_dir().join(uuid.to_string());
+    let files = list_index_files_with_sizes(&dataset.table_state.object_store, &directory)
+        .await
+        .unwrap();
+    assert!(!files.iter().any(|file| file.path == METADATA_FILE));
+    crate::index::scalar::inverted::validate_segment_root(uuid, &files).unwrap();
 }
 
 #[tokio::test]

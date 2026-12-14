@@ -248,8 +248,11 @@ pub(super) async fn build_index_metadata_from_segments(
                 file.file_metadata_size_bytes = Some(meta_size);
             }
         }
-        if is_inverted_index && !covering_fields.is_empty() {
-            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        if is_inverted_index {
+            scalar::inverted::validate_segment_root(uuid, &files)?;
+            if !covering_fields.is_empty() {
+                files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            }
         }
         Ok::<_, Error>(IndexMetadata {
             uuid,

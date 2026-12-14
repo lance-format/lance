@@ -1157,6 +1157,23 @@ fn single_segment_keeps_row_addresses(
     }
 }
 
+/// Older workers can leave only `staging/part_*` files. Readers need
+/// either the partition manifest or the legacy unpartitioned token dictionary.
+pub(crate) fn validate_segment_root(
+    uuid: Uuid,
+    files: &[lance_table::format::IndexFile],
+) -> Result<()> {
+    if !files
+        .iter()
+        .any(|file| matches!(file.path.as_str(), METADATA_FILE | TOKENS_FILE))
+    {
+        return Err(Error::invalid_input(format!(
+            "FTS segment {uuid} has no root {METADATA_FILE} or {TOKENS_FILE}. Rebuild it as an independent segment."
+        )));
+    }
+    Ok(())
+}
+
 /// Reuse a complete segment under its own UUID when its row addresses still apply.
 async fn promote_segment(
     dataset: &Dataset,
@@ -1165,6 +1182,7 @@ async fn promote_segment(
 ) -> Result<IndexMetadata> {
     let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
     let mut files = index_files_to_table(store.list_files_with_sizes().await?);
+    validate_segment_root(segment.uuid, &files)?;
     // Directory listings do not carry metadata-tail sizes from the writer.
     let metadata_sizes = segment
         .files
