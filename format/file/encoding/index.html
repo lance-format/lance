@@ -1717,7 +1717,7 @@ on a per-value basis. We use ☑️ to mark a technique that is applied on a per
 </tr>
 <tr>
 <td>Fsst</td>
-<td>❓</td>
+<td>✅ (2.3)</td>
 <td>✅ (2.1)</td>
 <td>✅ (2.1)</td>
 </tr>
@@ -2048,6 +2048,20 @@ algorithm that we apply to variable-width data.</p>
 This is for historical reasons and is not ideal and will likely change in future versions.</p>
 <p>When FSST is applied in a mini-block context we simply compress the data and let the underlying compressor (always
 <code>Variable</code> at the moment) handle the chunking.</p>
+<p>In Lance 2.3, a chunked page can store its variable-width dictionary items as one <code>Fsst</code> block.
+<code>Fsst.values</code> is <code>Variable</code> with uncompressed <code>Flat</code> offsets and no values compression. The single
+payload starts with two little-endian integers of the offset width (32 or 64 bits). The first
+records that width in bits and the second is the byte position of the data region, measured from
+the start of the block. Between the header and data are exactly <code>num_items + 1</code> nondecreasing
+signed little-endian offsets into the encoded data, starting at zero and ending at its byte length. Equal offsets
+represent an empty item. Page levels carry nulls separately from dictionary items.</p>
+<p>The 2,312-byte <code>Fsst.symbol_table</code> starts with a little-endian 64-bit header. From low to high
+it contains the symbol count N, terminator, suffix limit and enabled flag (0 or 1, one byte each), then
+<code>0x46535354</code> (32 bits). Next come N eight-byte symbol slots and N one-byte lengths (1–8),
+followed by unused space. When enabled, decode each item independently. For a code i below N,
+emit the first length[i] bytes of slot i. Code 255 emits the next byte literally
+within the same item. Other codes and incomplete escapes are invalid. When disabled, copy each
+item verbatim. The writer disables substitution for fewer than 32 KiB of dictionary data.</p>
 <h3 id="run-length-encoding-rle">Run Length Encoding (RLE)<a class="headerlink" href="#run-length-encoding-rle" title="Permanent link">&para;</a></h3>
 <p>Run length encoding is a compression technique that compresses large runs of identical values into an array
 of values and an array of run lengths. This is currently used in the mini-block context. To determine if we
@@ -2376,9 +2390,9 @@ options. However, they can also be set in the field metadata in the schema.</p>
 </tr>
 <tr>
 <td><code>lance-encoding:dict-values-compression</code></td>
-<td><code>lz4</code>, <code>zstd</code>, <code>none</code></td>
+<td><code>lz4</code>, <code>zstd</code>, <code>none</code>, <code>fsst</code></td>
 <td><code>lz4</code></td>
-<td>Select general compression scheme for dictionary values</td>
+<td>Select dictionary item compression (<code>fsst</code> for variable-width blocks in 2.3)</td>
 </tr>
 <tr>
 <td><code>lance-encoding:dict-values-compression-level</code></td>
@@ -2569,7 +2583,7 @@ For example, <code>List&lt;u32&gt;</code> can use dictionary encoding for its <c
 <h4 id="dictionary-values-compression">Dictionary Values Compression<a class="headerlink" href="#dictionary-values-compression" title="Permanent link">&para;</a></h4>
 <p>Dictionary values are compressed through the block-compression path and have their own configuration:</p>
 <ul>
-<li><code>lance-encoding:dict-values-compression</code>: <code>lz4</code>, <code>zstd</code>, <code>none</code></li>
+<li><code>lance-encoding:dict-values-compression</code>: <code>lz4</code>, <code>zstd</code>, <code>none</code>, or <code>fsst</code> for variable-width dictionary blocks in 2.3</li>
 <li><code>lance-encoding:dict-values-compression-level</code>: optional scheme-specific level</li>
 </ul>
 <p>Environment-variable fallbacks:</p>
@@ -2583,6 +2597,8 @@ For example, <code>List&lt;u32&gt;</code> can use dictionary encoding for its <c
 <li>Environment variables (<code>LANCE_ENCODING_DICT_VALUES_*</code>)</li>
 <li>Default (<code>lz4</code>)</li>
 </ol>
+<p><code>fsst</code> selects the <a href="#fsst">FSST block</a> when a chunked page uses a variable-width dictionary. It has no
+compression level and does not force dictionary encoding.</p>
 <p><code>none</code> disables general (opaque) compression for dictionary values. For fixed-width dictionary values, structural
 encodings such as RLE or bitpacking may still be selected when beneficial.</p>
 <h4 id="packed-struct-encoding">Packed Struct Encoding<a class="headerlink" href="#packed-struct-encoding" title="Permanent link">&para;</a></h4>
