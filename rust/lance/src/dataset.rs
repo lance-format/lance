@@ -266,10 +266,13 @@ pub struct Dataset {
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
+    /// Pin successful FTS coverage verification across planning and execution.
+    /// A build's historical transaction may disappear while a query is running.
+    pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
-    pub(crate) staged_indices: Option<Arc<Vec<IndexMetadata>>>,
+    pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -560,6 +563,7 @@ impl Dataset {
             session,
             index_cache,
             opened_vector_indices: Arc::default(),
+            fts_coverage_withdrawals: Arc::default(),
             filter_schema: Default::default(),
             staged_indices: None,
         }
@@ -616,6 +620,7 @@ impl Dataset {
             .set_manifest(&mut self.manifest, manifest, manifest_location);
         // Drop any cached live index references tied to the previous snapshot.
         self.opened_vector_indices = Arc::default();
+        self.fts_coverage_withdrawals = Arc::default();
         self.filter_schema = Default::default();
         self.staged_indices = None;
     }
@@ -3586,6 +3591,8 @@ impl Dataset {
     ///   credentials of the target account).
     ///
     /// Shared files are read with the source snapshot's registered base bindings.
+    /// If distinct source files map to the same destination path, this returns an
+    /// invalid-input error before copying any files.
     /// Object-store streaming defaults to at most four concurrent file copies;
     /// `LANCE_DEEP_CLONE_STREAM_CONCURRENCY` overrides that limit for this operation.
     pub async fn deep_clone(
@@ -3797,6 +3804,20 @@ impl Dataset {
                         index.base_id,
                     ));
                 }
+            }
+        }
+        // Flattening registered bases must not let distinct objects overwrite
+        // each other. Repeated references to the same source are safe.
+        let mut sources_by_destination = HashMap::with_capacity(file_paths.len());
+        for (destination, source, base_id) in &file_paths {
+            if let Some(previous) = sources_by_destination.insert(destination, (source, base_id))
+                && previous != (source, base_id)
+            {
+                return Err(Error::invalid_input(format!(
+                    "Cannot deep clone: destination '{destination}' has conflicting sources \
+                     '{}' (base_id {:?}) and '{source}' (base_id {base_id:?})",
+                    previous.0, previous.1
+                )));
             }
         }
         Ok(file_paths)

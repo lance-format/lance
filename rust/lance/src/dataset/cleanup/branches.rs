@@ -68,6 +68,17 @@ impl<'a> CleanupTask<'a> {
         let state = &self.dataset.table_state;
         Ok(
             try_join_all(source_versions.into_iter().map(|version| async move {
+                // A version-only policy decides expiry from the version number
+                // alone, so the read survives only for its side effects: the
+                // location stat and the manifest read surface a persistent
+                // error before anything is deleted. With
+                // `clean_referenced_branches`, descendant cleanup deletes files
+                // before the main sweep reaches this manifest, so keep the read
+                // to abort first. Without a cascade nothing deletes before the
+                // sweep reads it, which makes the read redundant.
+                if !self.policy.clean_referenced_branches && expiry.is_old_by_version(version) {
+                    return Ok(Some(version));
+                }
                 let manifest = if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {

@@ -29,6 +29,24 @@ pub(super) struct StructuralProjection {
 }
 
 impl StructuralProjection {
+    /// Includes placeholders, restored validity and per-layer Arrow allocation padding.
+    pub fn estimate(
+        &self,
+        max_items: u64,
+        structural_layers: usize,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let bytes = super::field::empty_materialization_bytes(
+            &self.data_type,
+            max_items,
+            super::field::EmptyMaterialization::Projected,
+        )?;
+        let bytes = (structural_layers as u64)
+            .checked_mul(64)
+            .and_then(|padding| bytes.checked_add(padding))
+            .ok_or_else(|| Error::not_supported("Projected buffers overflowed u64"))?;
+        Ok(crate::decoder::RepeatedSizeEstimate { bytes, max_items })
+    }
+
     pub fn placeholder_values(&self, len: u64) -> Result<DataBlock> {
         if matches!(&self.data_type, DataType::Struct(fields) if fields.is_empty()) {
             return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
@@ -185,8 +203,11 @@ impl EncodingsIo for StructuralMetadataIo {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::StructuralMetadataIo;
+    use super::{StructuralMetadataIo, StructuralProjection};
     use crate::EncodingsIo;
+    use crate::decoder::ListReadMode;
+    use arrow_array::Array;
+    use arrow_schema::{DataType, Field};
     use bytes::Bytes;
     use futures::{FutureExt, future::BoxFuture};
     use lance_core::Result;
@@ -195,6 +216,37 @@ pub(super) mod tests {
         ops::Range,
         sync::{Arc, Mutex},
     };
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[case::dictionary(DataType::Dictionary(
+        Box::new(DataType::Int8),
+        Box::new(DataType::LargeUtf8)
+    ))]
+    #[case::fsl(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::LargeUtf8, true)),
+        3
+    ))]
+    #[case::structure(DataType::Struct(vec![Field::new("value", DataType::LargeUtf8, true)].into()))]
+    fn test_plan_decoded_bytes_projected_placeholder_capacity(
+        #[case] data_type: DataType,
+        #[values(0, 1, 100, 1024)] rows: u64,
+    ) {
+        let projection = StructuralProjection {
+            mode: ListReadMode::Length,
+            data_type: data_type.clone(),
+        };
+        let bound = projection.estimate(rows, 0).unwrap().bytes;
+        let data = projection.placeholder_values(rows).unwrap();
+        let array = arrow_array::make_array(data.into_arrow(data_type, true).unwrap());
+        assert!(
+            bound >= array.get_buffer_memory_size() as u64,
+            "planned {bound}, retained {}",
+            array.get_buffer_memory_size()
+        );
+        assert!(projection.estimate(u64::MAX, 0).is_err());
+    }
 
     #[derive(Debug)]
     pub struct GuardIo {

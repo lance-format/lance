@@ -1959,17 +1959,18 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// `chunk_buffers` is the raw buffer data for this chunk (as stored in the file).
     /// `offset_in_chunk` is the number of rows already consumed from the start of the chunk.
     ///
-    /// The default implementation returns `None`, indicating no reliable bound is
-    /// available without decompression. Implementations for variable-width types
+    /// The default implementation delegates to [`Self::decoded_size_bytes`], which
+    /// returns `Some` for fixed-width codecs whose output size depends solely on
+    /// `num_rows` and `None` otherwise. Implementations for variable-width types
     /// (e.g. binary) should override this to read the offset table from
     /// `chunk_buffers` directly.
     fn decoded_bytes_from_chunk(
         &self,
         _chunk_buffers: &[crate::buffer::LanceBuffer],
         _offset_in_chunk: u64,
-        _num_rows: u64,
+        num_rows: u64,
     ) -> Option<u64> {
-        None
+        self.decoded_size_bytes(num_rows)
     }
 
     /// Estimates decoded bytes for a selected range in a chunk containing `num_values` items.
@@ -2061,6 +2062,19 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
 pub trait FixedPerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// Decompress one or more values
     fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock>;
+
+    /// Whether every decoded value is explicitly all-null, independent of input.
+    /// This lets field planning account for schema-based null materialization.
+    fn is_all_null(&self) -> bool {
+        false
+    }
+
+    /// A conservative bound on decoded DataBlock buffers. Unlike
+    /// `decoded_size_bytes`, this need not describe an exact builder reservation.
+    /// Logical field restoration accounts for Arrow offsets and validity separately.
+    fn decoded_size_bound(&self, num_values: u64) -> Option<u64> {
+        self.decoded_size_bytes(num_values)
+    }
 
     /// Estimated inline + owned heap memory footprint of this decompressor.
     fn estimated_size_bytes(&self) -> usize {
@@ -2160,16 +2174,6 @@ pub trait VariablePerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// size headers (LZ4, Zstd), or apply a fixed multiplier (FSST, plain).
     ///
     /// Returns `None` when no exact count or reliable upper bound is available.
-    ///
-    /// # Known gaps (byte-budget planning accuracy)
-    ///
-    /// The following cases currently return `None`:
-    ///
-    /// - **`PackedStructVariablePerValueDecompressor`** (full-zip path): packed struct
-    ///   layout is a column-to-row transformation rather than compression, so the
-    ///   decompressed size equals the sum of per-field decoded sizes.  We do not yet
-    ///   walk the field descriptors to compute this; the decompressor currently
-    ///   returns `None`.
     fn decompressed_size(
         &self,
         _data: &[u8],

@@ -3631,13 +3631,14 @@ impl Dataset {
             namespace_client_managed_versioning,
             commit_timeout,
             base_store_params,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, append_idempotency_property = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3652,6 +3653,7 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        append_idempotency_property: Option<String>,
     ) -> PyResult<Self> {
         let base_store_params = base_store_params.map(base_store_params_from_options);
         let mut rust_transaction = transaction.extract::<PyLance<Transaction>>()?.0;
@@ -3777,6 +3779,10 @@ impl Dataset {
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
             .with_timeout(commit_timeout);
+
+        if let Some(property) = append_idempotency_property {
+            builder = builder.with_append_idempotency_property(property);
+        }
 
         match transaction.getattr("_staged_merge_write") {
             Ok(write) if !write.is_none() => {
@@ -4356,22 +4362,20 @@ impl Dataset {
     ///
     /// Returns None if the transaction file does not exist.
     #[pyo3(signature = (version))]
-    fn read_transaction(&mut self, version: u64) -> PyResult<Option<PyLance<Transaction>>> {
-        let new_self = self.ds.as_ref().clone();
+    fn read_transaction(&self, version: u64) -> PyResult<Option<PyLance<Transaction>>> {
         let transaction = rt()
-            .block_on(None, new_self.read_transaction_by_version(version))?
+            .block_on(None, self.ds.read_transaction_by_version(version))?
             .map_err(|err| PyIOError::new_err(err.to_string()))?;
         Ok(transaction.map(PyLance))
     }
 
     #[pyo3(signature = (recent_transactions=10))]
     fn get_transactions(
-        &mut self,
+        &self,
         recent_transactions: usize,
     ) -> PyResult<Vec<Option<PyLance<Transaction>>>> {
-        let new_self = self.ds.as_ref().clone();
         let transactions = rt()
-            .block_on(None, new_self.get_transactions(recent_transactions))?
+            .block_on(None, self.ds.get_transactions(recent_transactions))?
             .map_err(|err| PyIOError::new_err(err.to_string()))?;
 
         Ok(transactions.into_iter().map(|t| t.map(PyLance)).collect())

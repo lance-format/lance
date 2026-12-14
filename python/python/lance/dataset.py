@@ -5400,6 +5400,7 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         commit_timeout: Optional[timedelta] = _DEFAULT_COMMIT_TIMEOUT,
+        append_idempotency_property: Optional[str] = None,
     ) -> LanceDataset:
         """Create a new version of dataset
 
@@ -5427,12 +5428,13 @@ class LanceDataset(pa.dataset.Dataset):
             The base uri of the dataset, or the dataset object itself. Using
             the dataset object can be more efficient because it can re-use the
             file metadata cache.
-        operation: BaseOperation
-            The operation to apply to the dataset.  This describes what changes
-            have been made. See available operations under :class:`LanceOperation`.
+        operation: BaseOperation or Transaction
+            The operation to apply (see :class:`LanceOperation`) or a transaction
+            that includes the operation and its read version.
         read_version: int, optional
-            The version of the dataset that was used as the base for the changes.
-            This is not needed for overwrite or restore operations.
+            The base version for a bare operation. Optional for overwrite and
+            restore. For a Transaction, omit this argument or supply the same
+            value as ``Transaction.read_version``. A mismatch raises ``ValueError``.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
             atomic commits. Omit this for a namespace-managed destination.
@@ -5477,6 +5479,36 @@ class LanceDataset(pa.dataset.Dataset):
             Maximum time to wait for the commit operation (including retries on
             conflict) to complete. Defaults to 30 minutes. Pass ``None`` to
             disable the timeout entirely. Must be a positive duration.
+
+        append_idempotency_property : str, optional
+            Name of a transaction property whose nonempty value identifies a
+            logical append, for example ``"job_id"``. Requires an Append Transaction
+            on an existing dataset and a non-detached commit. Use a distinct
+            value for each append. Only versions after ``Transaction.read_version``
+            are checked. Preserve that version and the same property name and
+            value on retries. Retain the intervening history.
+            The first matching append on this branch wins even if files differ.
+            All writers of the logical append must use this option.
+
+            .. code-block:: python
+
+                txn = lance.Transaction(
+                    base.version,
+                    lance.LanceOperation.Append(fragments),
+                    transaction_properties={"job_id": "batch-42"},
+                )
+                try:
+                    version = lance.LanceDataset.commit(
+                        base, txn, append_idempotency_property="job_id"
+                    ).version
+                except lance.AppendAlreadyCommittedError as exc:
+                    version = exc.committed_version
+
+        Raises
+        ------
+        lance.AppendAlreadyCommittedError
+            The append already committed. Its original version is available
+            as ``committed_version``. No new version is published.
 
         Returns
         -------
@@ -5534,6 +5566,11 @@ class LanceDataset(pa.dataset.Dataset):
         # Storage options provider is automatically created in Rust when
         # namespace_client and table_id are provided
         if isinstance(operation, Transaction):
+            if read_version is not None and read_version != operation.read_version:
+                raise ValueError(
+                    f"read_version ({read_version}) does not match "
+                    f"Transaction.read_version ({operation.read_version})"
+                )
             if commit_message is not None:
                 raise ValueError(
                     "commit_message is not supported when calling commit with "
@@ -5554,8 +5591,14 @@ class LanceDataset(pa.dataset.Dataset):
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
                 base_store_params=base_store_params,
+                append_idempotency_property=append_idempotency_property,
             )
         elif isinstance(operation, LanceOperation.BaseOperation):
+            if append_idempotency_property is not None:
+                raise ValueError(
+                    "append_idempotency_property requires a Transaction with "
+                    "transaction_properties"
+                )
             new_ds = _Dataset.commit(
                 base_uri,
                 operation,

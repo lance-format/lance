@@ -202,6 +202,13 @@ def _to_tensor(
     return ret
 
 
+def _from_numpy(data: np.ndarray) -> torch.Tensor:
+    # PyTorch cannot represent negative strides, even on a size-one axis.
+    if any(stride < 0 for stride in data.strides):
+        data = data.copy()
+    return torch.from_numpy(data)
+
+
 class TensorDataset(torch.utils.data.Dataset):
     """A PyTorch Dataset that wraps over a tensor, returns in batches.
 
@@ -214,7 +221,7 @@ class TensorDataset(torch.utils.data.Dataset):
     ):
         super().__init__(*args, **kwargs)
         if _check_for_numpy(data) and isinstance(data, np.ndarray):
-            data = torch.from_numpy(data)
+            data = _from_numpy(data)
         self._data: torch.Tensor = data
         self._batch_size = batch_size
 
@@ -300,9 +307,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
             The names of the column to read, by default None, which means reading all
             columns.
         filter : str, optional
-            If set, only rows that match the filter will be read.  Currently, this
-            can only be used when doing a full scan (`sampler` is None and
-            shard_granularity is None or "fragment" and `samples` is None)
+            Yield rows matching this predicate. To shuffle matching rows across
+            ranks each epoch, pass a :class:`lance.sampler.ShardedBatchSampler`
+            with ``materialize_row_ids=True`` and ``randomize=True`` and call
+            ``sampler.set_epoch(epoch)`` before iterating.
         cache : str or bool, optional
             If set true, the dataset will be cached on disk from the first iteration.
             The following iterations will read from the cache.

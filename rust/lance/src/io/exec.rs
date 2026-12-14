@@ -117,4 +117,7 @@ impl FragmentIdColumn {
 ///
 /// This does not include changes to the behavior of the nodes unless that behavior is a change
 /// in semantic meaning.
-pub const LANCE_RELATIONAL_ALGEBRA_VERSION: u32 = 1;
+///
+/// Version 2 adds the mask domain to index results. Upgrade consumers before
+/// allowing version 2 producers to send results across a plan boundary.
+pub const LANCE_RELATIONAL_ALGEBRA_VERSION: u32 = 2;

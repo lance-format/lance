@@ -210,11 +210,16 @@ async fn distributed_rewrite_preserves_rows_and_lineage(
 
 #[tokio::test]
 async fn forced_binary_copy_preserves_source_pages() {
+    use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
+
+    // Cross the per-task reader limit and verify the reopened suffix too.
+    const FILES: usize = 17;
+    const ROWS: usize = FILES * 4;
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut table = write(
         uri,
-        record_batch!(("value", Int32, (0..12).collect::<Vec<i32>>())).unwrap(),
+        record_batch!(("value", Int32, (0..ROWS as i32).collect::<Vec<_>>())).unwrap(),
         &WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_3),
             max_rows_per_file: 4,
@@ -223,11 +228,14 @@ async fn forced_binary_copy_preserves_source_pages() {
         },
     )
     .await;
-    assert_eq!(table.count_fragments(), 3);
+    assert_eq!(table.count_fragments(), FILES);
+    let inputs = table.fragments().clone();
+    let store = table.object_store(None).await.unwrap();
+    let _ = store.io_stats_incremental();
     let metrics = compact_files(
         &mut table,
         CompactionOptions {
-            target_rows_per_fragment: 12,
+            target_rows_per_fragment: ROWS,
             compaction_mode: Some(CompactionMode::ForceBinaryCopy),
             ..Default::default()
         },
@@ -235,7 +243,19 @@ async fn forced_binary_copy_preserves_source_pages() {
     .await
     .unwrap();
     assert_eq!(metrics.fragments_added, 1);
-    assert_eq!(metrics.fragments_removed, 3);
+    assert_eq!(metrics.fragments_removed, FILES);
+
+    let io = store.io_stats_incremental();
+    let constrained = constrained_cgroup_limit_bytes(cgroup_memory_limit_bytes()).is_some();
+    for (i, fragment) in inputs.iter().enumerate() {
+        let path = &fragment.files[0].path;
+        let reads = io
+            .requests
+            .iter()
+            .filter(|r| r.range.is_some() && r.path.as_ref().ends_with(path.as_str()))
+            .count();
+        assert_eq!(reads, if constrained || i >= 16 { 2 } else { 1 }, "{path}");
+    }
 
     let reopened = Table::open(uri).await.unwrap();
     let file = &reopened.fragments()[0].files[0];
@@ -255,14 +275,14 @@ async fn forced_binary_copy_preserves_source_pages() {
         .iter()
         .map(|page| page.num_rows)
         .collect::<Vec<_>>();
-    assert_eq!(page_rows, [4, 4, 4]);
+    assert_eq!(page_rows, [4; FILES]);
     let projection = reopened
         .schema()
         .project_preserve_system_columns(&["value", ROW_ID])
         .unwrap();
-    let offsets = (0..12).collect::<Vec<_>>();
+    let offsets = (0..ROWS as u64).collect::<Vec<_>>();
     let batch = reopened.take(&offsets, &projection).await.unwrap();
-    assert_eq!(values(&batch), (0..12).collect::<Vec<_>>());
+    assert_eq!(values(&batch), (0..ROWS as i32).collect::<Vec<_>>());
     assert_eq!(system_values(&batch, ROW_ID), offsets);
 }
 

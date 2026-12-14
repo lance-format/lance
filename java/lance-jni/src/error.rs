@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::Utf8Error;
 
 use arrow_schema::ArrowError;
-use jni::{JNIEnv, errors::Error as JniError};
+use jni::{JNIEnv, errors::Error as JniError, objects::JThrowable};
 use lance::Error as LanceError;
 use lance_namespace::error::NamespaceError;
 use serde_json::Error as JsonError;
@@ -20,6 +20,7 @@ pub enum JavaExceptionClass {
     AlreadyInException,
     LanceNamespaceException,
     LanceTimeoutException,
+    AppendAlreadyCommittedException(i64),
     DatasetNotFoundException,
     DatasetAlreadyExistsException,
 }
@@ -35,6 +36,7 @@ impl JavaExceptionClass {
             // Included for display purposes.  This is not a real exception.
             Self::AlreadyInException => "AlreadyInException",
             Self::LanceNamespaceException => "org/lance/namespace/errors/LanceNamespaceException",
+            Self::AppendAlreadyCommittedException(_) => "org/lance/AppendAlreadyCommittedException",
             Self::LanceTimeoutException => "org/lance/LanceTimeoutException",
             Self::DatasetNotFoundException => "org/lance/DatasetNotFoundException",
             Self::DatasetAlreadyExistsException => "org/lance/DatasetAlreadyExistsException",
@@ -112,6 +114,16 @@ impl Error {
             return;
         }
 
+        if let JavaExceptionClass::AppendAlreadyCommittedException(version) = self.java_class {
+            if let Err(error) = env
+                .new_object(self.java_class.as_str(), "(J)V", &[version.into()])
+                .and_then(|exception| env.throw(JThrowable::from(exception)))
+            {
+                Self::from(error).throw(env);
+            }
+            return;
+        }
+
         // For namespace errors, throw the specific LanceNamespaceException
         if self.java_class == JavaExceptionClass::LanceNamespaceException
             && let Some(code) = self.namespace_error_code
@@ -179,8 +191,7 @@ impl Error {
         };
 
         // Throw the exception
-        env.throw(jni::objects::JThrowable::from(exception))
-            .map_err(|_| ())?;
+        env.throw(JThrowable::from(exception)).map_err(|_| ())?;
 
         Ok(())
     }
@@ -210,6 +221,17 @@ impl std::fmt::Display for Error {
 
 impl From<LanceError> for Error {
     fn from(err: LanceError) -> Self {
+        if let Some(version) = err.append_already_committed_version() {
+            return match i64::try_from(version) {
+                Ok(version) => Self::new(
+                    err.to_string(),
+                    JavaExceptionClass::AppendAlreadyCommittedException(version),
+                ),
+                Err(_) => Self::runtime_error(format!(
+                    "Committed version {version} exceeds the Java long range"
+                )),
+            };
+        }
         let backtrace_suffix = err
             .backtrace()
             .map(|bt| format!("\n\nRust backtrace:\n{}", bt))

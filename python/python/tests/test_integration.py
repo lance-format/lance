@@ -22,16 +22,14 @@ def test_duckdb_filter_on_rowid(tmp_path):
 
 
 def test_duckdb_pushdown_extension_types(tmp_path):
-    # large_binary is reported by pyarrow as a substrait extension type.  Datafusion
-    # does not currently handle these extension types.  This should be ok as long
-    # as the filter isn't accessing the column with the extension type.
-    #
-    # Lance works around this by removing any columns with extension types from the
-    # schema it gives to duckdb.
+    # PyArrow encodes unsigned integers and large strings/binaries as Arrow's
+    # Substrait extension types. Polars writes every string column as large_string.
     tab = pa.table(
         {
             "filterme": [1, 2, 3],
             "largebin": pa.array([b"123", b"456", b"789"], pa.large_binary()),
+            "largestr": pa.array(["a", "b", "c"], pa.large_string()),
+            "unsigned": pa.array([1, 2, 2**64 - 1], pa.uint64()),
             "othercol": [4, 5, 6],
         }
     )
@@ -44,17 +42,6 @@ def test_duckdb_pushdown_extension_types(tmp_path):
     actual = duckdb.query("SELECT * FROM ds WHERE othercol = 4").to_arrow_table()
     assert actual.to_pydict() == expected.to_pydict()
 
-    # Not the best error message but hopefully this is short lived until datafusion
-    # supports substrait extension types.
-    with pytest.raises(
-        # Older versions of duckdb use duckdb.InvalidInputException and newer versions
-        # use duckdb.duckdb.Error but that part isn't really important so just check for
-        # Exception
-        Exception,
-        match="referenced a field that is not yet supported by Substrait conversion",
-    ):
-        duckdb.query("SELECT * FROM ds WHERE largebin = '456'").fetchall()
-
     # Unclear if all of these result in pushdown or not but they shouldn't error if
     # they do.
     for filt in [
@@ -63,6 +50,11 @@ def test_duckdb_pushdown_extension_types(tmp_path):
         "filterme IS NULL",
         "filterme IS NOT NULL",
         "filterme < 2",
+        "largebin = '456'",
+        "largestr = 'b'",
+        "largestr IN ('a', 'c')",
+        "unsigned > 1",
+        "unsigned = 18446744073709551615",
     ]:
         expected = duckdb.query(f"SELECT * FROM tab WHERE {filt}").to_arrow_table()
         actual = duckdb.query(f"SELECT * FROM ds WHERE {filt}").to_arrow_table()

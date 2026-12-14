@@ -2173,7 +2173,7 @@ const PLAN_BUILD_FIRST_PROBE_READS: usize = 4;
 /// once in its own `load_indices`, once in `missing_coverage_reason` -- and
 /// only a fault confined to the first probe produces the state this test is
 /// about.
-async fn open_with_budgeted_failing_reads(
+pub async fn open_with_budgeted_failing_reads(
     path: &str,
     suffix: String,
     budget: usize,

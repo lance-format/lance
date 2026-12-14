@@ -620,6 +620,11 @@ pub struct Scanner {
     /// Allow the scanner's explicit sort to use Arrow View keys.
     use_sort_key_views: bool,
 
+    /// Optional byte cap on individual input batches handed to `SortExec`
+    /// during value-sorted index training (protects formats without byte-bounded
+    /// decode and wide/dictionary/view columns from exhausting small sort pools).
+    sort_input_batch_bytes: Option<usize>,
+
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,

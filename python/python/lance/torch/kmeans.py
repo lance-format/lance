@@ -17,7 +17,7 @@ from lance.log import LOGGER
 from lance.util import MetricType, _normalize_metric_type
 
 from . import _to_device, preferred_device
-from .data import TensorDataset
+from .data import TensorDataset, _from_numpy
 from .distance import dot_distance, l2_distance
 
 __all__ = ["KMeans"]
@@ -105,7 +105,7 @@ class KMeans:
             np_tensor = values.to_numpy(zero_copy_only=False).reshape(-1, dim)
             data = torch.from_numpy(np_tensor)
         elif _check_for_numpy(data) and isinstance(data, np.ndarray):
-            data = torch.from_numpy(data)
+            data = _from_numpy(data)
         elif isinstance(data, torch.Tensor):
             # Good type
             pass
@@ -117,7 +117,7 @@ class KMeans:
 
         return _to_device(data, self.device)
 
-    def _random_init(self, data: Union[torch.Tensor, np.ndarray]):
+    def _random_init(self, data: torch.Tensor):
         """Random centroid initialization."""
         if self.centroids is not None:
             LOGGER.debug("KMeans centroids already initialized")
@@ -126,14 +126,10 @@ class KMeans:
         if self.init != "random":
             raise ValueError(f"Unsupported init={self.init!r}, expected 'random'")
 
-        is_numpy = _check_for_numpy(data) and isinstance(data, np.ndarray)
-        if is_numpy or (_check_for_torch(data) and isinstance(data, torch.Tensor)):
-            # Use the seed when given; otherwise keep the global NumPy generator.
-            rng = np.random if self.seed is None else np.random.default_rng(self.seed)
-            indices = rng.choice(data.shape[0], self.k)
-            if is_numpy:
-                data = torch.from_numpy(data)
-            self.centroids = data[indices]
+        # Use the seed when given; otherwise keep the global NumPy generator.
+        rng = np.random if self.seed is None else np.random.default_rng(self.seed)
+        indices = rng.choice(data.shape[0], self.k)
+        self.centroids = data[indices]
 
     def fit(
         self,
@@ -167,9 +163,9 @@ class KMeans:
                 data = np.stack(data.to_numpy(zero_copy_only=False))
         elif isinstance(data, pa.FixedShapeTensorArray):
             data = data.to_numpy_ndarray()
-        if (_check_for_torch(data) and isinstance(data, torch.Tensor)) or (
-            _check_for_numpy(data) and isinstance(data, np.ndarray)
-        ):
+        if _check_for_numpy(data) and isinstance(data, np.ndarray):
+            data = _from_numpy(data)
+        if _check_for_torch(data) and isinstance(data, torch.Tensor):
             self._random_init(data)
             data = TensorDataset(data, batch_size=10240)
 
@@ -270,7 +266,9 @@ class KMeans:
                 chunk = chunk[valid_mask]
                 ids = ids[valid_mask]
 
-            total_dist += dists.nansum()
+            # A float16 batch sum can overflow before reaching total_dist.
+            sum_dtype = torch.float32 if dists.dtype == torch.float16 else None
+            total_dist += dists.nansum(dtype=sum_dtype)
             if ones.shape[0] < ids.shape[0]:
                 ones = torch.ones(len(ids), out=ones, device=self.device)
 
@@ -320,8 +318,13 @@ class KMeans:
     def transform(
         self, data: Union[pa.Array, np.ndarray, torch.Tensor]
     ) -> torch.Tensor:
-        """Transform the input data to cluster ids for each row."""
+        """Return a cluster ID per row, with -1 for null fixed-size lists."""
         assert self.centroids is not None
 
-        data = self._to_tensor(data)
-        return self._transform(data)[0]
+        ids = self._transform(self._to_tensor(data))[0]
+        if isinstance(data, pa.FixedSizeListArray) and data.null_count:
+            # The child values used for distance computation do not carry the
+            # parent list's validity bitmap.
+            mask = torch.from_numpy(data.is_null().to_numpy(zero_copy_only=False))
+            ids.masked_fill_(mask.to(ids.device), -1)
+        return ids

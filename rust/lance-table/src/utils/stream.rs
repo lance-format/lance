@@ -679,6 +679,20 @@ pub fn wrap_with_row_id_and_delete(
     fragment_id: u32,
     config: RowIdAndDeletesConfig,
 ) -> ReadBatchFutStream {
+    wrap_with_row_id_and_delete_tasks(stream, fragment_id, config)
+        .map(|task| task.task)
+        .boxed()
+}
+
+/// Like [`wrap_with_row_id_and_delete`], preserving each task's pre-deletion physical
+/// row count (`ReadBatchTask.num_rows`) so callers such as `Updater` can keep
+/// `DeletionRestorer` aligned with variable-sized byte-budgeted batches.
+#[doc(hidden)]
+pub fn wrap_with_row_id_and_delete_tasks(
+    stream: ReadBatchTaskStream,
+    fragment_id: u32,
+    config: RowIdAndDeletesConfig,
+) -> ReadBatchTaskStream {
     let (row_id_cursor, use_dense_row_id_expansion) = config
         .row_id_sequence
         .as_ref()
@@ -700,7 +714,7 @@ fn wrap_with_row_id_and_delete_impl<const USE_DENSE_ROW_ID_EXPANSION: bool>(
     fragment_id: u32,
     config: RowIdAndDeletesConfig,
     mut row_id_cursor: Option<RowIdSequenceCursor>,
-) -> ReadBatchFutStream {
+) -> ReadBatchTaskStream {
     let config = Arc::new(config);
     let output_schema_cache = Arc::new(OnceLock::new());
     let mut row_id_chunk: Option<PrecomputedRowIdChunk> = None;
@@ -855,7 +869,7 @@ fn wrap_with_row_id_and_delete_impl<const USE_DENSE_ROW_ID_EXPANSION: bool>(
                     .map(Arc::new)
                 })
             });
-            batch_task
+            let task = batch_task
                 .task
                 .map(move |batch| {
                     apply_row_id_and_deletes_with_system_columns(
@@ -871,7 +885,8 @@ fn wrap_with_row_id_and_delete_impl<const USE_DENSE_ROW_ID_EXPANSION: bool>(
                         output_schema_cache.as_deref(),
                     )
                 })
-                .boxed()
+                .boxed();
+            ReadBatchTask { task, num_rows }
         })
         .boxed()
 }
