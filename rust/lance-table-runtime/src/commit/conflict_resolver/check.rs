@@ -120,8 +120,8 @@ impl<'a> TransactionRebase<'a> {
     ) -> Result<()> {
         // On a retry `since` is newer than what this transaction read, but it
         // was already checked against what came before.
-        let pending = Footprint::of(&self.transaction, since);
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
+            let pending = Footprint::of(&self.transaction, since);
             return self.check_window(&pending, since, latest, committed, |_| true);
         }
         let is_action_set = |index: usize| {
@@ -130,9 +130,15 @@ impl<'a> TransactionRebase<'a> {
                 Operation::CompositeOperation(_)
             )
         };
-        let windowed = !pending.is_opaque() && (0..committed.len()).any(is_action_set);
-        if windowed {
-            self.check_window(&pending, since, latest, committed, is_action_set)?;
+        // A named operation needs its footprint only to meet action sets, so
+        // most named commits skip building it.
+        let mut windowed = false;
+        if (0..committed.len()).any(is_action_set) {
+            let pending = Footprint::of(&self.transaction, since);
+            windowed = !pending.is_opaque();
+            if windowed {
+                self.check_window(&pending, since, latest, committed, is_action_set)?;
+            }
         }
         for (index, &(version, transaction)) in committed.iter().enumerate() {
             if windowed && is_action_set(index) {
