@@ -164,9 +164,23 @@ async fn fixture(
     fragment_rows: usize,
     with_wide_column: bool,
 ) -> (Dataset, Arc<Session>) {
-    let batches = (0..2)
-        .map(|fragment| {
-            let rows = fragment * fragment_rows..(fragment + 1) * fragment_rows;
+    fixture_with_fragments(directory, [fragment_rows; 2], with_wide_column, 1).await
+}
+
+async fn fixture_with_fragments(
+    directory: &TempStrDir,
+    fragment_rows: [usize; 2],
+    with_wide_column: bool,
+    budget_bytes: u64,
+) -> (Dataset, Arc<Session>) {
+    let batches = fragment_rows
+        .into_iter()
+        .scan(0, |start, count| {
+            let rows = *start..*start + count;
+            *start = rows.end;
+            Some(rows)
+        })
+        .map(|rows| {
             let column = Int32Array::from_iter(rows.clone().map(value));
             let mut columns = vec![("id", Arc::new(column) as ArrayRef)];
             if with_wide_column {
@@ -181,14 +195,15 @@ async fn fixture(
         arrow_array::RecordBatchIterator::new(batches, schema),
         directory.as_str(),
         Some(WriteParams {
-            max_rows_per_file: fragment_rows,
+            max_rows_per_file: fragment_rows.into_iter().max().unwrap(),
             data_storage_version: Some(LanceFileVersion::V2_2),
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    let session = Arc::new(Session::default().with_read_memory_budget(ReadMemoryBudget::new(1)));
+    let session =
+        Arc::new(Session::default().with_read_memory_budget(ReadMemoryBudget::new(budget_bytes)));
     let dataset = DatasetBuilder::from_uri(directory.as_str())
         .with_session(session.clone())
         .load()
@@ -237,6 +252,55 @@ fn verify(batch: &RecordBatch, start: usize, rows: usize) {
             .iter()
             .eq((start..start + rows).map(value))
     );
+}
+
+#[tokio::test]
+async fn accounted_scan_splits_large_fragments_into_batch_sized_units() {
+    const BATCH_SIZE: usize = 1024;
+    const ROW_COUNTS: [usize; 2] = [4 * BATCH_SIZE, 259];
+    const CAP: usize = 4 * 1024 * 1024;
+    let directory = TempStrDir::default();
+    let (dataset, session) =
+        fixture_with_fragments(&directory, ROW_COUNTS, false, CAP as u64).await;
+    assert_eq!(
+        dataset
+            .fragments()
+            .iter()
+            .map(|fragment| fragment.physical_rows.unwrap())
+            .collect::<Vec<_>>(),
+        ROW_COUNTS,
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(CAP));
+    let context = context(pool.clone());
+    let tasks = DataFusionMemoryReserver::from_context(&context)
+        .unwrap()
+        .unwrap()
+        .task_group()
+        .unwrap();
+    let plan = plan(&dataset, BATCH_SIZE, None).await;
+    let mut output = plan.execute(0, context.clone()).unwrap();
+    for (batch_index, rows) in [
+        BATCH_SIZE,
+        BATCH_SIZE,
+        BATCH_SIZE,
+        BATCH_SIZE,
+        ROW_COUNTS[1],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let batch = output.try_next().await.unwrap().unwrap();
+        verify(&batch, batch_index * BATCH_SIZE, rows);
+    }
+    assert!(output.try_next().await.unwrap().is_none());
+    drop((output, plan, context));
+    tasks.wait().await;
+    assert_eq!(session.read_budget().unwrap().reserved_bytes(), 0);
+    assert_eq!(pool.reserved(), 0);
+    MemoryConsumer::new("reuse scan capacity")
+        .register(&pool)
+        .try_grow(CAP)
+        .unwrap();
 }
 
 #[tokio::test]
