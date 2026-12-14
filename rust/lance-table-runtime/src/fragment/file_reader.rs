@@ -19,7 +19,7 @@ use futures::{FutureExt, StreamExt, TryFutureExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result, datatypes::Schema};
-use lance_encoding::decoder::DecoderPlugins;
+use lance_encoding::decoder::{DecoderPlugins, ValuePredicate};
 use lance_file::reader::{
     CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate, ReadEstimates,
 };
@@ -121,6 +121,19 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
 
     /// Get storage statistics for this file (ignored by v1 reader)
     fn storage_stats(&self) -> Result<Vec<(u32, u64)>>;
+
+    /// See [`FragmentReader::rows_that_may_match`]. Returns `None` if the file can't check the
+    /// field.
+    ///
+    /// [`FragmentReader::rows_that_may_match`]: super::FragmentReader::rows_that_may_match
+    fn rows_that_may_match<'a>(
+        &'a self,
+        _field_id: i32,
+        _ranges: &'a [Range<u64>],
+        _predicate: &'a dyn ValuePredicate,
+    ) -> BoxFuture<'a, Result<Option<Vec<Range<u64>>>>> {
+        futures::future::ready(Ok(None)).boxed()
+    }
 
     // Clone the reader, this is needed because Box<dyn Foo: Clone> doesn't
     // implement Clone

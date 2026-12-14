@@ -20,7 +20,7 @@ use lance_core::datatypes::{
 };
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
-use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
+use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding, ValuePredicate};
 use lance_encoding::format::metadata::page_layout::Layout;
 use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
@@ -466,6 +466,25 @@ impl GenericFileReader for Reader {
             .map(|col| col.size_bytes)
             .collect::<Vec<_>>();
         Ok(attribute_column_bytes(&owners, &column_sizes))
+    }
+
+    fn rows_that_may_match<'a>(
+        &'a self,
+        field_id: i32,
+        ranges: &'a [Range<u64>],
+        predicate: &'a dyn ValuePredicate,
+    ) -> BoxFuture<'a, Result<Option<Vec<Range<u64>>>>> {
+        async move {
+            let projection = file_versions::reader_projection_from_field_ids(
+                self.reader.version(),
+                &self.projection.project_by_ids(&[field_id], true),
+                self.field_id_to_column_idx.as_ref(),
+            )?;
+            self.reader
+                .rows_that_may_match(&projection, ranges, predicate)
+                .await
+        }
+        .boxed()
     }
 
     fn projection(&self) -> &Arc<Schema> {
