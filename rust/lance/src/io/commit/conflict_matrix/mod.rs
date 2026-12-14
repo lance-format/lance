@@ -52,6 +52,11 @@
 //! checked against the cells of its legacy analogues, and a cell that falls
 //! short has to be marked as a known gap. See `cases::legacy_bar`.
 //!
+//! The check runs the other way too. A cell that lands where none of its
+//! legacy analogues' pairs does is no longer checking whatever made legacy
+//! refuse, so it has to be marked with the reason that is sound. See
+//! `cases::legacy_ceiling`.
+//!
 //! # Why it lives here
 //!
 //! In-crate rather than under `tests/`: staging an uncommitted transaction and

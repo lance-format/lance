@@ -45,7 +45,7 @@ use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use lance_table::system_index::is_system_index;
 
 use super::Isolation;
-use super::scenarios::{Placement, Scenario, fixture};
+use super::scenarios::{Placement, Scenario, fixture_for};
 use crate::Dataset;
 use crate::index::DatasetIndexExt;
 
@@ -147,7 +147,7 @@ async fn serial_execution(
     theirs: Scenario,
     placement: Placement,
 ) -> Option<Dataset> {
-    let base = fixture().await;
+    let base = fixture_for([ours, theirs]).await;
     let after_theirs = Arc::new(
         theirs
             .stage_with(&base, placement)
