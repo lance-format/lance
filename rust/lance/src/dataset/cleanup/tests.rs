@@ -27,7 +27,7 @@ use crate::dataset::optimize::{
     execute_compaction_plan_with_output_bases,
 };
 use crate::index::DatasetIndexExt;
-use crate::io::commit::AUTO_CLEANUP_INLINE_BUDGET;
+use crate::io::commit::{AUTO_CLEANUP_INLINE_BUDGET, CLEANUP_IN_FLIGHT};
 use crate::utils::test::ThrottledStoreWrapper;
 use crate::{
     dataset::transaction::{Operation, Transaction},

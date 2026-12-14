@@ -592,3 +592,114 @@ async fn slow_auto_cleanup_does_not_block_the_triggering_write() {
     tokio::time::sleep(list_latency * 4).await;
     assert_eq!(count_manifests().await, 2, "version 1 was not cleaned up");
 }
+
+#[tokio::test]
+async fn auto_cleanup_is_skipped_while_already_in_flight_for_the_table() {
+    // Backgrounding a slow cleanup (see the test above) means a later commit
+    // on the same table can land while the previous commit's cleanup is still
+    // running. Without coordination, that commit would start its own,
+    // uncoordinated cleanup over the same manifest history -- unbounded
+    // concurrent sweeps on one table. `CLEANUP_IN_FLIGHT` bounds this to at
+    // most one in-flight cleanup per table; a commit that finds the table
+    // already claimed skips cleanup entirely rather than racing the task
+    // that is already running.
+    //
+    // This drives that logic directly, by claiming the table in
+    // `CLEANUP_IN_FLIGHT` as a stand-in for a cleanup already running in the
+    // background, instead of trying to land two real commits inside the same
+    // narrow timing window.
+    let uri = format!("shared-memory://{}/my_db", Uuid::new_v4());
+    let store_params = ObjectStoreParams::default();
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let count_manifests = async || {
+        let (os, path) = ObjectStore::from_uri_and_params(registry.clone(), &uri, &store_params)
+            .await
+            .unwrap();
+        os.read_dir_all(&path, None)
+            .try_filter(|meta| future::ready(meta.location.extension() == Some("manifest")))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len()
+    };
+
+    // interval=1, older_than=0: every commit after the second one triggers
+    // cleanup, and the version immediately preceding the triggering commit's
+    // pre-commit snapshot is immediately eligible for removal.
+    MockClock::set_system_time(std::time::Duration::from_secs(0));
+    let dataset = Dataset::write(
+        some_batch(),
+        &uri,
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            mode: WriteMode::Create,
+            auto_cleanup: Some(AutoCleanupParams {
+                interval: 1,
+                older_than: TimeDelta::zero(),
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let table_uri = dataset.uri().to_string();
+    MockClock::set_system_time(TimeDelta::try_seconds(1).unwrap().to_std().unwrap());
+    Dataset::write(
+        some_batch(),
+        &uri,
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count_manifests().await, 2);
+
+    // Claim the table, as if a previous commit's cleanup were still running
+    // in the background.
+    assert!(CLEANUP_IN_FLIGHT.lock().unwrap().insert(table_uri.clone()));
+
+    MockClock::set_system_time(TimeDelta::try_seconds(2).unwrap().to_std().unwrap());
+    Dataset::write(
+        some_batch(),
+        &uri,
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Cleanup was skipped: nothing eligible was removed, only the new
+    // version's manifest was added.
+    assert_eq!(
+        count_manifests().await,
+        3,
+        "cleanup ran even though the table was already claimed in CLEANUP_IN_FLIGHT"
+    );
+
+    // Release the claim, as the real background task would on completion.
+    CLEANUP_IN_FLIGHT.lock().unwrap().remove(&table_uri);
+
+    MockClock::set_system_time(TimeDelta::try_seconds(3).unwrap().to_std().unwrap());
+    Dataset::write(
+        some_batch(),
+        &uri,
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // No longer claimed: cleanup runs normally again and removes at least
+    // one now-eligible old version.
+    assert!(
+        count_manifests().await < 4,
+        "cleanup did not resume once the table's claim was released"
+    );
+}

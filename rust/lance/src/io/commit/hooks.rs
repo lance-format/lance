@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use lance_core::{Error, Result};
@@ -44,6 +45,28 @@ pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(test)]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_millis(200);
+
+/// Tables with a backgrounded auto-cleanup task currently running, keyed by
+/// base table URI. Bounds ownership of automatic cleanup to at most one
+/// in-flight background task per table: if a commit's cleanup is still
+/// running in the background when a later commit on the same table also
+/// exceeds [`AUTO_CLEANUP_INLINE_BUDGET`], the later commit leaves cleanup to
+/// the task already running rather than starting a second, uncoordinated
+/// sweep over the same manifest history.
+#[allow(clippy::redundant_pub_crate)] // re-exported crate-wide in `io::commit` for tests
+pub(crate) static CLEANUP_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Removes a table from [`CLEANUP_IN_FLIGHT`] when dropped, including on
+/// panic, so a cleanup task that fails unexpectedly can never permanently
+/// block future cleanups for that table.
+struct CleanupInFlightGuard(String);
+
+impl Drop for CleanupInFlightGuard {
+    fn drop(&mut self) {
+        CLEANUP_IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
 
 pub struct LanceCommitHook {
     session: Arc<Session>,
@@ -237,8 +260,23 @@ impl CommitLifecycleHook for LanceCommitHook {
 
     async fn after_commit(&self, table: &Table, manifest: &Manifest) {
         let dataset = self.dataset(table);
+        let table_uri = dataset.uri().to_string();
+        {
+            let mut in_flight = CLEANUP_IN_FLIGHT.lock().unwrap();
+            if !in_flight.insert(table_uri.clone()) {
+                log::debug!(
+                    "Skipping auto cleanup after commit: a cleanup is already in flight \
+                     for table {}",
+                    table_uri
+                );
+                return;
+            }
+        }
         let manifest = manifest.clone();
-        let cleanup = tokio::spawn(async move { auto_cleanup_hook(&dataset, &manifest).await });
+        let cleanup = tokio::spawn(async move {
+            let _guard = CleanupInFlightGuard(table_uri);
+            auto_cleanup_hook(&dataset, &manifest).await
+        });
         match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, cleanup).await {
             Ok(Ok(Ok(Some(stats)))) => log::info!("Auto cleanup triggered: {:?}", stats),
             Ok(Ok(Ok(None))) => {}
