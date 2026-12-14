@@ -797,6 +797,21 @@ def test_generate_release_notes_end_to_end_skips_missing_and_excludes_labels(
     ("message", "expected"),
     [
         pytest.param("fix: something (#1234)", 1234, id="standard_squash_merge"),
+        pytest.param(
+            "ci: fix release notes for release branches (#5597) (#5699)",
+            5699,
+            id="squash_of_backport",
+        ),
+        pytest.param(
+            "fix: handle empty input (#120) in the scanner (#245)",
+            245,
+            id="issue_in_title",
+        ),
+        pytest.param(
+            "fix: retry (#100) after (#50) was reverted",
+            100,
+            id="no_squash_suffix",
+        ),
         pytest.param("chore: release beta version 15.0.0-beta.25", None, id="no_pr"),
     ],
 )
