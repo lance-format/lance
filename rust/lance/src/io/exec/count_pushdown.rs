@@ -225,11 +225,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     let prefilter_input = filtered_read.index_input().cloned();
 
     // If there is a prefilter, inspect its ScalarIndexExpr leaves:
-    //   - Refuse to fire if any leaf is inexact (`needs_recheck`). The
-    //     prefilter's serialized batch carries an Exact/AtMost/AtLeast
-    //     discriminant but `load_prefilter` only reads the row-address mask
-    //     and would treat AtMost as Exact, silently overcounting (and
-    //     symmetrically AtLeast would undercount).
+    //   - An inexact leaf needs a scan to recheck the predicate before counting.
     //   - Compute the index's fragment coverage from leaf `fragment_bitmap`s.
     //     `None` means at least one leaf has no bitmap and we can't reason
     //     about coverage synchronously — refuse to fire.
@@ -1008,12 +1004,8 @@ mod tests {
 
     #[tokio::test]
     async fn rule_skips_when_index_is_inexact() {
-        // Zonemap-style indices return AtMost (over-approximation) and set
-        // ScalarIndexSearch.needs_recheck = true. CountFromMaskExec
-        // ignores the discriminant on the prefilter batch, so firing the
-        // rule against an inexact index would silently overcount. The rule
-        // must refuse — and the scan path with its recheck still answers
-        // correctly.
+        // A zone map can overestimate matches. Keep the scan's recheck
+        // instead of passing a candidate mask to CountFromMaskExec.
         let tmp = TempStrDir::default();
         let mut dataset = gen_batch()
             .col("ordered", lance_datagen::array::step::<UInt64Type>())

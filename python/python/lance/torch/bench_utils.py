@@ -13,7 +13,7 @@ from lance.dependencies import numpy as np
 from .. import LanceDataset
 from . import _to_device, preferred_device
 from .data import LanceDataset as PytorchLanceDataset
-from .data import _to_tensor
+from .data import _from_numpy, _to_tensor
 from .distance import pairwise_cosine, pairwise_l2
 
 __all__ = ["ground_truth"]
@@ -42,6 +42,17 @@ def sort_tensors(
     The sorted source tensor and the sorted other tensor.
 
     """
+    # Avoid sorting a full CPU batch when only a small prefix is needed.
+    # Merging two sets of k neighbors still uses the full sort below.
+    if (
+        type(k) is int
+        and 0 < k < source.size(1) // 2
+        and source.device.type == "cpu"
+        and source.dtype in (torch.float32, torch.float64)
+    ):
+        values, indices = torch.topk(source, k, dim=1, largest=False)
+        return values, torch.gather(other, 1, indices)
+
     sorted_values, indices = torch.sort(source, dim=1)
     indices = indices[:, :k]
     sorted_others = torch.gather(other, 1, indices)
@@ -77,13 +88,17 @@ def ground_truth(
     Returns
     -------
     A 2-D tensor of row IDs for the nearest non-null vectors per query.
+    The choice and order of row IDs at equal distances are unspecified.
     If no vectors are available, the result has shape [N, 0].
     """
     device = preferred_device(device=device)
 
     if _check_for_numpy(query) and isinstance(query, np.ndarray):
-        query = torch.from_numpy(query)
+        query = _from_numpy(query)
     query = _to_device(query, device)
+    if query.requires_grad:
+        # Only row IDs are returned. A gradient graph would retain previous batches.
+        query = query.detach()
     metric_type = metric_type.lower()
     if metric_type not in ("l2", "cosine"):
         raise ValueError(f"Unknown metric type: {metric_type}")

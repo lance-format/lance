@@ -3600,8 +3600,8 @@ impl Dataset {
     /// This copies all relevant dataset files (data files, deletion files, and
     /// index files) into the target dataset with bounded memory use.
     ///
-    /// The source files are read through this dataset's own object store while the
-    /// copies are written through the target object store built from `store_params`.
+    /// Source files are read using the source snapshot's object store and base
+    /// bindings. Copies are written through the target store built from `store_params`.
     /// This makes the clone work across accounts/stores (e.g. between two abfss
     /// accounts). Object-store files are streamed through this process by default;
     /// `LANCE_IO_SERVER_SIDE_COPY_ENABLED` opts same-store copies into
@@ -3615,9 +3615,11 @@ impl Dataset {
     /// - `store_params`: the object store params for the target dataset (e.g. the
     ///   credentials of the target account).
     ///
-    /// Source files are resolved through their base bindings. External Blob
-    /// references retained by the clone must be readable from its destination.
-    /// Reopen a clone with independent bases using [`DatasetBuilder::with_base_store_params`].
+    /// If distinct source files map to the same destination path, this returns an
+    /// invalid-input error before copying any files. External Blob references
+    /// retained by the clone must be readable from its destination. Reopen a clone
+    /// with independent bases using [`DatasetBuilder::with_base_store_params`].
+    ///
     /// Object-store streaming defaults to at most four concurrent file copies;
     /// `LANCE_DEEP_CLONE_STREAM_CONCURRENCY` overrides that limit for this operation.
     pub async fn deep_clone(
@@ -3860,6 +3862,20 @@ impl Dataset {
                         index.base_id,
                     ));
                 }
+            }
+        }
+        // Flattening registered bases must not let distinct objects overwrite
+        // each other. Repeated references to the same source are safe.
+        let mut sources_by_destination = HashMap::with_capacity(file_paths.len());
+        for (destination, source, base_id) in &file_paths {
+            if let Some(previous) = sources_by_destination.insert(destination, (source, base_id))
+                && previous != (source, base_id)
+            {
+                return Err(Error::invalid_input(format!(
+                    "Cannot deep clone: destination '{destination}' has conflicting sources \
+                     '{}' (base_id {:?}) and '{source}' (base_id {base_id:?})",
+                    previous.0, previous.1
+                )));
             }
         }
         Ok(file_paths)
