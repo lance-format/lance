@@ -177,6 +177,10 @@ and the Maintainer and PMC rosters, and are updated each time the site is publis
       <button type="button" data-tier="maintainer">Maintainers</button>
       <button type="button" data-tier="contributor">Contributors</button>
     </div>
+    <div class="lc-chips lc-sort" role="group" aria-label="Sort" data-lc-sort>
+      <button type="button" class="active" data-sort="no">No.</button>
+      <button type="button" data-sort="name">A–Z</button>
+    </div>
   </div>
   <div class="lc-roster__bar">
     <nav class="lc-letters" aria-label="Jump to a letter" data-lc-letters></nav>
@@ -302,9 +306,11 @@ To correct or remove your card, <a href="https://github.com/lance-format/lance/i
       <div class="lc-actions">
         <button class="ld-btn ld-btn--primary ld-btn--lg" type="button" data-lc-save>Save image</button>
         <button class="ld-btn ld-btn--outline ld-btn--lg" type="button" data-lc-save-card hidden>Save collectible card</button>
+        <button class="ld-btn ld-btn--outline ld-btn--lg" type="button" data-lc-copy>Copy image</button>
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-linkedin>Share on LinkedIn</a>
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-share>Share on X</a>
       </div>
+      <p class="lc-share-tip">Share on LinkedIn copies a post for you to paste. Type @LanceDB there to tag us.</p>
       <section class="lc-stats" data-lc-stats>
         <div class="lc-tiles">
           <div><b data-lc-stat="first"></b><span>First commit</span></div>
