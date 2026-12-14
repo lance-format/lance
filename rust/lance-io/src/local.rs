@@ -857,6 +857,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn resource_reader_rejects_wrapped_local_store() {
+        let mut store = ObjectStore::local();
+        store.apply_wrapper(&IOTracker::default());
+        let path = Path::from("resource-reader-probe");
+        let error = store
+            .open_with_memory_reserver(&path, None, Arc::new(ReadPool::default()))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(
+            error.to_string().contains("resource-aware reader opening"),
+            "{error}"
+        );
+    }
+
     #[rstest::rstest]
     #[tokio::test]
     async fn resource_read_scheduler_retains_slices(#[values(false, true)] lite: bool) {

@@ -2491,7 +2491,7 @@ impl ObjectStore {
         known_size: Option<usize>,
         pool: Arc<dyn lance_core::utils::memory::MemoryReserver>,
     ) -> Result<Box<dyn Reader>> {
-        if self.scheme != "file" || !self.has_native_local_reader() {
+        if self.scheme != "file" || !self.has_direct_local_paths() {
             return Err(Error::not_supported(format!(
                 "resource-aware reader opening is not implemented for storage scheme '{}'",
                 self.scheme
@@ -2504,7 +2504,6 @@ impl ObjectStore {
             Arc::new(self.io_tracker.clone()),
             self.io_parallelism(),
             pool,
-            self.rooted_local(),
         )
         .await
     }
