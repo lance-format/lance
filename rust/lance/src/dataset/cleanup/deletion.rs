@@ -5,6 +5,7 @@
 
 use super::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
+use super::mem_wal::MemWalBlobStatus;
 use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
     DeleteExecution, ExpiredManifest,
@@ -116,6 +117,9 @@ impl<'a> CleanupTask<'a> {
         if inspection.skip_local_data_gc {
             warn!(target: "lance::dataset::cleanup", "Skipping local data garbage collection because a retained base is unresolved");
         }
+        if inspection.skip_managed_blob_gc {
+            warn!(target: "lance::dataset::cleanup", "Skipping managed blob garbage collection because MemWAL references could not be inspected");
+        }
         let inspection = inspection;
         let cleanup_result = Mutex::new(CleanupRunResult::default());
         let deletes_files = self.action.deletes_files();
@@ -213,10 +217,6 @@ impl<'a> CleanupTask<'a> {
             build_listing_stream(self.dataset.versions_dir(), None),
             build_listing_stream(self.dataset.transactions_dir(), unmodified_since),
             build_listing_stream(self.dataset.data_dir(), unmodified_since),
-            build_listing_stream(
-                self.dataset.table_state.base.clone().join("_blobs"),
-                unmodified_since,
-            ),
             // Index UUIDs from manifests being removed are proof that their files are
             // safe to delete. Scan every index artifact while that proof is available;
             // a retained-manifest cutoff can otherwise skip newer artifacts and lose
@@ -224,6 +224,22 @@ impl<'a> CleanupTask<'a> {
             build_listing_stream(self.dataset.indices_dir(), None),
             build_listing_stream(self.dataset.deletions_dir(), unmodified_since),
         ];
+        let blobs_dir = self.dataset.table_state.base.clone().join("_blobs");
+        if !inspection.skip_managed_blob_gc {
+            // When MemWAL shards were inspected, closed-generation blobs are
+            // proven safe to reclaim even if they are newer than the earliest
+            // retained base manifest, so scan `_blobs/` without a time cutoff
+            // (matching `_indices/` and `_fri/`).
+            let blobs_unmodified_since = if inspection.mem_wal_protections.is_empty() {
+                unmodified_since
+            } else {
+                None
+            };
+            streams.push(build_listing_stream(
+                blobs_dir.clone(),
+                blobs_unmodified_since,
+            ));
+        }
         if collect_frag_reuse_maps {
             // Stable-partition row maps, referenced by map id from tagged FRI
             // entries. Like `_indices/`, scanned without a cutoff: references
@@ -250,10 +266,6 @@ impl<'a> CleanupTask<'a> {
                 CleanupFileKind::Transaction,
             ),
             (self.dataset.data_dir(), CleanupFileKind::Data),
-            (
-                self.dataset.table_state.base.clone().join("_blobs"),
-                CleanupFileKind::Data,
-            ),
             (self.dataset.indices_dir(), CleanupFileKind::Index),
             (self.dataset.deletions_dir(), CleanupFileKind::Deletion),
             (
@@ -266,6 +278,9 @@ impl<'a> CleanupTask<'a> {
                 CleanupFileKind::Data,
             ),
         ];
+        if !inspection.skip_managed_blob_gc {
+            local_staging_roots.push((blobs_dir.clone(), CleanupFileKind::Data));
+        }
         // Avoid listing every dataset root on remote stores that cannot expose
         // hidden local staging files.
         if self.dataset.table_state.object_store.is_local()
@@ -286,19 +301,34 @@ impl<'a> CleanupTask<'a> {
                 }
             }
         }
+        let inspection_ref = &inspection;
         let local_staging_files = stream::iter(local_staging_roots)
             .flat_map(|(dir, kind)| {
+                let is_blobs_dir = dir == blobs_dir;
                 self.dataset
                     .table_state
                     .object_store
                     .read_local_staging_files(&dir)
                     .try_filter_map(move |meta| {
-                        let can_remove = self.policy.delete_unverified
-                            || meta.last_modified < verification_threshold;
+                        let mem_wal_status = if is_blobs_dir {
+                            let relative =
+                                remove_prefix(&meta.location, &self.dataset.table_state.base);
+                            inspection_ref.mem_wal_blob_status(&relative)
+                        } else {
+                            MemWalBlobStatus::Unclassified
+                        };
+                        let can_remove = match mem_wal_status {
+                            MemWalBlobStatus::Protected => false,
+                            MemWalBlobStatus::ClosedGeneration => true,
+                            MemWalBlobStatus::Unclassified => {
+                                self.policy.delete_unverified
+                                    || meta.last_modified < verification_threshold
+                            }
+                        };
                         future::ready(Ok(can_remove.then_some(CleanupFile {
                             path: meta.location,
                             kind,
-                            unverified: true,
+                            unverified: mem_wal_status != MemWalBlobStatus::ClosedGeneration,
                             size_bytes: meta.size,
                         })))
                     })
@@ -790,6 +820,19 @@ impl<'a> CleanupTask<'a> {
         {
             return Ok(None);
         }
+        if inspection.skip_managed_blob_gc
+            && matches!(file.reference, FileReference::ManagedBlob(_))
+        {
+            return Ok(None);
+        }
+        let mem_wal_status = if matches!(file.reference, FileReference::ManagedBlob(_)) {
+            inspection.mem_wal_blob_status(&relative_path)
+        } else {
+            MemWalBlobStatus::Unclassified
+        };
+        if mem_wal_status == MemWalBlobStatus::Protected {
+            return Ok(None);
+        }
         let is_referenced = match file.reference {
             // Bulk manifest enumeration may fall back to object listing, which
             // omits an external store's staging-shaped authoritative path.
@@ -807,7 +850,8 @@ impl<'a> CleanupTask<'a> {
             }
             _ => inspection.referenced_files.contains(&file.reference),
         };
-        let is_verified = inspection.verified_files.contains(&file.reference);
+        let is_verified = inspection.verified_files.contains(&file.reference)
+            || mem_wal_status == MemWalBlobStatus::ClosedGeneration;
         let FileVerdict::Delete { unverified } =
             FileVerdict::decide(is_referenced, is_verified, maybe_in_progress)
         else {

@@ -47,6 +47,7 @@ mod file_verdict;
 mod inspection;
 mod locations;
 mod managed_blobs;
+mod mem_wal;
 mod policy;
 pub mod retention;
 
@@ -55,6 +56,7 @@ pub(crate) use deletion::calculate_duration;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
 use expiry::VersionExpiry;
 use managed_blobs::ManagedScanKey;
+use mem_wal::MemWalShardProtection;
 use policy::build_cleanup_operation;
 use retention::validate_retention_policy;
 pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
@@ -414,6 +416,17 @@ struct CleanupInspection {
     /// `_fri/` garbage collection is skipped for the run rather than risking
     /// row maps the branch references invisibly.
     skip_frag_reuse_gc: bool,
+    /// MemWAL `dir_id`s referenced by retained manifests.
+    retained_mem_wal_dir_ids: HashSet<String>,
+    /// True if any retained manifest schema contains a blob column.
+    any_retained_schema_has_blob: bool,
+    /// Set when MemWAL metadata cannot be inspected: `_blobs/` garbage
+    /// collection is skipped for the run rather than risking managed blobs
+    /// referenced by live MemWAL state.
+    skip_managed_blob_gc: bool,
+    /// Per-shard generation protection floors discovered from live MemWAL
+    /// directories, keyed by `(dir_id, shard_id)`.
+    mem_wal_protections: HashMap<(String, uuid::Uuid), MemWalShardProtection>,
     /// The earliest timestamp of all retained manifests.
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
@@ -797,7 +810,22 @@ impl<'a> CleanupTask<'a> {
         let expiry = expiry
             .with_tagged(tagged_versions)
             .with_branch_held(branch_held);
+        // Inspect live MemWAL generation floors before scanning base table
+        // manifests so any generation that finished before Phase 1 has its
+        // compacted blobs observed in Phase 2 (`process_manifests`).
+        let initial_mem_wal_dir_ids = self.initial_mem_wal_dir_ids(&mut inspection).await;
+        let inspection = self
+            .inspect_mem_wal_managed_blobs(&initial_mem_wal_dir_ids, true, inspection)
+            .await;
         let inspection = self.process_manifests(&expiry, inspection).await?;
+        let remaining_mem_wal_dir_ids: HashSet<String> = inspection
+            .retained_mem_wal_dir_ids
+            .difference(&initial_mem_wal_dir_ids)
+            .cloned()
+            .collect();
+        let inspection = self
+            .inspect_mem_wal_managed_blobs(&remaining_mem_wal_dir_ids, false, inspection)
+            .await;
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
             return Err(tagged_old_versions_cleanup_error(

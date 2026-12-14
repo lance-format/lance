@@ -458,6 +458,34 @@ impl<'a> CleanupTask<'a> {
             referenced_files.index_uuids.insert(uuid_str);
         }
 
+        if in_working_set {
+            inspection.any_retained_schema_has_blob |= manifest
+                .schema
+                .fields
+                .iter()
+                .any(crate::dataset::blob::field_contains_blob);
+            for index in indexes {
+                if index.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME {
+                    match crate::index::mem_wal::load_mem_wal_index_details(index.clone()) {
+                        Ok(details) => {
+                            inspection.retained_mem_wal_dir_ids.insert(details.dir_id);
+                        }
+                        Err(error) => {
+                            warn!(
+                                target: "lance::dataset::cleanup",
+                                index_uuid = %index.uuid,
+                                manifest_version = manifest.version,
+                                error = %error,
+                                "Cannot decode retained MemWAL index details; \
+                                 skipping managed blob garbage collection for this run"
+                            );
+                            inspection.skip_managed_blob_gc = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Tagged FRI entries are recorded for row-map reference resolution
         // (their content is decoded later, once per unique entry). A v0 entry
         // cannot reference row maps, so v0-only datasets record nothing.

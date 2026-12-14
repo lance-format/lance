@@ -171,6 +171,54 @@ pub fn mem_wal_path(base_path: &Path, dir_id: &str) -> Path {
     base_path.clone().join(mem_wal_dir_name(dir_id))
 }
 
+/// Extract the MemWAL `dir_id` from a canonical MemWAL directory name
+/// (`_mem_wal` -> `""`, `_{dir_id}_mem_wal` -> `dir_id`).
+pub fn parse_mem_wal_dir_name(name: &str) -> Option<&str> {
+    if name == "_mem_wal" {
+        Some("")
+    } else {
+        name.strip_prefix('_')
+            .and_then(|rest| rest.strip_suffix("_mem_wal"))
+            .filter(|dir_id| !dir_id.is_empty())
+    }
+}
+
+/// Subdirectory under `{base}/_blobs/` for managed blobs written by a shard
+/// generation.
+///
+/// Returns: `{mem_wal_dir}/{shard_id}/gen_{generation}`
+pub fn mem_wal_blobs_subdir(dir_id: &str, shard_id: &Uuid, generation: u64) -> Path {
+    Path::from(mem_wal_dir_name(dir_id))
+        .join(shard_id.as_hyphenated().to_string())
+        .join(format!("gen_{generation}"))
+}
+
+/// Parse a dataset-relative path under `_blobs/` to see if it belongs to a
+/// MemWAL shard generation:
+/// `_blobs/{mem_wal_dir}/{shard_id}/gen_{generation}/{filename}`.
+///
+/// Returns `(dir_id, shard_id, generation)` when matched.
+pub fn parse_mem_wal_managed_blob_path(relative_path: &Path) -> Option<(String, Uuid, u64)> {
+    let mut parts = relative_path.parts();
+    if parts.next()?.as_ref() != "_blobs" {
+        return None;
+    }
+    let dir_part = parts.next()?;
+    let dir_id = parse_mem_wal_dir_name(dir_part.as_ref())?.to_string();
+    let shard_id = Uuid::parse_str(parts.next()?.as_ref()).ok()?;
+    let generation = parts
+        .next()?
+        .as_ref()
+        .strip_prefix("gen_")?
+        .parse::<u64>()
+        .ok()?;
+    let filename = parts.next()?;
+    if filename.as_ref().is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some((dir_id, shard_id, generation))
+}
+
 /// Base path for a shard within the MemWAL directory.
 ///
 /// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/`
@@ -347,6 +395,73 @@ mod tests {
         assert_eq!(
             shard_wal_path(&empty_base, "", &shard_id).as_ref(),
             "_mem_wal/550e8400-e29b-41d4-a716-446655440000/wal"
+        );
+    }
+
+    #[test]
+    fn test_mem_wal_blobs_subdir_and_parse() {
+        let shard_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+
+        let legacy_subdir = mem_wal_blobs_subdir("", &shard_id, 3);
+        assert_eq!(
+            legacy_subdir.as_ref(),
+            "_mem_wal/550e8400-e29b-41d4-a716-446655440000/gen_3"
+        );
+        let legacy_blob = Path::from("_blobs")
+            .join("_mem_wal")
+            .join(shard_id.as_hyphenated().to_string())
+            .join("gen_3")
+            .join("abc.blob");
+        assert_eq!(
+            parse_mem_wal_managed_blob_path(&legacy_blob),
+            Some((String::new(), shard_id, 3))
+        );
+
+        let dir_subdir = mem_wal_blobs_subdir("a1b2c3d4", &shard_id, 12);
+        assert_eq!(
+            dir_subdir.as_ref(),
+            "_a1b2c3d4_mem_wal/550e8400-e29b-41d4-a716-446655440000/gen_12"
+        );
+        let dir_blob = Path::parse(format!("_blobs/{}/0001.blob", dir_subdir.as_ref())).unwrap();
+        assert_eq!(
+            parse_mem_wal_managed_blob_path(&dir_blob),
+            Some(("a1b2c3d4".to_string(), shard_id, 12))
+        );
+
+        // Local staging file under the same generation dir matches too.
+        let staging_blob =
+            Path::parse(format!("_blobs/{}/0001.blob#12345", dir_subdir.as_ref())).unwrap();
+        assert_eq!(
+            parse_mem_wal_managed_blob_path(&staging_blob),
+            Some(("a1b2c3d4".to_string(), shard_id, 12))
+        );
+
+        // Non-MemWAL or malformed paths return None.
+        assert_eq!(
+            parse_mem_wal_managed_blob_path(&Path::parse("_blobs/flat.blob").unwrap()),
+            None
+        );
+        assert_eq!(
+            parse_mem_wal_managed_blob_path(
+                &Path::parse("_blobs/__mem_wal/550e8400-e29b-41d4-a716-446655440000/gen_1/a.blob")
+                    .unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            parse_mem_wal_managed_blob_path(
+                &Path::parse("_blobs/_mem_wal/not-a-uuid/gen_1/a.blob").unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            parse_mem_wal_managed_blob_path(
+                &Path::parse(
+                    "_blobs/_mem_wal/550e8400-e29b-41d4-a716-446655440000/gen_1/nested/a.blob"
+                )
+                .unwrap()
+            ),
+            None
         );
     }
 
