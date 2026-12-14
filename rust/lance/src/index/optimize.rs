@@ -1230,8 +1230,8 @@ async fn zonemap_needs_unsplit(
 
 /// Whether a split build can merge the bloom filter segments it would absorb
 /// by their zones. Where it cannot, the index stays one task, as before: a
-/// tagged history or a shallow clone's base is beyond the split merge, only a
-/// rebuild catches up a pending compaction remap, and a segment must record
+/// tagged history is beyond the split merge, only a rebuild catches up a
+/// pending compaction remap, and a segment must record
 /// its null rows and share the parameters of the newest segment, which the
 /// build tasks use. Nor may a segment hold zones of a fragment that a column
 /// rewrite took out of it: a task would keep them through `update`, and a
@@ -1257,9 +1257,6 @@ async fn bloomfilter_split_merges(
         .collect::<Vec<_>>();
     if absorbed.is_empty() {
         return Ok(true);
-    }
-    if absorbed.iter().any(|segment| segment.base_id.is_some()) {
-        return Ok(false);
     }
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     if let Some(frag_reuse_index) = &frag_reuse_index
@@ -1394,16 +1391,11 @@ async fn absorbable(
     Ok(absorbed)
 }
 
-/// A base-backed segment or pending remap blocks the group from split maintenance.
+/// Split merges open each segment at its own base, but cannot remap its postings.
 async fn split_maintenance_blocker<'a>(
     dataset: &Dataset,
-    segments: impl Iterator<Item = &'a IndexMetadata> + Clone,
+    segments: impl IntoIterator<Item = &'a IndexMetadata>,
 ) -> Result<Option<&'static str>> {
-    if segments.clone().any(|segment| segment.base_id.is_some()) {
-        return Ok(Some(
-            "a segment lives in the base dataset of a shallow clone",
-        ));
-    }
     if let Some(frag_reuse_index) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
         && fragment_reuse_affects_segments(&frag_reuse_index, segments)
     {
@@ -3989,10 +3981,8 @@ mod tests {
         assert_bloom_answers(&dataset, &(0..200).collect::<Vec<_>>()).await;
     }
 
-    /// A shallow clone's segments live in its base, beyond the split merge,
-    /// so the index stays one task, which merges them into the clone.
     #[tokio::test]
-    async fn test_bloom_filter_segments_of_a_shallow_clone_stay_one_task() {
+    async fn test_split_bloom_filter_merges_shallow_clone_segments() {
         let test_dir = TempStrDir::default();
         let mut source = bloom_dataset(&format!("{}/source", test_dir.as_str()), 50).await;
         let version = source.manifest.version;
@@ -4008,14 +3998,15 @@ mod tests {
 
         let options = OptimizeOptions::merge(2).max_rows_per_task(Some(25));
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert_eq!(plan.tasks.len(), 1);
-        assert_eq!(plan.tasks[0].old_segments.len(), 2);
+        assert_eq!(task_groups(&plan), vec![(0, vec![4]), (0, vec![5])]);
+        assert_eq!(plan.merges[0].old_segments, old);
         let merged = execute_plan(&dataset, &plan).await;
         commit_optimize_indices(&mut dataset, merged, &options)
             .await
             .unwrap();
         let segments = segments(&dataset, BLOOM_INDEX).await;
         assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].base_id, None);
         assert_eq!(
             coverage(&segments),
             *dataset.table_state.fragment_bitmap.as_ref()
@@ -4409,7 +4400,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_split_zonemap_preserves_shallow_clone_segments() {
+    async fn test_split_zonemap_absorbs_shallow_clone_segment() {
         let source_dir = TempStrDir::default();
         let clone_dir = TempStrDir::default();
         let mut source = write_dataset(source_dir.as_str(), 8, 4).await;
@@ -4436,19 +4427,15 @@ mod tests {
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), 1);
         assert_eq!(plan.tasks[0].fragments, vec![2]);
-        assert!(plan.tasks[0].old_segments.is_empty());
-        assert!(
-            plan.merges
-                .iter()
-                .all(|merge| merge.old_segments.is_empty() && merge.replaces.is_empty())
-        );
+        assert_eq!(plan.tasks[0].old_segments, old);
         let results = execute_plan(&dataset, &plan).await;
         commit_optimize_indices(&mut dataset, results, &options)
             .await
             .unwrap();
         let committed = segments(&dataset, SCALAR_INDEX).await;
-        assert_eq!(committed.len(), old.len() + 1);
-        assert!(old.iter().all(|segment| committed.contains(segment)));
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].base_id, None);
+        assert_ne!(committed[0].uuid, old[0].uuid);
         assert_eq!(coverage(&committed), *dataset.table_state.fragment_bitmap);
         assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 10").await;
     }
