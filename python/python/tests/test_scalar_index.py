@@ -130,8 +130,6 @@ def _commit_segmented_btree_index(dataset, column, index_name):
 
 
 def test_create_scalar_index_rejects_invalid_uuid(tmp_path):
-    """Invalid UUID strings passed to create_scalar_index and merge_index_metadata
-    must surface as a Python ValueError at the FFI boundary."""
     data = pa.table({"id": pa.array(range(100), type=pa.int64())})
     dataset = lance.write_dataset(data, tmp_path / "ds")
 
@@ -141,9 +139,6 @@ def test_create_scalar_index_rejects_invalid_uuid(tmp_path):
             index_type="BTREE",
             index_uuid="not-a-uuid",
         )
-
-    with pytest.raises(ValueError, match="Invalid UUID"):
-        dataset.merge_index_metadata("also-not-a-uuid", index_type="BTREE")
 
 
 def test_create_scalar_index_type_errors(tmp_path):
@@ -6611,13 +6606,16 @@ def test_fm_index(tmp_path):
     check_patterns(lance.dataset(ds.uri))
 
 
-def test_merge_index_metadata_btree_soft_break(tmp_path):
-    ds = generate_multi_fragment_dataset(
-        tmp_path, num_fragments=2, rows_per_fragment=100
-    )
-
-    with pytest.raises(ValueError, match="no longer supports merge_index_metadata"):
-        ds.merge_index_metadata(str(uuid.uuid4()), index_type="BTREE")
+@pytest.mark.parametrize("index_type", ["BTREE", "INVERTED", "IVF_PQ", "UNKNOWN"])
+def test_merge_index_metadata_deprecated(tmp_path, index_type):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path / "ds")
+    events = []
+    with pytest.warns(DeprecationWarning, match="create_index_uncommitted"):
+        with pytest.raises(ValueError, match="commit_existing_index_segments"):
+            ds.merge_index_metadata(
+                str(uuid.uuid4()), index_type, progress_callback=events.append
+            )
+    assert not events
 
 
 def test_btree_fragment_ids_parameter_validation(tmp_path):

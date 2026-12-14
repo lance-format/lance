@@ -11,7 +11,6 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
-use lance_table::io::deletion::read_deletion_file;
 use rayon::prelude::*;
 
 use crate::session::caches::{DeletionFileKey, RowIdSequenceKey};
@@ -223,16 +222,15 @@ pub(super) async fn load_deletions(
         .deletion_file
         .as_ref()
         .ok_or_else(|| Error::internal("row id deletion identity has no deletion file"))?;
+    // Fragment reads use the metadata cache. Share its allocation while keeping
+    // the index-cache entry available when the metadata cache is disabled.
     dataset
         .index_cache
-        .get_or_insert_with_key(RowIdFragmentDeletionKey { deletion }, || async {
-            read_deletion_file(
-                fragment.id,
-                file,
-                &dataset.table_view().dataset_dir_for_deletion(file)?,
-                dataset.object_store(file.base_id).await?.as_ref(),
-            )
-            .await
+        .get_or_insert_unsized_with_key(RowIdFragmentDeletionKey { deletion }, || async {
+            dataset
+                .table_view()
+                .read_deletion_file(fragment.id, file)
+                .await
         })
         .await
 }

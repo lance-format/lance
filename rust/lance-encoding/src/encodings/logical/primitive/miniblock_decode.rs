@@ -2394,6 +2394,8 @@ impl MiniBlockScheduler {
                     Some(Compression::Flat(offsets)) if offsets.bits_per_value == 64 => 8,
                     _ => 4,
                 },
+                // FSST uses a Variable block with either 32- or 64-bit offsets.
+                Compression::Fsst(_) => 8,
                 Compression::Flat(_) => 16,
                 Compression::General(_) => 1,
                 Compression::FixedSizeList(_) => 1,
@@ -3078,6 +3080,9 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         std::mem::size_of::<Self>()
             + self.def_meaning.len() * std::mem::size_of::<DefinitionInterpretation>()
             + self.value_decompressor.estimated_size_bytes()
+            + self.dictionary.as_ref().map_or(0, |dictionary| {
+                std::mem::size_of_val(dictionary.dictionary_decompressor.as_ref())
+            })
             + self
                 .rep_decompressor
                 .as_deref()
@@ -3398,7 +3403,7 @@ mod tests {
     use crate::buffer::LanceBuffer;
     use crate::compression::{
         BlockCompressor, BlockDecompressor, DecompressionStrategy, DefaultDecompressionStrategy,
-        MiniBlockDecompressor,
+        MiniBlockDecompressor, PlanarDecompressionStrategy,
     };
     use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
     use crate::decoder::{CANDIDATE_BATCH_SIZES, LoadedPageShard, StructuralFieldDecoder};
@@ -3425,7 +3430,9 @@ mod tests {
         CompressionConfig, CompressionScheme, GeneralBufferCompressor,
     };
     use crate::encodings::physical::delta::DeltaEncoder;
-    use crate::encodings::physical::fsst::FsstMiniBlockEncoder;
+    use crate::encodings::physical::fsst::{
+        FsstBlockDecompressor, FsstBlockEncoder, FsstMiniBlockEncoder,
+    };
     use crate::encodings::physical::general::GeneralMiniBlockCompressor;
     use crate::encodings::physical::rle::{RleDecompressor, RunLengthWidth};
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
@@ -7093,6 +7100,39 @@ mod tests {
             nested_size < legacy_size,
             "nested index uses {nested_size} bytes, legacy uses {legacy_size}"
         );
+    }
+
+    #[test]
+    fn miniblock_cache_charges_small_fsst_dictionary_decoder_once() {
+        // Even a verbatim dictionary retains the parsed FSST table.
+        let values = StringArray::from(vec!["a", "bb"]);
+        let (payload, encoding) = FsstBlockEncoder
+            .compress(DataBlock::from_array(values))
+            .unwrap();
+        let layout = metadata::MiniBlockLayout {
+            value_compression: Some(EncodingUtils::flat(32, None)),
+            dictionary: Some(encoding),
+            num_dictionary_items: 2,
+            layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+            num_buffers: 1,
+            num_items: 3,
+            has_large_chunk: true,
+            ..Default::default()
+        };
+        let base = DefaultDecompressionStrategy::default();
+        let mut scheduler = super::MiniBlockScheduler::try_new(
+            &[(0, 0), (0, 0), (0, payload.unwrap().len() as u64)],
+            0,
+            Some(3),
+            &layout,
+            &PlanarDecompressionStrategy::new(&base),
+        )
+        .unwrap();
+        let with_dictionary = scheduler.estimated_size_bytes();
+        scheduler.dictionary = None;
+        let charged = with_dictionary - scheduler.estimated_size_bytes();
+        assert!(charged >= std::mem::size_of::<fsst::fsst::FsstDecompressor>());
+        assert_eq!(charged, std::mem::size_of::<FsstBlockDecompressor>());
     }
 
     #[test]

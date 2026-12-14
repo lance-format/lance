@@ -12,26 +12,30 @@ use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
 use lance_datafusion::exec::{LanceExecutionOptions, new_session_context};
 use lance_select::RowAddrSelection;
+use lance_table::format::Fragment;
 
 use super::super::column_patch::{
-    can_patch, can_patch_field_name, narrow_scalar_width, wide_omitted_field,
+    PatchReplay, can_patch, can_patch_field_name, narrow_scalar_width, wide_omitted_field,
 };
 use super::super::merge_insert::{
     MergeInsertJob, PatchedFragments, adaptive::estimate_write_bytes,
     merge_insert_execution_options,
 };
 use super::{
-    ColumnPatchData, Error, LanceSchema, Result, RowAddrTreeMap, UpdateData, UpdateJob, UpdatePlan,
-    WriteParams,
+    CommitBuilder, DeletionWriteOptions, Error, LanceSchema, Result, RetryExecutor, RowAddrTreeMap,
+    UncommittedUpdate, UpdateJob, UpdatePlan, UpdateResult, WriteParams,
 };
+use crate::Dataset;
 use crate::dataset::blob::field_contains_blob_v2;
+use crate::dataset::transaction::UpdateMode::RewriteColumns;
+use crate::dataset::transaction::{Operation, Transaction, UpdatedFragmentOffsets};
 
 const PATCH_READ_WRITE_FACTOR: u128 = 2;
 const MIN_ROWS_FOR_FILTER_SAMPLE: usize = 1_000_000;
 const FILTER_SAMPLE_ROWS: usize = 8192;
 const MIN_FILTER_SAMPLE_MATCHES: u64 = 16;
 
-pub(super) enum Strategy {
+enum Strategy {
     NoMatches,
     Rows(Option<RowAddrTreeMap>),
     Columns {
@@ -42,7 +46,113 @@ pub(super) enum Strategy {
     },
 }
 
-pub(super) async fn select(job: &UpdateJob) -> Result<Strategy> {
+/// Owns patch publication and its replay guard for one committed update.
+#[derive(Clone)]
+pub(super) struct CommittingUpdate {
+    job: UpdateJob,
+    replay: Arc<PatchReplay>,
+}
+
+impl CommittingUpdate {
+    pub(super) fn new(job: UpdateJob) -> Self {
+        Self {
+            job,
+            replay: Arc::default(),
+        }
+    }
+}
+
+pub(super) enum PreparedUpdate {
+    NoMatches,
+    Rows(UncommittedUpdate),
+    Columns {
+        updated_fragments: Vec<Fragment>,
+        fields_modified: Vec<u32>,
+        matched_offsets: UpdatedFragmentOffsets,
+        rows_updated: u64,
+    },
+}
+
+impl RetryExecutor<Dataset> for CommittingUpdate {
+    type Data = PreparedUpdate;
+    type Result = UpdateResult;
+
+    async fn execute_impl(&self) -> Result<Self::Data> {
+        let (plan, spill_budget) = self.job.plan_row_rewrite()?;
+        let selected_rows = if self.replay.check(&self.job.dataset).await? {
+            None
+        } else {
+            match select(&self.job).await? {
+                Strategy::NoMatches => return Ok(PreparedUpdate::NoMatches),
+                Strategy::Rows(selection) => selection,
+                Strategy::Columns {
+                    plan,
+                    selection,
+                    count,
+                    execution_options,
+                } => {
+                    return execute(&self.job, plan, selection, count, execution_options).await;
+                }
+            }
+        };
+        self.job
+            .clone()
+            .execute_rows(plan, spill_budget, selected_rows)
+            .await
+            .map(PreparedUpdate::Rows)
+    }
+
+    async fn commit(&self, dataset: Arc<Dataset>, data: Self::Data) -> Result<Self::Result> {
+        match data {
+            PreparedUpdate::NoMatches => Ok(UpdateResult {
+                new_dataset: dataset,
+                rows_updated: 0,
+            }),
+            PreparedUpdate::Rows(rows) => self.job.commit_impl(dataset, rows).await,
+            PreparedUpdate::Columns {
+                updated_fragments,
+                fields_modified,
+                matched_offsets,
+                rows_updated,
+            } => {
+                let transaction = Transaction::new(
+                    dataset.version_id(),
+                    Operation::Update {
+                        removed_fragment_ids: vec![],
+                        updated_fragments,
+                        new_fragments: vec![],
+                        fields_modified,
+                        mem_wal_dir_id: None,
+                        compacted_sstables: vec![],
+                        fields_for_preserving_frag_bitmap: vec![],
+                        update_mode: Some(RewriteColumns),
+                        inserted_rows_filter: None,
+                        updated_fragment_offsets: Some(matched_offsets),
+                    },
+                    None,
+                );
+                let new_dataset = self
+                    .replay
+                    .commit(
+                        dataset.clone(),
+                        CommitBuilder::new(dataset).with_inserted_row_count(0),
+                        transaction,
+                    )
+                    .await?;
+                Ok(UpdateResult {
+                    new_dataset: Arc::new(new_dataset),
+                    rows_updated,
+                })
+            }
+        }
+    }
+
+    fn update_dataset(&mut self, dataset: Arc<Dataset>) {
+        self.job.dataset = dataset;
+    }
+}
+
+async fn select(job: &UpdateJob) -> Result<Strategy> {
     let dataset = &job.dataset;
     let paths = job.updates.keys().collect::<Vec<_>>();
     let [path] = paths.as_slice() else {
@@ -67,6 +177,7 @@ pub(super) async fn select(job: &UpdateJob) -> Result<Strategy> {
     };
     if !dataset.schema().fields.iter().any(wide_omitted_field)
         || !can_patch(dataset, job.write_version)
+        || job.deletion_options != DeletionWriteOptions::default()
     {
         return Ok(Strategy::Rows(None));
     }
@@ -248,13 +359,13 @@ fn file_size_cost_bounds(
         })
 }
 
-pub(super) async fn execute(
+async fn execute(
     job: &UpdateJob,
     plan: UpdatePlan,
     selection: Option<RowAddrTreeMap>,
     count: u64,
     execution_options: LanceExecutionOptions,
-) -> Result<UpdateData> {
+) -> Result<PreparedUpdate> {
     let mut scanner = job.scan();
     scanner
         .with_row_address()
@@ -309,13 +420,10 @@ pub(super) async fn execute(
         false,
     )
     .await?;
-    Ok(UpdateData {
-        old_fragments: updated_fragments,
-        num_updated_rows: count,
-        column_patch: Some(ColumnPatchData {
-            fields_modified,
-            matched_offsets,
-        }),
-        ..UpdateData::empty()
+    Ok(PreparedUpdate::Columns {
+        updated_fragments,
+        fields_modified,
+        matched_offsets,
+        rows_updated: count,
     })
 }

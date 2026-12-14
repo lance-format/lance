@@ -3068,6 +3068,8 @@ mod tests {
     #[rstest]
     #[case::btree(IndexType::BTree)]
     #[case::fts(IndexType::Inverted)]
+    #[case::bitmap(IndexType::Bitmap)]
+    #[case::ivf_pq(IndexType::IvfPq)]
     #[tokio::test]
     async fn test_merge_index_metadata_soft_break(#[case] index_type: IndexType) {
         let tmpdir = TempStrDir::default();
@@ -3080,6 +3082,7 @@ mod tests {
             );
         let dataset = Dataset::write(reader, &dataset_uri, None).await.unwrap();
 
+        #[allow(deprecated)]
         let err = dataset
             .merge_index_metadata(
                 &Uuid::new_v4(),

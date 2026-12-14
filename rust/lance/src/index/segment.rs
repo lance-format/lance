@@ -210,6 +210,14 @@ pub(crate) fn segment_has_inverted_details(segment: &IndexMetadata) -> bool {
         .is_some_and(|details| is_inverted_details_type(&details.type_url))
 }
 
+/// Whether deletions alone can require rewriting this segment on a stable-row-ID table.
+pub(super) fn needs_deletion_cleanup(segment: &IndexMetadata) -> bool {
+    // A stable row ID can point to a replacement row. Addresses name the
+    // deleted copy and are masked at query time. FTS also needs to remove
+    // deleted documents from the persisted BM25 corpus statistics.
+    !segment.results_are_row_addrs() || segment_has_inverted_details(segment)
+}
+
 pub(crate) fn segment_has_bitmap_details(segment: &IndexMetadata) -> bool {
     segment
         .index_details
