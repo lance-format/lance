@@ -1041,6 +1041,7 @@ pub struct StrictBatchSizeExec {
     input: Arc<dyn ExecutionPlan>,
     batch_size: usize,
     account_memory: bool,
+    accounted_input: Option<fn(&dyn ExecutionPlan) -> bool>,
 }
 
 impl StrictBatchSizeExec {
@@ -1049,6 +1050,7 @@ impl StrictBatchSizeExec {
             input,
             batch_size,
             account_memory: false,
+            accounted_input: None,
         }
     }
 
@@ -1058,6 +1060,14 @@ impl StrictBatchSizeExec {
     pub fn with_memory_accounting(mut self, account_memory: bool) -> Self {
         self.account_memory = account_memory;
         self
+    }
+
+    /// Require the input plan to preserve accounted scan backing through any
+    /// reconstruction or replacement before execution.
+    #[doc(hidden)]
+    pub fn with_accounted_input(mut self, check: fn(&dyn ExecutionPlan) -> bool) -> Self {
+        self.accounted_input = Some(check);
+        self.with_memory_accounting(true)
     }
 }
 
@@ -1091,10 +1101,18 @@ impl ExecutionPlan for StrictBatchSizeExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let [input]: [Arc<dyn ExecutionPlan>; 1] =
+            children.try_into().map_err(|children: Vec<_>| {
+                DataFusionError::Plan(format!(
+                    "StrictBatchSizeExec requires exactly one input, got {}",
+                    children.len()
+                ))
+            })?;
         Ok(Arc::new(Self {
-            input: children[0].clone(),
+            input,
             batch_size: self.batch_size,
             account_memory: self.account_memory,
+            accounted_input: self.accounted_input,
         }))
     }
 
@@ -1103,6 +1121,16 @@ impl ExecutionPlan for StrictBatchSizeExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        if self.account_memory
+            && self
+                .accounted_input
+                .is_some_and(|check| !check(self.input.as_ref()))
+        {
+            return Err(Error::not_supported(
+                "strict batch input cannot supply accounted scan batches",
+            )
+            .into());
+        }
         let pool =
             if self.account_memory {
                 crate::resources::flat_batch_allowance(self.schema().as_ref(), 0)?;

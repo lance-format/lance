@@ -13,24 +13,33 @@ use lance_io::scheduler::SchedulerConfig;
 use super::super::{budget_wait_time, utils::query_read_budget};
 use super::*;
 
-pub(super) fn scan_resources(
-    context: &TaskContext,
-    options: &FilteredReadOptions,
-    single_partition: bool,
-    has_index_input: bool,
-) -> Result<Option<Arc<DataFusionMemoryReserver>>> {
-    let resources = DataFusionMemoryReserver::from_context(context)?;
-    if resources.is_some()
-        && (!single_partition
-            || has_index_input
-            || options.full_filter.is_some()
-            || options.refine_filter.is_some())
-    {
-        return Err(Error::not_supported(
-            "accounted scans require a single-partition read without filters or index input",
-        ));
+impl FilteredReadExec {
+    pub(crate) fn with_accounted_batches(&self, batch_size: u32) -> Result<Self> {
+        if !matches!(self.input, RowSelector::AllRows)
+            || !matches!(
+                self.options.threading_mode,
+                FilteredReadThreadingMode::OnePartitionMultipleThreads(_)
+            )
+            || self.options.full_filter.is_some()
+            || self.options.refine_filter.is_some()
+        {
+            return Err(Error::not_supported(
+                "accounted scans require a single-partition read without filters or index input",
+            ));
+        }
+        let mut read = self.carry_read_estimates(Self::try_new(
+            self.dataset.clone(),
+            self.options.clone(),
+            None,
+        )?);
+        read.plan = self.plan.clone();
+        read.accounted_batch_size = Some(batch_size);
+        Ok(read)
     }
-    Ok(resources)
+
+    pub(crate) fn supplies_accounted_batches(&self) -> bool {
+        self.accounted_batch_size.is_some()
+    }
 }
 
 pub(super) fn scan_budget(
@@ -40,7 +49,7 @@ pub(super) fn scan_budget(
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
     decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
-    resources: Option<Arc<DataFusionMemoryReserver>>,
+    accounted_batch_size: Option<u32>,
 ) -> Result<Option<ScanBudget>> {
     let scan_budget = query_read_budget(&dataset.session, context).map(|reader| {
         ScanBudget::new(
@@ -49,22 +58,19 @@ pub(super) fn scan_budget(
         )
         .with_decoded_column_widths(decoded_column_widths)
     });
-    match (scan_budget, resources) {
-        (Some(budget), Some(resources)) => {
-            let schema = Arc::new(options.projection.to_arrow_schema());
-            let batch_size = options.batch_size.map_or_else(
-                || context.session_config().batch_size(),
-                |rows| rows as usize,
-            );
-            budget
-                .with_resources(resources, schema, batch_size)
-                .map(Some)
-        }
-        (budget, None) => Ok(budget),
-        (None, Some(_)) => Err(Error::invalid_input(
-            "accounted scan context requires a session read memory budget",
-        )),
-    }
+    let Some(batch_size) = accounted_batch_size else {
+        return Ok(scan_budget);
+    };
+    let budget = scan_budget.ok_or_else(|| {
+        Error::invalid_input("accounted scan requires a session read memory budget")
+    })?;
+    let resources = DataFusionMemoryReserver::from_context(context)?.ok_or_else(|| {
+        Error::invalid_input("accounted scan requires an accounted scan TaskContext")
+    })?;
+    let schema = Arc::new(options.projection.to_arrow_schema());
+    budget
+        .with_resources(resources, schema, batch_size as usize)
+        .map(Some)
 }
 
 pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);

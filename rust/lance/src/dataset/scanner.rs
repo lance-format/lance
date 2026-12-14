@@ -10,6 +10,7 @@
 //! every specialized path. Tests live beside the owning submodules and in
 //! `dataset/tests/dataset_scanner_*.rs`.
 
+mod accounted;
 mod aggregate;
 mod aggregate_split;
 mod builder;
