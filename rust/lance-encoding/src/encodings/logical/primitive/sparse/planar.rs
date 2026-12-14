@@ -299,37 +299,109 @@ fn positions_as_ranges(positions: &SparsePositionPlan) -> impl Iterator<Item = R
         )
 }
 
-fn valid_ranges(validity: &SparseValiditySet, len: u64) -> Vec<Range<u64>> {
+fn valid_ranges(validity: &SparseValiditySet, len: u64) -> impl Iterator<Item = Range<u64>> + '_ {
     let ranges = positions_as_ranges(&validity.positions);
     if validity.meaning == SparseValidityMeaning::ValidPositions {
-        return ranges.collect();
+        return itertools::Either::Left(ranges);
     }
-    let mut result = Vec::new();
-    let mut start = 0;
-    for range in ranges {
-        push_coalesced_range(&mut result, start..range.start);
-        start = range.end;
-    }
-    push_coalesced_range(&mut result, start..len);
-    result
+    let mut cursor = 0;
+    itertools::Either::Right(
+        ranges
+            .chain(std::iter::once(len..len))
+            .filter_map(move |range| {
+                let gap = cursor..range.start;
+                cursor = range.end;
+                (!gap.is_empty()).then_some(gap)
+            }),
+    )
 }
 
-fn intersect_ranges(left: &[Range<u64>], right: &[Range<u64>]) -> Vec<Range<u64>> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < left.len() && j < right.len() {
-        let start = left[i].start.max(right[j].start);
-        let end = left[i].end.min(right[j].end);
-        if start < end {
-            push_coalesced_range(&mut out, start..end);
+fn intersect_ranges(
+    left: impl Iterator<Item = Range<u64>>,
+    right: impl Iterator<Item = Range<u64>>,
+) -> impl Iterator<Item = Range<u64>> {
+    let mut left = left.peekable();
+    let mut right = right.peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let a = left.peek()?;
+            let b = right.peek()?;
+            let range = a.start.max(b.start)..a.end.min(b.end);
+            if a.end < b.end {
+                left.next();
+            } else {
+                right.next();
+            }
+            if !range.is_empty() {
+                return Some(range);
+            }
         }
-        if left[i].end < right[j].end {
-            i += 1;
-        } else {
-            j += 1;
+    })
+}
+
+// Intersecting strided layers can produce a run every few slots. In that case
+// store one bit per slot and one prefix count per block for bounded-cost takes.
+#[derive(Debug, PartialEq)]
+pub(in crate::encodings::logical::primitive) struct RankedBitmap {
+    bits: BooleanBuffer,
+    ranks: Vec<u64>,
+}
+
+impl RankedBitmap {
+    const BLOCK: usize = 1024;
+
+    fn new(bits: BooleanBuffer) -> Self {
+        let mut ranks = Vec::with_capacity(bits.len().div_ceil(Self::BLOCK) + 1);
+        let mut count = 0;
+        ranks.push(count);
+        for start in (0..bits.len()).step_by(Self::BLOCK) {
+            count += bits
+                .slice(start, Self::BLOCK.min(bits.len() - start))
+                .count_set_bits() as u64;
+            ranks.push(count);
         }
+        Self { bits, ranks }
     }
-    out
+
+    fn rank(&self, slot: u64) -> u64 {
+        let slot = slot as usize;
+        let block = slot / Self::BLOCK;
+        self.ranks[block]
+            + self
+                .bits
+                .slice(block * Self::BLOCK, slot % Self::BLOCK)
+                .count_set_bits() as u64
+    }
+
+    fn select(
+        self: &Arc<Self>,
+        ranges: &[Range<u64>],
+        slots: u64,
+        label: &str,
+    ) -> Result<LeafSelection> {
+        if matches!(ranges, [range] if *range == (0..slots)) {
+            let positions = LeafPositions::Bitmap(self.clone());
+            return Ok(LeafSelection {
+                ordinal_ranges: full_ranges(positions.len()),
+                positions,
+            });
+        }
+        let len = validate_slice_ranges(ranges, slots, label)?;
+        let mut ordinals = Vec::new();
+        let mut bits = BooleanBufferBuilder::new(usize_from_u64(len, label)?);
+        for range in ranges {
+            push_coalesced_range(&mut ordinals, self.rank(range.start)..self.rank(range.end));
+            bits.append_buffer(
+                &self
+                    .bits
+                    .slice(range.start as usize, (range.end - range.start) as usize),
+            );
+        }
+        Ok(LeafSelection {
+            positions: LeafPositions::Bitmap(Arc::new(Self::new(bits.finish()))),
+            ordinal_ranges: ordinals,
+        })
+    }
 }
 
 // The complement of a few nulls can contain millions of values. Retain
@@ -339,6 +411,7 @@ pub(in crate::encodings::logical::primitive) enum LeafPositions {
     Set(SparsePositionPlan),
     Runs(Vec<(Range<u64>, u64)>),
     Masked(Vec<MaskedRun>),
+    Bitmap(Arc<RankedBitmap>),
 }
 
 // Each null in an arithmetic progression masks one leaf or a whole FSL group.
@@ -398,6 +471,65 @@ struct LeafSelection {
 }
 
 impl LeafPositions {
+    fn from_stream(
+        mut ranges: impl Iterator<Item = Range<u64>>,
+        mask: Option<(&SparseValiditySet, u64)>,
+        slots: u64,
+    ) -> Result<Self> {
+        // Stop buffering runs once their index would cost more than one bit per
+        // leaf. Keep a few runs even for tiny pages.
+        let run_size = if mask.is_some() {
+            size_of::<MaskedRun>()
+        } else {
+            size_of::<(Range<u64>, u64)>()
+        };
+        let budget = (slots as usize / 8 / run_size).max(4);
+        let mut compact = Vec::new();
+        while let Some(range) = ranges.next() {
+            if compact.len() == budget {
+                let all = compact
+                    .into_iter()
+                    .chain(std::iter::once(range))
+                    .chain(ranges);
+                let selected = if let Some((validity, groups)) = mask {
+                    let width = slots / groups;
+                    let visible =
+                        valid_ranges(validity, groups).map(move |r| r.start * width..r.end * width);
+                    itertools::Either::Left(intersect_ranges(all, visible))
+                } else {
+                    itertools::Either::Right(all)
+                };
+                let mut bits = BooleanBufferBuilder::new(usize_from_u64(slots, "leaf slots")?);
+                for run in selected {
+                    bits.append_n(run.start as usize - bits.len(), false);
+                    bits.append_n((run.end - run.start) as usize, true);
+                }
+                bits.append_n(slots as usize - bits.len(), false);
+                return Ok(Self::Bitmap(Arc::new(RankedBitmap::new(bits.finish()))));
+            }
+            compact.push(range);
+        }
+        if let Some((validity, groups)) = mask {
+            let mut ordinal = 0;
+            let runs = compact
+                .into_iter()
+                .map(|output| {
+                    let run = MaskedRun {
+                        source: output.start,
+                        output,
+                        ordinal,
+                        nulls: validity.positions.clone(),
+                        width: slots / groups,
+                    };
+                    ordinal = run.ordinal_at(run.output.end);
+                    run
+                })
+                .collect();
+            return Ok(Self::Masked(runs));
+        }
+        Self::from_ranges(compact, slots)
+    }
+
     fn from_ranges(ranges: Vec<Range<u64>>, slots: u64) -> Result<Self> {
         // For fragmented selections, explicit positions can be smaller than
         // the run index and may collapse to a single arithmetic progression.
@@ -424,6 +556,7 @@ impl LeafPositions {
     pub(in crate::encodings::logical::primitive) fn len(&self) -> u64 {
         match self {
             Self::Set(set) => set.len(),
+            Self::Bitmap(bitmap) => *bitmap.ranks.last().unwrap(),
             Self::Masked(runs) => runs.last().map_or(0, |run| run.ordinal_at(run.output.end)),
             Self::Runs(runs) => runs
                 .last()
@@ -438,6 +571,11 @@ impl LeafPositions {
     fn deep_size(&self) -> usize {
         match self {
             Self::Set(set) => set.deep_size(),
+            Self::Bitmap(bitmap) => {
+                size_of::<RankedBitmap>()
+                    + bitmap.bits.inner().capacity()
+                    + bitmap.ranks.capacity() * size_of::<u64>()
+            }
             Self::Masked(runs) => runs.capacity() * std::mem::size_of::<MaskedRun>(),
             Self::Runs(runs) => runs.capacity() * std::mem::size_of::<(Range<u64>, u64)>(),
         }
@@ -446,6 +584,7 @@ impl LeafPositions {
     fn contains(&self, slot: u64) -> bool {
         match self {
             Self::Set(set) => set.contains(slot),
+            Self::Bitmap(bitmap) => bitmap.bits.value(slot as usize),
             Self::Masked(runs) => runs
                 .get(runs.partition_point(|run| run.output.end <= slot))
                 .is_some_and(|run| {
@@ -461,19 +600,23 @@ impl LeafPositions {
     }
 
     fn ranges(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        use itertools::Either::{Left, Right};
         match self {
-            Self::Set(set) => itertools::Either::Left(positions_as_ranges(set)),
-            Self::Runs(runs) => itertools::Either::Right(itertools::Either::Left(
-                runs.iter().map(|(range, _)| range.clone()),
-            )),
-            Self::Masked(runs) => itertools::Either::Right(itertools::Either::Right(
-                runs.iter().flat_map(MaskedRun::ranges),
+            Self::Set(set) => Left(Left(positions_as_ranges(set))),
+            Self::Runs(runs) => Left(Right(runs.iter().map(|(range, _)| range.clone()))),
+            Self::Masked(runs) => Right(Left(runs.iter().flat_map(MaskedRun::ranges))),
+            Self::Bitmap(bitmap) => Right(Right(
+                bitmap
+                    .bits
+                    .set_slices()
+                    .map(|(start, end)| start as u64..end as u64),
             )),
         }
     }
 
     fn select(&self, ranges: &[Range<u64>], slots: u64, label: &str) -> Result<LeafSelection> {
         let runs = match self {
+            Self::Bitmap(bitmap) => return bitmap.select(ranges, slots, label),
             Self::Set(set) => {
                 let selected = select_position_set(set, ranges, slots, label)?;
                 return Ok(LeafSelection {
@@ -548,18 +691,47 @@ impl LeafPositions {
 /// Null ancestors exclude their entire child ranges; Arrow slots are restored
 /// only after the requested values have been decoded.
 fn materialized_positions(plan: &SparseStructuralPlan, rows: u64) -> Result<LeafPositions> {
-    let mut ranges = vec![0..rows];
+    use itertools::Itertools;
+    // The validated plan maps monotone boundaries through each layer. Stream
+    // intersections so no intermediate domain needs a vector per null slot.
+    let mut ranges: Box<dyn Iterator<Item = Range<u64>> + '_> = Box::new(std::iter::once(0..rows));
     let mut mask = None;
-    for (layer_index, layer) in plan.layers.iter().enumerate() {
+    for (index, layer) in plan.layers.iter().enumerate() {
         let (slots, validity) = match layer {
+            SparseStructuralLayerPlan::List {
+                non_empty_positions,
+                counts,
+                ..
+            } => {
+                // Validation guarantees every non-empty position is valid. Empty
+                // and null lists both map to zero children, including masked lists.
+                let boundary = move |slot| {
+                    let ordinal = non_empty_positions.rank(slot);
+                    match counts {
+                        SparseCountPlan::Empty => 0,
+                        SparseCountPlan::Constant { value, .. } => ordinal * value,
+                        SparseCountPlan::Explicit { offsets, .. } => offsets[ordinal as usize],
+                    }
+                };
+                ranges = Box::new(
+                    ranges
+                        .filter_map(move |range| {
+                            let child = boundary(range.start)..boundary(range.end);
+                            (!child.is_empty()).then_some(child)
+                        })
+                        .coalesce(|a, b| {
+                            if a.end == b.start {
+                                Ok(a.start..b.end)
+                            } else {
+                                Err((a, b))
+                            }
+                        }),
+                );
+                continue;
+            }
             SparseStructuralLayerPlan::Validity {
                 num_slots,
                 validity,
-            }
-            | SparseStructuralLayerPlan::List {
-                num_slots,
-                validity,
-                ..
             }
             | SparseStructuralLayerPlan::FixedSizeList {
                 num_slots,
@@ -567,77 +739,39 @@ fn materialized_positions(plan: &SparseStructuralPlan, rows: u64) -> Result<Leaf
                 ..
             } => (*num_slots, validity),
         };
-        // Preserve a symbolic leaf sequence when no ancestor removes slots.
-        // A range or arithmetic descriptor may represent far more positions
-        // than a page reader should ever allocate during initialization.
-        if layer_index + 1 == plan.layers.len()
+        if index + 1 == plan.layers.len()
             && matches!(layer, SparseStructuralLayerPlan::Validity { .. })
-            && ranges.as_slice() == [0..slots]
             && mask.is_none()
             && validity.meaning == SparseValidityMeaning::ValidPositions
         {
-            return Ok(LeafPositions::Set(validity.positions.clone()));
+            let mut peek = ranges.peekable();
+            if peek.peek() == Some(&(0..slots)) {
+                return Ok(LeafPositions::Set(validity.positions.clone()));
+            }
+            ranges = Box::new(peek);
         }
-        // Below the last variable list the mapping to leaf slots is linear.
-        // Defer the arithmetic complement instead of building one run per null.
+        // A single arithmetic complement below the final List has constant
+        // child width. Keep it symbolic unless the other masks fragment it.
         if mask.is_none()
             && slots != 0
             && validity.meaning == SparseValidityMeaning::NullPositions
             && matches!(validity.positions, SparsePositionPlan::Arithmetic { .. })
-            && !plan.layers[layer_index..]
+            && !plan.layers[index..]
                 .iter()
-                .any(|layer| matches!(layer, SparseStructuralLayerPlan::List { .. }))
+                .any(|l| matches!(l, SparseStructuralLayerPlan::List { .. }))
         {
-            mask = Some((&validity.positions, plan.num_visible_items / slots));
-        } else {
-            ranges = intersect_ranges(&ranges, &valid_ranges(validity, slots));
+            mask = Some((validity, slots));
+        } else if !(validity.meaning == SparseValidityMeaning::NullPositions
+            && validity.positions.is_empty())
+        {
+            ranges = Box::new(intersect_ranges(ranges, valid_ranges(validity, slots)));
         }
-        match layer {
-            SparseStructuralLayerPlan::Validity { .. } => {}
-            SparseStructuralLayerPlan::List {
-                non_empty_positions,
-                counts,
-                num_child_slots,
-                ..
-            } => {
-                let selection =
-                    select_position_set(non_empty_positions, &ranges, slots, "materialized list")?;
-                ranges =
-                    child_ranges_from_counts(counts, *num_child_slots, &selection.ordinal_ranges)?;
-            }
-            SparseStructuralLayerPlan::FixedSizeList { dimension, .. } => {
-                for range in &mut ranges {
-                    range.start = range
-                        .start
-                        .checked_mul(*dimension)
-                        .ok_or_else(|| Error::invalid_input("Sparse child start overflows"))?;
-                    range.end = range
-                        .end
-                        .checked_mul(*dimension)
-                        .ok_or_else(|| Error::invalid_input("Sparse child end overflows"))?;
-                }
-            }
+        if let SparseStructuralLayerPlan::FixedSizeList { dimension, .. } = layer {
+            ranges =
+                Box::new(ranges.map(move |range| range.start * dimension..range.end * dimension));
         }
     }
-    if let Some((nulls, width)) = mask {
-        let mut ordinal = 0;
-        let runs = ranges
-            .into_iter()
-            .map(|output| {
-                let run = MaskedRun {
-                    source: output.start,
-                    output,
-                    ordinal,
-                    nulls: nulls.clone(),
-                    width,
-                };
-                ordinal = run.ordinal_at(run.output.end);
-                run
-            })
-            .collect();
-        return Ok(LeafPositions::Masked(runs));
-    }
-    LeafPositions::from_ranges(ranges, plan.num_visible_items)
+    LeafPositions::from_stream(ranges, mask, plan.num_visible_items)
 }
 
 pub(in crate::encodings::logical::primitive) fn finalize_sparse_page(
@@ -3734,6 +3868,129 @@ mod tests {
                 .unwrap()
                 .ordinal_ranges
                 .is_empty()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::null_leaf(SparseValidityMeaning::NullPositions)]
+    #[case::valid_leaf(SparseValidityMeaning::ValidPositions)]
+    fn compound_arithmetic_rank(#[case] meaning: SparseValidityMeaning) {
+        let rows = 120_000;
+        let slots = rows * 2;
+        let plan = SparseStructuralPlan {
+            layers: vec![
+                SparseStructuralLayerPlan::FixedSizeList {
+                    num_slots: rows,
+                    dimension: 2,
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::NullPositions,
+                        positions: SparsePositionPlan::Arithmetic {
+                            start: 1,
+                            step: 3,
+                            len: rows / 3,
+                        },
+                    },
+                },
+                SparseStructuralLayerPlan::Validity {
+                    num_slots: slots,
+                    validity: SparseValiditySet {
+                        meaning,
+                        positions: SparsePositionPlan::Arithmetic {
+                            start: 1,
+                            step: 3,
+                            len: slots / 3,
+                        },
+                    },
+                },
+            ],
+            num_visible_items: slots,
+        };
+        let positions = materialized_positions(&plan, rows).unwrap();
+        assert_eq!(positions.len(), slots / 3);
+        assert!(
+            positions.deep_size() <= slots as usize / 6,
+            "retained {} bytes",
+            positions.deep_size()
+        );
+        let full = positions.select(&[0..slots], slots, "full").unwrap();
+        assert_eq!(full.ordinal_ranges, [0..slots / 3]);
+        assert!(full.positions.deep_size() <= slots as usize / 6);
+        let selected = positions
+            .select(&[6..12, slots - 6..slots], slots, "take")
+            .unwrap();
+        assert_eq!(selected.ordinal_ranges, [2..4, slots / 3 - 2..slots / 3]);
+        let expected = if meaning == SparseValidityMeaning::NullPositions {
+            [0, 5, 6, 11]
+        } else {
+            [1, 4, 7, 10]
+        };
+        assert_eq!(
+            selected.positions.ranges().flatten().collect::<Vec<_>>(),
+            expected
+        );
+        assert!(selected.positions.deep_size() < 1024);
+    }
+
+    #[test]
+    fn compound_arithmetic_list_boundaries() {
+        let rows = 300_000;
+        // Only the first List in every third FSL has children. Filtering its
+        // masked siblings must not fragment the contiguous child domain.
+        let non_empty = SparsePositionPlan::Arithmetic {
+            start: 0,
+            step: 6,
+            len: rows / 3,
+        };
+        let plan = SparseStructuralPlan {
+            layers: vec![
+                SparseStructuralLayerPlan::FixedSizeList {
+                    num_slots: rows,
+                    dimension: 2,
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::NullPositions,
+                        positions: SparsePositionPlan::Arithmetic {
+                            start: 1,
+                            step: 3,
+                            len: rows / 3,
+                        },
+                    },
+                },
+                SparseStructuralLayerPlan::List {
+                    num_slots: rows * 2,
+                    num_child_slots: rows,
+                    non_empty_positions: non_empty.clone(),
+                    counts: SparseCountPlan::constant(3, rows / 3),
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::ValidPositions,
+                        positions: non_empty,
+                    },
+                },
+                SparseStructuralLayerPlan::Validity {
+                    num_slots: rows,
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::NullPositions,
+                        positions: SparsePositionPlan::Arithmetic {
+                            start: 1,
+                            step: 3,
+                            len: rows / 3,
+                        },
+                    },
+                },
+            ],
+            num_visible_items: rows,
+        };
+        plan.validate(rows).unwrap();
+        let positions = materialized_positions(&plan, rows).unwrap();
+        assert_eq!(positions.len(), 200_000);
+        assert!(positions.deep_size() < 1024);
+        let projection = slice_sparse_plan(&plan, &[rows - 3..rows - 2], rows).unwrap();
+        let selected = positions
+            .select(&projection.leaf_ranges, rows, "last list")
+            .unwrap();
+        assert_eq!(selected.ordinal_ranges, [199_998..200_000]);
+        assert_eq!(
+            selected.positions.ranges().collect::<Vec<_>>(),
+            [0..1, 2..3]
         );
     }
 
