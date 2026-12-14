@@ -271,9 +271,7 @@ impl Footprint {
         let redefines = read.fields_pre_order().any(|field| {
             installed.field_by_id(field.id).map(definition) != Some(definition(field))
         });
-        if redefines {
-            self.redefine_fields();
-        }
+        self.did.redefines_fields |= redefines;
         let read_ids: HashSet<i32> = read.fields_pre_order().map(|field| field.id).collect();
         let installed_ids: HashSet<i32> =
             installed.fields_pre_order().map(|field| field.id).collect();

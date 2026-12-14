@@ -1522,10 +1522,11 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
     assert_eq!(outcome(&ours, &theirs), expected);
 }
 
-/// A schema change is checked against a table with no MemWAL. One attached
-/// or advanced since holds rows matched to fields by id and definition, so a
-/// field removed or redefined under it conflicts, in either order. A column
-/// added redefines nothing.
+/// A MemWAL attached or advanced holds rows matched to fields by id and
+/// definition as it read them, so it cannot land over a field removed or
+/// redefined since. A column added redefines nothing. The other way round
+/// the footprint lets the change land: the manifest build refuses the ones a
+/// MemWAL cannot take.
 #[rstest]
 #[case::a_legacy_cast(legacy_cast_c(), Conflicts)]
 #[case::a_legacy_drop(legacy_drop_c(&table()), Conflicts)]
@@ -1533,14 +1534,14 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
 #[case::an_action_drop(drop_c(), Conflicts)]
 #[case::an_action_rename(alter_c(|alter| alter.with_name("d")), Conflicts)]
 #[case::an_action_add(add_column(true), Lands)]
-fn test_a_schema_change_and_a_memwal(
+fn test_a_memwal_over_a_schema_change(
     #[case] change: Operation,
     #[case] expected: Outcome,
     #[values(memwal_segment(), compacted_sstables())] memwal: Action,
 ) {
     let memwal = set(vec![memwal]);
-    assert_eq!(by_footprints(&change, &memwal), expected);
     assert_eq!(by_footprints(&memwal, &change), expected);
+    assert_eq!(by_footprints(&change, &memwal), Lands);
 }
 
 /// `c` replaced by a nullable field of the same name and a new id, as a

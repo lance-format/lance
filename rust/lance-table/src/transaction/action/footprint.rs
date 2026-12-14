@@ -159,7 +159,11 @@ struct Did {
     /// The ids of the fields it added, when it names them (a legacy schema
     /// change does; an action-set add mints its id as it lands).
     added_fields: HashSet<i32>,
-    /// Removed or redefined a committed field.
+    /// Removed or redefined a committed field. A MemWAL write holds rows
+    /// written against the fields as it read them, so it cannot land over
+    /// this (see [`Self::write_index`]). The other way round, the manifest
+    /// build refuses the changes a MemWAL cannot take
+    /// ([`check_schema_change`](crate::system_index::mem_wal::check_schema_change)).
     redefines_fields: bool,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
@@ -537,28 +541,7 @@ impl Footprint {
     pub(super) fn write_field_definition(&mut self, field: FieldRef) {
         if let Some(field) = committed_field(field) {
             self.touch(Part::FieldDefinition(field));
-            self.redefine_fields();
-        }
-    }
-
-    /// Record that it removed or redefined a committed field. A MemWAL holds
-    /// rows written against the fields as they were, and the checks that keep
-    /// a schema change safe beside one ran when the change read, so it cannot
-    /// land over a MemWAL write, nor one over it (see [`Self::write_index`]).
-    ///
-    /// It forbids the write without recording one: an index write would be
-    /// preempted by an overwrite, which wins over any schema change. The
-    /// forbid covers no fragment and replaces nothing, so two schema changes
-    /// still land together.
-    fn redefine_fields(&mut self) {
-        if !self.did.redefines_fields {
             self.did.redefines_fields = true;
-            self.forbid(Forbid::IndexWrite(IndexWrite {
-                name: MEM_WAL_INDEX_NAME.to_string(),
-                identity: None,
-                adds: Some(HashSet::new()),
-                replaces: false,
-            }));
         }
     }
 
