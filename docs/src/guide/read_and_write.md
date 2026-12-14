@@ -660,7 +660,9 @@ slices. Consecutive fragments share a split while they fit the caps, and a
 larger fragment is cut into ranges. `max_rows` counts physical rows,
 deleted ones included. `max_bytes` caps each split's share, prorated by
 physical rows, of the sizes of the base data files that hold a column the
-scan projects or filters on. Overlay and deletion files are not counted.
+scan projects or filters on. The estimate excludes overlay files, deletion
+files and separately stored Blob V2 payloads. A scan that reads such
+payloads as binary should be capped with `max_rows`.
 Sizes come from the manifest without file IO, and a file with no known
 size is an error. A split holds at least one row, so its estimate can
 exceed the cap.
