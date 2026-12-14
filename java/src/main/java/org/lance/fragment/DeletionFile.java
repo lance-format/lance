@@ -96,6 +96,10 @@ public class DeletionFile implements Serializable {
     return fileType;
   }
 
+  /**
+   * Returns the base ID as unsigned {@code int} bits, if present. Use {@link
+   * Integer#toUnsignedLong(int)} to get its numeric value.
+   */
   public Optional<Integer> getBaseId() {
     return Optional.ofNullable(baseId);
   }
