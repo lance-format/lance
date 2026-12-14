@@ -1,0 +1,1739 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Lazy zero-format-change `BloomFilter` v0 backing:
+//!
+//! - Lazy 3-state `IS NULL` (0 explicit `bloom_filter_data` reads for known non-empty,
+//!   known empty, and legacy unknown-null indices).
+//! - Dual execution path for `Equals` / `IsIn`:
+//!   - **Path 1 (streaming in-place)**: when cache is disabled, undersized, or non-resident
+//!     (circuit breaker tripped), streams `<= 8 MiB` batches with `batch_readahead = 1` and
+//!     probes serialized SBBF bytes directly in-place (zero transpose, zero full-slab allocation).
+//!   - **Path 2 (cached transposed slab)**: when the live cache capacity and max entry weight
+//!     admit the actual validated payload + handle reserve, streams `<= 8 MiB` batches into one
+//!     contiguous `[num_blocks][num_zones * 32]` transposed slab cached via `WeakLanceCache`
+//!     with lifetime-safe `Weak<ObjectStore>` ABA guards and graceful cross-batch fallback to
+//!     row-major `Vec<BloomFilterStatistics>` for heterogeneous legacy files.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use arrow_array::{Array, BinaryArray, BooleanArray, RecordBatch, UInt64Array};
+use arrow_schema::DataType;
+use futures::TryStreamExt;
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
+use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::bloomfilter::sbbf::Sbbf;
+use lance_core::{Error, Result};
+use lance_io::object_store::ObjectStore;
+use lance_select::RowAddrTreeMap;
+use roaring::RoaringBitmap;
+use smallvec::SmallVec;
+
+use super::query::{
+    BloomFilterProbe, MAX_CACHED_IN_VALUES, block_index_for_hash, block_mask_words,
+    collect_supported_in_hashes, hash_scalar_value, is_supported_in_data_type,
+    probe_transposed_slice,
+};
+use super::{BLOOMFILTER_FILENAME, BloomFilterIndex, BloomFilterStatistics};
+use crate::metrics::MetricsCollector;
+use crate::scalar::lance_format::LanceIndexStore;
+use crate::scalar::zoned::ZoneBound;
+use crate::scalar::{BloomFilterQuery, IndexStore, SearchResult};
+
+/// Target byte size per streamed Arrow batch (`8 MiB`), preventing `4096`-row batches with
+/// `readahead = 2` from overlapping `~384 MiB` of input buffers with the `203 MiB` slab.
+const TARGET_STREAM_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAM_BATCH_ROWS: usize = 256;
+/// Coexistence headroom reserved for the lightweight `BloomFilterIndex` handle and its
+/// `ScalarIndexCacheKey` entry when evaluating whether a slab fits in live cache capacity.
+const HANDLE_COEXISTENCE_RESERVE_BYTES: usize = 64 * 1024;
+/// Consecutive post-insert non-resident misses before tripping the streaming fallback breaker.
+const NONRESIDENT_BREAKER_THRESHOLD: u32 = 2;
+/// Sentinel value in `last_observed_capacity` representing `capacity_bytes() == None`.
+const UNKNOWN_CAPACITY_SENTINEL: u64 = u64::MAX;
+/// Internal error prefix signaling that actual payload bytes exceeded live cache admission
+/// limits so the caller falls back cleanly to Path 1 streaming without failing the query.
+const SLAB_NOT_ADMISSIBLE_ERR_PREFIX: &str = "BLOOMFILTER_SLAB_NOT_ADMISSIBLE:";
+
+static NEXT_CUSTOM_STORE_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// Lifetime-Safe Storage-Binding Cache Scope & Guard
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BloomCacheScope {
+    /// Deterministic binding identity for `LanceIndexStore`, paired with a `Weak<ObjectStore>`
+    /// guard stored inside every cached value so the `ArcInner<ObjectStore>` address cannot be
+    /// reused by the allocator while the cached entry remains resident (ABA-free).
+    LanceStore {
+        object_store_ptr: usize,
+        index_dir: String,
+    },
+    /// Fallback unique scope for custom non-`LanceIndexStore` `dyn IndexStore` implementations.
+    CustomInstance(u64),
+}
+
+impl BloomCacheScope {
+    fn from_store(store: &dyn IndexStore) -> (Self, StoreGuard) {
+        if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>() {
+            let (object_store_ptr, weak_os, index_dir) = lance_store.cache_binding_identity();
+            (
+                Self::LanceStore {
+                    object_store_ptr,
+                    index_dir,
+                },
+                StoreGuard(Some(weak_os)),
+            )
+        } else {
+            let id = NEXT_CUSTOM_STORE_SCOPE_ID.fetch_add(1, Ordering::Relaxed);
+            (Self::CustomInstance(id), StoreGuard(None))
+        }
+    }
+
+    fn key_string(&self, suffix: &str) -> String {
+        match self {
+            Self::LanceStore {
+                object_store_ptr,
+                index_dir,
+            } => format!("bf0_{object_store_ptr:x}_{index_dir}_{suffix}"),
+            Self::CustomInstance(id) => format!("bf0_inst_{id}_{suffix}"),
+        }
+    }
+
+    fn write_to_builder(&self, builder: &mut KeyBuilder) {
+        match self {
+            Self::LanceStore {
+                object_store_ptr,
+                index_dir,
+            } => {
+                builder.write_u8(1);
+                builder.write_u64(*object_store_ptr as u64);
+                builder.write_str(index_dir);
+            }
+            Self::CustomInstance(id) => {
+                builder.write_u8(2);
+                builder.write_u64(*id);
+            }
+        }
+    }
+
+    fn approx_key_bytes(&self) -> usize {
+        match self {
+            Self::LanceStore { index_dir, .. } => 64 + index_dir.len(),
+            Self::CustomInstance(_) => 64,
+        }
+    }
+}
+
+/// Non-owning allocation guard stored inside every independently cached BloomFilter value.
+///
+/// Holding `Weak<ObjectStore>` does NOT retain OS/network resources after `ObjectStore` drops,
+/// yet Rust's `Arc` guarantees `ArcInner<ObjectStore>` is not deallocated while any `Weak` lives,
+/// preventing allocator address reuse (ABA) across sequential store turnover on a shared cache.
+#[derive(Clone, Default)]
+struct StoreGuard(Option<Weak<ObjectStore>>);
+
+impl std::fmt::Debug for StoreGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StoreGuard")
+            .field(&self.0.as_ref().map(|w| w.as_ptr() as usize))
+            .finish()
+    }
+}
+
+impl StoreGuard {
+    fn matches(&self, current: &Self) -> bool {
+        match (&self.0, &current.0) {
+            (Some(cached), Some(cur)) => {
+                let Some(a) = cached.upgrade() else {
+                    return false;
+                };
+                let Some(b) = cur.upgrade() else {
+                    return false;
+                };
+                Arc::ptr_eq(&a, &b)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache Keys & DeepSizeOf Values
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct BloomNullBitmapCacheKey {
+    scope: BloomCacheScope,
+    buffer_index: u32,
+}
+
+#[derive(Debug, Clone)]
+struct CachedBloomNullBitmap {
+    guard: StoreGuard,
+    rows: RowAddrTreeMap,
+}
+
+impl DeepSizeOf for CachedBloomNullBitmap {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.rows.deep_size_of_children(context)
+    }
+}
+
+impl CacheKey for BloomNullBitmapCacheKey {
+    type ValueType = CachedBloomNullBitmap;
+
+    fn key(&self) -> Cow<'_, str> {
+        self.scope
+            .key_string(&format!("null_{}", self.buffer_index))
+            .into()
+    }
+
+    fn type_name() -> &'static str {
+        "BloomFilterNullBitmap"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.bloomfilter.null-bitmap-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        self.scope.write_to_builder(builder);
+        builder.write_u32(self.buffer_index);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BloomZoneMetaCacheKey {
+    scope: BloomCacheScope,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedBloomZoneMeta {
+    guard: StoreGuard,
+    pub(super) bounds: Vec<ZoneBound>,
+    pub(super) has_null_bits: Vec<u8>,
+}
+
+impl DeepSizeOf for CachedBloomZoneMeta {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        self.bounds.capacity() * std::mem::size_of::<ZoneBound>() + self.has_null_bits.capacity()
+    }
+}
+
+impl CacheKey for BloomZoneMetaCacheKey {
+    type ValueType = CachedBloomZoneMeta;
+
+    fn key(&self) -> Cow<'_, str> {
+        self.scope.key_string("zmeta").into()
+    }
+
+    fn type_name() -> &'static str {
+        "BloomFilterZoneMeta"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.bloomfilter.zone-meta-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        self.scope.write_to_builder(builder);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BloomSlabCacheKey {
+    scope: BloomCacheScope,
+}
+
+#[derive(Debug, Clone)]
+enum BloomCachedPayload {
+    /// Homogeneous transposed `[num_blocks_per_zone][num_zones * 32]` slab.
+    Transposed {
+        num_zones: usize,
+        num_blocks_per_zone: usize,
+        bounds: Vec<ZoneBound>,
+        has_null_bits: Vec<u8>,
+        slab: Vec<u8>,
+    },
+    /// Fallback for rare valid legacy files whose zones have heterogeneous SBBF lengths.
+    RowMajor { zones: Vec<BloomFilterStatistics> },
+}
+
+#[derive(Debug, Clone)]
+struct CachedBloomSlab {
+    guard: StoreGuard,
+    payload: BloomCachedPayload,
+}
+
+impl DeepSizeOf for CachedBloomSlab {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        match &self.payload {
+            BloomCachedPayload::Transposed {
+                bounds,
+                has_null_bits,
+                slab,
+                ..
+            } => {
+                bounds.capacity() * std::mem::size_of::<ZoneBound>()
+                    + has_null_bits.capacity()
+                    + slab.capacity()
+            }
+            BloomCachedPayload::RowMajor { zones } => zones.deep_size_of_children(context),
+        }
+    }
+}
+
+impl CacheKey for BloomSlabCacheKey {
+    type ValueType = CachedBloomSlab;
+
+    fn key(&self) -> Cow<'_, str> {
+        self.scope.key_string("slab").into()
+    }
+
+    fn type_name() -> &'static str {
+        "BloomFilterTransposedSlab"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.bloomfilter.transposed-slab-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        self.scope.write_to_builder(builder);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Circuit-Breaker & Live-Resize State
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct AdmissionState {
+    initial_capacity_bytes: Option<usize>,
+    initial_max_entry_bytes: Option<u64>,
+    last_observed_capacity: AtomicU64,
+    nonresident_slab_misses: AtomicU32,
+}
+
+impl AdmissionState {
+    fn new(index_cache: &LanceCache) -> Self {
+        let initial_capacity_bytes = index_cache.capacity_bytes();
+        let initial_max_entry_bytes = index_cache.max_entry_bytes();
+        Self {
+            initial_capacity_bytes,
+            initial_max_entry_bytes,
+            last_observed_capacity: AtomicU64::new(encode_capacity(initial_capacity_bytes)),
+            nonresident_slab_misses: AtomicU32::new(0),
+        }
+    }
+
+    /// Query live cache capacity from `weak_cache`, detect runtime `Session` resizes
+    /// (`set_capacity`), reset the nonresident breaker on resize, and compute effective
+    /// `(live_capacity, effective_max_entry_bytes)`.
+    fn live_limits(&self, weak_cache: &WeakLanceCache) -> Option<(Option<usize>, Option<u64>)> {
+        if !weak_cache.is_enabled() {
+            return None;
+        }
+        let live_cap = weak_cache.capacity_bytes();
+        let encoded = encode_capacity(live_cap);
+        let prev = self.last_observed_capacity.swap(encoded, Ordering::Relaxed);
+        if prev != encoded {
+            self.nonresident_slab_misses.store(0, Ordering::Relaxed);
+        }
+
+        let effective_max = if live_cap == self.initial_capacity_bytes {
+            self.initial_max_entry_bytes
+        } else {
+            match (
+                self.initial_capacity_bytes,
+                self.initial_max_entry_bytes,
+                live_cap,
+            ) {
+                // Proportional estimate when shard count is constant across `set_capacity`;
+                // integer rounding and ~3% fixed-shard admission margins are additionally
+                // guarded by the post-insert residency probe + circuit breaker.
+                (Some(c0), Some(m0), Some(c1)) if c0 > 0 => {
+                    Some(((u128::from(m0) * (c1 as u128)) / (c0 as u128)) as u64)
+                }
+                (_, _, Some(c1)) => Some(c1 as u64),
+                _ => None,
+            }
+        };
+
+        Some((live_cap, effective_max))
+    }
+
+    fn reset_breaker(&self) {
+        self.nonresident_slab_misses.store(0, Ordering::Relaxed);
+    }
+
+    fn breaker_tripped(&self) -> bool {
+        self.nonresident_slab_misses.load(Ordering::Relaxed) >= NONRESIDENT_BREAKER_THRESHOLD
+    }
+
+    fn record_residency(&self, resident: bool) {
+        if resident {
+            self.nonresident_slab_misses.store(0, Ordering::Relaxed);
+        } else {
+            self.nonresident_slab_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn encode_capacity(cap: Option<usize>) -> u64 {
+    cap.map_or(UNKNOWN_CAPACITY_SENTINEL, |c| c as u64)
+}
+
+// ---------------------------------------------------------------------------
+// LazyBloomFilterData
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(super) struct LazyBloomFilterData {
+    store: Arc<dyn IndexStore>,
+    weak_cache: WeakLanceCache,
+    scope: BloomCacheScope,
+    store_guard: StoreGuard,
+    admission: Arc<AdmissionState>,
+    null_bitmap_buf_idx: Option<u32>,
+    num_zones: usize,
+    expected_filter_bytes: usize,
+    read_batch_size: usize,
+    max_array_length: usize,
+}
+
+impl DeepSizeOf for LazyBloomFilterData {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.store.deep_size_of_children(context)
+            + match &self.scope {
+                BloomCacheScope::LanceStore { index_dir, .. } => index_dir.capacity(),
+                BloomCacheScope::CustomInstance(_) => 0,
+            }
+    }
+}
+
+impl LazyBloomFilterData {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        store: Arc<dyn IndexStore>,
+        index_cache: &LanceCache,
+        null_bitmap_buf_idx: Option<u32>,
+        num_zones: usize,
+        expected_filter_bytes: usize,
+        read_batch_size: usize,
+        max_array_length: usize,
+    ) -> Self {
+        let (scope, store_guard) = BloomCacheScope::from_store(store.as_ref());
+        let admission = Arc::new(AdmissionState::new(index_cache));
+        Self {
+            store,
+            weak_cache: WeakLanceCache::from(index_cache),
+            scope,
+            store_guard,
+            admission,
+            null_bitmap_buf_idx,
+            num_zones,
+            expected_filter_bytes,
+            read_batch_size,
+            max_array_length,
+        }
+    }
+
+    pub(super) fn num_zones(&self) -> usize {
+        self.num_zones
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_null_bitmap(&self) -> bool {
+        self.null_bitmap_buf_idx.is_some()
+    }
+
+    /// Bounded streaming chunk size (`<= 8 MiB`, `<= 256` rows, `<= read_batch_size`).
+    fn stream_batch_rows(&self) -> usize {
+        (TARGET_STREAM_BATCH_BYTES / self.expected_filter_bytes.max(32))
+            .clamp(1, MAX_STREAM_BATCH_ROWS)
+            .min(self.read_batch_size.max(1))
+    }
+
+    /// Exact checked entry-weight admission test against live cache limits.
+    fn slab_weight_fits(&self, payload_bytes: usize, num_zones: usize) -> bool {
+        let Some((live_cap, effective_max)) = self.admission.live_limits(&self.weak_cache) else {
+            return false;
+        };
+        if self.admission.breaker_tripped() {
+            return false;
+        }
+        let Some(entry_weight) =
+            compute_slab_entry_weight(payload_bytes, num_zones, self.scope.approx_key_bytes())
+        else {
+            return false;
+        };
+        if let Some(max_entry) = effective_max
+            && (entry_weight as u64) > max_entry
+        {
+            return false;
+        }
+        if let Some(cap) = live_cap
+            && !entry_weight
+                .checked_add(HANDLE_COEXISTENCE_RESERVE_BYTES)
+                .is_some_and(|total| total <= cap)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Heuristic pre-open check using `expected_filter_bytes` (actual validated payload bytes
+    /// are rechecked with checked arithmetic before allocating inside `load_cached_slab`).
+    fn heuristic_slab_admissible(&self) -> bool {
+        if self.num_zones == 0 {
+            return false;
+        }
+        let Some(est_payload) = self.num_zones.checked_mul(self.expected_filter_bytes) else {
+            return false;
+        };
+        self.slab_weight_fits(est_payload, self.num_zones)
+    }
+
+    async fn get_cached_slab_if_resident(&self) -> Option<Arc<CachedBloomSlab>> {
+        let key = BloomSlabCacheKey {
+            scope: self.scope.clone(),
+        };
+        let hit = self.weak_cache.get_with_key(&key).await?;
+        hit.guard.matches(&self.store_guard).then_some(hit)
+    }
+
+    // -----------------------------------------------------------------------
+    // Lazy Null Bitmap (0 explicit bloom_filter_data reads)
+    // -----------------------------------------------------------------------
+
+    pub(super) async fn load_null_rows(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Option<Arc<RowAddrTreeMap>>> {
+        let Some(buffer_index) = self.null_bitmap_buf_idx else {
+            return Ok(None);
+        };
+        let key = BloomNullBitmapCacheKey {
+            scope: self.scope.clone(),
+            buffer_index,
+        };
+        if let Some(hit) = self.weak_cache.get_with_key(&key).await
+            && hit.guard.matches(&self.store_guard)
+        {
+            if let Some(m) = metrics {
+                m.record_index_cache_hit();
+            }
+            return Ok(Some(Arc::new(hit.rows.clone())));
+        }
+
+        let store = self.store.clone();
+        let guard = self.store_guard.clone();
+        let loader = || async move {
+            let file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+            let bytes = file.read_global_buffer(buffer_index).await?;
+            let rows = RowAddrTreeMap::deserialize_from(bytes.as_ref())?;
+            Ok(CachedBloomNullBitmap { guard, rows })
+        };
+
+        let (entry, cache_hit) = if self.weak_cache.is_enabled() {
+            // If an obsolete entry with a mismatched guard sat at this key (cannot happen while
+            // Weak<ObjectStore> reserves the address, checked defensively), overwrite via direct load.
+            let res = self
+                .weak_cache
+                .get_or_insert_with_key_hit(key.clone(), loader)
+                .await?;
+            if res.0.guard.matches(&self.store_guard) {
+                res
+            } else {
+                let fresh = Arc::new(self.load_null_bitmap_uncached(buffer_index).await?);
+                self.weak_cache.insert_with_key(&key, fresh.clone()).await;
+                (fresh, false)
+            }
+        } else {
+            (
+                Arc::new(self.load_null_bitmap_uncached(buffer_index).await?),
+                false,
+            )
+        };
+
+        if let Some(m) = metrics {
+            if cache_hit {
+                m.record_index_cache_hit();
+            } else {
+                m.record_index_cache_miss();
+                m.record_part_load();
+            }
+        }
+        Ok(Some(Arc::new(entry.rows.clone())))
+    }
+
+    async fn load_null_bitmap_uncached(&self, buffer_index: u32) -> Result<CachedBloomNullBitmap> {
+        let file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let bytes = file.read_global_buffer(buffer_index).await?;
+        let rows = RowAddrTreeMap::deserialize_from(bytes.as_ref())?;
+        Ok(CachedBloomNullBitmap {
+            guard: self.store_guard.clone(),
+            rows,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Lazy Zone Metadata Only (0 explicit bloom_filter_data reads, zero slab duplication)
+    // -----------------------------------------------------------------------
+
+    pub(super) async fn load_zone_meta(&self) -> Result<Arc<CachedBloomZoneMeta>> {
+        // 1. Reuse resident slab metadata first (0 GETs, zero duplicate BloomZoneMetaCacheKey!).
+        if let Some(slab) = self.get_cached_slab_if_resident().await {
+            return Ok(Arc::new(zone_meta_from_cached_slab(
+                &slab,
+                &self.store_guard,
+            )));
+        }
+
+        // 2. Check standalone zone metadata cache entry.
+        let key = BloomZoneMetaCacheKey {
+            scope: self.scope.clone(),
+        };
+        if let Some(hit) = self.weak_cache.get_with_key(&key).await
+            && hit.guard.matches(&self.store_guard)
+        {
+            return Ok(hit);
+        }
+
+        // 3. Project ONLY zone metadata columns (never requests `bloom_filter_data`).
+        if !self.weak_cache.is_enabled() {
+            return Ok(Arc::new(self.read_zone_meta_uncached().await?));
+        }
+
+        let store = self.store.clone();
+        let guard = self.store_guard.clone();
+        let entry = self
+            .weak_cache
+            .get_or_insert_with_key(key.clone(), move || async move {
+                read_zone_meta_from_store(store.as_ref(), guard).await
+            })
+            .await?;
+
+        if entry.guard.matches(&self.store_guard) {
+            Ok(entry)
+        } else {
+            let fresh = Arc::new(self.read_zone_meta_uncached().await?);
+            self.weak_cache.insert_with_key(&key, fresh.clone()).await;
+            Ok(fresh)
+        }
+    }
+
+    async fn read_zone_meta_uncached(&self) -> Result<CachedBloomZoneMeta> {
+        read_zone_meta_from_store(self.store.as_ref(), self.store_guard.clone()).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Path 2: Cached Streaming Tiled Transposed Slab (with Checked Actual-Byte Sizing
+    //         and Cross-Batch Heterogeneous Row-Major Fallback)
+    // -----------------------------------------------------------------------
+
+    async fn load_cached_slab(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Option<Arc<CachedBloomSlab>>> {
+        let key = BloomSlabCacheKey {
+            scope: self.scope.clone(),
+        };
+        if let Some(hit) = self.weak_cache.get_with_key(&key).await
+            && hit.guard.matches(&self.store_guard)
+        {
+            if let Some(m) = metrics {
+                m.record_index_cache_hit();
+            }
+            return Ok(Some(hit));
+        }
+
+        if !self.heuristic_slab_admissible() {
+            return Ok(None);
+        }
+
+        let store = self.store.clone();
+        let guard = self.store_guard.clone();
+        let weak_cache = self.weak_cache.clone();
+        let admission = self.admission.clone();
+        let key_bytes = self.scope.approx_key_bytes();
+        let num_zones = self.num_zones;
+        let read_batch_size = self.read_batch_size;
+        let stream_batch_rows = self.stream_batch_rows();
+        let max_array_length = self.max_array_length;
+
+        let res = self
+            .weak_cache
+            .get_or_insert_with_key_hit(key.clone(), move || async move {
+                stream_and_transpose_slab(
+                    store.as_ref(),
+                    guard,
+                    &weak_cache,
+                    &admission,
+                    key_bytes,
+                    num_zones,
+                    read_batch_size,
+                    stream_batch_rows,
+                    max_array_length,
+                )
+                .await
+            })
+            .await;
+
+        let (slab, cache_hit) = match res {
+            Ok((entry, hit)) if entry.guard.matches(&self.store_guard) => (entry, hit),
+            Ok(_) => {
+                // Defensive overwrite if guard mismatched.
+                let fresh = match stream_and_transpose_slab(
+                    self.store.as_ref(),
+                    self.store_guard.clone(),
+                    &self.weak_cache,
+                    &self.admission,
+                    self.scope.approx_key_bytes(),
+                    self.num_zones,
+                    self.read_batch_size,
+                    self.stream_batch_rows(),
+                    self.max_array_length,
+                )
+                .await
+                {
+                    Ok(v) => Arc::new(v),
+                    Err(e) if is_slab_not_admissible_err(&e) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                self.weak_cache.insert_with_key(&key, fresh.clone()).await;
+                (fresh, false)
+            }
+            Err(e) if is_slab_not_admissible_err(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+
+        if let Some(m) = metrics {
+            if cache_hit {
+                m.record_index_cache_hit();
+            } else {
+                m.record_index_cache_miss();
+                m.record_part_load();
+            }
+        }
+
+        // Post-insert residency check: detects unknown-capacity backends, ~3% fixed-shard
+        // QuickCache admission limits, or eviction storms so queries fall back cleanly to Path 1.
+        if !cache_hit {
+            let resident = self
+                .weak_cache
+                .get_with_key(&key)
+                .await
+                .is_some_and(|e| e.guard.matches(&self.store_guard));
+            self.admission.record_residency(resident);
+        }
+
+        Ok(Some(slab))
+    }
+
+    // -----------------------------------------------------------------------
+    // Real prewarm()
+    // -----------------------------------------------------------------------
+
+    pub(super) async fn prewarm(&self) -> Result<()> {
+        if !self.weak_cache.is_enabled() {
+            return Ok(());
+        }
+        // Explicit prewarm resets any previous nonresident breaker.
+        self.admission.reset_breaker();
+
+        let slab_loaded = if self.num_zones > 0 {
+            self.load_cached_slab(None).await?.is_some()
+        } else {
+            false
+        };
+        // Only load standalone zone metadata if the slab was not admitted (avoids duplicating
+        // bounds + has_null_bits already resident inside CachedBloomSlab!).
+        if !slab_loaded && self.num_zones > 0 {
+            let _ = self.load_zone_meta().await?;
+        }
+        if self.null_bitmap_buf_idx.is_some() {
+            let _ = self.load_null_rows(None).await?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Search & Fragment Pruning (Path 1 Streaming + Path 2 Cached Transposed)
+    // -----------------------------------------------------------------------
+
+    pub(super) async fn search(
+        &self,
+        query: &BloomFilterQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<SearchResult> {
+        if let BloomFilterQuery::IsNull() = query {
+            if let Some(null_rows) = self.load_null_rows(Some(metrics)).await? {
+                return Ok(SearchResult::exact(null_rows.as_ref().clone()));
+            }
+            let meta = self.load_zone_meta().await?;
+            metrics.record_comparisons(meta.bounds.len());
+            return Ok(SearchResult::at_most(zones_from_null_bits(
+                &meta.bounds,
+                &meta.has_null_bits,
+            )));
+        }
+
+        if self.num_zones == 0 {
+            return Ok(SearchResult::at_most(RowAddrTreeMap::new()));
+        }
+
+        // Metadata-only fast paths (0 explicit bloom_filter_data reads):
+        // - `Equals(NULL)`
+        // - `IsIn` of `DataType::Null`
+        if is_metadata_only_query(query) {
+            let meta = self.load_zone_meta().await?;
+            metrics.record_comparisons(meta.bounds.len());
+            if let BloomFilterQuery::IsIn(values) = query
+                && values.is_empty()
+            {
+                return Ok(SearchResult::at_most(RowAddrTreeMap::new()));
+            }
+            return Ok(SearchResult::at_most(zones_from_null_bits(
+                &meta.bounds,
+                &meta.has_null_bits,
+            )));
+        }
+
+        // Path 2: Cached transposed slab (when admissible under live QuickCache/Moka limits).
+        if let Some(cached) = self.load_cached_slab(Some(metrics)).await? {
+            return eval_search_on_cached_slab(&cached.payload, query, metrics);
+        }
+
+        // Path 1: Zero-transpose streaming in-place probe (cold Session(0,0), undersized cache,
+        // or tripped nonresident circuit breaker).
+        self.search_streaming(query, metrics).await
+    }
+
+    pub(super) async fn candidate_fragment_ids(
+        &self,
+        query: &BloomFilterQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RoaringBitmap> {
+        if let BloomFilterQuery::IsNull() = query {
+            if let Some(null_rows) = self.load_null_rows(Some(metrics)).await? {
+                return Ok(null_rows.iter().map(|(&id, _)| id).collect());
+            }
+            let meta = self.load_zone_meta().await?;
+            return fragments_from_null_bits(&meta.bounds, &meta.has_null_bits, metrics);
+        }
+
+        if self.num_zones == 0 {
+            return Ok(RoaringBitmap::new());
+        }
+
+        if is_metadata_only_query(query) {
+            let meta = self.load_zone_meta().await?;
+            if let BloomFilterQuery::IsIn(values) = query
+                && values.is_empty()
+            {
+                return Ok(RoaringBitmap::new());
+            }
+            return fragments_from_null_bits(&meta.bounds, &meta.has_null_bits, metrics);
+        }
+
+        if let Some(cached) = self.load_cached_slab(Some(metrics)).await? {
+            return eval_fragments_on_cached_slab(&cached.payload, query, metrics);
+        }
+
+        self.candidate_fragment_ids_streaming(query, metrics).await
+    }
+
+    async fn search_streaming(
+        &self,
+        query: &BloomFilterQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<SearchResult> {
+        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let total_rows = index_file.num_rows();
+        let stream_rows = self.stream_batch_rows();
+        let mut probe = BloomFilterProbe::new(query);
+        let mut row_addrs = RowAddrTreeMap::new();
+        let mut comparisons = 0usize;
+
+        for start in (0..total_rows).step_by(self.read_batch_size) {
+            let end = (start + self.read_batch_size).min(total_rows);
+            let mut stream = index_file
+                .read_range_stream(start..end, None, stream_rows as u64, 1)
+                .await?;
+            while let Some(batch) = stream.try_next().await? {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let cols = extract_validated_batch_columns(&batch, self.max_array_length)?;
+                for row in 0..batch.num_rows() {
+                    let raw = validate_raw_filter_row(cols.data, row)?;
+                    comparisons += 1;
+                    if probe.matches_raw(cols.has_null.value(row), raw)? {
+                        let bound = ZoneBound {
+                            fragment_id: cols.frag.value(row),
+                            start: cols.start.value(row),
+                            length: cols.len.value(row) as usize,
+                        };
+                        insert_zone_bound(&mut row_addrs, &bound);
+                    }
+                }
+            }
+        }
+        metrics.record_comparisons(comparisons);
+        Ok(SearchResult::at_most(row_addrs))
+    }
+
+    async fn candidate_fragment_ids_streaming(
+        &self,
+        query: &BloomFilterQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RoaringBitmap> {
+        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let total_rows = index_file.num_rows();
+        let stream_rows = self.stream_batch_rows();
+        let mut probe = BloomFilterProbe::new(query);
+        let mut frags = RoaringBitmap::new();
+        let mut comparisons = 0usize;
+
+        for start in (0..total_rows).step_by(self.read_batch_size) {
+            let end = (start + self.read_batch_size).min(total_rows);
+            let mut stream = index_file
+                .read_range_stream(start..end, None, stream_rows as u64, 1)
+                .await?;
+            while let Some(batch) = stream.try_next().await? {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let cols = extract_validated_batch_columns(&batch, self.max_array_length)?;
+                for row in 0..batch.num_rows() {
+                    let raw = validate_raw_filter_row(cols.data, row)?;
+                    let frag_u64 = cols.frag.value(row);
+                    let frag_u32 = u32::try_from(frag_u64).map_err(|_| {
+                        Error::invalid_input(format!("Invalid zone fragment ID {frag_u64}"))
+                    })?;
+                    let len = cols.len.value(row) as usize;
+                    // Exact Stock fragment-level short-circuiting: once a fragment matches
+                    // (or zone has length 0), skip probing that zone.
+                    if len != 0 && !frags.contains(frag_u32) {
+                        comparisons += 1;
+                        if probe.matches_raw(cols.has_null.value(row), raw)? {
+                            frags.insert(frag_u32);
+                        }
+                    }
+                }
+            }
+        }
+        metrics.record_comparisons(comparisons);
+        Ok(frags)
+    }
+
+    // -----------------------------------------------------------------------
+    // Maintenance Materialization (always materializes independent null_bitmap!)
+    // -----------------------------------------------------------------------
+
+    pub(super) async fn materialize_for_maintenance(
+        &self,
+    ) -> Result<(Vec<BloomFilterStatistics>, Option<RowAddrTreeMap>)> {
+        // Always materialize the independent null_bitmap even when the slab hits in cache.
+        let null_rows = self
+            .load_null_rows(None)
+            .await?
+            .map(|arc| arc.as_ref().clone());
+
+        if let Some(cached) = self.get_cached_slab_if_resident().await {
+            let zones = reconstruct_zones_from_cached_slab(&cached.payload)?;
+            return Ok((zones, null_rows));
+        }
+
+        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let total_rows = index_file.num_rows();
+        let stream_rows = self.stream_batch_rows();
+        let mut zones = Vec::with_capacity(total_rows);
+        for start in (0..total_rows).step_by(self.read_batch_size) {
+            let end = (start + self.read_batch_size).min(total_rows);
+            let mut bloom_data = index_file
+                .read_range_stream(start..end, None, stream_rows as u64, 1)
+                .await?;
+            while let Some(batch) = bloom_data.try_next().await? {
+                zones.extend(BloomFilterIndex::try_from_serialized(
+                    batch,
+                    self.max_array_length,
+                )?);
+            }
+        }
+        Ok((zones, null_rows))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Streaming Transpose & Evaluation Helpers
+// ---------------------------------------------------------------------------
+
+struct ValidatedBatchCols<'a> {
+    frag: &'a UInt64Array,
+    start: &'a UInt64Array,
+    len: &'a UInt64Array,
+    has_null: &'a BooleanArray,
+    data: &'a BinaryArray,
+}
+
+fn extract_validated_batch_columns(
+    batch: &RecordBatch,
+    max_array_length: usize,
+) -> Result<ValidatedBatchCols<'_>> {
+    let frag = batch
+        .column_by_name("fragment_id")
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'fragment_id' column"))?
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| {
+            Error::invalid_input("BloomFilterIndex: 'fragment_id' column is not UInt64")
+        })?;
+    let start = batch
+        .column_by_name("zone_start")
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'zone_start' column"))?
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| {
+            Error::invalid_input("BloomFilterIndex: 'zone_start' column is not UInt64")
+        })?;
+    let len = batch
+        .column_by_name("zone_length")
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'zone_length' column"))?
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| {
+            Error::invalid_input("BloomFilterIndex: 'zone_length' column is not UInt64")
+        })?;
+    let has_null = batch
+        .column_by_name("has_null")
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'has_null' column"))?
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or_else(|| {
+            Error::invalid_input("BloomFilterIndex: 'has_null' column is not Boolean")
+        })?;
+    let data = batch
+        .column_by_name("bloom_filter_data")
+        .ok_or_else(|| {
+            Error::invalid_input("BloomFilterIndex: missing 'bloom_filter_data' column")
+        })?
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| {
+            Error::invalid_input("BloomFilterIndex: 'bloom_filter_data' column is not Binary")
+        })?;
+
+    // Enforce the i32-offset cap on read, matching Stock `try_from_serialized`.
+    let offsets = data.offsets();
+    let total_bytes = (offsets[data.len()] - offsets[0]) as usize;
+    if total_bytes > max_array_length {
+        return Err(Error::invalid_input(format!(
+            "Serialized bloom filter batch size {} exceeds max supported batch bytes {}",
+            total_bytes, max_array_length
+        )));
+    }
+
+    Ok(ValidatedBatchCols {
+        frag,
+        start,
+        len,
+        has_null,
+        data,
+    })
+}
+
+#[inline]
+fn validate_raw_filter_row(data: &BinaryArray, row: usize) -> Result<&[u8]> {
+    if !data.is_valid(row) {
+        return Err(Error::invalid_input(
+            "BloomFilterIndex: bloom_filter_data contains null value",
+        ));
+    }
+    let raw = data.value(row);
+    if raw.is_empty() {
+        return Err(Error::invalid_input(
+            "Failed to deserialize bloom filter: Bitset must contain at least one 32-byte block",
+        ));
+    }
+    if !raw.len().is_multiple_of(32) {
+        return Err(Error::invalid_input(format!(
+            "Failed to deserialize bloom filter: Bitset length must be a multiple of 32, got {}",
+            raw.len()
+        )));
+    }
+    Ok(raw)
+}
+
+fn compute_slab_entry_weight(
+    payload_bytes: usize,
+    num_zones: usize,
+    key_bytes: usize,
+) -> Option<usize> {
+    let bounds_bytes = num_zones.checked_mul(std::mem::size_of::<ZoneBound>())?;
+    let null_bits_bytes = num_zones.div_ceil(8);
+    payload_bytes
+        .checked_add(bounds_bytes)?
+        .checked_add(null_bits_bytes)?
+        .checked_add(std::mem::size_of::<CachedBloomSlab>())?
+        .checked_add(key_bytes)
+}
+
+fn is_slab_not_admissible_err(err: &Error) -> bool {
+    err.to_string().contains(SLAB_NOT_ADMISSIBLE_ERR_PREFIX)
+}
+
+#[inline]
+fn is_metadata_only_query(query: &BloomFilterQuery) -> bool {
+    match query {
+        BloomFilterQuery::IsNull() => true,
+        BloomFilterQuery::Equals(target) => target.is_null(),
+        BloomFilterQuery::IsIn(values) => matches!(values.data_type(), DataType::Null),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_and_transpose_slab(
+    store: &dyn IndexStore,
+    guard: StoreGuard,
+    weak_cache: &WeakLanceCache,
+    admission: &AdmissionState,
+    key_bytes: usize,
+    expected_num_zones: usize,
+    read_batch_size: usize,
+    stream_batch_rows: usize,
+    max_array_length: usize,
+) -> Result<CachedBloomSlab> {
+    let index_file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+    let total_rows = index_file.num_rows();
+    if total_rows == 0 {
+        return Ok(CachedBloomSlab {
+            guard,
+            payload: BloomCachedPayload::Transposed {
+                num_zones: 0,
+                num_blocks_per_zone: 0,
+                bounds: Vec::new(),
+                has_null_bits: Vec::new(),
+                slab: Vec::new(),
+            },
+        });
+    }
+
+    let capacity_zones = total_rows.max(expected_num_zones);
+    let mut bounds = Vec::with_capacity(capacity_zones);
+    let mut has_null_bits = vec![0_u8; capacity_zones.div_ceil(8)];
+    let mut slab: Option<(usize, usize, Vec<u8>)> = None; // (filter_bytes, num_blocks, data)
+    let mut row_major: Option<Vec<BloomFilterStatistics>> = None;
+    let mut global_z = 0usize;
+
+    for start in (0..total_rows).step_by(read_batch_size) {
+        let end = (start + read_batch_size).min(total_rows);
+        let mut stream = index_file
+            .read_range_stream(start..end, None, stream_batch_rows as u64, 1)
+            .await?;
+        while let Some(batch) = stream.try_next().await? {
+            let batch_rows = batch.num_rows();
+            if batch_rows == 0 {
+                continue;
+            }
+            let cols = extract_validated_batch_columns(&batch, max_array_length)?;
+
+            // Validate every row in this batch first (and detect first-row actual filter length
+            // or any heterogeneous length mismatch).
+            let mut batch_homogeneous_len: Option<usize> = None;
+            let mut heterogeneous_in_batch = false;
+            for row in 0..batch_rows {
+                let raw = validate_raw_filter_row(cols.data, row)?;
+                match batch_homogeneous_len {
+                    None => batch_homogeneous_len = Some(raw.len()),
+                    Some(prev) if prev != raw.len() => heterogeneous_in_batch = true,
+                    Some(_) => {}
+                }
+            }
+            let first_len = batch_homogeneous_len.unwrap();
+
+            // Initialize slab on the very first non-empty batch using ACTUAL validated bytes
+            // (never assuming metadata params match payload!), rechecking live cache admission
+            // with checked arithmetic BEFORE allocating!
+            if slab.is_none() && row_major.is_none() {
+                let Some(actual_payload_bytes) = total_rows.checked_mul(first_len) else {
+                    return Err(Error::invalid_input(format!(
+                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} payload size overflow"
+                    )));
+                };
+                let Some((live_cap, effective_max)) = admission.live_limits(weak_cache) else {
+                    return Err(Error::invalid_input(format!(
+                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} cache disabled"
+                    )));
+                };
+                let Some(actual_weight) =
+                    compute_slab_entry_weight(actual_payload_bytes, total_rows, key_bytes)
+                else {
+                    return Err(Error::invalid_input(format!(
+                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} weight overflow"
+                    )));
+                };
+                let fits_max = effective_max.is_none_or(|m| (actual_weight as u64) <= m);
+                let fits_cap = live_cap.is_none_or(|c| {
+                    actual_weight
+                        .checked_add(HANDLE_COEXISTENCE_RESERVE_BYTES)
+                        .is_some_and(|t| t <= c)
+                });
+                if !fits_max || !fits_cap {
+                    return Err(Error::invalid_input(format!(
+                        "{SLAB_NOT_ADMISSIBLE_ERR_PREFIX} actual weight {actual_weight} exceeds live cache limits"
+                    )));
+                }
+                if heterogeneous_in_batch {
+                    row_major = Some(Vec::with_capacity(total_rows));
+                } else {
+                    let num_blocks = first_len / 32;
+                    slab = Some((first_len, num_blocks, vec![0_u8; actual_payload_bytes]));
+                }
+            }
+
+            // If we already have a transposed slab, check if this batch introduces a different
+            // valid filter length; if so, reconstruct ALL 0..global_z previously transposed rows
+            // into `row_major` so zero rows are lost!
+            if let Some((expected_len, _, _)) = &slab
+                && (heterogeneous_in_batch || first_len != *expected_len)
+            {
+                let (_, prev_blocks, prev_slab) = slab.take().unwrap();
+                let mut reconstructed = reconstruct_zones_from_transposed(
+                    &bounds,
+                    &has_null_bits,
+                    &prev_slab,
+                    total_rows,
+                    global_z,
+                    prev_blocks,
+                )?;
+                reconstructed.reserve(total_rows.saturating_sub(global_z));
+                row_major = Some(reconstructed);
+            }
+
+            if let Some(zones) = row_major.as_mut() {
+                for row in 0..batch_rows {
+                    let raw = cols.data.value(row);
+                    let bloom_filter = Sbbf::new(raw).map_err(|e| {
+                        Error::invalid_input(format!("Failed to deserialize bloom filter: {e}"))
+                    })?;
+                    zones.push(BloomFilterStatistics {
+                        bound: ZoneBound {
+                            fragment_id: cols.frag.value(row),
+                            start: cols.start.value(row),
+                            length: cols.len.value(row) as usize,
+                        },
+                        has_null: cols.has_null.value(row),
+                        bloom_filter,
+                    });
+                    global_z += 1;
+                }
+            } else if let Some((_, num_blocks, slab_buf)) = slab.as_mut() {
+                // Record bounds & has_null bits for this batch.
+                for row in 0..batch_rows {
+                    let z = global_z + row;
+                    bounds.push(ZoneBound {
+                        fragment_id: cols.frag.value(row),
+                        start: cols.start.value(row),
+                        length: cols.len.value(row) as usize,
+                    });
+                    if cols.has_null.value(row) {
+                        has_null_bits[z / 8] |= 1_u8 << (z % 8);
+                    }
+                }
+
+                // Tiled block-by-block transpose (`ZONE_TILE = 16`): writes 16 contiguous
+                // 32-byte blocks sequentially per slice while keeping source read working set
+                // bounded within the <= 8 MiB batch, then drops the Arrow batch immediately.
+                const ZONE_TILE: usize = 16;
+                let slice_bytes = total_rows * 32;
+                let nb = *num_blocks;
+                for z0 in (0..batch_rows).step_by(ZONE_TILE) {
+                    let z1 = (z0 + ZONE_TILE).min(batch_rows);
+                    let dst_base_z = (global_z + z0) * 32;
+                    for b in 0..nb {
+                        let src_off = b * 32;
+                        let dst_off = b * slice_bytes + dst_base_z;
+                        let dst_tile = &mut slab_buf[dst_off..dst_off + (z1 - z0) * 32];
+                        for (lz, row) in (z0..z1).enumerate() {
+                            let src = cols.data.value(row);
+                            dst_tile[lz * 32..lz * 32 + 32]
+                                .copy_from_slice(&src[src_off..src_off + 32]);
+                        }
+                    }
+                }
+                global_z += batch_rows;
+            }
+        }
+    }
+
+    if let Some(zones) = row_major {
+        return Ok(CachedBloomSlab {
+            guard,
+            payload: BloomCachedPayload::RowMajor { zones },
+        });
+    }
+
+    let (_, num_blocks_per_zone, mut slab_buf) = slab.unwrap_or((0, 0, Vec::new()));
+    if global_z != total_rows {
+        // Defensive compaction if file returned fewer rows than `num_rows()`.
+        let mut compact = vec![0_u8; num_blocks_per_zone * global_z * 32];
+        let old_slice = total_rows * 32;
+        let new_slice = global_z * 32;
+        for b in 0..num_blocks_per_zone {
+            compact[b * new_slice..(b + 1) * new_slice]
+                .copy_from_slice(&slab_buf[b * old_slice..b * old_slice + new_slice]);
+        }
+        slab_buf = compact;
+        has_null_bits.truncate(global_z.div_ceil(8));
+    }
+
+    Ok(CachedBloomSlab {
+        guard,
+        payload: BloomCachedPayload::Transposed {
+            num_zones: global_z,
+            num_blocks_per_zone,
+            bounds,
+            has_null_bits,
+            slab: slab_buf,
+        },
+    })
+}
+
+async fn read_zone_meta_from_store(
+    store: &dyn IndexStore,
+    guard: StoreGuard,
+) -> Result<CachedBloomZoneMeta> {
+    let file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+    let num_rows = file.num_rows();
+    if num_rows == 0 {
+        return Ok(CachedBloomZoneMeta {
+            guard,
+            bounds: Vec::new(),
+            has_null_bits: Vec::new(),
+        });
+    }
+    let batch = file
+        .read_range(
+            0..num_rows,
+            Some(&["fragment_id", "zone_start", "zone_length", "has_null"]),
+        )
+        .await?;
+    let frag_col = batch
+        .column_by_name("fragment_id")
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'fragment_id' column"))?;
+    let start_col = batch
+        .column_by_name("zone_start")
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'zone_start' column"))?;
+    let len_col = batch
+        .column_by_name("zone_length")
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'zone_length' column"))?;
+    let null_col = batch
+        .column_by_name("has_null")
+        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .ok_or_else(|| Error::invalid_input("BloomFilterIndex: missing 'has_null' column"))?;
+
+    let mut bounds = Vec::with_capacity(num_rows);
+    let mut has_null_bits = vec![0_u8; num_rows.div_ceil(8)];
+    for i in 0..num_rows {
+        bounds.push(ZoneBound {
+            fragment_id: frag_col.value(i),
+            start: start_col.value(i),
+            length: len_col.value(i) as usize,
+        });
+        if null_col.value(i) {
+            has_null_bits[i / 8] |= 1_u8 << (i % 8);
+        }
+    }
+    Ok(CachedBloomZoneMeta {
+        guard,
+        bounds,
+        has_null_bits,
+    })
+}
+
+fn zone_meta_from_cached_slab(slab: &CachedBloomSlab, guard: &StoreGuard) -> CachedBloomZoneMeta {
+    match &slab.payload {
+        BloomCachedPayload::Transposed {
+            bounds,
+            has_null_bits,
+            ..
+        } => CachedBloomZoneMeta {
+            guard: guard.clone(),
+            bounds: bounds.clone(),
+            has_null_bits: has_null_bits.clone(),
+        },
+        BloomCachedPayload::RowMajor { zones } => {
+            let mut bounds = Vec::with_capacity(zones.len());
+            let mut has_null_bits = vec![0_u8; zones.len().div_ceil(8)];
+            for (i, z) in zones.iter().enumerate() {
+                bounds.push(z.bound.clone());
+                if z.has_null {
+                    has_null_bits[i / 8] |= 1_u8 << (i % 8);
+                }
+            }
+            CachedBloomZoneMeta {
+                guard: guard.clone(),
+                bounds,
+                has_null_bits,
+            }
+        }
+    }
+}
+
+fn reconstruct_zones_from_transposed(
+    bounds: &[ZoneBound],
+    has_null_bits: &[u8],
+    slab: &[u8],
+    slab_zone_stride: usize,
+    populated_zones: usize,
+    num_blocks: usize,
+) -> Result<Vec<BloomFilterStatistics>> {
+    let slice_bytes = slab_zone_stride * 32;
+    let mut zones = Vec::with_capacity(populated_zones);
+    let mut filter_buf = vec![0_u8; num_blocks * 32];
+    for (z, bound) in bounds.iter().take(populated_zones).enumerate() {
+        let z_off = z * 32;
+        for b in 0..num_blocks {
+            let src_off = b * slice_bytes + z_off;
+            filter_buf[b * 32..b * 32 + 32].copy_from_slice(&slab[src_off..src_off + 32]);
+        }
+        let bloom_filter = Sbbf::new(&filter_buf).map_err(|e| {
+            Error::invalid_input(format!("Failed to reconstruct bloom filter: {e}"))
+        })?;
+        let has_null = (has_null_bits[z / 8] & (1_u8 << (z % 8))) != 0;
+        zones.push(BloomFilterStatistics {
+            bound: bound.clone(),
+            has_null,
+            bloom_filter,
+        });
+    }
+    Ok(zones)
+}
+
+fn reconstruct_zones_from_cached_slab(
+    payload: &BloomCachedPayload,
+) -> Result<Vec<BloomFilterStatistics>> {
+    match payload {
+        BloomCachedPayload::RowMajor { zones } => Ok(zones.clone()),
+        BloomCachedPayload::Transposed {
+            num_zones,
+            num_blocks_per_zone,
+            bounds,
+            has_null_bits,
+            slab,
+        } => reconstruct_zones_from_transposed(
+            bounds,
+            has_null_bits,
+            slab,
+            *num_zones,
+            *num_zones,
+            *num_blocks_per_zone,
+        ),
+    }
+}
+
+fn eval_search_on_cached_slab(
+    payload: &BloomCachedPayload,
+    query: &BloomFilterQuery,
+    metrics: &dyn MetricsCollector,
+) -> Result<SearchResult> {
+    match payload {
+        BloomCachedPayload::RowMajor { zones } => {
+            let mut probe = BloomFilterProbe::new(query);
+            super::search_zones(zones, metrics, |block| probe.matches(block))
+        }
+        BloomCachedPayload::Transposed {
+            num_zones,
+            num_blocks_per_zone,
+            bounds,
+            has_null_bits,
+            slab,
+        } => {
+            let z = *num_zones;
+            if z == 0 {
+                return Ok(SearchResult::at_most(RowAddrTreeMap::new()));
+            }
+            let nb = *num_blocks_per_zone;
+            let slice_bytes = z * 32;
+            let mut matched = vec![0_u8; z.div_ceil(8)];
+
+            match query {
+                BloomFilterQuery::IsNull() => {
+                    metrics.record_comparisons(z);
+                    return Ok(SearchResult::at_most(zones_from_null_bits(
+                        bounds,
+                        has_null_bits,
+                    )));
+                }
+                BloomFilterQuery::Equals(target) => {
+                    let Some(hash) = hash_scalar_value(target)? else {
+                        metrics.record_comparisons(z);
+                        return Ok(SearchResult::at_most(zones_from_null_bits(
+                            bounds,
+                            has_null_bits,
+                        )));
+                    };
+                    let b = block_index_for_hash(hash, nb);
+                    let mask = block_mask_words(hash as u32);
+                    probe_transposed_slice(
+                        &slab[b * slice_bytes..(b + 1) * slice_bytes],
+                        z,
+                        &[mask],
+                        &mut matched,
+                    );
+                    metrics.record_comparisons(z);
+                }
+                BloomFilterQuery::IsIn(values)
+                    if is_supported_in_data_type(values.data_type())
+                        && values.len() <= MAX_CACHED_IN_VALUES =>
+                {
+                    let (has_null, hashes) = collect_supported_in_hashes(values);
+                    if has_null {
+                        for (dst, &src) in matched.iter_mut().zip(has_null_bits.iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    if !hashes.is_empty() {
+                        let mut grouped: BTreeMap<usize, SmallVec<[[u32; 8]; 2]>> = BTreeMap::new();
+                        for h in hashes {
+                            let b = block_index_for_hash(h, nb);
+                            let mask = block_mask_words(h as u32);
+                            let entry = grouped.entry(b).or_default();
+                            if !entry.contains(&mask) {
+                                entry.push(mask);
+                            }
+                        }
+                        for (b, masks) in grouped {
+                            probe_transposed_slice(
+                                &slab[b * slice_bytes..(b + 1) * slice_bytes],
+                                z,
+                                &masks,
+                                &mut matched,
+                            );
+                        }
+                    }
+                    metrics.record_comparisons(z);
+                }
+                // Unsupported data types (e.g. Boolean, FixedSizeBinary) or large IN lists (> 256):
+                // run exact zone-order BloomFilterProbe so encounter-order validation and bounded
+                // scratch space remain 100% identical to Stock!
+                BloomFilterQuery::IsIn(_) => {
+                    let mut probe = BloomFilterProbe::new(query);
+                    let mut row_addrs = RowAddrTreeMap::new();
+                    for (zone_idx, bound) in bounds.iter().enumerate() {
+                        let has_null =
+                            (has_null_bits[zone_idx / 8] & (1_u8 << (zone_idx % 8))) != 0;
+                        if probe.matches_transposed(has_null, slab, z, nb, zone_idx)? {
+                            insert_zone_bound(&mut row_addrs, bound);
+                        }
+                    }
+                    metrics.record_comparisons(z);
+                    return Ok(SearchResult::at_most(row_addrs));
+                }
+            }
+
+            Ok(SearchResult::at_most(zones_from_null_bits(
+                bounds, &matched,
+            )))
+        }
+    }
+}
+
+fn eval_fragments_on_cached_slab(
+    payload: &BloomCachedPayload,
+    query: &BloomFilterQuery,
+    metrics: &dyn MetricsCollector,
+) -> Result<RoaringBitmap> {
+    match payload {
+        BloomCachedPayload::RowMajor { zones } => {
+            let mut probe = BloomFilterProbe::new(query);
+            super::matching_zone_fragments(zones, metrics, |zone| probe.matches(zone))
+        }
+        BloomCachedPayload::Transposed {
+            num_zones,
+            num_blocks_per_zone,
+            bounds,
+            has_null_bits,
+            slab,
+        } => {
+            let z = *num_zones;
+            if z == 0 {
+                return Ok(RoaringBitmap::new());
+            }
+            let nb = *num_blocks_per_zone;
+            let slice_bytes = z * 32;
+
+            match query {
+                BloomFilterQuery::IsNull() => {
+                    fragments_from_null_bits(bounds, has_null_bits, metrics)
+                }
+                BloomFilterQuery::Equals(target) => match hash_scalar_value(target) {
+                    Ok(None) => fragments_from_null_bits(bounds, has_null_bits, metrics),
+                    Ok(Some(hash)) => {
+                        let b = block_index_for_hash(hash, nb);
+                        let mask = block_mask_words(hash as u32);
+                        let slice = &slab[b * slice_bytes..(b + 1) * slice_bytes];
+                        let mut frags = RoaringBitmap::new();
+                        let mut comparisons = 0usize;
+                        for (zone_idx, bound) in bounds.iter().enumerate() {
+                            let frag_u32 = u32::try_from(bound.fragment_id).map_err(|_| {
+                                Error::invalid_input(format!(
+                                    "Invalid zone fragment ID {}",
+                                    bound.fragment_id
+                                ))
+                            })?;
+                            if bound.length != 0 && !frags.contains(frag_u32) {
+                                comparisons += 1;
+                                let off = zone_idx * 32;
+                                if super::query::block_bytes_match_mask(
+                                    &slice[off..off + 32],
+                                    &mask,
+                                ) {
+                                    frags.insert(frag_u32);
+                                }
+                            }
+                        }
+                        metrics.record_comparisons(comparisons);
+                        Ok(frags)
+                    }
+                    // Unsupported scalar type: preserve exact `matching_zone_fragments`
+                    // validation order (fragment ID check before probe).
+                    Err(_) => {
+                        let mut probe = BloomFilterProbe::new(query);
+                        let mut frags = RoaringBitmap::new();
+                        let mut comparisons = 0usize;
+                        for (zone_idx, bound) in bounds.iter().enumerate() {
+                            let frag_u32 = u32::try_from(bound.fragment_id).map_err(|_| {
+                                Error::invalid_input(format!(
+                                    "Invalid zone fragment ID {}",
+                                    bound.fragment_id
+                                ))
+                            })?;
+                            if bound.length != 0 && !frags.contains(frag_u32) {
+                                comparisons += 1;
+                                let has_null =
+                                    (has_null_bits[zone_idx / 8] & (1_u8 << (zone_idx % 8))) != 0;
+                                if probe.matches_transposed(has_null, slab, z, nb, zone_idx)? {
+                                    frags.insert(frag_u32);
+                                }
+                            }
+                        }
+                        metrics.record_comparisons(comparisons);
+                        Ok(frags)
+                    }
+                },
+                BloomFilterQuery::IsIn(values)
+                    if is_supported_in_data_type(values.data_type())
+                        && values.len() <= MAX_CACHED_IN_VALUES =>
+                {
+                    let (has_null, hashes) = collect_supported_in_hashes(values);
+                    let mut matched = vec![0_u8; z.div_ceil(8)];
+                    if has_null {
+                        for (dst, &src) in matched.iter_mut().zip(has_null_bits.iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    if !hashes.is_empty() {
+                        let mut grouped: BTreeMap<usize, SmallVec<[[u32; 8]; 2]>> = BTreeMap::new();
+                        for h in hashes {
+                            let b = block_index_for_hash(h, nb);
+                            let mask = block_mask_words(h as u32);
+                            let entry = grouped.entry(b).or_default();
+                            if !entry.contains(&mask) {
+                                entry.push(mask);
+                            }
+                        }
+                        for (b, masks) in grouped {
+                            probe_transposed_slice(
+                                &slab[b * slice_bytes..(b + 1) * slice_bytes],
+                                z,
+                                &masks,
+                                &mut matched,
+                            );
+                        }
+                    }
+                    fragments_from_null_bits(bounds, &matched, metrics)
+                }
+                // Unsupported data types or large IN lists: exact Stock fragment-level short-circuiting!
+                BloomFilterQuery::IsIn(_) => {
+                    let mut probe = BloomFilterProbe::new(query);
+                    let mut frags = RoaringBitmap::new();
+                    let mut comparisons = 0usize;
+                    for (zone_idx, bound) in bounds.iter().enumerate() {
+                        let frag_u32 = u32::try_from(bound.fragment_id).map_err(|_| {
+                            Error::invalid_input(format!(
+                                "Invalid zone fragment ID {}",
+                                bound.fragment_id
+                            ))
+                        })?;
+                        if bound.length != 0 && !frags.contains(frag_u32) {
+                            comparisons += 1;
+                            let has_null =
+                                (has_null_bits[zone_idx / 8] & (1_u8 << (zone_idx % 8))) != 0;
+                            if probe.matches_transposed(has_null, slab, z, nb, zone_idx)? {
+                                frags.insert(frag_u32);
+                            }
+                        }
+                    }
+                    metrics.record_comparisons(comparisons);
+                    Ok(frags)
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn insert_zone_bound(row_addrs: &mut RowAddrTreeMap, bound: &ZoneBound) {
+    if bound.length == 0 {
+        return;
+    }
+    let start = (bound.fragment_id << 32).saturating_add(bound.start);
+    let end = start.saturating_add(bound.length as u64);
+    row_addrs.insert_range(start..end);
+}
+
+fn zones_from_null_bits(bounds: &[ZoneBound], bits: &[u8]) -> RowAddrTreeMap {
+    let mut row_addrs = RowAddrTreeMap::new();
+    for (i, bound) in bounds.iter().enumerate() {
+        if (bits[i / 8] & (1_u8 << (i % 8))) != 0 {
+            insert_zone_bound(&mut row_addrs, bound);
+        }
+    }
+    row_addrs
+}
+
+fn fragments_from_null_bits(
+    bounds: &[ZoneBound],
+    bits: &[u8],
+    metrics: &dyn MetricsCollector,
+) -> Result<RoaringBitmap> {
+    let mut frags = RoaringBitmap::new();
+    let mut comparisons = 0usize;
+    for (i, bound) in bounds.iter().enumerate() {
+        let frag_u32 = u32::try_from(bound.fragment_id).map_err(|_| {
+            Error::invalid_input(format!("Invalid zone fragment ID {}", bound.fragment_id))
+        })?;
+        if bound.length != 0 && !frags.contains(frag_u32) {
+            comparisons += 1;
+            if (bits[i / 8] & (1_u8 << (i % 8))) != 0 {
+                frags.insert(frag_u32);
+            }
+        }
+    }
+    metrics.record_comparisons(comparisons);
+    Ok(frags)
+}
