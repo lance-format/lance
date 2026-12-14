@@ -4220,9 +4220,7 @@ impl Scanner {
                 .fragments
                 .clone()
                 .unwrap_or_else(|| self.dataset.fragments().clone());
-            overlay_stale_rows = self
-                .overlay_stale_index_rows(index_query, &candidate_frags)
-                .await?;
+            overlay_stale_rows = self.stale_index_rows(index_query, &candidate_frags).await?;
             if let Some(block) = self.stale_rows_block_mask(&overlay_stale_rows).await? {
                 read_options = read_options.with_overlay_block(block);
             }
@@ -7326,9 +7324,7 @@ impl Scanner {
         fragments: Arc<Vec<Fragment>>,
     ) -> Result<(Vec<Fragment>, Vec<Fragment>, HashMap<u32, RoaringBitmap>)> {
         let covered_frags = self.fragments_covered_by_index_query(index_expr).await?;
-        let stale_rows = self
-            .overlay_stale_index_rows(index_expr, &fragments)
-            .await?;
+        let stale_rows = self.stale_index_rows(index_expr, &fragments).await?;
         let mut relevant_frags = Vec::with_capacity(fragments.len());
         let mut missing_frags = Vec::with_capacity(fragments.len());
         for fragment in fragments.iter() {
@@ -7343,23 +7339,19 @@ impl Scanner {
         Ok((relevant_frags, missing_frags, stale_rows))
     }
 
-    /// Per-row stale offsets for each fragment whose indexed values may be stale because an
-    /// overlay committed *after* an index was built touches a field that index covers.
+    /// Per-row stale offsets from persisted FTS invalidations or an overlay
+    /// committed after an index was built, restricted to each segment's coverage.
     ///
     /// The check is field-aware (an overlay touching only unindexed fields excludes nothing) and
     /// version-gated (an overlay with `committed_version <= index.dataset_version` is already
     /// incorporated by the index), via
     /// [`lance_table::format::overlay::staleness::overlay_exclusion_offsets`].
-    async fn overlay_stale_index_rows(
+    async fn stale_index_rows(
         &self,
         index_expr: &ScalarIndexExpr,
         fragments: &[Fragment],
     ) -> Result<HashMap<u32, RoaringBitmap>> {
-        // Overlays are rare; skip all index loading when none of the candidate fragments has one.
         let overlaid_frags = overlaid_fragments(fragments);
-        if overlaid_frags.is_empty() {
-            return Ok(HashMap::new());
-        }
 
         // Walk the (boolean) index expression tree to collect leaf searches.
         let mut searches = Vec::new();
@@ -7375,9 +7367,8 @@ impl Scanner {
             }
         }
 
-        // `load_named_scalar_segments` returns cached index metadata — no disk I/O on the hot
-        // path. Even without the cache, this code is only reached when at least one fragment has
-        // overlays (rare), so the per-leaf cost is acceptable.
+        // Load cached query metadata so the bitmap reflects effective ownership,
+        // including tagged fragment-reuse translations and fresh sibling segments.
         let mut stale: HashMap<u32, RoaringBitmap> = HashMap::new();
         for search in searches {
             let segments = load_named_scalar_segments(
@@ -7393,6 +7384,18 @@ impl Scanner {
                     &mut stale,
                     self.dataset.schema(),
                 )?;
+                for (&fragment, offsets) in segment.fts_invalidation()?.rows() {
+                    if segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|coverage| coverage.contains(fragment))
+                        && fragments
+                            .iter()
+                            .any(|target| target.id == u64::from(fragment))
+                    {
+                        *stale.entry(fragment).or_default() |= offsets;
+                    }
+                }
             }
         }
         Ok(stale)
@@ -7478,9 +7481,13 @@ impl Scanner {
             // removes the transactions from which this segment was built.
             let invalidation = segment.fts_invalidation()?;
             for (&fragment, offsets) in invalidation.rows() {
-                if target_fragments
-                    .iter()
-                    .any(|target| target.id == u64::from(fragment))
+                if segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.contains(fragment))
+                    && target_fragments
+                        .iter()
+                        .any(|target| target.id == u64::from(fragment))
                 {
                     *stale_rows
                         .entry(fragment)

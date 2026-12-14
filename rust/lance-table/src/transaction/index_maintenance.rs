@@ -164,6 +164,11 @@ impl Transaction {
         if rewrites.is_empty() {
             return Ok(());
         }
+        // Exact offsets are collected by every writer. Builds without the
+        // experimental capability must keep withdrawing whole fragments.
+        let updated_fragment_offsets = updated_fragment_offsets.filter(|_| {
+            crate::feature_flags::can_write_dataset(crate::feature_flags::FLAG_FTS_ROW_INVALIDATION)
+        });
         let rewrites = Self::expand_rewritten_fields(schema, rewrites);
         if let Some(offsets) = updated_fragment_offsets {
             for index in indices.iter_mut() {
@@ -200,14 +205,6 @@ impl Transaction {
                     }
                 }
                 if !invalidation.is_empty() {
-                    if !crate::feature_flags::can_write_dataset(
-                        crate::feature_flags::FLAG_FTS_ROW_INVALIDATION,
-                    ) {
-                        return Err(lance_core::Error::not_supported_source(
-                            "FTS row invalidation is experimental and disabled in this build"
-                                .into(),
-                        ));
-                    }
                     if lineage.is_some() {
                         index.set_fts_invalidation_after_remap(&invalidation)?;
                     } else {

@@ -3753,7 +3753,12 @@ async fn gather_fragment_statistics(
         }
         let mut rows = lance_select::RowAddrTreeMap::new();
         for (&fragment, offsets) in invalidation.rows() {
-            if ds.fragment_bitmap.contains(fragment) {
+            if ds.fragment_bitmap.contains(fragment)
+                && segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.contains(fragment))
+            {
                 rows.insert_bitmap(fragment, offsets.clone());
             }
         }

@@ -1122,14 +1122,17 @@ pub(crate) async fn repair_invalidated_rows<'a>(
             .iter()
             .find(|candidate| candidate.uuid == segment.uuid)
             .ok_or_else(|| Error::not_supported("FTS repair requires derivable query coverage"))?;
-        coverage |= query_segment
+        let segment_coverage = query_segment
             .fragment_bitmap
             .as_ref()
             .ok_or_else(|| Error::invalid_input("FTS repair requires known segment coverage"))?;
+        coverage |= segment_coverage;
         let invalidation = segment.fts_invalidation()?;
         let mut rows = RowAddrTreeMap::new();
         for (&fragment, offsets) in invalidation.rows() {
-            if repair_fragment_scope.is_none_or(|scope| scope.contains(fragment)) {
+            if segment_coverage.contains(fragment)
+                && repair_fragment_scope.is_none_or(|scope| scope.contains(fragment))
+            {
                 rows.insert_bitmap(fragment, offsets.clone());
             }
         }

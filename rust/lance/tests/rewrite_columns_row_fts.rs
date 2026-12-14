@@ -11,6 +11,7 @@ use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use lance::Dataset;
 use lance::dataset::MergeInsertBuilder;
+use lance::dataset::write::WriteMode;
 use lance::dataset::write::WriteParams;
 use lance::dataset::write::merge_insert::{MergeInsertWriteMode, WhenMatched, WhenNotMatched};
 use lance::index::DatasetIndexExt;
@@ -20,7 +21,8 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{FullTextSearchQuery, inverted::InvertedIndexParams};
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::{
-    CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
+    CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
+    ManifestNamingScheme, ManifestWriter,
 };
 
 #[derive(Debug)]
@@ -99,6 +101,189 @@ async fn hits(dataset: &Dataset, term: &str, fast: bool) -> usize {
 
 async fn update_text(dataset: Arc<Dataset>, value: Option<&str>) -> Arc<Dataset> {
     update_text_rows(dataset, vec![1], value).await
+}
+
+#[rstest::rstest]
+#[case::physical(false)]
+#[case::stable(true)]
+#[tokio::test]
+async fn contains_tokens_reads_rewritten_values(#[case] stable: bool) {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        (
+            "text",
+            Utf8,
+            ["oldtoken", "oldtoken", "oldtoken", "oldtoken"]
+        ),
+        ("preserved", Int32, [0, 1, 2, 3])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("fts".into()),
+            &InvertedIndexParams::default().stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+    let dataset = update_text_rows(Arc::new(dataset), vec![1, 3], Some("newtoken")).await;
+    for (term, expected) in [("oldtoken", 2), ("newtoken", 2)] {
+        for indexed in [true, false] {
+            let mut scan = dataset.scan();
+            scan.filter(&format!("contains_tokens(text, '{term}')"))
+                .unwrap();
+            scan.use_scalar_index(indexed);
+            assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn old_mask_does_not_hide_reindexed_sibling() {
+    fn batch(start: i32, end: i32) -> RecordBatch {
+        RecordBatch::try_from_iter(vec![
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(start..end)) as arrow_array::ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["oldtoken"; (end - start) as usize]))
+                    as arrow_array::ArrayRef,
+            ),
+            (
+                "preserved",
+                Arc::new(Int32Array::from_iter_values(start..end)) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap()
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let uri = temp.path().join("sibling").to_string_lossy().into_owned();
+    let initial = batch(0, 20);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(initial.clone())], initial.schema()),
+        &uri,
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let appended = batch(20, 60);
+    assert_eq!(dataset.get_fragments().len(), 2);
+    dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+        &uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            max_rows_per_file: 40,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = InvertedIndexParams::default();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("fts".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let original = dataset.load_indices_by_name("fts").await.unwrap()[0].clone();
+    lance::dataset::optimize::compact_files(
+        &mut dataset,
+        lance::dataset::optimize::CompactionOptions {
+            target_rows_per_fragment: 20,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let mut fri = dataset
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .find(|index| index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        .unwrap()
+        .clone();
+    fri.index_version = 1;
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.version += 1;
+    manifest.transaction_file = None;
+    manifest.transaction_section = None;
+    manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    let (store, base) = lance_io::object_store::ObjectStore::from_uri(&uri)
+        .await
+        .unwrap();
+    ConditionalPutCommitHandler
+        .commit(
+            &mut manifest,
+            Some(vec![original.clone(), fri]),
+            &base,
+            &store,
+            lance_table::io::commit::write_manifest_file_to_path,
+            dataset.manifest_location().naming_scheme,
+            None,
+        )
+        .await
+        .unwrap();
+    dataset = Dataset::open(&uri).await.unwrap();
+    let mut dataset = update_text(Arc::new(dataset), Some("newtoken"))
+        .await
+        .as_ref()
+        .clone();
+    let dirty = *dataset.load_indices_by_name("fts").await.unwrap()[0]
+        .fts_invalidation()
+        .unwrap()
+        .rows()
+        .keys()
+        .next()
+        .unwrap();
+    let replacement = dataset
+        .create_index_builder(&["text"], IndexType::Inverted, &params)
+        .fragments(vec![dirty])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("fts", "text", vec![replacement])
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("fts").await.unwrap();
+    let old = segments
+        .iter()
+        .find(|segment| segment.uuid == original.uuid)
+        .unwrap();
+    assert!(!old.fragment_bitmap.as_ref().unwrap().contains(dirty));
+    assert_eq!(old.fts_invalidation().unwrap().len(), 1);
+    assert_eq!(hits(&dataset, "newtoken", true).await, 1);
+    assert_eq!(hits(&dataset, "newtoken", false).await, 1);
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics("fts").await.unwrap()).unwrap();
+    assert_eq!(stats["num_indexed_rows"].as_u64(), Some(60));
 }
 
 async fn update_text_rows(
