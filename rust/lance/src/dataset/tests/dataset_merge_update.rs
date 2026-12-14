@@ -3498,7 +3498,7 @@ async fn test_fts_stale_entries_after_data_replacement() {
     new_data_file.path = "replacement.lance".to_string();
 
     let read_version = dataset.manifest.version;
-    let dataset = Dataset::commit(
+    let mut dataset = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(1, new_data_file)],
@@ -3557,6 +3557,26 @@ async fn test_fts_stale_entries_after_data_replacement() {
         .await
         .unwrap();
     assert_eq!(results.num_rows(), 1);
+
+    // Re-index fragment 1 in a second segment. The union now covers both
+    // fragments, but only the new segment may return hits from fragment 1.
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+
+    for (term, expected) in [("lazy", 0), ("speedy", 1), ("quick", 1)] {
+        let results = dataset
+            .scan()
+            .full_text_search(FullTextSearchQuery::new(term.to_owned()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(results.num_rows(), expected, "after re-indexing: {term}");
+    }
 }
 
 /// Cross-column compound fast search must not combine different column-local
