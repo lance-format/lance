@@ -41,7 +41,7 @@ use lance_encoding::constants::{
     COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
 };
 use lance_encoding::decoder::DecoderConfig;
-use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_file::reader::{FileReader, FileReaderOptions, ReadEstimate};
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
@@ -2487,6 +2487,79 @@ async fn test_read_budget_blob_v2_payloads(#[case] limit: u64) {
         assert!(concurrent.iter().all(|rows| *rows == expected));
     }
     assert_released(&budgeted);
+}
+
+#[rstest]
+#[case::indexed(true)]
+#[case::flat(false)]
+#[tokio::test]
+async fn fullzip_row_index_is_charged_until_decoder_drop(#[case] indexed: bool) {
+    let field = Field::new("text", DataType::Utf8, indexed).with_metadata(HashMap::from([
+        (
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        ),
+        (COMPRESSION_META_KEY.into(), "none".into()),
+    ]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let strings = StringArray::from(vec![
+        Some("a"),
+        (!indexed).then_some("b"),
+        Some("c"),
+        Some("d"),
+    ]);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(strings)]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema),
+        "memory://",
+        Some(WriteParams {
+            session: Some(Arc::new(Session::default().with_read_memory_limit(1))),
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let reader = dataset
+        .get_fragment(0)
+        .unwrap()
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let budget = dataset.session.read_budget().unwrap();
+    let scan = ScanBudget::new(budget.reader(QueryId::unique()), Default::default());
+    // Cover even a coalesced read of the whole file so only decoder scratch
+    // can grow the reservation. The first batch leaves half the page queued.
+    let estimate = ReadEstimate {
+        bytes: 1 << 20,
+        decoded_bytes: 256,
+        unknown_bytes: 0,
+    };
+    let unit = scan.admission().reserve(4, estimate).await;
+    let mut batches = reader
+        .with_io_stats(unit.clone())
+        .read_ranges(Arc::from([0..4]), 2)
+        .await
+        .unwrap()
+        .buffered(1);
+    let first = batches.try_next().await.unwrap().unwrap();
+    assert_eq!(
+        first["text"].as_string::<i32>(),
+        batch.slice(0, 2)["text"].as_string::<i32>()
+    );
+    let index_bytes = if indexed {
+        5 * (3 * size_of::<usize>() + size_of::<u64>()) as u64
+    } else {
+        0
+    };
+    assert_eq!(
+        budget.reserved_bytes(),
+        estimate.total_bytes() + index_bytes
+    );
+    drop(batches);
+    assert_eq!(budget.reserved_bytes(), estimate.total_bytes());
+    drop(unit);
+    assert_released_eventually(&dataset).await;
 }
 
 #[rstest]

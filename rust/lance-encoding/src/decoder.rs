@@ -4793,6 +4793,10 @@ impl RequestBatch {
 }
 
 impl EncodingsIo for RequestBatch {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.shared.inner.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

@@ -17,6 +17,7 @@ use itertools::Itertools;
 use lance_core::Result;
 use lance_core::cache::{Context, DeepSizeOf, LanceCache, WeakLanceCache};
 use lance_core::error::Error;
+use lance_core::utils::io_stats::IoStatsRecorder;
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
@@ -381,6 +382,7 @@ impl FullZipScheduler {
         num_rows: u64,
         details: Arc<FullZipDecodeDetails>,
         bits_per_offset: u8,
+        stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> PageLoadTask {
         let load_task = async move {
             let buffers = io_future.await?;
@@ -388,7 +390,7 @@ impl FullZipScheduler {
                 .into_iter()
                 .map(|bytes| LanceBuffer::from_bytes(bytes, 1))
                 .collect::<VecDeque<_>>();
-            Self::create_decoder(details, data, num_rows, bits_per_offset)
+            Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
         PageLoadTask {
@@ -403,6 +405,7 @@ impl FullZipScheduler {
         data: VecDeque<LanceBuffer>,
         num_rows: u64,
         bits_per_offset: u8,
+        stats: Option<&dyn IoStatsRecorder>,
     ) -> Result<Box<dyn StructuralPageDecoder>> {
         match &details.value_decompressor {
             PerValueDecompressor::Fixed(decompressor) => {
@@ -433,6 +436,7 @@ impl FullZipScheduler {
                     num_rows,
                     bits_per_offset,
                     bits_per_offset,
+                    stats,
                 )?))
             }
         }
@@ -686,6 +690,7 @@ impl FullZipScheduler {
         let priority = self.priority;
         let details = self.details.clone();
         let bits_per_offset = self.bits_per_offset;
+        let stats = io.scoped_io_stats();
 
         if !allow_full_buffer && Self::covers_entire_page(ranges, self.rows_in_page) {
             let full_range = self.data_buf_position..(self.data_buf_position + self.data_buf_size);
@@ -698,7 +703,7 @@ impl FullZipScheduler {
                 };
                 let read_ranges = vec![full_range];
                 let data = source.fetch(&read_ranges, priority).await?;
-                Self::create_decoder(details, data, num_rows, bits_per_offset)
+                Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
             }
             .boxed();
             return Ok(PageLoadTask {
@@ -730,6 +735,7 @@ impl FullZipScheduler {
                 num_rows,
                 details,
                 bits_per_offset,
+                stats,
             ));
         }
 
@@ -759,7 +765,7 @@ impl FullZipScheduler {
             )?;
             let source = FullZipReadSource::Remote(value_io);
             let data = source.fetch(&byte_ranges, priority).await?;
-            Self::create_decoder(details, data, num_rows, bits_per_offset)
+            Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
         Ok(PageLoadTask {
@@ -783,6 +789,7 @@ impl FullZipScheduler {
         let priority = self.priority;
         let details = self.details.clone();
         let bits_per_offset = self.bits_per_offset;
+        let stats = io.scoped_io_stats();
         let shard_io = io.with_bypass_backpressure().unwrap_or_else(|| io.clone());
 
         if let Some(cached_state) = &self.cached_state {
@@ -799,7 +806,7 @@ impl FullZipScheduler {
                     .into_iter()
                     .map(|bytes| LanceBuffer::from_bytes(bytes, 1))
                     .collect::<VecDeque<_>>();
-                Self::create_decoder(details, data, num_rows, bits_per_offset)
+                Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
             }
             .boxed();
             return Ok(PageLoadTask {
@@ -825,7 +832,7 @@ impl FullZipScheduler {
             )?;
             let source = FullZipReadSource::Remote(shard_io);
             let data = source.fetch(&byte_ranges, priority).await?;
-            Self::create_decoder(details, data, num_rows, bits_per_offset)
+            Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
         Ok(PageLoadTask {
@@ -861,17 +868,19 @@ impl FullZipScheduler {
         };
         let details = self.details.clone();
         let bits_per_offset = self.bits_per_offset;
+        let stats = io.scoped_io_stats();
         let decoder_fut = match schedule {
             ValueTileSchedule::Ready(data) => std::future::ready(Self::create_decoder(
                 details,
                 data,
                 num_rows,
                 bits_per_offset,
+                stats.as_deref(),
             ))
             .boxed(),
             ValueTileSchedule::Pending(load_fut) => async move {
                 let data = load_fut.await?;
-                Self::create_decoder(details, data, num_rows, bits_per_offset)
+                Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
             }
             .boxed(),
         };
@@ -1023,7 +1032,7 @@ impl FullZipScheduler {
             let details = self.details.clone();
             let bits_per_offset = self.bits_per_offset;
             let decoder_fut = async move {
-                Self::create_decoder(details, VecDeque::new(), num_rows, bits_per_offset)
+                Self::create_decoder(details, VecDeque::new(), num_rows, bits_per_offset, None)
             }
             .boxed();
             return Ok(vec![PageLoadTask {
@@ -1094,6 +1103,7 @@ impl FullZipScheduler {
                 group_rows,
                 self.details.clone(),
                 self.bits_per_offset,
+                None,
             )]);
         }
 
@@ -1116,6 +1126,7 @@ impl FullZipScheduler {
                     group_rows,
                     self.details.clone(),
                     self.bits_per_offset,
+                    None,
                 )
             } else {
                 // Lazy follow-up shards are only polled once the decoder is
@@ -1133,7 +1144,7 @@ impl FullZipScheduler {
                         .into_iter()
                         .map(|bytes| LanceBuffer::from_bytes(bytes, 1))
                         .collect::<VecDeque<_>>();
-                    Self::create_decoder(details, data, group_rows, bits_per_offset)
+                    Self::create_decoder(details, data, group_rows, bits_per_offset, None)
                 }
                 .boxed();
                 PageLoadTask {
@@ -1776,7 +1787,34 @@ enum VariableFullZipRowIndex {
         data_starts: Vec<usize>,
         offset_starts: Vec<usize>,
         visible_item_counts: Vec<u64>,
+        // The lookup tables never move into Arrow output.
+        _reservation: Option<Box<dyn Debug + Send + Sync>>,
     },
+}
+
+impl VariableFullZipRowIndex {
+    fn indexed(rows: u64, stats: Option<&dyn IoStatsRecorder>) -> Result<Self> {
+        let overflow = || {
+            Error::corrupt_file_named(
+                "variable_full_zip",
+                format!("row index size overflows for {rows} rows"),
+            )
+        };
+        let entries = usize::try_from(rows)
+            .ok()
+            .and_then(|rows| rows.checked_add(1))
+            .ok_or_else(overflow)?;
+        let entry_bytes = 3 * size_of::<usize>() + size_of::<u64>();
+        let bytes = entries.checked_mul(entry_bytes).ok_or_else(overflow)?;
+        let reservation = stats.and_then(|stats| stats.reserve_intermediate(bytes as u64));
+        Ok(Self::Indexed {
+            repdef_starts: Vec::with_capacity(entries),
+            data_starts: Vec::with_capacity(entries),
+            offset_starts: Vec::with_capacity(entries),
+            visible_item_counts: Vec::with_capacity(entries),
+            _reservation: reservation,
+        })
+    }
 }
 
 /// A decoder for full-zip encoded data when the data has a variable-width
@@ -1917,6 +1955,7 @@ impl VariableFullZipDecoder {
         num_rows: u64,
         in_bits_per_length: u8,
         out_bits_per_offset: u8,
+        stats: Option<&dyn IoStatsRecorder>,
     ) -> Result<Self> {
         let decompressor = match details.value_decompressor {
             PerValueDecompressor::Variable(ref d) => d.clone(),
@@ -1934,6 +1973,7 @@ impl VariableFullZipDecoder {
                 num_rows,
                 in_bits_per_length,
                 out_bits_per_offset,
+                stats,
             );
         }
         // Writers before #9018 could put one zero byte before each value of a NIL page
@@ -1947,6 +1987,7 @@ impl VariableFullZipDecoder {
             num_rows,
             in_bits_per_length,
             out_bits_per_offset,
+            stats,
         )
         .or_else(|error| {
             let padded = FullZipDecodeDetails {
@@ -1960,6 +2001,7 @@ impl VariableFullZipDecoder {
                 num_rows,
                 in_bits_per_length,
                 out_bits_per_offset,
+                stats,
             )
             .map_err(|_| error)
         })
@@ -1972,6 +2014,7 @@ impl VariableFullZipDecoder {
         num_rows: u64,
         in_bits_per_length: u8,
         out_bits_per_offset: u8,
+        stats: Option<&dyn IoStatsRecorder>,
     ) -> Result<Self> {
         debug_assert!(
             !details.is_padded || matches!(details.ctrl_word_parser, ControlWordParser::NIL),
@@ -1984,13 +2027,7 @@ impl VariableFullZipDecoder {
         let row_index = if is_flat {
             VariableFullZipRowIndex::Flat
         } else {
-            let cap = (num_rows as usize).saturating_add(1);
-            VariableFullZipRowIndex::Indexed {
-                repdef_starts: Vec::with_capacity(cap),
-                data_starts: Vec::with_capacity(cap),
-                offset_starts: Vec::with_capacity(cap),
-                visible_item_counts: Vec::with_capacity(cap),
-            }
+            VariableFullZipRowIndex::indexed(num_rows, stats)?
         };
 
         let mut decoder = Self {
@@ -2377,6 +2414,7 @@ impl VariableFullZipDecoder {
             data_starts,
             offset_starts,
             visible_item_counts,
+            ..
         } = &mut self.row_index
         else {
             unreachable!()
@@ -4499,6 +4537,7 @@ pub(super) mod tests {
             encoded.num_values,
             32,
             32,
+            None,
         )
         .unwrap()
     }
@@ -4658,6 +4697,7 @@ pub(super) mod tests {
             1,
             bits_per_offset,
             bits_per_offset,
+            None,
         )
     }
 
@@ -4728,6 +4768,7 @@ pub(super) mod tests {
                 num_rows,
                 32,
                 32,
+                None,
             )
             .unwrap()
         };
@@ -4769,6 +4810,7 @@ pub(super) mod tests {
             2,
             32,
             32,
+            None,
         )
         .expect_err("non-zero padding must not decode");
         assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
