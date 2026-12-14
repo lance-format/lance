@@ -15,6 +15,7 @@ import pytest  # pyright: ignore[reportMissingImports]
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
+    FixedShapeImageTensorArray,
     FixedShapeImageTensorType,
     ImageArray,
     ImageURIArray,
@@ -445,6 +446,22 @@ def test_encoded_image_repr_empty_or_null(png_uris, storage_type, selection, pre
     images = ImageArray.from_array(pa.array([None, png], type=storage_type))
 
     assert repr(images[selection]).endswith(preview)
+
+
+def test_image_to_tensor_with_fixed_shape_tensor_decoder(png_uris):
+    encoded_image_array = ImageURIArray.from_uris(png_uris[:3]).read_uris()
+    pixels = np.arange(3 * 2 * 2 * 3, dtype=np.uint8).reshape((3, 2, 2, 3))
+
+    def tensor_decoder(images):
+        assert len(images) == 3
+        return pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+
+    tensor_image_array = encoded_image_array.to_tensor(tensor_decoder)
+
+    assert isinstance(tensor_image_array, FixedShapeImageTensorArray)
+    assert tensor_image_array.type.shape == [2, 2, 3]
+    assert tensor_image_array.type.arrow_type == pa.uint8()
+    assert np.array_equal(tensor_image_array.to_numpy(), pixels)
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

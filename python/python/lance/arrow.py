@@ -409,11 +409,10 @@ class EncodedImageArray(ImageArray):
                 )
 
         image_array = decoder(self.storage)
-        if isinstance(image_array, pa.FixedShapeTensorType):
-            tensor = typing.cast("pa.Array", image_array)
-            shape = tensor.shape
-            arrow_type = tensor.storage_type
-            tensor_array = tensor
+        if isinstance(image_array, pa.FixedShapeTensorArray):
+            shape = image_array.type.shape
+            arrow_type = image_array.type.value_type
+            tensor_array = image_array
         else:
             shape = image_array.shape[1:]
             arrow_type = pa.from_numpy_dtype(image_array.dtype)
