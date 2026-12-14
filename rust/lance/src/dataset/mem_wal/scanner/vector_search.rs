@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use arrow_array::FixedSizeListArray;
-use arrow_schema::DataType;
 use arrow_schema::SchemaRef;
 use arrow_schema::SortOptions;
 use datafusion::physical_expr::expressions::Column;
@@ -22,14 +21,12 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
 use lance_core::datatypes::OnMissing;
 use lance_core::{Error, Result};
-use lance_index::IndexType;
 use tracing::instrument;
 
 use crate::dataset::Dataset;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::details::vector_index_distance_scales;
-use crate::index::vector::utils::get_vector_type;
 use crate::io::exec::TakeExec;
 use crate::io::exec::knn::scale_distance;
 
@@ -240,16 +237,10 @@ async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<boo
 
 /// Whether the scanner converts this index's approximate cosine scores.
 async fn scanner_normalizes_cosine(dataset: &Dataset, column: &str, name: &str) -> Result<bool> {
-    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
     let segments = dataset.load_indices_by_name(name).await?;
     let types = dataset
         .vector_index_types_for_segments(column, &segments)
         .await?;
-    if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
-        // List queries bypass the dense scanner projection. The existing
-        // IVF_RQ WARP path already returns scores in cosine units.
-        return Ok(types.contains(&IndexType::IvfRq));
-    }
     let (_, output_scale) = vector_index_distance_scales(
         lance_linalg::distance::DistanceType::Cosine,
         types,
