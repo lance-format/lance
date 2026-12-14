@@ -851,6 +851,9 @@ value after the type name. For example</p>
 </span><span id="__span-40-2"><a id="__codelineno-40-2" name="__codelineno-40-2" href="#__codelineno-40-2"></a><span class="k">and</span><span class="w"> </span><span class="n">timestamp_col</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">timestamp</span><span class="w"> </span><span class="s1">'2021-01-01 00:00:00'</span>
 </span><span id="__span-40-3"><a id="__codelineno-40-3" name="__codelineno-40-3" href="#__codelineno-40-3"></a><span class="k">and</span><span class="w"> </span><span class="n">decimal_col</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">decimal</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span><span class="mi">3</span><span class="p">)</span><span class="w"> </span><span class="s1">'1.000'</span>
 </span></code></pre></div>
+<p>A plain string compared with a date or timestamp column, such as
+<code>timestamp_col &gt; '2021-01-01'</code>, is read as a date or a timestamp to match the
+column.</p>
 <p>A plain number in a comparison, <code>BETWEEN</code> or <code>IN</code> with a decimal column, such as
 <code>decimal_col &lt; 0.055</code>, is compared exactly with the digits as written; it is not
 rounded to the column's scale or converted to a float. A number whose digits as
