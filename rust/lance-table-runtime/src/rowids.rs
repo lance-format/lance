@@ -23,7 +23,10 @@ use lance_table::rowids::version::{LoadedRowLineage, SpilledRowLineage};
 use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex, RowIdSequence, read_row_ids};
 
 use crate::Table;
-use crate::caches::{DSMetadataCache, RowIdIndexKey, RowIdSequenceKey, RowVersionSequenceKey};
+use crate::caches::{
+    DSMetadataCache, ResolvedRowIdSequenceKey, RowIdIndexKey, RowIdSequenceKey,
+    RowVersionSequenceKey,
+};
 use crate::fragment::FragmentReadContext;
 use crate::io::deletion::read_table_deletion_file;
 
@@ -50,14 +53,30 @@ pub use take::{
 };
 pub use validate::validate_stable_row_ids;
 
-fn row_id_sequence_key(fragment: &Fragment) -> Result<RowIdSequenceKey<'_>> {
+fn row_id_sequence_key<'a>(
+    ctx: &'a FragmentReadContext,
+    fragment: &'a Fragment,
+) -> Result<ResolvedRowIdSequenceKey<'a>> {
     let Some(row_id_meta) = &fragment.row_id_meta else {
         return Err(Error::internal("Missing row id meta"));
     };
-    Ok(RowIdSequenceKey {
-        fragment_id: fragment.id,
-        row_id_meta,
-        lineage_file: fragment.row_lineage_file(ROW_ID_FIELD_ID)?,
+    let lineage_file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
+    let base = match (row_id_meta, lineage_file.and_then(|file| file.base_id)) {
+        (RowIdMeta::Column, Some(id)) => Some(
+            ctx.base_paths()
+                .get(&id)
+                .ok_or_else(|| Error::invalid_input(format!("base_path id {id} not found")))?,
+        ),
+        _ => None,
+    };
+    Ok(ResolvedRowIdSequenceKey {
+        sequence: RowIdSequenceKey {
+            fragment_id: fragment.id,
+            row_id_meta,
+            lineage_file,
+        },
+        base,
+        physical_rows: fragment.physical_rows,
     })
 }
 
@@ -66,8 +85,8 @@ pub async fn load_row_id_sequence_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
-    let key = row_id_sequence_key(fragment)?;
-    if let RowIdMeta::Inline(ids) = key.row_id_meta {
+    let key = row_id_sequence_key(ctx, fragment)?;
+    if let RowIdMeta::Inline(ids) = key.sequence.row_id_meta {
         return load_inline_row_ids(&ctx.storage().metadata_cache, fragment.id, ids).await;
     }
     ctx.storage()
@@ -123,7 +142,7 @@ async fn read_row_id_sequence_for_index(
         && let Some(sequence) = ctx
             .storage()
             .metadata_cache
-            .get_with_key(&row_id_sequence_key(fragment)?)
+            .get_with_key(&row_id_sequence_key(&ctx, fragment)?)
             .await
     {
         return Ok((*sequence).clone());
