@@ -32,6 +32,7 @@ use crate::compression::{
 use crate::data::{
     BlockInfo, DataBlock, VariableWidthBlock, concat_decoded_arrays, dictionary_batch_limit,
 };
+use crate::decoder::byte_views::ByteViewTask;
 use crate::decoder::{
     ColumnInfo, DecodePageTask, DecodedArray, DecodedPage, DrainLimit, FilterExpression,
     IO_REQUEST_BATCH_BYTES, ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo,
@@ -2293,6 +2294,7 @@ fn dictionary_concat_validity_bytes(data_type: &DataType, num_values: u64) -> Re
 pub struct StructuralPrimitiveFieldDecoder {
     field: Arc<ArrowField>,
     has_nullable_ancestor: bool,
+    byte_views: bool,
     page_decoders: VecDeque<Box<dyn StructuralPageDecoder>>,
     should_validate: bool,
     rows_drained_in_current: u64,
@@ -2303,10 +2305,16 @@ impl StructuralPrimitiveFieldDecoder {
         Self {
             field: field.clone(),
             has_nullable_ancestor: false,
+            byte_views: false,
             page_decoders: VecDeque::new(),
             should_validate,
             rows_drained_in_current: 0,
         }
+    }
+
+    pub(crate) fn with_byte_views(mut self) -> Self {
+        self.byte_views = true;
+        self
     }
 
     pub(crate) fn with_nullable_ancestor(mut self, has_nullable_ancestor: bool) -> Self {
@@ -2485,6 +2493,14 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             }
 
             remaining -= to_take;
+        }
+        if self.byte_views {
+            return Ok(Box::new(ByteViewTask {
+                tasks,
+                data_type: self.field.data_type().clone(),
+                should_validate: self.should_validate,
+                num_rows,
+            }));
         }
         Ok(Box::new(StructuralCompositeDecodeArrayTask {
             tasks,
@@ -2751,6 +2767,10 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             return Ok(bytes);
         }
         let mut bytes = self.decoded_bytes_for_rows(num_rows)?;
+        if self.byte_views {
+            // Page offsets remain live while the view descriptors are built.
+            bytes = bytes.saturating_add(num_rows.saturating_mul(16));
+        }
         if is_nullable {
             let validity_bytes = num_rows.div_ceil(8);
             bytes = bytes.checked_add(validity_bytes).ok_or_else(|| {
@@ -2805,8 +2825,9 @@ mod tests {
     use crate::testing::SimulatedScheduler;
 
     use super::{
-        PageInfoAndScheduler, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
-        StructuralPrimitiveFieldScheduler, map_ranges_to_pages, pages_overlapping_ranges,
+        ByteViewTask, PageInfoAndScheduler, StructuralCompositeDecodeArrayTask,
+        StructuralPrimitiveFieldDecoder, StructuralPrimitiveFieldScheduler, map_ranges_to_pages,
+        pages_overlapping_ranges,
     };
 
     #[derive(Debug)]
@@ -2946,6 +2967,47 @@ mod tests {
             should_validate: true,
             data_type,
         }
+    }
+
+    #[test]
+    fn fullzip_byte_views_retain_both_page_payloads() {
+        let first = b"first long string".to_vec();
+        let second = b"second long string".to_vec();
+        let pointers = [first.as_ptr(), second.as_ptr()];
+        let tasks = [first, second]
+            .into_iter()
+            .map(|bytes| {
+                let end = bytes.len() as u32;
+                variable_bridge_raw_task(
+                    Arc::new(VariableDecoder::default()),
+                    bytes,
+                    LanceBuffer::reinterpret_vec(vec![0_u32, end, end]),
+                    32,
+                    2,
+                    vec![0, 1],
+                )
+            })
+            .collect();
+        let decoded = Box::new(ByteViewTask {
+            tasks,
+            data_type: DataType::Utf8,
+            should_validate: true,
+            num_rows: 4,
+        })
+        .decode()
+        .unwrap();
+        let views = decoded.array.as_string_view();
+        assert_eq!(
+            views.iter().collect::<Vec<_>>(),
+            [
+                Some("first long string"),
+                None,
+                Some("second long string"),
+                None
+            ]
+        );
+        assert_eq!(views.data_buffers().len(), 2);
+        assert_eq!([views.value(0).as_ptr(), views.value(2).as_ptr()], pointers);
     }
 
     #[derive(Debug)]

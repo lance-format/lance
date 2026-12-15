@@ -1,12 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::base::TableStorage;
 use crate::caches::DeletionFileKey;
 use crate::{Table, TableView};
 use lance_core::utils::deletion::DeletionVector;
-use lance_table::format::DeletionFile;
+use lance_table::format::{BasePath, DeletionFile};
 use lance_table::io::deletion::read_deletion_file;
-use std::sync::Arc;
+
+/// Read and cache the deletion vector referenced by a fragment's metadata
+/// using commit-free [`TableStorage`] bindings.
+pub async fn read_deletion_file_from_storage(
+    storage: &TableStorage,
+    fragment_id: u64,
+    deletion_file: &DeletionFile,
+    base_paths: &HashMap<u32, BasePath>,
+) -> lance_core::Result<Arc<DeletionVector>> {
+    let key = DeletionFileKey::try_new(fragment_id, deletion_file, base_paths)?;
+
+    storage
+        .metadata_cache
+        .get_or_insert_with_key(key, || async {
+            // Resolve the store inside the loader so cache hits skip it.
+            let dataset_dir = storage.dataset_dir_for_deletion(deletion_file, base_paths)?;
+            let object_store = storage
+                .object_store(deletion_file.base_id, base_paths)
+                .await?;
+            read_deletion_file(
+                fragment_id,
+                deletion_file,
+                &dataset_dir,
+                object_store.as_ref(),
+            )
+            .await
+        })
+        .await
+}
 
 impl TableView<'_> {
     /// Read and cache the deletion vector referenced by a fragment's metadata.
@@ -15,23 +47,13 @@ impl TableView<'_> {
         fragment_id: u64,
         deletion_file: &DeletionFile,
     ) -> lance_core::Result<Arc<DeletionVector>> {
-        let key = DeletionFileKey::try_new(fragment_id, deletion_file, &self.manifest.base_paths)?;
-
-        self.state
-            .metadata_cache
-            .get_or_insert_with_key(key, || async {
-                // Resolve the store inside the loader so cache hits skip it.
-                let dataset_dir = self.dataset_dir_for_deletion(deletion_file)?;
-                let object_store = self.object_store(deletion_file.base_id).await?;
-                read_deletion_file(
-                    fragment_id,
-                    deletion_file,
-                    &dataset_dir,
-                    object_store.as_ref(),
-                )
-                .await
-            })
-            .await
+        read_deletion_file_from_storage(
+            &self.storage(),
+            fragment_id,
+            deletion_file,
+            &self.manifest.base_paths,
+        )
+        .await
     }
 }
 

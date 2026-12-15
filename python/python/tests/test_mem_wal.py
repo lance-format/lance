@@ -573,6 +573,35 @@ def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
             time.sleep(0.05)
 
 
+def test_shard_writer_lsm_scanner_skips_compacted_sstables(tmp_path):
+    # Two writers upsert the same key, and a compactor merges both SSTables
+    # into the base table. A writer reopened on that base must read the newer
+    # base value, not its own SSTable, which its manifest still lists.
+    ds_path = str(tmp_path / "base")
+    ds = lance.write_dataset(_lookup_table([0], "base"), ds_path, schema=_LOOKUP_SCHEMA)
+    ds.initialize_mem_wal()
+    dir_id = ds.mem_wal_index_details()["dir_id"]
+    shard_a, shard_b = str(uuid.uuid4()), str(uuid.uuid4())
+    with ds.mem_wal_writer(shard_a) as writer:
+        writer.put(_lookup_table([1], "a"))
+    with lance.dataset(ds_path).mem_wal_writer(shard_b) as writer:
+        writer.put(_lookup_table([1], "b"))
+
+    for shard_id, prefix in ((shard_a, "a"), (shard_b, "b")):
+        (
+            lance.dataset(ds_path)
+            .merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .mark_sstables_as_compacted([CompactedSsTable(shard_id, 1)], dir_id)
+            .execute(_lookup_table([1], prefix))
+        )
+
+    with lance.dataset(ds_path).mem_wal_writer(shard_a) as writer:
+        rows = writer.lsm_scanner().to_table().sort_by("id").to_pylist()
+    assert rows == [{"id": 0, "name": "base_0"}, {"id": 1, "name": "b_1"}]
+
+
 def test_shard_writer_lsm_scanner_reads_frozen_memtables(tmp_path):
     """A row is readable from the moment ``put`` returns.
 

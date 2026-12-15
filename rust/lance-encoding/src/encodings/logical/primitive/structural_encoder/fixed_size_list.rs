@@ -7,7 +7,7 @@ use super::*;
 use crate::compression::{has_half_float_leaf, try_planar_fixed_size_list_miniblock};
 use crate::compression_config::CompressionFieldParams;
 use crate::encodings::physical::block::{CompressionConfig, PARALLEL_MIN_BYTES};
-use crate::encodings::physical::byte_stream_split::ByteStreamSplitEncoder;
+use crate::encodings::physical::byte_stream_split::ListGeneralEncoder;
 use crate::encodings::physical::cost::{BlockCost, wire_bytes};
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::fixed_size_list::bitpacking::{InlineListPlan, ZippedListPlan};
@@ -162,7 +162,7 @@ impl FixedSizeListRequest {
                 };
                 values
                     .plan_miniblock_leaf_rows(
-                        ListLeafCodec::ByteStreamSplit(self.bss_config),
+                        ListLeafCodec::General(self.bss_config),
                         leaf_context,
                     )?
                     .map(|(rows, dimension)| (values.leaf_block(), rows, dimension))
@@ -170,7 +170,7 @@ impl FixedSizeListRequest {
             let Some((leaf_block, rows, dimension)) = plan else {
                 break;
             };
-            let encoded = ByteStreamSplitEncoder::new(leaf_block.bits_per_value as usize)
+            let encoded = ListGeneralEncoder::new(leaf_block.bits_per_value as usize)
                 .compress_rows_with_general_async(leaf_block, rows, dimension, self.bss_config)
                 .await?;
             let Some((compressed, leaf_encoding)) = encoded else {
@@ -420,10 +420,10 @@ impl FixedSizeListPage<'_> {
     }
 
     /// Returns the general compression config when this page should defer
-    /// ByteStreamSplit + General chunk compression to the async fan-out path.
+    /// General chunk compression to the async fan-out path.
     ///
     /// This covers explicit `lz4`/`zstd` pages and the default float split, but
-    /// only when ByteStreamSplit is the page's sole leaf codec candidate.
+    /// only when General is the page's sole leaf codec candidate.
     pub(crate) fn deferred_bss_config(
         &self,
         data: &DataBlock,
@@ -463,12 +463,11 @@ impl FixedSizeListPage<'_> {
             &data_type,
             has_half_float_leaf(self.field),
             &params,
-            self.layouts.flat_is_chunked(),
             context,
             skip_default_split,
         )?;
         match (codecs.next(), codecs.next()) {
-            (Some(ListLeafCodec::ByteStreamSplit(config)), None) => Ok(Some(config)),
+            (Some(ListLeafCodec::General(config)), None) => Ok(Some(config)),
             _ => Ok(None),
         }
     }
@@ -740,12 +739,11 @@ impl FixedSizeListPage<'_> {
             &self.field.data_type(),
             has_half_float_leaf(self.field),
             params,
-            self.layouts.flat_is_chunked(),
             context,
             skip_default_split,
         )? {
             let is_default_split =
-                matches!(codec, ListLeafCodec::ByteStreamSplit(_)) && params.compression.is_none();
+                matches!(codec, ListLeafCodec::General(_)) && params.compression.is_none();
             // The default split is a fallback after RLE and ALP, not a competitor.
             if is_default_split && best.is_some() {
                 break;

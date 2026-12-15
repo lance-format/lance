@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -12,7 +12,7 @@ use crate::transaction::action::apply::TOMBSTONED_FIELD;
 use lance_core::datatypes::{Field, LogicalType};
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// What changed between the manifest `since` and the latest one, and the
 /// footprints of the transactions committed in between.
@@ -24,6 +24,9 @@ pub struct Window<'a> {
     since: &'a Manifest,
     latest: &'a Manifest,
     committed: Vec<Footprint>,
+    /// Committed fields any commit in the window removed. One may be back in
+    /// the latest schema under the same id, reused by a field added since.
+    removed_fields: HashSet<i32>,
     /// How many fragments the check looked up, so a test can pin that the
     /// cost follows what the transactions touch rather than the table.
     #[cfg(test)]
@@ -33,11 +36,33 @@ pub struct Window<'a> {
 impl<'a> Window<'a> {
     /// The change from `since` to `latest`, made by the transactions whose
     /// footprints are `committed`.
-    pub fn new(since: &'a Manifest, latest: &'a Manifest, committed: Vec<Footprint>) -> Self {
+    pub fn new(since: &'a Manifest, latest: &'a Manifest, mut committed: Vec<Footprint>) -> Self {
+        // A committed footprint is stated against `since`, not the manifest
+        // it read, so a field an earlier commit removed looks removed by every
+        // later one too, and one an earlier commit added looks added. Each
+        // keeps only its own. An add that names no id may be any later
+        // commit's apparent add, so from one on, adds stay as stated.
+        let mut removed_before = HashSet::new();
+        let mut added_before = HashSet::new();
+        let mut unnamed_add_before = false;
+        for footprint in &mut committed {
+            let did = &mut footprint.did;
+            did.removed_fields
+                .retain(|field| !removed_before.contains(field));
+            removed_before.extend(did.removed_fields.iter().copied());
+            if !unnamed_add_before && !did.added_fields.is_empty() {
+                did.added_fields
+                    .retain(|field| !added_before.contains(field));
+                did.adds_field = !did.added_fields.is_empty();
+            }
+            added_before.extend(did.added_fields.iter().copied());
+            unnamed_add_before |= did.adds_field && did.added_fields.is_empty();
+        }
         Self {
             since,
             latest,
             committed,
+            removed_fields: removed_before,
             #[cfg(test)]
             fragment_lookups: Cell::new(0),
         }
@@ -92,7 +117,9 @@ impl<'a> Window<'a> {
                 })
             }
             Part::FieldExists(id) => {
-                since.schema.field_by_id(*id).is_some() != latest.schema.field_by_id(*id).is_some()
+                self.removed_fields.contains(id)
+                    || since.schema.field_by_id(*id).is_some()
+                        != latest.schema.field_by_id(*id).is_some()
             }
             Part::FieldDefinition(id) => {
                 since.schema.field_by_id(*id).map(definition)
@@ -111,6 +138,15 @@ impl<'a> Window<'a> {
                         Some(was) => was.nullable && !field.nullable,
                         None => !field.nullable || was.contains_key(&field.parent_id),
                     })
+            }
+            // Schema equality compares fields, their metadata included, but
+            // not the schema's own metadata.
+            Part::Schema => {
+                since.schema != latest.schema || since.schema.metadata != latest.schema.metadata
+            }
+            Part::Fragments => {
+                !std::sync::Arc::ptr_eq(&since.fragments, &latest.fragments)
+                    && since.fragments != latest.fragments
             }
             Part::MapEntry { map, key } => {
                 map_of(since, map).and_then(|entries| entries.get(key))
@@ -239,7 +275,9 @@ impl Footprint {
     /// `window`.
     pub fn check(&self, window: &Window<'_>) -> Verdict {
         match self.conflict_in(window) {
-            None => Verdict::Compatible,
+            None => Verdict::Compatible(Rebase {
+                dropped_fields: window.removed_fields.clone(),
+            }),
             Some(conflict) => Verdict::Conflict(conflict),
         }
     }
@@ -278,7 +316,7 @@ impl Footprint {
         for (index, theirs) in committed.iter().enumerate() {
             for (forbid, step) in &self.forbids {
                 if forbid.occurs_in(&theirs.did, &window.since.schema) {
-                    steps.insert(*step);
+                    steps.extend(*step);
                     offenders.insert(index);
                     collisions.push((forbid.collision(), *step));
                 }
@@ -295,7 +333,7 @@ impl Footprint {
                 let collision_steps = collisions
                     .iter()
                     .filter(|(other, _)| other == collision)
-                    .map(|(_, step)| *step)
+                    .filter_map(|(_, step)| *step)
                     .collect();
                 (ConflictCause::Collision(collision.clone()), collision_steps)
             }
@@ -365,7 +403,7 @@ fn overlays_over(fragment: &Fragment, field: i32) -> Vec<(&str, u64)> {
 }
 
 /// What a field's definition is, as [`Part::FieldDefinition`] compares it.
-fn definition(field: &Field) -> (&str, bool, &LogicalType, Vec<i32>) {
+pub(super) fn definition(field: &Field) -> (&str, bool, &LogicalType, Vec<i32>) {
     (
         field.name.as_str(),
         field.nullable,

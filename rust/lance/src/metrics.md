@@ -265,6 +265,31 @@ in dataset mode. Both counters use the primary dataset store's labels even when
 fragments are read through additional bases, so they cannot be joined
 one-for-one with secondary-base I/O metrics.
 
+## Cleanup metrics
+
+Cleanup publishes one timing sample per phase and counters for the work each
+phase produces. Every run emits `total`, `branch_discovery`, `branch_sources`,
+`manifest_sweep`, and `delete`. `branch_lineage` is emitted when the dataset has
+referenced branches, and `cascade` when it has referenced branches and
+`clean_referenced_branches` is set.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `lance_cleanup_phase_duration_seconds` | histogram | `phase` | Time spent in one phase, in seconds. A phase that returns early or fails is still recorded. |
+| `lance_cleanup_manifests_total` | counter | `outcome` | Manifests handled by the sweep, with `outcome` `read` or `skipped`. A manifest removed by a concurrent cleanup counts as skipped. |
+| `lance_cleanup_indexes_total` | counter | none | Index metadata entries decoded while reading manifests. |
+| `lance_cleanup_listed_objects_total` | counter | none | Objects returned by the managed-subtree listings. |
+| `lance_cleanup_candidates_total` | counter | `kind` | Files classified as cleanup candidates. |
+| `lance_cleanup_delete_requests_total` | counter | none | Delete requests cleanup issued: one per single-file delete and one per bulk batch. A backend may split a bulk batch further. |
+| `lance_cleanup_delete_paths_total` | counter | none | Paths handed to delete requests. |
+| `lance_cleanup_files_removed_total` | counter | `kind` | Files removed. A dry run reports none. |
+| `lance_cleanup_failed_deletes_total` | counter | none | Files cleanup failed to delete. They are counted as neither removed nor bytes removed, and the next run finds them again by listing. |
+| `lance_cleanup_bytes_removed_total` | counter | none | Bytes removed, including files excluded from the per-kind counts. |
+
+`kind` is `manifest`, `data`, `transaction`, `index`, `deletion`, or
+`temporary_manifest`. There is no `dataset` label, so a caller that manages
+several datasets attributes runs itself.
+
 ## Cache metrics
 
 Cache activity metrics use bounded labels. `cache` is `index`, `metadata`, or

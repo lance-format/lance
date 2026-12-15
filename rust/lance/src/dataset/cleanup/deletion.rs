@@ -5,6 +5,7 @@
 
 use super::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
+use super::telemetry;
 use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
     DeleteExecution, ExpiredManifest,
@@ -174,6 +175,7 @@ impl<'a> CleanupTask<'a> {
                     let Some(obj_meta) = obj_meta else {
                         return Ok(None);
                     };
+                    telemetry::record_listed_object();
                     // If a file is new-ish then it might be part of an ongoing operation and so we only
                     // delete it if we can verify it is part of an old version.
                     let maybe_in_progress = !self.policy.delete_unverified
@@ -384,6 +386,7 @@ impl<'a> CleanupTask<'a> {
                     parent = dir_path.parent();
                 }
             }
+            telemetry::record_candidate(file.kind);
             Ok(file)
         });
 
@@ -490,6 +493,9 @@ impl<'a> CleanupTask<'a> {
         }
 
         let cleanup_result = cleanup_result.into_inner().unwrap();
+        if deletes_files {
+            telemetry::record_removals(&cleanup_result.stats);
+        }
 
         let span = Span::current();
         span.record("bytes_removed", cleanup_result.stats.bytes_removed);
@@ -632,6 +638,7 @@ impl<'a> CleanupTask<'a> {
             let mut ticker = limiter.lock().await;
             ticker.tick().await;
         }
+        telemetry::record_delete_request(1);
         let outcome = match store.delete(&file.path).await {
             Ok(()) => Ok(()),
             // Cleanup lists first and deletes after, so a concurrent writer or a
@@ -687,6 +694,7 @@ impl<'a> CleanupTask<'a> {
             .map(|file| (file.path.clone(), file))
             .collect();
         let paths = pending.keys().cloned().collect::<Vec<_>>();
+        telemetry::record_delete_request(paths.len());
 
         // The bulk API consumes a `'static` stream. Feed it owned paths and apply the
         // path-rate limit as the store pulls them, so a batch cannot admit more paths

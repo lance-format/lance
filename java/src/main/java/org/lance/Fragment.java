@@ -406,8 +406,7 @@ public class Fragment {
       long sessionHandle = getSessionHandle(pinnedSession);
       Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
       if (schema != null) {
-        try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
-          Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
+        try (ArrowSchema lanceSchema = Utils.toFfi(schema.asArrowSchemaWithFieldIds(), allocator)) {
           return createWithFfiArray(
               datasetUri,
               arrowArray.memoryAddress(),
@@ -482,8 +481,7 @@ public class Fragment {
       long sessionHandle = getSessionHandle(pinnedSession);
       if (schema != null) {
         Preconditions.checkNotNull(allocator, "allocator is required with schema");
-        try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
-          Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
+        try (ArrowSchema lanceSchema = Utils.toFfi(schema.asArrowSchemaWithFieldIds(), allocator)) {
           return createWithFfiStream(
               datasetUri,
               stream.memoryAddress(),

@@ -25,15 +25,16 @@ use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use futures::{StreamExt, prelude::stream::TryStreamExt};
-use lance_arrow::RecordBatchExt;
+use lance_arrow::{BLOB_META_KEY, RecordBatchExt};
 use lance_core::{ArrowResult, cache::LanceCache, datatypes::Schema};
 use lance_datagen::{ArrayGeneratorExt, BatchCount, ByteCount, RowCount, array, gen_batch};
 use lance_encoding::decoder::DecoderConfig;
 use lance_encoding::format::pb23::{self, compressive_encoding::Compression};
 use lance_encoding::{
     constants::{
-        COMPRESSION_META_KEY, MINICHUNK_SIZE_META_KEY, STRUCTURAL_ENCODING_FULLZIP,
-        STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+        COMPRESSION_META_KEY, DICT_VALUES_COMPRESSION_META_KEY, MINICHUNK_SIZE_META_KEY,
+        STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+        STRUCTURAL_ENCODING_SPARSE,
     },
     decoder::{
         DecodeBatchScheduler, DecoderPlugins, EncodedBatchLayout, FilterExpression, PageEncoding,
@@ -364,6 +365,25 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
     assert_eq!(
         taken.column(0),
         &arrow_select::take::take(expected.column(0), &points, None).unwrap()
+    );
+
+    // Split a scattered take across both chunk and page boundaries, with
+    // multiple batch decodes in flight. Nulls must stay in selection order.
+    let indices = UInt32Array::from_iter_values((0..all.num_rows() as u32).step_by(10));
+    let tasks = reader
+        .read_tasks(
+            ReadBatchParams::Indices(indices.clone()),
+            128,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let batches = collect_read_tasks(tasks, 8).await;
+    assert_eq!(batches.len(), indices.len().div_ceil(128));
+    assert_eq!(
+        concat_batches(&all.schema(), &batches).unwrap(),
+        arrow_select::take::take_record_batch(&all, &indices).unwrap()
     );
 }
 
@@ -1858,6 +1878,72 @@ async fn sparse_file_writer_reader_scan_range_and_take_roundtrip(#[case] kind: &
         .await
         .unwrap();
     assert_eq!(take, vec![batch.take(&indices).unwrap()]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn fsst_dictionary_file_roundtrip(#[values(false, true)] large: bool) {
+    // The distinct values alone exceed the FSST training threshold.
+    let items = (0..128)
+        .map(|i| format!("category-{i:03}-").repeat(24))
+        .collect::<Vec<_>>();
+    let rows = (0..1024).map(|row| match row % 131 {
+        0 => None,
+        1 => Some(""),
+        _ => Some(items[row % items.len()].as_str()),
+    });
+    let values: ArrayRef = if large {
+        Arc::new(LargeBinaryArray::from_iter(
+            rows.map(|s| s.map(str::as_bytes)),
+        ))
+    } else {
+        Arc::new(StringArray::from_iter(rows))
+    };
+    let field =
+        Field::new("category", values.data_type().clone(), true).with_metadata(HashMap::from([(
+            DICT_VALUES_COMPRESSION_META_KEY.to_string(),
+            "fsst".to_string(),
+        )]));
+    let batch =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![values]).unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        ConcreteFileVersion::V2_3,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+    let PageEncoding::Planar(layout) = &reader.metadata().column_infos[0].page_infos[0].encoding
+    else {
+        panic!("expected Planar page");
+    };
+    let Some(pb23::value_plane::Codec::Chunked(chunked)) =
+        layout.values.as_ref().and_then(|v| v.codec.as_ref())
+    else {
+        panic!("expected dictionary indices");
+    };
+    let dictionary = chunked.dictionary.as_ref().unwrap().encoding().unwrap();
+    let Some(Compression::Fsst(fsst)) = &dictionary.compression else {
+        panic!("expected FSST dictionary");
+    };
+    assert_eq!(fsst.symbol_table[3], 1, "expected trained FSST table");
+    let stream = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            257,
+            1,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let actual = concat_batches(
+        &stream.schema(),
+        &stream.try_collect::<Vec<_>>().await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(actual.column(0), batch.column(0));
 }
 
 #[tokio::test]
@@ -4086,14 +4172,290 @@ async fn test_byte_budget_feedback_across_variable_pages(
     }
 }
 
+#[tokio::test]
+async fn byte_views_project_empty_file() {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::UInt32, false),
+        Field::new("text", DataType::Utf8, true),
+    ]));
+    let fs = FsFixture::default();
+    let written = write_lance_file(
+        RecordBatchIterator::new([], schema),
+        &fs,
+        ConcreteFileVersion::V2_2,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::<DecoderPlugins>::default(), Default::default()).await;
+    let projection = ReaderProjection {
+        schema: Arc::new(written.schema.project(&["text"]).unwrap()),
+        column_indices: vec![1],
+    };
+    let mut stream = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::RangeFull,
+            4,
+            1,
+            Some(projection),
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.schema().as_ref(),
+        &ArrowSchema::new(vec![Field::new("text", DataType::Utf8View, true)])
+    );
+    assert!(stream.next().await.is_none());
+
+    let invalid = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::Range(0..1),
+            4,
+            1,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await;
+    assert!(matches!(
+        invalid,
+        Err(error @ lance_core::Error::InvalidInput { .. }) if error.to_string().contains("0 rows")
+    ));
+}
+
+#[tokio::test]
+async fn byte_view_ranges_cross_pages_and_batches() {
+    let values = (0..48)
+        .map(|row| format!("long string value {row:02}"))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("text", DataType::LargeUtf8, false).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        )])),
+    ]));
+    let input = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(arrow_array::LargeStringArray::from_iter_values(
+            &values,
+        ))],
+    )
+    .unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new(
+            (0..48).step_by(4).map(|start| Ok(input.slice(start, 4))),
+            schema,
+        ),
+        &fs,
+        ConcreteFileVersion::V2_2,
+        FileWriterOptions {
+            data_cache_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let reader = open_lance_file(
+        &fs,
+        Arc::<DecoderPlugins>::default(),
+        FileReaderOptions {
+            batch_size_bytes: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(reader.metadata().column_infos[0].page_infos.len() > 4);
+    let batches = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::Range(2..46),
+            10,
+            1,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(batches.len() >= 5);
+    assert!(
+        batches
+            .iter()
+            .any(|batch| batch["text"].as_string_view().data_buffers().len() > 1)
+    );
+    let actual = batches
+        .iter()
+        .flat_map(|batch| batch["text"].as_string_view().iter().map(Option::unwrap))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, values[2..46]);
+}
+
+#[tokio::test]
+async fn byte_views_are_scoped_to_the_read() {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("text", DataType::Utf8, true).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_MINIBLOCK.into(),
+        )])),
+        Field::new("bytes", DataType::Binary, true).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        )])),
+        Field::new("blob", DataType::LargeBinary, true)
+            .with_metadata(HashMap::from([(BLOB_META_KEY.into(), "true".into())])),
+        Field::new("id", DataType::UInt32, false),
+    ]));
+    let text = StringArray::from(vec![
+        Some(""),
+        Some("skip"),
+        None,
+        Some("a long string with λ"),
+    ]);
+    let bytes = LargeBinaryArray::from(vec![
+        Some(b"".as_slice()),
+        Some(b"skip"),
+        None,
+        Some(b"a long binary value\xff"),
+    ]);
+    let input = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(text),
+            arrow_cast::cast(&bytes, &DataType::Binary).unwrap(),
+            Arc::new(bytes),
+            Arc::new(UInt32Array::from(vec![0, 1, 2, 3])),
+        ],
+    )
+    .unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(input.clone())], schema),
+        &fs,
+        ConcreteFileVersion::V2_1,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(
+        &fs,
+        Arc::<DecoderPlugins>::default(),
+        FileReaderOptions::default(),
+    )
+    .await;
+    let stream = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::Indices(UInt32Array::from(vec![0, 2, 3])),
+            2,
+            2,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let output = stream.schema();
+    let ordinary = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            2,
+            0,
+            FilterExpression::no_filter(),
+        )
+        .await;
+    assert!(matches!(
+        ordinary,
+        Err(lance_core::Error::InvalidInput { .. })
+    ));
+    for (batch_size, readahead) in [(0, 1), (1, 0)] {
+        let result = reader
+            .read_stream_with_byte_views(
+                ReadBatchParams::RangeFull,
+                batch_size,
+                readahead,
+                None,
+                FilterExpression::no_filter(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(lance_core::Error::InvalidInput { .. })
+        ));
+    }
+    let mut empty = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::Range(2..2),
+            4,
+            1,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.schema(), output);
+    assert!(empty.next().await.is_none());
+    let mut direct = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::Range(1..4),
+            4,
+            1,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let range = direct.try_next().await.unwrap().unwrap();
+    assert_eq!(range.schema(), output);
+    assert_eq!(
+        range["text"].as_string_view().iter().collect::<Vec<_>>(),
+        [Some("skip"), None, Some("a long string with λ")]
+    );
+    assert!(direct.next().await.is_none());
+    assert_eq!(output.field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(output.field(1).data_type(), &DataType::BinaryView);
+    assert_eq!(output.field(2).data_type(), &DataType::BinaryView);
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert!(batches.iter().all(|batch| batch.schema() == output));
+    let actual = concat_batches(&output, &batches).unwrap();
+    assert_eq!(
+        actual["text"].as_string_view().iter().collect::<Vec<_>>(),
+        [Some(""), None, Some("a long string with λ")]
+    );
+    for name in ["bytes", "blob"] {
+        assert_eq!(
+            actual[name].as_binary_view().iter().collect::<Vec<_>>(),
+            [
+                Some(b"".as_slice()),
+                None,
+                Some(b"a long binary value\xff".as_slice())
+            ]
+        );
+    }
+    assert_eq!(
+        actual["id"].as_primitive::<UInt32Type>().values().as_ref(),
+        &[0, 2, 3]
+    );
+    let ordinary = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            4,
+            1,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let schema = ordinary.schema();
+    let batches = ordinary.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(
+        concat_batches(&schema, &batches).unwrap().columns(),
+        input.columns()
+    );
+}
+
 #[rstest]
-#[case::small_budget(1024 * 1024, false)]
-#[case::medium_budget(4 * 1024 * 1024, true)]
-#[case::large_budget(16 * 1024 * 1024, true)]
+#[case::probe_only(32 * 1024, 128)]
+#[case::fits_all(1024 * 1024, 4096)]
 #[tokio::test]
 async fn test_byte_sized_read_plans_sparse_utf8_ranges(
     #[case] target: u64,
-    #[case] grows_first_batch: bool,
+    #[case] first_batch_rows: usize,
 ) {
     let fs = FsFixture::default();
     let strings =
@@ -4145,21 +4507,9 @@ async fn test_byte_sized_read_plans_sparse_utf8_ranges(
         .unwrap();
     let first = &batches[0];
     let capacity = first.column(0).get_buffer_memory_size();
-    // Repeated chunk selections can now be sized before decoding, allowing
-    // the first batch to grow beyond the 128-row probe when its buffers fit.
-    if grows_first_batch {
-        assert!(
-            first.num_rows() > 128,
-            "first batch had {} rows and retained {capacity} B",
-            first.num_rows()
-        );
-    } else {
-        assert_eq!(
-            first.num_rows(),
-            128,
-            "first batch capacity was {capacity} B"
-        );
-    }
+    // Charging a whole chunk per range would keep even the 1 MiB
+    // budget at the 128-row probe instead of admitting all selected rows.
+    assert_eq!(first.num_rows(), first_batch_rows, "retained {capacity} B");
     assert!(capacity <= target as usize);
     let output = concat_batches(&batches[0].schema(), &batches).unwrap();
     let expected = StringArray::from_iter_values(
@@ -4221,7 +4571,7 @@ async fn test_reused_reader_keeps_decoded_byte_budget_for_zstd_miniblocks() {
     };
     assert_eq!(
         compression.compression.as_ref().unwrap().scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmZstd
+        metadata::CompressionScheme::Zstd
     );
     assert!(pages[0].buffer_offsets_and_sizes[1].1 < target / 4);
 

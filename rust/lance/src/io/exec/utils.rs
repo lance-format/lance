@@ -817,6 +817,20 @@ impl FilterLoader for ScalarIndexToPrefilter {
 /// Preserve the physical input boundary: only a direct scalar-index node may
 /// hand off an owned mask. Wrappers can recheck data or restrict coverage and
 /// therefore must execute and decode their original stream.
+/// Resolves the read-budget [`QueryId`] for `context`.
+///
+/// Uses an inherited [`QueryId`] attached to `context.session_config()` when
+/// present so derived [`TaskContext`](datafusion::execution::TaskContext)s
+/// created during one query execution share one overdraft identity. Falls back
+/// to [`QueryId::of`] on `context` when unset.
+pub(crate) fn query_id_for_context(context: &Arc<datafusion::execution::TaskContext>) -> QueryId {
+    context
+        .session_config()
+        .get_extension::<QueryId>()
+        .map(|query| (*query).clone())
+        .unwrap_or_else(|| QueryId::of(context))
+}
+
 /// A reader of `session`'s read memory budget for the query `context` runs,
 /// `None` when the session has no budget.
 pub(crate) fn query_read_budget(
@@ -825,7 +839,7 @@ pub(crate) fn query_read_budget(
 ) -> Option<BudgetReader> {
     session
         .read_budget()
-        .map(|budget| budget.reader(QueryId::of(context)))
+        .map(|budget| budget.reader(query_id_for_context(context)))
 }
 
 pub(crate) fn scalar_index_prefilter_loader(
