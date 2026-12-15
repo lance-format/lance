@@ -154,10 +154,12 @@ def _to_tensor(
             )
 
         tensor: torch.Tensor = None
+        tensor_type: Optional[pa.FixedShapeTensorType] = None
         if (isinstance(arr.type, pa.FixedShapeTensorType)) and (
             pa.types.is_floating(arr.type.value_type)
             or pa.types.is_integer(arr.type.value_type)
         ):
+            tensor_type = arr.type
             arr = arr.storage
 
         if (pa.types.is_fixed_size_list(arr.type)) and (
@@ -165,6 +167,14 @@ def _to_tensor(
             or pa.types.is_integer(arr.type.value_type)
         ):
             tensor = _fsl_to_tensor(arr, arr.type.list_size)
+            if tensor_type is not None:
+                # Keep every tensor dimension, laid out like
+                # FixedShapeTensorArray.to_numpy_ndarray().
+                tensor = tensor.reshape(-1, *tensor_type.shape)
+                if tensor_type.permutation is not None:
+                    tensor = tensor.permute(
+                        0, *(1 + dim for dim in tensor_type.permutation)
+                    )
         elif pa.types.is_fixed_size_list(arr.type) and _is_bfloat16_type(
             arr.type.value_type
         ):

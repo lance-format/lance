@@ -81,12 +81,15 @@ def test_l2_distance():
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("autocast", [False, True])
-def test_l2_distance_small_cpu_batch(dtype, autocast):
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+)
+def test_l2_distance_small_batch(dtype, autocast, device):
     from lance.torch.distance import l2_distance
 
-    vectors = torch.tensor([[256.0, 0.0], [253.0, 0.0]], dtype=dtype, device="cpu")
-    centroids = torch.tensor([[252.0, 0.0], [258.0, 0.0]], dtype=dtype, device="cpu")
-    with torch.autocast("cpu", enabled=autocast):
+    vectors = torch.tensor([[256.0, 0.0], [253.0, 0.0]], dtype=dtype, device=device)
+    centroids = torch.tensor([[252.0, 0.0], [258.0, 0.0]], dtype=dtype, device=device)
+    with torch.autocast(device, enabled=autocast):
         ids, distances = l2_distance(vectors, centroids)
 
     assert ids.tolist() == [1, 0]

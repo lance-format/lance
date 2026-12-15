@@ -3,18 +3,17 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt};
+use lance_core::Result;
 use lance_core::utils::{
     address::RowAddress,
     deletion::{DeletionVector, OffsetMapper},
 };
-use lance_core::{Error, Result};
 use lance_table::format::Fragment;
 use lance_table::rowids::FragmentRowOffset;
 
-use crate::fragment::trusted_manifest_physical_rows;
+use crate::fragment::{FragmentReadContext, trusted_manifest_physical_rows};
 use crate::{FileFragment, Table, TableView};
 
 async fn map_row_offsets_to_row_addresses<T, CountFut, DelFut>(
@@ -81,19 +80,16 @@ where
 }
 
 async fn view_fragment_live_rows(
-    view: TableView<'_>,
-    table_cache: &OnceLock<Arc<Table>>,
+    ctx: &FragmentReadContext,
+    manifest: &lance_table::format::Manifest,
     fragment: &Fragment,
 ) -> Result<usize> {
     if let Some(live_rows) =
-        trusted_manifest_physical_rows(view.manifest, fragment).and_then(|_| fragment.num_rows())
+        trusted_manifest_physical_rows(manifest, fragment).and_then(|_| fragment.num_rows())
     {
         return Ok(live_rows);
     }
-    let table = table_cache
-        .get_or_init(|| Arc::new(view.to_table()))
-        .clone();
-    FileFragment::new(table, fragment.clone()).live_rows().await
+    ctx.live_rows(fragment).await
 }
 
 impl TableView<'_> {
@@ -102,14 +98,14 @@ impl TableView<'_> {
         row_indices: &[u64],
     ) -> Result<Vec<u64>> {
         let view = *self;
-        let table_cache = OnceLock::new();
+        let ctx = self.read_context();
         map_row_offsets_to_row_addresses(
             self.manifest.fragments.iter(),
             row_indices,
             |fragment| fragment.id as u32,
             |fragment| {
-                let table_cache = &table_cache;
-                async move { Ok(view_fragment_live_rows(view, table_cache, fragment).await? as u64) }
+                let ctx = &ctx;
+                async move { Ok(view_fragment_live_rows(ctx, view.manifest, fragment).await? as u64) }
             },
             |fragment| async move {
                 match fragment.deletion_file.as_ref() {
@@ -124,61 +120,9 @@ impl TableView<'_> {
     }
 
     pub(super) async fn fragment_row_offsets(&self) -> Result<HashMap<u32, FragmentRowOffset>> {
-        let mut io_indices = Vec::new();
-        for (idx, fragment) in self.manifest.fragments.iter().enumerate() {
-            let can_skip_io = fragment.deletion_file.is_none()
-                && trusted_manifest_physical_rows(self.manifest, fragment)
-                    .and_then(|_| fragment.num_rows())
-                    .is_some();
-            if !can_skip_io {
-                io_indices.push(idx);
-            }
-        }
-
-        let view = *self;
-        let table_cache = OnceLock::new();
-        let mut loaded = HashMap::with_capacity(io_indices.len());
-        if !io_indices.is_empty() {
-            // Deletion reads can run concurrently, while cumulative offsets are
-            // computed in manifest order below.
-            let mut infos = futures::stream::iter(io_indices)
-                .map(|idx| {
-                    let fragment = &self.manifest.fragments[idx];
-                    let table_cache = &table_cache;
-                    async move {
-                        let deletion_vector = match fragment.deletion_file.as_ref() {
-                            Some(deletion_file) => {
-                                Some(view.read_deletion_file(fragment.id, deletion_file).await?)
-                            }
-                            None => None,
-                        };
-                        let num_rows = view_fragment_live_rows(view, table_cache, fragment).await?;
-                        Ok::<_, Error>((idx, deletion_vector, num_rows))
-                    }
-                })
-                .buffer_unordered(self.state.object_store.io_parallelism());
-            while let Some((idx, deletion_vector, num_rows)) = infos.try_next().await? {
-                loaded.insert(idx, (deletion_vector, num_rows));
-            }
-        }
-
-        let mut offsets = HashMap::with_capacity(self.manifest.fragments.len());
-        let mut row_offset = 0;
-        for (idx, fragment) in self.manifest.fragments.iter().enumerate() {
-            let (deletion_vector, num_rows) = match loaded.remove(&idx) {
-                Some(entry) => entry,
-                None => (None, fragment.num_rows().unwrap_or_default()),
-            };
-            offsets.insert(
-                fragment.id as u32,
-                FragmentRowOffset {
-                    row_offset,
-                    deletion_vector,
-                },
-            );
-            row_offset += num_rows as u64;
-        }
-        Ok(offsets)
+        self.read_context()
+            .fragment_row_offsets(&self.manifest.fragments)
+            .await
     }
 }
 

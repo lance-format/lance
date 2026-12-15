@@ -11,6 +11,12 @@ pub(super) struct PauseNewHistory {
     barrier: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
+pub(super) fn fixed_clock() -> impl CommitLifecycleHook {
+    PauseNewHistory {
+        barrier: Mutex::new(None),
+    }
+}
+
 impl PauseNewHistory {
     pub(super) fn new() -> (Arc<Self>, oneshot::Receiver<()>, mpsc::Sender<()>) {
         let (reached, wait_for_create) = oneshot::channel();
@@ -178,4 +184,199 @@ async fn commit_timeout_reports_unknown_publication() {
         .expect_err("the commit must time out");
     assert!(matches!(error, Error::Timeout { .. }), "{error}");
     assert_eq!(publication, ManifestPublication::Unknown);
+}
+
+#[derive(Debug)]
+struct AmbiguousMissingHandler;
+
+#[lance_derive::async_trait]
+impl CommitHandler for AmbiguousMissingHandler {
+    fn is_version_not_found_definitive(&self) -> bool {
+        false
+    }
+
+    async fn commit(
+        &self,
+        _manifest: &mut Manifest,
+        _indices: Option<Vec<IndexMetadata>>,
+        _base_path: &Path,
+        _object_store: &ObjectStore,
+        _manifest_writer: ManifestWriter,
+        _naming_scheme: ManifestNamingScheme,
+        _transaction: Option<lance_table::format::Transaction>,
+    ) -> Result<ManifestLocation, CommitError> {
+        Err(CommitError::OtherError(Error::io(
+            "ambiguous transport failure".to_string(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
+    use crate::commit::CommitArtifacts;
+
+    let table = test_commit_table(2, 1).await;
+    let store = table.state.object_store.clone();
+    let base = table.state.base.clone();
+
+    // 1. Confirmed NotPublished (e.g. CompositeOperation without opt-in): reclaims data & index dir.
+    let transaction = append_transaction(&table, "early-reject.lance", &[1, 2]).await;
+    let Operation::Append { fragments } = &transaction.operation else {
+        unreachable!()
+    };
+    let data_path = base
+        .clone()
+        .join("data")
+        .join(fragments[0].files[0].path.as_str());
+    let idx_dir = table.indices_dir().join(Uuid::new_v4().to_string());
+    let idx_file = idx_dir.clone().join("index.idx");
+    store.put(&idx_file, b"index-bytes").await.unwrap();
+    assert!(store.exists(&data_path).await.unwrap());
+    assert!(store.exists(&idx_file).await.unwrap());
+
+    let artifacts = CommitArtifacts::new()
+        .with_data_fragments(fragments.clone())
+        .with_minted_index_dirs(vec![idx_dir.clone()]);
+    let composite_reject = Transaction::new(
+        table.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new("step", vec![])])),
+        None,
+    );
+    let err = CommitBuilder::new(Arc::new(table.clone()))
+        .with_artifacts(artifacts)
+        .execute(composite_reject)
+        .await
+        .expect_err("unopted composite operation must fail");
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(!store.exists(&data_path).await.unwrap());
+    assert!(!store.exists(&idx_file).await.unwrap());
+
+    // 2. Timeout / Unknown outcome: artifacts must NOT be deleted.
+    let transaction = append_transaction(&table, "timeout-keep.lance", &[3, 4]).await;
+    let Operation::Append { fragments } = &transaction.operation else {
+        unreachable!()
+    };
+    let data_path = base
+        .clone()
+        .join("data")
+        .join(fragments[0].files[0].path.as_str());
+    let idx_dir = table.indices_dir().join(Uuid::new_v4().to_string());
+    let idx_file = idx_dir.clone().join("index.idx");
+    store.put(&idx_file, b"index-bytes").await.unwrap();
+
+    let artifacts = CommitArtifacts::new()
+        .with_data_fragments(fragments.clone())
+        .with_minted_index_dirs(vec![idx_dir.clone()]);
+    let err = CommitBuilder::new(Arc::new(table.clone()))
+        .with_commit_handler(Arc::new(SlowCommitHandler))
+        .with_timeout(Some(Duration::from_millis(1)))
+        .with_artifacts(artifacts)
+        .execute(transaction)
+        .await
+        .expect_err("slow handler must time out");
+    assert!(matches!(err, Error::Timeout { .. }), "{err}");
+    assert!(store.exists(&data_path).await.unwrap());
+    assert!(store.exists(&idx_file).await.unwrap());
+
+    // 3. Ambiguous error with non-definitive not-found: artifacts must NOT be deleted.
+    let transaction = append_transaction(&table, "ambiguous-keep.lance", &[5, 6]).await;
+    let Operation::Append { fragments } = &transaction.operation else {
+        unreachable!()
+    };
+    let data_path = base
+        .clone()
+        .join("data")
+        .join(fragments[0].files[0].path.as_str());
+    let artifacts = CommitArtifacts::new().with_data_fragments(fragments.clone());
+    let mut publication = ManifestPublication::NotPublished;
+    let err = CommitBuilder::new(Arc::new(table.clone()))
+        .with_commit_handler(Arc::new(AmbiguousMissingHandler))
+        .with_artifacts(artifacts)
+        .execute_with_publication(transaction, None, Some(&mut publication))
+        .await
+        .expect_err("ambiguous error must fail");
+    assert!(err.is_commit_status_unknown(), "{err:?}");
+    assert_eq!(publication, ManifestPublication::Unknown);
+    assert!(store.exists(&data_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn retry_pinned_decision_on_conflict_and_handle_noop() {
+    use crate::commit::{CommitDecision, PreparedCommit};
+    use std::sync::atomic::AtomicBool;
+
+    let table = test_commit_table(2, 1).await;
+    let initial_version = table.version_id();
+    let raced = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicU32::new(0));
+
+    let committed = Box::pin(
+        CommitBuilder::new(Arc::new(table.clone()))
+            .with_max_retries(3)
+            .execute_with_decision(|current| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                let raced = raced.clone();
+                async move {
+                    if attempt == 1 && !raced.swap(true, Ordering::SeqCst) {
+                        // Race a concurrent commit before returning a pinned decision
+                        // so the conditional commit sees ConcurrentVersion and retries.
+                        let concurrent = append_transaction(&current, "racer.lance", &[9]).await;
+                        CommitBuilder::new(Arc::new(current.clone()))
+                            .execute(concurrent)
+                            .await
+                            .unwrap();
+                        let pinned = append_transaction(&current, "pinned.lance", &[10]).await;
+                        let Operation::Append { fragments } = &pinned.operation else {
+                            unreachable!()
+                        };
+                        let artifacts = crate::commit::CommitArtifacts::new()
+                            .with_data_fragments(fragments.clone());
+                        return Ok(CommitDecision::PinnedToReadVersion(
+                            PreparedCommit::new(pinned).with_artifacts(artifacts),
+                        ));
+                    }
+                    let retried = append_transaction(&current, "retried.lance", &[11]).await;
+                    Ok(CommitDecision::Rebaseable(PreparedCommit::new(retried)))
+                }
+            }),
+    )
+    .await
+    .expect("pinned commit retry must succeed after concurrent commit");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(committed.version_id(), initial_version + 2);
+    assert!(
+        !table
+            .state
+            .object_store
+            .exists(&table.state.base.join("data").join("pinned.lance"))
+            .await
+            .unwrap(),
+        "artifacts from lost pinned attempt must be reclaimed"
+    );
+
+    // NoOp returns the current table without bumping the version.
+    let noop = Box::pin(
+        CommitBuilder::new(Arc::new(committed.clone()))
+            .execute_with_decision(|_| async { Ok(CommitDecision::NoOp) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(noop.version_id(), committed.version_id());
+}
+
+#[tokio::test]
+async fn detached_commit_reports_manifest_publication() {
+    let table = test_commit_table(2, 1).await;
+    let tx = append_transaction(&table, "detached-pub.lance", &[1]).await;
+    let mut publication = ManifestPublication::NotPublished;
+    let committed = CommitBuilder::new(Arc::new(table))
+        .with_detached(true)
+        .execute_with_publication(tx, None, Some(&mut publication))
+        .await
+        .unwrap();
+    assert_eq!(
+        publication,
+        ManifestPublication::Published(committed.version_id())
+    );
 }

@@ -24,6 +24,7 @@ use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex, RowIdSequence, read_ro
 
 use crate::Table;
 use crate::caches::{DSMetadataCache, RowIdIndexKey, RowIdSequenceKey, RowVersionSequenceKey};
+use crate::fragment::FragmentReadContext;
 use crate::io::deletion::read_table_deletion_file;
 
 #[doc(hidden)]
@@ -37,7 +38,10 @@ pub use spill::write::{
     RowLineageSpill, SPILL_ROW_LINEAGE_CONFIG_KEY, inline_row_lineage_max_bytes,
     place_carried_row_lineage, place_row_lineage, plan_row_lineage_spill,
 };
-pub use spill::{read_spilled_row_ids, read_spilled_versions};
+pub use spill::{
+    read_spilled_row_ids, read_spilled_row_ids_from_context, read_spilled_versions,
+    read_spilled_versions_from_context,
+};
 pub(crate) use take::resolve_take_row_ids;
 #[doc(hidden)]
 pub use take::{
@@ -46,9 +50,9 @@ pub use take::{
 };
 pub use validate::validate_stable_row_ids;
 
-/// Load a row id sequence from the fragment's metadata and table files.
-pub async fn load_row_id_sequence(
-    table: &Table,
+/// Load a row id sequence from the fragment's metadata and commit-free [`FragmentReadContext`].
+pub async fn load_row_id_sequence_from_context(
+    ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
     let Some(row_id_meta) = &fragment.row_id_meta else {
@@ -56,18 +60,25 @@ pub async fn load_row_id_sequence(
     };
     let lineage_file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
     if let RowIdMeta::Inline(ids) = row_id_meta {
-        return load_inline_row_ids(&table.state.metadata_cache, fragment.id, ids).await;
+        return load_inline_row_ids(&ctx.storage().metadata_cache, fragment.id, ids).await;
     }
     let key = RowIdSequenceKey {
         fragment_id: fragment.id,
         row_id_meta,
         lineage_file,
     };
-    table
-        .state
+    ctx.storage()
         .metadata_cache
-        .get_or_insert_with_key(key, || read_row_id_sequence(table, fragment))
+        .get_or_insert_with_key(key, || read_row_id_sequence_from_context(ctx, fragment))
         .await
+}
+
+/// Load a row id sequence from the fragment's metadata and table files.
+pub async fn load_row_id_sequence(
+    table: &Table,
+    fragment: &Fragment,
+) -> Result<Arc<RowIdSequence>> {
+    load_row_id_sequence_from_context(&table.read_context(), fragment).await
 }
 
 pub(crate) async fn load_inline_row_ids(
@@ -86,12 +97,20 @@ pub(crate) async fn load_inline_row_ids(
 }
 
 /// Decode the row id sequence of `fragment`, bypassing every cache.
-async fn read_row_id_sequence(table: &Table, fragment: &Fragment) -> Result<RowIdSequence> {
+async fn read_row_id_sequence_from_context(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+) -> Result<RowIdSequence> {
     match &fragment.row_id_meta {
         None => Err(Error::internal("Missing row id meta")),
         Some(RowIdMeta::Inline(data)) => read_row_ids(data),
-        Some(RowIdMeta::Column) => spill::read_spilled_row_ids(table, fragment).await,
+        Some(RowIdMeta::Column) => read_spilled_row_ids_from_context(ctx, fragment).await,
     }
+}
+
+/// Decode the row id sequence of `fragment`, bypassing every cache.
+async fn read_row_id_sequence(table: &Table, fragment: &Fragment) -> Result<RowIdSequence> {
+    read_row_id_sequence_from_context(&table.read_context(), fragment).await
 }
 
 /// Which of a fragment's two per-row version sequences is meant.
@@ -120,22 +139,17 @@ impl RowVersionKind {
     }
 }
 
-/// Load one of `fragment`'s per-row version sequences, wherever it is stored.
-///
-/// Requires stable row ids on the table.
-///
-/// `None` when the fragment carries no such metadata, which readers treat as
-/// every row being at version 1. A sequence spilled to a data file is cached
-/// per fragment and file; an inline one is decoded from the manifest bytes.
-pub async fn load_row_version_sequence(
-    table: &Table,
+/// Load one of `fragment`'s per-row version sequences using a commit-free
+/// [`FragmentReadContext`].
+pub async fn load_row_version_sequence_from_context(
+    ctx: &FragmentReadContext,
     fragment: &Fragment,
     kind: RowVersionKind,
 ) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
-    if !table.manifest.uses_stable_row_ids() {
+    if !ctx.uses_stable_row_ids() {
         return Err(Error::invalid_input(format!(
             "row version tracking requires stable row ids, version {} does not use them",
-            table.manifest.version
+            ctx.version()
         )));
     }
     let Some(meta) = kind.meta(fragment) else {
@@ -145,7 +159,7 @@ pub async fn load_row_version_sequence(
         RowDatasetVersionMeta::Column => {
             let data_file = fragment.row_lineage_file(kind.field_id())?.ok_or_else(|| {
                 Error::corrupt_file(
-                    table.state.base.clone(),
+                    ctx.storage().base.clone(),
                     format!(
                         "fragment {} marks its {kind:?} versions as spilled but none of its \
                          data files carries field {}",
@@ -159,11 +173,10 @@ pub async fn load_row_version_sequence(
                 field_id: kind.field_id(),
                 data_file,
             };
-            table
-                .state
+            ctx.storage()
                 .metadata_cache
                 .get_or_insert_with_key(key, || {
-                    spill::read_spilled_versions(table, fragment, kind.field_id())
+                    read_spilled_versions_from_context(ctx, fragment, kind.field_id())
                 })
                 .await
                 .map(Some)
@@ -172,6 +185,21 @@ pub async fn load_row_version_sequence(
             .load_sequence()
             .map(|sequence| Some(Arc::new(sequence))),
     }
+}
+
+/// Load one of `fragment`'s per-row version sequences, wherever it is stored.
+///
+/// Requires stable row ids on the table.
+///
+/// `None` when the fragment carries no such metadata, which readers treat as
+/// every row being at version 1. A sequence spilled to a data file is cached
+/// per fragment and file; an inline one is decoded from the manifest bytes.
+pub async fn load_row_version_sequence(
+    table: &Table,
+    fragment: &Fragment,
+    kind: RowVersionKind,
+) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
+    load_row_version_sequence_from_context(&table.read_context(), fragment, kind).await
 }
 
 /// Read ahead every lineage sequence of `fragments` that lives outside the

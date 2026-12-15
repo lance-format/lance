@@ -20,7 +20,6 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails, FragReuseVersion};
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::scalar::inverted::builder::is_staged_path;
 use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::{
@@ -44,8 +43,15 @@ use crate::index::segment::{
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
+mod fts;
+pub(crate) use fts::FtsCoverageCache;
 mod row_id_moves;
 mod staged_v0;
+
+pub(super) use fts::{
+    is_plain_address_fts, plain_fts_coverage_requires_verification,
+    plain_fts_merge_source_coverage, plain_fts_rewrite_candidates,
+};
 
 use row_id_moves::{
     CachedRowIdMoves, RowIdFragmentMove, collect_row_id_moves_by_version,
@@ -925,7 +931,11 @@ impl OrderedCoverageVerifier {
     }
 }
 
-async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
+/// Segments published directly on their build snapshot by a CreateIndex commit.
+async fn read_index_publication(
+    current: &Dataset,
+    version: u64,
+) -> Result<Option<Vec<IndexMetadata>>> {
     let transaction = match current.read_transaction_by_version(version + 1).await {
         Ok(transaction) => transaction,
         Err(
@@ -941,9 +951,13 @@ async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<Or
     else {
         return Ok(None);
     };
-    if read_version != version {
+    Ok((read_version == version).then_some(new_indices))
+}
+
+async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
+    let Some(new_indices) = read_index_publication(current, version).await? else {
         return Ok(None);
-    }
+    };
     let built = match current.checkout_version(version).await {
         Ok(built) => built,
         Err(
@@ -967,7 +981,7 @@ pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<RoaringBitmap> {
-    unverified_coverage_at_commit(dataset, segment, None, None).await
+    unverified_coverage_at_commit(dataset, segment, None, None, &[]).await
 }
 
 pub(crate) async fn unverified_coverage_at_commit(
@@ -975,8 +989,17 @@ pub(crate) async fn unverified_coverage_at_commit(
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
     rebased_from: Option<u64>,
+    local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
-    unverified_coverage(dataset, segment, read_dataset, rebased_from, false).await
+    unverified_coverage(
+        dataset,
+        segment,
+        read_dataset,
+        rebased_from,
+        local_built_indices,
+        false,
+    )
+    .await
 }
 
 async fn unverified_coverage(
@@ -984,6 +1007,7 @@ async fn unverified_coverage(
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
     rebased_from: Option<u64>,
+    local_built_indices: &[IndexMetadata],
     merging: bool,
 ) -> Result<RoaringBitmap> {
     let Some(coverage) = &segment.fragment_bitmap else {
@@ -1014,18 +1038,10 @@ async fn unverified_coverage(
 
     let rebased_build = rebased_from == Some(segment.dataset_version);
     if rebased_build
-        && let Some(built) = LOCAL_BUILT_INDICES
-            .try_with(|(uri, indices)| {
-                if uri != dataset.uri() {
-                    return None;
-                }
-                indices
-                    .iter()
-                    .find(|built| same_physical_segment(built, segment))
-                    .and_then(|built| built.fragment_bitmap.clone())
-            })
-            .ok()
-            .flatten()
+        && let Some(built) = local_built_indices
+            .iter()
+            .find(|built| same_physical_segment(built, segment))
+            .and_then(|built| built.fragment_bitmap.as_ref())
     {
         coverage -= built;
     }
@@ -1037,7 +1053,8 @@ async fn unverified_coverage(
     if let Some(record) = read_staged_coverage_record(dataset, segment).await?
         && (record.0.snapshot_version != segment.dataset_version
             || rebased_build
-            || standalone_btree)
+            || standalone_btree
+            || segment_has_inverted_details(segment))
     {
         let direct_build = record.0.snapshot_version == segment.dataset_version;
         let comparison = if direct_build && rebased_build {
@@ -1196,17 +1213,6 @@ pub(super) const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
 
 tokio::task_local! {
     static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, LocalCoverageRecord>>;
-    static LOCAL_BUILT_INDICES: (String, Vec<IndexMetadata>);
-}
-
-/// Carry proof for files freshly built by this call and committed in the same
-/// task. A rebase can validate changes since that known build snapshot.
-pub(super) fn with_local_built_indices<T>(
-    dataset_uri: String,
-    indices: Vec<IndexMetadata>,
-    commit: impl Future<Output = T>,
-) -> impl Future<Output = T> {
-    LOCAL_BUILT_INDICES.scope((dataset_uri, indices), commit)
 }
 
 /// Keep writer evidence through validation and retries in a single optimize call.
@@ -1378,7 +1384,11 @@ fn hash_index_details(details: &prost_types::Any) -> String {
 }
 
 fn index_file_details(segment: &IndexMetadata) -> Option<String> {
-    let details = segment.index_details.as_deref()?;
+    index_details_hash(segment.index_details.as_deref())
+}
+
+fn index_details_hash(details: Option<&prost_types::Any>) -> Option<String> {
+    let details = details?;
     let Some(name) =
         super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.canonical_details_type_name(&details.type_url)
     else {
@@ -1416,28 +1426,73 @@ pub(super) async fn record_built_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
-    let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
-    let snapshot_etag = dataset.manifest_location().e_tag.clone();
     if segment.base_id.is_some() {
         return Ok(());
     }
     let Some(bitmap) = &segment.fragment_bitmap else {
         return Ok(());
     };
-    let covered = bitmap & dataset.fragment_bitmap().as_ref();
-    if covered.is_empty() {
-        return Ok(());
-    }
     let store = dataset.object_store_for_index(segment).await?;
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
-    let files = staged_index_file_identities(
+    record_built_coverage_parts(
+        dataset,
         &store,
         &directory,
+        segment.uuid,
+        &segment.fields,
+        &segment.covering_fields,
+        segment.index_version,
+        segment.index_details.as_deref(),
+        bitmap,
         segment.files.as_deref().unwrap_or_default(),
     )
-    .await?;
+    .await
+}
+
+/// Record staged build provenance directly from an uncommitted [`crate::index::IndexSegment`].
+pub(super) async fn record_built_segment_coverage(
+    dataset: &Dataset,
+    segment: &crate::index::IndexSegment,
+) -> Result<()> {
+    let store = dataset.table_state.object_store.clone();
+    let directory = dataset.indices_dir().join(segment.uuid().to_string());
+    record_built_coverage_parts(
+        dataset,
+        &store,
+        &directory,
+        segment.uuid(),
+        segment.fields(),
+        segment.covering_fields(),
+        segment.index_version(),
+        Some(segment.index_details().as_ref()),
+        segment.fragment_bitmap(),
+        segment.files(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_built_coverage_parts(
+    dataset: &Dataset,
+    store: &lance_io::object_store::ObjectStore,
+    directory: &object_store::path::Path,
+    uuid: Uuid,
+    fields: &[i32],
+    covering_fields: &[i32],
+    index_version: i32,
+    index_details: Option<&prost_types::Any>,
+    bitmap: &RoaringBitmap,
+    segment_files: &[lance_table::format::IndexFile],
+) -> Result<()> {
+    let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
+    let snapshot_etag = dataset.manifest_location().e_tag.clone();
+    let covered = bitmap & dataset.fragment_bitmap().as_ref();
+    if covered.is_empty() {
+        return Ok(());
+    }
+    let files = staged_index_file_identities(store, directory, segment_files).await?;
     if files.is_empty() {
         return Ok(());
     }
@@ -1448,11 +1503,11 @@ pub(super) async fn record_built_coverage(
         staged_snapshot_digest(dataset, &fragments)?
     };
     let record = StagedCoverageRecord {
-        uuid: segment.uuid,
-        fields: segment.fields.clone(),
-        covering_fields: segment.covering_fields.clone(),
-        index_version: segment.index_version,
-        index_details: index_file_details(segment),
+        uuid,
+        fields: fields.to_vec(),
+        covering_fields: covering_fields.to_vec(),
+        index_version,
+        index_details: index_details_hash(index_details),
         snapshot_version: dataset.manifest.version,
         snapshot_path: dataset.manifest_location().path.to_string(),
         snapshot_etag,
@@ -1476,7 +1531,7 @@ pub(super) async fn record_built_coverage(
         Error::internal(format!("Could not encode staged index coverage: {error}"))
     })?;
     store
-        .put(&directory.join(STAGED_COVERAGE_FILE), &payload)
+        .put(&directory.clone().join(STAGED_COVERAGE_FILE), &payload)
         .await?;
     Ok(())
 }
@@ -1506,53 +1561,6 @@ async fn read_staged_coverage_record(
         Error::corrupt_file(location, format!("Invalid staged coverage: {error}"))
     })?;
     Ok(Some((record, None)))
-}
-
-/// Verify the actual staging directory on both sides of a copy into a fresh UUID.
-/// A missing receipt or a store without comparable object identities can still
-/// finalize legacy files, but cannot transfer a covering population to the copy.
-pub(super) async fn verify_staged_fts_copy<T>(
-    dataset: &Dataset,
-    segment: &IndexMetadata,
-    copy: impl Future<Output = Result<T>>,
-) -> Result<(T, bool)> {
-    let Some((record, _)) = read_staged_coverage_record(dataset, segment).await? else {
-        return Ok((copy.await?, false));
-    };
-    let store = dataset.object_store_for_index(segment).await?;
-    let directory = dataset
-        .indice_files_dir(segment)?
-        .join(segment.uuid.to_string());
-    if !record.matches_segment(segment) {
-        return Err(Error::invalid_input(format!(
-            "Invalid staged FTS build receipt in {directory}"
-        )));
-    }
-    let verify = || async {
-        let mut files =
-            lance_table::format::list_index_files_with_sizes(&store, &directory).await?;
-        files.retain(|file| is_staged_path(&file.path));
-        let actual = staged_index_file_identities(&store, &directory, &files).await?;
-        if actual.len() != record.files.len()
-            || record
-                .files
-                .iter()
-                .zip(&actual)
-                .any(|(expected, found)| expected.conflicts_with(found))
-        {
-            return Err(Error::invalid_input(format!(
-                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
-            )));
-        }
-        Ok(record.files.iter().zip(&actual).all(|(expected, found)| {
-            expected.etag().zip(found.etag()).is_some()
-                || expected.version().zip(found.version()).is_some()
-        }))
-    };
-    let verified_before = verify().await?;
-    let output = copy.await?;
-    let verified_after = verify().await?;
-    Ok((output, verified_before && verified_after))
 }
 
 enum CoverageComparison {
@@ -1653,7 +1661,6 @@ async fn validate_staged_coverage_record(
     .await?;
     if record.files != actual_files {
         if segment_has_inverted_details(segment)
-            && record.files.iter().all(|file| !is_staged_path(&file.path))
             && (record.files.len() != actual_files.len()
                 || record
                     .files
@@ -1681,7 +1688,7 @@ pub(crate) async fn normalize_staged_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     for segment in segments {
-        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+        let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
@@ -1695,6 +1702,15 @@ pub(super) async fn normalize_staged_publication(
 ) -> Result<Option<Arc<CompactFragReuseIndex>>> {
     let mut recovered = None;
     for segment in segments {
+        // An unchanged snapshot proves row coverage, but the FTS files may
+        // have been removed or replaced between the build and publication.
+        if segment.dataset_version == dataset.manifest.version
+            && segment_has_inverted_details(segment)
+            && let Some((record, snapshot)) = read_staged_coverage_record(dataset, segment).await?
+        {
+            validate_staged_coverage_record(dataset, segment, &record, snapshot, Some(dataset))
+                .await?;
+        }
         let mut unverified = unverified_staged_coverage(dataset, segment).await?;
         if unverified.is_empty() {
             continue;
@@ -1757,7 +1773,27 @@ async fn find_registered_v0_sources(
     Ok(None)
 }
 
-/// Optimize opens registered sources in the planned snapshot. Its listing
+/// A task serializes the creation time at manifest precision. A writer's
+/// cached listing may still carry the sub-millisecond timestamp. All other
+/// metadata, including the raw coverage bitmap, must match the snapshot.
+fn same_optimize_source_metadata(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
+    if stored.uuid != source.uuid {
+        return false;
+    }
+    if stored.created_at == source.created_at {
+        return stored == source;
+    }
+    if stored.created_at.map(|time| time.timestamp_millis())
+        != source.created_at.map(|time| time.timestamp_millis())
+    {
+        return false;
+    }
+    let mut source = source.clone();
+    source.created_at = stored.created_at;
+    stored == &source
+}
+
+/// Optimize opens committed sources in the planned snapshot. Its listing
 /// supplies their bounds, including FRI remapping and coverage whose build
 /// snapshot has been cleaned up. Other inputs need independent evidence.
 pub(super) async fn normalize_optimize_source_coverage(
@@ -1765,12 +1801,18 @@ pub(super) async fn normalize_optimize_source_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     let listing = load_all_indices(dataset).await?;
-    for segment in segments
-        .iter_mut()
-        .filter(|segment| !listing.contains(segment))
-    {
-        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
-        withdraw_unverified_coverage(segment, &unverified);
+    for segment in segments {
+        let in_listing = if dataset.staged_indices.is_none() {
+            listing
+                .iter()
+                .any(|stored| same_optimize_source_metadata(stored, segment))
+        } else {
+            listing.contains(segment)
+        };
+        if !in_listing {
+            let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
+            withdraw_unverified_coverage(segment, &unverified);
+        }
     }
     Ok(())
 }

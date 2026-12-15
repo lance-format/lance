@@ -34,12 +34,20 @@ def test_tensor_dataset_batches_one_dimensional_input(arange):
     assert [batch.tolist() for batch in batches] == [[0, 1], [2, 3], [4]]
 
 
-@pytest.mark.parametrize("step", [-1, 2])
-def test_tensor_dataset_numpy_strides(step):
-    data = np.arange(20).reshape(5, 4)[:, ::step]
+@pytest.mark.parametrize(
+    "row_step,column_step",
+    [(-1, 1), (1, -1), (1, 2)],
+    ids=["reversed_rows", "reversed_columns", "positive_strides"],
+)
+def test_tensor_dataset_numpy_strides(row_step, column_step):
+    data = np.arange(20).reshape(5, 4)[::row_step, ::column_step]
     dataset = TensorDataset(data, batch_size=2)
-    assert torch.cat(list(dataset)).tolist() == data.tolist()
-    if step > 0:
+    assert [batch.tolist() for batch in dataset] == [
+        data[:2].tolist(),
+        data[2:4].tolist(),
+        data[4:].tolist(),
+    ]
+    if row_step > 0 and column_step > 0:
         assert np.shares_memory(dataset[0].numpy(), data)
 
 
@@ -53,6 +61,21 @@ def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
     lance.write_dataset(tbl, tmp_path / "data.lance")
 
     iter_over_dataset(tmp_path)
+
+
+@pytest.mark.parametrize("permutation", [None, [1, 0]], ids=["row_major", "permuted"])
+def test_to_tensor_keeps_fixed_shape_tensor_dimensions(tmp_path, permutation):
+    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=permutation)
+    storage = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.arange(4 * 6, dtype=np.float32)), 6
+    )
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+    ds = lance.write_dataset(pa.table({"t": tensors}), tmp_path / "data.lance")
+
+    batch = next(iter(LanceDataset(ds, batch_size=4, columns=["t"])))
+    expected = tensors.to_numpy_ndarray()
+    assert batch.shape == expected.shape
+    assert batch.numpy().tolist() == expected.tolist()
 
 
 def test_iter_over_dataset_fixed_size_lists(tmp_path):

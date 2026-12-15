@@ -812,7 +812,12 @@ async fn table_reads_blob_v2_handles_and_rejects_missing_rows() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("base_store_params"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("allow_external_blob_outside_bases=true"),
+        "{error}"
+    );
     let table = crate::TableBuilder::from_uri(uri)
         .with_allow_external_blob_outside_bases(true)
         .load()
