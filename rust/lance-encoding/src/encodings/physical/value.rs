@@ -1433,7 +1433,7 @@ mod tests {
             .with_indices(vec![0])
             .with_indices(vec![2499])
             .with_indices(vec![10, 1210, 2400])
-            .with_indices((100..300).step_by(3).collect())
+            .with_indices((100..500).map(|i| i * 3).collect())
             .with_encoding(encoding)
             .with_page_sizes(vec![page_size])
             .with_slicing_modes([use_slicing])
