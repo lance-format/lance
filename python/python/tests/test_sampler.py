@@ -318,7 +318,7 @@ def test_randomization_effect(seed, epoch, preserve_random_state):
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
-def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls):
+def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls, preserve_random_state):
     ds = lance.write_dataset(
         pa.table({"id": range(2000)}), tmp_path / "data.lance", max_rows_per_file=100
     )
@@ -328,12 +328,14 @@ def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls):
         batches = sampler(ds, columns=["id"], batch_size=100)
         return [batch["id"][0].as_py() for batch in batches]
 
+    state = random.getstate()
     sampler.set_epoch(1)
     epoch1 = first_ids()
     sampler.set_epoch(2)
     epoch2 = first_ids()
 
     assert epoch1 != epoch2, "Different epochs should produce different orders"
+    assert random.getstate() == state
 
 
 def test_set_epoch_does_not_import_torch():
