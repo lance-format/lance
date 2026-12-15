@@ -134,8 +134,7 @@ pub async fn validate_committed_vector_segments(
     // Actions can introduce fields and base paths in the same commit, so
     // resolve their final segments through the manifest being published.
     let proposed_dataset = matches!(operation, Operation::CompositeOperation(_))
-        .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())))
-        .transpose()?;
+        .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())));
     let dataset = proposed_dataset.as_ref().unwrap_or(dataset);
     let operation = operation.name();
     for segment in proposed_indices {

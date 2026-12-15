@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::record_batch;
-use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, InsertBuilder, WriteDestination, WriteMode, WriteParams};
 use lance::{Dataset, Error, Result};
@@ -133,10 +131,6 @@ async fn clone_commit_preserves_concurrent_winner(#[case] before_commit: bool) {
         async {
             gate.reached.notified().await;
             let result = CommitBuilder::new(target_dir.as_str())
-                .with_base_store_params(Some(HashMap::from([(
-                    winner_source.uri().to_owned(),
-                    Default::default(),
-                )])))
                 .execute(clone_transaction(&winner_source))
                 .await;
             gate.resume.notify_one();
@@ -158,11 +152,7 @@ async fn clone_commit_preserves_concurrent_winner(#[case] before_commit: bool) {
         .to_str()
         .unwrap();
     assert!(error.to_string().contains(target_name));
-    let reopened = DatasetBuilder::from_uri(target_dir.as_str())
-        .with_base_store_params(winner_source.uri(), Default::default())
-        .load()
-        .await
-        .unwrap();
+    let reopened = Dataset::open(target_dir.as_str()).await.unwrap();
     assert_eq!(winner.uri(), reopened.uri());
     assert_eq!(reopened.versions().await.unwrap().len(), 1);
     assert_eq!(winner.scan().try_into_batch().await.unwrap(), winner_batch);

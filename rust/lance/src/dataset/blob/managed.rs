@@ -15,13 +15,24 @@ use super::locate::join_base_and_relative_path;
 use crate::dataset::Dataset;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_io::stream::SendableRecordBatchStream;
 use lance_table_runtime::blob::field_contains_blob;
 
-pub(super) async fn managed_references(
+async fn managed_references(
+    dataset: &Dataset,
+    scan: crate::dataset::scanner::Scanner,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    let Some(stream) = blob_descriptor_stream(dataset, scan).await? else {
+        return Ok(HashSet::new());
+    };
+    lance_table_runtime::blob::managed_references(&dataset.table_view().to_table(), stream, false)
+        .await
+}
+
+pub(super) async fn blob_descriptor_stream(
     dataset: &Dataset,
     mut scan: crate::dataset::scanner::Scanner,
-    include_registered_sidecars: bool,
-) -> Result<HashSet<(Option<u32>, String)>> {
+) -> Result<Option<SendableRecordBatchStream>> {
     let names = dataset
         .schema()
         .fields
@@ -30,16 +41,12 @@ pub(super) async fn managed_references(
         .map(|field| field.name.as_str())
         .collect::<Vec<_>>();
     if names.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(None);
     }
     scan.project(&names)?.with_row_address();
-    let stream = from_datafusion_stream(scan.try_into_stream().await?.into());
-    lance_table_runtime::blob::managed_references(
-        &dataset.table_view().to_table(),
-        stream,
-        include_registered_sidecars,
-    )
-    .await
+    Ok(Some(from_datafusion_stream(
+        scan.try_into_stream().await?.into(),
+    )))
 }
 
 /// Where a managed blob base sits relative to the dataset being cleaned.
@@ -63,7 +70,7 @@ pub(in crate::dataset) async fn managed_paths(
     owner_base_ids: &BTreeSet<Option<u32>>,
     scan: crate::dataset::scanner::Scanner,
 ) -> Result<HashSet<Path>> {
-    let references = managed_references(dataset, scan, false).await?;
+    let references = managed_references(dataset, scan).await?;
     let mut paths = HashSet::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
     let primary = primary_root(dataset, owner);
@@ -336,10 +343,7 @@ mod tests {
         let expected_flags = if enabled { flag } else { 0 };
         assert_eq!(dataset.manifest.reader_feature_flags & flag, expected_flags);
         assert_eq!(dataset.manifest.writer_feature_flags & flag, expected_flags);
-        for (_, uri) in managed_references(&dataset, dataset.scan(), false)
-            .await
-            .unwrap()
-        {
+        for (_, uri) in managed_references(&dataset, dataset.scan()).await.unwrap() {
             assert!(uri.starts_with("_blobs/"), "{uri}");
             assert_eq!(uri.split('/').count(), 2);
             Uuid::parse_str(uri.trim_start_matches("_blobs/").trim_end_matches(".blob")).unwrap();
@@ -579,7 +583,7 @@ mod tests {
     /// Checks cold range GETs and a zero-GET repeat of a single-row take on a small
     /// descriptor page, and verifies the blob payload read.
     async fn assert_descriptor_take_iops(
-        dataset: &Dataset,
+        uri: &str,
         row_idx: u64,
         expected: &[u8],
         expected_cold_iops: u64,
@@ -591,7 +595,7 @@ mod tests {
 
         let session = Arc::new(Session::new(0, 0, Default::default()));
         let ds = Arc::new(
-            crate::utils::test::reopen_with_base_bindings(dataset)
+            crate::dataset::builder::DatasetBuilder::from_uri(uri)
                 .with_read_params(ReadParams {
                     session: Some(session),
                     ..Default::default()
@@ -732,7 +736,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Flat(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Constant(_)));
-            assert_descriptor_take_iops(&ds, 2, payloads[2], 1).await;
+            assert_descriptor_take_iops(&dir, 2, payloads[2], 1).await;
 
             // Out-of-order batch take and full scan.
             let taken = ds
@@ -797,7 +801,7 @@ mod tests {
             assert_eq!(addressing, Addressing::BitsPerValue(128));
             assert!(matches!(children[0], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Constant(_)));
-            assert_descriptor_take_iops(&ds, 1, &payloads[1], 1).await;
+            assert_descriptor_take_iops(&dir, 1, &payloads[1], 1).await;
         }
 
         // 3. Multi-pack Managed (pack threshold = 40B -> 2 rows per 48B pack file so both
@@ -845,7 +849,7 @@ mod tests {
             assert_eq!(addressing, Addressing::BitsPerValue(512));
             assert!(matches!(children[0], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&ds, 3, &payloads[3], 1).await;
+            assert_descriptor_take_iops(&dir, 3, &payloads[3], 1).await;
         }
 
         // 4. Dedicated Managed (48B UUID) WITH NULLs:
@@ -899,7 +903,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Flat(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&ds, 2, &p2, 1).await;
+            assert_descriptor_take_iops(&dir, 2, &p2, 1).await;
 
             let taken = ds
                 .take_blobs_by_indices(&[4, 1, 0, 3, 2], "blob")
@@ -976,7 +980,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Constant(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&ds, 1, b"ext_zero_payload_11", 1).await;
+            assert_descriptor_take_iops(&eq_dir, 1, b"ext_zero_payload_11", 1).await;
 
             // 5b: Variable-length external URIs -> kind=Constant(External), outer BitsPerOffset.
             let flong = ext_dir.join("img_much_longer_filename_0004.bin");
@@ -1311,7 +1315,7 @@ mod tests {
                 2,
                 "v2.2 writer must remain unchanged with 2 buffers (values + rep_index)"
             );
-            assert_descriptor_take_iops(&ds, 1, &[2_u8; 40], 2).await;
+            assert_descriptor_take_iops(&dir, 1, &[2_u8; 40], 2).await;
         }
     }
 }

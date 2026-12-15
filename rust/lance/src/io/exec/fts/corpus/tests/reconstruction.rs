@@ -110,7 +110,7 @@ async fn shared_corpus_binding_rejects_different_corpora(#[case] is_manifest_vie
     let (producer_dataset, producer_query, message) = if is_manifest_view {
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.fragments = Arc::new(Vec::new());
-        let view = Arc::new(dataset.with_manifest_view(Arc::new(manifest)).unwrap());
+        let view = Arc::new(dataset.with_manifest_view(Arc::new(manifest)));
         assert_eq!(dataset.uri(), view.uri());
         assert_eq!(dataset.version_id(), view.version_id());
         (view, query(), "opened dataset snapshot")

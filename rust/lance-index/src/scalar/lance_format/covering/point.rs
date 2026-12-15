@@ -177,8 +177,7 @@ impl CoveringPoints {
             .and_then(|c| c.compression.as_ref());
         let (range, prefix) = match (&layout.details, codec, buffers) {
             (Some(Details::BitsPerValue(bits)), Some(Compression::Flat(flat)), [data])
-                if flat.data.is_none()
-                    && flat.bits_per_value == u64::from(*bits)
+                if flat.bits_per_value == u64::from(*bits)
                     && width(ty).is_some_and(|w| w as u64 * 8 == u64::from(*bits)) =>
             {
                 let stride = u64::from(*bits / 8) + ctrl as u64;
@@ -196,11 +195,10 @@ impl CoveringPoints {
                 Some(Details::BitsPerOffset(bits)),
                 Some(Compression::Variable(var)),
                 [data, index],
-            ) if var.values.is_none()
-                && offset_width(ty).is_some()
+            ) if offset_width(ty).is_some()
                 && matches!(*bits, 32 | 64)
                 && matches!(var.offsets.as_ref().and_then(|o| o.compression.as_ref()),
-                        Some(Compression::Flat(flat)) if flat.data.is_none() && flat.bits_per_value == u64::from(*bits)) =>
+                        Some(Compression::Flat(flat)) if flat.bits_per_value == u64::from(*bits)) =>
             {
                 let count = page
                     .num_rows

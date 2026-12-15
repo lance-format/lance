@@ -8,8 +8,10 @@ use crate::{Token, TokenFilter, TokenStream, Tokenizer};
 
 /// Splits code identifiers into subword tokens.
 ///
-/// The original identifier can be preserved at the first subword position. If
-/// a token is not a compound identifier then it is passed through unchanged.
+/// Leading and trailing underscores are removed from subwords. The original
+/// identifier can be preserved at the first subword position. Tokens containing
+/// only underscores pass through unchanged. Plural acronyms such as `URLs`
+/// emit `URLs` and `URL` at the same position.
 ///
 /// # Examples
 ///
@@ -117,14 +119,13 @@ fn split_segment(
     split_on_numerics: bool,
     pieces: &mut Vec<(usize, usize)>,
 ) {
-    let mut chars = text[start..end].char_indices().peekable();
+    let mut chars = text[start..end].char_indices();
     let Some((_, mut prev)) = chars.next() else {
         return;
     };
     let mut piece_start = start;
     while let Some((offset, cur)) = chars.next() {
-        let next = chars.peek().map(|&(_, next)| next);
-        if is_boundary(prev, cur, next, split_on_numerics) {
+        if is_boundary(prev, cur, chars.as_str(), split_on_numerics) {
             pieces.push((piece_start, start + offset));
             piece_start = start + offset;
         }
@@ -133,17 +134,32 @@ fn split_segment(
     pieces.push((piece_start, end));
 }
 
-fn is_boundary(prev: char, cur: char, next: Option<char>, split_on_numerics: bool) -> bool {
+fn is_boundary(prev: char, cur: char, rest: &str, split_on_numerics: bool) -> bool {
     if split_on_numerics && prev.is_ascii_digit() != cur.is_ascii_digit() {
         return true;
     }
     if prev.is_lowercase() && cur.is_uppercase() {
         return true;
     }
-    if prev.is_uppercase() && cur.is_uppercase() && next.is_some_and(char::is_lowercase) {
-        return true;
+    if !prev.is_uppercase() || !cur.is_uppercase() {
+        return false;
     }
-    false
+    let mut following = rest.chars();
+    let next = following.next();
+    if prev.is_ascii_uppercase() && cur.is_ascii_uppercase() {
+        // The last capital starts a word in XMLAssert and belongs to the acronym in URLs or IPv6.
+        let is_suffix = match next {
+            Some('s') => following
+                .next()
+                .is_none_or(|ch| ch.is_uppercase() || ch.is_ascii_digit()),
+            Some('v') => following.next().is_some_and(|ch| ch.is_ascii_digit()),
+            _ => false,
+        };
+        if is_suffix {
+            return false;
+        }
+    }
+    next.is_some_and(char::is_lowercase)
 }
 
 fn load_token(target: &mut Token, source: &Token, position: usize, position_length: usize) {
@@ -170,7 +186,8 @@ impl<T: TokenStream> WordDelimiterTokenStream<T> {
 
         split_identifier(&token.text, self.split_on_numerics, &mut self.parts);
         let parts = &self.parts;
-        if parts.len() <= 1 {
+        // A single subword can still be shorter than the identifier (e.g. `__init__`).
+        if parts.is_empty() || (parts.len() == 1 && parts[0] == (0, token.text.len())) {
             load_token(
                 &mut self.current,
                 token,
@@ -214,12 +231,28 @@ impl<T: TokenStream> TokenStream for WordDelimiterTokenStream<T> {
     fn advance(&mut self) -> bool {
         if let Some(token) = self.pending.pop_front() {
             self.set_current(token);
-            return true;
-        }
-        if !self.tail.advance() {
+        } else if self.tail.advance() {
+            self.load_current_tail_token();
+        } else {
             return false;
         }
-        self.load_current_tail_token();
+
+        let token = &self.current;
+        if let Some(singular) = token.text.strip_suffix('s')
+            && singular.len() >= 2
+            && singular.bytes().all(|byte| byte.is_ascii_uppercase())
+        {
+            let mut text = self.spare_texts.pop().unwrap_or_default();
+            text.clear();
+            text.push_str(singular);
+            self.pending.push_front(Token {
+                offset_from: token.offset_from,
+                offset_to: token.offset_from + singular.len(),
+                position: token.position,
+                position_length: token.position_length,
+                text,
+            });
+        }
         true
     }
 
@@ -235,10 +268,11 @@ impl<T: TokenStream> TokenStream for WordDelimiterTokenStream<T> {
 #[cfg(test)]
 mod tests {
     use crate::{CodeLexTokenizer, TextAnalyzer, Token, WordDelimiterFilter};
+    use rstest::rstest;
 
-    fn collect_tokens(text: &str) -> Vec<Token> {
+    fn collect_tokens(text: &str, preserve_original: bool) -> Vec<Token> {
         let mut analyzer = TextAnalyzer::builder(CodeLexTokenizer::new(false))
-            .filter(WordDelimiterFilter::new(true, true))
+            .filter(WordDelimiterFilter::new(preserve_original, true))
             .build();
         let mut stream = analyzer.token_stream(text);
         let mut tokens = Vec::new();
@@ -248,7 +282,10 @@ mod tests {
 
     #[test]
     fn test_word_delimiter_code_identifiers() {
-        let tokens = collect_tokens("getUserName XMLHttpRequest parseHTML2JSON utf8_reader");
+        let tokens = collect_tokens(
+            "getUserName XMLHttpRequest parseHTML2JSON utf8_reader",
+            true,
+        );
         let texts = tokens
             .iter()
             .map(|token| token.text.as_str())
@@ -279,7 +316,7 @@ mod tests {
 
     #[test]
     fn test_word_delimiter_positions_span_compounds() {
-        let tokens = collect_tokens("getUserName next");
+        let tokens = collect_tokens("getUserName next", true);
         let positions = tokens
             .iter()
             .map(|token| (token.text.as_str(), token.position, token.position_length))
@@ -294,5 +331,114 @@ mod tests {
                 ("next", 3, 1),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::standalone("URLs", &["URLs", "URL"])]
+    #[case::camel("userIDs", &["user", "IDs", "ID"])]
+    #[case::before_word("getAPIsList", &["get", "APIs", "API", "List"])]
+    #[case::underscore_and_digit("PDFs_UUIDs2", &["PDFs", "PDF", "UUIDs", "UUID", "2"])]
+    #[case::adjacent_acronyms("IDsAPIs", &["IDs", "ID", "APIs", "API"])]
+    #[case::version("IPv6Address", &["IPv", "6", "Address"])]
+    #[case::capitalized_word("XMLAssert", &["XML", "Assert"])]
+    #[case::ordinary_plural("Users", &["Users"])]
+    fn test_acronym_subwords(#[case] input: &str, #[case] expected: &[&str]) {
+        let tokens = collect_tokens(input, false);
+        let texts: Vec<_> = tokens.iter().map(|token| token.text.as_str()).collect();
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn test_acronym_suffix_with_numeric_splitting_disabled() {
+        let mut analyzer = TextAnalyzer::builder(CodeLexTokenizer::new(false))
+            .filter(WordDelimiterFilter::new(false, false))
+            .build();
+        let mut stream = analyzer.token_stream("IDs2 IPv6");
+        let mut texts = Vec::new();
+        stream.process(&mut |token| texts.push(token.text.clone()));
+        assert_eq!(texts, ["IDs2", "IPv6"]);
+    }
+
+    #[rstest]
+    fn test_acronym_plural_positions_and_offsets(#[values(true, false)] preserve_original: bool) {
+        let tokens = collect_tokens("getAPIsList next", preserve_original);
+        let actual: Vec<_> = tokens
+            .iter()
+            .map(|token| {
+                (
+                    token.text.as_str(),
+                    token.position,
+                    token.position_length,
+                    token.offset_from,
+                    token.offset_to,
+                )
+            })
+            .collect();
+        let mut expected = Vec::new();
+        if preserve_original {
+            expected.push(("getAPIsList", 0, 3, 0, 11));
+        }
+        expected.extend([
+            ("get", 0, 1, 0, 3),
+            ("APIs", 1, 1, 3, 7),
+            ("API", 1, 1, 3, 6),
+            ("List", 2, 1, 7, 11),
+            ("next", 3, 1, 12, 16),
+        ]);
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::dunder("__init__ next", "__init__", "init", 2, 6, 0)]
+    #[case::leading("_id next", "_id", "id", 1, 3, 0)]
+    #[case::trailing("foo_ next", "foo_", "foo", 0, 3, 0)]
+    #[case::attribute("self._cache next", "_cache", "cache", 6, 11, 1)]
+    #[case::unicode("_naïve_ next", "_naïve_", "naïve", 1, 7, 0)]
+    #[case::cjk("_名_ next", "_名_", "名", 1, 4, 0)]
+    #[case::number("_123_ next", "_123_", "123", 1, 4, 0)]
+    fn test_word_delimiter_single_subword(
+        #[case] text: &str,
+        #[case] original: &str,
+        #[case] subword: &str,
+        #[case] offset_from: usize,
+        #[case] offset_to: usize,
+        #[case] position: usize,
+        #[values(true, false)] preserve_original: bool,
+    ) {
+        let tokens = collect_tokens(text, preserve_original);
+        let token = tokens
+            .iter()
+            .find(|token| token.text == subword)
+            .expect("a single subword with surrounding underscores must be emitted");
+        assert_eq!(token.offset_from, offset_from);
+        assert_eq!(token.offset_to, offset_to);
+        assert_eq!(token.position, position);
+        assert_eq!(token.position_length, 1);
+        assert_eq!(
+            tokens.iter().any(|token| token.text == original),
+            preserve_original
+        );
+        let next = tokens.last().unwrap();
+        assert_eq!(next.text, "next");
+        assert_eq!(next.position, position + 1);
+        assert_eq!(tokens.len(), position + 2 + usize::from(preserve_original));
+    }
+
+    #[rstest]
+    #[case::plain("init", "init")]
+    #[case::placeholder("_", "_")]
+    #[case::underscores("___", "___")]
+    fn test_word_delimiter_unsplit_identifier(
+        #[case] text: &str,
+        #[case] expected: &str,
+        #[values(true, false)] preserve_original: bool,
+    ) {
+        let tokens = collect_tokens(text, preserve_original);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].text, expected);
+        assert_eq!(tokens[0].offset_from, 0);
+        assert_eq!(tokens[0].offset_to, text.len());
+        assert_eq!(tokens[0].position, 0);
+        assert_eq!(tokens[0].position_length, 1);
     }
 }

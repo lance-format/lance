@@ -16,6 +16,7 @@ package org.lance.ipc;
 import org.lance.Dataset;
 import org.lance.LanceException;
 import org.lance.LockManager;
+import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
@@ -239,13 +240,18 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     throw new UnsupportedOperationException();
   }
 
+  /**
+   * Get the projected schema. Dictionary fields expose their value type as in {@link
+   * Dataset#getSchema()}. The reader returned by {@link #scanBatches()} provides the index vectors
+   * and dictionaries separately.
+   */
   @Override
   public Schema schema() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
       try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiArrowSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiArrowSchema, null);
+        return Utils.fromFfi(ffiArrowSchema, allocator);
       }
     }
   }

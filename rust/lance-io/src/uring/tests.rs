@@ -73,9 +73,9 @@ async fn uring_range_above_4gib(#[case] current_thread: bool) -> Result<()> {
     let path = object_store::path::Path::from_filesystem_path(file.path())?;
     let tracker = Arc::new(IOTracker::default());
     let reader = if current_thread {
-        UringCurrentThreadReader::open(&path, 4096, None, tracker, None, None).await?
+        UringCurrentThreadReader::open(&path, 4096, None, tracker, None).await?
     } else {
-        UringReader::open(&path, 4096, None, tracker, None, None).await?
+        UringReader::open(&path, 4096, None, tracker, None).await?
     };
     assert_eq!(reader.size_u64().await?, offset + 4);
     assert!(reader.get_range_u64(offset..offset).await?.is_empty());
@@ -107,9 +107,9 @@ async fn test_reader_drop_closes_files(
         let path = object_store::path::Path::from_filesystem_path(&file_path)?;
         let tracker = Arc::new(IOTracker::default());
         let reader = if is_current_thread {
-            UringCurrentThreadReader::open(&path, 4096, None, tracker, None, None).await?
+            UringCurrentThreadReader::open(&path, 4096, None, tracker, None).await?
         } else {
-            UringReader::open(&path, 4096, None, tracker, None, None).await?
+            UringReader::open(&path, 4096, None, tracker, None).await?
         };
         assert_eq!(open_files_in_dir(directory.path()), 1);
         if is_deleted {
@@ -538,15 +538,9 @@ async fn test_queued_read_keeps_its_file_open() -> Result<()> {
     let uri = format!("file+uring://{}", file.to_str().unwrap());
     let (_, path) = ObjectStore::from_uri(&uri).await?;
 
-    let reader = UringCurrentThreadReader::open(
-        &path,
-        4096,
-        None,
-        Arc::new(IOTracker::default()),
-        None,
-        None,
-    )
-    .await?;
+    let reader =
+        UringCurrentThreadReader::open(&path, 4096, None, Arc::new(IOTracker::default()), None)
+            .await?;
     // The read is queued here and submitted only when the future is first polled.
     let read = reader.get_range_u64(0..4096);
     drop(reader);

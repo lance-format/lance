@@ -7,6 +7,7 @@ use super::expiry::{
     ThinningAnchor, ThinningCandidate, ThinningSurvivors, Verdict as ExpiryVerdict, VersionExpiry,
 };
 use super::locations::{DataFileSink, remove_prefix};
+use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
 use crate::dataset::TRANSACTIONS_DIR;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -584,6 +585,7 @@ impl<'a> CleanupTask<'a> {
             }
             // The commit time stays unknown, which is safe because `delete_unverified`
             // lists without a cutoff.
+            telemetry::record_manifest("skipped");
             return Ok(None);
         }
 
@@ -618,6 +620,7 @@ impl<'a> CleanupTask<'a> {
                     manifest_path = %location.path,
                     "Skipping detached manifest removed after it was listed"
                 );
+                telemetry::record_manifest("skipped");
                 return Ok(None);
             }
             Err(error)
@@ -639,10 +642,13 @@ impl<'a> CleanupTask<'a> {
                         .retired_records
                         .insert(location.version, identity);
                 }
+                telemetry::record_manifest("skipped");
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
+        telemetry::record_manifest("read");
+        telemetry::record_indexes(indexes.len());
         let manifest = Arc::new(manifest);
         if tagged
             && (manifest.version != location.version

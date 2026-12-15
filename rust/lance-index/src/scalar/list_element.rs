@@ -1444,6 +1444,14 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         BTreeIndexPlugin.supports_batch_row_id_remapping()
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
     /// Loads the target through the B-tree's own batch path. The snapshot and
     /// rebind hooks keep their defaults, as the B-tree's do: the live index is
     /// cached in a namespace the caller scopes to the segment's translation,

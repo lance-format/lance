@@ -9,7 +9,15 @@ use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use lance_table::format::{Fragment, Manifest};
 use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use roaring::RoaringBitmap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+// Per-fragment scan ranges cannot represent different ranges for repeated IDs.
+pub fn has_repeated_fragment_ids(fragments: &[Fragment]) -> bool {
+    let mut ids = HashSet::with_capacity(fragments.len());
+    fragments
+        .iter()
+        .any(|fragment| !ids.insert(fragment.id as u32))
+}
 
 /// A physical row range in a fragment of a particular dataset snapshot.
 ///

@@ -14,8 +14,8 @@ use lance_encoding::{
         finalize_integer_miniblock_compressor, finalize_miniblock_compressor, try_alp_miniblock,
         try_bitpacking_miniblock, try_byte_stream_split_miniblock_for_type,
         try_child_rle_miniblock, try_fixed_packed_struct_miniblock, try_fixed_size_list_block,
-        try_fixed_u8_rle_miniblock, try_fsst_over_per_value_compression, try_general_block,
-        try_half_float_byte_stream_split_miniblock, try_pcodec_miniblock,
+        try_fixed_u8_rle_miniblock, try_fsst_block, try_fsst_over_per_value_compression,
+        try_general_block, try_half_float_byte_stream_split_miniblock, try_pcodec_miniblock,
         try_planar_fixed_size_list_miniblock, try_raw_block, try_raw_fixed_width_miniblock,
         try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
         try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
@@ -235,6 +235,9 @@ impl CompressionStrategy for Strategy {
             return Ok(compressor);
         }
         if let Some(compressor) = try_wide_bitpacking_block(data) {
+            return Ok(compressor);
+        }
+        if let Some(compressor) = try_fsst_block(data, &params) {
             return Ok(compressor);
         }
         if let Some(compressor) = try_general_block(data, &params)? {
@@ -536,7 +539,7 @@ mod tests {
             !matches!(
                 top_level_codec(&encoding),
                 Compression::IntegerBitpacking(_)
-            ) && format!("{encoding:?}").contains("CompressionAlgorithmZstd"),
+            ) && format!("{encoding:?}").contains("scheme: Zstd"),
             "{encoding:?}"
         );
     }
