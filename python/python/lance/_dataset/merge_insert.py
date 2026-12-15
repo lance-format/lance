@@ -513,13 +513,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan()  # Uses dataset schema
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              CooperativeExec
                 LanceRead: uri=test_dataset/data, projection=[id], ...
-                RepartitionExec: ...
-                  ProjectionExec: expr=[..., true as __merge_source_sentinel]
-                    StreamingTableExec: partition_sizes=1, ...
+              ProjectionExec: expr=[..., true as __merge_source_sentinel]
+                StreamingTableExec: partition_sizes=1, ...
         <BLANKLINE>
 
         This is always the streaming shape. `explain_plan` receives a schema rather
@@ -538,10 +537,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan(source_schema, verbose=True)
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
-                ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              ...
         """
         return super(MergeInsertBuilder, self).explain_plan(schema, verbose=verbose)
 
@@ -601,13 +599,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> analysis = builder.analyze_plan(new_data)
         >>> print(analysis) # doctest: +ELLIPSIS
             MergeInsert: elapsed=..., on=[id], ..., metrics=[..., bytes_written=..., ...]
-              CoalescePartitionsExec, elapsed=..., metrics=[output_rows=..., elapsed_compute=...]
-                ProjectionExec: elapsed=..., expr=[...], metrics=[...]
-                  RepartitionExec: ...
-                    HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
-                      LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
-                      ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
-                        DataSourceExec: ..., metrics=[]
+              ProjectionExec: elapsed=..., expr=[...], metrics=[...]
+                HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
+                  CooperativeExec, elapsed=..., metrics=[]
+                    LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
+                  ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
+                    DataSourceExec: ..., metrics=[]
 
         The reported plan follows how the source was passed. `new_data` above is a
         `pa.Table`, so it is wrapped in an in-memory table that reports exact
