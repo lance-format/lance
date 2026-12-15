@@ -5,8 +5,11 @@ use std::sync::Arc;
 
 use lance_index::IndexCriteria;
 use lance_index::pbold::InvertedIndexDetails;
-use lance_index::scalar::inverted::{DocumentGranularity, is_inverted_details_type};
+use lance_index::scalar::inverted::{
+    DocumentGranularity, InvertedIndexParams, is_inverted_details_type,
+};
 use lance_table::format::IndexMetadata;
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 
 use super::{
     ResolvedFtsField, load_segment_details, load_segments, resolve_fts_field,
@@ -14,7 +17,9 @@ use super::{
 };
 use crate::index::DatasetIndexExt;
 use crate::index::field_dependencies::input_field_ids;
-use crate::index::scalar::fetch_index_details;
+use crate::index::loading::load_all_indices;
+use crate::index::scalar::{fetch_index_details, index_matches_criteria};
+use crate::index::segment::{index_is_usable, segment_has_inverted_details};
 use crate::{Dataset, Error, Result};
 
 /// The logical index remains bound even when execution searches no indexed segments.
@@ -154,4 +159,54 @@ pub async fn load_segments_with_index_name(
             Ok(Some(selected.segments.to_vec()))
         }
     }
+}
+
+/// Read the selected analyzer without making withdrawn postings queryable.
+/// Tagged column replacement withdraws coverage but preserves the analyzer
+/// contract for flat searches over the replacement values.
+pub(crate) async fn load_fts_tokenizer_params(
+    dataset: &Dataset,
+    column: &str,
+    document_granularity: DocumentGranularity,
+    index_name: Option<&str>,
+) -> Result<Option<InvertedIndexParams>> {
+    if let Some(segments) =
+        load_segments_with_index_name(dataset, column, document_granularity, index_name).await?
+    {
+        let segment = segments
+            .first()
+            .ok_or_else(|| Error::internal("FTS tokenizer metadata has no segment"))?;
+        return super::load_segment_params(dataset, segment).await.map(Some);
+    }
+
+    let stored = load_all_indices(dataset).await?;
+    if !stored
+        .iter()
+        .any(|index| index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 1)
+    {
+        return Ok(None);
+    }
+    let criteria = IndexCriteria::default()
+        .for_column(column)
+        .supports_fts()
+        .with_fts_document_granularity(document_granularity);
+    for index in stored.iter().filter(|index| {
+        index_is_usable(index)
+            && segment_has_inverted_details(index)
+            && index
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.is_empty())
+    }) {
+        let Some(field) = index
+            .keyed_field()
+            .and_then(|id| dataset.schema().field_by_id(id))
+        else {
+            continue;
+        };
+        if index_matches_criteria(index, &criteria, &[field], true, dataset.schema())? {
+            return super::load_segment_params(dataset, index).await.map(Some);
+        }
+    }
+    Ok(None)
 }

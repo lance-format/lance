@@ -1391,6 +1391,7 @@ pub(crate) async fn undeferrable_segments_covering<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::scanner::{MetadataRequest, TrackTotalHits};
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::index::frag_reuse_reader::tests as reader_tests;
@@ -2483,11 +2484,14 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::implicit(false)]
+    #[case::explicit(true)]
     #[tokio::test]
-    async fn inverted_search_after_tagged_column_replacement() {
+    async fn inverted_search_after_tagged_column_replacement(#[case] has_explicit_column: bool) {
         let batch = record_batch!(
             ("i", Int32, [0, 1, 2, 3]),
-            ("text", Utf8, ["old", "old", "old", "old"])
+            ("text", Utf8, ["walking", "walking", "walking", "walking"])
         )
         .unwrap();
         let mut dataset = Dataset::write(
@@ -2530,11 +2534,17 @@ mod tests {
                 &["text"],
                 lance_index::IndexType::Inverted,
                 Some("text_idx".into()),
-                &InvertedIndexParams::default(),
+                &InvertedIndexParams::default().stem(true),
                 false,
             )
             .await
             .unwrap();
+
+        let mut baseline = dataset.scan();
+        baseline
+            .full_text_search(FullTextSearchQuery::new("walk".into()))
+            .unwrap();
+        assert_eq!(baseline.try_into_batch().await.unwrap().num_rows(), 4);
 
         let schema = dataset.schema().clone();
         let mut replacements = Vec::with_capacity(dataset.fragments().len());
@@ -2546,7 +2556,7 @@ mod tests {
                     Int32,
                     before["i"].as_primitive::<Int32Type>().values().to_vec()
                 ),
-                ("text", Utf8, vec!["new"; before.num_rows()])
+                ("text", Utf8, vec!["running"; before.num_rows()])
             )
             .unwrap();
             replacements.push(
@@ -2581,18 +2591,35 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        for (query, expected) in [("new", vec![0, 1, 2, 3]), ("old", vec![])] {
+        assert!(
+            dataset
+                .load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .all(|index| index.name != "text_idx")
+        );
+        for (query, expected) in [("run", vec![0, 1, 2, 3]), ("walk", vec![])] {
             let mut scan = dataset.scan();
-            scan.full_text_search(
-                FullTextSearchQuery::new(query.into())
-                    .with_column("text".into())
-                    .unwrap(),
-            )
-            .unwrap();
+            let mut query_spec = FullTextSearchQuery::new(query.into());
+            if has_explicit_column {
+                query_spec = query_spec.with_column("text".into()).unwrap();
+            }
+            scan.full_text_search(query_spec).unwrap();
             let hits = scan.try_into_batch().await.unwrap();
             let mut values = hits["i"].as_primitive::<Int32Type>().values().to_vec();
             values.sort_unstable();
             assert_eq!(values, expected, "query {query:?}");
+            let metadata = scan
+                .try_into_stream_with_metadata(
+                    MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+                )
+                .await
+                .unwrap()
+                .finish()
+                .await
+                .unwrap();
+            assert_eq!(metadata.total_hits.unwrap().value, expected.len() as u64);
         }
     }
 
