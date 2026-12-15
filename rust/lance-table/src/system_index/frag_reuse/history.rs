@@ -293,8 +293,8 @@ impl FragReuseHistory {
             .collect()
     }
 
-    /// Which records some index of `context` still needs, aligned with
-    /// [`Self::records`]. A record an index needs keeps every record
+    /// Which records some index of `context` still needs, one verdict per
+    /// record in stored order. A record an index needs keeps every record
     /// downstream of it, so the addresses it maps still translate to live
     /// fragments.
     ///
