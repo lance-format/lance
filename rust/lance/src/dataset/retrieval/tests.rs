@@ -1947,3 +1947,74 @@ async fn vector_predicate_is_translated_into_the_segment_domain() {
         assert_eq!(hits.row_ids, vec![39], "predicate domain {domain:?}");
     }
 }
+
+/// The fewer-than-k shortcut returns allowed rows probing never reached,
+/// after dropping those whose vector is null. It reads those vectors by the
+/// identifier the segment stores, so an address-domain segment is taken by
+/// address: resolving a stored address as a row id finds no row, which is
+/// indistinguishable from a null vector and would drop every allowed row
+/// outside the first fragment.
+#[rstest]
+#[tokio::test]
+async fn vector_late_search_returns_allowed_rows_it_never_probed(
+    #[values(false, true)] is_batch: bool,
+) {
+    let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    let batch = vector_batch(0, 40, 8);
+    let vectors = batch["vec"].as_fixed_size_list();
+    // Two centroids at opposite ends, so row 39 is not in row 0's partition.
+    let first = vectors.slice(0, 1);
+    let last = vectors.slice(39, 1);
+    let centers = arrow::compute::concat(&[&first, &last]).unwrap();
+    let mut params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    let crate::index::vector::StageParams::Ivf(ivf) = &mut params.stages[0] else {
+        unreachable!()
+    };
+    ivf.centroids = Some(Arc::new(centers.as_fixed_size_list().clone()));
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let segments = ds.load_indices().await.unwrap();
+    assert!(segments.iter().all(|s| s.results_are_row_addrs()));
+
+    let key: ArrayRef = if is_batch {
+        Arc::new(vectors.slice(0, 2))
+    } else {
+        vectors.value(0)
+    };
+    let run = async |max_nprobes| {
+        ds.scan()
+            .nearest("vec", key.as_ref(), 10)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(max_nprobes)
+            .search_effort(0.0)
+            .unwrap()
+            .prefilter(true)
+            .filter("id = 39")
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap()
+    };
+    let initial = run(1).await;
+    assert_eq!(
+        initial.num_rows(),
+        0,
+        "row 39 must be outside the first partition for this to test anything"
+    );
+    let result = run(2).await;
+    assert_eq!(
+        result.num_rows(),
+        if is_batch { 2 } else { 1 },
+        "late search must return the one allowed non-null row per query"
+    );
+    assert!(
+        result[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .all(|id| *id == 39)
+    );
+}

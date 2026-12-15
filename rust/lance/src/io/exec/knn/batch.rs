@@ -550,7 +550,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 pre_filter.clone(),
                 &mut candidates,
                 &metrics,
-                Some((ds.as_ref(), column.as_str())),
+                Some((ds.as_ref(), column.as_str(), address_domain)),
             )
             .await?;
             // Per-query top-k merge across deltas, tagged with query_index.

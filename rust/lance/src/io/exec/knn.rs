@@ -46,8 +46,8 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties};
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, future, stream};
 use itertools::Itertools;
-use lance_core::ROW_ID;
 use lance_core::utils::futures::FinallyStreamExt;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_core::{
     ROW_ID_FIELD,
     utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu},
@@ -77,7 +77,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::dataset::rowids::RowAddrToRowId;
-use crate::dataset::{Dataset, ProjectionRequest};
+use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
@@ -1962,38 +1962,65 @@ impl LateSearchBudget {
     }
 }
 
-/// The `row_ids` whose vector in `column` is not null, in their original order.
+/// Those of `identifiers` whose vector in `column` is not null, in their
+/// original order.
 ///
 /// A vector index has no entry for a row without a vector, so probing never
 /// reaches one. The fewer-than-k shortcut returns the prefilter rows that
 /// probing has not reached without scoring them, so it must drop these first:
 /// no vector search matches a row that has no vector.
+///
+/// `identifiers` are whatever the segment stores, and `address_domain` says
+/// which that is. They are read and joined in that same domain and returned
+/// in it, so the shortcut hands the rest of the pipeline the identifiers it
+/// already works in. Reading a stored address as if it were a row id resolves
+/// to a different row, or to none at all -- which here looks exactly like a
+/// row whose vector is null, so every allowed row past the first fragment
+/// would silently vanish.
 async fn retain_rows_with_vectors(
     dataset: &Dataset,
     column: &str,
-    row_ids: Vec<u64>,
+    identifiers: Vec<u64>,
+    address_domain: bool,
 ) -> Result<Vec<u64>> {
-    if row_ids.is_empty() {
-        return Ok(row_ids);
+    if identifiers.is_empty() {
+        return Ok(identifiers);
     }
-    let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
-    let batch = dataset.take_rows(&row_ids, projection).await?;
+    let identity = if address_domain { ROW_ADDR } else { ROW_ID };
+    let batch = if address_domain {
+        let dataset = Arc::new(dataset.clone());
+        let projection = Arc::new(
+            ProjectionRequest::try_from_columns([column], dataset.schema())?
+                .into_projection_plan(dataset.clone())?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset, identifiers.clone(), projection)?
+            .with_row_address(true)
+            .execute()
+            .await?
+    } else {
+        let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
+        dataset.take_rows(&identifiers, projection).await?
+    };
     let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
     // Join on the returned identity: a take may omit or reorder rows.
-    let returned_ids = batch
-        .column_by_name(ROW_ID)
-        .ok_or_else(|| Error::internal("take of unseen prefilter rows is missing _rowid"))?
+    let returned = batch
+        .column_by_name(identity)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "take of unseen prefilter rows is missing {identity}"
+            ))
+        })?
         .as_primitive::<UInt64Type>();
-    let with_vectors = returned_ids
+    let with_vectors = returned
         .values()
         .iter()
         .enumerate()
         .filter(|(row, _)| vectors.is_valid(*row))
-        .map(|(_, row_id)| *row_id)
+        .map(|(_, identifier)| *identifier)
         .collect::<HashSet<_>>();
-    Ok(row_ids
+    Ok(identifiers
         .into_iter()
-        .filter(|row_id| with_vectors.contains(row_id))
+        .filter(|identifier| with_vectors.contains(identifier))
         .collect())
 }
 
@@ -3191,6 +3218,9 @@ impl ANNIvfSubIndexExec {
             None,
             None,
             None,
+            // These tests build row-id-domain fixtures; the address-domain
+            // shortcut is covered end to end through the scanner.
+            false,
         )
     }
 
@@ -3214,6 +3244,7 @@ impl ANNIvfSubIndexExec {
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
         vector_column: Option<(Arc<Dataset>, String)>,
         memory: Option<SegmentSearchMemory>,
+        address_domain: bool,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let stream = futures::stream::once(async move {
             let max_nprobes = query
@@ -3300,18 +3331,22 @@ impl ANNIvfSubIndexExec {
                             })
                             .collect::<Vec<_>>();
                         if let Some((dataset, column)) = &vector_column {
-                            not_found_addrs =
-                                match retain_rows_with_vectors(dataset, column, not_found_addrs)
-                                    .await
-                                {
-                                    Ok(addrs) => addrs,
-                                    Err(err) => {
-                                        return stream::once(async move {
-                                            Err(DataFusionError::from(err))
-                                        })
-                                        .boxed();
-                                    }
-                                };
+                            not_found_addrs = match retain_rows_with_vectors(
+                                dataset,
+                                column,
+                                not_found_addrs,
+                                address_domain,
+                            )
+                            .await
+                            {
+                                Ok(addrs) => addrs,
+                                Err(err) => {
+                                    return stream::once(
+                                        async move { Err(DataFusionError::from(err)) },
+                                    )
+                                    .boxed();
+                                }
+                            };
                         }
                         let not_found_addrs = UInt64Array::from(not_found_addrs);
                         let not_found_distance =
@@ -4763,6 +4798,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             rq_query_context,
                             Some((ds, column)),
                             memory,
+                            address_domain,
                         );
                         let hits = early_search.chain(late_search);
                         let hits = match row_addr_to_row_id {
