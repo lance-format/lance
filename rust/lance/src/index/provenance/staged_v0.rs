@@ -139,7 +139,7 @@ async fn supports_v0_translation(dataset: &Dataset, segment: &IndexMetadata) -> 
         Some(IndexDetailsType::Inverted) => {
             // The partitioned loader translates row addresses and keeps document
             // metadata aligned. The unpartitioned loader cannot do so.
-            Ok(inverted_supports_batch_remapping(dataset, segment).await? == Some(true))
+            inverted_supports_batch_remapping(dataset, segment).await
         }
         Some(IndexDetailsType::Vector) => {
             // The modern vector-file dispatch only opens native IVF types and
@@ -151,34 +151,18 @@ async fn supports_v0_translation(dataset: &Dataset, segment: &IndexMetadata) -> 
                 return Ok(false);
             };
             Ok(json.target_details.as_ref().is_some_and(|target| {
-                scalar_translates_v0(IndexDetailsType::from_url(&target.type_url))
-                    && SCALAR_INDEX_PLUGIN_REGISTRY
-                        .get_plugin_by_details(target)
-                        .is_ok_and(|plugin| {
-                            json.effective_target_version(target) <= plugin.version()
-                        })
+                SCALAR_INDEX_PLUGIN_REGISTRY
+                    .get_plugin_by_details(target)
+                    .is_ok_and(|plugin| {
+                        plugin.supports_staged_v0_translation()
+                            && json.effective_target_version(target) <= plugin.version()
+                    })
             }))
         }
-        kind => Ok(scalar_translates_v0(kind)),
+        _ => Ok(SCALAR_INDEX_PLUGIN_REGISTRY
+            .get_plugin_by_details(details)
+            .is_ok_and(|plugin| plugin.supports_staged_v0_translation())),
     }
-}
-
-fn scalar_translates_v0(kind: Option<IndexDetailsType>) -> bool {
-    use IndexDetailsType::*;
-    matches!(
-        kind,
-        Some(
-            BTree
-                | Bitmap
-                | LabelList
-                | ZoneMap
-                | BloomFilter
-                | ListElement
-                | Fm
-                | MinHashLsh
-                | RTree
-        )
-    )
 }
 
 /// V0 projects one segment at a time. Its bitmap can represent all of a

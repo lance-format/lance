@@ -3,16 +3,16 @@
 
 """Type-checking regression tests for the fragment write APIs.
 
-This module is part of the pyright target configured in ``pyproject.toml``, so
+This module is part of the ty target configured in ``pyproject.toml``, so
 a regression in the annotations below fails the repository type check and not
 only the runtime suite.
 
 It is separate from ``test_fragment.py`` because that file currently carries
-pre-existing pyright diagnostics unrelated to these APIs, so it cannot join the
+pre-existing type-checking diagnostics unrelated to these APIs, so it cannot join the
 type-check target without a much larger cleanup.
 
 The results are bound to annotated locals on purpose: that pins the selected
-overload, and pyright rejects the ``None`` argument if ``max_rows_per_group``
+overload, and ty rejects the ``None`` argument if ``max_rows_per_group``
 regresses to a plain ``int``.
 """
 

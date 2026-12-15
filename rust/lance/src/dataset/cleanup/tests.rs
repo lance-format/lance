@@ -617,17 +617,10 @@ impl MockDatasetFixture {
         branch_name: &str,
         source_ref: V,
     ) -> Result<Dataset> {
-        let branch = from_dataset
+        let branch_ds = from_dataset
             .create_branch(branch_name, source_ref, Some(self.os_params()))
             .await?;
-        crate::utils::test::reopen_with_base_bindings(&branch)
-            .with_read_params(ReadParams {
-                store_options: Some(self.os_params()),
-                ..Default::default()
-            })
-            .with_branch(branch_name, Some(branch.version_id()))
-            .load()
-            .await
+        self.load_dataset(&branch_ds.table_state.uri).await
     }
 
     async fn count_files(&self) -> Result<FileCounts> {
@@ -909,4 +902,95 @@ impl ExternalManifestStore for IdentifiedStore {
         }
         Ok(())
     }
+}
+
+/// A cleanup run publishes one sample per phase and the counts each phase
+/// produced.
+#[cfg(feature = "metrics")]
+#[test]
+fn cleanup_records_phase_metrics() {
+    use super::telemetry;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            MockClock::set_system_time(Duration::ZERO);
+            let fixture = MockDatasetFixture::try_new().unwrap();
+            fixture.create_some_data().await.unwrap();
+            for _ in 0..2 {
+                fixture.overwrite_some_data().await.unwrap();
+            }
+            fixture
+                .run_cleanup_with_policy(CleanupPolicy {
+                    before_version: Some(3),
+                    delete_unverified: true,
+                    error_if_tagged_old_versions: false,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        });
+    });
+
+    let recorded: Vec<_> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .map(|(composite, _, _, value)| (composite.key().clone(), value))
+        .collect();
+    let counter = |name: &str| -> u64 {
+        recorded
+            .iter()
+            .filter(|(key, _)| key.name() == name)
+            .map(|(_, value)| match value {
+                DebugValue::Counter(count) => *count,
+                other => panic!("{name} recorded a non-counter value: {other:?}"),
+            })
+            .sum()
+    };
+
+    let phases: Vec<String> = recorded
+        .iter()
+        .filter(|(key, _)| key.name() == telemetry::METRIC_PHASE_DURATION)
+        .filter_map(|(key, value)| match value {
+            DebugValue::Histogram(samples) if !samples.is_empty() => key
+                .labels()
+                .find(|label| label.key() == "phase")
+                .map(|label| label.value().to_string()),
+            _ => None,
+        })
+        .collect();
+    for phase in [
+        "total",
+        "branch_discovery",
+        "branch_sources",
+        "manifest_sweep",
+        "delete",
+    ] {
+        assert!(
+            phases.iter().any(|recorded| recorded == phase),
+            "missing {phase} phase, recorded {phases:?}"
+        );
+    }
+
+    assert!(
+        counter(telemetry::METRIC_MANIFESTS) > 0,
+        "no manifest counts"
+    );
+    assert!(
+        counter(telemetry::METRIC_LISTED_OBJECTS) > 0,
+        "no listed objects"
+    );
+    assert!(counter(telemetry::METRIC_CANDIDATES) > 0, "no candidates");
+    assert!(
+        counter(telemetry::METRIC_DELETE_REQUESTS) > 0,
+        "no delete requests"
+    );
+    assert!(counter(telemetry::METRIC_DELETE_PATHS) >= counter(telemetry::METRIC_DELETE_REQUESTS));
 }

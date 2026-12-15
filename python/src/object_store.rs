@@ -278,7 +278,8 @@ fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn ObjectStore
 ///
 /// Pass an instance as the `store_registry` argument of `Session(...)` to
 /// make its schemes visible to `lance.dataset(uri, session=...)` and
-/// `lance.write_dataset(..., uri, session=...)`.
+/// `lance.write_dataset(..., uri, session=...)`. Python code uses it as
+/// `lance.ObjectStoreRegistry`.
 #[pyclass(name = "_ObjectStoreRegistry", module = "_lib", from_py_object)]
 #[derive(Clone)]
 pub struct PyObjectStoreRegistry {
@@ -301,6 +302,12 @@ impl PyObjectStoreRegistry {
     ///
     /// `provider` is an `_ObjectStoreProvider`, or any object implementing
     /// `__lance_object_store_provider__()` (see the module docs).
+    ///
+    /// For such an object, registration calls the protocol method once and
+    /// keeps its own reference to the provider, so the capsule and the object
+    /// may be dropped afterwards. The same capsule may be registered on several
+    /// registries; each registration holds its own reference, and all of them
+    /// share one provider instance. Version 1 of the interface is read-only.
     fn register_provider(&self, scheme: &str, provider: &Bound<'_, PyAny>) -> PyResult<()> {
         if scheme.is_empty() {
             return Err(PyValueError::new_err("scheme must be a non-empty string"));

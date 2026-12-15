@@ -63,6 +63,21 @@ def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
     iter_over_dataset(tmp_path)
 
 
+@pytest.mark.parametrize("permutation", [None, [1, 0]], ids=["row_major", "permuted"])
+def test_to_tensor_keeps_fixed_shape_tensor_dimensions(tmp_path, permutation):
+    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=permutation)
+    storage = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.arange(4 * 6, dtype=np.float32)), 6
+    )
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+    ds = lance.write_dataset(pa.table({"t": tensors}), tmp_path / "data.lance")
+
+    batch = next(iter(LanceDataset(ds, batch_size=4, columns=["t"])))
+    expected = tensors.to_numpy_ndarray()
+    assert batch.shape == expected.shape
+    assert batch.numpy().tolist() == expected.tolist()
+
+
 def test_iter_over_dataset_fixed_size_lists(tmp_path):
     # 10240 of 32-d vectors.
     data = np.random.random(10240 * 32).astype("f")

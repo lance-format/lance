@@ -41,8 +41,11 @@ pub async fn load_row_id_sequence(
     dataset: &Dataset,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
-    lance_table_runtime::rowids::load_row_id_sequence(&dataset.table_view().to_table(), fragment)
-        .await
+    lance_table_runtime::rowids::load_row_id_sequence_from_context(
+        &dataset.table_view().read_context(),
+        fragment,
+    )
+    .await
 }
 
 /// Decode the row id sequence of `fragment`, bypassing every cache.
@@ -62,8 +65,8 @@ pub async fn load_row_version_sequence(
     fragment: &Fragment,
     kind: RowVersionKind,
 ) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
-    lance_table_runtime::rowids::load_row_version_sequence(
-        &dataset.table_view().to_table(),
+    lance_table_runtime::rowids::load_row_version_sequence_from_context(
+        &dataset.table_view().read_context(),
         fragment,
         kind,
     )
@@ -84,8 +87,11 @@ pub async fn load_spilled_row_lineage<'a>(
 
 /// Read the fragment's row ID sequence from its carrier data file.
 pub async fn read_spilled_row_ids(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
-    lance_table_runtime::rowids::read_spilled_row_ids(&dataset.table_view().to_table(), fragment)
-        .await
+    lance_table_runtime::rowids::read_spilled_row_ids_from_context(
+        &dataset.table_view().read_context(),
+        fragment,
+    )
+    .await
 }
 
 /// Read the version sequence stored under the given reserved field id.
@@ -94,8 +100,8 @@ pub async fn read_spilled_versions(
     fragment: &Fragment,
     field_id: i32,
 ) -> Result<RowDatasetVersionSequence> {
-    lance_table_runtime::rowids::read_spilled_versions(
-        &dataset.table_view().to_table(),
+    lance_table_runtime::rowids::read_spilled_versions_from_context(
+        &dataset.table_view().read_context(),
         fragment,
         field_id,
     )
@@ -114,12 +120,12 @@ pub fn load_row_id_sequences<'a>(
     dataset: &'a Dataset,
     fragments: &'a [Fragment],
 ) -> impl Stream<Item = Result<(u32, Arc<RowIdSequence>)>> + 'a {
-    let table = Arc::new(dataset.table_view().to_table());
+    let read_ctx = Arc::new(dataset.table_view().read_context());
     futures::stream::iter(fragments)
         .map(move |fragment| {
-            let table = table.clone();
+            let read_ctx = read_ctx.clone();
             async move {
-                lance_table_runtime::rowids::load_row_id_sequence(&table, fragment)
+                lance_table_runtime::rowids::load_row_id_sequence_from_context(&read_ctx, fragment)
                     .map_ok(move |seq| (fragment.id as u32, seq))
                     .await
             }

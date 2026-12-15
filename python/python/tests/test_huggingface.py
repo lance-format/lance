@@ -48,6 +48,23 @@ def test_image_hf_dataset(tmp_path: Path):
     )
 
 
+def test_image_hf_dataset_with_null_image(tmp_path: Path):
+    pytest.importorskip("torch")
+    import lance.torch.data
+
+    ds = datasets.Dataset.from_dict(
+        {"i": [np.zeros(shape=(4, 4, 3), dtype=np.uint8), None]},
+        features=datasets.Features({"i": datasets.Image()}),
+    )
+    ds = lance.write_dataset(ds, tmp_path)
+
+    dataset = lance.torch.data.LanceDataset(ds, columns=["i"], batch_size=8)
+    batch = next(iter(dataset))
+    assert len(batch) == 2
+    assert isinstance(batch[0], pil.Image.Image)
+    assert batch[1] is None
+
+
 def test_iterable_dataset(tmp_path: Path):
     # IterableDataset yields dict of arrays
 

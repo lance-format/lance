@@ -17,7 +17,7 @@ impl<'a> TransactionRebase<'a> {
         } = &self.transaction.operation
         {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
