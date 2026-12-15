@@ -414,12 +414,9 @@ pub fn display_type_from_url(type_url: &str) -> &str {
         .unwrap_or(segment)
 }
 
-/// Normalize a scalar index plugin name for case-, underscore-, and hyphen-insensitive lookup.
+/// Normalize a scalar index plugin name for case-insensitive lookup.
 pub fn normalize_plugin_name(name: &str) -> String {
-    name.chars()
-        .filter(|c| *c != '_' && *c != '-')
-        .flat_map(char::to_lowercase)
-        .collect()
+    name.to_lowercase()
 }
 
 /// A registry of index plugins
@@ -927,5 +924,23 @@ mod tests {
         );
         assert!(btree_caps.supports_eager_remap);
         assert!(plugin_details_capabilities("/example.UnknownIndexDetails").is_none());
+    }
+
+    #[test]
+    fn test_custom_plugin_with_underscore_remains_reachable() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct CustomDetails {}
+        impl prost::Name for CustomDetails {
+            const NAME: &'static str = "Foo_BarIndexDetails";
+            const PACKAGE: &'static str = "example.index";
+        }
+
+        let registry = IndexPluginRegistry::with_default_plugins_and(|registry| {
+            registry.add_plugin::<CustomDetails, BTreeIndexPlugin>();
+        });
+        let details = prost_types::Any::from_msg(&CustomDetails {}).unwrap();
+        assert!(registry.supports_details(&details));
+        assert!(registry.get_plugin_by_name("foo_bar").is_ok());
+        assert!(registry.get_plugin_by_details(&details).is_ok());
     }
 }

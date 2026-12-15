@@ -78,7 +78,7 @@ pub struct IndexSegment {
     /// only when the listed file on storage has the matching `size_bytes`.
     file_metadata_sizes: HashMap<String, (u64, NonZeroU64)>,
     /// Files and sizes written for this segment, when known.
-    files: Vec<IndexFile>,
+    files: Option<Vec<IndexFile>>,
     /// Timestamp when the segment was built, when recorded.
     created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -126,7 +126,7 @@ impl IndexSegment {
             metadata: HashMap::new(),
             minor_version: 0,
             file_metadata_sizes: HashMap::new(),
-            files: Vec::new(),
+            files: None,
             created_at: None,
         }
     }
@@ -140,13 +140,13 @@ impl IndexSegment {
                     .map(|meta_size| (file.path.clone(), (file.size_bytes, meta_size)))
             })
             .collect();
-        self.files = files;
+        self.files = Some(files);
         self
     }
 
     /// Return the physical files recorded for this segment, if any.
     pub fn files(&self) -> &[IndexFile] {
-        &self.files
+        self.files.as_deref().unwrap_or(&[])
     }
 
     /// Attach the build timestamp for this segment.
@@ -162,13 +162,25 @@ impl IndexSegment {
 
     /// Convert this physical segment into an [`AddIndexSegment`] transaction action
     /// under `index_name` without constructing an intermediate [`IndexMetadata`].
-    pub fn to_add_index_segment(&self, index_name: impl Into<String>) -> Result<AddIndexSegment> {
-        self.clone().into_add_index_segment(index_name)
+    ///
+    /// The caller must uphold the file and coverage preconditions documented on
+    /// [`AddIndexSegment::try_new_unchecked`].
+    pub fn to_add_index_segment_unchecked(
+        &self,
+        index_name: impl Into<String>,
+    ) -> Result<AddIndexSegment> {
+        self.clone().into_add_index_segment_unchecked(index_name)
     }
 
     /// Consume this physical segment into an [`AddIndexSegment`] transaction action
     /// under `index_name` without constructing an intermediate [`IndexMetadata`].
-    pub fn into_add_index_segment(self, index_name: impl Into<String>) -> Result<AddIndexSegment> {
+    ///
+    /// The caller must uphold the file and coverage preconditions documented on
+    /// [`AddIndexSegment::try_new_unchecked`].
+    pub fn into_add_index_segment_unchecked(
+        self,
+        index_name: impl Into<String>,
+    ) -> Result<AddIndexSegment> {
         if self.clustering_id.is_some() {
             return Err(Error::not_supported(format!(
                 "Index segment {} has a clustering_id, which AddIndexSegment cannot represent",
@@ -204,7 +216,7 @@ impl IndexSegment {
                     .map(|id| Ref::Committed(u64::from(id)))
                     .collect(),
             ),
-            files: self.files,
+            files: self.files.unwrap_or_default(),
             base: None,
             created_at: self.created_at,
             dataset_version: Some(self.dataset_version),
@@ -255,7 +267,7 @@ impl IndexSegment {
     }
 
     pub(crate) fn files_mut(&mut self) -> &mut Vec<IndexFile> {
-        &mut self.files
+        self.files.get_or_insert_with(Vec::new)
     }
 
     /// Return the UUID of this segment.
@@ -361,9 +373,7 @@ impl IndexSegment {
     /// size hints are carried through so commit-time listing can preserve them
     /// when on-storage file sizes still match.
     pub(crate) fn into_metadata(self, name: &str) -> IndexMetadata {
-        let files = if !self.files.is_empty() {
-            Some(self.files)
-        } else {
+        let files = self.files.or_else(|| {
             (!self.file_metadata_sizes.is_empty()).then(|| {
                 self.file_metadata_sizes
                     .into_iter()
@@ -374,7 +384,7 @@ impl IndexSegment {
                     })
                     .collect()
             })
-        };
+        });
         IndexMetadata {
             uuid: self.uuid,
             fields: self.fields,

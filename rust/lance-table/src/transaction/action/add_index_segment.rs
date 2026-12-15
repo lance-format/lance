@@ -172,10 +172,13 @@ impl AddIndexSegment {
         self.parts
     }
 
-    /// Construct an [`AddIndexSegment`] from committed [`IndexMetadata`],
-    /// preserving keyed vs covering field separation and build provenance.
-    pub fn from_metadata(metadata: &IndexMetadata) -> Result<Self> {
-        Self::try_from(metadata)
+    /// Construct an [`AddIndexSegment`] from [`IndexMetadata`], preserving
+    /// keyed vs covering field separation and build provenance.
+    ///
+    /// The caller must uphold the file and coverage preconditions documented on
+    /// [`Self::try_new_unchecked`].
+    pub fn from_metadata_unchecked(metadata: &IndexMetadata) -> Result<Self> {
+        Self::try_new_unchecked(AddIndexSegmentParts::try_from(metadata)?)
     }
 
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
@@ -581,22 +584,6 @@ impl TryFrom<&IndexMetadata> for AddIndexSegmentParts {
 }
 
 impl TryFrom<IndexMetadata> for AddIndexSegmentParts {
-    type Error = Error;
-
-    fn try_from(metadata: IndexMetadata) -> Result<Self> {
-        Self::try_from(&metadata)
-    }
-}
-
-impl TryFrom<&IndexMetadata> for AddIndexSegment {
-    type Error = Error;
-
-    fn try_from(metadata: &IndexMetadata) -> Result<Self> {
-        Self::try_new_unchecked(AddIndexSegmentParts::try_from(metadata)?)
-    }
-}
-
-impl TryFrom<IndexMetadata> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(metadata: IndexMetadata) -> Result<Self> {

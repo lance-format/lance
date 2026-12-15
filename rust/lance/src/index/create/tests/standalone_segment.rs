@@ -93,7 +93,7 @@ async fn test_build_uncommitted_segments_from_immutable_dataset_and_publish() {
         .unwrap();
 
     // 2. Build bitmap_segment on an immutable `&Dataset` borrow at the new version
-    //    and publish via IndexSegment::to_add_index_segment + CompositeOperation.
+    //    and publish via IndexSegment::to_add_index_segment_unchecked + CompositeOperation.
     let bitmap_segment = publisher
         .index_segment_builder(&["category"], IndexType::Bitmap, &bitmap_params)
         .execute()
@@ -104,7 +104,7 @@ async fn test_build_uncommitted_segments_from_immutable_dataset_and_publish() {
 
     let add_action = Action::AddIndexSegment(
         bitmap_segment
-            .to_add_index_segment("cat_bitmap_idx")
+            .to_add_index_segment_unchecked("cat_bitmap_idx")
             .unwrap(),
     );
     let tx = Transaction::new(
@@ -261,8 +261,8 @@ async fn test_index_segment_builder_concurrent_append_then_publish_and_roundtrip
     assert_eq!(committed[0].uuid, segment.uuid());
     assert_eq!(committed[0].fragment_bitmap.as_ref(), Some(&initial_bitmap));
 
-    // Verify AddIndexSegment::from_metadata preserves fields and covering_fields cleanly.
-    let action = AddIndexSegment::from_metadata(&committed[0]).unwrap();
+    // Verify AddIndexSegment::from_metadata_unchecked preserves fields and covering_fields cleanly.
+    let action = AddIndexSegment::from_metadata_unchecked(&committed[0]).unwrap();
     assert_eq!(action.parts().uuid, committed[0].uuid);
     assert_eq!(action.parts().name, "id_btree_idx");
     assert_eq!(action.parts().files, committed[0].files.clone().unwrap());
