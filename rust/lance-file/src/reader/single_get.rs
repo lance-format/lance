@@ -931,7 +931,7 @@ pub(super) mod tests {
                     2,
                     None,
                     FilterExpression::no_filter(),
-                    false,
+                    crate::reader::StreamMode::Default,
                 )
                 .await
                 .unwrap();

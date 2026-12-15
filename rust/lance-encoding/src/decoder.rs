@@ -273,6 +273,8 @@ use crate::format::pb::{self, column_encoding};
 use crate::repdef::{CompositeRepDefUnraveler, RepDefUnraveler};
 use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 
+pub(crate) mod byte_views;
+pub use byte_views::schema as byte_view_schema;
 mod late_reads;
 
 pub(crate) use late_reads::LateReadGuard;
@@ -2388,7 +2390,7 @@ impl BatchDecodeStream {
                     // hopping across every Tokio worker thread (which initializes
                     // per-thread glibc malloc arenas on overprovisioned hosts).
                     let (batch, _data_size) = if decode_inline {
-                        let decoded = next_task.into_batch(emitted_batch_size_warning)?;
+                        let decoded = next_task.into_batch(emitted_batch_size_warning, None)?;
                         if inline_decoded_batches
                             .fetch_add(1, Ordering::Relaxed)
                             .is_multiple_of(16)
@@ -2401,7 +2403,7 @@ impl BatchDecodeStream {
                         // thread for a long time. By spawning it as a new task, we allow Tokio's
                         // worker threads to keep making progress.
                         lance_core::utils::tokio::spawn(async move {
-                            next_task.into_batch(emitted_batch_size_warning)
+                            next_task.into_batch(emitted_batch_size_warning, None)
                         })
                         .await
                         .map_err(|err| Error::wrapped(err.into()))??
@@ -2447,6 +2449,9 @@ enum RootDecoderMessage {
     ArrayPage(DecoderReady),
 }
 trait RootDecoderType {
+    fn view_schema(&self) -> Option<Arc<ArrowSchema>> {
+        None
+    }
     fn accept_message(&mut self, message: RootDecoderMessage) -> Result<()>;
     fn drain_batch(&mut self, num_rows: u64) -> Result<NextDecodeTask>;
     fn wait(&mut self, loaded_need: u64) -> Result<()>;
@@ -2454,6 +2459,12 @@ trait RootDecoderType {
     fn max_rows_to_drain(&self, num_rows: u64, byte_budget: u64) -> Result<DrainLimit>;
 }
 impl RootDecoderType for StructuralStructDecoder {
+    fn view_schema(&self) -> Option<Arc<ArrowSchema>> {
+        self.view_schema
+            .as_ref()
+            .filter(|schema| !schema.metadata.is_empty())
+            .cloned()
+    }
     fn accept_message(&mut self, message: RootDecoderMessage) -> Result<()> {
         let RootDecoderMessage::LoadedPage(loaded_page) = message else {
             unreachable!()
@@ -2644,7 +2655,10 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
 
         self.rows_drained += to_take;
 
-        let (batch, _data_size) = next_task.into_batch(self.emitted_batch_size_warning.clone())?;
+        let (batch, _data_size) = next_task.into_batch(
+            self.emitted_batch_size_warning.clone(),
+            self.root_decoder.view_schema(),
+        )?;
 
         Ok(Some(batch))
     }
@@ -3100,15 +3114,16 @@ impl StructuralBatchDecodeStream {
             // same throughput-vs-overhead choice made by the scheduler.
             let spawn_batch_decode_tasks = slf.spawn_batch_decode_tasks;
             let has_variable_width = slf.has_variable_width;
+            let view_schema = slf.root_decoder.view_schema();
             let task = async move {
                 let (batch, data_size) = if spawn_batch_decode_tasks {
                     lance_core::utils::tokio::spawn(async move {
-                        next_task.into_batch(emitted_batch_size_warning)
+                        next_task.into_batch(emitted_batch_size_warning, view_schema)
                     })
                     .await
                     .map_err(|err| Error::wrapped(err.into()))??
                 } else {
-                    next_task.into_batch(emitted_batch_size_warning)?
+                    next_task.into_batch(emitted_batch_size_warning, view_schema)?
                 };
                 // Dictionary blocks can expand when materialized as Arrow
                 // strings. Budget the buffers handed to the consumer instead
@@ -3185,34 +3200,34 @@ impl StructuralBatchDecodeStream {
                 }
             };
             let emitted_batch_size_warning = slf.emitted_batch_size_warning.clone();
-            let result =
-                next_task
-                    .into_batch(emitted_batch_size_warning)
-                    .map(|(batch, data_size)| {
-                        if slf.batch_size_bytes.is_some() {
-                            let data_size = if slf.has_variable_width {
-                                batch
-                                    .columns()
-                                    .iter()
-                                    .map(|column| column.get_buffer_memory_size() as u64)
-                                    .sum()
+            let view_schema = slf.root_decoder.view_schema();
+            let result = next_task
+                .into_batch(emitted_batch_size_warning, view_schema)
+                .map(|(batch, data_size)| {
+                    if slf.batch_size_bytes.is_some() {
+                        let data_size = if slf.has_variable_width {
+                            batch
+                                .columns()
+                                .iter()
+                                .map(|column| column.get_buffer_memory_size() as u64)
+                                .sum()
+                        } else {
+                            data_size
+                        };
+                        let num_rows = batch.num_rows() as u64;
+                        if let Some(bpr) = data_size.checked_div(num_rows) {
+                            let prev = slf.bytes_per_row_feedback.load(Ordering::Relaxed);
+                            let next = if prev == 0 || bpr >= prev {
+                                bpr
                             } else {
-                                data_size
+                                (prev + bpr) / 2
                             };
-                            let num_rows = batch.num_rows() as u64;
-                            if let Some(bpr) = data_size.checked_div(num_rows) {
-                                let prev = slf.bytes_per_row_feedback.load(Ordering::Relaxed);
-                                let next = if prev == 0 || bpr >= prev {
-                                    bpr
-                                } else {
-                                    (prev + bpr) / 2
-                                };
-                                slf.bytes_per_row_feedback
-                                    .store(next.max(1), Ordering::Relaxed);
-                            }
+                            slf.bytes_per_row_feedback
+                                .store(next.max(1), Ordering::Relaxed);
                         }
-                        batch
-                    });
+                    }
+                    batch
+                });
             Some((result, slf))
         })
         .fuse()
@@ -3609,11 +3624,12 @@ fn should_spawn_structural_batch_decode_tasks(
 /// lazily initialized once per touched page and shared safely across
 /// concurrent reads via [`StructuralPageSchedulerPool`], backed by the pool's
 /// [`LanceCache`] so idle page memory stays bounded.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReusableStructuralScheduler {
     root_scheduler: Arc<dyn ReusableFieldScheduler>,
     cache: Arc<LanceCache>,
     arrow_schema: Arc<ArrowSchema>,
+    view_schema: Option<Arc<ArrowSchema>>,
     column_contexts: Arc<[ColumnContext]>,
     validate_on_decode: bool,
     inline_scheduling: Option<bool>,
@@ -3656,6 +3672,7 @@ impl ReusableStructuralScheduler {
         Ok(Self {
             root_scheduler: Arc::from(root_scheduler),
             cache: page_pool.cache().clone(),
+            view_schema: None,
             arrow_schema,
             column_contexts,
             validate_on_decode: decoder_config.validate_on_decode,
@@ -3664,12 +3681,26 @@ impl ReusableStructuralScheduler {
     }
 
     pub fn arrow_schema(&self) -> &Arc<ArrowSchema> {
-        &self.arrow_schema
+        self.view_schema.as_ref().unwrap_or(&self.arrow_schema)
+    }
+
+    /// Share the scheduler's physical pages while returning top-level byte
+    /// columns as views. For example, LargeUtf8 becomes Utf8View in both
+    /// [Self::arrow_schema] and the batches produced by [Self::schedule_and_decode].
+    /// Batches retain schema metadata across asynchronous, direct and blocking reads.
+    /// Dictionary-encoded pages expand to values per page. Direct reuse of
+    /// dictionary buffers is not guaranteed.
+    pub fn with_byte_views(&self) -> Self {
+        Self {
+            view_schema: Some(byte_views::schema(&self.arrow_schema)),
+            ..self.clone()
+        }
     }
 
     fn build_root_decoder(&self) -> Result<StructuralStructDecoder> {
-        Ok(StructuralStructDecoder::new(
+        Ok(StructuralStructDecoder::new_with_output(
             self.arrow_schema.fields().clone(),
+            self.view_schema.clone(),
             self.validate_on_decode,
             /*is_root=*/ true,
             /*nullable=*/ false,
@@ -3880,7 +3911,7 @@ impl ReusableStructuralScheduler {
         if requested_rows.num_rows() == 0 {
             return Ok(Box::new(RecordBatchIterator::new(
                 vec![],
-                self.arrow_schema.clone(),
+                self.arrow_schema().clone(),
             )));
         }
         let requested_rows = requested_rows.trim_empty_ranges();
@@ -3923,7 +3954,7 @@ impl ReusableStructuralScheduler {
             batch_size,
             num_rows,
             structural_decoder,
-            self.arrow_schema.clone(),
+            self.arrow_schema().clone(),
             Some(io),
         )))
     }
@@ -5085,9 +5116,19 @@ impl NextDecodeTask {
     // If the batch is very large this function will log a warning message
     // suggesting the user try a smaller batch size.
     #[instrument(name = "task_to_batch", level = "debug", skip_all)]
-    fn into_batch(self, emitted_batch_size_warning: Arc<Once>) -> Result<(RecordBatch, u64)> {
+    fn into_batch(
+        self,
+        emitted_batch_size_warning: Arc<Once>,
+        view_schema: Option<Arc<ArrowSchema>>,
+    ) -> Result<(RecordBatch, u64)> {
         let (struct_arr, data_size) = self.task.decode()?;
         let batch = RecordBatch::from(struct_arr.as_struct());
+        // A StructArray preserves field metadata but has no schema metadata.
+        // Only byte view reads opt into restoring the scheduler's schema.
+        let batch = match view_schema {
+            Some(schema) => batch.with_schema(schema)?,
+            None => batch,
+        };
         if data_size > BATCH_SIZE_BYTES_WARNING {
             emitted_batch_size_warning.call_once(|| {
                 let size_mb = data_size / 1024 / 1024;
@@ -6047,7 +6088,7 @@ mod tests {
             task: Box::new(InvalidInputDecodeTask),
             num_rows: 0,
         }
-        .into_batch(Arc::new(Once::new()))
+        .into_batch(Arc::new(Once::new()), None)
         .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
     }
@@ -6463,7 +6504,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             for batch_index in 0..2 {
                 let task = stream.next_batch_task().await.unwrap().unwrap();
-                let (batch, _) = task.into_batch(Arc::new(Once::new())).unwrap();
+                let (batch, _) = task.into_batch(Arc::new(Once::new()), None).unwrap();
                 assert_eq!(
                     batch
                         .column(0)
@@ -6578,12 +6619,9 @@ mod tests {
             .unwrap()
     }
 
-    async fn byte_limited_decode_tasks(
-        batch: &RecordBatch,
-        batch_size: u32,
-        batch_size_bytes: Option<u64>,
-    ) -> BoxStream<'static, ReadBatchTask> {
-        let encoded = encode_structural_batch(batch).await;
+    async fn schedule_test_batch(
+        encoded: &EncodedBatch,
+    ) -> mpsc::UnboundedReceiver<Result<DecoderMessage>> {
         let io_scheduler =
             Arc::new(BufferScheduler::new(encoded.data.clone())) as Arc<dyn EncodingsIo>;
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
@@ -6613,7 +6651,118 @@ mod tests {
             tx,
             io_scheduler,
         );
+        rx
+    }
 
+    #[tokio::test]
+    async fn byte_view_scheduler_preserves_schema_metadata() {
+        let input = RecordBatch::try_from_iter([(
+            "text",
+            Arc::new(StringArray::from(vec!["a long string value"])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut encoded = encode_structural_batch(&input).await;
+        Arc::make_mut(&mut encoded.schema)
+            .metadata
+            .insert("source".into(), "custom".into());
+        let pool = PageSchedulerPool::new(Arc::new(LanceCache::no_cache()));
+        let scheduler = ReusableStructuralScheduler::try_new(
+            &encoded.schema,
+            &encoded.top_level_columns,
+            &encoded.page_table,
+            &DecoderConfig::default(),
+            &pool,
+        )
+        .unwrap()
+        .with_byte_views();
+        let expected = scheduler.arrow_schema().clone();
+        assert_eq!(expected.metadata["source"], "custom");
+        assert_eq!(expected.field(0).data_type(), &DataType::Utf8View);
+        let io: Arc<dyn EncodingsIo> = Arc::new(BufferScheduler::new(encoded.data));
+        let rows = || RequestedRows::Indices(vec![0]);
+        let filter = FilterExpression::no_filter;
+        let mut tasks = scheduler
+            .schedule_and_decode(rows(), filter(), 1, None, io.clone())
+            .await
+            .unwrap();
+        let scheduled = tasks.next().await.unwrap().task.await.unwrap();
+        let mut direct = scheduler
+            .schedule_and_decode_direct(rows(), filter(), 1, None, io.clone())
+            .await
+            .unwrap();
+        let direct = direct.try_next().await.unwrap().unwrap();
+        let blocking = std::thread::spawn(move || {
+            let mut reader = scheduler
+                .schedule_and_decode_blocking(rows(), filter(), 1, io)
+                .unwrap();
+            assert_eq!(reader.schema(), *scheduler.arrow_schema());
+            reader.next().unwrap().unwrap()
+        })
+        .join()
+        .unwrap();
+        for batch in [scheduled, direct, blocking] {
+            assert_eq!(batch.schema(), expected);
+            assert_eq!(
+                batch["text"].as_string_view().value(0),
+                "a long string value"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_view_feedback_counts_retained_buffers() {
+        let input = RecordBatch::try_from_iter([(
+            "text",
+            Arc::new(StringArray::from_iter_values(
+                (0..128).map(|i| format!("long string number {i}")),
+            )) as ArrayRef,
+        )])
+        .unwrap();
+        let encoded = encode_structural_batch(&input).await;
+        let rx = schedule_test_batch(&encoded).await;
+        let root = StructuralStructDecoder::new_with_output(
+            input.schema().fields.clone(),
+            Some(byte_views::schema(&input.schema())),
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        let stream =
+            StructuralBatchDecodeStream::new(rx, 32, encoded.num_rows, root, true, Some(4096));
+        let feedback = stream.bytes_per_row_feedback.clone();
+        let mut tasks = stream.into_stream();
+        let mut rows = 0;
+        let mut expected = 0;
+        while let Some(task) = tasks.next().await {
+            let batch = task.task.await.unwrap();
+            let views = batch["text"].as_string_view();
+            assert!(!views.data_buffers().is_empty());
+            let retained = views.views().inner().capacity()
+                + views
+                    .data_buffers()
+                    .iter()
+                    .map(|buf| buf.capacity())
+                    .sum::<usize>();
+            let bpr = (retained / batch.num_rows()) as u64;
+            expected = if bpr >= expected {
+                bpr
+            } else {
+                (expected + bpr) / 2
+            };
+            assert_eq!(feedback.load(Ordering::Relaxed), expected);
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, input.num_rows());
+    }
+
+    async fn byte_limited_decode_tasks(
+        batch: &RecordBatch,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+    ) -> BoxStream<'static, ReadBatchTask> {
+        let encoded = encode_structural_batch(batch).await;
+        let rx = schedule_test_batch(&encoded).await;
         create_decode_stream(
             &encoded.schema,
             encoded.num_rows,

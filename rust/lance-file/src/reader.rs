@@ -25,7 +25,7 @@ use lance_encoding::{
     decoder::{
         ColumnInfo, DecoderConfig, DecoderPlugins, ListReadMode, PageEncoding, PageInfo,
         ReadBatchTask, RequestedRows, ReusableStructuralScheduler, SchedulerDecoderConfig,
-        StructuralPageSchedulerPool, schedule_and_decode_blocking,
+        StructuralPageSchedulerPool, byte_view_schema, schedule_and_decode_blocking,
     },
     encoder::EncodedBatch,
 };
@@ -299,7 +299,7 @@ impl FileMetadataIndex {
     ) -> Result<Vec<Arc<ColumnInfo>>> {
         self.validate_column_indices(column_indices)?;
         let decode_column = versions::read_projection(self.version)?
-            .indexed_column_decoder()
+            .structural_column_decoder()
             .ok_or_else(|| {
                 Error::not_supported(format!(
                     "Indexed column metadata is unavailable for file version {}",
@@ -521,7 +521,7 @@ pub(crate) trait ReadProjection: Debug + Send + Sync {
         metadata_index: &FileMetadataIndex,
     ) -> Result<()>;
 
-    fn indexed_column_decoder(&self) -> Option<structural::DecodeColumn> {
+    fn structural_column_decoder(&self) -> Option<structural::DecodeColumn> {
         None
     }
 
@@ -2147,6 +2147,13 @@ fn projections_match(a: &ReaderProjection, b: &ReaderProjection) -> bool {
             || (a.schema == b.schema && a.schema.metadata == b.schema.metadata))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Default,
+    PreferInline,
+    ByteViews,
+}
+
 impl DecodeEngine {
     /// What reading `ranges` of `projection` loads. A page that a range covers
     /// only in part is read only in part, so each overlapping page counts in
@@ -2464,12 +2471,25 @@ impl DecodeEngine {
         batch_readahead: u32,
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
-        prefer_inline_decode: bool,
+        mode: StreamMode,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        if batch_size == 0 || batch_readahead == 0 {
+            return Err(Error::invalid_input(format!(
+                "batch_size ({batch_size}) and batch_readahead ({batch_readahead}) must both be positive"
+            )));
+        }
+        let prefer_inline_decode = mode == StreamMode::PreferInline;
         let plan = self.resolve_plan(projection, true).await?;
         if plan.output_schema.is_none()
             && let Some(scheduler) = &plan.scheduler
         {
+            let projected;
+            let scheduler = if mode == StreamMode::ByteViews {
+                projected = scheduler.with_byte_views();
+                &projected
+            } else {
+                scheduler.as_ref()
+            };
             let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
             let effective_filter = if matches!(params, ReadBatchParams::Indices(_)) {
                 FilterExpression::no_filter()
@@ -2533,7 +2553,7 @@ impl DecodeEngine {
                     )
                     .await?;
                 return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                    plan.arrow_schema.clone(),
+                    scheduler.arrow_schema().clone(),
                     batches,
                 )));
             }
@@ -2547,9 +2567,26 @@ impl DecodeEngine {
                 )
                 .await?;
             return Ok(tasks_to_record_batch_stream_with_schema(
-                plan.arrow_schema.clone(),
+                scheduler.arrow_schema().clone(),
                 tasks,
                 batch_readahead,
+            ));
+        }
+        if mode == StreamMode::ByteViews {
+            // Files finalized without batches have no pages to build a scheduler from.
+            if plan.output_schema.is_none()
+                && plan.read_len == 0
+                && self.num_rows() == 0
+                && self.read_projection.structural_column_decoder().is_some()
+            {
+                params_to_requested_rows(&params, plan.read_len)?;
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    byte_view_schema(&plan.arrow_schema),
+                    futures::stream::empty(),
+                )));
+            }
+            return Err(Error::not_supported(
+                "Byte views require a structural projection without blob descriptor expansion",
             ));
         }
         let tasks = self
@@ -2976,6 +3013,7 @@ impl FileReader {
         .await
     }
 
+    /// Read the selected columns. Both `batch_size` and `batch_readahead` must be positive.
     pub async fn read_stream_projected(
         &self,
         params: ReadBatchParams,
@@ -2990,7 +3028,45 @@ impl FileReader {
             batch_readahead,
             Some(projection),
             filter,
-            false,
+            StreamMode::Default,
+        ))
+        .await
+    }
+
+    /// Read top-level Binary and LargeBinary as BinaryView, and Utf8 and
+    /// LargeUtf8 as Utf8View. Nested fields retain their declared types.
+    /// Use the stored types in the projection. The stream reports the view
+    /// schema even when no rows match. Requires structural encoding (2.1+)
+    /// without blob descriptor expansion. Each value must be shorter than
+    /// `u32::MAX` bytes. Both `batch_size` and `batch_readahead` must be positive.
+    /// Dictionary-encoded pages expand to values per page. The output does
+    /// not promise direct reuse of dictionary buffers.
+    ///
+    /// ```
+    /// # use lance_file::reader::{FileReader, FilterExpression};
+    /// # use lance_io::ReadBatchParams;
+    /// # async fn example(reader: &FileReader) -> lance_core::Result<()> {
+    /// let stream = reader.read_stream_with_byte_views(
+    ///     ReadBatchParams::RangeFull, 1024, 2, None, FilterExpression::no_filter(),
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn read_stream_with_byte_views(
+        &self,
+        params: ReadBatchParams,
+        batch_size: u32,
+        batch_readahead: u32,
+        projection: Option<ReaderProjection>,
+        filter: FilterExpression,
+    ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        Box::pin(self.core.read_stream_for_projection(
+            params,
+            batch_size,
+            batch_readahead,
+            projection,
+            filter,
+            StreamMode::ByteViews,
         ))
         .await
     }
@@ -2998,6 +3074,7 @@ impl FileReader {
     /// Prefer inline decode for a small structural read, even when it spans
     /// multiple output batches. The regular batch limits and decoder options
     /// still apply. Larger requests use the normal parallel decode path.
+    /// Both `batch_size` and `batch_readahead` must be positive.
     #[doc(hidden)]
     pub async fn read_stream_projected_with_inline_decode(
         &self,
@@ -3013,7 +3090,7 @@ impl FileReader {
             batch_readahead,
             Some(projection),
             filter,
-            true,
+            StreamMode::PreferInline,
         ))
         .await
     }
@@ -3053,6 +3130,7 @@ impl FileReader {
         )))
     }
 
+    /// Read the base projection. Both `batch_size` and `batch_readahead` must be positive.
     pub async fn read_stream(
         &self,
         params: ReadBatchParams,
@@ -3066,7 +3144,7 @@ impl FileReader {
             batch_readahead,
             None,
             filter,
-            false,
+            StreamMode::Default,
         ))
         .await
     }
