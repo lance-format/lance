@@ -782,20 +782,20 @@ async fn write_mem_wal_blob_object(
     dir_id: &str,
     shard_id: Uuid,
     generation: u64,
-    filename: &str,
     bytes: &[u8],
 ) -> Path {
-    use crate::dataset::mem_wal::util::mem_wal_dir_name;
+    use crate::dataset::mem_wal::util::mem_wal_blobs_suffix;
 
     let path = dataset
         .table_state
         .base
         .clone()
         .join("_blobs")
-        .join(mem_wal_dir_name(dir_id))
-        .join(shard_id.as_hyphenated().to_string())
-        .join(format!("gen_{generation}"))
-        .join(filename);
+        .join(format!(
+            "{}.{}.blob",
+            Uuid::new_v4(),
+            mem_wal_blobs_suffix(dir_id, &shard_id, generation)
+        ));
     dataset
         .table_state
         .object_store
@@ -885,12 +885,9 @@ async fn cleanup_protects_mem_wal_active_and_rotated_generations_without_wal_rea
         .unwrap();
 
     // All blobs are freshly written (0 seconds old, well within UNVERIFIED_THRESHOLD_DAYS).
-    let closed_orphan =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, "closed.blob", b"old").await;
-    let active_in_flight =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, "active.blob", b"live").await;
-    let rotated_next =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 3, "rotated.blob", b"next").await;
+    let closed_orphan = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"old").await;
+    let active_in_flight = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, b"live").await;
+    let rotated_next = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 3, b"next").await;
     let flat_orphan = write_blob_object(&dataset, "flat-orphan.blob", b"flat").await;
 
     // Verify cleanup performs zero WAL GETs, zero SSTable reads, and exactly 1 shard manifest GET.
@@ -942,7 +939,7 @@ async fn cleanup_protects_mem_wal_active_and_rotated_generations_without_wal_rea
 #[tokio::test]
 async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushes() {
     use crate::dataset::mem_wal::ShardManifestStore;
-    use crate::dataset::mem_wal::util::{mem_wal_dir_name, shard_base_path};
+    use crate::dataset::mem_wal::util::shard_base_path;
     use lance_index::mem_wal::SsTable;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1002,23 +999,14 @@ async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushe
         .await
         .unwrap();
 
-    let gen1_orphan =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, "orphan.blob", b"aaaaa").await;
-    let gen1_compacted =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, "compacted.blob", b"bbbbb").await;
-    let gen2_ondisk =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, "ondisk.blob", b"ccccc").await;
-    let gen3_manifest =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 3, "manifest.blob", b"ddddd").await;
-    let gen4_active =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 4, "active.blob", b"eeeee").await;
+    let gen1_orphan = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"aaaaa").await;
+    let gen1_compacted = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"bbbbb").await;
+    let gen2_ondisk = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, b"ccccc").await;
+    let gen3_manifest = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 3, b"ddddd").await;
+    let gen4_active = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 4, b"eeeee").await;
 
     // Commit `gen1_compacted` into a base-table manifest (simulating zero-copy compaction).
-    let compacted_rel_uri = format!(
-        "_blobs/{}/{}/gen_1/compacted.blob",
-        mem_wal_dir_name(&dir_id),
-        shard_id.as_hyphenated()
-    );
+    let compacted_rel_uri = format!("_blobs/{}", gen1_compacted.filename().unwrap());
     let compacted_batch = prepared_managed_batch(1, None, &compacted_rel_uri);
     let schema = compacted_batch.schema();
     dataset
@@ -1116,10 +1104,8 @@ async fn cleanup_protects_sealed_shard_current_generation_across_reversible_seal
         .await
         .unwrap();
 
-    let closed_gen1 =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, "closed.blob", b"old").await;
-    let current_gen2 =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, "reactivated.blob", b"new").await;
+    let closed_gen1 = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"old").await;
+    let current_gen2 = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, b"new").await;
 
     // Closed `gen_1` (< current_generation=2) is reclaimed immediately, while
     // `gen_2` (>= current_generation) stays protected even when Sealed because
@@ -1193,8 +1179,7 @@ async fn cleanup_protects_late_discovered_mem_wal_dir_even_when_aged() {
         .await
         .unwrap();
 
-    let aged_gen1 =
-        write_mem_wal_blob_object(&newer, &dir_id, shard_id, 1, "aged.blob", b"alive").await;
+    let aged_gen1 = write_mem_wal_blob_object(&newer, &dir_id, shard_id, 1, b"alive").await;
     MockClock::set_system_time(real_now + TimeDelta::days(10).to_std().unwrap());
 
     // Cleanup run from `stale_handle` discovers `dir_id` only during Phase 2
@@ -1252,8 +1237,7 @@ async fn cleanup_fails_closed_for_managed_blobs_on_mem_wal_read_error() {
         .await
         .unwrap();
 
-    let mem_wal_blob =
-        write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, "protected.blob", b"alive").await;
+    let mem_wal_blob = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"alive").await;
     let flat_blob = write_blob_object(&dataset, "protected-flat.blob", b"alive").await;
     let sidecar_blob = dataset
         .table_state

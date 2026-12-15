@@ -4,14 +4,15 @@
 //! Discovery and generation-based protection of managed blobs owned by live
 //! MemWAL state.
 //!
-//! MemWAL writers (`ShardWriter`) store managed blob payloads in
-//! generation-scoped directories under the base table's `_blobs/` tree:
+//! MemWAL writers (`ShardWriter`) store managed blob payloads directly under
+//! the base table's `_blobs/` directory with generation-tagged filenames:
 //!
 //! ```text
-//! {base}/_blobs/{mem_wal_dir}/{shard_id}/gen_{generation}/{uuid}.blob
+//! {base}/_blobs/{blob_uuid}.mw.{shard_id}.{generation}.blob           (legacy dir_id == "")
+//! {base}/_blobs/{blob_uuid}.mw_{dir_id}.{shard_id}.{generation}.blob  (named dir_id)
 //! ```
 //!
-//! Each generation-scoped directory is written exclusively by generation-tagged
+//! Each generation tag is written exclusively by generation-tagged
 //! `ShardWriter` entries for that generation (never by untagged
 //! `WalAppender::append` calls) and never targeted again once that generation
 //! has flushed (`current_generation > generation`) and compacted out of
