@@ -117,8 +117,21 @@ impl AddFragment {
             self.check_carries_lineage()?;
         }
         // Checked here so a later decode failure is always committed state's.
-        if let Some(RowIdMeta::Inline(data)) = &self.parts.row_id_meta {
-            read_row_ids(data).map_err(ApplyError::rejection)?;
+        match &self.parts.row_id_meta {
+            Some(RowIdMeta::Inline(data)) => {
+                let sequence = read_row_ids(data).map_err(ApplyError::rejection)?;
+                if state.uses_stable_row_ids()
+                    && sequence
+                        .row_id_range()
+                        .is_some_and(|range| state.row_id_pins_base(*range.end()))
+                {
+                    state.note_pins_base_version();
+                }
+            }
+            Some(RowIdMeta::Column) if state.uses_stable_row_ids() => {
+                state.note_pins_base_version();
+            }
+            _ => {}
         }
         let id = state.add_fragment_id(self.parts.id)?;
         if !self.parts.data_change {
@@ -248,6 +261,8 @@ impl From<&AddFragment> for pb_actions::AddFragment {
                     }
                 }),
             data_unchanged: !value.parts.data_change,
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 }
@@ -256,6 +271,11 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
     type Error = lance_core::Error;
 
     fn try_from(message: pb_actions::AddFragment) -> Result<Self> {
+        if message.clustering_id.is_some() || !message.metadata.is_empty() {
+            return Err(lance_core::Error::not_supported(
+                "AddFragment actions with clustering_id or metadata are not supported by this version of Lance",
+            ));
+        }
         Ok(Self::new_unchecked(AddFragmentParts {
             id: required(message.id, "AddFragment.id")?.try_into()?,
             physical_rows: message.physical_rows,

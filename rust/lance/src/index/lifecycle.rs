@@ -29,9 +29,7 @@ use lance_index::{
     frag_reuse::FRAG_REUSE_INDEX_NAME, is_system_index, mem_wal::MEM_WAL_INDEX_NAME,
     metrics::NoOpMetricsCollector, optimize::OptimizeOptions,
 };
-use lance_table::format::{
-    IndexDetailsType, IndexMetadata, ManifestBuildConfig, list_index_files_with_sizes,
-};
+use lance_table::format::{IndexDetailsType, IndexMetadata, list_index_files_with_sizes};
 use lance_table::io::commit::CommitConfig;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -40,9 +38,10 @@ use uuid::Uuid;
 
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
+use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use crate::index::append;
-use crate::index::create::CreateIndexBuilder;
+use crate::index::create::{CreateIndexBuilder, IndexSegmentBuilder};
 use crate::index::frag_reuse;
 use crate::index::frag_reuse::{CoverageExclusion, MissingCoverageReason};
 use crate::index::frag_reuse_reader;
@@ -76,7 +75,7 @@ use crate::index::statistics::{
 };
 use crate::index::vector;
 use crate::index::vector::details::needs_vector_details_inference;
-use crate::io::commit::{ConcurrentVersion, check_versions_since_read, commit_attempt_budget};
+use crate::io::commit::{ConcurrentVersion, commit_attempt_budget};
 use crate::session::index_caches::{
     DerivedIndexListingKey, QueryIndexListing, QueryIndexListingKey,
 };
@@ -963,8 +962,9 @@ impl std::error::Error for NotAppliedAtReadVersion {
 /// (counted from 1) of `budget` ended in `outcome`: only when another writer
 /// committed first and an attempt is left. A failed write, an unknown outcome
 /// or any other result is returned as it is.
+#[cfg(test)]
 fn decides_again(outcome: &Result<()>, attempt: u32, budget: u32) -> bool {
-    attempt < budget && matches!(outcome, Err(error) if ConcurrentVersion::caused(error))
+    lance_table_runtime::commit::can_retry_on_conflict(outcome, attempt, budget)
 }
 
 /// This build refuses to open a segment a commit would retain, so its
@@ -1657,6 +1657,7 @@ pub(in crate::index) async fn decide_segment_commit(
 #[async_trait]
 impl DatasetIndexExt for Dataset {
     type IndexBuilder<'a> = CreateIndexBuilder<'a>;
+    type SegmentBuilder<'a> = IndexSegmentBuilder<'a>;
     /// Create a builder for creating an index on columns.
     ///
     /// This returns a builder that can be configured with additional options
@@ -1701,6 +1702,15 @@ impl DatasetIndexExt for Dataset {
         params: &'a dyn IndexParams,
     ) -> CreateIndexBuilder<'a> {
         CreateIndexBuilder::new(self, columns, index_type, params)
+    }
+
+    fn index_segment_builder<'a>(
+        &'a self,
+        columns: &[&str],
+        index_type: IndexType,
+        params: &'a dyn IndexParams,
+    ) -> IndexSegmentBuilder<'a> {
+        IndexSegmentBuilder::new(self, columns, index_type, params)
     }
 
     #[instrument(skip_all)]
@@ -1986,75 +1996,57 @@ impl DatasetIndexExt for Dataset {
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
-        let entry = self.clone();
-        // A commit whose choice of segments rests on coverage derived from
-        // its snapshot lands only on that snapshot. When another writer
-        // commits first, the whole decision is made again on the latest
-        // version from the original segments, within the attempts the commit
-        // loop allows a rebasing commit.
-        let budget = commit_attempt_budget(&CommitConfig::default());
-        let result = async {
-            let mut attempt = 1;
-            loop {
-                let (transaction, requires_unchanged_snapshot) =
-                    decide_segment_commit(self, index_name, column, segments.clone()).await?;
-                if !requires_unchanged_snapshot {
-                    // The attempts left after earlier decisions, so all of
-                    // them share one budget.
-                    let commit_config = if attempt == 1 {
-                        CommitConfig::default()
-                    } else {
-                        CommitConfig {
-                            num_retries: budget - attempt + 1,
-                            ..CommitConfig::default()
+        let commit_config = CommitConfig::default();
+        let budget = commit_attempt_budget(&commit_config);
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let last_read_version = std::sync::atomic::AtomicU64::new(self.manifest.version);
+        let committed = Box::pin(
+            CommitBuilder::new(Arc::new(self.clone()))
+                .with_max_retries(commit_config.num_retries)
+                .with_experimental_composite_operations(true)
+                .execute_with_decision(|dataset| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    last_read_version.store(
+                        dataset.manifest.version,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let segments = segments.clone();
+                    async move {
+                        let (transaction, requires_unchanged_version) =
+                            decide_segment_commit(&dataset, index_name, column, segments).await?;
+                        let prepared = PreparedCommit::new(transaction);
+                        if requires_unchanged_version {
+                            Ok(CommitDecision::PinnedToReadVersion(prepared))
+                        } else {
+                            Ok(CommitDecision::Rebaseable(prepared))
                         }
-                    };
-                    return self
-                        .apply_commit(transaction, &Default::default(), &commit_config)
-                        .await;
-                }
-                let read_version = self.manifest.version;
-                let build_config = ManifestBuildConfig::default();
-                let outcome = self
-                    .apply_commit_with_expected_latest_version(
-                        transaction.clone(),
-                        &build_config,
-                        &Default::default(),
-                        Some(read_version),
-                    )
-                    .await;
-                if decides_again(&outcome, attempt, budget) {
-                    attempt += 1;
-                    // The next decision runs on exactly the versions checked
-                    // here; a conflict ends the call.
-                    *self = check_versions_since_read(self, &transaction, &build_config).await?;
-                    continue;
-                }
-                return match outcome {
-                    Err(error) if ConcurrentVersion::caused(&error) => {
-                        let version = match error.find_root() {
-                            Error::RetryableCommitConflict { version, .. } => *version,
-                            _ => read_version,
-                        };
-                        Err(Error::retryable_commit_conflict_source(
-                            version,
-                            Box::new(NotAppliedAtReadVersion {
-                                index_name: index_name.to_owned(),
-                                read_version,
-                                attempts: attempt,
-                                source: error,
-                            }),
-                        ))
                     }
-                    other => other,
+                }),
+        )
+        .await
+        .map_err(|error| {
+            let last_read_version = last_read_version.load(std::sync::atomic::Ordering::Relaxed);
+            let attempts = attempts.load(std::sync::atomic::Ordering::Relaxed);
+            if ConcurrentVersion::caused(&error) {
+                let version = match error.find_root() {
+                    Error::RetryableCommitConflict { version, .. } => *version,
+                    _ => last_read_version,
                 };
+                Error::retryable_commit_conflict_source(
+                    version,
+                    Box::new(NotAppliedAtReadVersion {
+                        index_name: index_name.to_owned(),
+                        read_version: last_read_version,
+                        attempts: attempts.min(budget),
+                        source: error,
+                    }),
+                )
+            } else {
+                error
             }
-        }
-        .await;
-        if result.is_err() {
-            *self = entry;
-        }
-        result
+        })?;
+        *self = committed;
+        Ok(())
     }
 
     async fn load_scalar_index<'a, 'b>(

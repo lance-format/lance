@@ -17,6 +17,7 @@ use itertools::Itertools;
 use lance_core::Result;
 use lance_core::cache::{Context, DeepSizeOf, LanceCache, WeakLanceCache};
 use lance_core::error::Error;
+use lance_core::utils::io_stats::IoStatsRecorder;
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
@@ -381,6 +382,7 @@ impl FullZipScheduler {
         num_rows: u64,
         details: Arc<FullZipDecodeDetails>,
         bits_per_offset: u8,
+        stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> PageLoadTask {
         let load_task = async move {
             let buffers = io_future.await?;
@@ -388,7 +390,7 @@ impl FullZipScheduler {
                 .into_iter()
                 .map(|bytes| LanceBuffer::from_bytes(bytes, 1))
                 .collect::<VecDeque<_>>();
-            Self::create_decoder(details, data, num_rows, bits_per_offset)
+            Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
         PageLoadTask {
@@ -403,6 +405,7 @@ impl FullZipScheduler {
         data: VecDeque<LanceBuffer>,
         num_rows: u64,
         bits_per_offset: u8,
+        stats: Option<&dyn IoStatsRecorder>,
     ) -> Result<Box<dyn StructuralPageDecoder>> {
         match &details.value_decompressor {
             PerValueDecompressor::Fixed(decompressor) => {
@@ -433,6 +436,7 @@ impl FullZipScheduler {
                     num_rows,
                     bits_per_offset,
                     bits_per_offset,
+                    stats,
                 )?))
             }
         }
@@ -686,6 +690,7 @@ impl FullZipScheduler {
         let priority = self.priority;
         let details = self.details.clone();
         let bits_per_offset = self.bits_per_offset;
+        let stats = io.scoped_io_stats();
 
         if !allow_full_buffer && Self::covers_entire_page(ranges, self.rows_in_page) {
             let full_range = self.data_buf_position..(self.data_buf_position + self.data_buf_size);
@@ -698,7 +703,7 @@ impl FullZipScheduler {
                 };
                 let read_ranges = vec![full_range];
                 let data = source.fetch(&read_ranges, priority).await?;
-                Self::create_decoder(details, data, num_rows, bits_per_offset)
+                Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
             }
             .boxed();
             return Ok(PageLoadTask {
@@ -730,6 +735,7 @@ impl FullZipScheduler {
                 num_rows,
                 details,
                 bits_per_offset,
+                stats,
             ));
         }
 
@@ -759,7 +765,7 @@ impl FullZipScheduler {
             )?;
             let source = FullZipReadSource::Remote(value_io);
             let data = source.fetch(&byte_ranges, priority).await?;
-            Self::create_decoder(details, data, num_rows, bits_per_offset)
+            Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
         Ok(PageLoadTask {
@@ -783,6 +789,7 @@ impl FullZipScheduler {
         let priority = self.priority;
         let details = self.details.clone();
         let bits_per_offset = self.bits_per_offset;
+        let stats = io.scoped_io_stats();
         let shard_io = io.with_bypass_backpressure().unwrap_or_else(|| io.clone());
 
         if let Some(cached_state) = &self.cached_state {
@@ -799,7 +806,7 @@ impl FullZipScheduler {
                     .into_iter()
                     .map(|bytes| LanceBuffer::from_bytes(bytes, 1))
                     .collect::<VecDeque<_>>();
-                Self::create_decoder(details, data, num_rows, bits_per_offset)
+                Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
             }
             .boxed();
             return Ok(PageLoadTask {
@@ -825,7 +832,7 @@ impl FullZipScheduler {
             )?;
             let source = FullZipReadSource::Remote(shard_io);
             let data = source.fetch(&byte_ranges, priority).await?;
-            Self::create_decoder(details, data, num_rows, bits_per_offset)
+            Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
         }
         .boxed();
         Ok(PageLoadTask {
@@ -861,17 +868,19 @@ impl FullZipScheduler {
         };
         let details = self.details.clone();
         let bits_per_offset = self.bits_per_offset;
+        let stats = io.scoped_io_stats();
         let decoder_fut = match schedule {
             ValueTileSchedule::Ready(data) => std::future::ready(Self::create_decoder(
                 details,
                 data,
                 num_rows,
                 bits_per_offset,
+                stats.as_deref(),
             ))
             .boxed(),
             ValueTileSchedule::Pending(load_fut) => async move {
                 let data = load_fut.await?;
-                Self::create_decoder(details, data, num_rows, bits_per_offset)
+                Self::create_decoder(details, data, num_rows, bits_per_offset, stats.as_deref())
             }
             .boxed(),
         };
@@ -907,6 +916,66 @@ impl FullZipScheduler {
         } else {
             self.schedule_ranges_simple(ranges, io, tile_fill_budget, allow_full_buffer)
         }
+    }
+
+    // If the I/O layer would already read a single span, gather small fixed-width
+    // records directly from it. Otherwise it splits the span into one buffer per
+    // range and the decoder has to unzip and decompress each buffer separately.
+    fn read_fixed_ranges(
+        &self,
+        io: &Arc<dyn EncodingsIo>,
+        ranges: Vec<Range<u64>>,
+        rows: u64,
+        stride: u64,
+    ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+        let gap = io.coalesce_gap();
+        if let [first, .., last] = ranges.as_slice()
+            && let Some(limit) = io.max_single_prefetch_size()
+            && let Some(span_len) = last.end.checked_sub(first.start)
+            && span_len <= limit
+            && let Some(selected) = rows
+                .checked_mul(stride)
+                .and_then(|n| usize::try_from(n).ok())
+            // Bound the extra copy by the space already used by range metadata.
+            && selected <= std::mem::size_of_val(ranges.as_slice())
+            && ranges.windows(2).all(|pair| {
+                pair[1]
+                    .start
+                    .checked_sub(pair[0].end)
+                    .is_some_and(|distance| distance <= gap)
+            })
+        {
+            let start = first.start;
+            let span = start..last.end;
+            let read = io.submit_request(vec![span], self.priority);
+            return async move {
+                let buffers = read.await?;
+                let [data] = buffers.as_slice() else {
+                    return Err(Error::internal(format!(
+                        "Expected one full-zip buffer, received {}",
+                        buffers.len()
+                    )));
+                };
+                if data.len() as u64 != span_len {
+                    return Err(Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!(
+                            "Expected {span_len} bytes for full-zip selection, received {}",
+                            data.len()
+                        ),
+                    ));
+                }
+                let mut packed = Vec::with_capacity(selected);
+                for range in ranges {
+                    packed.extend_from_slice(
+                        &data[(range.start - start) as usize..(range.end - start) as usize],
+                    );
+                }
+                Ok(vec![Bytes::from(packed)])
+            }
+            .boxed();
+        }
+        io.submit_request(ranges, self.priority)
     }
 
     // In the simple case there is no repetition and we just have large fixed-width
@@ -963,7 +1032,7 @@ impl FullZipScheduler {
             let details = self.details.clone();
             let bits_per_offset = self.bits_per_offset;
             let decoder_fut = async move {
-                Self::create_decoder(details, VecDeque::new(), num_rows, bits_per_offset)
+                Self::create_decoder(details, VecDeque::new(), num_rows, bits_per_offset, None)
             }
             .boxed();
             return Ok(vec![PageLoadTask {
@@ -1027,12 +1096,14 @@ impl FullZipScheduler {
             )? {
                 return Ok(vec![task]);
             }
-            let io_future = io.submit_request(byte_ranges, self.priority);
+            let io_future =
+                self.read_fixed_ranges(io, byte_ranges, group_rows, total_bytes_per_value);
             return Ok(vec![Self::create_page_load_task(
                 io_future,
                 group_rows,
                 self.details.clone(),
                 self.bits_per_offset,
+                None,
             )]);
         }
 
@@ -1055,6 +1126,7 @@ impl FullZipScheduler {
                     group_rows,
                     self.details.clone(),
                     self.bits_per_offset,
+                    None,
                 )
             } else {
                 // Lazy follow-up shards are only polled once the decoder is
@@ -1072,7 +1144,7 @@ impl FullZipScheduler {
                         .into_iter()
                         .map(|bytes| LanceBuffer::from_bytes(bytes, 1))
                         .collect::<VecDeque<_>>();
-                    Self::create_decoder(details, data, group_rows, bits_per_offset)
+                    Self::create_decoder(details, data, group_rows, bits_per_offset, None)
                 }
                 .boxed();
                 PageLoadTask {
@@ -1715,7 +1787,34 @@ enum VariableFullZipRowIndex {
         data_starts: Vec<usize>,
         offset_starts: Vec<usize>,
         visible_item_counts: Vec<u64>,
+        // The lookup tables never move into Arrow output.
+        _reservation: Option<Box<dyn Debug + Send + Sync>>,
     },
+}
+
+impl VariableFullZipRowIndex {
+    fn indexed(rows: u64, stats: Option<&dyn IoStatsRecorder>) -> Result<Self> {
+        let overflow = || {
+            Error::corrupt_file_named(
+                "variable_full_zip",
+                format!("row index size overflows for {rows} rows"),
+            )
+        };
+        let entries = usize::try_from(rows)
+            .ok()
+            .and_then(|rows| rows.checked_add(1))
+            .ok_or_else(overflow)?;
+        let entry_bytes = 3 * size_of::<usize>() + size_of::<u64>();
+        let bytes = entries.checked_mul(entry_bytes).ok_or_else(overflow)?;
+        let reservation = stats.and_then(|stats| stats.reserve_intermediate(bytes as u64));
+        Ok(Self::Indexed {
+            repdef_starts: Vec::with_capacity(entries),
+            data_starts: Vec::with_capacity(entries),
+            offset_starts: Vec::with_capacity(entries),
+            visible_item_counts: Vec::with_capacity(entries),
+            _reservation: reservation,
+        })
+    }
 }
 
 /// A decoder for full-zip encoded data when the data has a variable-width
@@ -1856,6 +1955,7 @@ impl VariableFullZipDecoder {
         num_rows: u64,
         in_bits_per_length: u8,
         out_bits_per_offset: u8,
+        stats: Option<&dyn IoStatsRecorder>,
     ) -> Result<Self> {
         let decompressor = match details.value_decompressor {
             PerValueDecompressor::Variable(ref d) => d.clone(),
@@ -1873,6 +1973,7 @@ impl VariableFullZipDecoder {
                 num_rows,
                 in_bits_per_length,
                 out_bits_per_offset,
+                stats,
             );
         }
         // Writers before #9018 could put one zero byte before each value of a NIL page
@@ -1886,6 +1987,7 @@ impl VariableFullZipDecoder {
             num_rows,
             in_bits_per_length,
             out_bits_per_offset,
+            stats,
         )
         .or_else(|error| {
             let padded = FullZipDecodeDetails {
@@ -1899,6 +2001,7 @@ impl VariableFullZipDecoder {
                 num_rows,
                 in_bits_per_length,
                 out_bits_per_offset,
+                stats,
             )
             .map_err(|_| error)
         })
@@ -1911,6 +2014,7 @@ impl VariableFullZipDecoder {
         num_rows: u64,
         in_bits_per_length: u8,
         out_bits_per_offset: u8,
+        stats: Option<&dyn IoStatsRecorder>,
     ) -> Result<Self> {
         debug_assert!(
             !details.is_padded || matches!(details.ctrl_word_parser, ControlWordParser::NIL),
@@ -1923,13 +2027,7 @@ impl VariableFullZipDecoder {
         let row_index = if is_flat {
             VariableFullZipRowIndex::Flat
         } else {
-            let cap = (num_rows as usize).saturating_add(1);
-            VariableFullZipRowIndex::Indexed {
-                repdef_starts: Vec::with_capacity(cap),
-                data_starts: Vec::with_capacity(cap),
-                offset_starts: Vec::with_capacity(cap),
-                visible_item_counts: Vec::with_capacity(cap),
-            }
+            VariableFullZipRowIndex::indexed(num_rows, stats)?
         };
 
         let mut decoder = Self {
@@ -2316,6 +2414,7 @@ impl VariableFullZipDecoder {
             data_starts,
             offset_starts,
             visible_item_counts,
+            ..
         } = &mut self.row_index
         else {
             unreachable!()
@@ -2926,11 +3025,15 @@ impl DecodePageTask for FixedFullZipDecodeTask {
         let mut data_builder = DataBlockBuilder::with_capacity_estimate(estimated_size_bytes);
 
         if self.details.bytes_per_word() == 0 {
-            // Fast path, no need to unzip because there is no rep/def
-            //
-            // We decompress each buffer and add it to our output buffer
-            for task_item in self.data.into_iter() {
-                let PerValueDataBlock::Fixed(fixed_data) = task_item.data else {
+            let repdef = RepDefUnraveler::new(
+                None,
+                None,
+                self.details.def_meaning.clone(),
+                self.num_rows as u64,
+            );
+            let single = self.data.len() == 1;
+            for task_item in self.data {
+                let PerValueDataBlock::Fixed(mut fixed_data) = task_item.data else {
                     unreachable!()
                 };
                 let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor
@@ -2938,20 +3041,34 @@ impl DecodePageTask for FixedFullZipDecodeTask {
                     unreachable!()
                 };
                 debug_assert_eq!(fixed_data.num_values, task_item.rows_in_buf);
-                let decompressed = decompressor.decompress(fixed_data, task_item.rows_in_buf)?;
-                data_builder.append(&decompressed, 0..task_item.rows_in_buf)?;
+                let mut reuse = false;
+                if single && fixed_data.data.len() as u64 == estimated_size_bytes {
+                    // Keep slices intact for the codec. Only probe ownership of
+                    // a complete allocation, since custom owners can hide capacity.
+                    let input = fixed_data.data.into_buffer();
+                    fixed_data.data = if input.ptr_offset() == 0 && input.len() == input.capacity()
+                    {
+                        match input.into_mutable() {
+                            Ok(buffer) => {
+                                reuse = true;
+                                arrow_buffer::Buffer::from(buffer).into()
+                            }
+                            Err(input) => input.into(),
+                        }
+                    } else {
+                        input.into()
+                    };
+                }
+                let data = decompressor.decompress(fixed_data, task_item.rows_in_buf)?;
+                if reuse && data.num_values() == self.num_rows as u64 {
+                    return Ok(DecodedPage { data, repdef });
+                }
+                data_builder.append(&data, 0..task_item.rows_in_buf)?;
             }
-
-            let unraveler = RepDefUnraveler::new(
-                None,
-                None,
-                self.details.def_meaning.clone(),
-                self.num_rows as u64,
-            );
 
             Ok(DecodedPage {
                 data: data_builder.finish(),
-                repdef: unraveler,
+                repdef,
             })
         } else {
             // Slow path, unzipping needed
@@ -3044,7 +3161,8 @@ pub(super) mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        Array, FixedSizeListArray, Float32Array, StringArray, UInt8Array, make_array,
+        Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, StringArray, UInt8Array,
+        make_array,
     };
     use arrow_schema::{DataType, Field as ArrowField};
 
@@ -3067,6 +3185,8 @@ pub(super) mod tests {
     };
     use crate::encodings::physical::constant::ConstantDecompressor;
     use crate::encodings::physical::fsst::FsstPerValueEncoder;
+    #[cfg(feature = "zstd")]
+    use crate::encodings::physical::general::FixedWidthGeneralPerValueCompressor;
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::metadata::compressive_encoding::Compression;
     use crate::repdef::{ControlWordParser, DefinitionInterpretation};
@@ -3321,8 +3441,11 @@ pub(super) mod tests {
         ));
     }
 
-    #[test]
-    fn test_fixed_fullzip_decode_preallocates_exact_output_size() {
+    #[rstest]
+    #[case::multiple(None)]
+    #[case::prefix(Some(0))]
+    #[case::suffix(Some(4096))]
+    fn test_fixed_fullzip_decode_preallocates_exact_output_size(#[case] start: Option<usize>) {
         #[derive(Debug)]
         struct IdentityFixedDecompressor;
 
@@ -3333,6 +3456,8 @@ pub(super) mod tests {
                 num_rows: u64,
             ) -> crate::Result<DataBlock> {
                 assert_eq!(data.num_values, num_rows);
+                assert_eq!(data.data.len(), num_rows as usize * 4);
+                assert!(data.data.iter().all(|&byte| byte == 7));
                 Ok(DataBlock::FixedWidth(data))
             }
 
@@ -3345,9 +3470,9 @@ pub(super) mod tests {
             }
         }
 
-        let make_item = |num_rows: u64| FullZipDecodeTaskItem {
+        let make_item = |num_rows: u64, data: LanceBuffer| FullZipDecodeTaskItem {
             data: PerValueDataBlock::Fixed(FixedWidthDataBlock {
-                data: LanceBuffer::from(vec![7_u8; num_rows as usize * 4]),
+                data,
                 bits_per_value: 32,
                 num_values: num_rows,
                 block_info: BlockInfo::new(),
@@ -3356,14 +3481,21 @@ pub(super) mod tests {
         };
 
         let num_rows = 512;
-        let decoded = decode_fixed_fullzip_no_levels(
-            Arc::new(IdentityFixedDecompressor),
-            vec![make_item(128), make_item(384)],
-            num_rows,
-            4,
-        );
-        let values = decoded.as_fixed_width_ref().unwrap();
         let expected_size = num_rows * 4;
+        let items = if let Some(start) = start {
+            let mut bytes = vec![0xff; expected_size + 4096];
+            bytes[start..start + expected_size].fill(7);
+            let slice = LanceBuffer::from(bytes).slice_with_length(start, expected_size);
+            vec![make_item(num_rows as u64, slice)]
+        } else {
+            vec![
+                make_item(128, LanceBuffer::from(vec![7; 128 * 4])),
+                make_item(384, LanceBuffer::from(vec![7; 384 * 4])),
+            ]
+        };
+        let decoded =
+            decode_fixed_fullzip_no_levels(Arc::new(IdentityFixedDecompressor), items, num_rows, 4);
+        let values = decoded.as_fixed_width_ref().unwrap();
         assert_eq!(values.data.len(), expected_size);
         assert_eq!(values.data.clone().into_buffer().capacity(), expected_size);
     }
@@ -3415,14 +3547,20 @@ pub(super) mod tests {
         assert_eq!(values.data.len(), num_rows * 4);
     }
 
-    #[test]
-    fn test_fixed_fullzip_real_fsl_preallocates_exact_output_size() {
+    #[rstest]
+    fn test_fixed_fullzip_real_fsl_reuses_only_compact_input(
+        #[values("owned", "shared", "custom", "prefix", "suffix")] ownership: &str,
+        #[values(false, true)] packed: bool,
+    ) {
         let num_rows = 64;
         let dimension = 32;
-        let items = Arc::new(Float32Array::from_iter_values(
-            (0..num_rows * dimension).map(|value| value as f32),
-        ));
-        let item_field = Arc::new(ArrowField::new("item", DataType::Float32, false));
+        let indices = 0..num_rows * dimension;
+        let items: ArrayRef = if packed {
+            Arc::new(BooleanArray::from_iter(indices.map(|i| Some(i % 3 == 0))))
+        } else {
+            Arc::new(Float32Array::from_iter_values(indices.map(|i| i as f32)))
+        };
+        let item_field = Arc::new(ArrowField::new("item", items.data_type().clone(), false));
         let sample = FixedSizeListArray::new(item_field, dimension as i32, items, None);
 
         let (data, compression) = PerValueCompressor::compress(
@@ -3434,7 +3572,41 @@ pub(super) mod tests {
             panic!("expected fixed-size-list compression");
         };
         let decompressor = ValueDecompressor::from_fsl(fsl.as_ref()).unwrap();
-        let expected_size = num_rows * dimension * size_of::<f32>();
+        let row_bytes = if packed {
+            dimension / 8
+        } else {
+            dimension * size_of::<f32>()
+        };
+        let expected_size = num_rows * row_bytes;
+        let PerValueDataBlock::Fixed(mut plane) = data else {
+            panic!("expected fixed-width value plane");
+        };
+        let mut owner = None;
+        plane.data = match ownership {
+            "owned" => plane.data.deep_copy(),
+            "shared" => plane.data,
+            "custom" => {
+                let mut bytes = plane.data.to_vec();
+                bytes.resize(expected_size + 4096, 0);
+                let backing: Arc<[u8]> = bytes.into();
+                owner = Some(Arc::downgrade(&backing));
+                // Slice before wrapping so Arrow cannot see the owner's extra capacity.
+                let visible = bytes::Bytes::from_owner(backing).slice(..expected_size);
+                let input = LanceBuffer::from_bytes(visible, 1);
+                assert_eq!(input.clone().into_buffer().capacity(), expected_size);
+                input
+            }
+            "prefix" | "suffix" => {
+                let start = if ownership == "prefix" { 0 } else { 4096 };
+                let mut bytes = vec![0; expected_size + 4096];
+                bytes[start..start + expected_size].copy_from_slice(&plane.data);
+                LanceBuffer::from(bytes).slice_with_length(start, expected_size)
+            }
+            _ => unreachable!(),
+        };
+        let alias = (ownership == "shared").then(|| plane.data.clone());
+        let input = plane.data.as_ptr();
+        let data = PerValueDataBlock::Fixed(plane);
         assert_eq!(
             FixedPerValueDecompressor::decoded_size_bytes(&decompressor, num_rows as u64),
             Some(expected_size as u64)
@@ -3447,10 +3619,13 @@ pub(super) mod tests {
                 rows_in_buf: num_rows as u64,
             }],
             num_rows,
-            dimension * size_of::<f32>(),
+            row_bytes,
         );
         let fsl = decoded.as_fixed_size_list_ref().unwrap();
         let values = fsl.child.as_fixed_width_ref().unwrap();
+        assert_eq!(values.data.as_ptr() == input, ownership == "owned");
+        assert!(owner.is_none_or(|weak| weak.upgrade().is_none()));
+        drop(alias);
         assert_eq!(values.data.len(), expected_size);
         assert_eq!(values.data.clone().into_buffer().capacity(), expected_size);
 
@@ -3861,6 +4036,14 @@ pub(super) mod tests {
     }
 
     impl crate::EncodingsIo for RecordingScheduler {
+        fn coalesce_gap(&self) -> u64 {
+            40
+        }
+
+        fn max_single_prefetch_size(&self) -> Option<u64> {
+            Some(512)
+        }
+
         fn submit_request(
             &self,
             ranges: Vec<std::ops::Range<u64>>,
@@ -4288,10 +4471,15 @@ pub(super) mod tests {
         compressor: &dyn PerValueCompressor,
         values: &[&str],
     ) -> VariableFullZipDecoder {
-        use crate::repdef::{ControlWordParser, DefinitionInterpretation};
-
         let array = StringArray::from_iter_values(values.iter().copied());
-        let (encoded, encoding) = compressor.compress(DataBlock::from_array(array)).unwrap();
+        compressed_full_zip_page(compressor, DataBlock::from_array(array))
+    }
+
+    fn compressed_full_zip_page(
+        compressor: &dyn PerValueCompressor,
+        values: DataBlock,
+    ) -> VariableFullZipDecoder {
+        let (encoded, encoding) = compressor.compress(values).unwrap();
         let PerValueDataBlock::Variable(encoded) = encoded else {
             panic!("variable-width compressor returned a fixed-width block");
         };
@@ -4346,11 +4534,47 @@ pub(super) mod tests {
         VariableFullZipDecoder::new(
             details,
             std::collections::VecDeque::from([LanceBuffer::from(zipped)]),
-            values.len() as u64,
+            encoded.num_values,
             32,
             32,
+            None,
         )
         .unwrap()
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_fullzip_general_rows_share_page_only_until_decode() {
+        let rows = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+            4,
+            Arc::new(UInt8Array::from_iter_values(0..12)),
+            None,
+        );
+        let compressor = FixedWidthGeneralPerValueCompressor::new(CompressionConfig::new(
+            CompressionScheme::Zstd,
+            Some(0),
+        ));
+        let mut decoder =
+            compressed_full_zip_page(&compressor, DataBlock::from_array(rows.clone()));
+        let page = decoder.data.clone().into_buffer();
+        let task = decoder.drain(2).unwrap();
+        drop(decoder);
+        assert!(page.strong_count() > 1, "partial drain copied the frames");
+
+        let decoded = task.decode().unwrap();
+        assert_eq!(
+            page.strong_count(),
+            1,
+            "output retained the compressed page"
+        );
+        let actual = make_array(
+            decoded
+                .data
+                .into_arrow(rows.data_type().clone(), true)
+                .unwrap(),
+        );
+        assert_eq!(actual.as_ref(), &rows.slice(0, 2));
     }
 
     #[cfg(feature = "zstd")]
@@ -4473,6 +4697,7 @@ pub(super) mod tests {
             1,
             bits_per_offset,
             bits_per_offset,
+            None,
         )
     }
 
@@ -4543,6 +4768,7 @@ pub(super) mod tests {
                 num_rows,
                 32,
                 32,
+                None,
             )
             .unwrap()
         };
@@ -4584,6 +4810,7 @@ pub(super) mod tests {
             2,
             32,
             32,
+            None,
         )
         .expect_err("non-zero padding must not decode");
         assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
@@ -4853,7 +5080,7 @@ pub(super) mod tests {
             bits_rep: 200,
             bits_def: 100,
             details: Some(metadata::full_zip_layout::Details::BitsPerValue(32)),
-            value_compression: Some(EncodingUtils::flat(32, None)),
+            value_compression: Some(EncodingUtils::flat(32)),
             ..Default::default()
         };
         let error = FullZipScheduler::try_new(
@@ -4962,7 +5189,11 @@ pub(super) mod tests {
             rows_in_page,
             bits_per_offset: 32,
             details: Arc::new(FullZipDecodeDetails {
-                value_decompressor: PerValueDecompressor::Fixed(Arc::new(UnusedFixedDecompressor)),
+                value_decompressor: PerValueDecompressor::Fixed(Arc::new(
+                    ValueDecompressor::from_flat(&crate::format::metadata::Flat {
+                        bits_per_value: 32,
+                    }),
+                )),
                 def_meaning: Arc::new([crate::repdef::DefinitionInterpretation::AllValidItem]),
                 ctrl_word_parser: crate::repdef::ControlWordParser::new(0, 0),
                 is_padded: false,
@@ -5003,6 +5234,40 @@ pub(super) mod tests {
             let _ = tasks.into_iter().next().unwrap().decoder_fut.await.unwrap();
         }
         assert_eq!(io.requests().len(), expected_point_reads);
+
+        // A take with small gaps fits one physical read. Tile hits should
+        // continue to serve these same rows without another read.
+        io.requests.lock().unwrap().clear();
+        let rows = [2_u64, 12, 22, 32, 42, 52, 62];
+        let ranges = rows.map(|row| row..row + 1);
+        let task = scheduler
+            .schedule_ranges(&ranges, &io_dyn)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut decoder = task.decoder_fut.await.unwrap();
+        let mut actual = Vec::new();
+        for count in [4, 3] {
+            let page = decoder.drain(count).unwrap().decode().unwrap();
+            let values = page.data.as_fixed_width_ref().unwrap();
+            actual.extend_from_slice(values.data.borrow_to_typed_view::<u32>().as_ref());
+        }
+        assert_eq!(actual, rows.map(|row| row as u32));
+        if policy.caches_value_tiles() {
+            assert!(io.requests().is_empty());
+        } else {
+            assert_eq!(
+                io.requests(),
+                vec![vec![data_start + 8..data_start + 63 * row_bytes]]
+            );
+            // Keep separate ranges for a wide gap or a copy larger than
+            // the range descriptors, even when the span fits in one read.
+            for ranges in [&[2..3, 62..63], &[2..7, 9..14]] {
+                io.requests.lock().unwrap().clear();
+                scheduler.schedule_ranges(ranges, &io_dyn).unwrap();
+                assert_eq!(io.requests()[0].len(), ranges.len());
+            }
+        }
     }
 
     #[tokio::test]

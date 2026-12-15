@@ -341,7 +341,7 @@ mod tests {
         let (packed, packed_flags) =
             RepetitionIndex::flat((0, golden.len() as u64), 2, Some(65539))
                 .unwrap()
-                .with_encoding(&EncodingUtils::flat(32, None), 16)
+                .with_encoding(&EncodingUtils::flat(32), 16)
                 .unwrap()
                 .decode(Some(golden), 4)
                 .unwrap();
@@ -404,7 +404,7 @@ mod tests {
     ) {
         let index = RepetitionIndex::flat((0, bytes.len() as u64), depth, Some(rows))
             .unwrap()
-            .with_encoding(&EncodingUtils::flat(32, None), 4)
+            .with_encoding(&EncodingUtils::flat(32), 4)
             .unwrap();
         let error = index
             .decode(Some(Bytes::from_static(bytes)), 1)
@@ -424,21 +424,21 @@ mod tests {
 
         let error = RepetitionIndex::flat((0, 1), u16::MAX, Some(1))
             .unwrap()
-            .with_encoding(&EncodingUtils::flat(32, None), u64::MAX - 3)
+            .with_encoding(&EncodingUtils::flat(32), u64::MAX - 3)
             .unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(error.to_string().contains("packed value count overflows"));
 
         let error = RepetitionIndex::flat((0, 0), 1, Some(1))
             .unwrap()
-            .with_encoding(&EncodingUtils::flat(32, None), 4)
+            .with_encoding(&EncodingUtils::flat(32), 4)
             .unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(error.to_string().contains("payload requirement"));
 
         let error = RepetitionIndex::flat((0, 8), 1, Some(1))
             .unwrap()
-            .with_encoding(&EncodingUtils::flat(64, None), 4)
+            .with_encoding(&EncodingUtils::flat(64), 4)
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("expected 32"));
@@ -446,7 +446,7 @@ mod tests {
         // A packed descriptor needs the 2.3 dense Planar page that declares its rows.
         let error = RepetitionIndex::flat((0, 4), 1, None)
             .unwrap()
-            .with_encoding(&EncodingUtils::flat(32, None), 4)
+            .with_encoding(&EncodingUtils::flat(32), 4)
             .unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(

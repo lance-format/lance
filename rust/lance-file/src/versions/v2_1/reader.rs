@@ -4,7 +4,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use lance_core::{Error, Result, datatypes::Schema};
-use lance_encoding::{decoder::ColumnInfo, format::pb21};
+use lance_encoding::{
+    decoder::{ColumnInfo, PageEncoding},
+    format::pb21,
+};
 
 use crate::{
     format::pbfile,
@@ -40,11 +43,29 @@ fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result
     use pb21::compressive_encoding::Compression;
 
     match encoding.compression.as_ref() {
-        Some(Compression::Flat(_)) | Some(Compression::Constant(_)) => Ok(()),
+        Some(Compression::Flat(flat)) => {
+            if flat.data.is_some() {
+                return Err(Error::invalid_input_source(
+                    "Lance v2.1 Flat encoding cannot contain leaf buffer compression".into(),
+                ));
+            }
+            Ok(())
+        }
+        Some(Compression::Constant(_)) => Ok(()),
         Some(Compression::InlineBitpacking(bitpacking)) => {
+            if bitpacking.values.is_some() {
+                return Err(Error::invalid_input_source(
+                    "Lance v2.1 InlineBitpacking cannot contain leaf buffer compression".into(),
+                ));
+            }
             reject_wide_bitpacking(bitpacking.uncompressed_bits_per_value)
         }
         Some(Compression::Variable(variable)) => {
+            if variable.values.is_some() {
+                return Err(Error::invalid_input_source(
+                    "Lance v2.1 Variable encoding cannot contain leaf buffer compression".into(),
+                ));
+            }
             let offsets = required(variable.offsets.as_deref(), "variable offsets")?;
             validate_compressive_encoding(offsets)?;
             if !matches!(offsets.compression.as_ref(), Some(Compression::Flat(_))) {
@@ -184,7 +205,8 @@ pub fn decode_column(
         .map(|(page_index, page)| {
             let page_layout = structural::decode_page_layout(column_index, page_index, page)?;
             validate_page_layout(&page_layout)?;
-            structural::build_page_info(column_index, page_index, page, page_layout)
+            let encoding = PageEncoding::try_from(page_layout)?;
+            structural::build_page_info(column_index, page_index, page, encoding)
         })
         .collect::<Result<Vec<_>>>()?;
     structural::build_column_info(column_index, metadata, page_infos)
@@ -403,5 +425,43 @@ mod grammar_tests {
                 .to_string()
                 .contains("Generic variable offsets require Lance v2.3")
         );
+    }
+
+    #[rstest::rstest]
+    #[case::flat_data(Compression::Flat(pb21::Flat {
+        bits_per_value: 32,
+        data: Some(pb21::BufferCompression::default()),
+    }))]
+    #[case::variable_values(Compression::Variable(Box::new(pb21::Variable {
+        offsets: Some(Box::new(CompressiveEncoding {
+            compression: Some(Compression::Flat(pb21::Flat {
+                bits_per_value: 32,
+                data: None,
+            })),
+        })),
+        values: Some(pb21::BufferCompression::default()),
+    })))]
+    #[case::inline_bitpacking_values(Compression::InlineBitpacking(pb21::InlineBitpacking {
+        uncompressed_bits_per_value: 32,
+        values: Some(pb21::BufferCompression::default()),
+    }))]
+    #[case::fsl_flat_data(Compression::FixedSizeList(Box::new(pb21::FixedSizeList {
+        items_per_value: 4,
+        has_validity: false,
+        values: Some(Box::new(CompressiveEncoding {
+            compression: Some(Compression::Flat(pb21::Flat {
+                bits_per_value: 32,
+                data: Some(pb21::BufferCompression::default()),
+            })),
+        })),
+    })))]
+    fn rejects_leaf_buffer_compression(#[case] compression: Compression) {
+        let encoding = CompressiveEncoding {
+            compression: Some(compression),
+        };
+        assert!(matches!(
+            validate_compressive_encoding(&encoding),
+            Err(Error::InvalidInput { .. })
+        ));
     }
 }

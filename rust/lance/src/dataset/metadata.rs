@@ -292,6 +292,10 @@ mod tests {
 
     #[async_trait]
     impl CommitHandler for AppendBeforeCommit {
+        fn is_manifest_write_once(&self) -> bool {
+            self.inner.is_manifest_write_once()
+        }
+
         async fn commit(
             &self,
             manifest: &mut Manifest,

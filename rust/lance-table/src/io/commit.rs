@@ -1205,6 +1205,14 @@ pub trait CommitHandler: Debug + Send + Sync {
         object_store: &'a ObjectStore,
         since_version: u64,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
+        if self.version_tag_resolver().is_some() {
+            return futures::stream::once(async {
+                Err(Error::not_supported_source(
+                    "A managed commit handler must list registered manifest locations".into(),
+                ))
+            })
+            .boxed();
+        }
         default_list_manifest_locations_since(base_path, object_store, since_version)
     }
 

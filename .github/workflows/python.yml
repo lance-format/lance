@@ -83,13 +83,13 @@ jobs:
         run: uv lock --check
       - name: Install linting tools
         run: |
-          pip install ruff==0.11.2 tensorflow tqdm ray[data] pyright datasets polars[pyarrow,pandas] lance-namespace
+          pip install ruff==0.11.2 tensorflow tqdm ray[data] ty==1.4.0 datasets polars[pyarrow,pandas] lance-namespace pytest==8.4.2 pillow==11.3.0
           pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Lint Python
         run: |
           ruff format --check --diff python
           ruff check python
-          pyright
+          ty check
 
   lint-rust:
     timeout-minutes: 45

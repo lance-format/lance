@@ -14,6 +14,7 @@
 package org.lance.file;
 
 import org.lance.JniLoader;
+import org.lance.Utils;
 import org.lance.util.Range;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -109,7 +110,8 @@ public class LanceFileReader implements AutoCloseable {
   }
 
   /**
-   * Get the schema of the Lance file
+   * Get the schema of the Lance file. Dictionary fields expose the value type in the field and the
+   * index type in its dictionary encoding.
    *
    * @return the schema of the Lance file
    */
@@ -120,7 +122,7 @@ public class LanceFileReader implements AutoCloseable {
   private Schema load_schema() throws IOException {
     try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
       populateSchemaNative(ffiArrowSchema.memoryAddress());
-      return Data.importSchema(allocator, ffiArrowSchema, null);
+      return Utils.fromFfi(ffiArrowSchema, allocator);
     }
   }
 

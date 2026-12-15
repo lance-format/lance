@@ -304,7 +304,7 @@ class LanceFileSession:
         The path will be appended to the base path of the session.
         """
         return LanceFileReader(
-            None,  # pyright: ignore[reportArgumentType]
+            None,  # ty: ignore[invalid-argument-type]
             _inner_reader=self._session.open_reader(path, columns),
         )
 
@@ -352,7 +352,7 @@ class LanceFileSession:
             max_page_bytes,
         )
         return LanceFileWriter(
-            None,  # pyright: ignore[reportArgumentType]
+            None,  # ty: ignore[invalid-argument-type]
             schema,
             _inner_writer=inner,
         )

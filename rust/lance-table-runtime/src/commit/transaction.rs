@@ -44,7 +44,8 @@ use super::publish::{
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{
-    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+    TransactionReadSource, cache_catch_up_transaction,
+    load_and_sort_new_transactions_with_location, prepare_managed_history,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
@@ -606,6 +607,7 @@ async fn check_commit_window<'a>(
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&lance_core::datatypes::Schema>,
     verify_base_manifest: bool,
+    registered: Option<Vec<ManifestLocation>>,
 ) -> Result<CommitWindow<'a>> {
     let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
@@ -614,7 +616,13 @@ async fn check_commit_window<'a>(
         TransactionReadSource::SessionCache
     };
     let (loaded_dataset, other_transactions, latest_location, base_location) =
-        load_and_sort_new_transactions_with_location(dataset, source, verify_base_manifest).await?;
+        load_and_sort_new_transactions_with_location(
+            dataset,
+            source,
+            verify_base_manifest,
+            registered,
+        )
+        .await?;
     if verify_base_manifest {
         ensure_base_manifest_unchanged(dataset, latest_location.as_ref(), base_location.as_ref())
             .await?;
@@ -725,11 +733,13 @@ pub async fn check_versions_since_read(
             transaction.read_version, dataset.manifest.version
         )));
     }
-    let identity_fence = clustering_identity_fence(dataset, build_config);
+    let mut current = dataset.clone();
+    let history = prepare_managed_history(&mut current).await?;
+    let identity_fence = clustering_identity_fence(&current, build_config);
     let window = check_commit_window(
-        dataset,
-        dataset,
-        dataset,
+        &current,
+        &current,
+        &current,
         transaction.read_version,
         transaction.clone(),
         None,
@@ -737,6 +747,7 @@ pub async fn check_versions_since_read(
         None,
         identity_fence.as_ref(),
         false,
+        history,
     )
     .await?;
     Ok(window.dataset)
@@ -939,6 +950,15 @@ async fn commit_transaction_inner(
         ..
     } = options;
     commit_handler.check_can_commit()?;
+    // Direct callers can supply a distinct publication handler. Only a
+    // reader bound to the same catalog can select its commit history.
+    if let Some(reader) = dataset.state.commit_handler.version_tag_resolver() {
+        crate::table::validate_commit_handler(reader, commit_handler)?;
+    } else if commit_handler.version_tag_resolver().is_some() {
+        return Err(Error::invalid_input(
+            "A managed commit requires a catalog reader",
+        ));
+    }
     // The next attached version follows the one the transaction read. A
     // detached version has no place in the history to follow, so this is the
     // caller's mistake rather than an exhausted version space.
@@ -992,6 +1012,15 @@ async fn commit_transaction_inner(
             // If the dataset version is the same as the read version, we can use it directly.
             dataset.clone()
         };
+
+    // A strict overwrite skips rebase but still allocates stable row IDs
+    // from its read version.
+    let mut registered = prepare_managed_history(&mut dataset).await?;
+    let original_dataset = if registered.is_some() {
+        dataset.clone()
+    } else {
+        original_dataset
+    };
 
     // The version this transaction read, captured before the retry loop moves
     // `dataset` forward. MemWAL index catch-up is derived from it: an index
@@ -1052,6 +1081,9 @@ async fn commit_transaction_inner(
 
     while backoff.attempt() < num_attempts {
         let mut latest_location = None;
+        if backoff.attempt() > 0 && !strict_overwrite {
+            registered = prepare_managed_history(&mut dataset).await?;
+        }
         // We are pessimistic here and assume there may be other transactions
         // we need to check for. We could be optimistic here and blindly
         // attempt to commit, giving faster performance for sequence writes and
@@ -1060,14 +1092,20 @@ async fn commit_transaction_inner(
         // for users. So we always check for other transactions.
         if let Some(expected_version) = expected_latest_version {
             ensure_can_write_manifest(&dataset.manifest)?;
-            let (latest_manifest, location) = dataset.latest_manifest().await?;
-            if latest_manifest.version != expected_version {
+            let (latest_version, location) =
+                if let Some(head) = registered.as_ref().and_then(|r| r.first()) {
+                    (head.version, head.clone())
+                } else {
+                    let (manifest, location) = dataset.latest_manifest().await?;
+                    (manifest.version, location)
+                };
+            if latest_version != expected_version {
                 return Err(ConcurrentVersion::conflict(
                     expected_version,
                     format!(
                         "latest version advanced from the expected {expected_version} to {} \
                          before the conditional commit could be applied",
-                        latest_manifest.version
+                        latest_version
                     ),
                 ));
             }
@@ -1093,6 +1131,7 @@ async fn commit_transaction_inner(
                 append_idempotency_key,
                 identity_fence.as_ref(),
                 verify_base_manifest,
+                registered.take(),
             )
             .await?;
             dataset = loaded_dataset;
@@ -1543,9 +1582,18 @@ async fn commit_transaction_inner(
         commit_config.num_retries
     );
     // A conditional commit makes one attempt and reaches this point only
-    // after the handler reported the target version taken.
+    // after the handler reported the target version taken. Only report a
+    // retryable version conflict when verification proved our manifest did
+    // not land; otherwise a delayed write may still publish.
     if conditional_commit {
-        Err(ConcurrentVersion::conflict(target_version, message))
+        if attempt.publication == ManifestPublication::NotPublished {
+            Err(ConcurrentVersion::conflict(target_version, message))
+        } else {
+            Err(Error::commit_status_unknown_source(
+                target_version,
+                message.into(),
+            ))
+        }
     } else {
         Err(Error::commit_conflict_source(
             target_version,

@@ -1926,6 +1926,14 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
         JSON_INDEX_VERSION
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(JSON_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        false
+    }
+
     fn new_query_parser(
         &self,
         index_name: String,
