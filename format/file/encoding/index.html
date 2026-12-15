@@ -2257,28 +2257,31 @@ accounting for the complete groups. A remainder of <code>t * (B / 8)</code> byte
 Otherwise a remainder of <code>128 * w</code> bytes selects a packed group whose first <code>t</code> values are kept. Any other
 length is invalid. With <code>t = 0</code> the buffer ends after the complete groups.</p>
 <h3 id="pcodec">Pcodec<a class="headerlink" href="#pcodec" title="Permanent link">&para;</a></h3>
-<p>Pcodec (pco) is a lossless compressor for numerical sequences. It is used in the mini-block context of the
-unstable Lance 2.3 format for float16, float32 and float64 values and for fixed-size lists of them, such as
-vectors sampled over time. It is not transparent, so it cannot be used in the full zip context.</p>
-<p>The <code>Pcodec</code> message wraps the uncompressed layout of the values: a <code>Flat</code> leaf of 16 (float16), 32 (float32) or
-64 (float64) bits without buffer compression, optionally inside one or more <code>FixedSizeList</code> layers without item
-validity. Let <code>d</code> be the product of the list dimensions, or 1 for a bare <code>Flat</code> leaf. Each chunk has a single
-buffer. For a chunk of <code>n</code> values (<code>n * d</code> items), the writer:</p>
-<ol>
-<li>Transposes the items to item-major order: item <code>j</code> of value <code>i</code> moves to position <code>j * n + i</code>. Each list
-   position then forms one contiguous sequence of <code>n</code> numbers, which compresses far better than the interleaved
-   row-major order.</li>
-<li>Compresses the <code>n * d</code> numbers as one pco standalone file (standalone version 3, format version 4.1, as
-   written by pco 1.0), following the <a href="https://github.com/pcodec/pcodec/blob/v1.0.4/docs/format.md">pco format specification</a>.
-   The file records its own number type, mode, delta encoding and bins, so the chunk is self-describing.</li>
-</ol>
-<p>The reader decompresses the buffer into exactly <code>n * d</code> numbers, fails if the file holds any other count, and
-reverses the transpose. Decoding is bit-exact, including NaN payloads and signed zeros.</p>
-<p>The writer sizes chunks by uncompressed bytes rather than the usual compressed mini-block budget: each chunk
-holds the largest power of two number of values whose uncompressed size is at most 32KiB, capped at the
-maximum number of mini-block values, and never fewer than two values: only the final chunk of a page may
-hold a single value. pco stores bins and delta state per chunk, so it needs a few hundred
-numbers per list position to amortize that metadata. A random read of one value decodes one chunk.</p>
+<p>Pcodec (pco) compresses numeric sequences losslessly in unstable Lance 2.3 MiniBlock pages.
+It accepts signed and unsigned integers of 8, 16, 32 or 64 bits, float16, float32, float64,
+dates, times, timestamps, durations, Decimal128, Decimal256 and fixed-size lists of these types.</p>
+<p>The <code>Pcodec</code> message describes the uncompressed layout with a plain <code>Flat</code> leaf of the item's
+uncompressed bit width, optionally inside one or more <code>FixedSizeList</code> layers without item validity.
+Each MiniBlock chunk contains one buffer. The writer converts each item to words as follows.</p>
+<ul>
+<li>Integers and floats retain their width and number type.</li>
+<li>Dates, times, timestamps and durations use their stored signed 32-bit or 64-bit counts.</li>
+<li>Decimal128 and Decimal256 use two and four signed 64-bit words respectively, in order from
+  least to most significant. The split preserves each bit. Scale, precision, time unit and
+  time zone remain in the field schema.</li>
+</ul>
+<p>Let <code>d</code> be the number of words per item multiplied by all list dimensions. For a chunk of <code>n</code>
+values, the writer transposes the words from position <code>i * d + j</code> to <code>j * n + i</code>. It compresses the
+<code>n * d</code> words as one <a href="https://github.com/pcodec/pcodec/blob/v1.0.4/docs/format.md">pco standalone file</a>
+(standalone version 3, format version 4.1) with a uniform number type. For decimals, each sequence
+of <code>n</code> words at a given position forms a separate pco chunk with its own bins and delta model.</p>
+<p>The reader checks the uniform type against the leaf width, requiring signed 64-bit words for
+128-bit and 256-bit leaves. It decodes exactly <code>n * d</code> words and reverses the transpose. This
+preserves every bit, including NaN payloads and signed zeros.</p>
+<p>By default, the writer chooses the largest power-of-two count of complete values that fits
+32 KiB uncompressed, capped at the MiniBlock value limit (default 4,096) with a minimum of two
+values per non-final chunk. An explicit <code>lance-encoding:minichunk-size</code> uses the
+<a href="#miniblock-chunk-size">MiniBlock chunk size</a> rules below. A random read decodes one chunk.</p>
 <p>Pcodec is selected only when a field requests it with <code>lance-encoding:compression=pcodec</code>. Such a field is not
 dictionary encoded, since pcodec stores repeated values cheaply. Values wider than the mini-block threshold and
 mostly-null pages also use the dense mini-block layout, because full zip compresses each value on its own and
@@ -2440,7 +2443,7 @@ options. However, they can also be set in the field metadata in the schema.</p>
 <li><strong><code>zstd</code></strong>: High compression ratios with configurable levels (0-22). Better compression than LZ4 but slower.</li>
 <li><strong><code>none</code></strong>: No general compression applied (default).</li>
 <li><strong><code>fsst</code></strong>: Fast Static Symbol Table compression for string data.</li>
-<li><strong><code>pcodec</code></strong>: Pcodec for float16/float32/float64 values and fixed-size lists of them (unstable 2.3 format only). See
+<li><strong><code>pcodec</code></strong>: Pcodec for numeric and temporal values and fixed-size lists of them (unstable 2.3 only). See
   the Pcodec section above. It accepts <code>lance-encoding:compression-level</code> from 0 to 12 (default 8).</li>
 </ul>
 <p>General compression is applied on top of other encoding techniques (RLE, BSS, bitpacking, etc.) to further reduce
@@ -2476,8 +2479,9 @@ For full-zip layouts with large values (≥32KiB), compression is automatically 
 is typically less affected by the compression level.</p>
 <h4 id="miniblock-chunk-size">MiniBlock Chunk Size<a class="headerlink" href="#miniblock-chunk-size" title="Permanent link">&para;</a></h4>
 <p>Lance 2.2 and later apply <code>lance-encoding:minichunk-size</code> to flat fixed-width,
-plain fixed-size-list, and byte-stream-split MiniBlock values. Set it on the
-field that owns the value buffers. For a variable-length list, this is the
+plain fixed-size-list, and byte-stream-split MiniBlock values. Unstable 2.3 also
+applies it to Pcodec. Set it on the field that owns the value buffers.
+For a variable-length list, this is the
 leaf item field, such as the <code>int64</code> item of <code>struct&lt;value: list&lt;int64&gt;&gt;</code>.
 A fixed-size list stored as one value takes the option on the fixed-size-list
 field.</p>
@@ -2491,7 +2495,7 @@ to fit repetition and definition levels. The 32,768-value cap limits flat
 <code>float32</code> to 128 KiB, and <code>int16</code> to 64 KiB.</p>
 <p>For an explicit <code>zstd</code> or <code>lz4</code> request, the writer gives an incompatible
 automatic inline bitpacking or ALP chunk size lower priority. Explicit ALP
-and Pcodec requests retain their codec-specific chunk sizing. Automatic RLE
+requests retain their codec-specific chunk sizing. Automatic RLE
 with only singleton runs also yields when its chunk size conflicts with the
 target. RLE with repeated values, dictionaries, and FullZip keep their own
 sizing policies. An unset target uses the selected codec's default.</p>
