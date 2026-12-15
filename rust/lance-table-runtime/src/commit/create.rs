@@ -12,14 +12,13 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
+    commit_handler_from_url_and_store,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
-use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
 
 use crate::caches::{DSMetadataCache, ManifestTransactionKey};
-use crate::refs::MAIN_BRANCH;
 use crate::{Table, TableSession};
 
 use super::CommitHooks;
@@ -30,25 +29,14 @@ use super::publish::{
     write_manifest_file_for_transaction, write_transaction_file,
 };
 
-/// Check the target history before copying or publishing a clone.
-///
-/// A resolved destination manifest blocks the clone regardless of the source
-/// version. `NotFound` and `DatasetNotFound` allow the clone to proceed.
-/// Publication handles creators that race with this probe.
-pub async fn ensure_clone_target_absent(
-    commit_handler: &dyn CommitHandler,
-    target_base: &Path,
-    target_store: &ObjectStore,
-    target_uri: &str,
-) -> Result<()> {
-    match commit_handler
-        .resolve_latest_location(target_base, target_store)
-        .await
-    {
-        Ok(_) => Err(Error::dataset_already_exists(target_uri.to_string())),
-        Err(Error::NotFound { .. } | Error::DatasetNotFound { .. }) => Ok(()),
-        Err(error) => Err(error),
-    }
+struct CloneSource {
+    store: Arc<ObjectStore>,
+    base_path: Path,
+    commit_handler: Arc<dyn CommitHandler>,
+    manifest: Manifest,
+    manifest_location: ManifestLocation,
+    new_base_id: u32,
+    updated_indices: Vec<IndexMetadata>,
 }
 
 /// Give a new table its field IDs. `inherited` IDs are an existing table's,
@@ -76,10 +64,9 @@ pub async fn commit_new_dataset(
     inherited_field_ids: bool,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
-    commit_new_dataset_with_source(
+    commit_new_dataset_with_publication(
         object_store,
         source_store,
-        None,
         commit_handler,
         base_path,
         uri,
@@ -91,17 +78,18 @@ pub async fn commit_new_dataset(
         inherited_field_ids,
         hooks,
         None,
+        None,
     )
     .await
 }
 
-/// Commit a new table, optionally using an already bound clone source. Report
-/// publication to callers that can reclaim files when the manifest is absent.
+/// [`commit_new_dataset`], also reporting whether the new manifest reached the
+/// store: a caller that wrote files before committing reclaims them only when
+/// this attempt's manifest is conclusively absent.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn commit_new_dataset_with_source(
+pub(super) async fn commit_new_dataset_with_publication(
     object_store: &ObjectStore,
     source_store: Option<&ObjectStore>,
-    source: Option<&Table>,
     commit_handler: &Arc<dyn CommitHandler>,
     base_path: &Path,
     uri: &str,
@@ -113,6 +101,7 @@ pub(super) async fn commit_new_dataset_with_source(
     inherited_field_ids: bool,
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
+    source_snapshot: Option<&Table>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_handler.check_can_commit()?;
     super::transaction::ensure_prepared_on_published(transaction)?;
@@ -140,90 +129,68 @@ pub(super) async fn commit_new_dataset_with_source(
     let mut spilled_clone_files: Vec<Path> = Vec::new();
     let clone_source = if let Operation::Clone {
         is_shallow,
-        ref_name,
         ref_version,
         ref_path,
         ..
     } = &transaction.operation
     {
-        let source = if let Some(source) = source {
-            let source_branch = source.manifest.branch.as_deref().unwrap_or(MAIN_BRANCH);
-            let requested_branch = ref_name.as_deref().unwrap_or(MAIN_BRANCH);
-            if source.state.uri != *ref_path
-                || source.manifest.version != *ref_version
-                || source_branch != requested_branch
-            {
-                return Err(Error::invalid_input(format!(
-                    "Clone source differs from the requested table snapshot (branch {requested_branch}, version {ref_version})"
-                )));
-            }
-            source.view().validate_bases()?;
-            source.view().ensure_branch_exists_for_read().await?;
-            let location = &source.state.manifest_location;
-            // A retained snapshot can outlive its manifest after version cleanup.
-            let observed = source.state.object_store.inner.head(&location.path).await?;
-            if location
-                .e_tag
-                .as_ref()
-                .zip(observed.e_tag.as_ref())
-                .is_some_and(|(expected, actual)| expected != actual)
-            {
-                return Err(Error::RefConflict {
-                    message: format!(
-                        "Clone source manifest changed for branch {source_branch}, version {ref_version}; reopen the source snapshot"
-                    ),
-                });
-            }
-            source.clone()
-        } else {
-            let source_base =
-                ObjectStore::extract_path_from_uri(session.store_registry(), ref_path)?;
-            let source_store = match source_store {
-                Some(store) => Arc::new(store.clone()).scoped_to(&source_base)?,
-                None => {
-                    ObjectStore::from_uri_and_params_for_table(
-                        session.store_registry(),
-                        ref_path,
-                        &Default::default(),
-                    )
-                    .await?
-                    .0
+        let registry = session.store_registry();
+        let (source_store, source_base_path, source_commit_handler) =
+            if let Some(source) = source_snapshot {
+                if source.state.uri != *ref_path || source.manifest.version != *ref_version {
+                    return Err(Error::invalid_input(format!(
+                        "clone references '{}' version {}, supplied source is '{}' version {}",
+                        ref_path, ref_version, source.state.uri, source.manifest.version
+                    )));
                 }
-            };
-            let location = commit_handler
-                .resolve_version_location(&source_base, *ref_version, &source_store.inner)
+                source.view().ensure_branch_exists().await?;
+                (
+                    source.state.object_store.clone(),
+                    source.state.base.clone(),
+                    source.state.commit_handler.clone(),
+                )
+            } else if let Some(store) = source_store {
+                (
+                    Arc::new(store.clone()),
+                    ObjectStore::extract_path_from_uri(registry, ref_path)?,
+                    commit_handler.clone(),
+                )
+            } else {
+                // An implicit source uses its URI's provider and commit handler defaults.
+                let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
+                    registry,
+                    ref_path,
+                    &Default::default(),
+                )
                 .await?;
-            let manifest =
-                Table::load_manifest(&source_store, &location, ref_path, &session).await?;
-            Table::checkout_manifest(
-                source_store,
-                source_base,
-                ref_path.clone(),
-                Arc::new(manifest),
-                location,
-                session.clone(),
-                commit_handler.clone(),
-                None,
-                None,
-                None,
-            )
-            .await?
+                // DynamoDB handler initialization can make the enclosing future large.
+                let handler =
+                    Box::pin(commit_handler_from_url_and_store(ref_path, &None, &store)).await?;
+                (store, path, handler)
+            };
+        let source_manifest_location = if let Some(source) = source_snapshot {
+            source.state.manifest_location.clone()
+        } else {
+            source_commit_handler
+                .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
+                .await?
         };
-        let source_manifest = &source.manifest;
-        let source_manifest_location = &source.state.manifest_location;
-        ensure_can_write_manifest(source_manifest)?;
+        let source_manifest = Table::load_manifest(
+            &source_store,
+            &source_manifest_location,
+            ref_path.as_str(),
+            &session,
+        )
+        .await?;
+        ensure_can_write_manifest(&source_manifest)?;
 
         // Prepare the cloned index metadata now: an uncloneable tagged FRI
         // history must be rejected before anything is written to the target.
         let indices = if let Some(index_section_pos) = source_manifest.index_section {
-            let reader = source
-                .state
-                .object_store
-                .open(&source_manifest_location.path)
-                .await?;
+            let reader = source_store.open(&source_manifest_location.path).await?;
             let section: pb::IndexSection =
                 lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
-            let contract = CoveringContract::of(source_manifest);
+            let contract = CoveringContract::of(&source_manifest);
             section
                 .indices
                 .into_iter()
@@ -232,6 +199,10 @@ pub(super) async fn commit_new_dataset_with_source(
         } else {
             vec![]
         };
+        if let Some(source) = source_snapshot {
+            // The on-disk index section can share its key with a replacement branch.
+            source.view().ensure_branch_exists().await?;
+        }
         let new_base_id =
             lance_table::format::BasePath::unused_id(source_manifest.base_paths.keys().copied())?;
         let mut updated_indices = Vec::with_capacity(indices.len());
@@ -247,8 +218,11 @@ pub(super) async fn commit_new_dataset_with_source(
                 } else {
                     crate::frag_reuse::CloneBaseRemap::Deep
                 };
-                let (relocated, spilled) = crate::frag_reuse::relocate_tagged_entry_from_table(
-                    &source,
+                let (relocated, spilled) = crate::frag_reuse::relocate_tagged_entry_for_clone(
+                    &source_store,
+                    &source_base_path,
+                    &source_manifest,
+                    session.store_registry(),
                     &index,
                     base_remap,
                     object_store,
@@ -270,7 +244,15 @@ pub(super) async fn commit_new_dataset_with_source(
             }
             updated_indices.push(index);
         }
-        Some((source, new_base_id, updated_indices))
+        Some(CloneSource {
+            store: source_store,
+            base_path: source_base_path,
+            commit_handler: source_commit_handler,
+            manifest: source_manifest,
+            manifest_location: source_manifest_location,
+            new_base_id,
+            updated_indices,
+        })
     } else {
         None
     };
@@ -296,10 +278,17 @@ pub(super) async fn commit_new_dataset_with_source(
                 branch_name,
                 ..
             },
-            Some((source, new_base_id, updated_indices)),
+            Some(CloneSource {
+                store: source_store,
+                base_path: source_base_path,
+                commit_handler: source_commit_handler,
+                manifest: source_manifest,
+                manifest_location: source_manifest_location,
+                new_base_id,
+                updated_indices,
+            }),
         ) = (&transaction.operation, clone_source)
         {
-            let source_manifest = &source.manifest;
             if *is_shallow {
                 let new_manifest = source_manifest.shallow_clone(
                     ref_name.clone(),
@@ -310,7 +299,8 @@ pub(super) async fn commit_new_dataset_with_source(
                 );
                 (new_manifest, updated_indices)
             } else {
-                let mut new_manifest = source_manifest.as_ref().clone();
+                // Deep clone: build a manifest that references local files (no external bases)
+                let mut new_manifest = source_manifest.clone();
                 if !source_manifest.has_managed_blobs() {
                     let has_blob_v2 = source_manifest
                         .schema
@@ -339,6 +329,24 @@ pub(super) async fn commit_new_dataset_with_source(
                 new_manifest.fragments = Arc::new(new_frags);
 
                 if source_manifest.has_managed_blobs() {
+                    let source = if let Some(source) = source_snapshot {
+                        source.clone()
+                    } else {
+                        Table::checkout_manifest(
+                            source_store,
+                            source_base_path,
+                            ref_path.clone(),
+                            Arc::new(source_manifest),
+                            source_manifest_location,
+                            session.clone(),
+                            source_commit_handler,
+                            None,
+                            None,
+                            None,
+                            false,
+                        )
+                        .await?
+                    };
                     let lifecycle = hooks.lifecycle.ok_or_else(|| Error::not_supported(
                         "A deep clone with managed blobs requires copying their payloads and descriptors",
                     ))?;

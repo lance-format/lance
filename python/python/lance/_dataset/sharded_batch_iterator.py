@@ -138,6 +138,15 @@ class ShardedBatchIterator:
             ):
                 yield start, min(start + self._batch_size, total)
 
+        if isinstance(self._columns, dict):
+            # take_scan reads plain columns only; take evaluates the expressions.
+            return (
+                batch
+                for start, end in _gen_ranges()
+                for batch in self._ds.take(
+                    range(start, end), columns=self._columns
+                ).to_batches()
+            )
         return self._ds._ds.take_scan(
             _gen_ranges(),
             columns=self._columns,

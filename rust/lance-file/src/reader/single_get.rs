@@ -931,7 +931,7 @@ pub(super) mod tests {
                     2,
                     None,
                     FilterExpression::no_filter(),
-                    false,
+                    crate::reader::StreamMode::Default,
                 )
                 .await
                 .unwrap();
@@ -1424,7 +1424,7 @@ pub(super) mod tests {
                         );
                         assert_eq!(
                             g.compression.as_ref().unwrap().scheme(),
-                            lance_encoding::format::metadata::CompressionScheme::CompressionAlgorithmLz4
+                            lance_encoding::format::metadata::CompressionScheme::Lz4
                         );
                     }
                     Compression::ShiftedBitpacking(s) => {

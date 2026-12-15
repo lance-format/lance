@@ -465,26 +465,47 @@ async fn budget_and_backlog_are_respected() {
     }
 }
 
+#[rstest]
+#[case::local(OptimizeOptions::consolidate(576), false)]
+#[case::shallow_clone(OptimizeOptions::consolidate(576), true)]
+#[case::split_merge(OptimizeOptions::merge(2).max_rows_per_task(Some(256)), true)]
 #[tokio::test]
-async fn shared_model_consolidation_needs_no_build_tasks() {
+async fn shared_model_merge_needs_no_build_tasks(
+    #[case] options: OptimizeOptions,
+    #[case] shallow: bool,
+) {
     let dir = TempStrDir::default();
     let mut dataset = fixture(&dir, false).await;
     dataset
         .optimize_indices(&OptimizeOptions::consolidate(512))
         .await
         .unwrap();
+    let clone_dir = TempStrDir::default();
+    if shallow {
+        dataset = dataset
+            .shallow_clone(clone_dir.as_str(), dataset.version_id(), None)
+            .await
+            .unwrap();
+    }
     append(&mut dataset, BASE + 2 * SMALL, 64).await;
     dataset
         .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
-    let options = OptimizeOptions::consolidate(576);
     let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
     assert!(plan.tasks.is_empty());
     assert_eq!(plan.merges.len(), 1);
     assert_eq!(plan.merges[0].old_segments.len(), 2);
+    let old = &plan.merges[0].old_segments;
+    assert_eq!(old[0].base_id.is_some(), shallow);
+    assert_eq!(old[1].base_id, None);
+    let before = files(&dir, old[0].uuid);
     dataset.optimize_indices(&options).await.unwrap();
-    assert_eq!(segments(&dataset).await.len(), 2);
+    assert_eq!(files(&dir, old[0].uuid), before);
+    let committed = segments(&dataset).await;
+    assert_eq!(committed.len(), 2);
+    assert_eq!(committed[1].base_id, None);
+    assert!(old.iter().all(|s| s.uuid != committed[1].uuid));
     assert_query(&dataset, BASE + 2 * SMALL + 64).await;
 }
 
@@ -961,23 +982,35 @@ async fn a_retrained_rq_selection_keeps_the_shared_rotation() {
     assert_query(&dataset, BASE + 2 * SMALL).await;
 }
 
+#[rstest]
+#[case::local(false)]
+#[case::shallow_clone(true)]
 #[tokio::test]
-async fn a_shared_model_selection_keeps_its_model() {
+async fn a_shared_model_selection_keeps_its_model(#[case] shallow: bool) {
     let dir = TempStrDir::default();
     let mut dataset = fixture(&dir, false).await;
-    let old = segments(&dataset).await;
     // An append is encoded under the newest model, so it shares old[2]'s.
     append(&mut dataset, BASE + 2 * SMALL, SMALL).await;
     dataset
         .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
-    let appended = segments(&dataset).await[3].clone();
+    let clone_dir = TempStrDir::default();
+    if shallow {
+        dataset = dataset
+            .shallow_clone(clone_dir.as_str(), dataset.version_id(), None)
+            .await
+            .unwrap();
+    }
+    let old = segments(&dataset).await;
+    let appended = &old[3];
+    assert_eq!(appended.base_id.is_some(), shallow);
     let shared = model(&dataset, &old[2]).await;
-    assert_eq!(model(&dataset, &appended).await, shared);
+    assert_eq!(model(&dataset, appended).await, shared);
 
-    let options = select(&[&old[2], &appended]);
+    let options = select(&[&old[2], appended]);
     let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert!(!plan.tasks.is_empty());
     assert!(
         plan.tasks
             .iter()
@@ -986,6 +1019,8 @@ async fn a_shared_model_selection_keeps_its_model() {
     dataset.optimize_indices(&options).await.unwrap();
     let new = segments(&dataset).await;
     assert_eq!(new.len(), 3);
+    assert_eq!(new[..2], old[..2]);
+    assert_eq!(new[2].base_id, None);
     assert_eq!(model(&dataset, &new[2]).await, shared);
     assert_query(&dataset, BASE + 3 * SMALL).await;
 }

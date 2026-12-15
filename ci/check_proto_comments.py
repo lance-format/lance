@@ -20,10 +20,31 @@ SKIP_DIRS = {".git", ".venv", "node_modules", "target"}
 
 COMMENT_LINE = re.compile(r"^(\s*)(///?)(.*)$")
 SPDX_LINE = re.compile(r"^//\s*SPDX-")
+# A comment delimiter in a string or a line comment is ordinary text.
+TOKEN = re.compile(
+    r"""//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*.*?\*/""", re.DOTALL
+)
+
+
+def mask_block(match):
+    """Keep line numbers and prevent a trailing // from moving to line start."""
+    token = match.group()
+    if token.startswith("/*"):
+        return "#" + "\n#" * token.count("\n")
+    return token
+
+
+def can_wrap(contents):
+    # A literal delimiter (e.g. a glob) would nest or close the generated block.
+    return all(
+        not line.startswith("/") and "/*" not in line and "*/" not in line
+        for line in contents
+    )
 
 
 def violations(lines):
     """Yield (start, indent, contents) for each multi-line `//` comment run."""
+    lines = TOKEN.sub(mask_block, "\n".join(lines)).split("\n")
     i = 0
     while i < len(lines) and SPDX_LINE.match(lines[i]):
         i += 1
@@ -51,6 +72,8 @@ def rewrite(text):
     out = []
     i = 0
     for start, indent, contents in violations(lines):
+        if not can_wrap(contents):
+            continue
         out.extend(lines[i:start])
         out.append((indent + "/*" + contents[0]).rstrip())
         out.extend((indent + " *" + content).rstrip() for content in contents[1:])
@@ -90,8 +113,19 @@ def main(argv=None):
             continue
         failed = True
         if args.fix:
+            count = 0
+            for start, _, contents in offenders:
+                if can_wrap(contents):
+                    count += 1
+                else:
+                    print(
+                        f"{file}:{start + 1}: block delimiter requires a manual edit",
+                        file=sys.stderr,
+                    )
+            if not count:
+                continue
             file.write_text(rewrite(original))
-            print(f"{file}: rewrote {len(offenders)} multi-line comment(s)")
+            print(f"{file}: rewrote {count} multi-line comment(s)")
         else:
             for start, _, contents in offenders:
                 print(

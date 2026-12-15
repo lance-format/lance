@@ -15,6 +15,7 @@ package org.lance.memwal;
 
 import org.lance.JniLoader;
 import org.lance.LockManager;
+import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
@@ -47,7 +48,7 @@ public class ExecutionPlan implements AutoCloseable {
       Preconditions.checkArgument(nativeExecutionPlanHandle != 0, "ExecutionPlan is closed");
       try (ArrowSchema ffiSchema = ArrowSchema.allocateNew(allocator)) {
         nativeImportSchema(ffiSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiSchema, null);
+        return Utils.fromFfi(ffiSchema, allocator);
       }
     }
   }
@@ -60,7 +61,7 @@ public class ExecutionPlan implements AutoCloseable {
       Preconditions.checkArgument(nativeExecutionPlanHandle != 0, "ExecutionPlan is closed");
       try (ArrowSchema ffiSchema = ArrowSchema.allocateNew(allocator)) {
         nativeImportDatasetSchema(ffiSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiSchema, null);
+        return Utils.fromFfi(ffiSchema, allocator);
       }
     }
   }

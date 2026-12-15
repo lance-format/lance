@@ -1,5 +1,6 @@
 import argparse
 import subprocess
+import sys
 
 parser = argparse.ArgumentParser(description="Run code coverage analysis.")
 parser.add_argument("-p", "--package", type=str, help="The Rust crate to analyze.")
@@ -14,8 +15,9 @@ if args.package:
 
 result = subprocess.run(cmd, capture_output=True)
 if result.returncode != 0:
-    print("Error running coverage analysis:")
-    print(result.stderr.decode())
+    print("Error running coverage analysis:", file=sys.stderr)
+    print(result.stderr.decode(errors="replace"), file=sys.stderr, end="")
+    sys.exit(result.returncode)
 elif args.file:
     # Look for the specific file's coverage details
     # Section headers look like: /path/to/file.rs:

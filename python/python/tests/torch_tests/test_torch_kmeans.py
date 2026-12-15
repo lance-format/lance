@@ -214,6 +214,19 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[idx] != -1
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_cpu_centroids_on_accelerator(metric):
+    centroids = torch.eye(2, device="cpu")
+    model = KMeans(2, metric=metric, centroids=centroids)
+
+    ids = model.transform(centroids.flip(0))
+
+    assert ids.device.type == preferred_device().type
+    assert ids.tolist() == [1, 0]
+    assert model.centroids is centroids
+
+
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
 def test_kmeans_transform_masked_vectors(metric):
     # The child values under a null list can still be valid embeddings.

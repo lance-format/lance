@@ -21,6 +21,7 @@ use arrow_schema::DataType;
 use lance_core::ROW_ID;
 use lance_core::cache::{
     CacheKey, CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder, LanceCache,
+    UnsizedCacheKey,
 };
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_index::scalar::inverted::InvertedIndexParams;
@@ -506,7 +507,7 @@ pub(crate) struct RowIdFragmentDeletionKey {
     pub deletion: InternalCacheKey,
 }
 
-impl CacheKey for RowIdFragmentDeletionKey {
+impl UnsizedCacheKey for RowIdFragmentDeletionKey {
     type ValueType = lance_core::utils::deletion::DeletionVector;
 
     fn key(&self) -> Cow<'_, str> {

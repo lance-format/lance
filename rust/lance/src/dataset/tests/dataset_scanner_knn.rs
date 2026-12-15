@@ -3592,16 +3592,12 @@ async fn test_refined_knn_applies_distance_range_to_exact_distances() {
 /// exactly and applies the range to those exact distances, so the index has
 /// to apply it on its own (doubled, for cosine SQ/PQ/RQ) scale.
 #[rstest]
-#[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
-    DistanceType::Cosine,
-    IvfBuildParams::new(1),
-    SQBuildParams::default(),
-))]
-#[case::ivf_pq(VectorIndexParams::ivf_pq(1, 8, 8, DistanceType::Cosine, 50))]
-#[case::ivf_rq(VectorIndexParams::ivf_rq(1, 4, DistanceType::Cosine))]
+#[case::ivf_sq(IndexType::IvfSq)]
+#[case::ivf_pq(IndexType::IvfPq)]
+#[case::ivf_rq(IndexType::IvfRq)]
 #[tokio::test]
 async fn test_knn_with_unindexed_rows_applies_distance_range_to_exact_distances(
-    #[case] index_params: VectorIndexParams,
+    #[case] index: IndexType,
 ) {
     const DIM: usize = 32;
     const ROWS_PER_GROUP: usize = 128;
@@ -3634,6 +3630,45 @@ async fn test_knn_with_unindexed_rows_applies_distance_range_to_exact_distances(
     let mut query = vec![0.0; DIM];
     query[0] = 1.0;
     let far_row: Vec<f32> = query.iter().map(|v| -v).collect();
+
+    let index_params = match index {
+        IndexType::IvfSq => VectorIndexParams::with_ivf_sq_params(
+            DistanceType::Cosine,
+            IvfBuildParams::new(1),
+            SQBuildParams::default(),
+        ),
+        IndexType::IvfRq => VectorIndexParams::ivf_rq(1, 4, DistanceType::Cosine),
+        IndexType::IvfPq => {
+            // A trained codebook can push in-range rows outside the ANN bounds
+            // before exact re-scoring. Use the query as the centroid and store
+            // rounded residuals for the near and middle groups in each subspace.
+            // Rounding keeps scores approximate but bounds L2 error by sqrt(32)/128.
+            const SUB_VECTORS: usize = 8;
+            const WIDTH: usize = DIM / SUB_VECTORS;
+            let centroid = FixedSizeListArray::try_new_from_values(
+                Float32Array::from(query.clone()),
+                DIM as i32,
+            )
+            .unwrap();
+            let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroid)).unwrap();
+            let mut codebook = Vec::with_capacity(2 * ROWS_PER_GROUP * DIM);
+            for start in (0..DIM).step_by(WIDTH) {
+                for row in values.as_chunks::<DIM>().0.iter().take(2 * ROWS_PER_GROUP) {
+                    for i in start..start + WIDTH {
+                        let residual = row[i] - query[i];
+                        codebook.push((residual * 64.0).round() / 64.0);
+                    }
+                }
+            }
+            let pq = PQBuildParams::with_codebook(
+                SUB_VECTORS,
+                8,
+                Arc::new(Float32Array::from(codebook)),
+            );
+            VectorIndexParams::with_ivf_pq_params(DistanceType::Cosine, ivf, pq)
+        }
+        _ => unreachable!(),
+    };
 
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "vec",

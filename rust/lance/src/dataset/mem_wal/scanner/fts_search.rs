@@ -923,7 +923,7 @@ impl LsmFtsSearchPlanner {
         limit: Option<usize>,
         projection: Option<&[String]>,
     ) -> Result<(Arc<dyn ExecutionPlan>, DocumentGranularity)> {
-        let sources = self.collector.collect()?;
+        let sources = self.collector.collect_uncompacted().await?;
         let requested = requested_query_document_granularity(&query.query)?;
 
         // Resolve each column independently, then require the results to agree.

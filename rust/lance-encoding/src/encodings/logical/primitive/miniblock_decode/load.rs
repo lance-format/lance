@@ -310,7 +310,6 @@ mod tests {
             def_decompressor: None,
             value_decompressor: Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                 bits_per_value: 8,
-                data: None,
             })),
             def_meaning: Arc::from([]),
             dictionary: None,

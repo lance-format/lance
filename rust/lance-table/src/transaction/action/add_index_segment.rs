@@ -172,6 +172,15 @@ impl AddIndexSegment {
         self.parts
     }
 
+    /// Construct an [`AddIndexSegment`] from [`IndexMetadata`], preserving
+    /// keyed vs covering field separation and build provenance.
+    ///
+    /// The caller must uphold the file and coverage preconditions documented on
+    /// [`Self::try_new_unchecked`].
+    pub fn from_metadata_unchecked(metadata: &IndexMetadata) -> Result<Self> {
+        Self::try_new_unchecked(AddIndexSegmentParts::try_from(metadata)?)
+    }
+
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         reject_frag_reuse_history("AddIndexSegment", &self.parts.name)?;
         let fields = self
@@ -450,6 +459,8 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.parts.dataset_version,
             minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 }
@@ -458,6 +469,11 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddIndexSegment) -> Result<Self> {
+        if message.clustering_id.is_some() || !message.metadata.is_empty() {
+            return Err(Error::not_supported(
+                "AddIndexSegment actions with clustering_id or metadata are not supported by this version of Lance",
+            ));
+        }
         let created_at = message
             .created_at
             .map(|millis| {
@@ -513,6 +529,72 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
             minor_version: message.minor_version.unwrap_or_default(),
             data_change: !message.data_unchanged,
         })
+    }
+}
+
+impl TryFrom<&IndexMetadata> for AddIndexSegmentParts {
+    type Error = Error;
+
+    fn try_from(metadata: &IndexMetadata) -> Result<Self> {
+        if !metadata.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids. Rewrite the index files before \
+                 converting to AddIndexSegment",
+                metadata.uuid
+            )));
+        }
+        if metadata.clustering_id.is_some() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} has a clustering_id, which AddIndexSegment cannot represent",
+                metadata.uuid
+            )));
+        }
+        if !metadata.metadata.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} carries segment metadata, which AddIndexSegment cannot represent",
+                metadata.uuid
+            )));
+        }
+        metadata.validate_covering_fields()?;
+        let fields = metadata
+            .keyed_fields()
+            .iter()
+            .copied()
+            .map(FieldRef::Committed)
+            .collect();
+        let covering_fields = metadata
+            .covering_fields
+            .iter()
+            .copied()
+            .map(FieldRef::Committed)
+            .collect();
+        let covered_fragments = metadata
+            .fragment_bitmap
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| Ref::Committed(u64::from(id))).collect());
+        Ok(Self {
+            uuid: metadata.uuid,
+            name: metadata.name.clone(),
+            fields,
+            covering_fields,
+            index_details: metadata.index_details.clone(),
+            index_version: metadata.index_version,
+            covered_fragments,
+            files: metadata.files.clone().unwrap_or_default(),
+            base: metadata.base_id.map(|id| Ref::Committed(u64::from(id))),
+            created_at: metadata.created_at,
+            dataset_version: Some(metadata.dataset_version),
+            data_change: metadata.name == MEM_WAL_INDEX_NAME,
+            minor_version: metadata.minor_version,
+        })
+    }
+}
+
+impl TryFrom<IndexMetadata> for AddIndexSegmentParts {
+    type Error = Error;
+
+    fn try_from(metadata: IndexMetadata) -> Result<Self> {
+        Self::try_from(&metadata)
     }
 }
 

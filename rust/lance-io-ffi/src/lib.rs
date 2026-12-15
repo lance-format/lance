@@ -35,6 +35,10 @@
 //! or, inside a result, until that result is released. Owned memory always travels with the
 //! function that frees it, and is freed by the side that allocated it, exactly once.
 //!
+//! **References.** A host may import the same provider more than once, for example into several
+//! registries; each import holds its own reference, and the provider lives until the last one is
+//! released.
+//!
 //! **Completions.** Every operation takes a completion and returns an
 //! [`abi::FfiOperation`]. The completion is called exactly once, from any thread, possibly
 //! before the starting function returns, with either a result or an error. Cancelling asks the

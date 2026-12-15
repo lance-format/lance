@@ -414,11 +414,14 @@ async fn build_external_base_resolver(
     let mut candidates = vec![];
 
     if let Some(dataset) = dataset {
-        let snapshot = dataset.view();
         for base_path in dataset.manifest.base_paths.values() {
-            let store_params = snapshot.clone_base_store_params(base_path)?;
-            let extracted_path = snapshot.blob_base_path(Some(base_path.id))?;
-            let store = snapshot.object_store(Some(base_path.id)).await?;
+            let store_params = dataset.store_params_for_base(Some(base_path));
+            let (store, extracted_path) = ObjectStore::from_uri_and_params(
+                store_registry.clone(),
+                &base_path.path,
+                &store_params,
+            )
+            .await?;
             append_external_base_candidate(
                 base_path,
                 store.store_prefix.clone(),

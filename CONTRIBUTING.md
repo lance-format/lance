@@ -22,7 +22,7 @@ locations, start with [ARCHITECTURE.md](ARCHITECTURE.md).
 Currently Lance is implemented in Rust and comes with a Python wrapper. So you'll want to make sure you setup both.
 
 1. Install Rust: https://www.rust-lang.org/tools/install
-2. Install Python 3.10+: https://www.python.org/downloads/
+2. Install Python 3.11+: https://www.python.org/downloads/
 3. Install protocol buffers if you are building the Python or Java bindings. They currently enable Substrait,
    whose upstream crate generates protobuf bindings during the build. See https://grpc.io/docs/protoc-installation/
    and make sure you have version 3.20 or higher.

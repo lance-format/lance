@@ -299,7 +299,7 @@ pub(crate) async fn derive_superseded_segments(
     // from `load_indices`, so its translated coverage would look empty and
     // the subset check below would prune a healthy segment. The prune commits
     // one table-wide decision, so it stays fail-closed on any uncertain group.
-    let listing = dataset.derived_index_listing().await?;
+    let listing = dataset.derived_index_listing(None).await?;
     if !listing.unverifiable.is_empty() {
         let names: Vec<&str> = listing.unverifiable.iter().map(String::as_str).collect();
         return Err(Error::index(format!(

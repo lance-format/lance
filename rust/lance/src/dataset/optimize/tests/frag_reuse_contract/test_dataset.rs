@@ -168,7 +168,7 @@ impl TestDataset {
                     .as_ref()
                     .unwrap()
                     .iter()
-                    .any(|file| file.path.starts_with("staging/"))
+                    .any(|file| file.path == lance_index::scalar::inverted::METADATA_FILE)
             );
         }
         let (uuid, version) = (staged.uuid, staged.dataset_version);
