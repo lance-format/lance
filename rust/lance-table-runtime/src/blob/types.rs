@@ -9,11 +9,14 @@
 //! must be set together. Every non-null row must set exactly one of `data` and `uri`. File-level
 //! blob preparation produces a kind-aware writer intermediate with `blob_id` and range fields.
 //!
-//! Managed blob writes and compaction reuse are opt-in. Set Arrow schema metadata
-//! `lance.blob.managed` to `true` to enable them. Committing this opt-in
-//! permanently requires Managed-aware readers and maintenance clients. Without
-//! this metadata, logical writes use Inline, Packed, and Dedicated descriptors;
-//! prepared Managed descriptors are rejected.
+//! Newly created Blob v2 tables in file versions 2.2 and later enable Managed
+//! Blobs by default by recording Arrow schema metadata `lance.blob.managed` as
+//! `true` and activating `FLAG_MANAGED_BLOBS`. Set `lance.blob.managed` to
+//! `false` when creating a table to opt out and keep Inline, Packed, and
+//! Dedicated sidecars. Existing unflagged tables keep file-relative sidecars
+//! when `lance.blob.managed` is absent until they explicitly opt in by
+//! committing `lance.blob.managed = "true"`. Prepared Managed descriptors
+//! require `lance.blob.managed = "true"` (automatic on new v2.2+ tables).
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -1286,13 +1289,16 @@ impl ManagedBlobWriter {
     ///
     /// [`Self::finish`] returns [`BlobDescriptor::Managed`] values. Reuse each
     /// descriptor in a [`BlobDescriptorArrayBuilder`] for as many rows as needed,
-    /// including across file splits. Commit with schema metadata
-    /// `lance.blob.managed=true`. Finish the upload before committing references;
-    /// retain a referencing snapshot if concurrent cleanup can retire them.
-    /// Uncommitted objects follow the normal unverified-object cleanup policy.
+    /// including across file splits. Newly created v2.2+ Blob v2 tables enable
+    /// `lance.blob.managed=true` automatically (unless opted out with `false`);
+    /// existing unflagged tables must commit `lance.blob.managed=true` before
+    /// writing Managed descriptors. Finish the upload before
+    /// committing references; retain a referencing snapshot if concurrent cleanup
+    /// can retire them. Uncommitted objects follow the normal unverified-object
+    /// cleanup policy.
     ///
     /// ```
-    /// # use std::{collections::HashMap, sync::Arc};
+    /// # use std::sync::Arc;
     /// # use arrow_array::{RecordBatch, RecordBatchIterator};
     /// # use arrow_schema::Schema;
     /// # use lance_core::Result;
@@ -1312,9 +1318,7 @@ impl ManagedBlobWriter {
     /// let mut builder = BlobDescriptorArrayBuilder::new("blob");
     /// builder.extend(vec![references[0].clone(); 4])?;
     /// let (field, array) = builder.finish()?.into_parts();
-    /// let schema = Arc::new(Schema::new_with_metadata(
-    ///     vec![field], HashMap::from([("lance.blob.managed".into(), "true".into())]),
-    /// ));
+    /// let schema = Arc::new(Schema::new(vec![field]));
     /// let batch = RecordBatch::try_new(schema.clone(), vec![array])?;
     /// let table = InsertBuilder::new(uri)
     ///     .with_params(&WriteParams {

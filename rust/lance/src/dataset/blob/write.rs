@@ -85,7 +85,7 @@ mod tests {
                 .unwrap()
                 .as_primitive::<UInt8Type>()
                 .value(1),
-            BlobKind::Packed as u8
+            BlobKind::Managed as u8
         );
 
         let blobs = dataset
@@ -181,7 +181,7 @@ mod tests {
                 .unwrap()
                 .as_primitive::<UInt8Type>()
                 .value(1),
-            BlobKind::Packed as u8
+            BlobKind::Managed as u8
         );
 
         let blobs = dataset
@@ -303,7 +303,7 @@ mod tests {
             .unwrap()
             .as_primitive::<UInt8Type>();
         assert_eq!(kinds.value(0), BlobKind::Inline as u8);
-        assert_eq!(kinds.value(2), BlobKind::Packed as u8);
+        assert_eq!(kinds.value(2), BlobKind::Managed as u8);
         assert_eq!(kinds.value(3), BlobKind::Inline as u8);
 
         let filtered = dataset
@@ -432,7 +432,9 @@ mod tests {
         let mut blob_builder = BlobArrayBuilder::new(1);
         blob_builder.push_uri(external_uri).unwrap();
         let blob_array: arrow_array::ArrayRef = blob_builder.finish().unwrap();
-        let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+        let schema = Arc::new(super::super::test_util::unmanaged_blob_schema(vec![
+            blob_field("blob", true),
+        ]));
         let batch = RecordBatch::try_new(schema.clone(), vec![blob_array]).unwrap();
         let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
 
@@ -487,7 +489,9 @@ mod tests {
         let mut blob_builder = BlobArrayBuilder::new(1);
         blob_builder.push_uri(external_uri).unwrap();
         let blob_array: arrow_array::ArrayRef = blob_builder.finish().unwrap();
-        let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+        let schema = Arc::new(super::super::test_util::unmanaged_blob_schema(vec![
+            blob_field("blob", true),
+        ]));
         let batch = RecordBatch::try_new(schema.clone(), vec![blob_array]).unwrap();
         let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
 

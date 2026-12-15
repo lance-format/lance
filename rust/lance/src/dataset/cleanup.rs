@@ -286,6 +286,7 @@ impl CleanupRunResult {
 #[derive(Clone, Copy, Debug)]
 enum CleanupAction {
     Execute,
+    CascadePreflight,
     Explain { max_candidate_files: usize },
 }
 
@@ -297,6 +298,7 @@ impl CleanupAction {
     fn candidate_file_limit(self) -> Option<usize> {
         match self {
             Self::Execute => None,
+            Self::CascadePreflight => Some(0),
             Self::Explain {
                 max_candidate_files,
             } => Some(max_candidate_files),
@@ -384,9 +386,8 @@ struct ExpiredManifest {
 /// Information about the dataset that we learn by inspecting all of the manifests
 #[derive(Clone, Debug, Default)]
 struct CleanupInspection {
-    // Completed scans have already added their paths to the sets below. Keep
-    // only whether they found owner paths, not another copy of all references.
-    managed_scans: HashMap<ManagedScanKey, Arc<OnceCell<bool>>>,
+    // Cache unresolved references so each snapshot applies its own store bindings.
+    managed_scans: HashMap<ManagedScanKey, Arc<OnceCell<managed_blobs::ManagedReferences>>>,
     old_manifests: HashMap<Path, ExpiredManifest>,
     /// Store records to retire once their manifests are gone, by version;
     /// see `CommitHandler::forget_version`.
@@ -711,7 +712,8 @@ impl<'a> CleanupTask<'a> {
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
-        self.run_with_tags(Arc::new(tags)).await
+        let tags = Arc::new(tags);
+        self.run_with_tags(tags).await
     }
 
     async fn run_with_tags(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {
@@ -769,7 +771,25 @@ impl<'a> CleanupTask<'a> {
                     })
                     .collect();
             }
-            if self.policy.clean_referenced_branches {
+            if self.policy.clean_referenced_branches && !cascade_candidates.is_empty() {
+                // Descendants are deleted first. Validate all participating snapshots
+                // before the first deletion, including the parent's expired versions.
+                if self.action.deletes_files() {
+                    let mut preview = self.clone();
+                    preview.action = CleanupAction::CascadePreflight;
+                    let simulated = preview
+                        .clean_referenced_branches(&cascade_candidates)
+                        .await?;
+                    preview
+                        .finish_cleanup(
+                            simulated,
+                            &referenced_branches,
+                            &expiring_sources,
+                            expiry.clone(),
+                            verification_threshold,
+                        )
+                        .await?;
+                }
                 let _phase = telemetry::PhaseTimer::start("cascade");
                 final_result.merge(
                     self.clean_referenced_branches(&cascade_candidates).await?,
@@ -778,6 +798,24 @@ impl<'a> CleanupTask<'a> {
             }
         }
 
+        self.finish_cleanup(
+            final_result,
+            &referenced_branches,
+            &expiring_sources,
+            expiry,
+            verification_threshold,
+        )
+        .await
+    }
+
+    async fn finish_cleanup(
+        &self,
+        mut final_result: CleanupRunResult,
+        referenced_branches: &[(String, u64)],
+        expiring_sources: &HashSet<u64>,
+        expiry: VersionExpiry,
+        verification_threshold: DateTime<Utc>,
+    ) -> Result<CleanupRunResult> {
         let current_branch = self.dataset.manifest.branch.as_deref();
         let tagged_versions = self
             .tags
@@ -801,8 +839,8 @@ impl<'a> CleanupTask<'a> {
             inspection = self
                 .retain_branch_lineage_files(
                     inspection,
-                    &referenced_branches,
-                    &expiring_sources,
+                    referenced_branches,
+                    expiring_sources,
                     &ignored_manifests,
                 )
                 .await?
@@ -828,7 +866,7 @@ impl<'a> CleanupTask<'a> {
             self.delete_unreferenced_files(inspection, verification_threshold)
                 .await?
         };
-        final_result.merge(deleted, candidate_file_limit);
+        final_result.merge(deleted, self.action.candidate_file_limit());
         Ok(final_result)
     }
 }

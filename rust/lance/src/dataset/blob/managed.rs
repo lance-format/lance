@@ -18,6 +18,7 @@ use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table_runtime::blob::field_contains_blob;
 
+#[cfg(test)]
 async fn managed_references(
     dataset: &Dataset,
     scan: crate::dataset::scanner::Scanner,
@@ -61,29 +62,37 @@ enum BaseResolution {
 
 /// Blob paths this cleanup owner may still reference.
 ///
-/// Keep a resolved path in `data/` or `_blobs/`. A base in `owner_base_ids`
-/// with no such path joins onto the owner's root. An opened foreign store
-/// contributes no path.
+/// Retained snapshots can protect a path through lineage when a base is
+/// unavailable. Expired snapshots only verify paths on the owner's store
+/// under their resolved root.
 pub(in crate::dataset) async fn managed_paths(
     dataset: &Dataset,
     owner: &Dataset,
     owner_base_ids: &BTreeSet<Option<u32>>,
-    scan: crate::dataset::scanner::Scanner,
+    references: &HashSet<(Option<u32>, String)>,
+    retained: bool,
 ) -> Result<HashSet<Path>> {
-    let references = managed_references(dataset, scan).await?;
     let mut paths = HashSet::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
-    let primary = primary_root(dataset, owner);
-    for (base_id, uri) in references {
+    let primary = primary_root(dataset, owner, retained);
+    for &(base_id, ref uri) in references {
         let root = match base_id {
             Some(id) => {
-                registered_root(dataset, owner, id, owner_base_ids, &mut resolution_by_base).await?
+                registered_root(
+                    dataset,
+                    owner,
+                    id,
+                    owner_base_ids,
+                    retained,
+                    &mut resolution_by_base,
+                )
+                .await?
             }
             None => primary.clone(),
         };
         match &root {
             BaseResolution::Resolved(root) => {
-                let path = join_base_and_relative_path(root, &uri)?;
+                let path = join_base_and_relative_path(root, uri)?;
                 if crate::dataset::cleanup::in_blob_deletion_scope(&owner.table_state.base, &path) {
                     paths.insert(path);
                     continue;
@@ -92,20 +101,32 @@ pub(in crate::dataset) async fn managed_paths(
             BaseResolution::Foreign => continue,
             BaseResolution::Unresolved => {}
         }
-        if owner_base_ids.contains(&base_id) {
-            paths.insert(join_base_and_relative_path(&owner.table_state.base, &uri)?);
+        if retained && owner_base_ids.contains(&base_id) {
+            paths.insert(join_base_and_relative_path(&owner.table_state.base, uri)?);
         }
     }
     Ok(paths)
 }
 
-fn primary_root(dataset: &Dataset, owner: &Dataset) -> BaseResolution {
+// Store prefixes can omit the endpoint. A possible match is sufficient to
+// protect a live path, but only the same opened store proves prior ownership.
+fn matches_store(
+    registry: &ObjectStoreRegistry,
+    owner: &ObjectStore,
+    store: &ObjectStore,
+    retained: bool,
+) -> bool {
+    Arc::ptr_eq(&owner.inner, &store.inner)
+        || (retained && may_be_same_store(registry, owner, store.scheme(), &store.store_prefix))
+}
+
+fn primary_root(dataset: &Dataset, owner: &Dataset, retained: bool) -> BaseResolution {
     let registry = dataset.session.store_registry();
-    if may_be_same_store(
+    if matches_store(
         registry.as_ref(),
         &owner.table_state.object_store,
-        dataset.table_state.object_store.scheme(),
-        &dataset.table_state.object_store.store_prefix,
+        &dataset.table_state.object_store,
+        retained,
     ) {
         BaseResolution::Resolved(dataset.table_state.base.clone())
     } else {
@@ -118,6 +139,7 @@ async fn registered_root(
     owner: &Dataset,
     base_id: u32,
     owner_base_ids: &BTreeSet<Option<u32>>,
+    retained: bool,
     resolution_by_base: &mut HashMap<u32, BaseResolution>,
 ) -> Result<BaseResolution> {
     if let Some(root) = resolution_by_base.get(&base_id) {
@@ -126,11 +148,11 @@ async fn registered_root(
     let registry = dataset.session.store_registry();
     let root = match dataset.object_store(Some(base_id)).await {
         Ok(base_store) => {
-            if !may_be_same_store(
+            if !matches_store(
                 registry.as_ref(),
                 &owner.table_state.object_store,
-                base_store.scheme(),
-                &base_store.store_prefix,
+                &base_store,
+                retained,
             ) {
                 BaseResolution::Foreign
             } else {
@@ -257,7 +279,7 @@ pub async fn preserve_managed_descriptors(
 mod tests {
     use super::*;
 
-    use crate::dataset::blob::test_util::managed_blob_schema;
+    use crate::dataset::blob::test_util::{managed_blob_schema, unmanaged_blob_schema};
     use crate::{
         Dataset,
         blob::{BlobArrayBuilder, blob_field},
@@ -313,9 +335,9 @@ mod tests {
             ),
         ]));
         let schema = Arc::new(if enabled {
-            managed_blob_schema(vec![field])
-        } else {
             Schema::new(vec![field])
+        } else {
+            unmanaged_blob_schema(vec![field])
         });
         let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
         let dataset = Arc::new(
@@ -1047,8 +1069,9 @@ mod tests {
         // 6. Multi-Base ManagedWithBase (2 registered bases written across fragments -> fixed-width!).
         {
             let dir = TempStrDir::default();
-            let base1_dir = std::path::Path::new(dir.as_str()).join("base1");
-            let base2_dir = std::path::Path::new(dir.as_str()).join("base2");
+            let bases = TempStrDir::default();
+            let base1_dir = std::path::Path::new(bases.as_str()).join("base1");
+            let base2_dir = std::path::Path::new(bases.as_str()).join("base2");
             std::fs::create_dir_all(&base1_dir).unwrap();
             std::fs::create_dir_all(&base2_dir).unwrap();
             let field = blob_field("blob", false).with_metadata(HashMap::from([
