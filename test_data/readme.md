@@ -8,9 +8,6 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
 
 ## List of datasets
 
-* `v7.1.0/btree_range.lance`: A range-partitioned BTree written by Lance 7.1.0.
-  Two page files share one lookup. The value 2 spans the partition boundary.
-
 * `v15.0.0/json_text/json_text.lance`: A table written by Lance 15.0.0 whose
   `lance.json` column holds the JSON documents themselves instead of the JSONB
   encoding. `@lancedb/lancedb` 0.42.1, which embeds Lance 15.0.0, writes this
@@ -38,6 +35,9 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   anonymous root fields, so the fixture reproduces the released raw-reader
   failure. `datagen.py` regenerates it with pylance 14.0.2 and asserts that the
   released reader still rejects the footer.
+
+* `v7.1.0/btree_range.lance`: A range-partitioned BTree written by Lance 7.1.0.
+  Two page files share one lookup. The value 2 spans the partition boundary.
 
 * `v6.0.1/wrapped_bitpacked_levels.lance`: Synthetic nullable half-float lists
   with a dense prefix and a long null run. The legacy writer wraps a mini-block
