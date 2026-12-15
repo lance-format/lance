@@ -3924,7 +3924,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
         let opened_indices = self.opened_indices.clone();
 
-        if let Some(vector_byte_width) = direct_take_vec_bytes {
+        if let Some(vector_byte_width) =
+            direct_take_vec_bytes.filter(|_| !pre_filter.is_empty() && !pre_filter.deletions_only())
+        {
             let original_query = query.clone();
             let direct_or_ivf = stream::once(async move {
                 let raw_segments: Vec<_> = per_index_stream.try_collect().await?;
@@ -3944,6 +3946,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     raw_index: Arc<dyn VectorIndex>,
                     query: Query,
                     policy_applied: bool,
+                    selects_nothing: bool,
                 }
 
                 let mut prepared = Vec::with_capacity(raw_segments.len());
@@ -3987,6 +3990,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         raw_index,
                         query: seg_query,
                         policy_applied: false,
+                        selects_nothing: false,
                     });
                 }
 
@@ -4023,81 +4027,102 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             && m <= direct_take::MAX_DIRECT_TAKE_ROWS
                             && m.saturating_mul(vector_byte_width)
                                 <= direct_take::MAX_DIRECT_TAKE_BYTES
-                        {
-                            let mut ivf_work = direct_take::IvfGuaranteedWork::default();
-                            for seg in &mut prepared {
-                                seg.query = normalize_query_for_index(
-                                    seg.raw_index.as_ref(),
-                                    seg.query.clone(),
-                                )?;
-                                let policy = AutoProbePolicy::from_env(
-                                    &seg.query,
-                                    seg.raw_index.as_ref(),
-                                    pre_filter.as_ref(),
-                                    seg.segment_pre_filter.as_ref(),
-                                )
-                                .await?;
-                                policy.apply(
-                                    &mut seg.query,
-                                    seg.q_c_dists.values(),
-                                    seg.raw_index.metric_type(),
-                                );
-                                seg.policy_applied = true;
-
-                                let min_probes =
-                                    seg.query.minimum_nprobes.min(seg.part_ids.len());
-                                if min_probes == 0 {
-                                    continue;
-                                }
-                                let cold_probes = seg
-                                    .raw_index
-                                    .count_cold_partitions(
-                                        &seg.part_ids.values()[..min_probes],
-                                        min_probes,
-                                    )
-                                    .await;
-                                let warm_probes = min_probes.saturating_sub(cold_probes);
-                                ivf_work.total_min_probes += min_probes;
-                                ivf_work.cold_min_probes += cold_probes;
-                                ivf_work.warm_min_probes += warm_probes;
-                                if cold_probes > 0
-                                    && let Ok(Some(payload_bytes)) =
-                                        seg.raw_index.ivf_partition_payload_bytes()
-                                {
-                                    let total_bytes: u64 = (0..min_probes)
-                                        .filter_map(|i| {
-                                            payload_bytes
-                                                .get(seg.part_ids.value(i) as usize)
-                                                .copied()
-                                        })
-                                        .sum();
-                                    ivf_work.cold_ivf_bytes =
-                                        ivf_work.cold_ivf_bytes.saturating_add(
-                                            total_bytes.saturating_mul(cold_probes as u64)
-                                                / (min_probes as u64),
-                                        );
-                                }
-                                if warm_probes > 0 {
-                                    let total_rows: usize = (0..min_probes)
-                                        .map(|i| {
-                                            seg.raw_index
-                                                .partition_size(seg.part_ids.value(i) as usize)
-                                        })
-                                        .sum();
-                                    ivf_work.warm_ivf_rows = ivf_work
-                                        .warm_ivf_rows
-                                        .saturating_add(
-                                            total_rows.saturating_mul(warm_probes) / min_probes,
-                                        );
-                                }
-                            }
-
-                            if let Some(take_io) = direct_take::estimate_take_io(
+                            && let Some(take_io) = direct_take::estimate_take_io(
                                 ds.as_ref(),
                                 mask.as_ref(),
                                 m,
                                 vector_byte_width,
-                            ) {
+                            )
+                        {
+                            // Fast-reject scattered masks that cannot plausibly beat Wave-1 IVF
+                            // and are ineligible for Tier 2 (`distinct_fragments > 4`), avoiding
+                            // any per-segment cache probes on scattered filters.
+                            let max_total_part_ids: usize =
+                                prepared.iter().map(|s| s.part_ids.len()).sum();
+                            let can_consider_direct_take = take_io.distinct_fragments <= 4
+                                || (take_io.take_cold_gets as f64)
+                                    * direct_take::DirectTakeCostConfig::DEFAULT.safety_margin
+                                    < (max_total_part_ids as f64);
+
+                            if can_consider_direct_take {
+                                let mut ivf_work = direct_take::IvfGuaranteedWork::default();
+                                for seg in &mut prepared {
+                                    // Skip delta segments whose ownership-restricted prefilter
+                                    // selects zero rows: standard IVF skips them without loading
+                                    // partitions (`partition_search.rs:360`, `knn.rs:3199`), so
+                                    // they must never inflate cold IVF work or trigger direct take.
+                                    seg.segment_pre_filter.wait_for_ready().await?;
+                                    if seg.segment_pre_filter.selects_nothing() {
+                                        seg.selects_nothing = true;
+                                        continue;
+                                    }
+
+                                    seg.query = normalize_query_for_index(
+                                        seg.raw_index.as_ref(),
+                                        seg.query.clone(),
+                                    )?;
+                                    let policy = AutoProbePolicy::from_env(
+                                        &seg.query,
+                                        seg.raw_index.as_ref(),
+                                        pre_filter.as_ref(),
+                                        seg.segment_pre_filter.as_ref(),
+                                    )
+                                    .await?;
+                                    policy.apply(
+                                        &mut seg.query,
+                                        seg.q_c_dists.values(),
+                                        seg.raw_index.metric_type(),
+                                    );
+                                    seg.policy_applied = true;
+
+                                    let min_probes =
+                                        seg.query.minimum_nprobes.min(seg.part_ids.len());
+                                    if min_probes == 0 {
+                                        continue;
+                                    }
+                                    let cold_probes = seg
+                                        .raw_index
+                                        .count_cold_partitions(
+                                            &seg.part_ids.values()[..min_probes],
+                                            min_probes,
+                                        )
+                                        .await;
+                                    let warm_probes = min_probes.saturating_sub(cold_probes);
+                                    ivf_work.total_min_probes += min_probes;
+                                    ivf_work.cold_min_probes += cold_probes;
+                                    ivf_work.warm_min_probes += warm_probes;
+                                    if cold_probes > 0
+                                        && let Ok(Some(payload_bytes)) =
+                                            seg.raw_index.ivf_partition_payload_bytes()
+                                    {
+                                        let total_bytes: u64 = (0..min_probes)
+                                            .filter_map(|i| {
+                                                payload_bytes
+                                                    .get(seg.part_ids.value(i) as usize)
+                                                    .copied()
+                                            })
+                                            .sum();
+                                        ivf_work.cold_ivf_bytes =
+                                            ivf_work.cold_ivf_bytes.saturating_add(
+                                                total_bytes.saturating_mul(cold_probes as u64)
+                                                    / (min_probes as u64),
+                                            );
+                                    }
+                                    if warm_probes > 0 {
+                                        let total_rows: usize = (0..min_probes)
+                                            .map(|i| {
+                                                seg.raw_index
+                                                    .partition_size(seg.part_ids.value(i) as usize)
+                                            })
+                                            .sum();
+                                        ivf_work.warm_ivf_rows = ivf_work
+                                            .warm_ivf_rows
+                                            .saturating_add(
+                                                total_rows.saturating_mul(warm_probes) / min_probes,
+                                            );
+                                    }
+                                }
+
                                 if direct_take::DirectTakeCostConfig::DEFAULT.should_direct_take(
                                     m,
                                     &take_io,
@@ -4128,45 +4153,29 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 }
 
                                 // Post-Wave-1 Tier 2 late-wave bypass:
-                                // Only buffers tiny Wave-1 output when the exact mask is tightly
-                                // clustered (<= 4 frags, <= 16 MiB), actual remaining probe budget
-                                // exists, the <= k shortcut will not handle it, and at least one
-                                // near-horizon late-wave partition is cold (0% overhead on warm-IVF,
-                                // scattered, unfiltered, or fixed-probe queries).
-                                const TIER2_COLD_PROBE_WINDOW: usize = 256;
+                                // Uses a pure O(1) remaining-probe check before Wave 1 (ZERO
+                                // late-tail cache lookups when Wave 1 already satisfies `k`, e.g.
+                                // `warm_ivf_cold_data` `tenant_2000`). Only if Wave 1 falls short
+                                // of `k` do we inspect read-only `peek_tier_with_key` residency
+                                // over the exact expected late-wave horizon on non-empty segments.
                                 let budget = LateSearchBudget::new(&mask, original_query.k)
                                     .with_distance_range_of(&original_query);
-                                let mut has_cold_late_budget = false;
-                                if take_io.distinct_fragments <= 4
+                                let has_late_probe_budget = take_io.distinct_fragments <= 4
                                     && take_io.take_bytes <= direct_take::MAX_DIRECT_TAKE_BYTES
                                     && !budget.emits_unseen_rows(0)
-                                {
-                                    for seg in &prepared {
+                                    && prepared.iter().any(|seg| {
+                                        if seg.selects_nothing {
+                                            return false;
+                                        }
                                         let max_p = seg
                                             .query
                                             .maximum_nprobes
                                             .unwrap_or(seg.part_ids.len())
                                             .min(seg.part_ids.len());
                                         let min_p = seg.query.minimum_nprobes.min(max_p);
-                                        if max_p <= min_p {
-                                            continue;
-                                        }
-                                        let probe_end = (min_p + TIER2_COLD_PROBE_WINDOW).min(max_p);
-                                        if seg
-                                            .raw_index
-                                            .count_cold_partitions(
-                                                &seg.part_ids.values()[min_p..probe_end],
-                                                1,
-                                            )
-                                            .await
-                                            > 0
-                                        {
-                                            has_cold_late_budget = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if has_cold_late_budget {
+                                        max_p > min_p
+                                    });
+                                if has_late_probe_budget {
                                     struct Wave1SegmentState {
                                         seg: PreparedSegment,
                                         seg_mask: Option<Arc<RowAddrMask>>,
@@ -4283,6 +4292,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                         let mut exp_cold_probes = 0usize;
                                         let mut exp_cold_bytes = 0u64;
                                         for ws in &wave1_states {
+                                            if ws.seg.selects_nothing {
+                                                continue;
+                                            }
                                             let max_p = ws
                                                 .seg
                                                 .query
@@ -4294,12 +4306,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                             if rem_p == 0 {
                                                 continue;
                                             }
-                                            let horizon = (((needed as u64)
+                                            let horizon = ((needed as u64)
                                                 .saturating_mul(ws.seg.part_ids.len() as u64)
                                                 / (rem_matching as u64))
                                                 .clamp(1, rem_p as u64)
-                                                as usize)
-                                                .min(TIER2_COLD_PROBE_WINDOW);
+                                                as usize;
                                             let cold_h = ws
                                                 .seg
                                                 .raw_index
@@ -4436,6 +4447,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 raw_index,
                                 mut query,
                                 policy_applied,
+                                selects_nothing: _,
                             } = seg;
                             if !policy_applied {
                                 query = normalize_query_for_index(raw_index.as_ref(), query)?;

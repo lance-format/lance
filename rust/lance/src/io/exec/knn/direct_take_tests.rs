@@ -1380,3 +1380,180 @@ async fn test_direct_take_falls_back_on_nested_vector_and_tight_memory_pool() {
         "nested dotted vector column must run standard IVF"
     );
 }
+
+#[tokio::test]
+async fn test_direct_take_ignores_cold_empty_segment_when_matching_segment_is_warm() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim = 16usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tenant", DataType::Int32, false),
+        Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, false)),
+                dim as i32,
+            ),
+            false,
+        ),
+    ]));
+
+    let make_batch = |start: i32, with_target_tenants: bool| {
+        let n = 1024usize;
+        let mut ids = Vec::with_capacity(n);
+        let mut tenants = Vec::with_capacity(n);
+        let mut vals = Vec::with_capacity(n * dim);
+        for i in 0..n {
+            ids.push(start + i as i32);
+            let t = if with_target_tenants && i < 24 {
+                77
+            } else if with_target_tenants && (24..48).contains(&i) {
+                55
+            } else {
+                1000 + (i as i32 % 40)
+            };
+            tenants.push(t);
+            for d in 0..dim {
+                let v = if d == 0 {
+                    0.8 + ((i % 20) as f32) / 100.0
+                } else {
+                    ((((start as usize + i) * 37 + d * 13) % 97) as f32) / 97.0 - 0.5
+                };
+                vals.push(v);
+            }
+        }
+        let vec_arr = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, false)),
+            dim as i32,
+            Arc::new(Float32Array::from(vals)),
+            None,
+        )
+        .unwrap();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(tenants)),
+                Arc::new(vec_arr),
+            ],
+        )
+        .unwrap()
+    };
+
+    // Segment 0 owns ALL rows of `tenant = 77` and `tenant = 55`.
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(0, true))], schema.clone()),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["tenant"],
+        IndexType::BTree,
+        Some("tenant_btree".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let ivf_params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(64),
+        RQBuildParams::new(5),
+    );
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("vec_idx".to_string()),
+        &ivf_params,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Segment 1 (appended delta) owns ZERO rows of `tenant = 77` or `tenant = 55`.
+    ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(1024, false))], schema.clone()),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let session = Arc::new(Session::new(
+        64 * 1024 * 1024,
+        64 * 1024 * 1024,
+        Default::default(),
+    ));
+    let ds_warm = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(session),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    let mut q_vals = vec![0.0f32; dim];
+    q_vals[0] = 1.0;
+    let q_arr = Float32Array::from(q_vals);
+
+    // Pre-warm ONLY Segment 0's IVF partitions via `tenant = 55` (which does not exist in
+    // Segment 1, so Segment 1 is skipped and remains 100% cold).
+    let mut warm_scan = ds_warm.scan();
+    warm_scan
+        .filter("tenant = 55")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_arr, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine)
+        .minimum_nprobes(64)
+        .maximum_nprobes(64);
+    let _ = warm_scan.try_into_batch().await.unwrap();
+
+    // Query `tenant = 77` (all 24 matching rows live in warm Segment 0; cold Segment 1 is empty).
+    // Empty Segment 1 must NOT count as cold IVF work, so O6A must decline and use warm Segment 0!
+    let mut scan = ds_warm.scan();
+    scan.with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .filter("tenant = 77")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_arr, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine);
+    let plan = scan.create_plan().await.unwrap();
+    let batches = collect(
+        plan.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 10);
+    let direct_rows = sum_metric_by_name(&plan, DIRECT_TAKE_ROWS_METRIC);
+    let parts = sum_metric_by_name(&plan, "partitions_searched");
+    assert_eq!(
+        direct_rows, 0,
+        "cold empty delta segment must NOT trigger direct take when matching segment is warm"
+    );
+    assert!(
+        parts > 0,
+        "warm matching segment must serve query via standard IVF"
+    );
+}

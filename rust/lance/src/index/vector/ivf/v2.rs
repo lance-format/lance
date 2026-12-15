@@ -4117,8 +4117,29 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             return partition_ids.len().min(stop_at);
         }
         let mut cold = 0usize;
+        let check_rabit_planes = raw_enabled && self.storage.supports_rabit_planes();
         for &part_id in partition_ids {
             let part_id = part_id as usize;
+            // Check RaBitQ plane key FIRST on IVF-RQ indices so warm partitions hit on
+            // the first read-only cache peek instead of missing two unused keys first.
+            if check_rabit_planes
+                && self
+                    .raw_cache
+                    .peek_tier_with_key(&self.storage.plane_key(part_id, 0))
+                    .await
+                    != CacheTier::Absent
+            {
+                continue;
+            }
+            if raw_enabled
+                && self
+                    .raw_cache
+                    .peek_tier_with_key(&PartitionCodesKey { partition: part_id })
+                    .await
+                    != CacheTier::Absent
+            {
+                continue;
+            }
             if index_enabled
                 && self
                     .index_cache
@@ -4127,25 +4148,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                     != CacheTier::Absent
             {
                 continue;
-            }
-            if raw_enabled {
-                if self
-                    .raw_cache
-                    .peek_tier_with_key(&PartitionCodesKey { partition: part_id })
-                    .await
-                    != CacheTier::Absent
-                {
-                    continue;
-                }
-                if self.storage.supports_rabit_planes()
-                    && self
-                        .raw_cache
-                        .peek_tier_with_key(&self.storage.plane_key(part_id, 0))
-                        .await
-                        != CacheTier::Absent
-                {
-                    continue;
-                }
             }
             cold += 1;
             if cold >= stop_at {
