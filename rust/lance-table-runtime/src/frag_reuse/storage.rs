@@ -497,7 +497,7 @@ pub async fn build_frag_reuse_entry(
     fragment_bitmap: RoaringBitmap,
 ) -> lance_core::Result<IndexMetadata> {
     let index_id = Uuid::new_v4();
-    let details_value = encode_tagged_frag_reuse_details(
+    let details_value = encode_frag_reuse_details(
         &dataset.state.object_store,
         dataset.indices_dir(),
         index_id,
@@ -530,10 +530,10 @@ pub async fn build_frag_reuse_entry(
     })
 }
 
-/// Encode validated tagged FRI content bytes as an `index_details` value,
+/// Encode validated FRI content bytes as an `index_details` value,
 /// spilling to `<indices_dir>/<index_id>/details.binpb` above the inline
 /// threshold.
-pub(super) async fn encode_tagged_frag_reuse_details(
+pub(super) async fn encode_frag_reuse_details(
     object_store: &ObjectStore,
     indices_dir: Path,
     index_id: Uuid,
@@ -614,7 +614,7 @@ pub async fn spill_frag_reuse_history(
             ))
         })
         .await?;
-        let value = encode_tagged_frag_reuse_details(
+        let value = encode_frag_reuse_details(
             &dataset.state.object_store,
             dataset.indices_dir(),
             entry.uuid,

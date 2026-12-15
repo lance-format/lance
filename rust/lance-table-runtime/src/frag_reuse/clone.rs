@@ -19,8 +19,8 @@ use crate::paths::{FRAG_REUSE_DIR, INDICES_DIR};
 
 use super::storage::{
     FRAG_REUSE_INLINE_DETAILS_LIMIT, decode_frag_reuse_ledger,
-    decode_frag_reuse_ledger_from_content, encode_length_delimited_field,
-    encode_tagged_frag_reuse_details, extract_raw_frag_reuse_content,
+    decode_frag_reuse_ledger_from_content, encode_frag_reuse_details,
+    encode_length_delimited_field, extract_raw_frag_reuse_content,
 };
 
 /// `InlineContent.Transition.stable_partition` (proto field 4).
@@ -337,8 +337,7 @@ pub async fn relocate_tagged_entry_for_clone(
             .join(FRAG_REUSE_DETAILS_FILE_NAME)
     });
     let details_value =
-        encode_tagged_frag_reuse_details(target_store, target_indices_dir, index_id, &relocated)
-            .await?;
+        encode_frag_reuse_details(target_store, target_indices_dir, index_id, &relocated).await?;
     Ok((
         IndexMetadata {
             uuid: index_id,
