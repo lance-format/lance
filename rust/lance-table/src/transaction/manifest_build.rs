@@ -1236,7 +1236,6 @@ impl Transaction {
                     && let Some(UpdatedFragmentOffsets(off_map)) = updated_fragment_offsets
                     && !off_map.is_empty()
                 {
-                    let prev_version = current_manifest.map(|m| m.version).unwrap_or(0);
                     for fragment in final_fragments.iter_mut() {
                         let Some(bitmap) = off_map.get(&fragment.id) else {
                             continue;
@@ -1252,20 +1251,10 @@ impl Transaction {
                             continue;
                         }
                         let current = existing_fragments.iter().find(|f| f.id == fragment.id);
-                        // A concurrent overlay can have stamped other rows on
-                        // this fragment since the writer staged its post-image.
-                        // An older fragment can lack a stamp while its writer
-                        // has already prepared one; keep that fallback.
-                        if let Some(current) =
-                            current.and_then(|f| f.last_updated_at_version_meta.as_ref())
-                        {
-                            fragment.last_updated_at_version_meta = Some(current.clone());
-                        }
-                        // Skip fragments with no existing version metadata: the helper
-                        // would fill unmatched rows with prev_version, fabricating a
-                        // last_updated stamp for rows that never had one.
-                        if fragment.last_updated_at_version_meta.is_none() {
-                            continue;
+                        // Use committed lineage instead of the staged version stamps.
+                        if let Some(committed) = current {
+                            fragment.last_updated_at_version_meta =
+                                committed.last_updated_at_version_meta.clone();
                         }
                         let max_allowed = current.and_then(|f| f.physical_rows).unwrap_or(1 << 24);
                         if bitmap.len() as usize > max_allowed {
@@ -1289,7 +1278,7 @@ impl Transaction {
                             fragment,
                             &offsets,
                             new_version,
-                            prev_version,
+                            crate::rowids::version::DEFAULT_ROW_VERSION,
                             config.spilled_row_lineage(),
                         )?;
                     }
@@ -1871,14 +1860,11 @@ impl Transaction {
                                     .iter()
                                     .map(|offset| offset as usize)
                                     .collect();
-                                // Scans interpret missing lineage metadata as version 1,
-                                // so using 1 as the fallback preserves the observable
-                                // version of every uncovered row.
                                 crate::rowids::version::refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
                                     &mut fragment,
                                     &covered_offsets,
                                     new_version,
-                                    1,
+                                    crate::rowids::version::DEFAULT_ROW_VERSION,
                                     config.spilled_row_lineage(),
                                 )?;
                             }
@@ -5387,7 +5373,7 @@ mod tests {
         if has_staged_stamp {
             fragment.last_updated_at_version_meta = Some(
                 RowDatasetVersionMeta::from_sequence(&RowDatasetVersionSequence::from_versions(
-                    &[1; 5],
+                    &[9; 5],
                 ))
                 .unwrap(),
             );
@@ -5416,19 +5402,16 @@ mod tests {
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
 
-        let stamps = out.fragments[0].last_updated_at_version_meta.as_ref();
-        if has_staged_stamp {
-            let stamps = stamps.unwrap().load_sequence().unwrap();
-            assert_eq!(
-                stamps.versions().collect::<Vec<_>>(),
-                [1, out.version, 1, out.version, 1],
-            );
-        } else {
-            assert!(
-                stamps.is_none(),
-                "must not invent versions for unmatched rows"
-            );
-        }
+        let stamps = out.fragments[0]
+            .last_updated_at_version_meta
+            .as_ref()
+            .unwrap()
+            .load_sequence()
+            .unwrap();
+        assert_eq!(
+            stamps.versions().collect::<Vec<_>>(),
+            [1, out.version, 1, out.version, 1],
+        );
     }
 
     #[test]
