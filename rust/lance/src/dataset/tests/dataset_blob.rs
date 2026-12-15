@@ -1134,6 +1134,103 @@ async fn new_blob_v2_table_enables_managed_blobs_by_default(
 }
 
 #[rstest]
+#[tokio::test]
+async fn fragment_create_builder_explicit_schema_append_follows_committed_managed_policy(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(false, true)] multi: bool,
+) {
+    let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
+    let uri = dir.path_str();
+    let dataset = Dataset::open(&uri).await.unwrap();
+    assert!(!dataset.manifest.has_managed_blobs());
+
+    // Clone the unflagged table schema and set lance.blob.managed=true only on the
+    // explicit fragment schema passed to FragmentCreateBuilder in Append mode.
+    let mut explicit_schema = dataset.schema().clone();
+    explicit_schema
+        .metadata
+        .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
+
+    let packed_payload = vec![b'x'; 16];
+    let dedicated_payload = vec![b'y'; 32];
+    let mut blobs = BlobArrayBuilder::new(2);
+    blobs.push_bytes(&packed_payload).unwrap();
+    blobs.push_bytes(&dedicated_payload).unwrap();
+    let batch_schema =
+        Arc::new(Schema::new(vec![blob_field("blob", true).with_metadata(
+            dataset.schema().field("blob").unwrap().metadata.clone(),
+        )]));
+    let batch = RecordBatch::try_new(batch_schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+
+    let append_params = WriteParams {
+        mode: WriteMode::Append,
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let builder = crate::dataset::fragment::write::FragmentCreateBuilder::new(&uri)
+        .schema(&explicit_schema)
+        .write_params(&append_params);
+    let source = RecordBatchIterator::new([Ok(batch)], batch_schema);
+    let fragments = if multi {
+        builder.write_fragments(source).await.unwrap()
+    } else {
+        vec![builder.write(source, None).await.unwrap()]
+    };
+
+    let committed = crate::dataset::CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(crate::dataset::transaction::Transaction::new(
+            dataset.version_id(),
+            crate::dataset::transaction::Operation::Append { fragments },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!committed.manifest.has_managed_blobs());
+
+    // Cleanup with delete_unverified must keep all committed payloads intact.
+    crate::dataset::cleanup::cleanup_old_versions(
+        &committed,
+        crate::dataset::cleanup::CleanupPolicy {
+            before_timestamp: Some(Utc::now() + chrono::TimeDelta::seconds(1)),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let total_rows = committed.count_rows(None).await.unwrap();
+    let appended_indices = [(total_rows - 2) as u64, (total_rows - 1) as u64];
+    let taken = Arc::new(committed.clone())
+        .take_blobs_by_indices(&appended_indices, "blob")
+        .await
+        .unwrap();
+    assert_eq!(taken[0].as_ref().unwrap().kind(), BlobKind::Packed);
+    assert_eq!(
+        taken[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        packed_payload.as_slice()
+    );
+    assert_eq!(taken[1].as_ref().unwrap().kind(), BlobKind::Dedicated);
+    assert_eq!(
+        taken[1].as_ref().unwrap().read().await.unwrap().as_ref(),
+        dedicated_payload.as_slice()
+    );
+
+    let mut scan = committed.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    let scanned = scan.try_into_batch().await.unwrap();
+    assert_eq!(scanned.num_rows(), total_rows);
+    assert_eq!(
+        scanned["blob"].as_binary::<i64>().value(total_rows - 2),
+        packed_payload.as_slice()
+    );
+    assert_eq!(
+        scanned["blob"].as_binary::<i64>().value(total_rows - 1),
+        dedicated_payload.as_slice()
+    );
+}
+
+#[rstest]
 #[case::drop_column(false)]
 #[case::overwrite(true)]
 #[tokio::test]

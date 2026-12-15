@@ -184,28 +184,34 @@ impl<'a> FragmentCreateBuilder<'a> {
         let (mut existing_dataset, version, stream, target_schema) =
             self.resolve_destination(source, &params).await?;
         let (stream, mut schema) = Self::prepare_input(version, stream, target_schema, &params)?;
-        let needs_managed_check = matches!(
+        let has_blob_v2 = matches!(
             version,
             ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
-        ) && !schema
-            .metadata
-            .contains_key(lance_table::feature_flags::MANAGED_BLOBS_META_KEY)
-            && schema.fields_pre_order().any(|field| field.is_blob_v2());
-        if needs_managed_check {
+        ) && schema.fields_pre_order().any(|field| field.is_blob_v2());
+        if has_blob_v2 {
+            lance_table::feature_flags::managed_blobs_enabled(&schema)?;
             if existing_dataset.is_none() {
                 existing_dataset = self.existing_dataset(&params).await?;
             }
             if let Some(dataset) = &existing_dataset {
-                if matches!(params.mode, WriteMode::Append)
-                    && let Some(value) = dataset
+                if !matches!(params.mode, WriteMode::Overwrite) {
+                    match dataset
                         .schema()
                         .metadata
                         .get(lance_table::feature_flags::MANAGED_BLOBS_META_KEY)
-                {
-                    schema.metadata.insert(
-                        lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
-                        value.clone(),
-                    );
+                    {
+                        Some(value) => {
+                            schema.metadata.insert(
+                                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                                value.clone(),
+                            );
+                        }
+                        None => {
+                            schema
+                                .metadata
+                                .remove(lance_table::feature_flags::MANAGED_BLOBS_META_KEY);
+                        }
+                    }
                 }
             } else if matches!(params.mode, WriteMode::Create | WriteMode::Overwrite) {
                 lance_table::feature_flags::enable_managed_blobs_for_new_table(
