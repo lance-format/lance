@@ -17,9 +17,12 @@
 use super::*;
 use crate::dataset::CommitBuilder;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::index::LanceIndexStoreExt;
 use crate::index::frag_reuse::frag_reuse_entry_appending;
 use crate::index::frag_reuse_reader::tests::prepare_partition;
 use crate::index::vector::IndexFileVersion;
+use lance_index::scalar::IndexStore;
+use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_io::object_store::ObjectStoreParams;
 use lance_table::system_index::frag_reuse::metadata::uses_tagged_fri;
 use std::borrow::Cow;
@@ -2617,12 +2620,13 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         )
         .await
         .unwrap();
+    let fts_params = InvertedIndexParams::default();
     dataset
         .create_index(
             &["doc"],
             IndexType::Inverted,
             Some(FTS_INDEX.into()),
-            &InvertedIndexParams::default(),
+            &fts_params,
             true,
         )
         .await
@@ -2712,7 +2716,8 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .await;
     // The segment must be undeferrable for the withdrawal to apply at all;
     // a missing inverted metadata file is the legacy verdict (see
-    // `a_missing_inverted_metadata_file_is_the_legacy_verdict`).
+    // `a_missing_inverted_metadata_file_is_the_legacy_verdict`). Preserve the
+    // legacy tokenizer metadata so flat queries can still select its analyzer.
     let fts_uuid = dataset
         .load_index_by_name(FTS_INDEX)
         .await
@@ -2727,6 +2732,21 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .table_state
         .object_store
         .delete(&metadata_path)
+        .await
+        .unwrap();
+    let store = LanceIndexStore::from_dataset_for_new(&dataset, &fts_uuid).unwrap();
+    let mut writer = store
+        .new_index_file(
+            lance_index::scalar::inverted::TOKENS_FILE,
+            Arc::new(Schema::empty()),
+        )
+        .await
+        .unwrap();
+    writer
+        .finish_with_metadata(HashMap::from([(
+            "tokenizer".to_string(),
+            serde_json::to_string(&fts_params).unwrap(),
+        )]))
         .await
         .unwrap();
 
