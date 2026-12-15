@@ -336,16 +336,8 @@ impl Scanner {
         &mut self,
         columns: &[(impl AsRef<str>, impl AsRef<str>)],
     ) -> Result<&mut Self> {
-        self.explicit_projection = true;
-        self.projection_plan = ProjectionPlan::from_expressions(self.dataset.clone(), columns)?;
-        if self.legacy_with_row_id {
-            self.projection_plan.include_row_id();
-        }
-        if self.legacy_with_row_addr {
-            self.projection_plan.include_row_addr();
-        }
-        self.apply_blob_handling();
-        Ok(self)
+        let plan = ProjectionPlan::from_expressions(self.dataset.clone(), columns)?;
+        Ok(self.set_projection_plan(plan))
     }
 
     /// Projection by a (possibly partial) schema.
@@ -378,8 +370,13 @@ impl Scanner {
         &mut self,
         projection: &lance_core::datatypes::Schema,
     ) -> Result<&mut Self> {
+        let plan = ProjectionPlan::from_schema(self.dataset.clone(), projection)?;
+        Ok(self.set_projection_plan(plan))
+    }
+
+    pub(in crate::dataset) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
         self.explicit_projection = true;
-        self.projection_plan = ProjectionPlan::from_schema(self.dataset.clone(), projection)?;
+        self.projection_plan = plan;
         if self.legacy_with_row_id {
             self.projection_plan.include_row_id();
         }
@@ -387,7 +384,7 @@ impl Scanner {
             self.projection_plan.include_row_addr();
         }
         self.apply_blob_handling();
-        Ok(self)
+        self
     }
 
     /// Set whether the SQL filter runs before vector top-k selection (default: false).
