@@ -162,6 +162,11 @@
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>make<span class="w"> </span><span class="nb">test</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>make<span class="w"> </span>integtest
 </span></code></pre></div></p>
+<p>To check formatting, linting, and types after installing the environment:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>uv<span class="w"> </span>run<span class="w"> </span>--no-sync<span class="w"> </span>make<span class="w"> </span>lint
+</span></code></pre></div>
+<p>Python type checks use <code>ty</code>. The checked files are configured under
+<code>[tool.ty.src]</code> in <code>pyproject.toml</code>.</p>
 <p>To run the tests on OS X, you may need to increase the default limit on the number of open files:
 <code>ulimit -n 2048</code></p>
       </article>
