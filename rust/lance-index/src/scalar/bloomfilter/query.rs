@@ -15,7 +15,7 @@ use super::BloomFilterStatistics;
 use crate::scalar::BloomFilterQuery;
 
 /// Bound scratch memory even when a query supplies a very large IN list.
-const MAX_CACHED_IN_VALUES: usize = 256;
+pub(super) const MAX_CACHED_IN_VALUES: usize = 256;
 type InHashes = SmallVec<[Option<u64>; 4]>;
 
 /// Salt constants defined by the Apache Parquet Split-Block Bloom Filter specification.

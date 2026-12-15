@@ -31,10 +31,11 @@ use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrTreeMap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+use smallvec::SmallVec;
 
 use super::query::{
-    BloomFilterProbe, block_bytes_match_mask, block_index_for_hash, block_mask_words,
-    for_each_supported_in_item, hash_scalar_value, is_supported_in_data_type,
+    BloomFilterProbe, MAX_CACHED_IN_VALUES, block_bytes_match_mask, block_index_for_hash,
+    block_mask_words, for_each_supported_in_item, hash_scalar_value, is_supported_in_data_type,
     probe_transposed_slice,
 };
 use super::{BLOOMFILTER_FILENAME, BloomFilterIndex, BloomFilterStatistics};
@@ -1774,6 +1775,8 @@ fn eval_search_on_cached_slab(
     }
 }
 
+type TransposedProbeItem = Option<(usize, [u32; 8])>;
+
 fn eval_fragments_on_cached_slab(
     payload: &BloomCachedPayload,
     query: &BloomFilterQuery,
@@ -1859,9 +1862,7 @@ fn eval_fragments_on_cached_slab(
                 },
                 BloomFilterQuery::IsIn(values) if is_supported_in_data_type(values.data_type()) => {
                     // Validate every zone fragment ID up front (matching `matching_zone_fragments`)
-                    // and coalesce contiguous non-empty zones per fragment into runs so any hit
-                    // short-circuits the rest of that fragment and stops probing once all fragments
-                    // are matched, while high-miss queries scan contiguous transposed slices.
+                    // and coalesce contiguous non-empty zones per fragment into runs.
                     let mut active_runs: Vec<(u32, usize, usize)> = Vec::new();
                     for (zone_idx, bound) in bounds.iter().enumerate() {
                         let frag_u32 = u32::try_from(bound.fragment_id).map_err(|_| {
@@ -1882,27 +1883,54 @@ fn eval_fragments_on_cached_slab(
                             active_runs.push((frag_u32, zone_idx, zone_idx + 1));
                         }
                     }
-                    if active_runs.is_empty() {
+                    if active_runs.is_empty() || values.is_empty() {
                         metrics.record_comparisons(0);
                         return Ok(RoaringBitmap::new());
                     }
 
                     let mut frags = RoaringBitmap::new();
-                    let mut nulls_applied = false;
                     let mut comparisons = 0usize;
 
-                    for_each_supported_in_item(values, |item| {
-                        match item {
-                            None => {
-                                if !nulls_applied {
-                                    nulls_applied = true;
-                                    active_runs.retain(|&(fid, z0, z1)| {
+                    // Probe `round_runs` against a single precomputed item (`None` = NULL,
+                    // `Some((block_idx, mask))` = non-null), removing matched runs in place.
+                    let probe_round_item =
+                        |item: TransposedProbeItem,
+                         round_runs: &mut Vec<(u32, usize, usize)>,
+                         frags: &mut RoaringBitmap,
+                         nulls_applied: &mut bool,
+                         comparisons: &mut usize| {
+                            match item {
+                                None => {
+                                    if !*nulls_applied {
+                                        *nulls_applied = true;
+                                        round_runs.retain(|&(fid, z0, z1)| {
+                                            if frags.contains(fid) {
+                                                return false;
+                                            }
+                                            for zi in z0..z1 {
+                                                *comparisons += 1;
+                                                if (has_null_bits[zi >> 3] & (1_u8 << (zi & 7)))
+                                                    != 0
+                                                {
+                                                    frags.insert(fid);
+                                                    return false;
+                                                }
+                                            }
+                                            true
+                                        });
+                                    }
+                                }
+                                Some((b, mask)) => {
+                                    let slice = &slab[b * slice_bytes..(b + 1) * slice_bytes];
+                                    round_runs.retain(|&(fid, z0, z1)| {
                                         if frags.contains(fid) {
                                             return false;
                                         }
                                         for zi in z0..z1 {
-                                            comparisons += 1;
-                                            if (has_null_bits[zi >> 3] & (1_u8 << (zi & 7))) != 0 {
+                                            *comparisons += 1;
+                                            let off = zi * 32;
+                                            if block_bytes_match_mask(&slice[off..off + 32], &mask)
+                                            {
                                                 frags.insert(fid);
                                                 return false;
                                             }
@@ -1911,32 +1939,152 @@ fn eval_fragments_on_cached_slab(
                                     });
                                 }
                             }
-                            Some(hash) => {
-                                let b = block_index_for_hash(hash, nb);
-                                let mask = block_mask_words(hash as u32);
-                                let slice = &slab[b * slice_bytes..(b + 1) * slice_bytes];
-                                active_runs.retain(|&(fid, z0, z1)| {
-                                    if frags.contains(fid) {
-                                        return false;
-                                    }
-                                    for zi in z0..z1 {
-                                        comparisons += 1;
-                                        let off = zi * 32;
-                                        if block_bytes_match_mask(&slice[off..off + 32], &mask) {
-                                            frags.insert(fid);
-                                            return false;
+                        };
+
+                    if values.len() == 1 {
+                        // Single-element IN list: one contiguous pass over `active_runs` has
+                        // optimal probe count and full transposed slice locality.
+                        let mut nulls_applied = false;
+                        for_each_supported_in_item(values, |item| {
+                            let probe = item
+                                .map(|h| (block_index_for_hash(h, nb), block_mask_words(h as u32)));
+                            probe_round_item(
+                                probe,
+                                &mut active_runs,
+                                &mut frags,
+                                &mut nulls_applied,
+                                &mut comparisons,
+                            );
+                            if active_runs.is_empty() {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        });
+                        metrics.record_comparisons(comparisons);
+                        return Ok(frags);
+                    }
+
+                    // Multi-value IN list: probe each surviving fragment in exponential zone
+                    // chunks (`1, 1, 2, 4, 8, ...` zones per round) while lazily memoizing up to
+                    // `MAX_CACHED_IN_VALUES` `(block_idx, mask)` pairs during Round 0.
+                    //
+                    // - Early or late hits in zone 0 (`d = 0`): exact 1.0x row-major probes.
+                    // - Late hits in any zone offset `d >= 1`: bounded to <= 2.0x row-major
+                    //   probes across arbitrary hit positions and list lengths.
+                    // - High-miss queries: zero re-hashing on Rounds 1+ (within cap) and
+                    //   contiguous transposed slice scans on the dominant upper rounds.
+                    let mut cached_items: SmallVec<[TransposedProbeItem; 16]> = SmallVec::new();
+                    let mut nulls_in_cache = false;
+                    let mut raw_items_cached = 0usize;
+                    let mut cache_truncated = false;
+                    let mut round_runs: Vec<(u32, usize, usize)> =
+                        Vec::with_capacity(active_runs.len());
+                    let mut round_idx = 0usize;
+                    let mut round_chunk = 1usize;
+
+                    while !active_runs.is_empty() {
+                        round_runs.clear();
+                        active_runs.retain_mut(|run| {
+                            let (fid, cur, end) = *run;
+                            if frags.contains(fid) || cur >= end {
+                                return false;
+                            }
+                            let z_hi = cur.saturating_add(round_chunk).min(end);
+                            round_runs.push((fid, cur, z_hi));
+                            run.1 = z_hi;
+                            z_hi < end
+                        });
+                        if round_runs.is_empty() {
+                            break;
+                        }
+
+                        let mut nulls_applied = false;
+                        if round_idx == 0 {
+                            let mut raw_idx = 0usize;
+                            for_each_supported_in_item(values, |item| {
+                                let probe = item.map(|h| {
+                                    (block_index_for_hash(h, nb), block_mask_words(h as u32))
+                                });
+                                if !cache_truncated {
+                                    match probe {
+                                        None if nulls_in_cache => {
+                                            raw_items_cached = raw_idx + 1;
+                                        }
+                                        None => {
+                                            if cached_items.len() < MAX_CACHED_IN_VALUES {
+                                                cached_items.push(None);
+                                                nulls_in_cache = true;
+                                                raw_items_cached = raw_idx + 1;
+                                            } else {
+                                                cache_truncated = true;
+                                            }
+                                        }
+                                        Some(pair) => {
+                                            if cached_items.len() < MAX_CACHED_IN_VALUES {
+                                                cached_items.push(Some(pair));
+                                                raw_items_cached = raw_idx + 1;
+                                            } else {
+                                                cache_truncated = true;
+                                            }
                                         }
                                     }
-                                    true
+                                }
+                                raw_idx += 1;
+                                probe_round_item(
+                                    probe,
+                                    &mut round_runs,
+                                    &mut frags,
+                                    &mut nulls_applied,
+                                    &mut comparisons,
+                                );
+                                if round_runs.is_empty() {
+                                    ControlFlow::Break(())
+                                } else {
+                                    ControlFlow::Continue(())
+                                }
+                            });
+                        } else {
+                            for &probe in &cached_items {
+                                probe_round_item(
+                                    probe,
+                                    &mut round_runs,
+                                    &mut frags,
+                                    &mut nulls_applied,
+                                    &mut comparisons,
+                                );
+                                if round_runs.is_empty() {
+                                    break;
+                                }
+                            }
+                            if !round_runs.is_empty() && raw_items_cached < values.len() {
+                                let tail =
+                                    values.slice(raw_items_cached, values.len() - raw_items_cached);
+                                for_each_supported_in_item(&tail, |item| {
+                                    let probe = item.map(|h| {
+                                        (block_index_for_hash(h, nb), block_mask_words(h as u32))
+                                    });
+                                    probe_round_item(
+                                        probe,
+                                        &mut round_runs,
+                                        &mut frags,
+                                        &mut nulls_applied,
+                                        &mut comparisons,
+                                    );
+                                    if round_runs.is_empty() {
+                                        ControlFlow::Break(())
+                                    } else {
+                                        ControlFlow::Continue(())
+                                    }
                                 });
                             }
                         }
-                        if active_runs.is_empty() {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
+
+                        if round_idx >= 1 {
+                            round_chunk = round_chunk.saturating_mul(2);
                         }
-                    });
+                        round_idx += 1;
+                    }
                     metrics.record_comparisons(comparisons);
                     Ok(frags)
                 }
@@ -2066,6 +2214,15 @@ mod in_early_exit_tests {
             f.insert(&42_i64);
             if z < 512 {
                 f.insert(&77_i64);
+            } else {
+                if z % 64 == 1 {
+                    // Late hit at zone offset 1 of fragments 8..16 (for >256 tail test).
+                    f.insert(&99_i64);
+                }
+                if z % 64 == 5 {
+                    // Deep late hit at zone offset 5 of fragments 8..16.
+                    f.insert(&88_i64);
+                }
             }
             f.insert(&(100_000_i64 + z as i64));
             let raw = f.to_bytes();
@@ -2120,7 +2277,79 @@ mod in_early_exit_tests {
             eval_search_on_cached_slab(&eager, &q_high_hit, &eager_m).unwrap()
         );
 
-        // 2. Partial hit + NULL + >256 elements (NULL hits first 8 frags, 42 hits remaining 8)
+        // 2. Late hit in zone 0: IN (77, 254 misses, 42) — exact row-major probe count (2,056)
+        let late_vals: Vec<i64> = std::iter::once(77_i64)
+            .chain(9_000_000..9_000_254)
+            .chain([42])
+            .collect();
+        let q_late_hit = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(late_vals)));
+        let late_m = CountingMetrics::new();
+        assert_eq!(
+            eval_fragments_on_cached_slab(&transposed, &q_late_hit, &late_m).unwrap(),
+            eval_fragments_on_cached_slab(&eager, &q_late_hit, &eager_m).unwrap()
+        );
+        // 8 frags hit `77` on zone 0 (8 probes); 8 frags test zone 0 on 256 items and hit `42`
+        // (8 * 256 = 2,048 probes) -> exact 2,056 probes (vs 130,576 without round-chunking).
+        assert_eq!(
+            late_m.count(),
+            2_056,
+            "late-hit zone-0 candidate query must match row-major probe count, got {}",
+            late_m.count()
+        );
+        assert_eq!(
+            eval_search_on_cached_slab(&transposed, &q_late_hit, &late_m).unwrap(),
+            eval_search_on_cached_slab(&eager, &q_late_hit, &eager_m).unwrap()
+        );
+
+        // 3. Deep late hit at zone offset 5: IN (77, 254 misses, 88) — bounded <= 2x row-major
+        let deep_late_vals: Vec<i64> = std::iter::once(77_i64)
+            .chain(9_000_000..9_000_254)
+            .chain([88])
+            .collect();
+        let q_deep_late = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(deep_late_vals)));
+        let deep_m = CountingMetrics::new();
+        assert_eq!(
+            eval_fragments_on_cached_slab(&transposed, &q_deep_late, &deep_m).unwrap(),
+            eval_fragments_on_cached_slab(&eager, &q_deep_late, &eager_m).unwrap()
+        );
+        // Row-major probes: 8 * 1 + 8 * (5 * 256 + 256) = 12,296.
+        // Exponential rounds [1, 1, 2, 4] probe <= 8 + 8 * (1+1+2)*256 + 8*(255*4 + 2) = 16,376
+        // (~1.33x row-major, strictly < 2x).
+        assert!(
+            deep_m.count() <= 2 * 12_296,
+            "deep late-hit candidate query must stay <= 2x row-major probes, got {}",
+            deep_m.count()
+        );
+        assert_eq!(
+            eval_search_on_cached_slab(&transposed, &q_deep_late, &deep_m).unwrap(),
+            eval_search_on_cached_slab(&eager, &q_deep_late, &eager_m).unwrap()
+        );
+
+        // 4. >256 elements hitting in Round 1 tail beyond MAX_CACHED_IN_VALUES: IN (77, 300 misses, 99)
+        let tail_vals: Vec<i64> = std::iter::once(77_i64)
+            .chain(9_000_000..9_000_300)
+            .chain([99])
+            .collect();
+        let q_tail_late = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(tail_vals)));
+        let tail_m = CountingMetrics::new();
+        assert_eq!(
+            eval_fragments_on_cached_slab(&transposed, &q_tail_late, &tail_m).unwrap(),
+            eval_fragments_on_cached_slab(&eager, &q_tail_late, &eager_m).unwrap()
+        );
+        // 8 frags hit `77` in Round 0 (8 probes); 8 frags miss Round 0 (8*302) and hit `99`
+        // in Round 1 tail (8*302) -> exact 8 + 16*302 = 4,840 probes (1.0x row-major).
+        assert_eq!(
+            tail_m.count(),
+            8 + 16 * 302,
+            "over-cap Round-1 late-hit candidate query must match row-major probe count, got {}",
+            tail_m.count()
+        );
+        assert_eq!(
+            eval_search_on_cached_slab(&transposed, &q_tail_late, &tail_m).unwrap(),
+            eval_search_on_cached_slab(&eager, &q_tail_late, &eager_m).unwrap()
+        );
+
+        // 5. Partial hit + NULL + >256 elements (NULL hits first 8 frags, 42 hits remaining 8)
         let mut mixed_vals: Vec<Option<i64>> = vec![None, Some(77), Some(42)];
         mixed_vals.extend((500..820_i64).map(Some));
         let q_mixed = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(mixed_vals)));
@@ -2139,7 +2368,7 @@ mod in_early_exit_tests {
             eval_search_on_cached_slab(&eager, &q_mixed, &eager_m).unwrap()
         );
 
-        // 3. Empty IN & High-miss IN(16)
+        // 6. Empty IN, single-element IN, & full-miss IN(16)
         let q_empty = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(Vec::<i64>::new())));
         assert_eq!(
             eval_fragments_on_cached_slab(&transposed, &q_empty, &trans_m).unwrap(),
@@ -2150,13 +2379,23 @@ mod in_early_exit_tests {
             SearchResult::at_most(RowAddrTreeMap::new())
         );
 
+        let q_single = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(vec![42_i64])));
+        let single_m = CountingMetrics::new();
+        assert_eq!(
+            eval_fragments_on_cached_slab(&transposed, &q_single, &single_m).unwrap(),
+            eval_fragments_on_cached_slab(&eager, &q_single, &eager_m).unwrap()
+        );
+        assert_eq!(single_m.count(), 16);
+
         let q_miss = BloomFilterQuery::IsIn(Arc::new(Int64Array::from(
             (9_000_000..9_000_016_i64).collect::<Vec<_>>(),
         )));
+        let miss_m = CountingMetrics::new();
         assert_eq!(
-            eval_fragments_on_cached_slab(&transposed, &q_miss, &trans_m).unwrap(),
+            eval_fragments_on_cached_slab(&transposed, &q_miss, &miss_m).unwrap(),
             eval_fragments_on_cached_slab(&eager, &q_miss, &eager_m).unwrap()
         );
+        assert_eq!(miss_m.count(), num_zones * 16);
         assert_eq!(
             eval_search_on_cached_slab(&transposed, &q_miss, &trans_m).unwrap(),
             eval_search_on_cached_slab(&eager, &q_miss, &eager_m).unwrap()
