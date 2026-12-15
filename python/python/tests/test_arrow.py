@@ -448,18 +448,26 @@ def test_encoded_image_repr_empty_or_null(png_uris, storage_type, selection, pre
     assert repr(images[selection]).endswith(preview)
 
 
-def test_image_to_tensor_with_fixed_shape_tensor_decoder(png_uris):
+@pytest.mark.parametrize("as_tensor_array", [False, True])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_image_to_tensor_keeps_decoded_pixels(png_uris, as_tensor_array, transposed):
     encoded_image_array = ImageURIArray.from_uris(png_uris[:3]).read_uris()
     pixels = np.arange(3 * 2 * 2 * 3, dtype=np.uint8).reshape((3, 2, 2, 3))
+    if transposed:
+        # A transposed array is not contiguous, so Arrow stores it with a permutation.
+        # The images are square, so only the pixel values show a wrong layout.
+        pixels = pixels.transpose(0, 2, 1, 3)
 
-    def tensor_decoder(images):
+    def decoder(images):
         assert len(images) == 3
-        return pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+        if as_tensor_array:
+            return pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+        return pixels
 
-    tensor_image_array = encoded_image_array.to_tensor(tensor_decoder)
+    tensor_image_array = encoded_image_array.to_tensor(decoder)
 
     assert isinstance(tensor_image_array, FixedShapeImageTensorArray)
-    assert tensor_image_array.type.shape == [2, 2, 3]
+    assert list(tensor_image_array.type.shape) == [2, 2, 3]
     assert tensor_image_array.type.arrow_type == pa.uint8()
     assert np.array_equal(tensor_image_array.to_numpy(), pixels)
 

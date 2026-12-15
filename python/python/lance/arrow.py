@@ -347,7 +347,10 @@ class EncodedImageArray(ImageArray):
     def to_tensor(
         self,
         decoder: Optional[
-            Callable[[Union[pa.BinaryArray, pa.LargeBinaryArray]], np.ndarray]
+            Callable[
+                [Union[pa.BinaryArray, pa.LargeBinaryArray]],
+                Union[np.ndarray, pa.FixedShapeTensorArray],
+            ]
         ] = None,
     ):
         """
@@ -409,17 +412,24 @@ class EncodedImageArray(ImageArray):
                 )
 
         image_array = decoder(self.storage)
+        tensor_array = None
         if isinstance(image_array, pa.FixedShapeTensorArray):
-            shape = image_array.type.shape
-            arrow_type = image_array.type.value_type
-            tensor_array = image_array
-        else:
-            shape = image_array.shape[1:]
-            arrow_type = pa.from_numpy_dtype(image_array.dtype)
-            tensor_array = pa.FixedShapeTensorArray.from_numpy_ndarray(image_array)
+            tensor_array = typing.cast("pa.FixedShapeTensorArray", image_array)
+            # The image tensor type keeps only the storage, which holds each tensor in
+            # its physical order, so a permuted array is converted to its logical order.
+            permutation = tensor_array.type.permutation
+            if permutation is not None and permutation != sorted(permutation):
+                image_array = tensor_array.to_numpy_ndarray()
+                tensor_array = None
+        if tensor_array is None:
+            # Arrow stores a non-contiguous array, such as a transposed one, permuted.
+            pixels = np.ascontiguousarray(image_array)
+            tensor_array = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
 
+        tensor_type = tensor_array.type
         return pa.ExtensionArray.from_storage(
-            FixedShapeImageTensorType(arrow_type, shape), tensor_array.storage
+            FixedShapeImageTensorType(tensor_type.value_type, tensor_type.shape),
+            tensor_array.storage,
         )
 
 
