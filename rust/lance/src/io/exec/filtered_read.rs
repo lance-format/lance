@@ -74,7 +74,7 @@ use lance_index::scalar::expression::FilterPlan;
 use lance_io::object_store::{
     METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter,
 };
-use lance_io::read_budget::{BudgetReader, QueryId};
+use lance_io::read_budget::BudgetReader;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::{
     IndexExprResult, RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps, bitmap_to_ranges,
@@ -107,7 +107,8 @@ use super::read_budget::{
 };
 use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::{
-    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
+    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, query_read_budget,
+    schema_fixes_width,
 };
 
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
@@ -3204,9 +3205,9 @@ impl FilteredReadExec {
                 )
                 .await
                 .map_err(|e| DataFusionError::External(e.into()))?;
-                let scan_budget = dataset.session.read_budget().map(|budget| {
+                let scan_budget = query_read_budget(&dataset.session, &context).map(|reader| {
                     ScanBudget::new(
-                        budget.reader(QueryId::of(&context)),
+                        reader,
                         super::budget_wait_time(
                             metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                         ),
@@ -3356,7 +3357,7 @@ impl FilteredReadExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let query = QueryId::of(&context);
+        let budget_reader = query_read_budget(&self.dataset.session, &context);
         let input_stream = source.plan.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let source = source.clone();
@@ -3395,7 +3396,7 @@ impl FilteredReadExec {
                 &metrics,
                 partition,
                 materialization_context,
-                query,
+                budget_reader,
                 decoded_column_widths,
             ));
             Ok::<_, DataFusionError>(row_stream_read.apply(input_stream, fixed_row_limit))
@@ -3459,14 +3460,13 @@ impl RowStreamRead {
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
         materialization_context: Arc<BlobMaterializationContext>,
-        query: QueryId,
+        budget_reader: Option<BudgetReader>,
         decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     ) -> Self {
         let scan_scheduler =
             FilteredReadStream::make_scan_scheduler(&dataset, &source.read_options);
         let base_schedulers =
             FilteredReadStream::make_base_schedulers(&dataset, &source.read_options);
-        let dataset_budget = dataset.session.read_budget().cloned();
         let mut global_metrics = FilteredReadGlobalMetrics::new(metrics);
         global_metrics.scoped_io_stats = source.read_options.scoped_io_stats.clone();
         Self {
@@ -3481,9 +3481,9 @@ impl RowStreamRead {
             global_metrics: Arc::new(global_metrics),
             baseline_metrics: BaselineMetrics::new(metrics, partition),
             // `collect_all` gathers each batch's whole read before returning it.
-            scan_budget: dataset_budget.map(|budget| {
+            scan_budget: budget_reader.map(|reader| {
                 ScanBudget::whole_read(
-                    budget.reader(query),
+                    reader,
                     super::budget_wait_time(
                         metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                     ),

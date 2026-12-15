@@ -47,7 +47,7 @@ pub use crate::index::api::{
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};
 pub use crate::index::vector::{LogicalIvfView, LogicalVectorIndex};
-pub use create::CreateIndexBuilder;
+pub use create::{CreateIndexBuilder, IndexSegmentBuilder};
 pub use lance_index::IndexDescription;
 pub use lance_index::IndexParams;
 pub use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};

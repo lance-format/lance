@@ -60,7 +60,6 @@ import org.lance.util.JsonUtils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
-import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
@@ -187,8 +186,7 @@ public class Dataset implements Closeable {
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
     Preconditions.checkNotNull(params);
-    try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-      Data.exportSchema(allocator, schema, null, arrowSchema);
+    try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
       Dataset dataset =
           createWithFfiSchema(
               arrowSchema.memoryAddress(),
@@ -996,8 +994,7 @@ public class Dataset implements Closeable {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       Preconditions.checkArgument(schema != null, "Schema is empty");
-      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, schema, null, arrowSchema);
+      try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
         nativeAddColumnsBySchema(arrowSchema.memoryAddress());
       }
     }
@@ -1049,8 +1046,7 @@ public class Dataset implements Closeable {
           castFields.add(new Field("f" + castIndex++, castFieldType(alteration), null));
         }
       }
-      try (ArrowSchema castSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, new Schema(castFields), null, castSchema);
+      try (ArrowSchema castSchema = Utils.toFfi(new Schema(castFields), allocator)) {
         nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
       }
     }
@@ -2084,6 +2080,10 @@ public class Dataset implements Closeable {
    * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
    * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
+   * <p>Dictionary fields use Arrow's message format. For example, a string dictionary with 16-bit
+   * indices has {@code field.getType()} equal to {@code Utf8} and {@code
+   * field.getDictionary().getIndexType()} equal to {@code Int16}.
+   *
    * @return the arrow schema
    */
   public Schema getSchema() {
@@ -2091,7 +2091,7 @@ public class Dataset implements Closeable {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiArrowSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiArrowSchema, null);
+        return Utils.fromFfi(ffiArrowSchema, allocator);
       }
     }
   }
@@ -2099,7 +2099,8 @@ public class Dataset implements Closeable {
   private native void importFfiSchema(long arrowSchemaMemoryAddress);
 
   /**
-   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids.
+   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids. Dictionary fields
+   * expose the same value and index types as {@link #getSchema()}.
    *
    * @return the LanceSchema
    */

@@ -1384,7 +1384,11 @@ fn hash_index_details(details: &prost_types::Any) -> String {
 }
 
 fn index_file_details(segment: &IndexMetadata) -> Option<String> {
-    let details = segment.index_details.as_deref()?;
+    index_details_hash(segment.index_details.as_deref())
+}
+
+fn index_details_hash(details: Option<&prost_types::Any>) -> Option<String> {
+    let details = details?;
     let Some(name) =
         super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.canonical_details_type_name(&details.type_url)
     else {
@@ -1422,28 +1426,73 @@ pub(super) async fn record_built_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
-    let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
-    let snapshot_etag = dataset.manifest_location().e_tag.clone();
     if segment.base_id.is_some() {
         return Ok(());
     }
     let Some(bitmap) = &segment.fragment_bitmap else {
         return Ok(());
     };
-    let covered = bitmap & dataset.fragment_bitmap().as_ref();
-    if covered.is_empty() {
-        return Ok(());
-    }
     let store = dataset.object_store_for_index(segment).await?;
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
-    let files = staged_index_file_identities(
+    record_built_coverage_parts(
+        dataset,
         &store,
         &directory,
+        segment.uuid,
+        &segment.fields,
+        &segment.covering_fields,
+        segment.index_version,
+        segment.index_details.as_deref(),
+        bitmap,
         segment.files.as_deref().unwrap_or_default(),
     )
-    .await?;
+    .await
+}
+
+/// Record staged build provenance directly from an uncommitted [`crate::index::IndexSegment`].
+pub(super) async fn record_built_segment_coverage(
+    dataset: &Dataset,
+    segment: &crate::index::IndexSegment,
+) -> Result<()> {
+    let store = dataset.table_state.object_store.clone();
+    let directory = dataset.indices_dir().join(segment.uuid().to_string());
+    record_built_coverage_parts(
+        dataset,
+        &store,
+        &directory,
+        segment.uuid(),
+        segment.fields(),
+        segment.covering_fields(),
+        segment.index_version(),
+        Some(segment.index_details().as_ref()),
+        segment.fragment_bitmap(),
+        segment.files(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_built_coverage_parts(
+    dataset: &Dataset,
+    store: &lance_io::object_store::ObjectStore,
+    directory: &object_store::path::Path,
+    uuid: Uuid,
+    fields: &[i32],
+    covering_fields: &[i32],
+    index_version: i32,
+    index_details: Option<&prost_types::Any>,
+    bitmap: &RoaringBitmap,
+    segment_files: &[lance_table::format::IndexFile],
+) -> Result<()> {
+    let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
+    let snapshot_etag = dataset.manifest_location().e_tag.clone();
+    let covered = bitmap & dataset.fragment_bitmap().as_ref();
+    if covered.is_empty() {
+        return Ok(());
+    }
+    let files = staged_index_file_identities(store, directory, segment_files).await?;
     if files.is_empty() {
         return Ok(());
     }
@@ -1454,11 +1503,11 @@ pub(super) async fn record_built_coverage(
         staged_snapshot_digest(dataset, &fragments)?
     };
     let record = StagedCoverageRecord {
-        uuid: segment.uuid,
-        fields: segment.fields.clone(),
-        covering_fields: segment.covering_fields.clone(),
-        index_version: segment.index_version,
-        index_details: index_file_details(segment),
+        uuid,
+        fields: fields.to_vec(),
+        covering_fields: covering_fields.to_vec(),
+        index_version,
+        index_details: index_details_hash(index_details),
         snapshot_version: dataset.manifest.version,
         snapshot_path: dataset.manifest_location().path.to_string(),
         snapshot_etag,
@@ -1482,7 +1531,7 @@ pub(super) async fn record_built_coverage(
         Error::internal(format!("Could not encode staged index coverage: {error}"))
     })?;
     store
-        .put(&directory.join(STAGED_COVERAGE_FILE), &payload)
+        .put(&directory.clone().join(STAGED_COVERAGE_FILE), &payload)
         .await?;
     Ok(())
 }

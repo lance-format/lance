@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Pcodec (pco) mini-block compression for floating-point values and
+//! Pcodec (pco) mini-block compression for numeric and temporal values and
 //! fixed-size lists of them.
 //!
 //! A fixed-size list of floats is usually a small vector sampled over time
@@ -25,11 +25,12 @@ use std::fmt::Debug;
 
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::types::Float16Type;
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, Buffer, MutableBuffer};
+use arrow_schema::DataType;
 use lance_core::{Error, Result};
-use pco::ChunkConfig;
-use pco::data_types::Number;
-use pco::standalone::{simple_compress_into, simple_decompress_into};
+use pco::data_types::{Number, NumberType};
+use pco::standalone::{DecompressorItem, FileDecompressor, simple_compress_into};
+use pco::{ChunkConfig, PagingSpec};
 
 use crate::buffer::LanceBuffer;
 use crate::compression::MiniBlockDecompressor;
@@ -42,7 +43,7 @@ use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
 use crate::format::EncodingUtils;
 use crate::format::metadata::{self, CompressiveEncoding, compressive_encoding::Compression};
 
-/// Upper bound on the uncompressed bytes of one chunk.
+/// Default target for the uncompressed bytes of one chunk.
 ///
 /// pco keeps per-chunk metadata (bins, delta order) for the whole chunk, so it
 /// needs a few hundred values per list position to amortize it. On recorded
@@ -57,10 +58,18 @@ const MAX_PCODEC_LEVEL: usize = 12;
 /// Arrow's float16 is `half::f16`, the same type pco compresses natively.
 type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 
-/// Compresses float16/float32/float64 mini-blocks with pco.
+#[derive(Debug, Clone, Copy)]
+enum WordKind {
+    Float,
+    Signed,
+    Unsigned,
+}
+
+/// Compresses numeric and temporal mini-blocks with pco.
 #[derive(Debug, Clone)]
 pub struct PcodecMiniBlockEncoder {
     config: ChunkConfig,
+    kind: WordKind,
 }
 
 impl PcodecMiniBlockEncoder {
@@ -79,8 +88,22 @@ impl PcodecMiniBlockEncoder {
                 })?,
         };
         Ok(Self {
-            config: ChunkConfig::default().with_compression_level(level),
+            config: ChunkConfig::default()
+                .with_compression_level(level)
+                .with_enable_8_bit(true),
+            kind: WordKind::Float,
         })
+    }
+
+    pub(crate) fn with_item_type(mut self, item_type: &DataType) -> Self {
+        self.kind = if item_type.is_floating() {
+            WordKind::Float
+        } else if item_type.is_unsigned_integer() {
+            WordKind::Unsigned
+        } else {
+            WordKind::Signed
+        };
+        self
     }
 }
 
@@ -90,7 +113,6 @@ impl MiniBlockCompressor for PcodecMiniBlockEncoder {
         context: MiniBlockCompressionContext,
         page: DataBlock,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
-        // Chunks target 32 KiB before compression, beyond 16-bit chunk sizes.
         if !context.supports_large_chunk() {
             return Err(Error::invalid_input(
                 "pcodec requires 32-bit mini-block chunk sizes, which Lance 2.3 provides",
@@ -113,11 +135,44 @@ impl MiniBlockCompressor for PcodecMiniBlockEncoder {
             }
         };
         let shape = ValueShape::try_from_values(&values)?;
-        let compressed = match shape.bits_per_item {
-            16 => compress_page::<F16>(&data, shape.dimension, &self.config)?,
-            32 => compress_page::<f32>(&data, shape.dimension, &self.config)?,
-            64 => compress_page::<f64>(&data, shape.dimension, &self.config)?,
-            _ => unreachable!("ValueShape only accepts 16, 32 and 64-bit items"),
+        let row_bytes = data.bits_per_value / 8;
+        if data.num_values.checked_mul(row_bytes) != Some(data.data.len() as u64) {
+            return Err(Error::invalid_input(format!(
+                "pcodec expected {} rows of {row_bytes} bytes, got {} bytes",
+                data.num_values,
+                data.data.len()
+            )));
+        }
+        let chunk_rows = context
+            .fixed_width_values_per_chunk(data.num_values, 1, 1, |rows| {
+                rows.saturating_mul(row_bytes)
+            })?
+            .unwrap_or_else(|| rows_per_chunk(row_bytes)) as usize;
+        let compressed = match (self.kind, shape.bits_per_item) {
+            (WordKind::Signed, 8) => compress_page::<i8>(&data, shape, chunk_rows, &self.config)?,
+            (WordKind::Signed, 16) => compress_page::<i16>(&data, shape, chunk_rows, &self.config)?,
+            (WordKind::Signed, 32) => compress_page::<i32>(&data, shape, chunk_rows, &self.config)?,
+            (WordKind::Signed, 64 | 128 | 256) => {
+                compress_page::<i64>(&data, shape, chunk_rows, &self.config)?
+            }
+            (WordKind::Unsigned, 8) => compress_page::<u8>(&data, shape, chunk_rows, &self.config)?,
+            (WordKind::Unsigned, 16) => {
+                compress_page::<u16>(&data, shape, chunk_rows, &self.config)?
+            }
+            (WordKind::Unsigned, 32) => {
+                compress_page::<u32>(&data, shape, chunk_rows, &self.config)?
+            }
+            (WordKind::Unsigned, 64) => {
+                compress_page::<u64>(&data, shape, chunk_rows, &self.config)?
+            }
+            (WordKind::Float, 16) => compress_page::<F16>(&data, shape, chunk_rows, &self.config)?,
+            (WordKind::Float, 32) => compress_page::<f32>(&data, shape, chunk_rows, &self.config)?,
+            (WordKind::Float, 64) => compress_page::<f64>(&data, shape, chunk_rows, &self.config)?,
+            (kind, bits) => {
+                return Err(Error::invalid_input(format!(
+                    "Invalid pcodec {kind:?} item width {bits}"
+                )));
+            }
         };
         Ok((compressed, EncodingUtils::pcodec(values)))
     }
@@ -129,7 +184,7 @@ impl MiniBlockCompressor for PcodecMiniBlockEncoder {
 /// cannot hold one row because `log_num_values == 0` marks the final chunk.
 fn rows_per_chunk(bytes_per_row: u64) -> u64 {
     let mut rows = 2;
-    while rows * 2 * bytes_per_row <= TARGET_CHUNK_BYTES && rows * 2 <= *MAX_MINIBLOCK_VALUES {
+    while rows * 2 <= TARGET_CHUNK_BYTES / bytes_per_row && rows * 2 <= *MAX_MINIBLOCK_VALUES {
         rows *= 2;
     }
     rows
@@ -137,28 +192,41 @@ fn rows_per_chunk(bytes_per_row: u64) -> u64 {
 
 fn compress_page<T: Number + ArrowNativeType>(
     data: &FixedWidthDataBlock,
-    dimension: usize,
+    shape: ValueShape,
+    chunk_rows: usize,
     config: &ChunkConfig,
 ) -> Result<MiniBlockCompressed> {
+    let dimension = shape.words_per_row;
     let items = data.data.borrow_to_typed_slice::<T>();
     let items = items.as_ref();
     let num_rows = data.num_values as usize;
     debug_assert_eq!(items.len(), num_rows * dimension);
 
-    let chunk_rows = rows_per_chunk((dimension * size_of::<T>()) as u64) as usize;
     let mut output = Vec::with_capacity(size_of_val(items) / 2);
     let mut chunks = Vec::with_capacity(num_rows.div_ceil(chunk_rows));
-    let mut transposed = Vec::with_capacity(chunk_rows * dimension);
+    let mut transposed = Vec::new();
     for (chunk_idx, row_items) in items.chunks(chunk_rows * dimension).enumerate() {
         let rows = row_items.len() / dimension;
         let chunk_items = if dimension == 1 {
             row_items
         } else {
             transposed.clear();
+            transposed.reserve(row_items.len());
             for item in 0..dimension {
                 transposed.extend(row_items.iter().skip(item).step_by(dimension));
             }
             transposed.as_slice()
+        };
+        // Keep each signed 64-bit decimal limb in its own pco chunk so that
+        // sign extension in the upper limbs does not affect the lower bins.
+        let limb_config;
+        let config = if shape.bits_per_item > 64 {
+            limb_config = config
+                .clone()
+                .with_paging_spec(PagingSpec::EqualPagesUpTo(rows));
+            &limb_config
+        } else {
+            config
         };
         let start = output.len();
         output = simple_compress_into(chunk_items, config, output)
@@ -187,8 +255,8 @@ fn compress_page<T: Number + ArrowNativeType>(
 #[derive(Debug, Clone, Copy)]
 struct ValueShape {
     bits_per_item: u64,
-    /// Items per value; the product of all fixed-size-list dimensions.
-    dimension: usize,
+    /// List positions per row, counting each 64-bit decimal limb separately.
+    words_per_row: usize,
 }
 
 impl ValueShape {
@@ -198,9 +266,11 @@ impl ValueShape {
         loop {
             match encoding.compression.as_ref() {
                 Some(Compression::Flat(flat)) => {
-                    if !matches!(flat.bits_per_value, 16 | 32 | 64) || flat.data.is_some() {
+                    if !matches!(flat.bits_per_value, 8 | 16 | 32 | 64 | 128 | 256)
+                        || flat.data.is_some()
+                    {
                         return Err(Error::invalid_input(format!(
-                            "pcodec requires plain 16, 32 or 64-bit Flat items, got {} bits{}",
+                            "pcodec requires plain 8, 16, 32, 64, 128 or 256-bit Flat items, got {} bits{}",
                             flat.bits_per_value,
                             if flat.data.is_some() {
                                 " with buffer compression"
@@ -211,7 +281,11 @@ impl ValueShape {
                     }
                     return Ok(Self {
                         bits_per_item: flat.bits_per_value,
-                        dimension,
+                        words_per_row: dimension
+                            .checked_mul((flat.bits_per_value / 64).max(1) as usize)
+                            .ok_or_else(|| {
+                                Error::invalid_input("pcodec word count per row overflows")
+                            })?,
                     });
                 }
                 Some(Compression::FixedSizeList(fsl)) => {
@@ -269,10 +343,11 @@ impl PcodecMiniBlockDecompressor {
 
     fn decompress_items<T: Number + ArrowNativeType>(
         &self,
-        compressed: &[u8],
+        header: &FileDecompressor,
+        mut src: &[u8],
         num_values: u64,
     ) -> Result<LanceBuffer> {
-        let dimension = self.shape.dimension;
+        let dimension = self.shape.words_per_row;
         let num_items = usize::try_from(num_values)
             .ok()
             .and_then(|rows| rows.checked_mul(dimension))
@@ -281,38 +356,57 @@ impl PcodecMiniBlockDecompressor {
                     "pcodec chunk of {num_values} values with dimension {dimension} overflows"
                 ))
             })?;
-        let mut items = vec![T::default(); num_items];
-        let progress = simple_decompress_into(compressed, &mut items).map_err(|err| {
+        let corrupt = |err: pco::errors::PcoError| {
             Error::corrupt_file_named(
                 "pcodec chunk",
                 format!("pcodec decompression failed: {err}"),
             )
-        })?;
-        if progress.n_processed != num_items || !progress.finished {
-            return Err(Error::corrupt_file_named(
-                "pcodec chunk",
-                format!(
-                    "pcodec chunk decoded {} items{}, expected {num_items}",
-                    progress.n_processed,
-                    if progress.finished {
-                        ""
-                    } else {
-                        " with data left over"
+        };
+        // Grow only as pco chunks arrive. A corrupt list dimension must not
+        // cause an allocation for the entire declared output up front.
+        let mut items = Vec::new();
+        loop {
+            match header.chunk_decompressor::<T, _>(src).map_err(corrupt)? {
+                DecompressorItem::Chunk(mut chunk) => {
+                    if chunk.n() > num_items - items.len() {
+                        return Err(Error::corrupt_file_named(
+                            "pcodec chunk",
+                            format!("pcodec decoded more words than expected {num_items}"),
+                        ));
                     }
-                ),
-            ));
+                    let start = items.len();
+                    items.resize(start + chunk.n(), T::default());
+                    chunk.read(&mut items[start..]).map_err(corrupt)?;
+                    src = chunk.into_src();
+                }
+                DecompressorItem::EndOfData(rest) => {
+                    if items.len() != num_items || !rest.is_empty() {
+                        return Err(Error::corrupt_file_named(
+                            "pcodec chunk",
+                            format!(
+                                "pcodec decoded {} words, expected {num_items}, trailing bytes: {}",
+                                items.len(),
+                                rest.len()
+                            ),
+                        ));
+                    }
+                    break;
+                }
+            }
         }
         if dimension == 1 || num_items == 0 {
             return Ok(LanceBuffer::reinterpret_vec(items));
         }
         let rows = num_items / dimension;
-        let mut row_major = vec![T::default(); num_items];
+        // Arrow decimals can require stricter alignment than their i64 limbs.
+        let mut output = MutableBuffer::from_len_zeroed(size_of_val(items.as_slice()));
+        let row_major = output.typed_data_mut::<T>();
         for (item, column) in items.chunks_exact(rows).enumerate() {
             for (row, value) in column.iter().enumerate() {
                 row_major[row * dimension + item] = *value;
             }
         }
-        Ok(LanceBuffer::reinterpret_vec(row_major))
+        Ok(LanceBuffer::from(Buffer::from(output)))
     }
 }
 
@@ -324,19 +418,52 @@ impl MiniBlockDecompressor for PcodecMiniBlockDecompressor {
                 data.len()
             )));
         };
-        let items = match self.shape.bits_per_item {
-            16 => self.decompress_items::<F16>(compressed, num_values)?,
-            32 => self.decompress_items::<f32>(compressed, num_values)?,
-            64 => self.decompress_items::<f64>(compressed, num_values)?,
-            _ => unreachable!("ValueShape only accepts 16, 32 and 64-bit items"),
+        let (header, src) = FileDecompressor::new(compressed.as_ref())
+            .map_err(|err| Error::corrupt_file_named("pcodec chunk", err.to_string()))?;
+        let items = match (self.shape.bits_per_item, header.uniform_type()) {
+            (8, Some(NumberType::I8)) => self.decompress_items::<i8>(&header, src, num_values)?,
+            (16, Some(NumberType::I16)) => {
+                self.decompress_items::<i16>(&header, src, num_values)?
+            }
+            (32, Some(NumberType::I32)) => {
+                self.decompress_items::<i32>(&header, src, num_values)?
+            }
+            (64 | 128 | 256, Some(NumberType::I64)) => {
+                self.decompress_items::<i64>(&header, src, num_values)?
+            }
+            (8, Some(NumberType::U8)) => self.decompress_items::<u8>(&header, src, num_values)?,
+            (16, Some(NumberType::U16)) => {
+                self.decompress_items::<u16>(&header, src, num_values)?
+            }
+            (32, Some(NumberType::U32)) => {
+                self.decompress_items::<u32>(&header, src, num_values)?
+            }
+            (64, Some(NumberType::U64)) => {
+                self.decompress_items::<u64>(&header, src, num_values)?
+            }
+            (16, Some(NumberType::F16)) => {
+                self.decompress_items::<F16>(&header, src, num_values)?
+            }
+            (32, Some(NumberType::F32)) => {
+                self.decompress_items::<f32>(&header, src, num_values)?
+            }
+            (64, Some(NumberType::F64)) => {
+                self.decompress_items::<f64>(&header, src, num_values)?
+            }
+            (bits, kind) => {
+                return Err(Error::corrupt_file_named(
+                    "pcodec chunk",
+                    format!("Invalid pcodec number type {kind:?} for {bits}-bit items"),
+                ));
+            }
         };
         MiniBlockDecompressor::decompress(&self.values, vec![items], num_values)
     }
 
     fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
         num_values
-            .checked_mul(self.shape.dimension as u64)?
-            .checked_mul(self.shape.bits_per_item / 8)
+            .checked_mul(self.shape.words_per_row as u64)?
+            .checked_mul(self.shape.bits_per_item.min(64) / 8)
     }
 }
 
@@ -344,7 +471,7 @@ impl MiniBlockDecompressor for PcodecMiniBlockDecompressor {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_schema::{DataType, Field as ArrowField};
+    use arrow_schema::{Field as ArrowField, TimeUnit};
     use lance_core::datatypes::Field;
     use rstest::rstest;
 
@@ -465,6 +592,97 @@ mod tests {
         assert_eq!(decompress_chunks(&compressed, &encoding), expected);
     }
 
+    #[rstest]
+    #[case::i8(DataType::Int8, NumberType::I8)]
+    #[case::i16(DataType::Int16, NumberType::I16)]
+    #[case::i32(DataType::Int32, NumberType::I32)]
+    #[case::i64(DataType::Int64, NumberType::I64)]
+    #[case::u8(DataType::UInt8, NumberType::U8)]
+    #[case::u16(DataType::UInt16, NumberType::U16)]
+    #[case::u32(DataType::UInt32, NumberType::U32)]
+    #[case::u64(DataType::UInt64, NumberType::U64)]
+    #[case::date32(DataType::Date32, NumberType::I32)]
+    #[case::date64(DataType::Date64, NumberType::I64)]
+    #[case::time32(DataType::Time32(TimeUnit::Second), NumberType::I32)]
+    #[case::time64(DataType::Time64(TimeUnit::Nanosecond), NumberType::I64)]
+    #[case::timestamp(DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), NumberType::I64)]
+    #[case::duration(DataType::Duration(TimeUnit::Millisecond), NumberType::I64)]
+    #[case::decimal128(DataType::Decimal128(38, 4), NumberType::I64)]
+    #[case::decimal256(DataType::Decimal256(76, 9), NumberType::I64)]
+    fn numeric_words_round_trip(#[case] data_type: DataType, #[case] expected_type: NumberType) {
+        let width = data_type.primitive_width().unwrap();
+        // Include both signed extrema, all bits set and distinct decimal limbs.
+        let mut bytes = vec![0; 5 * width];
+        bytes[width - 1] = 0x80;
+        bytes[width..3 * width].fill(0xff);
+        bytes[2 * width - 1] = 0x7f;
+        for (i, byte) in bytes[4 * width..].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let field = Field::try_from(&ArrowField::new("x", data_type, false)).unwrap();
+        let page = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::from(bytes.clone()),
+            bits_per_value: (width * 8) as u64,
+            num_values: 5,
+            block_info: BlockInfo::new(),
+        });
+        let params = CompressionFieldParams {
+            compression: Some("pcodec".into()),
+            ..Default::default()
+        };
+        let encoder = try_pcodec_miniblock(&field, &page, &params)
+            .unwrap()
+            .unwrap();
+        let context = MiniBlockCompressionContext::new(0, true, true)
+            .with_fixed_width_chunk_target(4 * width as u64);
+        let (compressed, encoding) = encoder.compress(context, page).unwrap();
+        assert_eq!(compressed.chunks.len(), 2);
+        assert_eq!(compressed.chunks[0].log_num_values, 2);
+        let (header, _) = FileDecompressor::new(compressed.data[0].as_ref()).unwrap();
+        assert_eq!(header.uniform_type(), Some(expected_type));
+        assert_eq!(decompress_chunks(&compressed, &encoding), bytes);
+    }
+
+    #[test]
+    fn decimal_list_limb_order() {
+        // Two rows of two decimals. Read the pco stream independently to
+        // distinguish row, list position and limb order.
+        let words = vec![1_i64, -2, 3, 4, 5, 6, 7, -8];
+        let flat = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(words),
+            bits_per_value: 256,
+            num_values: 2,
+            block_info: BlockInfo::new(),
+        };
+        let item_type = DataType::Decimal128(38, 4);
+        let list = DataType::new_fixed_size_list(item_type.clone(), 2, false);
+        let page = FixedSizeListBlock::from_flat(flat, &list);
+        let expected = into_bytes(page.clone());
+        let (compressed, encoding) = PcodecMiniBlockEncoder::try_new(None)
+            .unwrap()
+            .with_item_type(&item_type)
+            .compress(MiniBlockCompressionContext::new(0, true, true), page)
+            .unwrap();
+        let (file, mut src) = FileDecompressor::new(compressed.data[0].as_ref()).unwrap();
+        for limb in [[1, 5], [-2, 6], [3, 7], [4, -8]] {
+            let DecompressorItem::Chunk(mut chunk) =
+                file.chunk_decompressor::<i64, _>(src).unwrap()
+            else {
+                panic!("missing decimal limb {limb:?}");
+            };
+            assert_eq!(chunk.n(), 2);
+            let mut values = [0; 2];
+            chunk.read(&mut values).unwrap();
+            assert_eq!(values, limb);
+            src = chunk.into_src();
+        }
+        assert!(matches!(
+            file.chunk_decompressor::<i64, _>(src).unwrap(),
+            DecompressorItem::EndOfData([])
+        ));
+        assert_eq!(decompress_chunks(&compressed, &encoding), expected);
+    }
+
     #[test]
     fn test_chunks_hold_a_power_of_two_rows_within_budget() {
         assert_eq!(rows_per_chunk(4), *MAX_MINIBLOCK_VALUES);
@@ -507,6 +725,22 @@ mod tests {
         assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
         assert!(err.to_string().contains("expected 297"), "{err}");
 
+        let mut trailing = chunk.to_vec();
+        trailing.push(0);
+        let err = decompressor
+            .decompress(vec![LanceBuffer::from(trailing)], 100)
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("trailing bytes: 1"), "{err}");
+
+        let wrong_type =
+            simple_compress_into(&[42_u32; 300], &ChunkConfig::default(), Vec::new()).unwrap();
+        let err = decompressor
+            .decompress(vec![LanceBuffer::from(wrong_type)], 100)
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("64-bit items"), "{err}");
+
         let err = decompressor.decompress(vec![chunk], 0).unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
 
@@ -539,8 +773,9 @@ mod tests {
     fn test_rejects_unsupported_descriptors() {
         let nullable_items =
             EncodingUtils::pcodec(EncodingUtils::fsl(3, true, EncodingUtils::flat(32, None)));
-        let byte_items = EncodingUtils::pcodec(EncodingUtils::flat(8, None));
-        for encoding in [nullable_items, byte_items] {
+        let bit_items = EncodingUtils::pcodec(EncodingUtils::flat(1, None));
+        let invalid_width = EncodingUtils::pcodec(EncodingUtils::flat(12, None));
+        for encoding in [nullable_items, bit_items, invalid_width] {
             let Some(Compression::Pcodec(description)) = encoding.compression.as_ref() else {
                 unreachable!()
             };
@@ -549,25 +784,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_selector_rejects_non_float_fields() {
+    #[rstest]
+    #[case::string(DataType::Utf8)]
+    #[case::boolean(DataType::Boolean)]
+    #[case::fixed_binary(DataType::FixedSizeBinary(4))]
+    fn test_selector_rejects_unsupported_fields(#[case] data_type: DataType) {
         let params = CompressionFieldParams {
             compression: Some("pcodec".to_string()),
             ..Default::default()
         };
-        let field = Field::try_from(&ArrowField::new("ids", DataType::Int32, false)).unwrap();
+        let field = Field::try_from(&ArrowField::new("ids", data_type, false)).unwrap();
         let err = try_pcodec_miniblock(&field, &page(32, &[], 4), &params).unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
-        assert!(
-            err.to_string().contains("field 'ids' has type Int32"),
-            "{err}"
-        );
-
-        let field = Field::try_from(&ArrowField::new("x", DataType::Float32, false)).unwrap();
-        assert!(
-            try_pcodec_miniblock(&field, &page(32, &[], 4), &params)
-                .unwrap()
-                .is_some()
-        );
+        assert!(err.to_string().contains("field 'ids' has type"), "{err}");
     }
 }
