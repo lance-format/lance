@@ -510,8 +510,7 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     ) -> Generator[lance.LanceFragment, None, None]:
         fragments = dataset.get_fragments()
         if self._randomize:
-            random.seed(self._seed + self._epoch)
-            random.shuffle(fragments)
+            random.Random(self._seed + self._epoch).shuffle(fragments)
         for idx in range(self._rank, len(fragments), self._world_size):
             yield fragments[idx]
 
@@ -729,8 +728,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         )
         if self._randomize:
             starts = list(starts)
-            random.seed(self._seed + self._epoch)
-            random.shuffle(starts)
+            random.Random(self._seed + self._epoch).shuffle(starts)
 
         if isinstance(columns, dict):
             # take_scan reads plain columns only; take evaluates the expressions.
