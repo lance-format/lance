@@ -23,7 +23,7 @@ pub mod session;
 pub mod take;
 pub mod write;
 
-pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook};
+pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFragments};
 
 #[doc(hidden)]
 pub mod base;
@@ -37,9 +37,13 @@ mod table;
 #[cfg(test)]
 mod test_util;
 
+pub use base::TableStorage;
 pub use builder::TableBuilder;
 pub use commit::{CommitBuilder, CommitIndexHook};
-pub use fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader, FragmentSession};
+pub use fragment::{
+    BaseSchedulers, FileFragment, FragReadConfig, FragmentReadContext, FragmentReader,
+    FragmentSession, ScanOptions, scan_fragments,
+};
 pub use session::TableSession;
 pub use table::{Table, TableState, TableView, Version, VersionRef, VersionTransaction};
 pub use take::{MissingRowPolicy, TakeOptions, TakeProjection, TakeSelection};

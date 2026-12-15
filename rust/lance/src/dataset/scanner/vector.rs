@@ -1830,6 +1830,7 @@ impl Scanner {
 
         let over_fetch_factor = *DEFAULT_XTR_OVERFETCH;
 
+        let (_, ann_score_scale) = self.indexed_distance_scales(q, index).await?;
         let prefilter_source = self.ann_prefilter_source(filter_plan, index).await?;
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
 
@@ -1843,6 +1844,9 @@ impl Scanner {
                 // but here we really need to over-fetch the candidates to reach good enough recall.
                 // TODO: improve the recall with WARP, expose this parameter to the users.
                 new_query.refine_factor = Some(over_fetch_factor);
+                // distance_range applies to the combined document distance, not per-token searches.
+                new_query.lower_bound = None;
+                new_query.upper_bound = None;
                 new_query
             });
         let mut ann_nodes = Vec::with_capacity(new_queries.len());
@@ -1875,7 +1879,8 @@ impl Scanner {
                 SortExec::new([sort_expr, sort_expr_row_id].into(), ann_node)
                     .with_fetch(Some(q.k * over_fetch_factor as usize)),
             );
-            ann_nodes.push(ann_node as Arc<dyn ExecutionPlan>);
+            let ann_node = scale_distance(ann_node, ann_score_scale)?;
+            ann_nodes.push(ann_node);
         }
 
         let ann_node = Arc::new(MultivectorScoringExec::try_new(ann_nodes, q.clone())?);

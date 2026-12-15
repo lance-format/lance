@@ -127,10 +127,10 @@ public class OpenDatasetBuilder {
   }
 
   /**
-   * Authorizes registered base paths outside the table root, as in {@link
+   * Sets runtime-only object store parameters for registered base paths, as in {@link
    * ReadOptions.Builder#setBaseStoreParams(Map)}.
    *
-   * @param baseStoreParams object store parameters keyed by storage URI prefix
+   * @param baseStoreParams object store parameters keyed by base path URI or URI prefix
    * @return this builder instance
    */
   public OpenDatasetBuilder baseStoreParams(Map<String, Map<String, String>> baseStoreParams) {

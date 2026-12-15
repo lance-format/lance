@@ -673,6 +673,33 @@ fn resolve_acero_literal(lit: &mut Literal, acero_types: &HashMap<u32, AceroType
     Ok(())
 }
 
+/// DataFusion unwraps an empty list's element type and a map entry's key and value when it
+/// decodes a literal, so report them missing instead.
+fn validate_literal(lit: &Literal) -> Result<()> {
+    match &lit.literal_type {
+        Some(LiteralType::EmptyList(list)) if list.r#type.is_none() => Err(Error::invalid_input(
+            "filter expression has an empty list literal without an element type",
+        )),
+        Some(LiteralType::List(list)) => list.values.iter().try_for_each(validate_literal),
+        Some(LiteralType::Struct(fields)) => fields.fields.iter().try_for_each(validate_literal),
+        Some(LiteralType::Map(map)) => map.key_values.iter().try_for_each(|entry| {
+            validate_literal(
+                entry
+                    .key
+                    .as_ref()
+                    .ok_or_else(|| missing_field("map literal key"))?,
+            )?;
+            validate_literal(
+                entry
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| missing_field("map literal value"))?,
+            )
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Reject operators we cannot push down, normalize ambiguous literals, and remap field
 /// references onto the schema `remove_extension_types` left behind.
 fn normalize_expr(
@@ -687,7 +714,8 @@ fn normalize_expr(
     {
         RexType::Literal(lit) => {
             normalize_deprecated_timestamp_literal(lit);
-            resolve_acero_literal(lit, acero_types)
+            resolve_acero_literal(lit, acero_types)?;
+            validate_literal(lit)
         }
         // List, struct and map constructors hold full expressions, so their elements can
         // reference fields too.
@@ -1417,7 +1445,7 @@ mod tests {
             ScalarFunction,
             field_reference::{ReferenceType, RootReference, RootType},
             if_then::IfClause,
-            literal::LiteralType,
+            literal::{self, LiteralType},
             nested::{self, NestedType},
             reference_segment::{self, ListElement, StructField},
         },
@@ -1846,6 +1874,85 @@ mod tests {
             expr,
             Expr::Literal(
                 ScalarValue::TimestampMicrosecond(Some(MICROS), Some("UTC".into())),
+                None
+            )
+        );
+    }
+
+    fn substrait_literal(literal_type: LiteralType) -> Literal {
+        Literal {
+            literal_type: Some(literal_type),
+            ..Default::default()
+        }
+    }
+
+    /// The proto leaves these parts of a literal optional, but DataFusion unwraps them when it
+    /// decodes the literal.
+    #[rstest]
+    #[case::empty_list(
+        LiteralType::EmptyList(Default::default()),
+        "empty list literal without an element type"
+    )]
+    #[case::map_without_key(
+        LiteralType::Map(literal::Map {
+            key_values: vec![literal::map::KeyValue {
+                key: None,
+                value: Some(substrait_literal(LiteralType::I32(1))),
+            }],
+        }),
+        "map literal key"
+    )]
+    #[case::map_without_value(
+        LiteralType::Map(literal::Map {
+            key_values: vec![literal::map::KeyValue {
+                key: Some(substrait_literal(LiteralType::I32(1))),
+                value: None,
+            }],
+        }),
+        "map literal value"
+    )]
+    #[case::empty_list_in_list(
+        LiteralType::List(literal::List {
+            values: vec![substrait_literal(LiteralType::EmptyList(Default::default()))],
+        }),
+        "empty list literal without an element type"
+    )]
+    #[case::empty_list_in_struct(
+        LiteralType::Struct(literal::Struct {
+            fields: vec![substrait_literal(LiteralType::EmptyList(Default::default()))],
+        }),
+        "empty list literal without an element type"
+    )]
+    #[tokio::test]
+    async fn test_incomplete_literals_are_errors(
+        #[case] literal_type: LiteralType,
+        #[case] missing: &str,
+    ) {
+        let error = parse_unpruned_expr(RexType::Literal(substrait_literal(literal_type)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains(missing), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_empty_list_literal_with_element_type() {
+        let expr = parse_unpruned_expr(RexType::Literal(substrait_literal(
+            LiteralType::EmptyList(r#type::List {
+                r#type: Some(Box::new(i32_type())),
+                ..Default::default()
+            }),
+        )))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            expr,
+            Expr::Literal(
+                ScalarValue::List(ScalarValue::new_list_nullable(&[], &DataType::Int32)),
                 None
             )
         );

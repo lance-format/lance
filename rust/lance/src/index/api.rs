@@ -10,7 +10,8 @@ use lance_derive::async_trait;
 use lance_index::{
     FtsPrewarmResult, IndexParams, IndexType, PrewarmOptions, optimize::OptimizeOptions,
 };
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexFile, IndexMetadata};
+use lance_table::transaction::action::{AddIndexSegment, AddIndexSegmentParts, FieldRef, Ref};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -76,6 +77,10 @@ pub struct IndexSegment {
     /// `path -> (size_bytes, file_metadata_size_bytes)`. Preserved on commit
     /// only when the listed file on storage has the matching `size_bytes`.
     file_metadata_sizes: HashMap<String, (u64, NonZeroU64)>,
+    /// Files and sizes written for this segment, when known.
+    files: Option<Vec<IndexFile>>,
+    /// Timestamp when the segment was built, when recorded.
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl PartialEq for IndexSegment {
@@ -121,7 +126,103 @@ impl IndexSegment {
             metadata: HashMap::new(),
             minor_version: 0,
             file_metadata_sizes: HashMap::new(),
+            files: None,
+            created_at: None,
         }
+    }
+
+    /// Attach the physical files and sizes produced for this segment.
+    pub fn with_files(mut self, files: Vec<IndexFile>) -> Self {
+        self.file_metadata_sizes = files
+            .iter()
+            .filter_map(|file| {
+                file.file_metadata_size_bytes
+                    .map(|meta_size| (file.path.clone(), (file.size_bytes, meta_size)))
+            })
+            .collect();
+        self.files = Some(files);
+        self
+    }
+
+    /// Return the physical files recorded for this segment, if any.
+    pub fn files(&self) -> &[IndexFile] {
+        self.files.as_deref().unwrap_or(&[])
+    }
+
+    /// Attach the build timestamp for this segment.
+    pub fn with_created_at(mut self, created_at: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+        self.created_at = created_at;
+        self
+    }
+
+    /// Return the build timestamp recorded for this segment, if any.
+    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.created_at
+    }
+
+    /// Convert this physical segment into an [`AddIndexSegment`] transaction action
+    /// under `index_name` without constructing an intermediate [`IndexMetadata`].
+    ///
+    /// The caller must uphold the file and coverage preconditions documented on
+    /// [`AddIndexSegment::try_new_unchecked`].
+    pub fn to_add_index_segment_unchecked(
+        &self,
+        index_name: impl Into<String>,
+    ) -> Result<AddIndexSegment> {
+        self.clone().into_add_index_segment_unchecked(index_name)
+    }
+
+    /// Consume this physical segment into an [`AddIndexSegment`] transaction action
+    /// under `index_name` without constructing an intermediate [`IndexMetadata`].
+    ///
+    /// The caller must uphold the file and coverage preconditions documented on
+    /// [`AddIndexSegment::try_new_unchecked`].
+    pub fn into_add_index_segment_unchecked(
+        self,
+        index_name: impl Into<String>,
+    ) -> Result<AddIndexSegment> {
+        if self.clustering_id.is_some() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} has a clustering_id, which AddIndexSegment cannot represent",
+                self.uuid
+            )));
+        }
+        if !self.metadata.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} carries segment metadata, which AddIndexSegment cannot represent",
+                self.uuid
+            )));
+        }
+        let keyed_len = IndexMetadata::keyed_fields_of(&self.fields, &self.covering_fields).len();
+        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            uuid: self.uuid,
+            name: index_name.into(),
+            fields: self.fields[..keyed_len]
+                .iter()
+                .copied()
+                .map(FieldRef::Committed)
+                .collect(),
+            covering_fields: self
+                .covering_fields
+                .iter()
+                .copied()
+                .map(FieldRef::Committed)
+                .collect(),
+            index_details: Some(self.index_details),
+            index_version: self.index_version,
+            covered_fragments: Some(
+                self.fragment_bitmap
+                    .iter()
+                    .map(|id| Ref::Committed(u64::from(id)))
+                    .collect(),
+            ),
+            files: self.files.unwrap_or_default(),
+            base: None,
+            created_at: self.created_at,
+            dataset_version: Some(self.dataset_version),
+            data_change: false,
+            minor_version: self.minor_version,
+        })
     }
 
     /// Publish the segment with the minor version of the layout its writer
@@ -159,6 +260,14 @@ impl IndexSegment {
     /// Return the generic metadata published with this segment.
     pub fn metadata(&self) -> &HashMap<String, String> {
         &self.metadata
+    }
+
+    pub(crate) fn metadata_mut(&mut self) -> &mut HashMap<String, String> {
+        &mut self.metadata
+    }
+
+    pub(crate) fn files_mut(&mut self) -> &mut Vec<IndexFile> {
+        self.files.get_or_insert_with(Vec::new)
     }
 
     /// Return the UUID of this segment.
@@ -264,17 +373,17 @@ impl IndexSegment {
     /// size hints are carried through so commit-time listing can preserve them
     /// when on-storage file sizes still match.
     pub(crate) fn into_metadata(self, name: &str) -> IndexMetadata {
-        let files = (!self.file_metadata_sizes.is_empty()).then(|| {
-            self.file_metadata_sizes
-                .into_iter()
-                .map(
-                    |(path, (size_bytes, meta_size))| lance_table::format::IndexFile {
+        let files = self.files.or_else(|| {
+            (!self.file_metadata_sizes.is_empty()).then(|| {
+                self.file_metadata_sizes
+                    .into_iter()
+                    .map(|(path, (size_bytes, meta_size))| IndexFile {
                         path,
                         size_bytes,
                         file_metadata_size_bytes: Some(meta_size),
-                    },
-                )
-                .collect()
+                    })
+                    .collect()
+            })
         });
         IndexMetadata {
             uuid: self.uuid,
@@ -285,7 +394,7 @@ impl IndexSegment {
             fragment_bitmap: Some(self.fragment_bitmap),
             index_details: Some(self.index_details),
             index_version: self.index_version,
-            created_at: None,
+            created_at: self.created_at,
             base_id: None,
             files,
             clustering_id: self.clustering_id,
@@ -323,17 +432,9 @@ impl IntoIndexSegment for IndexMetadata {
             ))
         })?;
 
-        let file_metadata_sizes = self
-            .files
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|file| {
-                file.file_metadata_size_bytes
-                    .map(|meta_size| (file.path, (file.size_bytes, meta_size)))
-            })
-            .collect();
+        let files = self.files.unwrap_or_default();
 
-        let mut segment = IndexSegment::new(
+        let segment = IndexSegment::new(
             self.uuid,
             fragment_bitmap.iter(),
             self.fields,
@@ -343,8 +444,9 @@ impl IntoIndexSegment for IndexMetadata {
             self.covering_fields,
         )
         .with_object_metadata(self.clustering_id, self.metadata)
-        .with_minor_version(self.minor_version);
-        segment.file_metadata_sizes = file_metadata_sizes;
+        .with_minor_version(self.minor_version)
+        .with_files(files)
+        .with_created_at(self.created_at);
         Ok(segment)
     }
 }
@@ -353,6 +455,10 @@ impl IntoIndexSegment for IndexMetadata {
 #[async_trait]
 pub trait DatasetIndexExt {
     type IndexBuilder<'a>
+    where
+        Self: 'a;
+
+    type SegmentBuilder<'a>
     where
         Self: 'a;
 
@@ -366,6 +472,15 @@ pub trait DatasetIndexExt {
         index_type: IndexType,
         params: &'a dyn IndexParams,
     ) -> Self::IndexBuilder<'a>;
+
+    /// Create a read-only builder for constructing an uncommitted [`IndexSegment`]
+    /// from an immutable [`crate::Dataset`] without touching manifest index metadata.
+    fn index_segment_builder<'a>(
+        &'a self,
+        columns: &'a [&'a str],
+        index_type: IndexType,
+        params: &'a dyn IndexParams,
+    ) -> Self::SegmentBuilder<'a>;
 
     /// Create indices on columns.
     ///
@@ -450,6 +565,9 @@ pub trait DatasetIndexExt {
     /// to the dataset, but this build cannot use it. Code deciding what the *next*
     /// manifest should say must not use this
     /// list - it would drop what it omits.
+    ///
+    /// Discovery does not verify historical plain FTS coverage. Use
+    /// [`Self::load_indices_by_name`] for the selected index's query coverage.
     ///
     /// The indices are lazy loaded and cached in memory within the `Dataset` instance.
     /// The cache is invalidated when the dataset version (Manifest) is changed.

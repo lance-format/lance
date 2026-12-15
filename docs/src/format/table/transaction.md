@@ -673,7 +673,7 @@ becomes one step, so the transaction history still shows what each statement
 did, while all of the steps' actions apply as one atomic change.
 
 Actions are deltas rather than post-images, and an action that allocates a new
-identifier (a field, fragment, or base id) names it with a local placeholder.
+identifier (a field, fragment, base, or clustering id) names it with a local placeholder.
 When building the manifest before commit, the local placeholders are translated
 into concrete identifiers. Both properties, true deltas and local placeholders,
 are what let a composite operation be replayed against a newer version, or onto
@@ -682,12 +682,17 @@ a different branch, without rewriting it.
 A committed identifier, by contrast, must have been allocated by the
 operation's read version: it is at or below the read version's high-water mark
 for that id space, either naming an existing object or, for a fragment, an id
-an earlier commit reserved. Apply rejects a committed fragment, field, or base
-id above the mark, since a concurrent commit may have minted it for an
-unrelated object in the meantime.
+an earlier commit reserved. Apply rejects a committed fragment, field, base,
+or clustering id above the mark, since a concurrent commit may have minted it
+for an unrelated object in the meantime.
 
 The full action vocabulary and the reasoning behind its shape are defined in
 `protos/transaction/actions.proto`.
+
+Fragment and index-segment additions carrying object metadata use distinct
+action variants, so older transaction decoders reject them instead of skipping
+the metadata. `FLAG_OBJECT_METADATA` alone does not guard transaction replay:
+some writers support that manifest flag but not these action variants.
 
 Actions apply in order, with one exception: `ReserveFragmentIds` and
 `ReserveRowIds` are summed and taken after the operation's own mints, wherever

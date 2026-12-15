@@ -60,7 +60,6 @@ import org.lance.util.JsonUtils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
-import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
@@ -122,8 +121,8 @@ public class Dataset implements Closeable {
   private boolean ownsSession = false;
 
   /**
-   * Serializes create/merge index builds on this Dataset handle. Always acquire the lifecycle read
-   * lock first so a queued close cannot deadlock a reentrant read-lock owner.
+   * Serializes index builds that commit on this handle. Acquire the lifecycle read lock first so a
+   * queued close cannot deadlock a reentrant read-lock owner.
    */
   private final ReentrantLock indexBuildLock = new ReentrantLock();
 
@@ -192,8 +191,7 @@ public class Dataset implements Closeable {
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
     Preconditions.checkNotNull(params);
-    try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-      Data.exportSchema(allocator, schema, null, arrowSchema);
+    try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
       Dataset dataset =
           createWithFfiSchema(
               arrowSchema.memoryAddress(),
@@ -1043,8 +1041,7 @@ public class Dataset implements Closeable {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       Preconditions.checkArgument(schema != null, "Schema is empty");
-      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, schema, null, arrowSchema);
+      try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
         nativeAddColumnsBySchema(arrowSchema.memoryAddress());
       }
     }
@@ -1096,8 +1093,7 @@ public class Dataset implements Closeable {
           castFields.add(new Field("f" + castIndex++, castFieldType(alteration), null));
         }
       }
-      try (ArrowSchema castSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, new Schema(castFields), null, castSchema);
+      try (ArrowSchema castSchema = Utils.toFfi(new Schema(castFields), allocator)) {
         nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
       }
     }
@@ -1633,9 +1629,9 @@ public class Dataset implements Closeable {
   /**
    * Creates a new index on the dataset.
    *
-   * <p>Concurrent {@link #createIndex} / {@link #mergeIndexMetadata} calls that commit on the same
-   * Dataset handle are serialized. Uncommitted builds (with fragment ids, or a BTree build from
-   * preprocessed data) only read this handle's snapshot and may run concurrently.
+   * <p>Concurrent {@link #createIndex} calls that commit on the same Dataset handle are serialized.
+   * Uncommitted builds (with fragment ids, or a BTree build from preprocessed data) only read this
+   * handle's snapshot and may run concurrently.
    *
    * @param options options for building index
    * @return the metadata of the created index
@@ -1652,8 +1648,8 @@ public class Dataset implements Closeable {
    * callback must be thread-safe because Lance may invoke it concurrently from native runtime
    * threads. Callbacks may re-enter read-only methods on this Dataset. Conflicting write re-entry
    * from a callback is rejected; unrelated concurrent callers keep their normal wait behavior.
-   * Concurrent {@link #createIndex} / {@link #mergeIndexMetadata} calls that commit on the same
-   * Dataset handle are serialized; uncommitted builds may run concurrently.
+   * Concurrent {@link #createIndex} calls that commit on the same Dataset handle are serialized;
+   * uncommitted builds may run concurrently.
    *
    * <pre>{@code
    * Index index = dataset.createIndex(options, new IndexBuildProgress() {
@@ -1772,69 +1768,39 @@ public class Dataset implements Closeable {
 
   private native void nativeDropIndex(String name);
 
+  /**
+   * @deprecated Call {@link #createIndex(IndexOptions)} with {@link
+   *     IndexOptions.Builder#withFragmentIds(List)} to build each uncommitted segment. Optionally
+   *     combine segments with {@link #mergeExistingIndexSegments}, then publish them with {@link
+   *     #commitExistingIndexSegments}.
+   */
+  @Deprecated
   public void mergeIndexMetadata(
       String indexUUID, IndexType indexType, Optional<Integer> batchReadHead) {
-    mergeIndexMetadataInternal(indexUUID, indexType, batchReadHead, null);
+    throw new IllegalArgumentException(
+        indexType
+            + " distributed indexing no longer supports merge_index_metadata. "
+            + "Use createIndex with IndexOptions.Builder.withFragmentIds to build segments, "
+            + "optionally merge them with mergeExistingIndexSegments, then call "
+            + "commitExistingIndexSegments.");
   }
 
-  private native void innerMergeIndexMetadata(
-      String indexUUID, int indexType, Optional<Integer> batchReadHead);
-
   /**
-   * Merge distributed index metadata while reporting stage-level progress.
-   *
-   * <p>Callback re-entry semantics match {@link #createIndex(IndexOptions, IndexBuildProgress)}:
-   * read-only Dataset methods are allowed, conflicting write re-entry is rejected, and concurrent
-   * committing create/merge builds on this handle are serialized.
-   *
-   * @param indexUUID shared UUID used by the distributed index parts
-   * @param indexType type of index metadata to merge
-   * @param batchReadHead optional limit for metadata read concurrency
-   * @param progress thread-safe progress callback
+   * @deprecated Call {@link #createIndex(IndexOptions, IndexBuildProgress)} with {@link
+   *     IndexOptions.Builder#withFragmentIds(List)} to build each uncommitted segment. Optionally
+   *     combine segments with {@link #mergeExistingIndexSegments}, then publish them with {@link
+   *     #commitExistingIndexSegments}.
    */
+  @Deprecated
   public void mergeIndexMetadata(
       String indexUUID,
       IndexType indexType,
       Optional<Integer> batchReadHead,
       IndexBuildProgress progress) {
-    Preconditions.checkNotNull(progress, "progress cannot be null");
-    mergeIndexMetadataInternal(indexUUID, indexType, batchReadHead, progress);
+    mergeIndexMetadata(indexUUID, indexType, batchReadHead);
   }
 
-  private void mergeIndexMetadataInternal(
-      String indexUUID,
-      IndexType indexType,
-      Optional<Integer> batchReadHead,
-      IndexBuildProgress progress) {
-    if (ContextIndexBuildProgress.isActive(this)) {
-      throw new IllegalStateException("Dataset is busy in an index progress callback");
-    }
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
-      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      acquireIndexBuildLock();
-      try {
-        if (progress == null) {
-          innerMergeIndexMetadata(indexUUID, indexType.getValue(), batchReadHead);
-        } else {
-          innerMergeIndexMetadataWithProgress(
-              indexUUID,
-              indexType.getValue(),
-              batchReadHead,
-              new ContextIndexBuildProgress(this, progress));
-        }
-      } finally {
-        indexBuildLock.unlock();
-      }
-    }
-  }
-
-  private native void innerMergeIndexMetadataWithProgress(
-      String indexUUID,
-      int indexType,
-      Optional<Integer> batchReadHead,
-      IndexBuildProgress progress);
-
-  /** Merge one caller-defined group of existing uncommitted vector index segments. */
+  /** Merge uncommitted index segments into one segment. */
   public Index mergeExistingIndexSegments(List<Index> segments) {
     Preconditions.checkNotNull(segments, "segments cannot be null");
     Preconditions.checkArgument(!segments.isEmpty(), "segments cannot be empty");
@@ -2161,6 +2127,10 @@ public class Dataset implements Closeable {
    * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
    * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
+   * <p>Dictionary fields use Arrow's message format. For example, a string dictionary with 16-bit
+   * indices has {@code field.getType()} equal to {@code Utf8} and {@code
+   * field.getDictionary().getIndexType()} equal to {@code Int16}.
+   *
    * @return the arrow schema
    */
   public Schema getSchema() {
@@ -2168,7 +2138,7 @@ public class Dataset implements Closeable {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiArrowSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiArrowSchema, null);
+        return Utils.fromFfi(ffiArrowSchema, allocator);
       }
     }
   }
@@ -2176,7 +2146,8 @@ public class Dataset implements Closeable {
   private native void importFfiSchema(long arrowSchemaMemoryAddress);
 
   /**
-   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids.
+   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids. Dictionary fields
+   * expose the same value and index types as {@link #getSchema()}.
    *
    * @return the LanceSchema
    */

@@ -16,6 +16,7 @@ package org.lance.ipc;
 import org.lance.Dataset;
 import org.lance.LanceException;
 import org.lance.LockManager;
+import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
@@ -210,7 +211,9 @@ public class AsyncScanner implements AutoCloseable {
   private native void nativeStartScan(long taskId);
 
   /**
-   * Get schema (synchronous operation).
+   * Get the projected schema synchronously. Dictionary fields expose their value type as in {@link
+   * Dataset#getSchema()}. The reader returned by {@link #scanBatchesAsync()} provides the index
+   * vectors and dictionaries separately.
    *
    * @return the schema
    */
@@ -219,7 +222,7 @@ public class AsyncScanner implements AutoCloseable {
       Preconditions.checkArgument(nativeAsyncScannerHandle != 0, "Scanner is closed");
       try (ArrowSchema ffiSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiSchema, null);
+        return Utils.fromFfi(ffiSchema, allocator);
       }
     }
   }

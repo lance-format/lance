@@ -76,21 +76,23 @@ impl PyStorageOptionsAccessor {
     }
 }
 
-pub fn base_store_params_from_options(
-    options: HashMap<String, HashMap<String, String>>,
-) -> HashMap<String, ObjectStoreParams> {
-    options
-        .into_iter()
-        .map(|(prefix, options)| {
-            let params = ObjectStoreParams {
-                storage_options_accessor: Some(Arc::new(
-                    StorageOptionsAccessor::with_static_options(options),
-                )),
-                ..Default::default()
-            };
-            (prefix, params)
-        })
-        .collect()
+pub(super) fn base_store_params_from_options(
+    options: Option<HashMap<String, HashMap<String, String>>>,
+) -> Option<HashMap<String, ObjectStoreParams>> {
+    options.map(|bases| {
+        bases
+            .into_iter()
+            .map(|(path, options)| {
+                let params = ObjectStoreParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(options),
+                    )),
+                    ..Default::default()
+                };
+                (path, params)
+            })
+            .collect()
+    })
 }
 
 /// Create a StorageOptionsAccessor from storage options

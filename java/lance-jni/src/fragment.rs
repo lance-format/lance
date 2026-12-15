@@ -1230,7 +1230,9 @@ impl FromJObjectWithEnv<DataFile> for JObject<'_> {
 }
 
 fn get_base_id(env: &mut JNIEnv, obj: &JObject) -> Result<Option<u32>> {
-    env.get_optional_u32_from_method(obj, "getBaseId")
+    env.get_optional_from_method(obj, "getBaseId", |env, base_id| {
+        env.get_u32_bits_from_method(&base_id, "intValue")
+    })
 }
 
 fn convert_to_java_integer<'local>(

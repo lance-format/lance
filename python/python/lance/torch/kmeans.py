@@ -310,10 +310,15 @@ class KMeans:
         if self.metric == "cosine":
             data = torch.nn.functional.normalize(data)
 
+        # A direct transform can use preset centroids without calling fit.
+        centroids = self.centroids
+        if centroids.device != data.device:
+            centroids = _to_device(centroids, data.device)
+
         if self.metric in ["l2", "cosine"]:
-            return self.dist_func(data, self.centroids, y2=y2)
+            return self.dist_func(data, centroids, y2=y2)
         else:
-            return self.dist_func(data, self.centroids)
+            return self.dist_func(data, centroids)
 
     def transform(
         self, data: Union[pa.Array, np.ndarray, torch.Tensor]

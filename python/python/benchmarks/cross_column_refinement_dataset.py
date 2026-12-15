@@ -178,7 +178,7 @@ def run(args):
     }
     index_bytes = {}
     for space, name in index_names.items():
-        statistics = ds.index_statistics(name)
+        statistics = ds.stats.index_stats(name)
         if statistics["num_unindexed_rows"] != 0:
             raise ValueError(f"Index {name} does not cover the complete snapshot")
         local_files = Path(args.uri) / "_indices"

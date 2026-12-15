@@ -1390,6 +1390,116 @@ mod tests {
         check_round_trip_encoding_of_data(vec![fsl], &fsl_cases, sparse_metadata()).await;
     }
 
+    #[rstest::rstest]
+    #[case::null_leaf(false, false, false)]
+    #[case::valid_leaf(true, false, false)]
+    #[case::inner_list(false, true, false)]
+    #[case::outer_list(false, false, true)]
+    #[tokio::test]
+    async fn compact_arithmetic_layers(
+        #[case] valid_leaf: bool,
+        #[case] inner_list: bool,
+        #[case] outer_list: bool,
+    ) {
+        use pb23::sparse_structural_layer::Layer;
+        use pb23::sparse_validity_set::Meaning;
+        let list = |values: ArrayRef, width: usize| -> ArrayRef {
+            let rows = values.len() / width;
+            // Even null lists have physical children in the input.
+            Arc::new(ListArray::new(
+                Arc::new(ArrowField::new("item", values.data_type().clone(), true)),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(width, rows)),
+                values,
+                Some(null_buffer((0..rows).map(|i| i % 5 != 1))),
+            ))
+        };
+        let leaf: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..if inner_list { 720 } else { 240 })
+                .map(|i| ((i % 3 == 1) == valid_leaf).then_some(i)),
+        ));
+        let values = if inner_list { list(leaf, 3) } else { leaf };
+        let child = StructArray::from(vec![(
+            Arc::new(ArrowField::new("x", values.data_type().clone(), true)),
+            values,
+        )]);
+        let fsl: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", child.data_type().clone(), true)),
+            2,
+            Arc::new(child),
+            Some(null_buffer((0..120).map(|i| i % 3 != 1))),
+        ));
+        let array = if outer_list { list(fsl, 6) } else { fsl };
+        let pages = encode_pages(
+            array.clone(),
+            TestEncoding::StructuralSparse,
+            sparse_metadata(),
+        )
+        .await
+        .unwrap();
+        let PageEncoding::Planar(layout) = &pages[0].description else {
+            panic!()
+        };
+        let Some(pb23::value_plane::Codec::Chunked(chunks)) =
+            &layout.values.as_ref().unwrap().codec
+        else {
+            panic!("expected compact chunks")
+        };
+        // Without an inner List each six slots retain offsets 0 and 5 or 1 and 4.
+        // With one, each surviving list contributes two of its three values.
+        let expected = if inner_list {
+            256
+        } else if outer_list {
+            64
+        } else {
+            80
+        };
+        assert_eq!(chunks.num_items, expected);
+        let layers = &sparse_layout(&pages[0]).layers;
+        let check = |validity: &pb23::SparseValiditySet, meaning: Meaning, step| {
+            assert_eq!(validity.meaning, meaning as i32, "{layers:?}");
+            let Some(metadata::compressive_encoding::Compression::Range(range)) =
+                &validity.positions.as_ref().unwrap().compression
+            else {
+                panic!("{validity:?}")
+            };
+            assert_eq!(range.step, step);
+        };
+        let Some(Layer::FixedSizeList(fsl)) = &layers[usize::from(outer_list)].layer else {
+            panic!("{layers:?}")
+        };
+        check(
+            fsl.validity.as_ref().unwrap(),
+            Meaning::SparseValidityNullPositions,
+            3,
+        );
+        check(
+            validity_layer(layers.last().unwrap()).unwrap(),
+            if valid_leaf {
+                Meaning::SparseValidityValidPositions
+            } else {
+                Meaning::SparseValidityNullPositions
+            },
+            3,
+        );
+        if inner_list || outer_list {
+            let layer = list_layer(sparse_layout(&pages[0]));
+            if outer_list {
+                check(
+                    layer.validity.as_ref().unwrap(),
+                    Meaning::SparseValidityNullPositions,
+                    5,
+                );
+            }
+            assert_eq!(layer.num_child_slots, if inner_list { 384 } else { 96 });
+        }
+        let cases = TestCases::default()
+            .with_encoding(TestEncoding::StructuralSparse)
+            .with_page_sizes(vec![1])
+            .with_range(1..13)
+            .with_indices(vec![0, 2, 5, 17]);
+        check_round_trip_encoding_of_data(vec![array], &cases, sparse_metadata()).await;
+    }
+
     #[tokio::test]
     async fn test_explicit_sparse_list_fixed_size_list_struct_roundtrip() {
         let array = list_fixed_size_list_struct();

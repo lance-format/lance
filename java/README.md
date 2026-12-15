@@ -269,6 +269,8 @@ staged artifacts while the workflow artifact is available.
 
 ## Contributing
 
+For the full Java contributor guide, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 From the codebase dimension, the lance project is a multiple-lang project. All Java-related code is located in the `java` directory.
 And the whole `java` dir is a standard maven project can be imported into any IDEs support java project.
 
@@ -307,7 +309,7 @@ And it is applied in the `validate` phase automatically.
 Firstly, clone the repository into your local machine:
 
 ```shell
-git clone https://github.com/lancedb/lance.git
+git clone https://github.com/lance-format/lance.git
 ```
 
 Then, import the `java` directory into your favorite IDEs, such as IntelliJ IDEA, Eclipse, etc.

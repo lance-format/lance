@@ -157,8 +157,6 @@ def resolve_usernames_via_api(
 
 def get_collaborators_with_write() -> set[str]:
     """Get set of GitHub usernames with write permission."""
-    collaborators = set()
-
     # Get collaborators with push/admin/maintain permission
     result = subprocess.run(
         [
@@ -172,12 +170,10 @@ def get_collaborators_with_write() -> set[str]:
         capture_output=True,
         text=True,
     )
-    if result.returncode == 0:
-        for line in result.stdout.strip().split("\n"):
-            if line:
-                collaborators.add(line.lower())
+    if result.returncode != 0:
+        raise SystemExit(f"Could not fetch collaborators: {result.stderr.strip()}")
 
-    return collaborators
+    return {line.lower() for line in result.stdout.splitlines() if line}
 
 
 def main():
@@ -203,8 +199,13 @@ def main():
             email_to_sample_commit[email] = commit["hash"]
 
         # Add co-authors (they don't have commit hashes, so we can't resolve via API)
+        # A commit can credit its primary author or repeat a co-author in the body.
+        credited = {email}
         for name, co_email in extract_co_authors(commit["body"]):
             co_email = co_email.lower()
+            if co_email in credited:
+                continue
+            credited.add(co_email)
             author_commits[co_email] += 1
             if co_email not in email_to_name:
                 email_to_name[co_email] = name

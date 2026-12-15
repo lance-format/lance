@@ -102,9 +102,8 @@ async fn test_filter(original: &RecordBatch, ds: &Dataset, predicate: &str) {
 ///
 /// Use this instead of [`test_filter`] for predicates whose correct answer
 /// differs from what the pinned DataFusion release computes, so there is no
-/// reference implementation to compare against. The un-indexed pass matters
-/// because `DatasetTestCases` never actually generates the no-index variant: its
-/// combination generator drops the empty combination.
+/// reference implementation to compare against. The unindexed pass also covers
+/// callers that create indexed datasets directly instead of using `DatasetTestCases`.
 async fn assert_filter_ids(ds: &Dataset, predicate: &str, expected_ids: &[i32]) {
     for use_scalar_index in [true, false] {
         let mut scanner = ds.scan();

@@ -28,6 +28,12 @@ must not lower the value or make IDs reusable (see [Restore](#restore) for
 restoring an older snapshot). Every definition's ID must be at most this value;
 `2^32 - 1` exhausts the ID space.
 
+A manifest with a non-zero `max_clustering_id` must set `max_allocated_field_id`
+and `FLAG_NON_REUSABLE_FIELD_IDS` in `writer_feature_flags`, even after all
+definitions have been removed. Allocating the first definition activates
+[non-reusable field IDs](schema.md#field-id-assignment) in the same commit, so
+its columns cannot later name unrelated fields.
+
 Providers may store extra information in `Manifest.table_metadata`, using keys
 such as `<provider>.<clustering_id>.<key>`. Each provider defines its keys and values.
 

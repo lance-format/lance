@@ -148,7 +148,7 @@ async fn write_and_read_blob_storage_kinds() {
     let params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_2),
         max_rows_per_file: 3,
-        initial_bases: Some(vec![BasePath::new(1, base_uri.clone(), None, false)]),
+        initial_bases: Some(vec![BasePath::new(1, base_uri, None, false)]),
         ..Default::default()
     };
     let uri = output.to_str().unwrap();
@@ -157,11 +157,7 @@ async fn write_and_read_blob_storage_kinds() {
         .execute_stream(batch_stream(batch))
         .await
         .unwrap();
-    let table = TableBuilder::from_uri(uri)
-        .with_base_store_params(base_uri, ObjectStoreParams::default())
-        .load()
-        .await
-        .unwrap();
+    let table = Table::open(uri).await.unwrap();
     assert_eq!(table.count_fragments(), 2);
     let handles = table
         .take_blobs_by_indices(&[0, 1, 2, 3, 4], "blob")
@@ -459,4 +455,308 @@ async fn append_seeds_record_actual_buffer_ids_and_reset_between_fragments() {
         .await
         .unwrap();
     assert_eq!(hook.0.load(Ordering::Relaxed), 1);
+}
+
+#[rstest]
+#[case::batch(false)]
+#[case::stream(true)]
+#[tokio::test]
+async fn write_uncommitted_fragments_returns_physical_artifacts_without_transaction(
+    #[case] streaming: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+
+    // Create initial table via write_uncommitted_fragments[_stream]
+    let create_batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+    let create_params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_1),
+        ..Default::default()
+    };
+    let created = if streaming {
+        InsertBuilder::new(uri)
+            .with_params(&create_params)
+            .write_uncommitted_fragments_stream(batch_stream(create_batch))
+            .await
+            .unwrap()
+    } else {
+        InsertBuilder::new(uri)
+            .with_params(&create_params)
+            .write_uncommitted_fragments(vec![create_batch])
+            .await
+            .unwrap()
+    };
+    assert_eq!(created.mode, WriteMode::Create);
+    assert_eq!(created.storage_version, ConcreteFileVersion::V2_1);
+    assert_eq!(created.fragments.len(), 1);
+    assert!(created.schema.field("value").is_some());
+
+    let table = CommitBuilder::new(uri)
+        .with_storage_format(LanceFileVersion::V2_1)
+        .execute(Transaction::new(
+            0,
+            Operation::Overwrite {
+                schema: created.schema,
+                fragments: created.fragments,
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let table = Arc::new(table);
+
+    // Append via write_uncommitted_fragments[_stream] and verify it inherits V2_1 and table schema
+    let append_batch = record_batch!(("value", Int32, [3, 4, 5])).unwrap();
+    let append_params = WriteParams {
+        mode: WriteMode::Append,
+        max_rows_per_file: 2,
+        ..Default::default()
+    };
+    let appended = if streaming {
+        InsertBuilder::new(table.clone())
+            .with_params(&append_params)
+            .write_uncommitted_fragments_stream(batch_stream(append_batch))
+            .await
+            .unwrap()
+    } else {
+        InsertBuilder::new(table.clone())
+            .with_params(&append_params)
+            .write_uncommitted_fragments(vec![append_batch])
+            .await
+            .unwrap()
+    };
+    assert_eq!(appended.mode, WriteMode::Append);
+    assert_eq!(appended.storage_version, ConcreteFileVersion::V2_1);
+    assert_eq!(appended.fragments.len(), 2);
+    for fragment in &appended.fragments {
+        assert_eq!(
+            fragment.files[0].file_version().unwrap(),
+            ConcreteFileVersion::V2_1
+        );
+    }
+    // Table version hasn't changed yet.
+    assert_eq!(Table::open(uri).await.unwrap().version_id(), 1);
+
+    let committed = CommitBuilder::new(table.clone())
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::Append {
+                fragments: appended.fragments,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), 2);
+    assert_eq!(committed.count_rows().await.unwrap(), 5);
+}
+
+#[rstest]
+#[case::single(false)]
+#[case::multi(true)]
+#[tokio::test]
+async fn fragment_create_builder_inherits_effective_write_version_on_append(#[case] multi: bool) {
+    use arrow_array::Decimal32Array;
+    use lance_table_runtime::fragment::FragmentCreateBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+
+    // Decimal32 requires 2.3; stable_file_version() is 2.2, so Append without
+    // explicit data_storage_version must inherit 2.3 from the existing table.
+    let decimals = Decimal32Array::from(vec![10, 20])
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let initial = RecordBatch::try_from_iter([("d", Arc::new(decimals) as ArrayRef)]).unwrap();
+    let table = InsertBuilder::new(uri)
+        .with_params(&WriteParams::with_storage_version(LanceFileVersion::V2_3))
+        .execute(vec![initial])
+        .await
+        .unwrap();
+
+    let next_decimals = Decimal32Array::from(vec![30])
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let append = RecordBatch::try_from_iter([("d", Arc::new(next_decimals) as ArrayRef)]).unwrap();
+    let append_params = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let builder = FragmentCreateBuilder::new(uri).write_params(&append_params);
+    let fragments = if multi {
+        builder.write_fragments(batch_stream(append)).await.unwrap()
+    } else {
+        vec![builder.write(batch_stream(append), None).await.unwrap()]
+    };
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(
+        fragments[0].files[0].file_version().unwrap(),
+        ConcreteFileVersion::V2_3
+    );
+
+    let committed = CommitBuilder::new(&table)
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::Append { fragments },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(committed.count_rows().await.unwrap(), 3);
+}
+
+#[rstest]
+#[case::v1_single(LanceFileVersion::Legacy, false)]
+#[case::v1_multi(LanceFileVersion::Legacy, true)]
+#[case::v2_0_single(LanceFileVersion::V2_0, false)]
+#[case::v2_0_multi(LanceFileVersion::V2_0, true)]
+#[case::v2_1_single(LanceFileVersion::V2_1, false)]
+#[case::v2_1_multi(LanceFileVersion::V2_1, true)]
+#[tokio::test]
+async fn fragment_create_builder_rejects_blob_v2_before_v2_2(
+    #[case] version: LanceFileVersion,
+    #[case] multi: bool,
+) {
+    use lance_table_runtime::blob::blob_field;
+    use lance_table_runtime::fragment::FragmentCreateBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(b"hello").unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![blob_field("b", true)])),
+        vec![blobs.finish().unwrap()],
+    )
+    .unwrap();
+
+    let params = WriteParams::with_storage_version(version);
+    let builder = FragmentCreateBuilder::new(uri).write_params(&params);
+    let err = if multi {
+        builder
+            .write_fragments(batch_stream(batch))
+            .await
+            .unwrap_err()
+    } else {
+        builder.write(batch_stream(batch), None).await.unwrap_err()
+    };
+    assert!(
+        err.to_string()
+            .contains("Blob v2 requires file version >= 2.2"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn fragment_create_builder_allows_explicit_legacy_version_on_v2_table() {
+    use lance_table_runtime::fragment::FragmentCreateBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let batch = record_batch!(("id", Int32, [1, 2])).unwrap();
+    InsertBuilder::new(uri)
+        .with_params(&WriteParams::with_storage_version(LanceFileVersion::V2_2))
+        .execute_stream(batch_stream(batch.clone()))
+        .await
+        .unwrap();
+
+    // Without an explicit data_storage_version, append inherits V2_2.
+    let inherited = FragmentCreateBuilder::new(uri)
+        .write_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .write(batch_stream(batch.clone()), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        inherited.files[0].file_version().unwrap(),
+        ConcreteFileVersion::V2_2
+    );
+
+    // Explicit data_storage_version override still writes V1 fragments for callers that
+    // pass them to overwrite or test commit-time version-mixing checks.
+    let legacy = FragmentCreateBuilder::new(uri)
+        .write_params(&WriteParams {
+            mode: WriteMode::Append,
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        })
+        .write(batch_stream(batch), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy.files[0].file_version().unwrap(),
+        ConcreteFileVersion::V1
+    );
+}
+
+#[tokio::test]
+async fn fragment_create_builder_write_resolves_existing_external_blob_bases() {
+    use lance_table_runtime::blob::blob_field;
+    use lance_table_runtime::fragment::FragmentCreateBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
+    let external = dir.path().join("external");
+    std::fs::create_dir(&external).unwrap();
+    let payload_file = external.join("clip.bin");
+    std::fs::write(&payload_file, b"external-payload").unwrap();
+    let external_uri = url::Url::from_file_path(&payload_file).unwrap().to_string();
+    let base_uri = url::Url::from_directory_path(&external)
+        .unwrap()
+        .to_string();
+
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_uri(&external_uri).unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![blob_field("b", true)]));
+    let initial = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let uri = table_dir.to_str().unwrap();
+    let table = InsertBuilder::new(uri)
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(vec![BasePath::new(1, base_uri.clone(), None, false)]),
+            ..Default::default()
+        })
+        .execute_stream(batch_stream(initial))
+        .await
+        .unwrap();
+
+    let mut append_blobs = BlobArrayBuilder::new(1);
+    append_blobs.push_uri(&external_uri).unwrap();
+    let append_batch = RecordBatch::try_new(schema, vec![append_blobs.finish().unwrap()]).unwrap();
+    let append_params = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    }
+    .with_base_store_params(base_uri.clone(), ObjectStoreParams::default());
+    let fragment = FragmentCreateBuilder::new(uri)
+        .write_params(&append_params)
+        .write(batch_stream(append_batch), None)
+        .await
+        .unwrap();
+
+    let committed = CommitBuilder::new(&table)
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::Append {
+                fragments: vec![fragment],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let reopened = TableBuilder::from_uri(uri)
+        .with_base_store_params(base_uri, ObjectStoreParams::default())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), committed.version_id());
+    let handles = reopened.take_blobs_by_indices(&[1], "b").await.unwrap();
+    assert_eq!(
+        handles[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"external-payload"
+    );
 }
