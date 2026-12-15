@@ -30,7 +30,7 @@ use super::{
 use crate::Dataset;
 use crate::dataset::blob::field_contains_blob_v2;
 use crate::dataset::transaction::UpdateMode::RewriteColumns;
-use crate::dataset::transaction::{Operation, Transaction, UpdatedFragmentOffsets};
+use crate::dataset::transaction::{Operation, TransactionBuilder, UpdatedFragmentOffsets};
 
 const PATCH_READ_WRITE_FACTOR: u128 = 2;
 const MIN_ROWS_FOR_FILTER_SAMPLE: usize = 1_000_000;
@@ -119,7 +119,7 @@ impl RetryExecutor<Dataset> for CommittingUpdate {
                 matched_offsets,
                 rows_updated,
             } => {
-                let transaction = Transaction::new(
+                let transaction = TransactionBuilder::new(
                     dataset.version_id(),
                     Operation::Update {
                         removed_fragment_ids: vec![],
@@ -133,8 +133,9 @@ impl RetryExecutor<Dataset> for CommittingUpdate {
                         inserted_rows_filter: None,
                         updated_fragment_offsets: Some(matched_offsets),
                     },
-                    None,
-                );
+                )
+                .transaction_properties(self.job.transaction_properties.clone())
+                .build();
                 let new_dataset = self
                     .replay
                     .commit(
