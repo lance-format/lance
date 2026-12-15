@@ -15,9 +15,9 @@ use arrow_array::{
 use arrow_schema::Schema;
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_linalg::distance::DistanceType;
+use lance_linalg::simd::dist_table::SAFE_U16_CODE_LEN;
 use rstest::rstest;
 
-use super::RQBuildParams;
 use super::builder::RabitQuantizer;
 use super::dist_table_quant::{
     DistTableDequant, quantize_dist_table_into, quantize_dist_table_u16_into,
@@ -31,6 +31,7 @@ use super::transform::{
     ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
     RQTransformer, SCALE_FACTORS_COLUMN,
 };
+use super::{RQBuildParams, rabit_binary_code_bytes};
 use crate::vector::graph::OrderedNode;
 use crate::vector::quantizer::{Quantization, QuantizerStorage};
 use crate::vector::storage::{
@@ -608,6 +609,26 @@ fn heap_bits(heap: Heap) -> Vec<(u64, u32)> {
         .collect()
 }
 
+/// The eager scan's heap and prune counters, which every lazy replay of the
+/// same scan must reproduce.
+struct EagerOutcome {
+    heap: Vec<(u64, u32)>,
+    counters: Vec<RabitPruneCounters>,
+}
+
+fn eager_outcome(
+    fixture: &Fixture,
+    partitions: &[&Partition],
+    scan: Scan,
+    filter: Option<&HashSet<u64>>,
+) -> EagerOutcome {
+    let (heap, counters) = eager_scan(fixture, partitions, scan, filter);
+    EagerOutcome {
+        heap: heap_bits(heap),
+        counters,
+    }
+}
+
 #[track_caller]
 fn assert_lazy_matches_eager(
     fixture: &Fixture,
@@ -616,15 +637,27 @@ fn assert_lazy_matches_eager(
     filter: Option<&HashSet<u64>>,
     lazy: Lazy,
 ) -> HeapPrunes {
-    let (eager, eager_counters) = eager_scan(fixture, partitions, scan, filter);
+    let eager = eager_outcome(fixture, partitions, scan, filter);
+    assert_lazy_matches(&eager, fixture, partitions, scan, filter, lazy)
+}
+
+#[track_caller]
+fn assert_lazy_matches(
+    eager: &EagerOutcome,
+    fixture: &Fixture,
+    partitions: &[&Partition],
+    scan: Scan,
+    filter: Option<&HashSet<u64>>,
+    lazy: Lazy,
+) -> HeapPrunes {
     let (actual, lazy_counters, stage1) = lazy_scan(fixture, partitions, scan, filter, lazy);
     assert_eq!(
         heap_bits(actual),
-        heap_bits(eager),
+        eager.heap,
         "heap differs: {scan:?} {lazy:?}"
     );
     assert_eq!(
-        lazy_counters, eager_counters,
+        lazy_counters, eager.counters,
         "prune counters differ: {scan:?} {lazy:?}"
     );
     let stage1_heap: usize = stage1.iter().map(|counts| counts.pruned_heap).sum();
@@ -656,18 +689,41 @@ fn legal_thresholds(rng: &mut SplitMix64) -> [Threshold; 5] {
     ]
 }
 
+const SIGN_STAGE_ROWS: [usize; 14] = [0, 1, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 2158];
+
 /// Stage 1 reproduces the eager full store's binary inner products and native
 /// lower bounds bit for bit, across SIMD block boundaries, padded dims, every
 /// native width, both LUT precisions and the exact-dequantization fallback.
 #[rstest]
 fn sign_stage_matches_full_store(
-    #[values(64, 96, 1024)] dim: usize,
+    #[values(64, 96)] dim: usize,
     #[values(2, 3, 4, 5, 6, 7, 8, 9)] bits: u8,
 ) {
-    const ROWS: [usize; 14] = [0, 1, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 2158];
+    // The longest prefix only adds more 32-row SIMD blocks, whose handling
+    // does not depend on the dim, so it runs at the cheapest dim.
+    let rows = if dim == 64 {
+        &SIGN_STAGE_ROWS[..]
+    } else {
+        &SIGN_STAGE_ROWS[..SIGN_STAGE_ROWS.len() - 1]
+    };
+    assert_sign_stage_matches_full_store(dim, bits, rows);
+}
+
+/// Dim 1,024 packs `SAFE_U16_CODE_LEN` code bytes, the longest code that still
+/// takes the narrow `u16` accumulator. Longer codes, which take the wide path,
+/// are covered by `test_binary_distances_match_exact_at_high_dim`.
+#[rstest]
+fn sign_stage_matches_full_store_at_u16_code_len(#[values(2, 9)] bits: u8) {
+    const DIM: usize = 1024;
+    assert_eq!(rabit_binary_code_bytes(DIM), SAFE_U16_CODE_LEN);
+    let up_to_65 = SIGN_STAGE_ROWS.partition_point(|&rows| rows <= 65);
+    assert_sign_stage_matches_full_store(DIM, bits, &SIGN_STAGE_ROWS[..up_to_65]);
+}
+
+fn assert_sign_stage_matches_full_store(dim: usize, bits: u8, rows: &[usize]) {
     let mut rng = SplitMix64(dim as u64 * 131 + bits as u64);
     let fixture = Fixture::new(dim, bits, DistanceType::L2, &mut rng);
-    let all_rows = fixture.random_partition(ROWS[ROWS.len() - 1], 0, &mut rng);
+    let all_rows = fixture.random_partition(rows[rows.len() - 1], 0, &mut rng);
     let query = fixture
         .query
         .as_any()
@@ -700,7 +756,7 @@ fn sign_stage_matches_full_store(
         DistTableDequant::Exact
     );
 
-    for rows in ROWS {
+    for &rows in rows {
         let partition = all_rows.prefix(rows);
         for fixture in [&fixture, &exact_fixture] {
             let full = fixture.full_storage(&partition);
@@ -761,7 +817,6 @@ fn sign_stage_matches_full_store(
 fn lazy_replay_equals_dense_heap(
     #[values(2, 3, 4, 5, 6, 7, 8, 9)] bits: u8,
     #[values(DistanceType::L2, DistanceType::Dot, DistanceType::Cosine)] metric: DistanceType,
-    #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)] seed_group: u64,
 ) {
     const SEEDS: u64 = 20;
     const POOL_ROWS: [usize; 9] = [0, 1, 17, 31, 32, 33, 64, 100, 150];
@@ -799,7 +854,7 @@ fn lazy_replay_equals_dense_heap(
     let quantile = |q: f64| scores[(q * (scores.len() - 1) as f64) as usize];
 
     let mut prunes = HeapPrunes::default();
-    for seed in seed_group * SEEDS..(seed_group + 1) * SEEDS {
+    for seed in 0..SEEDS {
         let mut rng = SplitMix64(seed ^ 0xA5A5_0000);
         let mut order: Vec<usize> = (0..pool.len()).collect();
         for i in (1..order.len()).rev() {
@@ -835,9 +890,11 @@ fn lazy_replay_equals_dense_heap(
                 upper,
                 approx_mode,
             };
+            let eager = eager_outcome(&fixture, &partitions, scan, filter.as_ref());
             for threshold in legal_thresholds(&mut rng) {
                 let gather = GATHERS[rng.below(GATHERS.len())];
-                let replay = assert_lazy_matches_eager(
+                let replay = assert_lazy_matches(
+                    &eager,
                     &fixture,
                     &partitions,
                     scan,

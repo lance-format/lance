@@ -448,14 +448,16 @@ mod tests {
     }
 
     /// L2 codebooks trained from scratch with e-means quantize about as well
-    /// as the default Lloyd training.
+    /// as the default Lloyd training. This checks the PQ wiring; the training
+    /// quality itself is tested in `emeans`, so a small codebook suffices.
     #[rstest::rstest]
-    #[case::few_rows_per_code(4_096)]
-    #[case::many_rows_per_code(16_384)]
+    #[case::few_rows_per_code(256)]
+    #[case::many_rows_per_code(1_024)]
     fn test_build_trains_l2_codebook_with_emeans_close_to_lloyd(#[case] num_rows: usize) {
         const DIM: usize = 32;
         const NUM_SUB_VECTORS: usize = 4;
-        const NUM_BITS: usize = 8;
+        const NUM_BITS: usize = 4;
+        const K: usize = 1 << NUM_BITS;
         const SUB_DIM: usize = DIM / NUM_SUB_VECTORS;
 
         let mut rng = SmallRng::seed_from_u64(7);
@@ -482,7 +484,7 @@ mod tests {
                     (0..NUM_SUB_VECTORS)
                         .map(|s| {
                             let sub = &row[s * SUB_DIM..][..SUB_DIM];
-                            codebook[s * 256 * SUB_DIM..][..256 * SUB_DIM]
+                            codebook[s * K * SUB_DIM..][..K * SUB_DIM]
                                 .as_chunks::<SUB_DIM>()
                                 .0
                                 .iter()
@@ -518,7 +520,7 @@ mod tests {
                     &Float32Array::from(sub_values),
                     params,
                     SUB_DIM,
-                    256,
+                    K,
                     256,
                 )
                 .unwrap()
