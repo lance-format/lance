@@ -35,17 +35,18 @@ use lance_core::{
 use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::read_budget::{BudgetReader, QueryId};
+use lance_io::read_budget::BudgetReader;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::Fragment;
 use lance_table::utils::stream::ReadBatchFut;
 use log::debug;
 use tracing::Instrument;
 
+use lance_table_runtime::FragmentReadContext;
 use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
 
 use crate::dataset::Dataset;
-use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
+use crate::dataset::fragment::{BaseSchedulers, FragReadConfig, FragmentOpenCache, FragmentReader};
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, LEGACY_DEFAULT_FRAGMENT_READAHEAD,
     default_io_buffer_size,
@@ -60,11 +61,13 @@ use super::utils::{
 };
 
 async fn open_file(
-    file_fragment: FileFragment,
+    read_ctx: Arc<FragmentReadContext>,
+    fragment: Fragment,
     projection: Arc<Schema>,
     mut read_config: FragReadConfig,
     with_make_deletions_null: bool,
     scan_scheduler: Option<(Arc<ScanScheduler>, u32)>,
+    open_cache: Option<&FragmentOpenCache>,
 ) -> Result<FragmentReader> {
     if let Some((scan_scheduler, reader_priority)) = scan_scheduler {
         read_config = read_config
@@ -72,7 +75,21 @@ async fn open_file(
             .with_reader_priority(reader_priority);
     }
 
-    let mut reader = file_fragment.open(projection.as_ref(), read_config).await?;
+    let mut reader = match open_cache {
+        Some(open_cache) => {
+            FragmentReader::open_with_open_cache(
+                &read_ctx,
+                &fragment,
+                projection.as_ref(),
+                read_config,
+                open_cache,
+            )
+            .await?
+        }
+        None => {
+            FragmentReader::open(&read_ctx, &fragment, projection.as_ref(), read_config).await?
+        }
+    };
 
     if with_make_deletions_null {
         reader.with_make_deletions_null();
@@ -81,14 +98,17 @@ async fn open_file(
 }
 
 /// Opens a fragment for a scan.
+#[allow(clippy::too_many_arguments)]
 async fn open_scan_fragment(
-    fragment: FileFragment,
+    read_ctx: Arc<FragmentReadContext>,
+    fragment: Fragment,
     projection: Arc<Schema>,
     scan_scheduler: Arc<ScanScheduler>,
     base_schedulers: BaseSchedulers,
     config: LanceScanConfig,
     priority: u32,
     force_row_address: bool,
+    open_cache: Option<&FragmentOpenCache>,
 ) -> Result<FragmentReader> {
     let mut frag_config = FragReadConfig::default()
         .with_row_id(config.with_row_id)
@@ -100,11 +120,13 @@ async fn open_scan_fragment(
     }
     frag_config = frag_config.with_base_schedulers(base_schedulers);
     open_file(
+        read_ctx,
         fragment,
         projection,
         frag_config,
         config.with_make_deletions_null,
         Some((scan_scheduler, priority)),
+        open_cache,
     )
     .await
 }
@@ -115,8 +137,10 @@ type FragmentBatchStream = BoxStream<'static, Result<BoxFuture<'static, Result<R
 /// admitting units in the order the scan consumes them.
 #[allow(clippy::too_many_arguments)]
 fn budgeted_fragment_batches(
+    read_ctx: Arc<FragmentReadContext>,
     file_fragments: Vec<FragmentWithRange>,
     projection: Arc<Schema>,
+    open_cache: Arc<FragmentOpenCache>,
     scan_scheduler: Arc<ScanScheduler>,
     base_schedulers: BaseSchedulers,
     config: LanceScanConfig,
@@ -128,26 +152,35 @@ fn budgeted_fragment_batches(
     let batch_size = config.batch_size as u32;
     stream::iter(file_fragments.into_iter().enumerate())
         .map(move |(priority, file_fragment)| {
+            let read_ctx = read_ctx.clone();
+            let open_cache = open_cache.clone();
             let planning = planning.clone();
-            let open = open_scan_fragment(
-                file_fragment.fragment.clone(),
-                projection.clone(),
-                scan_scheduler.clone(),
-                base_schedulers.clone(),
-                config.clone(),
-                priority as u32,
-                force_row_address,
-            );
+            let fragment = file_fragment.fragment.clone();
+            let scan_scheduler = scan_scheduler.clone();
+            let base_schedulers = base_schedulers.clone();
+            let projection = projection.clone();
+            let config = config.clone();
             SpawnedTask::spawn(capture_compute_concurrency(
                 async move {
-                    let mut reader = open.await?;
+                    let mut reader = open_scan_fragment(
+                        read_ctx.clone(),
+                        fragment.clone(),
+                        projection,
+                        scan_scheduler,
+                        base_schedulers,
+                        config,
+                        priority as u32,
+                        force_row_address,
+                        Some(&open_cache),
+                    )
+                    .await?;
                     // A scan range counts rows after deletions, like `read_range`.
                     // A whole fragment is read by physical row, like `read_all`,
                     // which keeps deleted rows when they are made null.
                     let range = file_fragment.range.map(|range| range.start..range.end);
                     let rows = match &range {
                         Some(range) => range.start as u64..range.end as u64,
-                        None => 0..file_fragment.fragment.physical_rows().await? as u64,
+                        None => 0..read_ctx.physical_rows(&fragment).await? as u64,
                     };
                     if range.is_none() {
                         reader.observe_widths_for_full_read(std::slice::from_ref(&rows));
@@ -227,7 +260,7 @@ fn budgeted_fragment_batches(
 }
 
 struct FragmentWithRange {
-    fragment: FileFragment,
+    fragment: Fragment,
     range: Option<Range<u32>>,
 }
 
@@ -403,15 +436,15 @@ impl LanceStream {
             frag_parallelism
         );
 
-        let table = Arc::new(dataset.table_view().to_table());
+        let read_ctx = Arc::new(dataset.table_view().read_context());
+        let open_cache = Arc::new(FragmentOpenCache::for_context(
+            &read_ctx,
+            project_schema.clone(),
+        ));
         let mut file_fragments = fragments
             .iter()
             .map(|fragment| FragmentWithRange {
-                fragment: FileFragment::from_table(
-                    dataset.clone(),
-                    table.clone(),
-                    fragment.clone(),
-                ),
+                fragment: fragment.clone(),
                 range: None,
             })
             .collect::<Vec<_>>();
@@ -424,10 +457,9 @@ impl LanceStream {
             let mut frags_iter = file_fragments.into_iter();
             while rows_to_take > 0 {
                 if let Some(next_frag) = frags_iter.next() {
-                    let num_rows_in_frag = next_frag
-                        .fragment
-                        .count_rows(None)
-                        // count_rows should be a fast operation in v2 files
+                    let num_rows_in_frag = read_ctx
+                        .live_rows(&next_frag.fragment)
+                        // live_rows should be a fast operation in v2 files
                         .now_or_never()
                         .ok_or(Error::internal(
                             "Encountered fragment without row count metadata in v2 file"
@@ -477,8 +509,10 @@ impl LanceStream {
         let payload_reader = scan_budget.as_ref().map(ScanBudget::payload_reader);
         let batches = if let Some(scan_budget) = scan_budget {
             budgeted_fragment_batches(
+                read_ctx,
                 file_fragments,
                 project_schema,
+                open_cache,
                 scan_scheduler,
                 base_schedulers,
                 config.clone(),
@@ -489,6 +523,8 @@ impl LanceStream {
         } else {
             stream::iter(file_fragments.into_iter().enumerate())
                 .map(move |(priority, file_fragment)| {
+                    let read_ctx = read_ctx.clone();
+                    let open_cache = open_cache.clone();
                     let project_schema = project_schema.clone();
                     let scan_scheduler = scan_scheduler.clone();
                     let base_schedulers = base_schedulers.clone();
@@ -500,6 +536,7 @@ impl LanceStream {
                     > = lance_core::utils::tokio::spawn(
                         (async move {
                             let reader = open_scan_fragment(
+                                read_ctx,
                                 file_fragment.fragment,
                                 project_schema,
                                 scan_scheduler,
@@ -507,6 +544,7 @@ impl LanceStream {
                                 config.clone(),
                                 priority as u32,
                                 force_row_address,
+                                Some(&open_cache),
                             )
                             .await?;
                             let batch_stream = if let Some(range) = file_fragment.range {
@@ -633,21 +671,18 @@ impl LanceStream {
             fragment_readahead, batch_readahead
         );
 
-        let table = Arc::new(dataset.table_view().to_table());
-        let file_fragments = fragments
-            .iter()
-            .map(|fragment| {
-                FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone())
-            })
-            .collect::<Vec<_>>();
+        let read_ctx = Arc::new(dataset.table_view().read_context());
+        let fragment_list = fragments.iter().cloned().collect::<Vec<_>>();
 
         let readers = buffered_fragment_opens(
-            stream::iter(file_fragments),
+            stream::iter(fragment_list),
             fragment_readahead,
-            move |file_fragment| {
-                let fragment_id = file_fragment.id();
+            move |fragment| {
+                let read_ctx = read_ctx.clone();
+                let fragment_id = fragment.id as usize;
                 let reader = open_file(
-                    file_fragment,
+                    read_ctx,
+                    fragment,
                     project_schema.clone(),
                     FragReadConfig::default()
                         .with_row_id(config.with_row_id)
@@ -655,6 +690,7 @@ impl LanceStream {
                         .with_row_last_updated_at_version(config.with_row_last_updated_at_version)
                         .with_row_created_at_version(config.with_row_created_at_version),
                     config.with_make_deletions_null,
+                    None,
                     None,
                 );
                 async move { Ok((reader.await?, fragment_id)) }
@@ -1036,13 +1072,16 @@ impl ExecutionPlan for LanceScanExec {
             ..self.config.clone()
         };
         let metrics = self.metrics.clone();
-        let scan_budget = dataset.session.read_budget().map(|budget| {
-            ScanBudget::new(
-                budget.reader(QueryId::of(&context)),
-                super::budget_wait_time(metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition)),
-            )
-            .with_decoded_column_widths(self.decoded_column_widths.clone())
-        });
+        let scan_budget =
+            super::utils::query_read_budget(&dataset.session, &context).map(|reader| {
+                ScanBudget::new(
+                    reader,
+                    super::budget_wait_time(
+                        metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                    ),
+                )
+                .with_decoded_column_widths(self.decoded_column_widths.clone())
+            });
         let fragment_id_column = self.fragment_id_column.clone();
 
         let lance_fut_stream = stream::once(async move {

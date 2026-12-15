@@ -802,7 +802,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.push_back_leads(doc.doc_id() + 1);
                         continue;
                     }
-                    if !self.check_positions(slop as i32)? {
+                    if !self.check_positions(slop)? {
                         self.push_back_leads(doc.doc_id() + 1);
                         continue;
                     }
@@ -829,7 +829,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     {
                         continue;
                     }
-                    if !self.check_positions(slop as i32)? {
+                    if !self.check_positions(slop)? {
                         continue;
                     }
                     early_score.unwrap_or_else(|| {
@@ -955,7 +955,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     self.advance_lead_to_head(doc_id + 1);
                     continue;
                 }
-                if !self.check_positions(slop as i32)? {
+                if !self.check_positions(slop)? {
                     self.advance_lead_to_head(doc_id + 1);
                     continue;
                 }

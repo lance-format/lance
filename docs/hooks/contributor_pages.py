@@ -109,17 +109,14 @@ COMPOSE_JS = r"""
     place(ctx, await front(byId[id]), OG_W / 2, OG_H / 2, 880, 0);
     return out.toDataURL("image/jpeg", 0.9);
   };
-  window.__lcRoster = async (ids, count) => {
+  window.__lcRoster = async (ids) => {
     const out = canvas(), ctx = out.getContext("2d");
     backdrop(ctx);
     const faces = await Promise.all(ids.map((id) => front(byId[id])));
     ctx.fillStyle = "#FFFFFF";
     ctx.font = '700 52px "Space Grotesk", sans-serif';
     ctx.textAlign = "center";
-    ctx.fillText("Lance Contributor Roster", OG_W / 2, 84);
-    ctx.fillStyle = "#B3B1FF";
-    ctx.font = '500 22px "Roboto Mono", monospace';
-    ctx.fillText(count + " CONTRIBUTORS · A CARD FOR EACH", OG_W / 2, 126);
+    ctx.fillText("Lance Contributor Roster", OG_W / 2, 118);
     // contributor left, maintainer right, PMC in front
     place(ctx, faces[2], 330, 390, 500, -0.12);
     place(ctx, faces[1], 870, 390, 500, 0.12);
@@ -202,7 +199,8 @@ def card_key(card, community_dir, renderer):
 
 def roster_picks(cards):
     """The roster preview's three cards: the lowest-numbered PMC member,
-    maintainer and contributor."""
+    maintainer and contributor. Numbers follow first contributions, so no one
+    is hand-picked."""
     picks = []
     for tier in ("pmc", "maintainer", "contributor"):
         tiered = [c for c in cards if c["tier"] == tier]
@@ -283,9 +281,8 @@ def _images(site_dir, cache_dir, data):
     }
     picks = roster_picks(cards)
     if picks:
-        count = data["totals"]["contributors"]
-        key = _sha(json.dumps([[keys[p] for p in picks], count]).encode())[:16]
-        wanted[roster / IMAGE] = (key, "__lcRoster", [picks, count])
+        key = _sha(json.dumps([keys[p] for p in picks]).encode())[:16]
+        wanted[roster / IMAGE] = (key, "__lcRoster", [picks])
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     todo = {

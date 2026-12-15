@@ -58,12 +58,12 @@ pub use runtime::manifest_needs_migration;
 /// A [`CommitHandler`] that receives no inline transaction can use this to
 /// load it.
 pub use runtime::read_transaction_file;
-#[cfg(test)]
-pub(crate) use runtime::write_transaction_file;
 pub(crate) use runtime::{
-    CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss, commit_attempt_budget,
+    CommitTransactionOptions, ConcurrentVersion, commit_attempt_budget,
     detect_overlapping_fragments, fix_schema,
 };
+#[cfg(test)]
+pub(crate) use runtime::{ReclaimOnLoss, write_transaction_file};
 
 pub mod conflict_resolver;
 

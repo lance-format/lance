@@ -397,6 +397,7 @@ impl HashJoiner {
 
     /// Returns `true` for each row where [collect_with_fallback] would take values from the
     /// right-hand stream (hash hit); `false` where it falls back to the left batch row.
+    #[cfg(test)]
     pub(super) fn matched_join_rows(&self, index_column: ArrayRef) -> Result<Vec<bool>> {
         let rows = column_to_rows(index_column)?;
         Ok(rows

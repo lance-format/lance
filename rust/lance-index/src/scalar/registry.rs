@@ -409,12 +409,49 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>>;
 
-    /// Whether this plugin can await batch row-ID translation while loading its data.
-    ///
-    /// Returning `true` requires overriding
-    /// [`load_index_with_remapping`](Self::load_index_with_remapping).
+    /// Whether this plugin supports batch row-ID translation while loading its data.
     fn supports_batch_row_id_remapping(&self) -> bool {
         false
+    }
+
+    /// Minimum persisted `index_version` at which this plugin's segments store
+    /// physical row addresses instead of stable row IDs.
+    ///
+    /// Return `Some(0)` when every version stores physical row addresses.
+    /// Return `None` (the default) when address-domain semantics are not declared
+    /// (table-layer maintenance fails closed).
+    fn row_address_version(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether segments at or above [`Self::row_address_version`] support eager
+    /// remapping in place during compaction/rewrite without a full rebuild.
+    fn supports_eager_remap(&self) -> bool {
+        false
+    }
+
+    /// Whether this plugin provides an N:1 multi-segment merge primitive during
+    /// `optimize_indices`.
+    fn supports_merge(&self) -> bool {
+        false
+    }
+
+    /// Whether uncommitted v0 staged builds of this plugin can translate retired
+    /// source fragments via the compact fragment-reuse index.
+    fn supports_staged_v0_translation(&self) -> bool {
+        self.supports_batch_row_id_remapping()
+    }
+
+    /// Whether old-data filters during incremental merge/update key rows by
+    /// physical address rather than stable row ID.
+    fn old_data_address_domain(&self, reference_index: &dyn ScalarIndex) -> bool {
+        reference_index.results_are_row_addresses()
+    }
+
+    /// Optional single-file marker and default details for inferring metadata
+    /// when legacy manifests omit `index_details`.
+    fn legacy_index_file_marker(&self) -> Option<(&'static str, prost_types::Any)> {
+        None
     }
 
     /// Load under a mapping whose payload may require asynchronous reads.

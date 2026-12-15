@@ -30,7 +30,7 @@ use super::retry::{maybe_timeout, timeout_error};
 use super::transaction::{
     build_config_for_attempt, commit_attempt_budget, finish_built_manifest, prepare_attempt,
 };
-use super::{CommitHooks, CommitTransactionOptions};
+use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
 async fn do_commit_detached_transaction(
     dataset: &Table,
@@ -44,8 +44,12 @@ async fn do_commit_detached_transaction(
         build_config,
         commit_config,
         retry_timeout,
+        publication,
         ..
     } = options;
+    let mut local_publication = ManifestPublication::NotPublished;
+    let publication = publication.unwrap_or(&mut local_publication);
+    *publication = ManifestPublication::NotPublished;
     commit_handler.check_can_commit()?;
     ensure_can_write_manifest(&dataset.manifest)?;
     // Definitions are allocated against the version chain: a detached
@@ -220,6 +224,8 @@ async fn do_commit_detached_transaction(
 
         // Try to commit the manifest
         dataset.view().ensure_branch_exists().await?;
+        let prior_publication = *publication;
+        *publication = ManifestPublication::Unknown;
         let mut submitted = false;
         let result = write_manifest_file_for_transaction(
             object_store,
@@ -244,9 +250,15 @@ async fn do_commit_detached_transaction(
 
         match result {
             Ok(location) => {
+                *publication = ManifestPublication::Published(manifest.version);
                 return Ok((manifest, location));
             }
             Err(error) if !submitted => {
+                *publication = if may_still_land {
+                    ManifestPublication::Unknown
+                } else {
+                    prior_publication
+                };
                 cleanup_if_unpublished(may_still_land).await;
                 return Err(error.into());
             }
@@ -269,9 +281,14 @@ async fn do_commit_detached_transaction(
                         manifest: committed_manifest,
                         location,
                     } => {
+                        *publication = ManifestPublication::Published(committed_manifest.version);
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
+                        if !may_still_land {
+                            *publication = prior_publication;
+                        }
+                    }
                     CommitOutcome::Absent => {
                         may_still_land = true;
                     }
@@ -323,12 +340,17 @@ async fn do_commit_detached_transaction(
                         manifest: committed_manifest,
                         location,
                     } => {
+                        *publication = ManifestPublication::Published(committed_manifest.version);
                         if commit_handler.propagate_commit_error_after_success() {
                             return Err(err);
                         }
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
+                        if !may_still_land {
+                            *publication = prior_publication;
+                        }
+                    }
                     CommitOutcome::Absent => {
                         may_still_land = true;
                     }
@@ -347,6 +369,9 @@ async fn do_commit_detached_transaction(
 
     // This should be extremely unlikely.  There should not be *that* many detached commits.  If
     // this happens then it seems more likely there is a bug in our random u64 generation.
+    if !may_still_land {
+        *publication = ManifestPublication::NotPublished;
+    }
     cleanup_if_unpublished(may_still_land).await;
     Err(Error::commit_conflict_source(
         0,

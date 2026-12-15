@@ -74,7 +74,7 @@ use lance_index::scalar::expression::FilterPlan;
 use lance_io::object_store::{
     METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter,
 };
-use lance_io::read_budget::{BudgetReader, QueryId};
+use lance_io::read_budget::BudgetReader;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::{
     IndexExprResult, RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps, bitmap_to_ranges,
@@ -92,7 +92,7 @@ use tracing::{Instrument, instrument};
 use crate::Dataset;
 use crate::dataset::blob::{BlobMaterializationContext, MaterializedBlobBatch};
 use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
-use crate::dataset::fragment_slice::validate_physical_rows;
+use crate::dataset::fragment_slice::{has_repeated_fragment_ids, validate_physical_rows};
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size,
 };
@@ -107,7 +107,8 @@ use super::read_budget::{
 };
 use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::{
-    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
+    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, query_read_budget,
+    schema_fixes_width,
 };
 
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
@@ -3204,9 +3205,9 @@ impl FilteredReadExec {
                 )
                 .await
                 .map_err(|e| DataFusionError::External(e.into()))?;
-                let scan_budget = dataset.session.read_budget().map(|budget| {
+                let scan_budget = query_read_budget(&dataset.session, &context).map(|reader| {
                     ScanBudget::new(
-                        budget.reader(QueryId::of(&context)),
+                        reader,
                         super::budget_wait_time(
                             metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                         ),
@@ -3311,19 +3312,12 @@ impl FilteredReadExec {
             || options.physical_row_addr_prefilter.is_some()
             || options.overlay_block.is_some()
             || options.with_deleted_rows
+            || options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
         {
             return Ok(None);
-        }
-        // Ranges are keyed by fragment ID. Two occurrences of the same fragment
-        // can require different slices, so leave that page to the outer limit.
-        if let Some(fragments) = &options.fragments {
-            let mut ids = HashSet::with_capacity(fragments.len());
-            if !fragments
-                .iter()
-                .all(|fragment| ids.insert(fragment.id as u32))
-            {
-                return Ok(None);
-            }
         }
 
         let options = options.clone().with_scan_range_after_filter(range)?;
@@ -3363,7 +3357,7 @@ impl FilteredReadExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let query = QueryId::of(&context);
+        let budget_reader = query_read_budget(&self.dataset.session, &context);
         let input_stream = source.plan.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let source = source.clone();
@@ -3402,7 +3396,7 @@ impl FilteredReadExec {
                 &metrics,
                 partition,
                 materialization_context,
-                query,
+                budget_reader,
                 decoded_column_widths,
             ));
             Ok::<_, DataFusionError>(row_stream_read.apply(input_stream, fixed_row_limit))
@@ -3466,14 +3460,13 @@ impl RowStreamRead {
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
         materialization_context: Arc<BlobMaterializationContext>,
-        query: QueryId,
+        budget_reader: Option<BudgetReader>,
         decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     ) -> Self {
         let scan_scheduler =
             FilteredReadStream::make_scan_scheduler(&dataset, &source.read_options);
         let base_schedulers =
             FilteredReadStream::make_base_schedulers(&dataset, &source.read_options);
-        let dataset_budget = dataset.session.read_budget().cloned();
         let mut global_metrics = FilteredReadGlobalMetrics::new(metrics);
         global_metrics.scoped_io_stats = source.read_options.scoped_io_stats.clone();
         Self {
@@ -3488,9 +3481,9 @@ impl RowStreamRead {
             global_metrics: Arc::new(global_metrics),
             baseline_metrics: BaselineMetrics::new(metrics, partition),
             // `collect_all` gathers each batch's whole read before returning it.
-            scan_budget: dataset_budget.map(|budget| {
+            scan_budget: budget_reader.map(|reader| {
                 ScanBudget::whole_read(
-                    budget.reader(query),
+                    reader,
                     super::budget_wait_time(
                         metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                     ),
@@ -4466,39 +4459,45 @@ impl ExecutionPlan for FilteredReadExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let options = &self.options;
         if self.row_stream_input().is_some() {
             return None;
         }
         // TODO: Support multiple partitions in the future by coordinating limits across partitions
         if matches!(
-            self.options.threading_mode,
+            options.threading_mode,
             FilteredReadThreadingMode::MultiplePartitions(_)
         ) {
             return None;
         }
         let limit = limit?;
 
-        if self.dataset.manifest.uses_stable_row_ids() {
+        if self.dataset.manifest.uses_stable_row_ids()
+            || options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
+        {
             return None;
         }
 
-        let mut updated_options = self.options.clone();
+        let mut updated_options = options.clone();
 
-        if self.options.full_filter.is_none() && self.options.refine_filter.is_none() {
+        if options.full_filter.is_none() && options.refine_filter.is_none() {
             // A before-filter range trims raw scan positions, which is only valid for
             // an unindexed full scan. With an index_input (e.g. an external row mask or
             // a scalar-index result) the rows are selected by that input, so a pre-range
             // would apply before selection and keep the wrong rows; leave the limit to a
             // node above the read instead.
-            if self.options.scan_range_before_filter.is_some()
-                || self.options.physical_row_addr_prefilter.is_some()
+            if options.scan_range_before_filter.is_some()
+                || options.physical_row_addr_prefilter.is_some()
                 || self.index_input().is_some()
             {
                 return None;
             }
             updated_options.scan_range_before_filter = Some(0..(limit as u64));
         } else {
-            if self.options.scan_range_after_filter.is_some() {
+            if options.scan_range_after_filter.is_some() {
                 return None;
             }
             updated_options.scan_range_after_filter = Some(0..(limit as u64));

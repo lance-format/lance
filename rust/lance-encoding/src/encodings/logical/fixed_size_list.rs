@@ -13,10 +13,9 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, StructArra
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
-use lance_arrow::{FieldExt, deepcopy::deep_copy_nulls};
+use lance_arrow::deepcopy::deep_copy_nulls;
 use lance_core::{Error, Result};
 
-use super::primitive::{fixed_width_decoded_bytes, has_dictionary};
 use crate::{
     decoder::{
         DecodedArray, DrainLimit, FilterExpression, MessageType, RepeatedSizeEstimate,
@@ -367,32 +366,6 @@ impl StructuralFixedSizeListDecoder {
     }
 }
 
-fn has_unsupported_packed_or_blob_field(field: &arrow_schema::Field) -> Result<bool> {
-    if field.is_blob()
-        || field.is_packed_struct()
-            && (!matches!(field.data_type(), DataType::Struct(fields) if !fields.is_empty())
-                || fixed_width_decoded_bytes(field.data_type(), 0, field.is_nullable())?.is_none()
-                    && !has_dictionary(field.data_type()))
-    {
-        return Ok(true);
-    }
-    match field.data_type() {
-        DataType::Struct(fields) => {
-            for field in fields {
-                if has_unsupported_packed_or_blob_field(field)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        DataType::FixedSizeList(child, _)
-        | DataType::List(child)
-        | DataType::LargeList(child)
-        | DataType::Map(child, _) => has_unsupported_packed_or_blob_field(child),
-        _ => Ok(false),
-    }
-}
-
 impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
     fn max_rows_to_drain(&self, num_rows: u64, byte_budget: u64) -> Result<DrainLimit> {
         let dimension = match &self.data_type {
@@ -474,16 +447,11 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
         if num_rows == 0 {
             return Ok(RepeatedSizeEstimate::default());
         }
-        let DataType::FixedSizeList(child_field, dimension) = &self.data_type else {
+        let DataType::FixedSizeList(_, dimension) = &self.data_type else {
             return Err(Error::internal(
                 "FixedSizeListDecoder has non-FSL data type",
             ));
         };
-        if has_unsupported_packed_or_blob_field(child_field)? {
-            return Err(Error::not_supported(format!(
-                "Repeated FixedSizeList byte planning is unavailable for {child_field:?}"
-            )));
-        }
         let dimension = u64::try_from(*dimension)
             .ok()
             .filter(|&dimension| dimension > 0)
@@ -515,18 +483,11 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
         if num_rows == 0 {
             return Ok(0);
         }
-        let DataType::FixedSizeList(child_field, dimension) = &self.data_type else {
+        let DataType::FixedSizeList(_, dimension) = &self.data_type else {
             return Err(Error::internal(
                 "FixedSizeListDecoder has non-FSL data type",
             ));
         };
-        // Fixed-width packed children include inherited validity in their schema
-        // bound. Other packed schemas and blob payloads need separate bounds.
-        if has_unsupported_packed_or_blob_field(child_field)? {
-            return Err(Error::not_supported(
-                "FixedSizeList byte planning is unavailable for unsupported packed Struct or blob children",
-            ));
-        }
         let dimension = u64::try_from(*dimension)
             .ok()
             .filter(|&dimension| dimension > 0)
@@ -1015,7 +976,7 @@ mod tests {
     #[rstest]
     #[case::packed(PACKED_STRUCT_META_KEY)]
     #[case::blob(BLOB_META_KEY)]
-    fn test_repeated_fsl_metadata(
+    fn test_repeated_fsl_metadata_delegates_to_child(
         #[case] metadata_key: &str,
         #[values(false, true)] on_scalar: bool,
     ) {
@@ -1032,11 +993,10 @@ mod tests {
         } else {
             child.with_metadata(metadata)
         };
-        let is_supported = metadata_key == PACKED_STRUCT_META_KEY;
         let decoder = StructuralFixedSizeListDecoder::new(
             Box::new(RepeatedChildDecoder {
                 data_type: child.data_type().clone(),
-                expected_rows: if is_supported { 3 } else { 0 },
+                expected_rows: 3,
                 estimate: RepeatedSizeEstimate {
                     bytes: 19,
                     max_items: 7,
@@ -1044,22 +1004,12 @@ mod tests {
             }),
             DataType::FixedSizeList(Arc::new(child), 3),
         );
-        if is_supported {
-            assert_eq!(
-                decoder.decoded_repeated_bytes(1).unwrap(),
-                RepeatedSizeEstimate {
-                    bytes: 20,
-                    max_items: 7
-                },
-            );
-            return;
-        }
-        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("Repeated FixedSizeList byte planning is unavailable")
+        assert_eq!(
+            decoder.decoded_repeated_bytes(1).unwrap(),
+            RepeatedSizeEstimate {
+                bytes: 20,
+                max_items: 7
+            },
         );
     }
 
