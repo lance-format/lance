@@ -25,9 +25,12 @@ use crate::dataset::scanner::DatasetRecordBatchStream;
 /// `dataset` is the reader's own handle, opened with its own storage options
 /// at the planned version. It must have the URI, version and manifest ETag the
 /// plan names, and a handle without an ETag is refused with
-/// [`Error::NotSupported`]. The assignment must hold one unaltered task of the
-/// descriptor's task set. These checks run before any data is read. Dropping
-/// the stream cancels the scan.
+/// [`Error::NotSupported`]. These detect another version and a table rewritten
+/// at the same path, not another store with the same URI, such as a second
+/// `memory://` dataset, so the caller must open the handle on the planned
+/// store. The assignment must hold one unaltered task of the descriptor's task
+/// set. These checks run before any data is read. Dropping the stream cancels
+/// the scan.
 ///
 /// ```
 /// # use futures::TryStreamExt;

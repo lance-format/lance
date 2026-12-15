@@ -293,6 +293,7 @@ mod tests {
     use arrow_array::types::{Float32Type, UInt64Type};
     use arrow_array::{RecordBatch, RecordBatchReader};
     use arrow_ord::sort::sort_to_indices;
+    use arrow_schema::{DataType, TimeUnit};
     use arrow_select::concat::concat_batches;
     use arrow_select::take::take_record_batch;
     use datafusion::prelude::{col, lit};
@@ -457,6 +458,31 @@ mod tests {
         assert_eq!(check_tasks_match_unsplit_scan(&dataset, options).await, 2);
     }
 
+    // Predicates bound to different instants would encode different bytes. The
+    // literal travels in UTC and returns to the zone of `ts` on the readers.
+    #[tokio::test]
+    async fn binds_now_once_for_every_predicate() {
+        let dataset = gen_batch()
+            .col(
+                "ts",
+                array::rand_type(&DataType::Timestamp(
+                    TimeUnit::Nanosecond,
+                    Some("+08:00".into()),
+                )),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(2))
+            .await
+            .unwrap();
+        let options = TaskPlanOptions {
+            columns: vec!["ts".into()],
+            predicates: vec![ExprFilter::Sql("ts <= now()".into()); 2],
+            ..Default::default()
+        };
+        let plan = plan_scan_tasks(&dataset, &options).await.unwrap();
+        let predicates = ScanDescriptor::decode(&plan.descriptor).unwrap().predicates;
+        assert_eq!(predicates[0], predicates[1]);
+    }
+
     #[rstest]
     #[case::volatile(
         ExprFilter::Sql("random() < 0.5".into()),
@@ -472,6 +498,13 @@ mod tests {
         ExprFilter::Datafusion(col("id") + lit(1u64)),
         |err: &Error| matches!(err, Error::InvalidInput { .. }),
         "returns UInt64, not Boolean"
+    )]
+    #[case::zoned_cast(
+        ExprFilter::Sql(
+            "date_part('hour', arrow_cast(id, 'Timestamp(Second, Some(\"+08:00\"))')) = 8".into()
+        ),
+        |err: &Error| matches!(err, Error::NotSupported { .. }),
+        "Substrait carries no time zone but UTC"
     )]
     #[tokio::test]
     async fn refuses_predicates_readers_cannot_run(

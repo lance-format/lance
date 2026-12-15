@@ -750,7 +750,8 @@ same path is refused. A handle without a manifest ETag cannot plan or run
 tasks. Workers also refuse an assignment from another plan and an altered
 task before reading. Predicates are optimized once on the coordinator,
 which binds values such as `now()`. They must return a Boolean, call no
-volatile function and reference no system column.
+volatile function, reference no system column and cast to no time zone but
+UTC.
 
 ### Aggregate scan splits in Rust
 

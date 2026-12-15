@@ -6,8 +6,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use chrono::Utc;
 use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::expr::{Cast, TryCast};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Expr, ExprSchemable};
 use lance_core::{
@@ -42,7 +45,8 @@ pub struct TaskPlanOptions {
     /// [`Scanner::project`](crate::dataset::scanner::Scanner::project).
     pub columns: Vec<String>,
     /// Conditions joined by AND. Each must return a Boolean, call no volatile
-    /// function and reference only stored columns that Substrait can type.
+    /// function, reference only stored columns that Substrait can type and
+    /// cast to no time zone but UTC.
     pub predicates: Vec<ExprFilter>,
     /// The fragments to read.
     pub scope: FragmentScope,
@@ -60,10 +64,11 @@ pub struct TaskPlanOptions {
 /// [`Scanner::plan_splits`](crate::dataset::scanner::Scanner::plan_splits)
 /// returns, so its refusals and its limit of 100,000 splits apply. Each
 /// predicate is resolved and optimized on the coordinator and sent as
-/// Substrait. The descriptor names the table by URI, version and manifest ETag
-/// and carries no storage options. A dataset without a manifest ETag is
-/// refused with [`Error::NotSupported`]: nothing would then tell it apart from
-/// another table written at the same path.
+/// Substrait, with `now()` bound once for the whole scan. The descriptor names
+/// the table by URI, version and manifest ETag and carries no storage options.
+/// A dataset without a manifest ETag is refused with [`Error::NotSupported`]:
+/// nothing would then tell it apart from another table written at the same
+/// path.
 ///
 /// ```
 /// # use lance::dataset::scanner::{ExprFilter, SplitOptions, TaskPlanOptions, plan_scan_tasks};
@@ -179,6 +184,30 @@ fn table_identifier(dataset: &Dataset) -> Result<TableIdentifier> {
     })
 }
 
+/// The zoned timestamp types of the casts and literals in `expr`, in visiting order.
+fn zoned_types(expr: &Expr) -> Result<Vec<DataType>> {
+    let mut types = Vec::new();
+    expr.apply(|expr| {
+        let data_type = match expr {
+            Expr::Literal(value, _) => value.data_type(),
+            Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => {
+                field.data_type().clone()
+            }
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        let schema = ArrowSchema::new(vec![Field::new("", data_type, true)]);
+        types.extend(
+            schema
+                .flattened_fields()
+                .into_iter()
+                .map(|field| field.data_type().clone())
+                .filter(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_)))),
+        );
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(types)
+}
+
 /// Encode each predicate as readers receive it, returning the encodings and
 /// the expressions readers decode from them.
 async fn encode_predicates(
@@ -194,6 +223,7 @@ async fn encode_predicates(
     let dataset_schema = ArrowSchema::from(dataset.schema());
     let base_schema = Arc::new(prune_schema_for_substrait(&dataset_schema));
     let state = get_session_context(&LanceExecutionOptions::default()).state();
+    let query_start = Utc::now();
 
     let mut encoded = Vec::with_capacity(predicates.len());
     let mut decoded = Vec::with_capacity(predicates.len());
@@ -219,14 +249,14 @@ async fn encode_predicates(
                 dataset.uri()
             ))
         };
-        // Optimizing binds query-scoped values such as `now()` once for every reader.
+        // Optimizing binds query-scoped values such as `now()` to `query_start` for every reader.
         let expr = predicate
-            .to_datafusion_with_arrow(
+            .to_datafusion_with_arrow_unoptimized(
                 dataset.schema(),
                 || Ok(filterable_schema.clone()),
                 &HashMap::new(),
             )
-            .and_then(|expr| planner.optimize_expr(expr))
+            .and_then(|expr| planner.optimize_expr_at(expr, query_start))
             .map_err(|err| invalid(err.to_string()))?;
         let data_type = expr
             .get_type(&df_schema)
@@ -251,6 +281,7 @@ async fn encode_predicates(
         }
         validate_substrait_expr(&expr, &dataset_schema)
             .map_err(|err| unsendable(err.to_string()))?;
+        let zoned = zoned_types(&expr)?;
         let substrait = encode_substrait(expr, base_schema.clone(), &state)
             .map_err(|err| unsendable(err.to_string()))?;
         // Pruning must use what readers evaluate, and decoding can rewrite
@@ -258,6 +289,16 @@ async fn encode_predicates(
         let filter = parse_substrait(&substrait, base_schema.clone(), &state)
             .await
             .map_err(|err| unsendable(err.to_string()))?;
+        // Substrait decodes every time zone as UTC. Optimizing, as readers do,
+        // returns a literal to the zone of the column it is compared with.
+        let received = planner
+            .optimize_expr_at(filter.clone(), query_start)
+            .map_err(|err| unsendable(err.to_string()))?;
+        if zoned_types(&received)? != zoned {
+            return Err(unsendable(format!(
+                "Substrait carries no time zone but UTC, so readers would run `{received}`"
+            )));
+        }
         encoded.push(substrait);
         decoded.push(filter);
     }
