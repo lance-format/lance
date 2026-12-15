@@ -539,6 +539,115 @@ async fn test_direct_take_srid_and_multi_segment_parity() {
         assert!((ad - fd).abs() < 1e-4);
     }
 }
+/// The direct take reads the rows its prefilter mask admits, and that mask is
+/// built in the domain the index's segments store. On a stable-row-id dataset
+/// an address-domain index therefore hands it row *addresses*, which it must
+/// take by address and report as row ids.
+///
+/// `test_direct_take_srid_and_multi_segment_parity` cannot see this: its 512
+/// rows are one fragment, where a row's address and its id are the same
+/// number. Matching rows in a later fragment are what tells the two apart.
+#[tokio::test]
+async fn test_direct_take_reports_row_ids_for_matches_outside_the_first_fragment() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim = 16usize;
+
+    // 512 rows in two fragments, so the matching tenant lives in the second,
+    // where its addresses (`1 << 32 | 254`) are nowhere near its row ids.
+    let batch = make_f32_batch(
+        0,
+        512,
+        dim,
+        |i| if i >= 508 { 77 } else { 10 + (i as i32 % 40) },
+        false,
+    );
+    let schema = batch.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            enable_stable_row_ids: true,
+            max_rows_per_file: 256,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ds.get_fragments().len() > 1);
+
+    ds.create_index(
+        &["tenant"],
+        IndexType::BTree,
+        Some("tenant_btree".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    // One partition, so the single probe this branch requires
+    // (`plan_eligible_vector_byte_width` declines any explicit nprobes
+    // override) is still exhaustive. Otherwise the assertions below would be
+    // about recall rather than about which numbering system is reported.
+    let ivf_params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(1),
+        RQBuildParams::new(5),
+    );
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("vec_idx".to_string()),
+        &ivf_params,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let cold_session = Arc::new(Session::new(0, 0, Default::default()));
+    let cold_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(cold_session),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let q_arr = Float32Array::from(vec![0.5f32; dim]);
+    let (ann, flat, direct_rows, _parts) = run_ann_and_flat_parity(
+        &cold_ds,
+        &q_arr,
+        "tenant = 77",
+        // 4 matching rows and k = 3: the refine pass rescores every candidate,
+        // so the top 3 are exact and must equal the flat scan's.
+        3,
+        DistanceType::L2,
+        None,
+        Some(2),
+    )
+    .await;
+    // Whether the cost model picks the direct take or standard IVF here is its
+    // business -- under stable row ids it assumes maximal scatter and usually
+    // picks IVF. Both arms of this branch return without the hit translation
+    // the ordinary path applies, so the assertions below must hold either way.
+    let _ = direct_rows;
+    assert_eq!(ann.len(), flat.len(), "ann {ann:?} vs flat {flat:?}");
+    assert!(!ann.is_empty());
+    for ((ar, ad), (fr, fd)) in ann.iter().zip(flat.iter()) {
+        assert_eq!(ar, fr, "ann reported {ar}, a flat scan reported {fr}");
+        assert!((ad - fd).abs() < 1e-4);
+    }
+    // Every reported identifier must be a row id, not the address it was
+    // ranked by: 512 rows means every live row id is below 512.
+    assert!(
+        ann.iter().all(|(row_id, _)| *row_id < 512),
+        "row addresses leaked out of the direct take: {ann:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_direct_take_preserves_request_planner_preload_overlap() {
     // Gate 1 r3 Mandatory Verification Item #1:

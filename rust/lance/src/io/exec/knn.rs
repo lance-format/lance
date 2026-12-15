@@ -4004,6 +4004,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             direct_take_vec_bytes.filter(|_| !pre_filter.is_empty() && !pre_filter.deletions_only())
         {
             let original_query = query.clone();
+            // Everything this branch emits -- the direct take and both IVF
+            // arms -- names rows the way the segments do, so its hits are
+            // translated once here, exactly as the ordinary path below does.
+            // It returns early, so it gets no translation otherwise.
+            let translate_ds = ds.clone();
+            let translate_indices = indices.clone();
             let direct_or_ivf = stream::once(async move {
                 let raw_segments: Vec<_> = per_index_stream.try_collect().await?;
                 if raw_segments.is_empty() {
@@ -4242,6 +4248,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     mask.as_ref(),
                                     &metrics,
                                     reservation,
+                                    address_domain,
                                 )
                                 .await?;
                                 return DataFusionResult::Ok(
@@ -4468,6 +4475,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 mask.as_ref(),
                                                 &metrics,
                                                 reservation,
+                                                address_domain,
                                             )
                                             .await?;
                                             return DataFusionResult::Ok(
@@ -4497,6 +4505,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 None,
                                                 Some((ds.clone(), column.clone())),
                                                 ws.seg_memory,
+                                                address_domain,
                                             )
                                             .boxed()
                                         })
@@ -4631,6 +4640,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 None,
                                 Some((ds, column)),
                                 memory,
+                                address_domain,
                             );
                             DataFusionResult::Ok(early_search.chain(late_search).boxed())
                         }
@@ -4638,6 +4648,20 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     .try_flatten_unordered(None)
                     .boxed();
                 DataFusionResult::Ok(fallback)
+            })
+            .try_flatten();
+            let direct_or_ivf = stream::once(async move {
+                let lookup = vector_segments_row_addr_to_row_id(&translate_ds, &translate_indices)
+                    .await
+                    .map_err(DataFusionError::from)?;
+                Ok::<stream::BoxStream<'static, DataFusionResult<RecordBatch>>, DataFusionError>(
+                    match lookup {
+                        Some(lookup) => direct_or_ivf
+                            .map(move |batch| translate_hits_to_row_ids(batch?, lookup.as_ref()))
+                            .boxed(),
+                        None => direct_or_ivf.boxed(),
+                    },
+                )
             })
             .try_flatten()
             .finally(move || {
