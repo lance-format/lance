@@ -11,12 +11,11 @@
 //!
 //! The wire format and the reasoning behind it live in
 //! `protos/transaction/actions.proto`; the two definitions must stay in step.
-//! Every action the specification defines is implemented here, so the two
-//! vocabularies coincide -- an action a newer Lance writes is rejected on
-//! load rather than skipped.
+//! Actions without runtime support, including ones written by a newer Lance,
+//! are rejected on load rather than skipped.
 //!
 //! Each action lives in its own module and owns everything about itself: its
-//! definition, how it is applied, which coordinates it writes, and its wire
+//! definition, how it is applied, which parts it touches, and its wire
 //! encoding. This module holds the shared vocabulary and dispatches to them.
 //!
 //! ```text
@@ -26,6 +25,25 @@
 //! action::footprint     comparing two action sets for conflicts
 //! action::proto         the envelope around the per-action encodings
 //! ```
+//!
+//! # Building actions
+//!
+//! Actions are built through constructors, whose names say what the caller
+//! takes on:
+//!
+//! * `_unchecked`: the caller certifies claims about bytes in storage that
+//!   apply cannot verify, listed under each constructor's `# Contract`. It is
+//!   deliberately not `unsafe`: a broken claim corrupts the table but is not
+//!   undefined behavior.
+//! * `try_`: the constructor runs the structural checks that need no manifest.
+//! * Wide certified actions, such as [`AddFragment`] and [`AddIndexSegment`],
+//!   take a `*Parts` struct of public fields. To change one, take its parts
+//!   with `parts()` or `into_parts()` and certify again.
+//! * `data_change = false` is a trusted claim apply does not enforce, so it
+//!   only appears on `_unchecked` constructors.
+//!
+//! Decoding goes through the same constructors, since a committed transaction
+//! file carries the certification of the writer that staged it.
 //!
 //! # Stability
 //!
@@ -119,18 +137,21 @@ mod test_support;
 pub use add_base::AddBase;
 pub use add_data_file::AddDataFile;
 pub use add_field::AddField;
-pub use add_fragment::AddFragment;
-pub use add_index_segment::AddIndexSegment;
+pub use add_fragment::{AddFragment, AddFragmentParts};
+pub use add_index_segment::{AddIndexSegment, AddIndexSegmentParts};
 pub use add_overlays::AddOverlays;
-pub use adjust_index_coverage::AdjustIndexCoverage;
+pub use adjust_index_coverage::{AdjustIndexCoverage, AdjustIndexCoverageParts};
 pub use alter_field::AlterField;
 pub use append_frag_reuse_transition::{AppendFragReuseTransition, FragReuseMapping};
+pub use apply::{ApplyError, StepOutcome, WorkingManifest};
 pub use assert_cells_unchanged::AssertCellsUnchanged;
 pub use assert_unique_keys::AssertUniqueKeys;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
-pub use footprint::{ConfigMap, Coordinate, Footprint};
+pub use footprint::{
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict, Window,
+};
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
 pub use remove_index_segment::RemoveIndexSegment;
@@ -143,11 +164,10 @@ pub use tombstone_field_data::TombstoneFieldData;
 pub use trim_frag_reuse::TrimFragReuse;
 pub use update_compacted_sstables::UpdateCompactedSsTables;
 
-use apply::ApplyState;
+use apply::ApplyResult;
+use lance_core::FieldId;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::{
-    ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, Result,
-};
+use std::collections::HashSet;
 
 /// A reference to a counter-allocated fragment id or base id that may not have
 /// been assigned yet. Field ids use [`FieldRef`].
@@ -202,6 +222,15 @@ impl Ref {
             Self::Committed(_) => None,
         }
     }
+
+    /// Names this reference in an error, e.g. "fragment 3" or "local fragment
+    /// token 0". A `Ref` does not know its id space, so the caller names it.
+    pub(super) fn display(self, space: &'static str) -> impl std::fmt::Display {
+        std::fmt::from_fn(move |f| match self {
+            Self::Committed(id) => write!(f, "{space} {id}"),
+            Self::Local(token) => write!(f, "local {space} token {token}"),
+        })
+    }
 }
 
 /// A reference to a field id that may not have been assigned yet: the field-id
@@ -209,7 +238,7 @@ impl Ref {
 ///
 /// A separate type because field ids are signed. Schema fields are `>= 0`, and
 /// [`AddDataFile::field_ids`] may also bind the reserved ids of the hidden row
-/// lineage columns ([`ROW_ID_FIELD_ID`] and its
+/// lineage columns ([`lance_core::ROW_ID_FIELD_ID`] and its
 /// two siblings), the way a data file's own field list does. Every other field
 /// reference takes a schema field id; apply rejects anything else.
 ///
@@ -246,38 +275,12 @@ impl FieldRef {
     }
 }
 
-/// A field id as apply resolved it: a schema field, or one of the reserved
-/// negative ids a data file's field list may carry.
-///
-/// Scoped to the action layer, where a [`FieldRef`] can name either kind and
-/// each action has to say which it accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct FieldId(i32);
-
-impl FieldId {
-    pub(super) fn get(self) -> i32 {
-        self.0
-    }
-
-    /// A field of the dataset schema, as opposed to a reserved id.
-    pub(super) fn is_schema(self) -> bool {
-        self.0 >= 0
-    }
-
-    /// One of the hidden row lineage columns a spilled sequence lives in.
-    pub(super) fn is_row_lineage(self) -> bool {
-        matches!(
-            self.0,
-            ROW_ID_FIELD_ID
-                | ROW_CREATED_AT_VERSION_FIELD_ID
-                | ROW_LAST_UPDATED_AT_VERSION_FIELD_ID
-        )
-    }
-}
-
-impl std::fmt::Display for FieldId {
+impl std::fmt::Display for FieldRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        match self {
+            Self::Committed(id) => write!(f, "field {id}"),
+            Self::Local(token) => write!(f, "local field token {token}"),
+        }
     }
 }
 
@@ -298,36 +301,40 @@ impl std::fmt::Display for FieldId {
 /// # use lance_file::version::ConcreteFileVersion;
 /// # use lance_table::format::DataFile;
 /// use lance_table::transaction::action::{
-///     Action, AddDataFile, AddFragment, CompositeOperation, FieldRef, Ref, UserStep,
+///     Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
+///     UserStep,
 /// };
 ///
 /// let operation = CompositeOperation::new(vec![
 ///     UserStep::new(
 ///         "add a fragment",
-///         vec![Action::AddFragment(AddFragment {
+///         vec![Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
 ///             id: Ref::Local(0),
 ///             physical_rows: 10,
 ///             row_id_meta: None,
 ///             last_updated_at_version_meta: None,
 ///             created_at_version_meta: None,
 ///             data_change: true,
-///         })],
+///         }))],
 ///     ),
 ///     UserStep::new(
 ///         "back its one column",
-///         vec![Action::AddDataFile(AddDataFile {
-///             fragment: Ref::Local(0),
-///             file: DataFile::new_unstarted("data/new.lance", ConcreteFileVersion::V2_0),
-///             field_ids: vec![FieldRef::Committed(0)],
-///             data_change: true,
-///             base: None,
-///         })],
+///         // A writer that just wrote this file would build the action and
+///         // certify its contract; this example only shows the shape.
+///         vec![Action::AddDataFile(AddDataFile::try_new_unchecked(
+///             Ref::Local(0),
+///             DataFile::new_unstarted("data/new.lance", ConcreteFileVersion::V2_0),
+///             vec![FieldRef::Committed(0)],
+///             None,
+///             true,
+///         )?)],
 ///     ),
 /// ]);
 ///
 /// // The steps are what a user did; the actions are the deltas they became.
 /// assert_eq!(operation.steps.len(), 2);
 /// assert_eq!(operation.iter_actions().count(), 2);
+/// # Ok::<(), lance_core::Error>(())
 /// ```
 ///
 /// Committing one goes through
@@ -349,6 +356,32 @@ impl CompositeOperation {
     pub fn iter_actions(&self) -> impl Iterator<Item = &Action> {
         self.steps.iter().flat_map(|step| step.actions.iter())
     }
+
+    /// Unbind `dropped_fields`, those a compatible check found removed since
+    /// this operation read (see [`Rebase`]), from the files of fragments it
+    /// mints, removing any file left binding nothing.
+    ///
+    /// A drop tombstones the field out of every fragment it finds, so the new
+    /// fragments end up as the drop would have left them, and as a legacy
+    /// `Append` landing over a `Project` leaves them. The column written for
+    /// the field stays in the file, unread. Fields dropped from committed
+    /// fragments are no concern of this: writing one conflicts.
+    pub fn forget_dropped_fields(&mut self, dropped_fields: &HashSet<i32>) {
+        if dropped_fields.is_empty() {
+            return;
+        }
+        let dropped = |field: &FieldRef| {
+            field
+                .committed()
+                .is_some_and(|id| dropped_fields.contains(&id))
+        };
+        for step in &mut self.steps {
+            step.actions.retain_mut(|action| match action {
+                Action::AddDataFile(file) => file.forget_dropped(dropped),
+                _ => true,
+            });
+        }
+    }
 }
 
 /// A single user-recognizable step within a [`CompositeOperation`], e.g. "append
@@ -360,6 +393,9 @@ impl CompositeOperation {
 /// the exact squash behavior is up to the implementing system.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct UserStep {
+    /// What the user did, in their terms. Shown to end users in commit
+    /// conflict errors, which name the step that conflicted rather than its
+    /// actions; an empty description is shown as the step's position.
     pub description: String,
     pub actions: Vec<Action>,
 }
@@ -406,13 +442,13 @@ macro_rules! define_action {
             }
 
             /// Fold this action into the state the next manifest is built from.
-            fn apply(&self, state: &mut ApplyState) -> Result<()> {
+            fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
                 match self {
                     $(Self::$variant(action) => action.apply(state),)*
                 }
             }
 
-            /// Record the coordinates this action writes.
+            /// Record the parts this action touches.
             fn footprint(&self, footprint: &mut Footprint) {
                 match self {
                     $(Self::$variant(action) => action.footprint(footprint),)*
@@ -445,72 +481,58 @@ mod tests {
     }
 
     #[test]
-    fn test_field_id_kinds() {
-        assert!(FieldId(0).is_schema());
-        assert!(!FieldId(0).is_row_lineage());
-        for reserved in [
-            ROW_ID_FIELD_ID,
-            ROW_CREATED_AT_VERSION_FIELD_ID,
-            ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
-        ] {
-            assert!(FieldId(reserved).is_row_lineage());
-            assert!(!FieldId(reserved).is_schema());
-        }
-        for sentinel in [-1, -2, -6] {
-            assert!(!FieldId(sentinel).is_schema());
-            assert!(!FieldId(sentinel).is_row_lineage());
-        }
-    }
-
-    #[test]
     fn test_data_change_defaults_by_action_kind() {
-        let alter = Action::AlterField(AlterField {
-            field: FieldRef::Committed(1),
-            name: Some("renamed".into()),
-            nullable: None,
-        });
+        let alter =
+            Action::AlterField(AlterField::new(FieldRef::Committed(1)).with_name("renamed"));
         assert!(!alter.is_data_change(), "a rename changes no row values");
 
-        let remove = Action::RemoveFragment(RemoveFragment {
-            fragment: Ref::Committed(3),
-            data_change: true,
-        });
+        let remove = Action::RemoveFragment(RemoveFragment::new(Ref::Committed(3)));
         assert!(remove.is_data_change());
 
         // An index segment is derived state unless the writer says otherwise,
         // as the MemWAL index does for the rows it holds.
         for data_change in [false, true] {
-            let add = Action::AddIndexSegment(AddIndexSegment {
-                uuid: uuid::Uuid::from_u128(1),
-                name: "by_a".into(),
-                fields: vec![FieldRef::Committed(0)],
-                covering_fields: Vec::new(),
-                index_details: None,
-                index_version: 1,
-                covered_fragments: Some(vec![Ref::Committed(0)]),
-                files: Vec::new(),
-                base: None,
-                created_at: None,
-                dataset_version: None,
-                data_change,
-            });
+            let add = Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    uuid: uuid::Uuid::from_u128(1),
+                    name: "by_a".into(),
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: Vec::new(),
+                    index_details: None,
+                    index_version: 1,
+                    covered_fragments: Some(vec![Ref::Committed(0)]),
+                    files: Vec::new(),
+                    base: None,
+                    created_at: None,
+                    dataset_version: None,
+                    data_change,
+                    minor_version: 0,
+                })
+                .unwrap(),
+            );
             assert_eq!(add.is_data_change(), data_change);
-            let remove = Action::RemoveIndexSegment(RemoveIndexSegment {
-                uuid: uuid::Uuid::from_u128(1),
-                name: "by_a".into(),
-                data_change,
-            });
+            let remove = Action::RemoveIndexSegment(
+                RemoveIndexSegment::try_new_unchecked(
+                    uuid::Uuid::from_u128(1),
+                    "by_a",
+                    data_change,
+                )
+                .unwrap(),
+            );
             assert_eq!(remove.is_data_change(), data_change);
         }
 
-        let adjust = Action::AdjustIndexCoverage(AdjustIndexCoverage {
-            uuid: uuid::Uuid::from_u128(1),
-            name: "by_a".into(),
-            add_fragments: vec![Ref::Committed(1)],
-            remove_fragments: vec![0],
-            fields: vec![FieldRef::Committed(0)],
-            covering_fields: Vec::new(),
-        });
+        let adjust = Action::AdjustIndexCoverage(
+            AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+                uuid: uuid::Uuid::from_u128(1),
+                name: "by_a".into(),
+                add_fragments: vec![Ref::Committed(1)],
+                remove_fragments: vec![0],
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: Vec::new(),
+            })
+            .unwrap(),
+        );
         assert!(
             !adjust.is_data_change(),
             "coverage changes no row a reader sees"
@@ -522,23 +544,21 @@ mod tests {
         let operation = CompositeOperation::new(vec![
             UserStep::new(
                 "first",
-                vec![Action::RemoveFragment(RemoveFragment {
-                    fragment: Ref::Committed(1),
-                    data_change: true,
-                })],
+                vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+                    1,
+                )))],
             ),
             UserStep::new(
                 "second",
-                vec![Action::RemoveFragment(RemoveFragment {
-                    fragment: Ref::Committed(2),
-                    data_change: true,
-                })],
+                vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+                    2,
+                )))],
             ),
         ]);
         let fragments = operation
             .iter_actions()
             .map(|action| match action {
-                Action::RemoveFragment(remove) => remove.fragment,
+                Action::RemoveFragment(remove) => remove.fragment(),
                 other => panic!("unexpected action {other}"),
             })
             .collect::<Vec<_>>();

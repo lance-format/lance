@@ -39,11 +39,21 @@ pub struct OptimizeOptions {
     /// Allow automatic IVF partition splitting and joining with an explicit merge count.
     /// Default: false.
     ///
-    /// Rebalancing is restricted to the latest `num_indices_to_merge` segments.
-    /// If no partition needs adjustment, those segments are still merged with new data.
+    /// With a positive merge count, rebalancing is restricted to the latest
+    /// `num_indices_to_merge` segments. If no partition needs adjustment, those
+    /// segments are still merged with new data.
+    ///
+    /// With a merge count of zero ([`Self::append`]), new data is still appended
+    /// as a delta segment unless the new rows and the newest segments that share
+    /// the newest segment's model leave a partition above or below the thresholds
+    /// derived from the index's `target_partition_size`. Only then are those
+    /// segments merged with the new rows into one rebalanced segment. Every
+    /// oversized partition is split in the same pass, into enough pieces to reach
+    /// the target size, so an index built on a small table keeps up as it grows.
+    /// Vector indices only; other index types append as usual.
+    ///
     /// With an unset merge count, automatic rebalancing remains enabled regardless of
-    /// this option. An explicit merge count of zero is incompatible with this option.
-    /// It also cannot be combined with [`Self::max_rows_per_task`] or
+    /// this option. It cannot be combined with [`Self::max_rows_per_task`] or
     /// [`Self::max_rows_per_segment`]: split builds must retain their reference model.
     pub enable_partition_rebalancing: bool,
 
@@ -112,6 +122,10 @@ pub struct OptimizeOptions {
     /// Consolidate these segments of one vector index instead of a bounded
     /// suffix; set with [`Self::consolidate_selected`]. Default: unset.
     pub segments_to_consolidate: Option<Vec<Uuid>>,
+    /// Rebuild index segments that are behind the current minor version,
+    /// within this physical-row budget per logical index; set with
+    /// [`Self::upgrade`]. Default: disabled.
+    pub max_rows_to_upgrade: Option<u64>,
 }
 
 impl Default for OptimizeOptions {
@@ -128,6 +142,7 @@ impl Default for OptimizeOptions {
             max_rows_per_segment: None,
             max_rows_to_consolidate: None,
             segments_to_consolidate: None,
+            max_rows_to_upgrade: None,
         }
     }
 }
@@ -196,6 +211,52 @@ impl OptimizeOptions {
         }
     }
 
+    /// Bring index segments written in an older layout up to date.
+    ///
+    /// Each segment the index statistics report as behind is rebuilt from the
+    /// rows of the fragments it covers by the current writer, and replaced by
+    /// one segment. A vector segment keeps its model, as with
+    /// [`Self::consolidate_selected`]; a scalar or full-text segment is built
+    /// again with its own parameters. Segments are taken oldest first and
+    /// charged the physical rows of those fragments (a vector segment as
+    /// [`Self::max_rows_to_consolidate`] charges it). Segments that are
+    /// current and unindexed fragments are left alone.
+    ///
+    /// `max_rows` is a hard cap per index: a segment that does not fit what is
+    /// left waits, and one larger than `max_rows` waits until a pass is given
+    /// a budget it fits. A budget of zero is invalid.
+    ///
+    /// An upgrade keeps the segments of an index as they are: each rebuilt
+    /// segment is replaced by one segment over the same fragments. Only
+    /// segments whose rows a compaction put in the same fragment, or whose
+    /// recorded coverage overlaps, are rebuilt into one.
+    ///
+    /// Only a table that tracks minor versions has segments to upgrade (see
+    /// `Dataset::start_tracking_index_minor_versions`). An upgrade never
+    /// changes a segment's index version: a segment at an older one is left
+    /// alone, as is any segment sharing fragments with it.
+    ///
+    /// [`Self::max_rows_per_task`] splits a rebuild as it splits an ordinary
+    /// optimize: a fragment over the bound is a task of its own, and a type
+    /// that cannot merge task outputs is rebuilt in one task.
+    ///
+    /// A segment under a tagged fragment reuse history, awaiting a
+    /// compaction remap, or without recorded coverage is rebuilt over the
+    /// fragments its rows are in now (for the last, the fragments no other
+    /// segment covers), and a vector segment in that state is retrained.
+    ///
+    /// ```
+    /// use lance_index::optimize::OptimizeOptions;
+    /// let options = OptimizeOptions::upgrade(1_000_000);
+    /// assert_eq!(options.max_rows_to_upgrade, Some(1_000_000));
+    /// ```
+    pub fn upgrade(max_rows: u64) -> Self {
+        Self {
+            max_rows_to_upgrade: Some(max_rows),
+            ..Default::default()
+        }
+    }
+
     pub fn retrain() -> Self {
         Self {
             num_indices_to_merge: None,
@@ -215,6 +276,17 @@ impl OptimizeOptions {
     /// For example, `OptimizeOptions::merge(1).with_partition_rebalancing()` merges
     /// new data into the latest segment and adjusts its partitions when needed.
     /// Earlier segments keep their existing models and files.
+    ///
+    /// `OptimizeOptions::append().with_partition_rebalancing()` appends a delta
+    /// segment and rebalances only when a partition outgrows the index's target
+    /// size; see [`Self::enable_partition_rebalancing`].
+    ///
+    /// ```
+    /// use lance_index::optimize::OptimizeOptions;
+    /// let options = OptimizeOptions::append().with_partition_rebalancing();
+    /// assert_eq!(options.num_indices_to_merge, Some(0));
+    /// assert!(options.enable_partition_rebalancing);
+    /// ```
     pub fn with_partition_rebalancing(mut self) -> Self {
         self.enable_partition_rebalancing = true;
         self

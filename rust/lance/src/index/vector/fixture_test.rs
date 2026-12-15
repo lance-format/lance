@@ -16,11 +16,11 @@ mod test {
     use arrow::array::AsArray;
     use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use datafusion::execution::SendableRecordBatchStream;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::deepsize::{Context, DeepSizeOf};
     use lance_core::{cache::LanceCache, utils::tempfile::TempStdFile};
+    use lance_derive::async_trait;
     use lance_index::vector::v3::subindex::SubIndexType;
     use lance_index::{Index, IndexType, vector::Query};
     use lance_index::{metrics::MetricsCollector, vector::ivf::storage::IvfModel};
@@ -267,6 +267,7 @@ mod test {
                 query_parallelism: lance_index::vector::DEFAULT_QUERY_PARALLELISM,
                 dist_q_c: 0.0,
                 approx_mode: Default::default(),
+                segment_ef: Default::default(),
                 rq_graph_scoring: Default::default(),
             };
             let idx = make_idx.clone()(expected_query_at_subindex, metric).await;
@@ -283,6 +284,8 @@ mod test {
                     overlay_block: None,
                     final_mask: Mutex::new(OnceCell::new()),
                     lookup_mask: Default::default(),
+                    probed_rows: Default::default(),
+                    query_membership: tokio::sync::OnceCell::new(),
                 }),
                 &NoOpMetricsCollector,
             )

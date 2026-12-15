@@ -9,13 +9,16 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_schema::Field;
+use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
 
 use super::locate::{BlobLocator, StoredBlob};
+use super::read_blob_files;
 use crate::Table;
 use crate::blob::{BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange};
+use crate::optimize::budget::ActiveBatchReservation;
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -60,6 +63,7 @@ impl SidecarRewrite {
         values: &StructArray,
         rows: &[u64],
         field: &Field,
+        batch_reservation: Option<&ActiveBatchReservation>,
     ) -> Result<ArrayRef> {
         if values.len() != rows.len() {
             return Err(Error::internal(
@@ -72,6 +76,25 @@ impl SidecarRewrite {
             field.is_nullable(),
             field.metadata().clone(),
         );
+        // Inline payloads are copied into the output. Read them in one planned
+        // read, which coalesces neighbours, instead of a round trip per row.
+        let mut inline_files = Vec::new();
+        let mut inline_total_bytes: u64 = 0;
+        for (row, row_addr) in rows.iter().copied().enumerate() {
+            if let Some(blob @ (StoredBlob::Empty | StoredBlob::Inline { .. })) =
+                StoredBlob::parse(values, row)?
+            {
+                let file = locator.locate(&blob, row_addr).await?;
+                inline_total_bytes = inline_total_bytes.saturating_add(file.size());
+                inline_files.push(file);
+            }
+        }
+        if let Some(reservation) = batch_reservation {
+            reservation.grow_by(inline_total_bytes);
+        }
+        let mut inline_payloads = read_blob_files(inline_files.iter().map(Some))
+            .try_into_stream()
+            .await?;
         for (row, row_addr) in rows.iter().copied().enumerate() {
             let Some(blob) = StoredBlob::parse(values, row)? else {
                 builder.push_null()?;
@@ -101,8 +124,14 @@ impl SidecarRewrite {
                     }
                 }
                 StoredBlob::Empty | StoredBlob::Inline { .. } => {
-                    let file = locator.locate(&blob, row_addr).await?;
-                    builder.push_inline(file.read().await?)?;
+                    let payload = inline_payloads
+                        .try_next()
+                        .await?
+                        .and_then(|payload| payload.data)
+                        .ok_or_else(|| {
+                            Error::internal(format!("inline blob at row {row} has no read payload"))
+                        })?;
+                    builder.push_inline(payload)?;
                 }
                 StoredBlob::External {
                     base_id,

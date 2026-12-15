@@ -2,9 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaBuilder};
 use datafusion::{
-    logical_expr::{Expr, physical_planning_context::PhysicalPlanningContext},
+    common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+    logical_expr::{
+        Expr, ExprSchemable, Volatility, expr::ScalarFunction,
+        physical_planning_context::PhysicalPlanningContext,
+    },
     physical_plan::projection::ProjectionExec,
 };
 use datafusion_common::{Column, DFSchema};
@@ -18,8 +22,11 @@ use tracing::instrument;
 
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET,
-    Result, WILDCARD,
-    datatypes::{Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema},
+    ROW_OFFSET_FIELD, Result, WILDCARD,
+    datatypes::{
+        Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema,
+        format_field_path_minimal,
+    },
 };
 
 use crate::{
@@ -41,6 +48,7 @@ struct ProjectionBuilder {
     output: HashMap<String, Expr>,
     output_cols: Vec<OutputColumn>,
     scoring_exprs: HashMap<String, String>,
+    raw_output_exprs: HashMap<String, Expr>,
     physical_cols_set: HashSet<String>,
     physical_cols: Vec<String>,
     needs_row_id: bool,
@@ -63,6 +71,7 @@ impl ProjectionBuilder {
             output: HashMap::default(),
             output_cols: Vec::default(),
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
             physical_cols_set: HashSet::default(),
             physical_cols: Vec::default(),
             needs_row_id: false,
@@ -88,6 +97,8 @@ impl ProjectionBuilder {
         self.check_duplicate_column(output_name)?;
 
         let expr = self.planner.parse_expr(raw_expr)?;
+        self.raw_output_exprs
+            .insert(output_name.to_string(), expr.clone());
         let expr = if Self::references_scoring_column(&expr) {
             // A scoring name can refer to either a stored column or a search-generated
             // Float32 column. Reparse and coerce once the physical input schema disambiguates it.
@@ -189,6 +200,7 @@ impl ProjectionBuilder {
             must_add_row_offset: self.must_add_row_offset,
             requested_output_expr: self.output_cols,
             scoring_exprs: self.scoring_exprs,
+            raw_output_exprs: self.raw_output_exprs,
         })
     }
 }
@@ -214,6 +226,159 @@ pub struct ProjectionPlan {
 
     /// Original SQL for scoring expressions that must be replanned against the physical schema.
     scoring_exprs: HashMap<String, String>,
+
+    /// Unoptimized parsed expressions before constant folding (for volatility inspection).
+    raw_output_exprs: HashMap<String, Expr>,
+}
+
+/// Like [`inlinable_derived_columns`], but returns the pre-optimization parsed AST for every
+/// non-scoring derived column (without filtering out non-immutable definitions) so callers such
+/// as cursor pagination can reject filters referencing non-deterministic aliases like `now()`.
+pub fn raw_derived_columns(
+    plan: &ProjectionPlan,
+    filterable_schema: &ArrowSchema,
+) -> HashMap<String, Expr> {
+    let known_columns: HashSet<&str> = filterable_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    plan.requested_output_expr
+        .iter()
+        .filter(|column| !known_columns.contains(column.name.as_str()))
+        .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
+        .map(|column| {
+            let raw = plan
+                .raw_output_exprs
+                .get(&column.name)
+                .unwrap_or(&column.expr)
+                .clone();
+            (column.name.clone(), raw)
+        })
+        .collect()
+}
+
+pub fn inlinable_derived_columns(
+    plan: &ProjectionPlan,
+    filterable_schema: &ArrowSchema,
+) -> Result<HashMap<String, Expr>> {
+    let known_columns: HashSet<&str> = filterable_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    let candidates: HashMap<String, Expr> = plan
+        .requested_output_expr
+        .iter()
+        .filter(|column| !known_columns.contains(column.name.as_str()))
+        .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
+        .map(|column| (column.name.clone(), column.expr.clone()))
+        .collect();
+
+    let mut definitions = HashMap::with_capacity(candidates.len());
+    let mut visiting = HashSet::new();
+    let mut resolved = HashSet::new();
+    for (name, expr) in &candidates {
+        if is_inlinable_definition(name, expr, &candidates, &mut visiting, &mut resolved)? {
+            definitions.insert(name.clone(), expr.clone());
+        }
+    }
+    Ok(definitions)
+}
+
+fn is_inlinable_definition(
+    name: &str,
+    expr: &Expr,
+    candidates: &HashMap<String, Expr>,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashSet<String>,
+) -> Result<bool> {
+    if resolved.contains(name) {
+        return Ok(true);
+    }
+    if !visiting.insert(name.to_string()) {
+        return Ok(false);
+    }
+
+    let mut inlinable = is_immutable(expr)?;
+    if inlinable {
+        for referenced in Planner::column_names_in_expr(expr) {
+            if let Some(definition) = candidates.get(&referenced)
+                && !is_inlinable_definition(
+                    &referenced,
+                    definition,
+                    candidates,
+                    visiting,
+                    resolved,
+                )?
+            {
+                inlinable = false;
+                break;
+            }
+        }
+    }
+
+    visiting.remove(name);
+    if inlinable {
+        resolved.insert(name.to_string());
+    }
+    Ok(inlinable)
+}
+
+fn is_immutable(expr: &Expr) -> Result<bool> {
+    let mut immutable = true;
+    expr.apply(|node| {
+        if let Expr::ScalarFunction(ScalarFunction { func, .. }) = node
+            && func.signature().volatility != Volatility::Immutable
+        {
+            immutable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(immutable)
+}
+
+pub fn inline_derived_columns(expr: Expr, definitions: &HashMap<String, Expr>) -> Result<Expr> {
+    let rewritten = expr.transform_down(|node| {
+        if let Expr::Column(column) = &node
+            && let Some(definition) = definitions.get(&column.name)
+        {
+            return Ok(Transformed::yes(definition.clone()));
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(rewritten.data)
+}
+
+pub fn parse_schema_with_derived_columns(
+    full_schema: &ArrowSchema,
+    derived_columns: &HashMap<String, Expr>,
+) -> Result<ArrowSchema> {
+    if derived_columns.is_empty() {
+        return Ok(full_schema.clone());
+    }
+
+    let df_schema = DFSchema::try_from(full_schema.clone())?;
+    let mut fields = full_schema.fields().to_vec();
+    for (name, expr) in derived_columns {
+        if full_schema.index_of(name).is_ok() {
+            return Err(Error::internal(format!(
+                "Derived column {name} would duplicate a field name"
+            )));
+        }
+        if let Ok((_, field)) = expr.to_field(&df_schema) {
+            fields.push(Arc::new(ArrowField::new(
+                name.clone(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )));
+        }
+    }
+    Ok(ArrowSchema::new_with_metadata(
+        fields,
+        full_schema.metadata().clone(),
+    ))
 }
 
 impl ProjectionPlan {
@@ -309,6 +474,7 @@ impl ProjectionPlan {
             requested_output_expr: exprs,
             must_add_row_offset,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 
@@ -320,8 +486,13 @@ impl ProjectionPlan {
             .map(|f| f.name.as_ref())
             .collect::<Vec<_>>();
 
+        // `union_columns` takes field paths, so quote names that contain a backtick or dot.
+        let physical_paths = physical_cols
+            .iter()
+            .map(|name| format_field_path_minimal(&[name]))
+            .collect::<Vec<_>>();
         let physical_projection =
-            Projection::empty(base.clone()).union_columns(&physical_cols, OnMissing::Ignore)?;
+            Projection::empty(base.clone()).union_columns(&physical_paths, OnMissing::Ignore)?;
 
         let requested_output_expr = physical_cols
             .into_iter()
@@ -336,6 +507,7 @@ impl ProjectionPlan {
             must_add_row_offset: false,
             requested_output_expr,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 
@@ -438,8 +610,49 @@ impl ProjectionPlan {
         !self.requested_output_expr.is_empty()
     }
 
+    /// The output expressions as parsed, before constant folding, so callers
+    /// can inspect their volatility.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    /// # use datafusion::logical_expr::{Expr, Volatility};
+    /// # use lance_core::datatypes::Schema;
+    /// # use lance_datafusion::projection::ProjectionPlan;
+    /// # fn example() -> lance_core::Result<()> {
+    /// let x = Field::new("x", DataType::Int64, false);
+    /// let schema = Schema::try_from(&ArrowSchema::new(vec![x]))?;
+    /// let columns = [("x", "x"), ("at", "now()")];
+    /// let plan = ProjectionPlan::from_expressions(Arc::new(schema), &columns)?;
+    /// let is_volatile = |expr: &Expr| {
+    ///     matches!(expr, Expr::ScalarFunction(f)
+    ///         if f.func.signature().volatility != Volatility::Immutable)
+    /// };
+    /// assert!(plan.raw_output_exprs().any(is_volatile));
+    /// // The output plan holds `now()` folded into a literal.
+    /// assert!(!plan.requested_output_expr.iter().any(|column| is_volatile(&column.expr)));
+    /// # Ok(())
+    /// # }
+    /// # example().unwrap();
+    /// ```
+    pub fn raw_output_exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.requested_output_expr.iter().map(|column| {
+            self.raw_output_exprs
+                .get(&column.name)
+                .unwrap_or(&column.expr)
+        })
+    }
+
     pub fn output_schema(&self) -> Result<ArrowSchema> {
         let physical_schema = self.physical_projection.to_arrow_schema();
+        let physical_schema = if self.must_add_row_offset {
+            // A nonempty take computes this column before applying the projection.
+            let mut schema = SchemaBuilder::from(&physical_schema);
+            schema.push(ROW_OFFSET_FIELD.clone().with_nullable(false));
+            schema.finish()
+        } else {
+            physical_schema
+        };
         let exprs = self.to_physical_exprs(&physical_schema)?;
         let fields = exprs
             .iter()
@@ -779,6 +992,24 @@ mod tests {
         assert!(is_json_field(output_field));
     }
 
+    #[rstest::rstest]
+    #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    #[case::quoted_system_name("`_rowaddr`")]
+    fn test_from_schema_preserves_literal_names(#[case] name: &str) {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new(name, DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let plan = ProjectionPlan::from_schema(Arc::new(schema.clone()), &schema).unwrap();
+
+        assert_eq!(plan.physical_projection.to_arrow_schema(), arrow_schema);
+        assert!(!plan.physical_projection.with_row_addr);
+        assert_eq!(plan.output_schema().unwrap().as_ref(), &arrow_schema);
+    }
+
     fn nested_base_schema() -> Schema {
         Schema::try_from(&ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
@@ -857,5 +1088,30 @@ mod tests {
             vec!["b"],
             "the projection must follow the requested name, not the colliding id"
         );
+    }
+
+    #[test]
+    fn test_inlinable_derived_columns_with_wide_schema() {
+        let arrow_schema = ArrowSchema::new(
+            (0..512)
+                .map(|i| ArrowField::new(format!("c{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        let base = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        let mut plan = ProjectionPlan::full(base).unwrap();
+
+        assert!(
+            inlinable_derived_columns(&plan, &arrow_schema)
+                .unwrap()
+                .is_empty()
+        );
+
+        plan.requested_output_expr.push(OutputColumn {
+            name: "alias_c0".to_string(),
+            expr: Expr::Column(Column::from_name("c0")),
+        });
+        let definitions = inlinable_derived_columns(&plan, &arrow_schema).unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert!(definitions.contains_key("alias_c0"));
     }
 }

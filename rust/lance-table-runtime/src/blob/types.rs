@@ -793,6 +793,24 @@ impl BlobDescriptorArrayBuilder {
         self.push(BlobDescriptor::Dedicated { blob_id, size })
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Replace the descriptor at `index`, filling a placeholder whose payload
+    /// was written after later rows were appended.
+    pub(crate) fn set(&mut self, index: usize, value: BlobDescriptor) -> Result<()> {
+        validate_blob_descriptor(&value)?;
+        let len = self.values.len();
+        let slot = self.values.get_mut(index).ok_or_else(|| {
+            Error::internal(format!(
+                "Blob descriptor index {index} is out of bounds for {len} descriptors"
+            ))
+        })?;
+        *slot = value;
+        Ok(())
+    }
+
     /// Append one blob descriptor to this column.
     pub fn push(&mut self, value: BlobDescriptor) -> Result<()> {
         validate_blob_descriptor(&value)?;
@@ -1062,20 +1080,40 @@ impl BlobObjectWriter {
     pub(crate) async fn write_blob_from_reader(
         &mut self,
         reader: &dyn Reader,
-        range: Range<usize>,
+        range: Range<u64>,
         max_request_size: usize,
     ) -> Result<BlobRange> {
-        let (value, next_offset) = blob_range(self.offset, range.len() as u64)?;
+        let size = range
+            .end
+            .checked_sub(range.start)
+            .ok_or_else(|| Error::invalid_input(format!("invalid blob source range {range:?}")))?;
+        if max_request_size == 0 {
+            return Err(Error::invalid_input(
+                "blob source max_request_size must be positive",
+            ));
+        }
+        let (value, next_offset) = blob_range(self.offset, size)?;
+        // Writer completion reports usize. Reject an unrepresentable destination
+        // before accepting any chunks, even when the source supports larger objects.
+        usize::try_from(next_offset).map_err(|_| {
+            Error::invalid_input(format!(
+                "blob destination size {next_offset} exceeds usize::MAX"
+            ))
+        })?;
         let mut writer = self.take_writer()?;
-        for start in (range.start..range.end).step_by(max_request_size) {
-            let end = start.saturating_add(max_request_size).min(range.end);
-            let copied = writer.copy_range_from_reader(reader, start..end).await?;
+        let mut start = range.start;
+        while start < range.end {
+            let end = start.saturating_add(max_request_size as u64).min(range.end);
+            let copied = writer
+                .copy_range_from_reader_u64(reader, start..end)
+                .await?;
             if copied != end - start {
                 return Err(Error::io(format!(
                     "Blob source '{}' returned {copied} bytes for range {start}..{end}",
                     reader.path()
                 )));
             }
+            start = end;
         }
         self.writer = Some(writer);
         self.offset = next_offset;
@@ -1390,18 +1428,6 @@ impl DedicatedBlobWriter {
         Ok(())
     }
 
-    pub(crate) async fn write_from_reader(
-        &mut self,
-        reader: &dyn Reader,
-        range: Range<usize>,
-        max_request_size: usize,
-    ) -> Result<()> {
-        self.upload
-            .write_blob_from_reader(reader, range, max_request_size)
-            .await?;
-        Ok(())
-    }
-
     /// Finish the dedicated sidecar and return its descriptor.
     pub async fn finish(self) -> Result<BlobDescriptor> {
         let size = self.upload.finish().await?;
@@ -1523,11 +1549,11 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, StringArray};
     use arrow_schema::{Fields, Schema as ArrowSchema};
-    use async_trait::async_trait;
     use futures::task::noop_waker;
     use lance_core::datatypes::BLOB_V2_PREPARED_FIELDS;
     use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BLOB_V2_LOGICAL_FIELDS};
     use lance_core::utils::tempfile::TempDir;
+    use lance_derive::async_trait;
     use lance_io::object_writer::WriteResult;
     use rstest::rstest;
     use tokio::io::AsyncWrite;
@@ -1977,7 +2003,7 @@ mod tests {
         // children deliberately remain synthetic and cannot advance a manifest
         // field-ID high-water mark.
         let mut descriptor = logical;
-        descriptor.fields[0].unloaded_mut();
+        descriptor.fields[0].unload();
         assert_eq!(descriptor.fields[0].id, 0);
         assert!(
             descriptor.fields[0]

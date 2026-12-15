@@ -64,7 +64,6 @@ use arrow_array::{
     UInt64Array, cast::AsArray, new_null_array,
 };
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
-use async_trait::async_trait;
 use datafusion_common::{DataFusionError, ScalarValue, tree_node::TreeNode};
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_expr::{Expr, Operator, ScalarUDF, expr::ScalarFunction, utils::split_conjunction};
@@ -79,6 +78,7 @@ use lance_core::{
 };
 use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_derive::async_trait;
 use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use prost::Message;
@@ -1377,6 +1377,14 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         LIST_ELEMENT_INDEX_VERSION
     }
@@ -1434,6 +1442,14 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
     /// them in batches.
     fn supports_batch_row_id_remapping(&self) -> bool {
         BTreeIndexPlugin.supports_batch_row_id_remapping()
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
     }
 
     /// Loads the target through the B-tree's own batch path. The snapshot and

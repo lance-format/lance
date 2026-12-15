@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arc_swap::ArcSwap;
 use arrow_schema::{DataType, Field, Fields};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::future::BoxFuture;
 use lance_core::{
@@ -15,6 +14,7 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey},
     deepsize::{Context, DeepSizeOf},
 };
+use lance_derive::async_trait;
 
 use crate::progress::IndexBuildProgress;
 use crate::registry::IndexPluginRegistry;
@@ -38,6 +38,19 @@ pub const VALUE_COLUMN_NAME: &str = "value";
 pub trait TrainingRequest: std::any::Any + Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
     fn criteria(&self) -> &TrainingCriteria;
+
+    /// Tell the request whether the dataset it will train over uses stable
+    /// row ids.
+    ///
+    /// Every builtin type now trains on physical row addresses regardless, so
+    /// most plugins ignore this. It matters only where the *stored layout*
+    /// differs between the two cases -- an FTS segment names its document
+    /// identity column `_rowaddr` when it keeps its row-address-domain
+    /// version, and `_rowid` when it will be relabelled to a legacy version
+    /// for older readers, which only happens without stable row ids.
+    ///
+    /// Called before training; the default does nothing.
+    fn set_stable_row_ids(&mut self, _stable_row_ids: bool) {}
 }
 
 /// A default training request impl for indexes that don't need any parameters
@@ -228,6 +241,11 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         IndexOrderingCapability::Unordered
     }
 
+    /// Whether this plugin can return fragment candidates without scanning data.
+    fn supports_fragment_pruning(&self) -> bool {
+        false
+    }
+
     /// The version of the index plugin
     ///
     /// We assume that indexes are not forwards compatible.  If an index was written with a
@@ -258,6 +276,25 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
     fn additional_field_ids(&self, _index_details: &prost_types::Any) -> Result<Vec<i32>> {
         Ok(Vec::new())
     }
+
+    /// The latest minor version this plugin writes for an index at
+    /// `index_version` with these details, or `None` if it no longer writes
+    /// that version.
+    ///
+    /// Raise it with every reader-compatible change to the layout written at
+    /// that version, so that segments written before the change are reported
+    /// as behind and rebuilt by an upgrade, which keeps their version. A
+    /// segment at a version answered `None` is never behind: an upgrade could
+    /// not rebuild it without changing its version. This method must not read
+    /// index files.
+    ///
+    /// Required, so that adding an index type is a decision about its minor
+    /// version: a new type starts at 0.
+    fn current_minor_version(
+        &self,
+        index_version: u32,
+        index_details: &prost_types::Any,
+    ) -> Option<u32>;
 
     /// Whether Lance may maintain this index through `optimize_indices`.
     ///
@@ -372,12 +409,49 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>>;
 
-    /// Whether this plugin can await batch row-ID translation while loading its data.
-    ///
-    /// Returning `true` requires overriding
-    /// [`load_index_with_remapping`](Self::load_index_with_remapping).
+    /// Whether this plugin supports batch row-ID translation while loading its data.
     fn supports_batch_row_id_remapping(&self) -> bool {
         false
+    }
+
+    /// Minimum persisted `index_version` at which this plugin's segments store
+    /// physical row addresses instead of stable row IDs.
+    ///
+    /// Return `Some(0)` when every version stores physical row addresses.
+    /// Return `None` (the default) when address-domain semantics are not declared
+    /// (table-layer maintenance fails closed).
+    fn row_address_version(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether segments at or above [`Self::row_address_version`] support eager
+    /// remapping in place during compaction/rewrite without a full rebuild.
+    fn supports_eager_remap(&self) -> bool {
+        false
+    }
+
+    /// Whether this plugin provides an N:1 multi-segment merge primitive during
+    /// `optimize_indices`.
+    fn supports_merge(&self) -> bool {
+        false
+    }
+
+    /// Whether uncommitted v0 staged builds of this plugin can translate retired
+    /// source fragments via the compact fragment-reuse index.
+    fn supports_staged_v0_translation(&self) -> bool {
+        self.supports_batch_row_id_remapping()
+    }
+
+    /// Whether old-data filters during incremental merge/update key rows by
+    /// physical address rather than stable row ID.
+    fn old_data_address_domain(&self, reference_index: &dyn ScalarIndex) -> bool {
+        reference_index.results_are_row_addresses()
+    }
+
+    /// Optional single-file marker and default details for inferring metadata
+    /// when legacy manifests omit `index_details`.
+    fn legacy_index_file_marker(&self) -> Option<(&'static str, prost_types::Any)> {
+        None
     }
 
     /// Load under a mapping whose payload may require asynchronous reads.
@@ -480,6 +554,22 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         _remapping: Option<Arc<dyn BatchRowIdRemapper>>,
     ) -> Result<Option<Arc<dyn ScalarIndex>>> {
         Ok(None)
+    }
+
+    /// Reconstruct cached state with the current store, batch row-ID remapper,
+    /// and live request cache handle.
+    ///
+    /// Defaults to [`Self::rebind_with_remapping`]. Plugins whose cached state
+    /// retains weak cache handles (such as FTS posting and document readers)
+    /// override this to rebind those handles to `cache` across session turnover.
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        _cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        self.rebind_with_remapping(index, index_store, remapping)
     }
 
     /// Open an index through the cache, awaiting `load` only on a miss.

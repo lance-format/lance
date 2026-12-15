@@ -326,3 +326,54 @@ async fn test_remap_index_drops_a_covered_index(#[case] keys_only: bool) {
     .unwrap();
     assert_eq!(result, RemapResult::Drop);
 }
+
+/// A legacy-format FTS index cannot be remapped in place, so a rewrite
+/// rebuilds it by rescanning -- and that scan sees the addresses the rewrite
+/// is about to retire. Without translating them the rebuilt index points at
+/// fragments the commit removes, and the same query silently returns nothing
+/// rather than failing.
+#[tokio::test]
+async fn test_legacy_fts_index_survives_eager_compaction() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use lance_index::scalar::FullTextSearchQuery;
+    let dir = copy_test_data_to_tmp("0.27.0/legacy_fts_index").unwrap();
+    let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset.delete("contains(text, 'happy')").await.unwrap();
+    let before = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("puppy".into()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(before.num_rows(), 2);
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            defer_index_remap: false,
+            materialize_deletions: true,
+            materialize_deletions_threshold: 0.1,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        metrics.fragments_removed > 0,
+        "compaction must rewrite the indexed fragment"
+    );
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+    let after = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("puppy".into()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        after.num_rows(),
+        before.num_rows(),
+        "legacy indexed rows must survive eager compaction"
+    );
+}

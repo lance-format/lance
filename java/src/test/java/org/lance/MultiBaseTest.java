@@ -14,6 +14,7 @@
 package org.lance;
 
 import org.lance.fragment.DataFile;
+import org.lance.operation.Append;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -30,6 +31,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -47,6 +50,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class MultiBaseTest {
@@ -218,6 +222,56 @@ public class MultiBaseTest {
   }
 
   @Test
+  public void testAddBases() throws Exception {
+    try (Dataset created =
+        Dataset.write()
+            .allocator(allocator)
+            .reader(makeReader(0, 100))
+            .uri(primary)
+            .mode(WriteParams.WriteMode.CREATE)
+            .initialBases(Arrays.asList(new BasePath(0, Optional.of("base1"), base1, false)))
+            .targetBases(Arrays.asList("base1"))
+            .maxRowsPerFile(100)
+            .execute()) {
+      assertEquals(1, created.getBasePaths().size());
+      long versionBefore = created.version();
+      Map<String, String> properties = Map.of("source", "archive");
+      created.addBases(
+          Arrays.asList(new BasePath(0, Optional.of("base2"), base2, false)), properties);
+
+      assertEquals(versionBefore + 1, created.version());
+      try (Transaction written = created.readTransaction().orElseThrow()) {
+        assertEquals(properties, written.transactionProperties().orElseThrow());
+      }
+      assertEquals(
+          Arrays.asList("base1", "base2"),
+          created.getBasePaths().stream()
+              .map(base -> base.getName().orElseThrow(AssertionError::new))
+              .sorted()
+              .collect(Collectors.toList()));
+    }
+
+    // The added base is usable by later writes.
+    try (Dataset appended =
+        Dataset.write()
+            .allocator(allocator)
+            .reader(makeReader(100, 50))
+            .uri(primary)
+            .mode(WriteParams.WriteMode.APPEND)
+            .targetBases(Arrays.asList("base2"))
+            .maxRowsPerFile(50)
+            .execute()) {
+      assertEquals(150, appended.countRows());
+      assertTrue(hasLanceFile(base2));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              appended.addBases(
+                  Arrays.asList(new BasePath(0, Optional.of("base1"), base2, false))));
+    }
+  }
+
+  @Test
   public void testOverwriteInheritsBases() throws Exception {
     ArrowStreamReader initReader = makeReader(0, 200);
     List<BasePath> bases =
@@ -381,5 +435,47 @@ public class MultiBaseTest {
     assertEquals(75, updated.countRows());
     assertEquals(2, baseIds(updated).size());
     assertTrue(hasLanceFile(base2));
+  }
+
+  @ParameterizedTest(name = "base ID {0}")
+  @ValueSource(longs = {1L << 31, 0xFFFFFFFFL})
+  public void testUnsignedBaseIdRoundTrip(long baseId) throws Exception {
+    int baseIdBits = (int) baseId;
+    String archivePath = Files.createDirectory(Path.of(primary).resolve("archive")).toString();
+    try (ArrowStreamReader reader = makeReader(0, 2);
+        Dataset dataset =
+            Dataset.write()
+                .allocator(allocator)
+                .reader(reader)
+                .uri(primary)
+                .initialBases(
+                    List.of(new BasePath(baseIdBits, Optional.of("archive"), archivePath, false)))
+                .execute();
+        VectorSchemaRoot root = makeRoot(2, 2)) {
+      BasePath registeredBase = dataset.getBasePaths().get(0);
+      assertEquals(baseId, Integer.toUnsignedLong(registeredBase.getId()));
+      assertEquals(archivePath, registeredBase.getPath());
+
+      List<FragmentMetadata> fragments =
+          Fragment.write()
+              .datasetUri(primary)
+              .allocator(allocator)
+              .data(root)
+              .targetBases(List.of("archive"))
+              .execute();
+      assertEquals(Set.of(baseIdBits), baseIds(fragments));
+      assertTrue(hasLanceFile(archivePath));
+
+      try (SourcedTransaction transaction =
+              dataset
+                  .newTransactionBuilder()
+                  .operation(Append.builder().fragments(fragments).build())
+                  .build();
+          Dataset committed = transaction.commit()) {
+        assertEquals(Set.of(baseIdBits), baseIds(committed));
+        assertEquals(4, committed.countRows());
+        assertEquals(2, committed.countRows("id >= 2"));
+      }
+    }
   }
 }

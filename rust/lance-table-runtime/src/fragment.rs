@@ -6,7 +6,9 @@
 mod columns;
 mod deletions;
 mod file_reader;
+mod open_cache;
 mod read_config;
+mod read_context;
 #[doc(hidden)]
 pub mod read_defaults;
 mod reader;
@@ -20,17 +22,15 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use futures::future::try_join_all;
-use futures::{future, join};
+use futures::join;
 use lance_core::datatypes::Schema;
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_table::format::{DataFile, DeletionFile, Fragment};
+use lance_table::format::{DataFile, DeletionFile, Fragment, Manifest};
 use lance_table::io::deletion::deletion_file_path;
 
 use crate::Table;
-use crate::io::deletion::read_table_deletion_file;
 
 pub(crate) use columns::discard_staged_file;
 #[doc(hidden)]
@@ -38,7 +38,9 @@ pub use columns::{duplicate_field_path, relax_nullability, validate_write_versio
 pub use file_reader::GenericFileReader;
 #[doc(hidden)]
 pub use file_reader::V1FragmentReader;
+pub use open_cache::FragmentOpenCache;
 pub use read_config::{BaseSchedulers, FragReadConfig};
+pub use read_context::{FragmentReadContext, ScanOptions, scan_fragments};
 pub use reader::FragmentReader;
 pub use session::FragmentSession;
 #[doc(hidden)]
@@ -47,17 +49,39 @@ pub use write::FragmentCreateBuilder;
 #[doc(hidden)]
 pub use write::generate_random_filename;
 
+/// Return the cached physical row count when the manifest's writer metadata is trustworthy.
+///
+/// Early writers could record incorrect counts without a writer version (issue #1531).
+/// A missing writer version or physical row count returns `None` so readers can fall
+/// back to file metadata and scan planners can avoid advertising physical row slices.
+#[doc(hidden)]
+pub fn trusted_manifest_physical_rows(manifest: &Manifest, fragment: &Fragment) -> Option<usize> {
+    manifest.writer_version.as_ref()?;
+    fragment.physical_rows
+}
+
 /// A fragment bound to the table snapshot that supplies its schema and storage.
 #[derive(Debug, Clone)]
 pub struct FileFragment {
     table: Arc<Table>,
+    read_context: FragmentReadContext,
     metadata: Fragment,
 }
 
 impl FileFragment {
     /// Bind fragment metadata to a table snapshot for reading.
     pub fn new(table: Arc<Table>, metadata: Fragment) -> Self {
-        Self { table, metadata }
+        let read_context = table.read_context();
+        Self {
+            table,
+            read_context,
+            metadata,
+        }
+    }
+
+    /// Borrow the commit-free read context bound to this fragment.
+    pub fn read_context(&self) -> &FragmentReadContext {
+        &self.read_context
     }
 
     /// Borrow the snapshot that supplies the schema and resolves file locations.
@@ -87,10 +111,7 @@ impl FileFragment {
 
     /// Gets the data file for a given field
     pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
-        self.metadata
-            .files
-            .iter()
-            .find(|f| f.fields.contains(&(field_id as i32)))
+        self.metadata.data_file_for_field(field_id)
     }
 
     /// Edit staged metadata before publishing a new fragment.
@@ -105,28 +126,14 @@ impl FileFragment {
     }
 
     /// Get the number of rows after applying the fragment's deletions.
+    /// Returns a corruption error if deletions exceed the physical row count.
     pub async fn live_rows(&self) -> Result<usize> {
-        let (physical_rows, deleted_rows) =
-            future::try_join(self.physical_rows(), self.count_deletions()).await?;
-        Ok(physical_rows - deleted_rows)
+        self.read_context.live_rows(&self.metadata).await
     }
 
     /// Get the number of rows that have been deleted in this fragment.
     pub async fn count_deletions(&self) -> Result<usize> {
-        match &self.metadata().deletion_file {
-            Some(DeletionFile {
-                num_deleted_rows: Some(num_deleted),
-                ..
-            }) => Ok(*num_deleted),
-            _ => {
-                let deletion_vector = self.get_deletion_vector().await?;
-                if let Some(deletion_vector) = deletion_vector {
-                    Ok(deletion_vector.len())
-                } else {
-                    Ok(0)
-                }
-            }
-        }
+        self.read_context.count_deletions(&self.metadata).await
     }
 
     /// Get the number of physical rows in the fragment synchronously
@@ -134,20 +141,12 @@ impl FileFragment {
     /// Fails if the fragment does not have the physical row count in the metadata.  This method should
     /// only be called in new workflows which are not run on old versions of Lance.
     pub fn fast_physical_rows(&self) -> Result<usize> {
-        if self.table.manifest.writer_version.is_some() {
-            let Some(physical_rows) = self.metadata.physical_rows else {
-                return Err(Error::internal(format!(
-                    "The method fast_physical_rows was called on a fragment that does not have the physical row count in the metadata. Fragment id: {}",
-                    self.id()
-                )));
-            };
-            Ok(physical_rows)
-        } else {
-            Err(Error::internal(format!(
+        trusted_manifest_physical_rows(self.table.manifest(), &self.metadata).ok_or_else(|| {
+            Error::internal(format!(
                 "The method fast_physical_rows was called on a fragment that does not have the physical row count in the metadata. Fragment id: {}",
                 self.id()
-            )))
-        }
+            ))
+        })
     }
 
     /// Get the number of deleted rows in the fragment synchronously
@@ -210,38 +209,7 @@ impl FileFragment {
     /// # }
     /// ```
     pub async fn physical_rows(&self) -> Result<usize> {
-        // Early versions that did not write the writer version also could write
-        // incorrect `physical_rows` values. So if we don't have a writer version,
-        // we should not use the cached value. On write, we update the values
-        // in the manifest, fixing the issue for future reads.
-        // See: https://github.com/lance-format/lance/issues/1531
-        if self.table.manifest.writer_version.is_some()
-            && let Some(physical_rows) = self.metadata.physical_rows
-        {
-            return Ok(physical_rows);
-        }
-
-        // Without a trustworthy cached count, a data file must supply the length.
-        if self.metadata.files.is_empty() {
-            return Err(Error::not_found(format!(
-                "Fragment {} does not contain any data",
-                self.id()
-            )));
-        };
-
-        // Just open any file. All of them should have same size.
-        let some_file = &self.metadata.files[0];
-        let reader = self
-            .open_reader(some_file, None, &FragReadConfig::default(), None)
-            .await?
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "The data file {} did not have any fields contained in the dataset schema",
-                    some_file.path
-                ))
-            })?;
-
-        Ok(reader.len() as usize)
+        self.read_context.physical_rows(&self.metadata).await
     }
 
     /// Validate this [`FileFragment`] and its persisted [`Fragment`] metadata.
@@ -579,14 +547,7 @@ impl FileFragment {
 
     /// Get the deletion vector for this fragment, using the cache if available.
     pub async fn get_deletion_vector(&self) -> Result<Option<Arc<DeletionVector>>> {
-        let Some(deletion_file) = self.metadata.deletion_file.as_ref() else {
-            return Ok(None);
-        };
-
-        let deletion_vector =
-            read_table_deletion_file(&self.table, self.id() as u64, deletion_file).await?;
-
-        Ok(Some(deletion_vector))
+        self.read_context.get_deletion_vector(&self.metadata).await
     }
 
     /// Take rows based on internal local row offsets
@@ -605,22 +566,10 @@ impl FileFragment {
         projection: &Schema,
         read_config: FragReadConfig,
     ) -> Result<RecordBatch> {
-        self.take_rows_with_io_stats(row_offsets, projection, read_config, None)
+        self.open(projection, read_config)
+            .await?
+            .take_rows(row_offsets)
             .await
-    }
-
-    pub(crate) async fn take_rows_with_io_stats(
-        &self,
-        row_offsets: &[u32],
-        projection: &Schema,
-        read_config: FragReadConfig,
-        io_stats: Option<Arc<dyn IoStatsRecorder>>,
-    ) -> Result<RecordBatch> {
-        let reader = self
-            .open_with_io_stats(projection, read_config, io_stats)
-            .await?;
-
-        reader.take_rows(row_offsets).await
     }
 }
 

@@ -79,8 +79,8 @@ fn first_unrepresentable(original: &ArrayRef, casted: &ArrayRef) -> Result<Optio
             };
             let original = cast_with_options(original, &layout, &STRICT)?;
             let hidden = hidden_list_values(&original)?;
-            let original = mask(list_values(&original)?, &hidden)?;
-            let casted = mask(list_values(casted)?, &hidden)?;
+            let original = mask(&visible_list_values(&original)?, &hidden)?;
+            let casted = mask(&visible_list_values(casted)?, &hidden)?;
             return first_unrepresentable(&original, &casted);
         }
         (from, to) if from.is_floating() && to.is_floating() => {
@@ -133,38 +133,19 @@ fn mask(array: &ArrayRef, hidden: &BooleanArray) -> Result<ArrayRef> {
 }
 
 /// Marks the items of a list that a reader cannot observe: the items of a null
-/// slot and, for a sliced list, the items outside the slice.
+/// slot. The mask lines up with [`visible_list_values`].
 ///
 /// A fixed size list keeps the items of a null slot and arrow copies them when
 /// it casts, so they have to be skipped or `[null, [1.5, 2.5]]` would be
 /// refused for an infinity under the null.
 fn hidden_list_values(array: &ArrayRef) -> Result<BooleanArray> {
-    let values_len = list_values(array)?.len();
-    let mut hidden = BooleanBufferBuilder::new(values_len);
+    let mut hidden = BooleanBufferBuilder::new(visible_list_values(array)?.len());
     match array.data_type() {
         DataType::List(_) | DataType::LargeList(_) => {
-            // A sliced list keeps its whole child array and only the offset
-            // window, so the items of the slots around the window are out of
-            // the array as well.
-            let offsets: Vec<usize> = match array.data_type() {
-                DataType::LargeList(_) => array
-                    .as_list::<i64>()
-                    .offsets()
-                    .iter()
-                    .map(|offset| *offset as usize)
-                    .collect(),
-                _ => array
-                    .as_list::<i32>()
-                    .offsets()
-                    .iter()
-                    .map(|offset| *offset as usize)
-                    .collect(),
-            };
-            hidden.append_n(offsets[0], true);
+            let offsets = list_offsets(array);
             for slot in 0..array.len() {
                 hidden.append_n(offsets[slot + 1] - offsets[slot], array.is_null(slot));
             }
-            hidden.append_n(values_len - offsets[array.len()], true);
         }
         DataType::FixedSizeList(_, _) => {
             let size = array.as_fixed_size_list().value_length() as usize;
@@ -179,6 +160,40 @@ fn hidden_list_values(array: &ArrayRef) -> Result<BooleanArray> {
         }
     }
     Ok(BooleanArray::new(hidden.finish(), None))
+}
+
+/// Returns the items inside the offset window of a list.
+///
+/// A sliced list keeps its whole child array and only the offset window.
+/// Whether a cast copies the items around the window depends on the arrow
+/// version, so both sides of a comparison are cut to their own window.
+fn visible_list_values(array: &ArrayRef) -> Result<ArrayRef> {
+    let values = list_values(array)?;
+    match array.data_type() {
+        DataType::List(_) | DataType::LargeList(_) => {
+            let offsets = list_offsets(array);
+            let start = offsets[0];
+            Ok(values.slice(start, offsets[array.len()] - start))
+        }
+        _ => Ok(values.clone()),
+    }
+}
+
+fn list_offsets(array: &ArrayRef) -> Vec<usize> {
+    match array.data_type() {
+        DataType::LargeList(_) => array
+            .as_list::<i64>()
+            .offsets()
+            .iter()
+            .map(|offset| *offset as usize)
+            .collect(),
+        _ => array
+            .as_list::<i32>()
+            .offsets()
+            .iter()
+            .map(|offset| *offset as usize)
+            .collect(),
+    }
 }
 
 fn list_values(array: &ArrayRef) -> Result<&ArrayRef> {

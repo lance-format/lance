@@ -512,7 +512,12 @@ impl BlobFile {
                     *prefetch = None;
                     return Ok(Bytes::new());
                 }
-                let remaining = (self.size - *cursor) as usize;
+                let remaining = self.size - *cursor;
+                let remaining = isize::try_from(remaining).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "blob read of {remaining} bytes exceeds the maximum buffer size"
+                    ))
+                })? as usize;
                 let held = prefetch
                     .as_ref()
                     .and_then(|w| w.slice_from(*cursor, remaining));
@@ -565,8 +570,8 @@ impl BlobFile {
                 if *cursor >= self.size || len == 0 {
                     return Ok(Bytes::new());
                 }
-                let remaining = (self.size - *cursor) as usize;
-                let read_len = len.min(remaining);
+                let remaining = self.size - *cursor;
+                let read_len = remaining.min(len as u64) as usize;
                 let prefix = prefetch
                     .as_ref()
                     .and_then(|p| p.slice_from(*cursor, read_len));
@@ -578,11 +583,11 @@ impl BlobFile {
 
                 let fetch_cursor = *cursor + prefix_len as u64;
                 let still_need = read_len - prefix_len;
-                let remaining = (self.size - fetch_cursor) as usize;
+                let remaining = self.size - fetch_cursor;
                 let fetch_len = if *buffer_size == 0 {
                     still_need
                 } else {
-                    remaining.min((*buffer_size).max(still_need))
+                    remaining.min((*buffer_size).max(still_need) as u64) as usize
                 };
                 let start = self.position.checked_add(fetch_cursor).ok_or_else(|| {
                     Error::invalid_input(format!(
@@ -746,7 +751,7 @@ impl BlobPrefetch {
         if cursor < self.start {
             return None;
         }
-        let offset = (cursor - self.start) as usize;
+        let offset = usize::try_from(cursor - self.start).ok()?;
         if offset >= self.bytes.len() {
             return None;
         }
@@ -823,6 +828,16 @@ mod tests {
         assert!(blob.read().await.unwrap().is_empty());
         assert!(blob.read_up_to(1).await.unwrap().is_empty());
         assert_eq!(blob.tell().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn blob_cursor_reads_one_byte_with_4gib_remaining() {
+        let (store, _) = recording_range_store(Bytes::from_static(b"xyz"));
+        let blob = BlobFile::new_packed(store, Path::from("blob"), 0, 1u64 << 32);
+        blob.set_buffer_size(2).await.unwrap();
+        assert_eq!(blob.read_up_to(1).await.unwrap().as_ref(), b"x");
+        assert_eq!(blob.tell().await.unwrap(), 1);
+        assert_eq!(blob.read_up_to(1).await.unwrap().as_ref(), b"y");
     }
 
     #[tokio::test]

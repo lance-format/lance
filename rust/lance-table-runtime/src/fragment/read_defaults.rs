@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 use lance_core::{Error, Result};
+use lance_io::scheduler::SchedulerConfig;
 
 /// Rows per output batch when neither the scan options nor
 /// `LANCE_DEFAULT_BATCH_SIZE` specify one.
@@ -64,18 +65,27 @@ pub static DEFAULT_FRAGMENT_READAHEAD: LazyLock<Option<usize>> = LazyLock::new(|
     )
 });
 
-// We want to support ~256 concurrent reads to maximize throughput on cloud storage systems
-// Our typical page size is 8MiB (though not all reads are this large yet due to offset buffers, validity buffers, etc.)
-// So we want to support 256 * 8MiB ~= 2GiB of queued reads
-const DEFAULT_IO_BUFFER_SIZE_VALUE: u64 = 2 * 1024 * 1024 * 1024;
+/// Size the default fragment window from the scan's read-ahead budget. Allow
+/// one fragment per 16 MiB (the default maximum physical I/O size). An
+/// unlimited byte budget uses the process default for this separate window.
+pub fn fragment_readahead_for_budget(io_buffer_size: u64) -> usize {
+    let bytes = if io_buffer_size == 0 {
+        SchedulerConfig::default_io_buffer_bytes()
+    } else {
+        io_buffer_size
+    };
+    (bytes / (16 << 20)).clamp(1, 128) as usize
+}
 
-pub static DEFAULT_IO_BUFFER_SIZE: LazyLock<u64> = LazyLock::new(|| {
-    parse_env_var(
-        "LANCE_DEFAULT_IO_BUFFER_SIZE",
-        &DEFAULT_IO_BUFFER_SIZE_VALUE.to_string(),
-    )
-    .unwrap_or(DEFAULT_IO_BUFFER_SIZE_VALUE)
-});
+/// Effective default for a newly planned scan. Preserve the scan default's
+/// first-use environment override while allowing automatic sizing to refresh.
+pub fn default_io_buffer_size() -> u64 {
+    static OVERRIDE: LazyLock<Option<u64>> = LazyLock::new(get_default_io_buffer_size_override);
+    OVERRIDE.unwrap_or_else(SchedulerConfig::default_io_buffer_bytes)
+}
+
+/// First-use snapshot retained for callers of the historical static.
+pub static DEFAULT_IO_BUFFER_SIZE: LazyLock<u64> = LazyLock::new(default_io_buffer_size);
 
 /// The user-set value of `LANCE_DEFAULT_IO_BUFFER_SIZE`, or `None` if the env var
 /// is unset or unparsable. Consult this from paths that have a sensible non-fixed
@@ -83,8 +93,86 @@ pub static DEFAULT_IO_BUFFER_SIZE: LazyLock<u64> = LazyLock::new(|| {
 /// precedence over that default. Re-reads the env var on each call so tests can
 /// mutate it.
 pub fn get_default_io_buffer_size_override() -> Option<u64> {
-    parse_env_var(
-        "LANCE_DEFAULT_IO_BUFFER_SIZE",
-        &DEFAULT_IO_BUFFER_SIZE_VALUE.to_string(),
-    )
+    parse_env_var("LANCE_DEFAULT_IO_BUFFER_SIZE", "automatic")
+}
+
+/// The I/O buffer of a read: `explicit` if set; else none when the read is
+/// admitted by a session read memory limit, whose admissions already count
+/// the bytes it has in flight; else the `LANCE_DEFAULT_IO_BUFFER_SIZE`
+/// override. `None` means the store's max bandwidth, and `Some(0)` no
+/// per-read buffer.
+pub fn io_buffer_size(explicit: Option<u64>, admitted: bool) -> Option<u64> {
+    explicit.or_else(|| {
+        if admitted {
+            Some(0)
+        } else {
+            get_default_io_buffer_size_override()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_io_buffer_size() {
+        assert_eq!(io_buffer_size(Some(4096), true), Some(4096));
+        assert_eq!(io_buffer_size(Some(4096), false), Some(4096));
+        assert_eq!(io_buffer_size(None, true), Some(0));
+        assert_eq!(
+            io_buffer_size(None, false),
+            get_default_io_buffer_size_override()
+        );
+    }
+
+    #[test]
+    fn scan_budget_environment_precedence() {
+        const CHILD: &str = "LANCE_TEST_SCAN_BUDGET_CHILD";
+        if let Some(expected) = std::env::var_os(CHILD) {
+            let expected = match expected.to_str().unwrap() {
+                "auto" => SchedulerConfig::default_io_buffer_bytes(),
+                bytes => bytes.parse().unwrap(),
+            };
+            assert_eq!(default_io_buffer_size(), expected);
+            assert_eq!(*DEFAULT_IO_BUFFER_SIZE, expected);
+            return;
+        }
+        // Each child observes its own initial environment without mutating
+        // the process-wide defaults of other tests.
+        let exe = std::env::current_exe().unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        for (setting, expected) in [
+            (None, "auto"),
+            (Some("bad"), "auto"),
+            (Some("0"), "0"),
+            (Some("4194304"), "4194304"),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", &name])
+                .env(CHILD, expected)
+                .env_remove("LANCE_DEFAULT_IO_BUFFER_SIZE");
+            if let Some(value) = setting {
+                cmd.env("LANCE_DEFAULT_IO_BUFFER_SIZE", value);
+            }
+            let child = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn fragment_window_tracks_budget() {
+        assert_eq!(fragment_readahead_for_budget(1), 1);
+        assert_eq!(fragment_readahead_for_budget(256 << 20), 16);
+        assert_eq!(fragment_readahead_for_budget(u64::MAX), 128);
+        assert_eq!(
+            fragment_readahead_for_budget(0),
+            fragment_readahead_for_budget(SchedulerConfig::default_io_buffer_bytes())
+        );
+    }
 }

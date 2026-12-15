@@ -18,6 +18,7 @@ use rstest::rstest;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -65,6 +66,35 @@ fn open_files_in_dir(directory: &Path) -> usize {
 #[case::background(false)]
 #[case::current_thread(true)]
 #[tokio::test(flavor = "current_thread")]
+async fn uring_range_above_4gib(#[case] current_thread: bool) -> Result<()> {
+    let offset = 1u64 << 32;
+    let file = NamedTempFile::new()?;
+    file.as_file().write_all_at(b"tail", offset)?;
+    let path = object_store::path::Path::from_filesystem_path(file.path())?;
+    let tracker = Arc::new(IOTracker::default());
+    let reader = if current_thread {
+        UringCurrentThreadReader::open(&path, 4096, None, tracker, None).await?
+    } else {
+        UringReader::open(&path, 4096, None, tracker, None).await?
+    };
+    assert_eq!(reader.size_u64().await?, offset + 4);
+    assert!(reader.get_range_u64(offset..offset).await?.is_empty());
+    if current_thread {
+        skip_if_no_thread_local_uring!();
+    } else {
+        skip_if_no_uring_workers!();
+    }
+    assert_eq!(
+        reader.get_range_u64(offset..offset + 4).await?.as_ref(),
+        b"tail"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::background(false)]
+#[case::current_thread(true)]
+#[tokio::test(flavor = "current_thread")]
 async fn test_reader_drop_closes_files(
     #[case] is_current_thread: bool,
     #[values(false, true)] is_deleted: bool,
@@ -77,9 +107,9 @@ async fn test_reader_drop_closes_files(
         let path = object_store::path::Path::from_filesystem_path(&file_path)?;
         let tracker = Arc::new(IOTracker::default());
         let reader = if is_current_thread {
-            UringCurrentThreadReader::open(&path, 4096, None, tracker).await?
+            UringCurrentThreadReader::open(&path, 4096, None, tracker, None).await?
         } else {
-            UringReader::open(&path, 4096, None, tracker).await?
+            UringReader::open(&path, 4096, None, tracker, None).await?
         };
         assert_eq!(open_files_in_dir(directory.path()), 1);
         if is_deleted {
@@ -124,7 +154,10 @@ async fn test_read_range() -> Result<()> {
 
     // Read a range in the middle
     let range = 1000..2000;
-    let data = reader.get_range(range.clone()).await.unwrap();
+    let data = reader
+        .get_range_u64(range.start as u64..range.end as u64)
+        .await
+        .unwrap();
     assert_eq!(data.as_ref(), &expected_data[range]);
 
     Ok(())
@@ -143,7 +176,10 @@ async fn test_read_multiple_ranges() -> Result<()> {
     // Read multiple ranges
     let ranges = vec![0..100, 500..600, 2000..3000];
     for range in ranges {
-        let data = reader.get_range(range.clone()).await.unwrap();
+        let data = reader
+            .get_range_u64(range.start as u64..range.end as u64)
+            .await
+            .unwrap();
         assert_eq!(data.as_ref(), &expected_data[range]);
     }
 
@@ -161,7 +197,7 @@ async fn test_file_size() -> Result<()> {
     let (store, path) = ObjectStore::from_uri(&uri).await?;
     let reader = store.open(&path).await?;
 
-    assert_eq!(reader.size().await.unwrap(), size);
+    assert_eq!(reader.size_u64().await.unwrap(), size as u64);
 
     Ok(())
 }
@@ -182,7 +218,10 @@ async fn test_concurrent_reads() -> Result<()> {
         let expected = expected_data.clone();
         tasks.push(tokio::spawn(async move {
             let range = (i * 1000)..((i + 1) * 1000);
-            let data = reader_clone.get_range(range.clone()).await.unwrap();
+            let data = reader_clone
+                .get_range_u64(range.start as u64..range.end as u64)
+                .await
+                .unwrap();
             assert_eq!(data.as_ref(), &expected[range]);
         }));
     }
@@ -226,15 +265,15 @@ async fn test_read_edge_cases() -> Result<()> {
     let reader = store.open(&path).await?;
 
     // Read from start
-    let data = reader.get_range(0..100).await.unwrap();
+    let data = reader.get_range_u64(0..100).await.unwrap();
     assert_eq!(data.as_ref(), &expected_data[0..100]);
 
     // Read to end
-    let data = reader.get_range(4000..4096).await.unwrap();
+    let data = reader.get_range_u64(4000..4096).await.unwrap();
     assert_eq!(data.as_ref(), &expected_data[4000..4096]);
 
     // Read single byte
-    let data = reader.get_range(2000..2001).await.unwrap();
+    let data = reader.get_range_u64(2000..2001).await.unwrap();
     assert_eq!(data.as_ref(), &expected_data[2000..2001]);
 
     Ok(())
@@ -302,7 +341,9 @@ async fn test_short_read_get_all() -> Result<()> {
 
     // Open with inflated known_size — the reader will think the file is 2x its real size
     let inflated_size = actual_size * 2;
-    let reader = store.open_with_size(&path, inflated_size).await?;
+    let reader = store
+        .open_with_size_u64(&path, inflated_size as u64)
+        .await?;
 
     // get_all() will submit a read for inflated_size bytes from an actual_size file.
     // The kernel reads actual_size bytes then returns 0 (EOF) — this should be an error.
@@ -328,7 +369,7 @@ async fn test_short_read_get_range_past_eof() -> Result<()> {
     // File is 8192 bytes; reading 4096..16384 hits EOF — this should be an error.
     let range_start = 4096;
     let range_end = actual_size * 2; // 16384, well past EOF
-    let result = reader.get_range(range_start..range_end).await;
+    let result = reader.get_range_u64(range_start..range_end as u64).await;
     assert!(
         result.is_err(),
         "range extending past EOF should return an error"
@@ -498,9 +539,10 @@ async fn test_queued_read_keeps_its_file_open() -> Result<()> {
     let (_, path) = ObjectStore::from_uri(&uri).await?;
 
     let reader =
-        UringCurrentThreadReader::open(&path, 4096, None, Arc::new(IOTracker::default())).await?;
+        UringCurrentThreadReader::open(&path, 4096, None, Arc::new(IOTracker::default()), None)
+            .await?;
     // The read is queued here and submitted only when the future is first polled.
-    let read = reader.get_range(0..4096);
+    let read = reader.get_range_u64(0..4096);
     drop(reader);
     assert_eq!(
         open_files_in_dir(directory.path()),

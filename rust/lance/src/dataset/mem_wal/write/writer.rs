@@ -4,15 +4,20 @@
 //! Shard writer lifecycle and write coordination.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use arrow_array::RecordBatch;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, RecordBatch,
+    StructArray,
+};
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
-use lance_core::memory::{Component, register_component};
-use lance_core::{Error, Result};
+use lance_core::memory::{Component, MemoryObserver, register_component};
+use lance_core::{Error, FenceReason, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
 use log::{debug, info, warn};
@@ -38,10 +43,12 @@ use super::stats::{
     MemTableStats, SharedWriteStats, WalStats, WriteStatsSnapshot, new_shared_stats,
 };
 use super::tasks::TaskExecutor;
+use crate::Dataset;
 use crate::dataset::DATA_DIR;
 use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::MemTableScanner;
+use crate::dataset::mem_wal::arrow_schema_with_field_ids;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::memtable::MemTable;
@@ -70,6 +77,43 @@ pub struct WriteResult {
 pub(super) struct FrozenMemTable {
     pub(super) memtable: Arc<MemTable>,
     pub(super) flushed_at_ms: Option<u64>,
+}
+
+/// The two allocations a reader can retain independently after a flush.
+#[derive(Clone)]
+pub(super) struct RetiredMemTable {
+    batches: Weak<BatchStore>,
+    indexes: Option<Weak<IndexStore>>,
+}
+
+impl RetiredMemTable {
+    fn of(memtable: &MemTable) -> Self {
+        Self {
+            batches: Arc::downgrade(&memtable.batch_store()),
+            indexes: memtable.indexes_arc().as_ref().map(Arc::downgrade),
+        }
+    }
+
+    fn has_live_store(&self) -> bool {
+        self.batches.strong_count() > 0
+            || self
+                .indexes
+                .as_ref()
+                .is_some_and(|index| index.strong_count() > 0)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        let batches = self
+            .batches
+            .upgrade()
+            .map_or(0, |store| store.retained_bytes());
+        let indexes = self
+            .indexes
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0, |store| store.resident_bytes());
+        batches.saturating_add(indexes)
+    }
 }
 
 /// What one shard holds in memory: detached size handles, plus the flush a
@@ -110,6 +154,8 @@ pub(super) struct ResidentMemTables {
     /// [`ShardMemory::retained_bytes`] alongside
     /// [`ShardMemory::unflushed_bytes`].
     pub(super) grace: Vec<InMemoryMemTableRef>,
+    /// No longer queryable by the writer; existing readers may still hold data.
+    pub(super) retired: Vec<RetiredMemTable>,
     /// The oldest flush still outstanding, or `None` when none is.
     ///
     /// Deliberately not backfilled with the active memtable's watcher. That
@@ -143,9 +189,123 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
         active: Some(in_memory_ref(&state.memtable)),
         frozen: refs(frozen),
         grace: refs(grace),
+        retired: state
+            .retired_memtables
+            .iter()
+            .filter(|memtable| memtable.has_live_store())
+            .cloned()
+            .collect(),
         // Oldest first, so the front of the queue is what a waiter parks on.
         oldest_flush: state.frozen_flush_watchers.front().cloned(),
     }));
+}
+
+/// Copy every column of `prepared` into memory of its own when Blob v2
+/// preparation replaced any column.
+///
+/// The columns it keeps, including children reused inside a rebuilt struct or
+/// list, still share memory with the dropped payloads: one IPC message body, or
+/// one owner for buffers imported through the C data interface. The MemTable
+/// would then keep every payload until it flushes. Addresses cannot tell which
+/// buffers share an owner, so every column is copied; batches with nothing
+/// replaced, as in tables without Blob v2 fields, are returned as they are.
+fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
+    let unchanged = input.num_columns() == prepared.num_columns()
+        && input
+            .columns()
+            .iter()
+            .zip(prepared.columns())
+            .all(|(before, after)| Arc::ptr_eq(before, after));
+    if unchanged {
+        return Ok(prepared);
+    }
+    let columns = prepared
+        .columns()
+        .iter()
+        .map(|column| own_array(column.as_ref()))
+        .collect::<Vec<_>>();
+    Ok(RecordBatch::try_new(prepared.schema(), columns)?)
+}
+
+/// Copy `array`'s rows into new buffers. `MutableArrayData` keeps view arrays
+/// pointing at their source data buffers, so views (also nested) are then
+/// compacted with `gc`, which copies only the bytes each view references.
+/// Dictionary values arrive in their own IPC messages and stay shared.
+fn own_array(array: &dyn Array) -> ArrayRef {
+    compact_views(deep_copy_array_sliced(array))
+}
+
+fn compact_views(array: ArrayRef) -> ArrayRef {
+    if !contains_views(array.data_type()) {
+        return array;
+    }
+    match array.data_type() {
+        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
+        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
+        DataType::Struct(_) => {
+            let array = array.as_struct();
+            let columns = array.columns().iter().cloned().map(compact_views).collect();
+            Arc::new(StructArray::new(
+                array.fields().clone(),
+                columns,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::List(field) => {
+            let array = array.as_list::<i32>();
+            let values = compact_views(array.values().clone());
+            Arc::new(ListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let array = array.as_list::<i64>();
+            let values = compact_views(array.values().clone());
+            Arc::new(LargeListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let array = array.as_fixed_size_list();
+            let values = compact_views(array.values().clone());
+            Arc::new(FixedSizeListArray::new(
+                field.clone(),
+                *size,
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let array = array.as_map();
+            let entries = compact_views(Arc::new(array.entries().clone()));
+            Arc::new(MapArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                entries.as_struct().clone(),
+                array.nulls().cloned(),
+                *ordered,
+            ))
+        }
+        _ => array,
+    }
+}
+
+fn contains_views(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_views(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_views(field.data_type())),
+        _ => false,
+    }
 }
 
 /// The bytes a MemTable-mode writer holds, for the memory gauges.
@@ -177,6 +337,7 @@ pub(super) struct WriterState {
     /// flush or WAL replay on reopen); swept after the grace by
     /// [`sweep_expired_frozen`].
     pub(super) frozen_memtables: VecDeque<FrozenMemTable>,
+    retired_memtables: Vec<RetiredMemTable>,
     /// Flag to prevent duplicate memtable flush requests.
     flush_requested: bool,
     /// Current memtable's claimed WAL-size threshold crossings.
@@ -184,6 +345,28 @@ pub(super) struct WriterState {
     /// Last write-path interval trigger. Its boundary is resolved when handled,
     /// so this recovers sequential-write latency without defeating group commit.
     last_wal_flush_trigger_time: u64,
+}
+
+impl WriterState {
+    /// Move read allocations into weak accounting with the next memory publish.
+    pub(super) fn retire_frozen(
+        &mut self,
+        should_retire: impl Fn(&FrozenMemTable) -> bool,
+    ) -> bool {
+        let before = self.frozen_memtables.len();
+        self.retired_memtables
+            .retain(RetiredMemTable::has_live_store);
+        let retired = &mut self.retired_memtables;
+        self.frozen_memtables.retain(|frozen| {
+            if should_retire(frozen) {
+                retired.push(RetiredMemTable::of(&frozen.memtable));
+                false
+            } else {
+                true
+            }
+        });
+        self.frozen_memtables.len() != before
+    }
 }
 
 /// Capture a point-in-time handle to one in-memory memtable (active or frozen
@@ -434,7 +617,8 @@ impl SharedWriterState {
             let prepared = async {
                 let mut prepared = Vec::with_capacity(batches.len());
                 for batch in batches {
-                    prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                    let output = preprocessor.preprocess_batch(&batch).await?;
+                    prepared.push(own_prepared_columns(&batch, output)?);
                 }
                 preprocessor.finish().await?;
                 Ok(prepared)
@@ -461,7 +645,8 @@ impl SharedWriterState {
         let prepared = async {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
-                prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                let output = preprocessor.preprocess_batch(&batch).await?;
+                prepared.push(own_prepared_columns(&batch, output)?);
             }
             Ok(prepared)
         }
@@ -671,14 +856,15 @@ impl SharedWriterState {
             return Ok(FreezeOutcome::Settled);
         }
 
-        let should_flush = memtable_reached_flush_threshold(
-            &state.memtable,
-            self.config.max_memtable_size,
-            self.config.max_memtable_rows,
-            self.config.max_unflushed_memtable_bytes,
-            incoming_batches,
-            incoming_rows,
-        );
+        let should_flush = self.target_from_previous_epoch(&state.memtable.batch_store())
+            || memtable_reached_flush_threshold(
+                &state.memtable,
+                self.config.max_memtable_size,
+                self.config.max_memtable_rows,
+                self.config.max_unflushed_memtable_bytes,
+                incoming_batches,
+                incoming_rows,
+            );
 
         if !should_flush {
             return Ok(FreezeOutcome::Settled);
@@ -692,8 +878,9 @@ impl SharedWriterState {
         }
 
         state.flush_requested = true;
-        self.freeze_memtable(state)?;
+        let frozen = self.freeze_memtable(state);
         state.flush_requested = false;
+        frozen?;
         Ok(FreezeOutcome::Settled)
     }
 
@@ -705,6 +892,15 @@ impl SharedWriterState {
             Some(controller) => controller.may_freeze_memtable(),
             None => true,
         }
+    }
+
+    /// A predecessor may already have materialized its reserved target, even
+    /// if no data file was visible at replay. Freeze the recovered rows before
+    /// admitting new ones so the target keeps the same ordered WAL contents.
+    fn target_from_previous_epoch(&self, batch_store: &BatchStore) -> bool {
+        batch_store
+            .target()
+            .is_some_and(|target| target.creator_epoch < self.epoch)
     }
 
     /// Whether a put of this shape can only land after a freeze — the predicate
@@ -722,15 +918,16 @@ impl SharedWriterState {
         if active.batch_store.is_empty() {
             return false;
         }
-        fill_reached_flush_threshold(
-            &active.batch_store,
-            active.resident_bytes(),
-            self.config.max_memtable_size,
-            self.config.max_memtable_rows,
-            self.config.max_unflushed_memtable_bytes,
-            incoming_batches,
-            incoming_rows,
-        )
+        self.target_from_previous_epoch(&active.batch_store)
+            || fill_reached_flush_threshold(
+                &active.batch_store,
+                active.resident_bytes(),
+                self.config.max_memtable_size,
+                self.config.max_memtable_rows,
+                self.config.max_unflushed_memtable_bytes,
+                incoming_batches,
+                incoming_rows,
+            )
     }
 
     /// Check whether the current memtable crossed a WAL size or time threshold.
@@ -905,7 +1102,10 @@ impl ShardWriter {
     /// `schema` should carry each field's id under `lance:field_id` in its
     /// field metadata; without them a replayed entry is matched by name, which
     /// a rename loses.
-    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
+    ///
+    /// A writer with a memtable is refused with an invalid-input error while
+    /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
+    /// its flushes could run.
     pub async fn open(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -921,11 +1121,33 @@ impl ShardWriter {
             config,
             schema,
             index_specs,
+            None,
         ))
         .await
     }
 
-    /// Body of [`Self::open`].
+    pub(in crate::dataset::mem_wal) async fn open_with_dataset(
+        dataset: &Dataset,
+        mut config: ShardWriterConfig,
+        index_specs: Vec<MemIndexSpec>,
+    ) -> Result<Self> {
+        // Derived generations use the same storage identity and store registry.
+        config.store_params = dataset.store_params().cloned();
+        config.session = Some(dataset.session());
+        let store = dataset.object_store(None).await?;
+        Box::pin(Self::open_inner(
+            store,
+            dataset.branch_location().path,
+            dataset.uri().to_string(),
+            config,
+            Arc::new(arrow_schema_with_field_ids(dataset.schema())),
+            index_specs,
+            Some(dataset.clone()),
+        ))
+        .await
+    }
+
+    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     async fn open_inner(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -933,7 +1155,15 @@ impl ShardWriter {
         config: ShardWriterConfig,
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
+        base_dataset: Option<Dataset>,
     ) -> Result<Self> {
+        // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
+        // handler gives up on an invalid value for good; refuse the writer
+        // before it claims the shard or accepts a single put instead. A
+        // WAL-only writer flushes no memtable.
+        if config.enable_memtable {
+            MemoryObserver::global()?;
+        }
         if !config.enable_memtable && !index_specs.is_empty() {
             return Err(Error::invalid_input(
                 "indexes require enable_memtable = true; \
@@ -1074,9 +1304,11 @@ impl ShardWriter {
 
         // Fence the predecessor before replay (see `write_fence_sentinel`).
         // Epoch 1 is a fresh shard with no predecessor to fence.
-        if epoch >= 2 {
-            wal_appender.write_fence_sentinel().await?;
-        }
+        let fence_position = if epoch >= 2 {
+            Some(wal_appender.write_fence_sentinel().await?)
+        } else {
+            None
+        };
 
         // Create WAL flusher backed by the shared appender.
         // Build the cursors from *this writer's* config. `durable_write` is what
@@ -1104,8 +1336,10 @@ impl ShardWriter {
                 object_store.clone(),
                 base_path,
                 base_uri,
+                base_dataset,
                 shard_id,
                 epoch,
+                fence_position,
                 manifest_store.clone(),
                 stats.clone(),
                 &task_executor,
@@ -1147,8 +1381,10 @@ impl ShardWriter {
         object_store: Arc<ObjectStore>,
         base_path: Path,
         base_uri: String,
+        base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
+        fence_position: Option<u64>,
         manifest_store: Arc<ShardManifestStore>,
         stats: SharedWriteStats,
         task_executor: &Arc<TaskExecutor>,
@@ -1180,13 +1416,14 @@ impl ShardWriter {
             MemTableFlusher::new(
                 object_store.clone(),
                 base_path.clone(),
-                base_uri.clone(),
+                base_uri,
                 config.dir_id.clone(),
                 shard_id,
                 manifest_store.clone(),
             )
             .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
+            .with_storage_context(config.store_params.clone(), config.session.clone())
+            .with_base_dataset(base_dataset),
         );
 
         // Replay any WAL entries written after the last successfully-flushed
@@ -1200,6 +1437,7 @@ impl ShardWriter {
         let ReplayResult {
             active: memtable,
             next_wal_position,
+            used_prefetch,
         } = replay_memtable_from_wal(
             object_store.clone(),
             base_path.clone(),
@@ -1207,6 +1445,7 @@ impl ShardWriter {
             shard_id,
             epoch,
             manifest,
+            fence_position,
             manifest.current_generation,
             make_bound_memtable,
             &schema.pk_columns,
@@ -1219,28 +1458,24 @@ impl ShardWriter {
         )
         .await?;
 
+        // A ready read can predate a successor's claim and WAL cleanup.
+        if used_prefetch {
+            manifest_store.check_fenced(epoch).await?;
+        }
+
         // Publish the read cursor once, now that replay knows the tip. The
         // tailer used to write this per entry, but a tailer holds no claim;
         // here it rides the epoch holder's normal commit path. Best-effort:
         // it is a hint for other readers, and `position_hint_seed` already
         // tolerates it lagging behind `replay_after_wal_entry_position`.
-        let replayed_through = next_wal_position.saturating_sub(1);
-        if replayed_through > manifest.wal_entry_position_last_seen
-            && let Err(error) = manifest_store
-                .commit_update(epoch, |current| ShardManifest {
-                    version: current.next_version(),
-                    wal_entry_position_last_seen: current
-                        .wal_entry_position_last_seen
-                        .max(replayed_through),
-                    ..current.clone()
-                })
-                .await
-        {
-            warn!(
-                "failed to publish WAL read cursor {} for shard {}: {}",
-                replayed_through, shard_id, error
-            );
-        }
+        Self::publish_replay_cursor(
+            &manifest_store,
+            manifest,
+            epoch,
+            next_wal_position.saturating_sub(1),
+            used_prefetch,
+        )
+        .await?;
 
         // Mark the active memtable's replayed batches durable. They came *from*
         // the WAL, and replay has already re-derived its indexes over them.
@@ -1284,6 +1519,7 @@ impl ShardWriter {
             last_flushed_wal_entry_position: initial_covered_wal_entry_position,
             frozen_flush_watchers: VecDeque::new(),
             frozen_memtables: VecDeque::new(),
+            retired_memtables: Vec::new(),
             flush_requested: false,
             wal_flush_trigger_count: 0,
             last_wal_flush_trigger_time: 0,
@@ -1294,19 +1530,6 @@ impl ShardWriter {
         let state = Arc::new(RwLock::new(state));
 
         let (memtable_flush_tx, memtable_flush_rx) = mpsc::unbounded_channel();
-
-        let flusher = Arc::new(
-            MemTableFlusher::new(
-                object_store.clone(),
-                base_path.clone(),
-                base_uri,
-                config.dir_id.clone(),
-                shard_id,
-                manifest_store,
-            )
-            .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
-        );
 
         // Background WAL flush handler — parallel WAL I/O + index updates.
         let wal_handler = WalFlushHandler::new(
@@ -1399,6 +1622,38 @@ impl ShardWriter {
             writer_state,
             backpressure,
         })
+    }
+
+    async fn publish_replay_cursor(
+        manifest_store: &ShardManifestStore,
+        manifest: &ShardManifest,
+        epoch: u64,
+        replayed_through: u64,
+        used_prefetch: bool,
+    ) -> Result<()> {
+        if replayed_through > manifest.wal_entry_position_last_seen
+            && let Err(error) = manifest_store
+                .commit_update(epoch, |current| ShardManifest {
+                    version: current.next_version(),
+                    wal_entry_position_last_seen: current
+                        .wal_entry_position_last_seen
+                        .max(replayed_through),
+                    ..current.clone()
+                })
+                .await
+        {
+            // A successor can claim the shard after the final replay check.
+            if used_prefetch && error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) {
+                return Err(error);
+            }
+            warn!(
+                "failed to publish WAL read cursor {} for shard {}: {}",
+                replayed_through,
+                manifest_store.shard_id(),
+                error
+            );
+        }
+        Ok(())
     }
 
     fn open_wal_only_mode(

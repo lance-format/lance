@@ -16,6 +16,7 @@ on:
       - Cargo.toml
       - rust/**/Cargo.toml
       - .github/workflows/rust-no-lock.yml
+      - ci/install_mold.sh
 
 permissions:
   contents: read
@@ -32,7 +33,7 @@ jobs:
   build-no-lock:
     if: github.event_name != 'schedule' || github.repository == 'lance-format/lance'
     runs-on: ubuntu-24.04
-    # ~13 min on the 32-core runner; the 4-core runner is several times slower.
+    # Leave time for a cold build with reduced parallelism on the standard runner.
     timeout-minutes: 120
     env:
       # Need up-to-date compilers for kernels
@@ -47,18 +48,51 @@ jobs:
       # Remove Cargo.lock to force a fresh resolution
       - name: Remove Cargo.lock
         run: rm -f Cargo.lock
-      # Only the nightly run on main saves the cache, so PRs reuse it without
-      # filling the repo's cache quota with large all-features builds.
+      # Cache Cargo dependencies to leave runner disk space for the full build.
+      # Only nightly runs on main save the cache.
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
         with:
-          shared-key: no-lock
+          shared-key: no-lock-dependencies
+          cache-targets: false
+          cache-bin: false
           save-if: ${{ github.event_name == 'schedule' }}
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - name: Install protoc
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
         with:
           tool: protoc
       - name: Build all
+        env:
+          # Serialize Cargo jobs to leave memory headroom for compilation and linking.
+          CARGO_BUILD_JOBS: "1"
+          # This build only checks that tests and benches link. Retaining symbols
+          # in every executable can fill the runner disk before the last link.
+          CARGO_PROFILE_CI_DEBUG: "0"
+          CARGO_PROFILE_CI_STRIP: symbols
         run: |
+          printf 'Checkout: %s (tree %s)\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+          printf 'Runner logical CPUs: %s\n' "$(nproc)"
+          df -h .
+
+          sample_resources() {
+            local memory disk
+            memory=$(free -m | awk '/^Mem:/ { print "memory_available=" $7, "memory_total=" $2 }')
+            disk=$(df -m --output=used,avail . | awk 'NR == 2 { print "disk_used=" $1, "disk_available=" $2 }')
+            printf 'Runner resources (MiB): %s %s\n' "$memory" "$disk"
+          }
+
+          # Keep samples in the build log even if the runner cannot run a later step.
+          sample_resources
+          (
+            while sleep 30 >/dev/null 2>&1; do
+              sample_resources
+            done
+          ) &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true
+                wait "$sampler_pid" 2>/dev/null || true
+                sample_resources' EXIT
+
           ALL_FEATURES=`cargo metadata --format-version=1 --no-deps | jq -r '.packages[] | .features | keys | .[]' | grep -v -e protoc | sort | uniq | paste -s -d "," -`
           cargo build --profile ci --benches --features ${ALL_FEATURES} --tests

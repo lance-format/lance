@@ -7,6 +7,7 @@ from typing import Any, Optional, Union
 
 import pyarrow as pa
 
+from lance.dependencies import _PANDAS_AVAILABLE
 from lance.dependencies import numpy as np
 
 from ..lance import BFloat16
@@ -123,18 +124,22 @@ class BFloat16Type(pa.ExtensionType):
         return BFloat16Scalar
 
     def to_pandas_dtype(self):
+        if not _PANDAS_AVAILABLE:
+            raise ModuleNotFoundError(
+                "BFloat16Type.to_pandas_dtype requires the 'pandas' module to be "
+                "installed"
+            )
         return PandasBFloat16Type()
 
 
-try:
+if _PANDAS_AVAILABLE:
+    from pandas import isna
     from pandas.api.extensions import (
         ExtensionArray,
         ExtensionDtype,
         register_extension_dtype,
     )
-except ImportError:
-    pass
-else:
+
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
     class PandasBFloat16Type(ExtensionDtype):
@@ -184,6 +189,47 @@ else:
 
         def __len__(self):
             return len(self.data)
+
+        @property
+        def nbytes(self):
+            return self.data.nbytes
+
+        def take(self, indices, *, allow_fill=False, fill_value=None):
+            indices = np.asarray(indices, dtype=np.intp)
+            n = len(self)
+            if allow_fill:
+                if not isna(fill_value):
+                    raise ValueError(
+                        "PandasBFloat16Array only supports null as fill_value"
+                    )
+                if (indices < -1).any():
+                    raise ValueError(
+                        "Invalid value in 'indices'. Must be all >= -1 "
+                        "when allow_fill is True"
+                    )
+                mask = indices == -1
+                if (indices >= n).any():
+                    raise IndexError("indices are out-of-bounds")
+                take_indices = pa.array(indices, mask=mask)
+            else:
+                if ((indices < -n) | (indices >= n)).any():
+                    raise IndexError("indices are out-of-bounds")
+                take_indices = pa.array(np.where(indices < 0, indices + n, indices))
+            return PandasBFloat16Array(self.data.take(take_indices))
+
+        def copy(self):
+            # Arrow arrays are immutable, so sharing the buffers is safe.
+            return PandasBFloat16Array(self.data)
+
+        @classmethod
+        def _concat_same_type(cls, to_concat):
+            chunks = []
+            for array in to_concat:
+                if isinstance(array.data, pa.ChunkedArray):
+                    chunks.extend(array.data.chunks)
+                else:
+                    chunks.append(array.data)
+            return PandasBFloat16Array(pa.chunked_array(chunks, type=BFloat16Type()))
 
         def isna(self):
             return self.data.is_null().to_numpy(zero_copy_only=False)

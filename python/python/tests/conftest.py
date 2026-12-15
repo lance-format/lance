@@ -43,6 +43,32 @@ def stage_progress_values(events, stage):
     ]
 
 
+def assert_progress_memory(events, observed=None):
+    from lance.progress import MemorySnapshot
+
+    if observed is None:
+        observed = os.environ.get("LANCE_MEMORY_OBSERVE", "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        )
+    observed = observed and sys.platform == "linux"
+    assert events
+    for event in events:
+        if not observed:
+            assert event.memory is None
+            continue
+        assert isinstance(event.memory, MemorySnapshot)
+        assert event.memory.rss_bytes > 0
+        for value in (event.memory.cgroup_bytes, event.memory.cgroup_limit_bytes):
+            assert value is None or isinstance(value, int) and value >= 0
+        if event.event == "complete":
+            assert event.memory.peak_bytes >= event.memory.rss_bytes
+        else:
+            assert event.memory.peak_bytes is None
+
+
 @pytest.fixture
 def enable_unstable_data_overlay_files(monkeypatch):
     monkeypatch.setenv("LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES", "1")

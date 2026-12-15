@@ -4,11 +4,11 @@
 use super::super::IVFIndex;
 use super::native_storage_tests::native_fixture;
 use super::*;
-use async_trait::async_trait;
 use lance_core::cache::{
     CacheCodec, CacheEntry, CacheKey, CacheLoader, CacheNamespace, InternalCacheKey, KeyBuilder,
     MokaCacheBackend,
 };
+use lance_derive::async_trait;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::planes::PlaneKey;
 use std::sync::Mutex;

@@ -33,11 +33,8 @@ pub fn flat_full_text_search(
     };
 
     match batches[0][doc_col].data_type() {
-        DataType::Utf8 => {
-            do_flat_full_text_search::<i32>(batches, doc_col, query, tokenizer, phrase_slop)
-        }
-        DataType::LargeUtf8 => {
-            do_flat_full_text_search::<i64>(batches, doc_col, query, tokenizer, phrase_slop)
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            do_flat_full_text_search(batches, doc_col, query, tokenizer, phrase_slop)
         }
         DataType::List(_) => {
             do_flat_full_text_search_list::<i32>(batches, doc_col, query, tokenizer, phrase_slop)
@@ -52,7 +49,7 @@ pub fn flat_full_text_search(
     }
 }
 
-pub(super) fn do_flat_full_text_search<Offset: OffsetSizeTrait>(
+pub(super) fn do_flat_full_text_search(
     batches: &[&RecordBatch],
     doc_col: &str,
     query: &str,
@@ -65,12 +62,14 @@ pub(super) fn do_flat_full_text_search<Offset: OffsetSizeTrait>(
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
 
     for batch in batches {
-        let row_id_array = batch[ROW_ID].as_primitive::<UInt64Type>();
-        let doc_array = batch[doc_col].as_string::<Offset>();
-        for i in 0..row_id_array.len() {
-            let doc = doc_array.value(i);
+        let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
+        let doc_array = &batch[doc_col];
+        for (doc, row_id) in iter_str_array(doc_array).zip(row_id_array.values()) {
+            let Some(doc) = doc else {
+                continue;
+            };
             if document_matches_flat_query(doc, &mut tokenizer, &query_tokens, phrase_slop)? {
-                results.push(row_id_array.value(i));
+                results.push(*row_id);
             }
         }
     }
@@ -91,10 +90,10 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
 
     for batch in batches {
-        let row_id_array = batch[ROW_ID].as_primitive::<UInt64Type>();
+        let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
         let doc_array = batch[doc_col].as_list::<ListOffset>();
         match doc_array.value_type() {
-            DataType::Utf8 | DataType::LargeUtf8 => {}
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
             data_type => {
                 return Err(Error::invalid_input(format!(
                     "unsupported list item data type {} for inverted index",
@@ -241,7 +240,7 @@ pub(super) fn tokenize_and_count(
     phrase_slop: Option<u32>,
 ) -> SendableRecordBatchStream {
     let discount_overlaps = tokenizer.discount_overlaps();
-    let mut output_fields: Vec<Arc<Field>> = vec![ROW_ID_SCHEMA.fields()[0].clone()];
+    let mut output_fields: Vec<Arc<Field>> = vec![ROW_ADDR_SCHEMA.fields()[0].clone()];
     output_fields.extend((0..coordinate_rank).map(|rank| {
         Arc::new(Field::new(
             doc_index_storage_column(rank),
@@ -284,7 +283,7 @@ pub(super) fn tokenize_and_count(
                 // thread is invisible to the caller's poll timer otherwise).
                 let start = std::time::Instant::now();
                 let batch = batch?;
-                let row_id_array = batch[ROW_ID].as_primitive::<UInt64Type>();
+                let row_id_array = batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
                 let input_doc_indices = (0..coordinate_rank)
                     .map(|rank| {
                         let column_name = doc_index_storage_column(rank);
@@ -486,7 +485,7 @@ pub(super) fn tokenize_and_count_list<ListOffset: OffsetSizeTrait>(
 ) -> DataFusionResult<()> {
     let doc_array = doc_col.as_list::<ListOffset>();
     match doc_array.value_type() {
-        DataType::Utf8 | DataType::LargeUtf8 => {}
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
         data_type => {
             return Err(datafusion_common::DataFusionError::Execution(format!(
                 "unsupported list item data type {} for flat full text search",
@@ -590,7 +589,7 @@ pub(in super::super) async fn tokenize_and_blend_multi(
                 let start = std::time::Instant::now();
                 let batch = batch?;
                 let num_rows = batch.num_rows();
-                let row_id_array = batch[ROW_ID].as_primitive::<UInt64Type>();
+                let row_id_array = batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
 
                 // Dense `(row, column)`-strided scratch, freed with the batch:
                 // whether a row is retained depends on all of its columns, so every
@@ -723,7 +722,8 @@ pub(in super::super) async fn collect_flat_stats_multi(
                 let start = std::time::Instant::now();
                 let batch = batch?;
                 let num_rows = batch.num_rows();
-                let row_id_array = batch[ROW_ID].as_primitive::<UInt64Type>();
+                let row_id_array =
+                    batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
 
                 let mut all_tokens = vec![0u64; num_rows * num_columns];
                 let mut counts = vec![0u64; num_rows * num_columns * num_terms];
@@ -779,7 +779,7 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
     doc_col_indices: Arc<Vec<usize>>,
     weights: Arc<Vec<f32>>,
     emit_mask: Option<Arc<RowAddrMask>>,
-    require_all_terms: bool,
+    scoring: super::super::query::CombinedFieldsScoring,
     scorer: Arc<super::super::scorer::CombinedFieldsBM25Scorer>,
     target_batch_size: usize,
     elapsed_compute: Option<Time>,
@@ -802,7 +802,8 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
                 let start = std::time::Instant::now();
                 let batch = batch?;
                 let num_rows = batch.num_rows();
-                let row_id_array = batch[ROW_ID].as_primitive::<UInt64Type>();
+                let row_id_array =
+                    batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
 
                 let mut all_tokens = vec![0u64; num_rows * num_columns];
                 let mut counts = vec![0u64; num_rows * num_columns * num_terms];
@@ -847,7 +848,7 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
                             *tf += weight * row_counts[base + term] as f32;
                         }
                     }
-                    let matches = if require_all_terms {
+                    let matches = if scoring.operator == super::super::query::Operator::And {
                         term_freqs.iter().all(|tf| *tf > 0.0)
                     } else {
                         term_freqs.iter().any(|tf| *tf > 0.0)
@@ -864,7 +865,7 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
                         .sum();
                     if score > 0.0 {
                         row_ids.append_value(row_id);
-                        scores.append_value(score);
+                        scores.append_value(scoring.scale_score(score)?);
                     }
                 }
 
@@ -927,7 +928,7 @@ fn count_column_into(
         }
     };
     match doc_col.data_type() {
-        DataType::Utf8 | DataType::LargeUtf8 => {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             for (row, doc) in iter_str_array(doc_col.as_ref()).enumerate() {
                 if let Some(doc) = doc {
                     record(row, doc);
@@ -1055,7 +1056,7 @@ pub(super) fn flat_bm25_score(
     });
     let query_groups = query_position_groups(query_tokens, phrase_slop.is_some());
 
-    let mut row_ids_iter = counted_input[ROW_ID]
+    let mut row_ids_iter = counted_input[fts_identity_column_of(counted_input)]
         .as_primitive::<UInt64Type>()
         .values()
         .iter()
@@ -1135,7 +1136,13 @@ pub(super) fn flat_bm25_score(
         columns.push(Arc::new(builder.finish()) as ArrayRef);
     }
     columns.push(Arc::new(scores) as ArrayRef);
-    let batch = RecordBatch::try_new(fts_schema(document_granularity), columns)?;
+    let batch = RecordBatch::try_new(
+        fts_schema(
+            document_granularity,
+            fts_identity_domain_of(counted_input.schema_ref()),
+        ),
+        columns,
+    )?;
     Ok(batch)
 }
 
@@ -1345,6 +1352,9 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     MemBM25Scorer,
     Option<Arc<PreparedBm25Query>>,
 )> {
+    // This side scores the rows it was handed, so it emits the identity they
+    // carry; the indexed sibling it is unioned with agrees by construction.
+    let input_domain = fts_identity_domain_of(input.schema().as_ref());
     // 1. Canonical prepared-query replay (exact or fuzzy, e.g. distributed flat).
     if let Some(prepared) = fuzzy.prepared_query {
         let FlatBm25SearchOptions {
@@ -1355,7 +1365,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
             boost,
             phrase_slop,
         } = options;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, input_domain);
         let prepared_scorer = prepared.scorer().as_ref().clone();
         if prepared.tokens().is_empty()
             || (operator == Operator::And && !prepared.has_all_query_positions())
@@ -1450,7 +1460,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         boost,
         phrase_slop,
     } = options;
-    let output_schema = fts_schema(document_granularity);
+    let output_schema = fts_schema(document_granularity, input_domain);
     let pre_await_start = std::time::Instant::now();
     let source_tokens = try_collect_query_tokens(&query, &mut query_tokenizer)?;
     if source_tokens.is_empty() || fuzzy.max_expansions == 0 {
@@ -1481,22 +1491,16 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         .with_max_expansions(fuzzy.max_expansions)
         .with_prefix_length(fuzzy.prefix_length)
         .with_phrase_slop(phrase_slop);
-    let mut grouped = BTreeMap::<u32, (u32, Vec<String>)>::new();
+    let mut grouped = BTreeMap::<u32, BTreeSet<&str>>::new();
     for idx in 0..source_tokens.len() {
         let group = source_tokens.position_for_query(idx, phrase_slop.is_some());
-        let pos = source_tokens.position(idx);
-        let term = source_tokens.get_token(idx);
-        let entry = grouped.entry(group).or_insert_with(|| (pos, Vec::new()));
-        if !entry.1.iter().any(|existing| existing == term) {
-            entry.1.push(term.to_string());
-        }
+        grouped
+            .entry(group)
+            .or_default()
+            .insert(source_tokens.get_token(idx));
     }
-    let source_groups: Vec<(u32, u32, Vec<String>)> = grouped
-        .into_iter()
-        .map(|(g, (p, terms))| (g, p, terms))
-        .collect();
-    let mut group_automatons = Vec::with_capacity(source_groups.len());
-    for (_, _, terms) in &source_groups {
+    let mut group_automatons = Vec::with_capacity(grouped.len());
+    for terms in grouped.values() {
         let mut automatons = Vec::with_capacity(terms.len());
         for term in terms {
             automatons.push(FuzzyAutomaton::new(
@@ -1508,7 +1512,8 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         group_automatons.push(automatons);
     }
     let group_automatons = Arc::new(group_automatons);
-    let num_groups = source_groups.len();
+    let group_ids: Vec<_> = grouped.into_keys().collect();
+    let num_groups = group_ids.len();
 
     let input_schema = input.schema();
     let doc_col_idx = input_schema.index_of(&doc_col)?;
@@ -1541,7 +1546,8 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                 spawn_cpu(move || {
                     let start = std::time::Instant::now();
                     let batch = batch?;
-                    let row_id_array = batch[ROW_ID].as_primitive::<UInt64Type>();
+                    let row_id_array =
+                        batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
                     let input_doc_indices = (0..coordinate_rank)
                         .map(|rank| {
                             let column_name = doc_index_storage_column(rank);
@@ -1752,55 +1758,21 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         matched_docs.extend(batch_accum.matched_docs);
     }
 
-    // When both indexed segments and unindexed flat rows form one corpus, include
-    // the indexed segments' bounded expansions so the lexicographical budget cap
-    // applies uniformly across the whole dataset.
-    if !indexed_segments.is_empty() && base_scorer.is_none() {
-        for (g_idx, (_, _, source_terms)) in source_groups.iter().enumerate() {
-            let n = source_terms.len();
-            let group_tokens = Tokens::try_from_parts(
-                source_terms.clone(),
-                vec![0; n],
-                vec![0; n],
-                source_tokens.token_type().clone(),
-            )?;
-            for segment in indexed_segments {
-                let expanded = segment.expand_fuzzy_tokens(&group_tokens, &fuzzy_params)?;
-                for idx in 0..expanded.len() {
-                    candidates_by_group[g_idx].insert(expanded.get_token(idx).to_string());
-                }
-            }
-        }
-    }
+    let flat_groups = group_ids.into_iter().zip(candidates_by_group).collect();
+    let prepared_tokens = expand_fuzzy_vocabulary(
+        indexed_segments.iter().map(Arc::as_ref),
+        &source_tokens,
+        &fuzzy_params,
+        operator,
+        Some(&flat_groups),
+    )?;
+    let surviving_groups: HashSet<_> = (0..prepared_tokens.len())
+        .map(|idx| prepared_tokens.term_group(idx))
+        .collect();
+    let has_all_query_positions = surviving_groups.len() == num_groups;
 
-    // Canonical bounded lexicographical expansion across groups in ascending order.
-    let mut expanded_tokens = Vec::new();
-    let mut expanded_positions = Vec::new();
-    let mut expanded_groups = Vec::new();
-    let mut seen_pairs = HashSet::new();
-    for (g_idx, (orig_group, orig_pos, _)) in source_groups.iter().enumerate() {
-        let remaining = fuzzy.max_expansions.saturating_sub(expanded_tokens.len());
-        if remaining == 0 {
-            break;
-        }
-        for candidate in candidates_by_group[g_idx].iter().take(remaining) {
-            if expanded_tokens.len() >= fuzzy.max_expansions {
-                break;
-            }
-            if seen_pairs.insert((candidate.clone(), *orig_group)) {
-                expanded_tokens.push(candidate.clone());
-                expanded_positions.push(*orig_pos);
-                expanded_groups.push(*orig_group);
-            }
-        }
-    }
-    let surviving_groups: HashSet<u32> = expanded_groups.iter().copied().collect();
-    let has_all_query_positions = source_groups
-        .iter()
-        .all(|(orig_group, _, _)| surviving_groups.contains(orig_group));
-
-    let unique_expanded: Vec<String> = expanded_tokens
-        .iter()
+    let unique_expanded: Vec<String> = (&prepared_tokens)
+        .into_iter()
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1829,18 +1801,13 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         }
     }
     let final_scorer = MemBM25Scorer::new(total_tokens, total_docs, token_docs);
-    let prepared_tokens = Tokens::try_from_parts(
-        expanded_tokens.clone(),
-        expanded_positions,
-        expanded_groups.clone(),
-        source_tokens.token_type().clone(),
-    )?;
     let prepared_query = Arc::new(PreparedBm25Query::from_parts(
         Arc::new(prepared_tokens),
         Arc::new(final_scorer.clone()),
         has_all_query_positions,
     ));
 
+    let expanded_tokens = prepared_query.tokens().as_ref();
     if expanded_tokens.is_empty()
         || (operator == Operator::And && !has_all_query_positions)
         || matched_docs.is_empty()
@@ -1857,14 +1824,14 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
 
     // Score retained documents against ONLY the surviving expanded tokens.
     let mut term_to_expanded_indices = HashMap::<&str, Vec<usize>>::new();
-    for (idx, token) in expanded_tokens.iter().enumerate() {
+    for (idx, token) in expanded_tokens.into_iter().enumerate() {
         term_to_expanded_indices
             .entry(token.as_str())
             .or_default()
             .push(idx);
     }
     let query_weights: Vec<f32> = expanded_tokens
-        .iter()
+        .into_iter()
         .map(|token| {
             idf(
                 final_scorer.num_docs_containing_token(token),
@@ -1902,7 +1869,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                 for &idx in indices {
                     score += query_weights[idx] * tf_factor;
                     if operator == Operator::And {
-                        matched_groups_set.insert(expanded_groups[idx]);
+                        matched_groups_set.insert(expanded_tokens.term_group(idx));
                     }
                 }
             }
@@ -1965,7 +1932,10 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
         phrase_slop,
     } = options;
     let mut tokenizer = tokenizer;
-    let output_schema = fts_schema(document_granularity);
+    // This side scores the rows it was handed, so it emits the identity they
+    // carry; the indexed sibling it is unioned with agrees by construction.
+    let input_domain = fts_identity_domain_of(input.schema().as_ref());
+    let output_schema = fts_schema(document_granularity, input_domain);
 
     // Pre-await synchronous work: query tokenization + chunk-stream setup.
     let pre_await_start = std::time::Instant::now();

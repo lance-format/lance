@@ -25,7 +25,7 @@ use rstest::rstest;
 use tokio::io::AsyncWriteExt;
 
 use crate::reader::{EncodedBatchReaderExt, FileReader, FileReaderOptions};
-use crate::testing::FsFixture;
+use crate::testing::{FsFixture, open_lance_file};
 use crate::version::ConcreteFileVersion;
 use crate::versions;
 use crate::versions::v1::reader::FileReader as V1Reader;
@@ -33,6 +33,8 @@ use crate::versions::v1::writer::{
     FileWriter as V1Writer, FileWriterOptions as V1WriterOptions, NotSelfDescribing,
 };
 use crate::writer::FileWriterOptions;
+
+mod fsl;
 
 fn compatibility_fixture_batch() -> RecordBatch {
     let row_count = 4097;
@@ -287,7 +289,7 @@ async fn write_current_fixture(
         .open(&fs.tmp_path)
         .await
         .unwrap()
-        .get_range(0..summary.size_bytes as usize)
+        .get_range_u64(0..summary.size_bytes)
         .await
         .unwrap()
         .to_vec()
@@ -316,21 +318,15 @@ async fn write_v2_0_embedded_fixtures(batch: &RecordBatch, schema: &LanceSchema)
     )
 }
 
-async fn assert_current_reader_roundtrip(
-    fixture: &[u8],
-    version: ConcreteFileVersion,
-    expected: &RecordBatch,
-) -> FileReader {
-    let fs = FsFixture::default();
-    let mut fixture_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
-    fixture_writer.write_all(fixture).await.unwrap();
-    Writer::shutdown(fixture_writer.as_mut()).await.unwrap();
+async fn open_current_fixture(fs: &FsFixture, fixture: &[u8]) -> lance_core::Result<FileReader> {
+    let mut fixture_writer = fs.object_store.create(&fs.tmp_path).await?;
+    fixture_writer.write_all(fixture).await?;
+    Writer::shutdown(fixture_writer.as_mut()).await?;
     let scheduler = fs
         .scheduler
         .open_file(&fs.tmp_path, &CachedFileSize::new(fixture.len() as u64))
-        .await
-        .unwrap();
-    let reader = FileReader::try_open(
+        .await?;
+    FileReader::try_open(
         scheduler,
         None,
         Arc::<DecoderPlugins>::default(),
@@ -338,7 +334,15 @@ async fn assert_current_reader_roundtrip(
         FileReaderOptions::default(),
     )
     .await
-    .unwrap();
+}
+
+async fn assert_current_reader_roundtrip(
+    fixture: &[u8],
+    version: ConcreteFileVersion,
+    expected: &RecordBatch,
+) -> FileReader {
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, fixture).await.unwrap();
     assert_eq!(reader.metadata().version(), version);
     assert!(
         reader
@@ -398,6 +402,107 @@ async fn stable_current_writer_and_reader_are_wire_compatible(
         version.to_standard_footer_numbers()
     );
     assert_current_reader_roundtrip(expected, version, &batch).await;
+}
+
+#[rstest]
+#[case::v2_0(ConcreteFileVersion::V2_0)]
+#[case::v2_1(ConcreteFileVersion::V2_1)]
+#[case::v2_2(ConcreteFileVersion::V2_2)]
+#[tokio::test]
+async fn stable_fixtures_preserve_byte_budget_reads(#[case] version: ConcreteFileVersion) {
+    let fs = FsFixture::default();
+    fs.object_store
+        .put(&fs.tmp_path, stable_fixture(version))
+        .await
+        .unwrap();
+    let expected = compatibility_fixture_batch();
+    let ranges = [0..1, 1023..1025, 4095..4097];
+    let range_batches = ranges
+        .iter()
+        .map(|range| expected.slice(range.start, range.len()))
+        .collect::<Vec<_>>();
+    let selected_ranges =
+        arrow_select::concat::concat_batches(&expected.schema(), &range_batches).unwrap();
+    let indices = UInt32Array::from(vec![0, 1, 1023, 1024, 2048, 4096]);
+    let taken = RecordBatch::try_new(
+        expected.schema(),
+        expected
+            .columns()
+            .iter()
+            .map(|array| arrow_select::take::take(array, &indices, None).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    for target in [None, Some(4096)] {
+        let reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions {
+                batch_size_bytes: target,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(reader.metadata().version(), version);
+        for (selection, expected) in [
+            (ReadBatchParams::RangeFull, expected.clone()),
+            (ReadBatchParams::Range(1020..1030), expected.slice(1020, 10)),
+            (
+                ReadBatchParams::Ranges(
+                    ranges
+                        .clone()
+                        .map(|range| range.start as u64..range.end as u64)
+                        .into(),
+                ),
+                selected_ranges.clone(),
+            ),
+            (ReadBatchParams::Indices(indices.clone()), taken.clone()),
+            (ReadBatchParams::Range(4097..4097), expected.slice(4097, 0)),
+        ] {
+            let batches = reader
+                .read_stream(selection, 257, 4, FilterExpression::no_filter())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut offset = 0;
+            for batch in &batches {
+                assert!((1..=257).contains(&batch.num_rows()));
+                assert_record_batch_eq(batch, &expected.slice(offset, batch.num_rows()));
+                offset += batch.num_rows();
+            }
+            assert_eq!(offset, expected.num_rows());
+        }
+
+        // A narrow projection must use its own width, even after mixed-type reads
+        // have initialized the reader's scheduler and projection cache.
+        let projection =
+            versions::reader_projection_from_column_names(version, reader.schema(), &["id"])
+                .unwrap();
+        let batches = reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                2048,
+                4,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_record_batch_eq(&actual, &expected.project(&[0]).unwrap());
+        assert!(batches.iter().all(|batch| batch.num_rows() <= 2048));
+        if target.is_some() {
+            // Bound logical Int32 bytes rather than shared buffer capacity.
+            assert!(batches.iter().all(|batch| batch.num_rows() * 4 <= 4096));
+        } else {
+            assert_eq!(batches[0].num_rows(), 2048);
+        }
+    }
 }
 
 #[tokio::test]
@@ -496,7 +601,7 @@ async fn v1_writer_and_reader_are_wire_compatible() {
         .open(&fs.tmp_path)
         .await
         .unwrap()
-        .get_range(0..summary.size_bytes as usize)
+        .get_range_u64(0..summary.size_bytes)
         .await
         .unwrap();
     assert_wire_bytes_equal(actual.as_ref(), expected);
@@ -574,7 +679,7 @@ async fn generic_offsets_are_gated_by_file_version(
             continue;
         }
         let normalized = match &page.encoding {
-            lance_encoding::decoder::PageEncoding::Structural(l) => l.clone(),
+            lance_encoding::decoder::PageEncoding::Structural(l) => l.as_ref().clone(),
             lance_encoding::decoder::PageEncoding::Planar(l) => l.dense_execution_layout().unwrap(),
             _ => panic!("expected structural page"),
         };

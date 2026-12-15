@@ -492,7 +492,7 @@ async fn main() -> Result<()> {
 fn layout_name(encoding: &PageEncoding) -> Result<&'static str> {
     let layout = match encoding {
         PageEncoding::Legacy(_) => return Ok("array"),
-        PageEncoding::Structural(layout) => Cow::Borrowed(layout),
+        PageEncoding::Structural(layout) => Cow::Borrowed(layout.as_ref()),
         PageEncoding::Planar(layout) if layout.sparse().is_some() => return Ok("sparse"),
         PageEncoding::Planar(layout) => Cow::Owned(layout.dense_execution_layout()?),
     };

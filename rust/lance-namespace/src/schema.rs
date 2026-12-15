@@ -105,9 +105,11 @@ fn arrow_type_to_json(data_type: &DataType) -> Result<JsonArrowDataType> {
         DataType::Interval(_) => Ok(JsonArrowDataType::new("interval".to_string())),
 
         // String and Binary types
-        DataType::Utf8 => Ok(JsonArrowDataType::new("utf8".to_string())),
+        // A view holds the same values as the offset layout; like a dictionary,
+        // the namespace value schema normalizes it to its value type.
+        DataType::Utf8 | DataType::Utf8View => Ok(JsonArrowDataType::new("utf8".to_string())),
         DataType::LargeUtf8 => Ok(JsonArrowDataType::new("large_utf8".to_string())),
-        DataType::Binary => Ok(JsonArrowDataType::new("binary".to_string())),
+        DataType::Binary | DataType::BinaryView => Ok(JsonArrowDataType::new("binary".to_string())),
         DataType::LargeBinary => Ok(JsonArrowDataType::new("large_binary".to_string())),
         DataType::FixedSizeBinary(size) => {
             let mut dt = JsonArrowDataType::new("fixed_size_binary".to_string());
@@ -222,10 +224,6 @@ fn arrow_type_to_json(data_type: &DataType) -> Result<JsonArrowDataType> {
         ))),
         DataType::ListView(_) | DataType::LargeListView(_) => Err(Error::namespace(format!(
             "ListView types are not yet supported for JSON conversion: {:?}",
-            data_type
-        ))),
-        DataType::Utf8View | DataType::BinaryView => Err(Error::namespace(format!(
-            "View types are not yet supported for JSON conversion: {:?}",
             data_type
         ))),
     }
@@ -961,10 +959,143 @@ mod tests {
         // LargeListView
         let llv = DataType::LargeListView(Arc::new(Field::new("item", DataType::Int32, true)));
         assert!(arrow_type_to_json(&llv).is_err());
+    }
 
-        // Utf8View / BinaryView
-        assert!(arrow_type_to_json(&DataType::Utf8View).is_err());
-        assert!(arrow_type_to_json(&DataType::BinaryView).is_err());
+    #[test]
+    fn test_view_types_normalize_to_value_types() {
+        for (data_type, expected_json, expected_decoded) in [
+            (DataType::Utf8View, "utf8", DataType::Utf8),
+            (DataType::BinaryView, "binary", DataType::Binary),
+            (
+                DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Utf8View)),
+                "utf8",
+                DataType::Utf8,
+            ),
+            (
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::BinaryView)),
+                "binary",
+                DataType::Binary,
+            ),
+        ] {
+            let json = arrow_type_to_json(&data_type).unwrap();
+            assert_eq!(json.r#type, expected_json);
+            assert_eq!(convert_json_arrow_type(&json).unwrap(), expected_decoded);
+        }
+
+        // Namespace deserialization keeps its value-schema contract distinct from
+        // `lance::arrow::json` and rejects layout-specific view names.
+        for view_type_name in ["string_view", "binary_view"] {
+            let err = convert_json_arrow_type(&JsonArrowDataType::new(view_type_name.to_string()))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Namespace { .. }),
+                "expected Error::Namespace, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("Unsupported Arrow type"),
+                "unexpected error message: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_view_types_preserve_nested_nullability_and_metadata() {
+        let ext_meta = |name: &str, meta: &str| {
+            HashMap::from([
+                ("ARROW:extension:name".to_string(), name.to_string()),
+                ("ARROW:extension:metadata".to_string(), meta.to_string()),
+            ])
+        };
+
+        let mut text_meta = ext_meta("example.text", r#"{"lang":"en"}"#);
+        text_meta.insert("custom_key".to_string(), "custom_val".to_string());
+        let blob_meta = ext_meta("example.blob", "v1");
+        let list_item_meta = ext_meta("example.item", "list");
+        let large_list_item_meta = HashMap::from([("ll_key".to_string(), "ll_val".to_string())]);
+        let fixed_list_item_meta = HashMap::from([("fl_key".to_string(), "fl_val".to_string())]);
+        let struct_text_meta = ext_meta("example.nested_text", "s1");
+        let struct_bin_meta = HashMap::from([("sb_key".to_string(), "sb_val".to_string())]);
+        let map_key_meta = HashMap::from([("mk_key".to_string(), "mk_val".to_string())]);
+        let map_val_meta = ext_meta("example.map_val", "mv1");
+        let schema_meta = HashMap::from([("schema_key".to_string(), "schema_val".to_string())]);
+
+        let build_schema = |str_type: DataType, bin_type: DataType| {
+            let fields = vec![
+                Field::new("text_view", str_type.clone(), true).with_metadata(text_meta.clone()),
+                Field::new("bin_view", bin_type.clone(), false).with_metadata(blob_meta.clone()),
+                Field::new(
+                    "list_view",
+                    DataType::List(Arc::new(
+                        Field::new("item", str_type.clone(), false)
+                            .with_metadata(list_item_meta.clone()),
+                    )),
+                    true,
+                ),
+                Field::new(
+                    "large_list_view",
+                    DataType::LargeList(Arc::new(
+                        Field::new("item", bin_type.clone(), true)
+                            .with_metadata(large_list_item_meta.clone()),
+                    )),
+                    false,
+                ),
+                Field::new(
+                    "fixed_list_view",
+                    DataType::FixedSizeList(
+                        Arc::new(
+                            Field::new("item", str_type.clone(), false)
+                                .with_metadata(fixed_list_item_meta.clone()),
+                        ),
+                        4,
+                    ),
+                    true,
+                ),
+                Field::new(
+                    "nested_struct",
+                    DataType::Struct(
+                        vec![
+                            Field::new("s_text", str_type.clone(), false)
+                                .with_metadata(struct_text_meta.clone()),
+                            Field::new("s_bin", bin_type.clone(), true)
+                                .with_metadata(struct_bin_meta.clone()),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                ),
+                Field::new(
+                    "nested_map",
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(
+                                vec![
+                                    Field::new("keys", str_type, false)
+                                        .with_metadata(map_key_meta.clone()),
+                                    Field::new("values", bin_type, true)
+                                        .with_metadata(map_val_meta.clone()),
+                                ]
+                                .into(),
+                            ),
+                            false,
+                        )),
+                        false,
+                    ),
+                    true,
+                ),
+            ];
+            ArrowSchema::new_with_metadata(fields, schema_meta.clone())
+        };
+
+        let input_schema = build_schema(DataType::Utf8View, DataType::BinaryView);
+        let expected_normalized = build_schema(DataType::Utf8, DataType::Binary);
+
+        let json_schema = arrow_schema_to_json(&input_schema).unwrap();
+        assert_eq!(json_schema.fields[0].r#type.r#type, "utf8");
+        assert_eq!(json_schema.fields[1].r#type.r#type, "binary");
+
+        let roundtrip = convert_json_arrow_schema(&json_schema).unwrap();
+        assert_eq!(roundtrip, expected_normalized);
     }
 
     #[test]

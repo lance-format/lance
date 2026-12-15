@@ -17,7 +17,7 @@ use crate::{Result, datatypes::Schema};
 /// <section class="warning">
 /// Internal API
 /// </section>
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait DatasetTakeRows: Debug + Send + Sync {
     /// The schema of the dataset.
     fn schema(&self) -> &Schema;

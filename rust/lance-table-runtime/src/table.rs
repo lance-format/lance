@@ -17,9 +17,11 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor, WrappingObjectStore,
 };
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{BasePath, DataFile, Fragment, Manifest, pb};
+use lance_table::format::{
+    BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
+};
 use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR},
+    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR, VersionTagResolver},
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
@@ -27,11 +29,11 @@ use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
 
-use crate::base::{has_any_entry, log_unregistered_base_scoped_options};
+use crate::base::{BaseObjectStores, has_any_entry, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
+use crate::manifest::TaggedManifest;
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
 
@@ -64,6 +66,30 @@ impl std::fmt::Debug for Table {
     }
 }
 
+#[derive(Clone)]
+pub struct SnapshotIndexMetadata {
+    pub(crate) wrapper_epoch: u64,
+    pub(crate) backend_epoch: u64,
+    pub(crate) store_ptr: usize,
+    pub(crate) indices: Arc<Vec<IndexMetadata>>,
+}
+
+/// Check that an explicit handler preserves the catalog consulted at deletion.
+pub fn validate_commit_handler(
+    catalog: &dyn VersionTagResolver,
+    handler: &dyn CommitHandler,
+) -> Result<()> {
+    if handler
+        .version_tag_resolver()
+        .is_none_or(|other| other.table_identity() != catalog.table_identity())
+    {
+        return Err(Error::invalid_input(
+            "commit_handler must preserve the managed table's namespace and table identity",
+        ));
+    }
+    Ok(())
+}
+
 /// Runtime state of a checked-out table snapshot, shared between embedders.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -74,6 +100,9 @@ pub struct TableState {
     pub base: Path,
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
+    pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
+    pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
+    pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
     row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
@@ -85,11 +114,24 @@ pub struct TableState {
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<ObjectStoreParams>>,
     pub base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+    pub allow_external_blob_outside_bases: bool,
     pub(crate) base_object_stores: BaseObjectStores,
 }
 
-/// The cell coalesces concurrent first resolutions into one build.
-type BaseObjectStores = Arc<Mutex<HashMap<u32, Arc<OnceCell<Arc<ObjectStore>>>>>>;
+pub enum SnapshotTransaction {
+    Loaded(Arc<Transaction>),
+    Inline {
+        reader: Box<dyn lance_io::traits::Reader>,
+        position: usize,
+    },
+    Sidecar(Option<String>),
+}
+
+pub struct CatchUpSnapshot {
+    pub transaction: SnapshotTransaction,
+    /// Raw index metadata from this publication, if it has an index section.
+    pub indices: Option<Arc<Vec<IndexMetadata>>>,
+}
 
 impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.
@@ -115,6 +157,9 @@ impl TableState {
             uri,
             manifest_location,
             snapshot_manifest: None,
+            tagged_manifest: None,
+            catch_up_snapshot: None,
+            loaded_index_metadata: Default::default(),
             row_visibility_fingerprint: Default::default(),
             is_manifest_view: false,
             session,
@@ -126,14 +171,74 @@ impl TableState {
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
             base_store_params,
+            allow_external_blob_outside_bases: false,
             base_object_stores: Default::default(),
         }
+    }
+
+    /// An override must publish through the same catalog that protects tagged versions.
+    #[doc(hidden)]
+    pub fn resolve_commit_handler(
+        &self,
+        handler: Option<&Arc<dyn CommitHandler>>,
+    ) -> Result<Arc<dyn CommitHandler>> {
+        let handler = handler.unwrap_or(&self.commit_handler);
+        if !Arc::ptr_eq(handler, &self.commit_handler)
+            && let Some(current) = self.commit_handler.version_tag_resolver()
+        {
+            validate_commit_handler(current, handler.as_ref())?;
+        }
+        Ok(handler.clone())
     }
 
     /// Replace the session associated with the runtime bindings.
     pub fn set_session(&mut self, session: Arc<TableSession>) {
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);
+        self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
+        self.clear_loaded_index_metadata();
+    }
+
+    /// Discard any snapshot-retained index metadata listing.
+    #[doc(hidden)]
+    pub fn clear_loaded_index_metadata(&mut self) {
+        self.loaded_index_metadata = Default::default();
+    }
+
+    pub(crate) fn store_loaded_index_metadata(
+        &self,
+        indices: Arc<Vec<IndexMetadata>>,
+        captured_epoch: (u64, Option<u64>),
+    ) {
+        let (wrapper_epoch, Some(backend_epoch)) = captured_epoch else {
+            return;
+        };
+        // Never publish pre-clear results under a post-clear epoch. Even if a
+        // concurrent `clear()` runs between this check and the lock write, the
+        // stored snapshot keeps `captured_epoch` so subsequent reads reject it.
+        if self.index_cache.clear_epoch() != (wrapper_epoch, Some(backend_epoch)) {
+            return;
+        }
+        let snapshot = SnapshotIndexMetadata {
+            wrapper_epoch,
+            backend_epoch,
+            store_ptr: Arc::as_ptr(&self.object_store) as usize,
+            indices,
+        };
+        *self
+            .loaded_index_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+    }
+
+    pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
+        self.snapshot_manifest
+            .as_ref()
+            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
+    }
+
+    pub(crate) fn is_manifest_view(&self) -> bool {
+        self.is_manifest_view
     }
 
     /// Replace the manifest and location together and refresh derived metadata.
@@ -155,7 +260,22 @@ impl TableState {
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
         self.snapshot_manifest = Some(Arc::downgrade(new));
+        self.tagged_manifest = None;
+        self.catch_up_snapshot = None;
+        self.clear_loaded_index_metadata();
         self.row_visibility_fingerprint = Default::default();
+    }
+
+    pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
+        self.tagged_manifest
+            .as_deref()
+            .filter(|_| self.is_same_manifest(manifest))
+    }
+
+    pub(crate) fn catch_up_snapshot(&self, manifest: &Arc<Manifest>) -> Option<&CatchUpSnapshot> {
+        self.catch_up_snapshot
+            .as_deref()
+            .filter(|_| self.is_same_manifest(manifest))
     }
 
     /// Scope caches for row visibility and stable row addresses to this snapshot.
@@ -175,8 +295,12 @@ impl TableState {
             .snapshot_manifest
             .as_ref()
             .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest));
+        // A managed catch-up can replace the physical manifest with a
+        // different registered key. An ETag is only unique within its key.
         if is_same_manifest
             && !self.is_manifest_view
+            && (self.catch_up_snapshot.is_none()
+                || self.commit_handler.version_tag_resolver().is_none())
             && let Some(e_tag) = self.manifest_location.e_tag.as_deref()
         {
             return (Cow::Borrowed(cache), Some(e_tag));
@@ -228,11 +352,18 @@ impl TableState {
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
+#[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct TableView<'a> {
     pub(crate) state: &'a TableState,
     pub(crate) manifest: &'a Arc<Manifest>,
     pub(crate) refs: &'a Refs,
+}
+
+impl<'a> From<&'a Table> for TableView<'a> {
+    fn from(table: &'a Table) -> Self {
+        table.view()
+    }
 }
 
 impl<'a> TableView<'a> {
@@ -279,6 +410,7 @@ impl<'a> TableView<'a> {
         &self,
         version_number: Option<u64>,
         branch: Option<&str>,
+        pinned_branch: Option<BranchIdentifier>,
     ) -> Result<Option<Table>> {
         let standardized_branch = branch.and_then(refs::standardize_branch);
         // Reject malformed names at the boundary (mirroring the branch CRUD
@@ -289,10 +421,16 @@ impl<'a> TableView<'a> {
         {
             refs::check_valid_branch(branch_name)?;
         }
-        let branch_identifier = self
-            .branches()
-            .get_identifier(standardized_branch.as_deref())
-            .await?;
+        let tagged = pinned_branch.is_some();
+        let tagged_branch = tagged && standardized_branch.is_some();
+        let branch_identifier = match pinned_branch {
+            Some(identifier) => identifier,
+            None => {
+                self.branches()
+                    .get_identifier(standardized_branch.as_deref())
+                    .await?
+            }
+        };
         if standardized_branch == self.manifest.branch
             && self.state.branch_identifier.as_ref() != &branch_identifier
         {
@@ -308,7 +446,7 @@ impl<'a> TableView<'a> {
             .branch_location()
             .find_branch(standardized_branch.as_deref())?;
 
-        let manifest_location = if let Some(version_number) = version_number {
+        let mut manifest_location = if let Some(version_number) = version_number {
             self.state
                 .commit_handler
                 .resolve_version_location(
@@ -324,18 +462,58 @@ impl<'a> TableView<'a> {
                 .await?
         };
 
-        if self.already_checked_out(&manifest_location, standardized_branch.as_deref()) {
+        if tagged
+            && let Some(version) = version_number
+            && version != manifest_location.version
+        {
+            return Err(Error::VersionNotFound {
+                message: format!(
+                    "expected tagged version {version}, resolved location for {}",
+                    manifest_location.version
+                ),
+            });
+        }
+        // An IPC manifest can carry old bytes paired with the current object's
+        // ETag. A tag on a replaceable branch needs the storage-backed manifest.
+        let matches_location =
+            self.already_checked_out(&manifest_location, standardized_branch.as_deref());
+        if !tagged_branch && matches_location {
             self.ensure_branch_exists().await?;
             return Ok(None);
         }
 
-        let manifest = Table::get_manifest(
-            self.state.object_store.as_ref(),
-            &manifest_location,
-            &new_location.uri,
-            self.state.session.as_ref(),
-        )
-        .await?;
+        let (manifest, transaction) = if tagged_branch {
+            Table::load_tagged_manifest(
+                &self.state.object_store,
+                &mut manifest_location,
+                &new_location.uri,
+                &self.state.session,
+            )
+            .await?
+        } else {
+            (
+                Table::get_manifest(
+                    &self.state.object_store,
+                    &manifest_location,
+                    &new_location.uri,
+                    &self.state.session,
+                )
+                .await?,
+                None,
+            )
+        };
+
+        if tagged
+            && let Some(version) = version_number
+            && manifest.version != version
+        {
+            return Err(Error::VersionNotFound {
+                message: format!(
+                    "expected version {version}, resolved manifest version {}",
+                    manifest.version
+                ),
+            });
+        }
 
         // The resolved manifest must belong to the requested branch. A mismatch
         // means the commit handler resolved against a different chain (for
@@ -350,28 +528,42 @@ impl<'a> TableView<'a> {
             )));
         }
 
-        let table = Table::checkout_manifest(
+        let mut table = if matches_location && Arc::ptr_eq(self.manifest, &manifest) {
+            self.ensure_branch_exists().await?;
+            self.to_table()
+        } else {
+            self.open_manifest_at(manifest, manifest_location).await?
+        };
+        table.verify_branch_checkout(&branch_identifier)?;
+        table.state.tagged_manifest = transaction.map(Arc::new);
+        Ok(Some(table))
+    }
+
+    /// Read a previously inspected manifest through its branch's storage bindings.
+    /// This avoids resolving its numeric version to another manifest location.
+    #[doc(hidden)]
+    pub async fn open_manifest_at(
+        &self,
+        manifest: Arc<Manifest>,
+        location: ManifestLocation,
+    ) -> Result<Table> {
+        let branch = self
+            .branch_location()
+            .find_branch(manifest.branch.as_deref())?;
+        Table::checkout_manifest(
             self.state.object_store.clone(),
-            new_location.path,
-            new_location.uri,
+            branch.path,
+            branch.uri,
             manifest,
-            manifest_location,
+            location,
             self.state.session.clone(),
             self.state.commit_handler.clone(),
             self.state.file_reader_options.as_deref().cloned(),
             self.state.store_params.as_deref().cloned(),
             self.state.base_store_params.clone(),
+            self.state.allow_external_blob_outside_bases,
         )
-        .await?;
-        if table.state.branch_identifier.as_ref() != &branch_identifier {
-            return Err(Error::RefNotFound {
-                message: format!(
-                    "branch {} was deleted and recreated during checkout",
-                    refs::normalize_branch(branch)
-                ),
-            });
-        }
-        Ok(Some(table))
+        .await
     }
 
     /// Resolve the requested snapshot. A matching manifest needs no replacement.
@@ -379,19 +571,44 @@ impl<'a> TableView<'a> {
         let reference: refs::Ref = version.into();
         match reference {
             refs::Ref::Version(branch, version_number) => {
-                self.checkout_by_ref(version_number, branch.as_deref())
+                self.checkout_by_ref(version_number, branch.as_deref(), None)
                     .await
             }
             refs::Ref::VersionNumber(version_number) => {
-                self.checkout_by_ref(Some(version_number), self.manifest.branch.as_deref())
+                self.checkout_by_ref(Some(version_number), self.manifest.branch.as_deref(), None)
                     .await
             }
             refs::Ref::Tag(tag_name) => {
                 let tag_contents = self.tags().get(tag_name.as_str()).await?;
-                self.checkout_by_ref(Some(tag_contents.version), tag_contents.branch.as_deref())
-                    .await
+                self.checkout_tag(&tag_name, tag_contents).await
             }
         }
+    }
+
+    pub(crate) async fn checkout_tag(
+        &self,
+        name: &str,
+        target: refs::TagContents,
+    ) -> Result<Option<Table>> {
+        let identifier = if target.branch == self.manifest.branch {
+            // This handle observed its branch generation before reading the tag.
+            self.state.branch_identifier.as_ref().clone()
+        } else {
+            self.branches()
+                .get_identifier(target.branch.as_deref())
+                .await?
+        };
+        let selected = self
+            .checkout_by_ref(
+                Some(target.version),
+                target.branch.as_deref(),
+                Some(identifier),
+            )
+            .await?;
+        if target.branch.is_some() {
+            self.tags().confirm_checkout(name, &target).await?;
+        }
+        Ok(selected)
     }
 
     pub async fn latest_manifest(&self) -> Result<(Arc<Manifest>, ManifestLocation)> {
@@ -492,24 +709,92 @@ impl<'a> TableView<'a> {
     }
 
     /// Look up the fragment with `id` in the manifest.
-    ///
-    /// `Manifest::fragments` is kept sorted by id, so this binary searches
-    /// rather than scanning. Two kinds of manifest predate that invariant and
-    /// are still readable: those written before fragments were forced into id
-    /// order (Lance 0.10 and earlier), and those with duplicate fragment ids
-    /// (Lance 0.16 and earlier). Neither is rejected on read, so the search
-    /// result is checked and a scan takes over when it does not match --
-    /// returning some other fragment's data would be silent corruption.
     pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
         if !u32::try_from(id).is_ok_and(|id| self.state.fragment_bitmap.contains(id)) {
             return None;
         }
-        let fragments = self.manifest.fragments.as_slice();
-        let index = fragments.partition_point(|fragment| fragment.id < id);
-        match fragments.get(index) {
-            Some(fragment) if fragment.id == id => Some(fragment),
-            _ => fragments.iter().find(|fragment| fragment.id == id),
+        self.manifest.find_present_fragment(id)
+    }
+
+    /// Look up fragments for the given ids.
+    ///
+    /// The ids do not need to be sorted or deduplicated.
+    pub fn find_fragments<'b>(
+        &'b self,
+        ids: &'b [u32],
+    ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
+        ids.iter().map(|&id| {
+            if !self.state.fragment_bitmap.contains(id) {
+                return None;
+            }
+            let index = self.state.fragment_bitmap.rank(id) as usize - 1;
+            self.manifest
+                .fragments
+                .get(index)
+                .filter(|fragment| fragment.id == u64::from(id))
+                .or_else(|| self.manifest.find_present_fragment(u64::from(id)))
+        })
+    }
+
+    /// Count live rows in this snapshot.
+    pub async fn count_rows(&self) -> Result<usize> {
+        let trust_metadata = self.manifest.writer_version.is_some();
+        let mut num_rows = 0;
+        let mut need_io = Vec::new();
+        for fragment in self.iter_fragments() {
+            if trust_metadata
+                && !fragment.files.is_empty()
+                && let Some(rows) = fragment.num_rows()
+            {
+                num_rows += rows;
+            } else {
+                need_io.push(fragment);
+            }
         }
+        if need_io.is_empty() {
+            return Ok(num_rows);
+        }
+        let read_ctx = self.read_context();
+        stream::iter(need_io.into_iter().cloned())
+            .map(move |fragment| {
+                let read_ctx = read_ctx.clone();
+                async move { read_ctx.live_rows(&fragment).await }
+            })
+            .buffer_unordered(16)
+            .try_fold(num_rows, |total, rows| {
+                futures::future::ready(Ok(total + rows))
+            })
+            .await
+    }
+
+    /// Count deleted rows in this snapshot.
+    pub async fn count_deleted_rows(&self) -> Result<usize> {
+        let mut deleted_rows = 0;
+        let mut need_io = Vec::new();
+        for fragment in self.iter_fragments() {
+            match &fragment.deletion_file {
+                None => {}
+                Some(DeletionFile {
+                    num_deleted_rows: Some(num_deleted),
+                    ..
+                }) => deleted_rows += *num_deleted,
+                Some(_) => need_io.push(fragment),
+            }
+        }
+        if need_io.is_empty() {
+            return Ok(deleted_rows);
+        }
+        let read_ctx = self.read_context();
+        stream::iter(need_io.into_iter().cloned())
+            .map(move |fragment| {
+                let read_ctx = read_ctx.clone();
+                async move { read_ctx.count_deletions(&fragment).await }
+            })
+            .buffer_unordered(self.state.object_store.io_parallelism())
+            .try_fold(deleted_rows, |total, count| {
+                futures::future::ready(Ok(total + count))
+            })
+            .await
     }
 
     /// Atomically reserve a branch name against an existing version.
@@ -534,8 +819,9 @@ impl<'a> TableView<'a> {
         let (source_branch, version_number) = self.resolve_reference(version.into()).await?;
         // Before the reservation is written, so a rejected source leaves no ref behind.
         refs::ensure_clone_source_attached(version_number)?;
+        let root = self.refs.root()?;
         let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let branch_file = refs::branch_contents_path(&self.refs.root()?.path, branch);
+        let branch_file = self.branches().contents_path(&root.path, branch);
         if self.state.object_store.exists(&branch_file).await? {
             return Err(Error::RefConflict {
                 message: format!("branch {branch} already exists"),
@@ -646,6 +932,67 @@ impl TableState {
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
         self.versions_with_options(0, None, false).await
+    }
+
+    /// Find the highest retained version whose timestamp satisfies the predicate.
+    /// Predicate errors are returned separately from storage errors for embedders.
+    #[doc(hidden)]
+    pub async fn version_as_of_matching<E>(
+        &self,
+        mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<u64>, E>> {
+        // Keep the cost of recent lookups within the existing 16-version fast path.
+        const RECENT_VERSIONS: usize = 16;
+        // External stores can list detached versions alongside branch history.
+        let mut locations = self
+            .commit_handler
+            .list_manifest_locations(&self.base, &self.object_store, true)
+            .try_filter(|location| {
+                std::future::ready(!lance_table::format::is_detached_version(location.version))
+            })
+            .fuse();
+        let recent: Vec<ManifestLocation> = locations
+            .by_ref()
+            .take(RECENT_VERSIONS)
+            .try_collect()
+            .await?;
+
+        let read = |location: Result<ManifestLocation>| async move {
+            let location = location?;
+            match read_manifest(&self.object_store, &location.path, location.size).await {
+                Ok(manifest) if manifest.version == location.version => {
+                    Ok(Some((location.version, manifest.timestamp())))
+                }
+                Ok(manifest) => Err(Error::corrupt_file(
+                    location.path,
+                    format!(
+                        "expected manifest version {}, found {}",
+                        location.version, manifest.version
+                    ),
+                )),
+                // Cleanup can remove a manifest after listing yields its location.
+                Err(error) if error.is_not_found() => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let window = self.object_store.io_parallelism();
+        // Keep the original listing cursor even if cleanup removes versions from the recent page.
+        let mut candidates = stream::iter(recent.into_iter().map(Ok))
+            .map(read)
+            .buffered(window.min(RECENT_VERSIONS))
+            .chain(locations.map(read).buffered(window));
+
+        while let Some(candidate) = candidates.try_next().await? {
+            let Some((version, timestamp)) = candidate else {
+                continue;
+            };
+            match matches_timestamp(timestamp) {
+                Ok(true) => return Ok(Ok(Some(version))),
+                Ok(false) => (),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(None))
     }
 
     /// Get one page of versions in the current version history.
@@ -884,6 +1231,18 @@ impl Table {
         TableView::new(&self.state, &self.manifest, &self.refs)
     }
 
+    pub(crate) fn verify_branch_checkout(&self, expected: &BranchIdentifier) -> Result<()> {
+        if self.state.branch_identifier.as_ref() != expected {
+            return Err(Error::RefNotFound {
+                message: format!(
+                    "branch {} was deleted and recreated during checkout",
+                    refs::normalize_branch(self.manifest.branch.as_deref())
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Return the session used by this snapshot.
     pub fn session(&self) -> Arc<TableSession> {
         self.state.session.clone()
@@ -921,6 +1280,7 @@ impl Table {
         file_reader_options: Option<FileReaderOptions>,
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        allow_external_blob_outside_bases: bool,
     ) -> Result<Self> {
         let refs = Refs::new(
             object_store.clone(),
@@ -942,7 +1302,7 @@ impl Table {
             log::Level::Debug,
         );
         let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
-        let state = TableState::new(
+        let mut state = TableState::new(
             object_store,
             base_path,
             uri,
@@ -956,12 +1316,15 @@ impl Table {
             store_params,
             base_store_params,
         );
+        state.allow_external_blob_outside_bases = allow_external_blob_outside_bases;
+        state.validate_base_paths(&manifest)?;
         Ok(Self::from_parts(state, manifest, refs))
     }
 
     /// Check out the latest version of the dataset
     pub async fn checkout_latest(&mut self) -> Result<()> {
         let (manifest, manifest_location) = self.latest_manifest().await?;
+        self.state.validate_base_paths(&manifest)?;
         self.state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
         Ok(())
@@ -1096,25 +1459,12 @@ impl Table {
     /// Persisted counts are used when available and trustworthy. Older
     /// fragments can require I/O to read file metadata and deletions.
     pub async fn count_rows(&self) -> Result<usize> {
-        let trust_metadata = self.manifest.writer_version.is_some();
-        let table = Arc::new(self.clone());
-        let mut num_rows = 0;
-        let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
-            if trust_metadata
-                && !fragment.files.is_empty()
-                && let Some(rows) = fragment.num_rows()
-            {
-                num_rows += rows;
-            } else {
-                need_io.push(FileFragment::new(table.clone(), fragment.clone()));
-            }
-        }
-        stream::iter(need_io)
-            .map(|fragment| async move { fragment.live_rows().await })
-            .buffer_unordered(16)
-            .try_fold(num_rows, |total, rows| async move { Ok(total + rows) })
-            .await
+        self.view().count_rows().await
+    }
+
+    /// Count deleted rows in this snapshot.
+    pub async fn count_deleted_rows(&self) -> Result<usize> {
+        self.view().count_deleted_rows().await
     }
 
     /// Ids of the fragments in this version.
@@ -1142,22 +1492,17 @@ impl Table {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// When `version` is the version this handle is checked out at, the
-    /// in-memory manifest is used and the transaction is read directly from
-    /// storage, so no manifest download is needed. Otherwise the version's
-    /// manifest is read transiently: no historical `Dataset` is constructed,
-    /// no `IndexSection` is decoded, and no session cache is written, so
-    /// scanning many historical versions does not fill the shared caches. A
-    /// manifest that the session cache already holds (for example after
-    /// `checkout_version`) is reused instead of being downloaded again.
+    /// On the main branch, the held version uses the in-memory manifest without
+    /// looking up its location. On a named branch, even the held version is
+    /// resolved again. A manifest cached with that location's ETag can be reused.
+    /// On a cache miss the manifest is read transiently. A lookup constructs no
+    /// `Table`, decodes no `IndexSection`, and writes no session cache entries.
     ///
-    /// Neither path consults or populates the session's transaction cache
-    /// (unlike [`Self::read_transaction`]): that cache is keyed only by
-    /// version number, which is not safe to reuse across a dataset dropped
-    /// and recreated at the same URI within the same session (see #8916).
+    /// The transaction is read from storage without using the session's
+    /// transaction cache.
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up).
+    /// been cleaned up) or the handle's branch has been deleted and recreated.
     ///
     /// # Example
     ///

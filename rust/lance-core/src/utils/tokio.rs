@@ -5,7 +5,7 @@ use std::cell::UnsafeCell;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock, atomic};
+use std::sync::{Arc, LazyLock, OnceLock, atomic};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -13,12 +13,115 @@ use futures::{Future, FutureExt};
 use tokio::runtime::{Builder, Runtime};
 use tracing::Span;
 
-/// We cache the call to num_cpus::get() because:
+use crate::Error;
+
+/// Process-wide defaults for Lance's compute pool.
 ///
-/// 1. It shouldn't change during the lifetime of the program
-/// 2. It's a relatively expensive call (requires opening several files and examining them)
-static NUM_COMPUTE_INTENSIVE_CPUS: LazyLock<usize> =
-    LazyLock::new(calculate_num_compute_intensive_cpus);
+/// Each `None` uses the corresponding environment variable, then the automatic
+/// default. Explicit values take precedence over the environment. See [`configure`].
+///
+/// ```
+/// use lance_core::utils::tokio::ComputeConfig;
+/// let config = ComputeConfig { cpu_threads: Some(4), ..Default::default() };
+/// assert_eq!(config.cpu_threads, Some(4));
+/// ```
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ComputeConfig {
+    /// Number of compute workers, at least 1. Defaults to `LANCE_CPU_THREADS`,
+    /// then the visible CPU count minus the I/O core reservation (at least 1).
+    pub cpu_threads: Option<usize>,
+    /// Cores reserved for I/O and control tasks; 0 reserves nothing. Defaults to
+    /// `LANCE_IO_CORE_RESERVATION`, then a quarter of visible CPUs, capped at 2.
+    /// This is subtracted from the CPU count only when no worker count is set.
+    /// An explicit reservation must then leave at least one visible CPU.
+    pub io_core_reservation: Option<usize>,
+}
+
+struct ResolvedComputeConfig {
+    cpu_threads: usize,
+    io_core_reservation: usize,
+}
+
+// One cell makes configuration atomic with respect to both public getters and
+// runtime creation. In particular, reading the reservation also fixes the pool size.
+static COMPUTE_CONFIG: OnceLock<ResolvedComputeConfig> = OnceLock::new();
+
+/// Configure process-wide compute defaults before their first use.
+///
+/// This can be called after starting threads, without mutating the environment.
+/// Returns [`Error::InvalidInput`] for invalid values or if configuration was
+/// already fixed by this function, a compute-parallelism getter,
+/// [`IO_CORE_RESERVATION`], or the CPU runtime. Failed validation does not fix
+/// the configuration. Operation-specific limits still apply independently.
+///
+/// ```
+/// use lance_core::utils::tokio::{configure, ComputeConfig};
+/// # fn example() -> lance_core::Result<()> {
+/// configure(ComputeConfig { cpu_threads: Some(4), io_core_reservation: Some(0) })?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn configure(config: ComputeConfig) -> crate::Result<()> {
+    let resolved = config.resolve()?;
+    COMPUTE_CONFIG.set(resolved).map_err(|_| {
+        Error::invalid_input("compute configuration is already fixed by configuration or first use")
+    })
+}
+
+impl ComputeConfig {
+    fn resolve(self) -> crate::Result<ResolvedComputeConfig> {
+        let cpu_threads = match self.cpu_threads {
+            Some(0) => {
+                return Err(Error::invalid_input(
+                    "cpu_threads must be at least 1, got 0",
+                ));
+            }
+            Some(value) => Some(value),
+            None => std::env::var("LANCE_CPU_THREADS")
+                .ok()
+                .map(|raw| parse_env_usize("LANCE_CPU_THREADS", &raw, 1))
+                .transpose()
+                .map_err(Error::invalid_input)?,
+        };
+        let cpus = num_cpus::get();
+        let io_core_reservation = match self.io_core_reservation {
+            Some(value) => {
+                if cpu_threads.is_none() && value >= cpus {
+                    return Err(Error::invalid_input(format!(
+                        "io_core_reservation must be less than the visible CPU count {cpus}, got {value}"
+                    )));
+                }
+                value
+            }
+            None => match std::env::var("LANCE_IO_CORE_RESERVATION") {
+                Ok(raw) => parse_env_usize("LANCE_IO_CORE_RESERVATION", &raw, 0)
+                    .map_err(Error::invalid_input)?,
+                Err(_) => default_io_core_reservation(cpus),
+            },
+        };
+        let cpu_threads = cpu_threads.unwrap_or_else(|| {
+            if cpus <= io_core_reservation && cpus > 2 {
+                log::warn!(
+                    "Number of CPUs ({cpus}) is less than or equal to the IO core reservation \
+                    ({io_core_reservation}); using 1 CPU for compute intensive tasks."
+                );
+            }
+            cpus.saturating_sub(io_core_reservation).max(1)
+        });
+        Ok(ResolvedComputeConfig {
+            cpu_threads,
+            io_core_reservation,
+        })
+    }
+}
+
+fn compute_config() -> &'static ResolvedComputeConfig {
+    COMPUTE_CONFIG.get_or_init(|| {
+        ComputeConfig::default()
+            .resolve()
+            .unwrap_or_else(|error| panic!("{error}"))
+    })
+}
 
 tokio::task_local! {
     static COMPUTE_CONCURRENCY: Option<NonZeroUsize>;
@@ -35,7 +138,7 @@ tokio::task_local! {
 /// assert!(process_default > 0);
 /// ```
 pub fn get_global_num_compute_intensive_cpus() -> usize {
-    *NUM_COMPUTE_INTENSIVE_CPUS
+    compute_config().cpu_threads
 }
 
 /// Compute parallelism for the current operation, or the process-wide default.
@@ -114,28 +217,6 @@ pub fn capture_compute_concurrency<T>(future: impl Future<Output = T>) -> impl F
     )
 }
 
-fn calculate_num_compute_intensive_cpus() -> usize {
-    if let Ok(raw) = std::env::var("LANCE_CPU_THREADS") {
-        return parse_env_usize("LANCE_CPU_THREADS", &raw, 1).unwrap_or_else(|e| panic!("{e}"));
-    }
-
-    let cpus = num_cpus::get();
-
-    if cpus <= *IO_CORE_RESERVATION {
-        // Only an explicit LANCE_IO_CORE_RESERVATION gets here. On a 1- or 2-core
-        // machine there isn't much the user can do about it, so don't warn.
-        if cpus > 2 {
-            log::warn!(
-                "Number of CPUs is less than or equal to the number of IO core reservations. \
-                This is not a supported configuration. using 1 CPU for compute intensive tasks."
-            );
-        }
-        return 1;
-    }
-
-    num_cpus::get() - *IO_CORE_RESERVATION
-}
-
 /// Parse an integer environment variable, rejecting values below `min`.
 ///
 /// The error names the variable, so a bad value is diagnosable instead of
@@ -160,15 +241,12 @@ fn parse_env_usize(name: &str, raw: &str, min: usize) -> Result<usize, String> {
 /// unset it is a quarter of the visible logical CPUs, rounded down and capped
 /// at 2: `0` on up to 3 CPUs, `1` on 4 to 7, and `2` on 8 or more. `0` is
 /// allowed (reserve nothing); [`get_num_compute_intensive_cpus`] subtracts this
-/// from the core count to size the compute pool. A non-integer value panics on
-/// first access with an error naming the variable.
+/// from the core count to size the compute pool. Reading this also fixes the
+/// process-wide compute configuration. Use [`configure`] to set these defaults
+/// programmatically and receive validation errors instead of panicking on an
+/// invalid environment variable at first access.
 pub static IO_CORE_RESERVATION: LazyLock<usize> =
-    LazyLock::new(|| match std::env::var("LANCE_IO_CORE_RESERVATION") {
-        Ok(raw) => {
-            parse_env_usize("LANCE_IO_CORE_RESERVATION", &raw, 0).unwrap_or_else(|e| panic!("{e}"))
-        }
-        Err(_) => default_io_core_reservation(num_cpus::get()),
-    });
+    LazyLock::new(|| compute_config().io_core_reservation);
 
 /// The I/O core reservation when `LANCE_IO_CORE_RESERVATION` is unset: a quarter
 /// of the visible cores, at most 2. A flat 2 left a 3-core machine, such as a
@@ -567,6 +645,164 @@ fn spawn_erased(task: Arc<dyn RunOnce>) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::explicit("explicit")]
+    #[case::reservation("reservation")]
+    #[case::environment("environment")]
+    #[case::late_compute("late_compute")]
+    #[case::late_reservation("late_reservation")]
+    #[case::late_runtime("late_runtime")]
+    #[case::race("race")]
+    #[case::invalid_cpu("invalid_cpu")]
+    #[case::invalid_reservation("invalid_reservation")]
+    #[case::invalid_cpu_environment("invalid_cpu_environment")]
+    #[case::invalid_reservation_environment("invalid_reservation_environment")]
+    #[tokio::test]
+    async fn compute_configuration(#[case] case: &str) {
+        // Each child has fresh globals, without mutating the environment of
+        // other tests or depending on which test first starts the CPU pool.
+        const CHILD_ENV: &str = "LANCE_TEST_COMPUTE_CONFIG_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env_remove("LANCE_CPU_THREADS")
+                .env_remove("LANCE_IO_CORE_RESERVATION");
+            match case {
+                "explicit" => {
+                    command
+                        .env("LANCE_CPU_THREADS", "bad")
+                        .env("LANCE_IO_CORE_RESERVATION", "bad");
+                }
+                "environment" => {
+                    command
+                        .env("LANCE_CPU_THREADS", " 3 ")
+                        .env("LANCE_IO_CORE_RESERVATION", "0");
+                }
+                "invalid_cpu_environment" => {
+                    command.env("LANCE_CPU_THREADS", "0");
+                }
+                "invalid_reservation_environment" => {
+                    command.env("LANCE_IO_CORE_RESERVATION", "bad");
+                }
+                _ => {}
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let explicit = ComputeConfig {
+            cpu_threads: Some(2),
+            io_core_reservation: Some(0),
+        };
+        match case {
+            "explicit" => {
+                configure(explicit).unwrap();
+                assert_eq!(get_global_num_compute_intensive_cpus(), 2);
+                assert_eq!(*IO_CORE_RESERVATION, 0);
+                with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+                    assert_eq!(get_num_compute_intensive_cpus(), 1);
+                    assert_eq!(get_global_num_compute_intensive_cpus(), 2);
+                    assert_eq!(
+                        spawn_cpu(|| Ok::<_, Error>(get_num_compute_intensive_cpus()))
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                })
+                .await;
+            }
+            "reservation" => {
+                configure(ComputeConfig {
+                    io_core_reservation: Some(0),
+                    ..Default::default()
+                })
+                .unwrap();
+                assert_eq!(get_global_num_compute_intensive_cpus(), num_cpus::get());
+                assert_eq!(*IO_CORE_RESERVATION, 0);
+            }
+            "environment" => {
+                configure(ComputeConfig::default()).unwrap();
+                assert_eq!(get_global_num_compute_intensive_cpus(), 3);
+                assert_eq!(*IO_CORE_RESERVATION, 0);
+            }
+            "late_compute" => {
+                get_num_compute_intensive_cpus();
+            }
+            "late_reservation" => {
+                let _reservation = *IO_CORE_RESERVATION;
+            }
+            "late_runtime" => {
+                spawn_cpu(|| Ok::<_, Error>(())).await.unwrap();
+            }
+            "race" => {
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let reader_barrier = barrier.clone();
+                let reader = std::thread::spawn(move || {
+                    reader_barrier.wait();
+                    (
+                        get_global_num_compute_intensive_cpus(),
+                        *IO_CORE_RESERVATION,
+                    )
+                });
+                barrier.wait();
+                let configured = configure(explicit).is_ok();
+                let observed = reader.join().unwrap();
+                if configured {
+                    assert_eq!(observed, (2, 0));
+                } else {
+                    let cpus = num_cpus::get();
+                    let reservation = default_io_core_reservation(cpus);
+                    assert_eq!(observed, (cpus - reservation, reservation));
+                }
+            }
+            _ => {
+                let (config, expected) = match case {
+                    "invalid_cpu" => (
+                        ComputeConfig {
+                            cpu_threads: Some(0),
+                            ..explicit
+                        },
+                        "cpu_threads",
+                    ),
+                    "invalid_reservation" => (
+                        ComputeConfig {
+                            cpu_threads: None,
+                            io_core_reservation: Some(usize::MAX),
+                        },
+                        "io_core_reservation",
+                    ),
+                    "invalid_cpu_environment" => (ComputeConfig::default(), "LANCE_CPU_THREADS"),
+                    "invalid_reservation_environment" => {
+                        (ComputeConfig::default(), "LANCE_IO_CORE_RESERVATION")
+                    }
+                    _ => unreachable!(),
+                };
+                let error = configure(config).unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }));
+                assert!(error.to_string().contains(expected), "{error}");
+                // An error must not consume the one configuration opportunity.
+                configure(explicit).unwrap();
+                assert_eq!(get_global_num_compute_intensive_cpus(), 2);
+            }
+        }
+        let error = configure(explicit).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("already fixed"), "{error}");
+    }
 
     #[tokio::test]
     async fn compute_concurrency_scopes_are_isolated_and_restored() {

@@ -24,14 +24,18 @@ use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::projection::ProjectionExec;
+use futures::FutureExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
-use lance_core::datatypes::{BlobHandling, escape_field_path_for_project};
+use lance_core::datatypes::{
+    BlobHandling, Schema, escape_field_path_for_project, format_field_path_minimal,
+};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::ExecutionStatsCallback;
 use lance_datafusion::projection::ProjectionPlan;
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
+use lance_index::vector::segment_ef::SegmentEfParams;
 use lance_index::vector::{
     ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query, RqGraphScoring,
 };
@@ -45,15 +49,19 @@ use crate::dataset::fragment_slice::FragmentSlice;
 use crate::dataset::{Dataset, versions};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
+use crate::io::exec::column_width;
 use crate::io::exec::knn::QUERY_INDEX_COL;
-use crate::io::exec::utils::{estimated_batching_bytes_per_row, schema_fixes_width};
+use crate::io::exec::utils::{
+    contains_dictionary, estimated_batching_bytes_per_row, schema_fixes_width,
+};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
 use super::vector::VectorRefinement;
 use super::{
-    BATCH_SIZE_FALLBACK, ColumnOrdering, ExprFilter, LanceFilter, MaterializationStyle,
-    QueryFilter, ScalarIndexSelection, Scanner, get_default_batch_size,
+    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, LanceFilter,
+    MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexSelection, Scanner,
+    get_default_batch_size,
 };
 
 impl Scanner {
@@ -70,16 +78,21 @@ impl Scanner {
             materialization_style: MaterializationStyle::Heuristic,
             filter: LanceFilter::default(),
             full_text_query: None,
+            fts_index_selection: None,
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
+            decoded_column_widths: None,
             batch_readahead: Self::default_batch_readahead(),
             fragment_readahead: None,
             io_buffer_size: None,
             materialization_readahead_bytes: None,
             limit: None,
             offset: None,
+            pagination: None,
             ordering: None,
+            use_sort_key_views: true,
+            sort_input_batch_bytes: None,
             nearest: None,
             nearest_refine: None,
             probe_params: ProbeParams::default(),
@@ -89,12 +102,14 @@ impl Scanner {
             is_batch_nearest: false,
             use_stats: true,
             ordered: true,
+            ordered_results: true,
             fragments: None,
             scalar_index_selection: None,
             index_segments: None,
             fast_search: false,
             use_scalar_index: true,
             ignored_scalar_index_names: HashSet::new(),
+            ordered_index: OrderedIndexMode::default(),
             include_deleted_rows: false,
             fragment_id_column: None,
             scan_stats_callback: None,
@@ -124,6 +139,44 @@ impl Scanner {
     pub fn blob_handling(&mut self, blob_handling: BlobHandling) -> &mut Self {
         self.blob_handling = blob_handling;
         self.apply_blob_handling();
+        self
+    }
+
+    /// Supply Arrow bytes per row for initial reservations of projected fields
+    /// whose decoded size is unknown. The session read budget prefers measured
+    /// file widths when available, then learns from the scan's decoded batches.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::DecodedColumnWidths;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// if let Some(field) = dataset.schema().field("payload") {
+    ///     widths.insert(field, 2048.0)?;
+    /// }
+    /// let mut scan = dataset.scan();
+    /// scan.with_decoded_column_widths(widths);
+    /// let stream = scan.try_into_stream().await?;
+    /// # let _ = stream;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_decoded_column_widths(
+        &mut self,
+        widths: impl Into<Arc<DecodedColumnWidths>>,
+    ) -> &mut Self {
+        self.decoded_column_widths = Some(widths.into());
+        self
+    }
+
+    /// Configure snapshot-bound cursor pagination for this scan.
+    ///
+    /// Mutually exclusive with [`Self::limit`] (including offsets). Execute the
+    /// scan with [`Self::try_into_stream_with_metadata`] to observe
+    /// [`QueryMetadata::next_page_token`](super::QueryMetadata::next_page_token)
+    /// at successful end-of-stream.
+    pub fn paginate(&mut self, request: super::PageRequest) -> &mut Self {
+        self.pagination = Some(request);
         self
     }
 
@@ -410,7 +463,8 @@ impl Scanner {
     /// Empty slices are allowed, but their offsets must still be within the fragment.
     /// Any explicit fragment scope is intersected with these slices, regardless of
     /// setter order. Output follows scan order, not slice order. Replaces an existing
-    /// physical selection. V1 storage, ANN and FTS are rejected when planning the scan.
+    /// physical selection. V1 storage, ANN, FTS and MinHash search are rejected when
+    /// planning the scan.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -596,6 +650,7 @@ impl Scanner {
     ///
     /// Without an explicit batching setting, V2.1+ scans target 16 MiB for
     /// projections estimated to exceed that size at the default row count.
+    /// Unfiltered scans also use this target to probe unmeasured variable-width values.
     ///
     /// When set, the scanner will produce batches whose total size in bytes
     /// is approximately this value. When a row-based `batch_size` is also set,
@@ -633,9 +688,8 @@ impl Scanner {
     /// used by the scanner.  If the buffer is full then the scanner will block until
     /// the buffer is processed.
     ///
-    /// Generally this should scale with the number of concurrent I/O threads.  If
-    /// unset, v2 scans choose a default based on the object store and
-    /// `LANCE_DEFAULT_IO_BUFFER_SIZE` can override that default.
+    /// If unset, v2 scans use `LANCE_DEFAULT_IO_BUFFER_SIZE` when specified,
+    /// then the automatic per-scheduler budget based on the cgroup memory limit.
     ///
     /// This value is not a hard cap on the amount of RAM the scanner will use.  Some
     /// space is used for the compute (which can be controlled by the batch size) and
@@ -718,10 +772,33 @@ impl Scanner {
     /// If this is false, then batches will be returned as soon as they are
     /// available, potentially increasing throughput slightly
     ///
-    /// If an ordering is defined (using [Self::order_by]) then the scan will
-    /// always scan in parallel and any value set here will be ignored.
+    /// If an ordering is defined (using [Self::order_by]) then any value set
+    /// here will be ignored. The scan reads in parallel and sorts, unless a
+    /// B-tree index serves the ordering (see [Self::ordered_index]).
     pub fn scan_in_order(&mut self, ordered: bool) -> &mut Self {
         self.ordered = ordered;
+        self
+    }
+
+    /// Require vector and full-text search results in rank order (default: true).
+    ///
+    /// Set to false to allow storage or completion order after selecting the
+    /// same ranked page. Cutoff ties follow the search's existing tie handling.
+    /// Explicit column ordering and pages with a positive offset retain their order.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use arrow_array::Float32Array;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.nearest("vector", &Float32Array::from(vec![1.0, 0.0]), 10)?;
+    /// scan.ordered_results(false);
+    /// let hits = scan.try_into_stream().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn ordered_results(&mut self, ordered: bool) -> &mut Self {
+        self.ordered_results = ordered;
         self
     }
 
@@ -735,12 +812,16 @@ impl Scanner {
         self
     }
 
-    /// Ignore named scalar indices from expression-filter planning.
+    /// Ignore named scalar indices from expression-filter planning and ordered
+    /// reads.
     ///
     /// Other scalar indices remain eligible, and the original filter is still
     /// evaluated for rows selected by the remaining scan plan. Names that do
     /// not identify an available scalar index have no effect. This option is
     /// ignored when scalar indices are disabled with [`Self::use_scalar_index`].
+    ///
+    /// An ignored index never serves an ordered read for [`Self::order_by`].
+    /// See [`Self::ordered_index`].
     ///
     /// Inverted index names are also honored for expression filters such as
     /// `contains_tokens`, which fall back to evaluating the function without that
@@ -952,6 +1033,7 @@ impl Scanner {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             rq_graph_scoring: Default::default(),
+            segment_ef: Default::default(),
         });
         self.quantized_refine_factor = None;
         self.nearest_refine = None;
@@ -1094,6 +1176,39 @@ impl Scanner {
             log::warn!("ef is not set because nearest has not been called yet");
         }
         self
+    }
+
+    /// Set how the delta segments of an HNSW index are searched relative to
+    /// [`Self::ef`]; see [`SegmentEfParams`].
+    ///
+    /// The base segment is always searched with the full `ef`. By default every
+    /// segment is ([`lance_index::vector::segment_ef::SegmentEfPolicy::Uniform`]);
+    /// a narrowing policy trades a little recall for fewer distance computations.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use arrow_array::Float32Array;
+    /// # use lance_index::vector::segment_ef::{SegmentEfParams, SegmentEfPolicy};
+    /// # async fn test(dataset: &Dataset) -> Result<()> {
+    /// let query = Float32Array::from(vec![0.0_f32; 8]);
+    /// let mut scanner = dataset.scan();
+    /// scanner
+    ///     .nearest("vector", &query, 10)?
+    ///     .segment_ef(SegmentEfParams {
+    ///         policy: SegmentEfPolicy::Proportional { multiplier: 4.0 },
+    ///         ..Default::default()
+    ///     })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn segment_ef(&mut self, params: SegmentEfParams) -> Result<&mut Self> {
+        params.validate()?;
+        if let Some(q) = self.nearest.as_mut() {
+            q.segment_ef = params;
+        } else {
+            log::warn!("segment_ef is not set because nearest has not been called yet");
+        }
+        Ok(self)
     }
 
     /// Only search indexed data, skipping flat fallback (default: false).
@@ -1259,7 +1374,8 @@ impl Scanner {
     /// IVF_RQ discovers `factor * k` candidates with
     /// one-bit RQ scores and then re-ranks them with the index's most accurate
     /// stored RQ representation. Unindexed fragments and stale overlay rows still
-    /// use flat fallback and may read original vectors. If exact refinement is also
+    /// use flat fallback and may read original vectors, as does a whole index
+    /// that is not trained yet. If exact refinement is also
     /// configured, the quantized stage emits enough candidates for that exact stage.
     /// IVF_SQ uses its native eight-bit scan directly. IVF_HNSW_SQ expands
     /// the graph candidate pool by `factor` and reuses distances computed
@@ -1358,26 +1474,47 @@ impl Scanner {
     ///
     /// If Some, then the resulting stream will be sorted according to the given ordering.
     /// This may increase the latency of the first result since all data must be read before
-    /// the first batch can be returned.
-    pub fn order_by(&mut self, ordering: Option<Vec<ColumnOrdering>>) -> Result<&mut Self> {
-        if let Some(ordering) = &ordering {
+    /// the first batch can be returned, unless a B-tree index serves the ordering (see
+    /// [Self::ordered_index]).
+    pub fn order_by(&mut self, mut ordering: Option<Vec<ColumnOrdering>>) -> Result<&mut Self> {
+        if let Some(ordering) = &mut ordering {
             if ordering.is_empty() {
                 self.ordering = None;
                 return Ok(self);
             }
-            // Verify early that the fields exist
+            let descriptor_schema = self.ordering_descriptor_schema();
             for column in ordering {
-                self.dataset
-                    .schema()
-                    .field(&column.column_name)
-                    .ok_or(Error::invalid_input(format!(
-                        "Column {} not found",
-                        column.column_name
-                    )))?;
+                let fields = descriptor_schema
+                    .resolve_case_insensitive(&column.column_name)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!("Column {} not found", column.column_name))
+                    })?;
+                column.column_name = format_field_path_minimal(
+                    &fields
+                        .iter()
+                        .map(|field| field.name.as_str())
+                        .collect::<Vec<_>>(),
+                );
             }
         }
         self.ordering = ordering;
         Ok(self)
+    }
+
+    pub(crate) fn order_by_for_index_training(
+        &mut self,
+        column: ColumnOrdering,
+    ) -> Result<&mut Self> {
+        self.order_by(Some(vec![column]))?;
+        // View projections can add repartitions that share the bounded training
+        // pool. Keep the original plan so the external sorter can spill.
+        self.use_sort_key_views = false;
+        Ok(self)
+    }
+
+    pub(crate) fn sort_input_batch_bytes(&mut self, max_bytes: usize) -> &mut Self {
+        self.sort_input_batch_bytes = Some(max_bytes);
+        self
     }
 
     /// Set whether to use the index if available
@@ -1558,17 +1695,45 @@ impl Scanner {
         if schema.fields().is_empty() {
             return None;
         }
-        // A filtered scan may gather its projected values after reading the
-        // matching keys. Seeded variable widths cannot size those gathers.
-        if !self.filter.is_none()
-            && schema
+        let mut variable_fields = schema
+            .fields()
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|field| !schema_fixes_width(field.data_type()))
+            .peekable();
+        let measured = if variable_fields.peek().is_some() {
+            // Filtered scans can gather their variable-width values after reading the keys.
+            if !self.filter.is_none() {
+                return None;
+            }
+            // Shared dictionary buffers are charged per batch by decoder feedback and
+            // output rechunking, so projections carrying a dictionary stay on the
+            // schema/key-width estimate rather than enabling data-driven byte targets.
+            if schema
                 .fields()
                 .iter()
-                .any(|field| !schema_fixes_width(field.data_type()))
-        {
-            return None;
-        }
-        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema());
+                .all(|field| !contains_dictionary(field.data_type()))
+            {
+                // Reader options are synchronous. A deferred cache read takes the cold path.
+                let measured = column_width::resolve(
+                    &self.dataset.table_state.metadata_cache,
+                    self.dataset.manifest().version,
+                    self.dataset.table_state.manifest_location.e_tag.as_deref(),
+                    variable_fields.clone(),
+                )
+                .now_or_never()
+                .unwrap_or_default();
+                if variable_fields.any(|field| measured.get(field).is_none()) {
+                    return Some(TARGET_BYTES);
+                }
+                measured
+            } else {
+                Default::default()
+            }
+        } else {
+            Default::default()
+        };
+        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema(), &measured);
         // A materialized blob has no reliable width.
         let rows = self.get_batch_size() as f64;
         row_width
@@ -1603,10 +1768,9 @@ impl Scanner {
     /// Create a physical expression for a column that may be nested
     pub(super) fn create_column_expr(
         column_name: &str,
-        dataset: &Dataset,
+        lance_schema: &Schema,
         arrow_schema: &ArrowSchema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let lance_schema = dataset.schema();
         let field_path = lance_schema
             .resolve_case_insensitive(column_name)
             .ok_or_else(|| {
@@ -1677,7 +1841,7 @@ impl Scanner {
             ));
         }
         projection_exprs.push((
-            Self::create_column_expr(column_name, self.dataset.as_ref(), input_schema.as_ref())?,
+            Self::create_column_expr(column_name, self.dataset.schema(), input_schema.as_ref())?,
             column_name.to_string(),
         ));
 
@@ -1702,8 +1866,9 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, UInt64Type};
     use arrow_array::{
-        ArrayRef, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int32Array,
-        ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt8Array,
+        ArrayRef, DictionaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array,
+        Int32Array, LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray,
+        UInt8Array,
     };
     use arrow_schema::{Field as ArrowField, Fields};
     use arrow_select::concat::concat_batches;
@@ -1711,13 +1876,20 @@ mod tests {
     use futures::TryStreamExt;
     use half::f16;
     use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
+    use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ADDR, ROW_ID};
+    use lance_datagen::{array, gen_batch};
+    use lance_encoding::constants::{
+        COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+    };
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::vector::DIST_COL;
     use lance_linalg::distance::DistanceType;
     use rstest::rstest;
 
+    use crate::dataset::WriteParams;
+    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::scanner::test_dataset::{
         TestVectorDataset, batch_knn_two_queries, limit_offset_equivalency_test,
         make_binary_vector_dataset,
@@ -1725,6 +1897,209 @@ mod tests {
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[tokio::test]
+    async fn cold_and_warm_narrow_scan_batch_sizes() -> Result<()> {
+        let dir = TempStrDir::default();
+        let written = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("text", array::fill_utf8("a".repeat(32)))
+            .into_dataset(
+                &dir,
+                FragmentCount::from(1),
+                FragmentRowCount::from(500_000),
+            )
+            .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+        let mut scan = ds.scan();
+        scan.batch_readahead(62);
+        for probe_rows in [128, 0] {
+            let counts = scan
+                .try_into_stream()
+                .await?
+                .map_ok(|batch| batch.num_rows())
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut expected = Vec::new();
+            if probe_rows > 0 {
+                expected.push(probe_rows);
+            }
+            expected.extend(std::iter::repeat_n(8192, (500_000 - probe_rows) / 8192));
+            expected.push((500_000 - probe_rows) % 8192);
+            assert_eq!(counts, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_variable_width_batches() -> Result<()> {
+        const TARGET: u64 = 16 << 20;
+        const ROWS: usize = 272;
+        let wide = "x".repeat(180_000);
+        let field = ArrowField::new("wide", DataType::LargeUtf8, false).with_metadata(
+            std::collections::HashMap::from([
+                (
+                    STRUCTURAL_ENCODING_META_KEY.to_string(),
+                    STRUCTURAL_ENCODING_FULLZIP.to_string(),
+                ),
+                (COMPRESSION_META_KEY.to_string(), "zstd".to_string()),
+            ]),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            field,
+            ArrowField::new("narrow", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(LargeStringArray::from_iter_values(std::iter::repeat_n(
+                    wide.as_str(),
+                    ROWS,
+                ))),
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                    "short", ROWS,
+                ))),
+            ],
+        )?;
+        let dir = TempStrDir::default();
+        let written = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone()), Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: ROWS,
+                max_rows_per_group: ROWS,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+        let mut scan = ds.scan();
+        scan.project(&["narrow"])?;
+        let cold_narrow = scan.automatic_batch_size_bytes();
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 2 * ROWS);
+        assert_eq!(scan.automatic_batch_size_bytes(), None);
+        scan.project(&["narrow", "wide"])?;
+        let partially_measured = scan.automatic_batch_size_bytes();
+
+        scan.project(&["wide"])?.batch_readahead(62);
+        let mut batches = scan.try_into_stream().await?;
+        let mut rows = 0;
+        while let Some(batch) = batches.try_next().await? {
+            let bytes = batch["wide"].get_buffer_memory_size();
+            let fragment_row = rows % ROWS;
+            let logical_bytes =
+                batch.num_rows() * wide.len() + (batch.num_rows() + 1) * size_of::<i64>();
+            assert!(logical_bytes <= TARGET as usize, "{logical_bytes}");
+            if fragment_row < 128 {
+                // The returned slices of the first probe share its entire Arrow buffer.
+                assert!(bytes < 23 << 20, "row {fragment_row}, {bytes} bytes");
+            } else {
+                assert!(bytes <= 17 << 20, "row {fragment_row}, {bytes} bytes");
+                if fragment_row + batch.num_rows() < ROWS {
+                    assert!(bytes >= 15 << 20, "row {fragment_row}, {bytes} bytes");
+                }
+            }
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 2 * ROWS);
+        assert_eq!(cold_narrow, Some(TARGET));
+        assert_eq!(partially_measured, Some(TARGET));
+        assert_eq!(scan.automatic_batch_size_bytes(), Some(TARGET));
+        scan.batch_size(200);
+        assert_eq!(scan.automatic_batch_size_bytes(), None);
+        let sizes = scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(sizes, [200, ROWS - 200, 200, ROWS - 200]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_dictionary_keeps_key_width_batching() -> Result<()> {
+        let values = Arc::new(StringArray::from_iter_values(
+            (0..32).map(|i| format!("{i:02}{}", "x".repeat(1 << 20))),
+        ));
+        let keys: Int32Array = (0..512).map(|row| row % 32).collect();
+        let dictionary = DictionaryArray::<Int32Type>::try_new(keys, values)?;
+        let narrow = StringArray::from_iter_values(std::iter::repeat_n("short", 512));
+        let batch = RecordBatch::try_from_iter([
+            ("tag", Arc::new(dictionary) as ArrayRef),
+            ("narrow", Arc::new(narrow) as ArrayRef),
+        ])?;
+        let dir = TempStrDir::default();
+        let written = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: 512,
+                max_rows_per_group: 512,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+
+        // Cold and warm mixed projections with a dictionary preserve the row policy
+        // rather than splitting into one-row batches over shared dictionary values.
+        let mixed_scan = ds.scan();
+        assert_eq!(mixed_scan.automatic_batch_size_bytes(), None);
+        let cold_mixed_counts = mixed_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(cold_mixed_counts, [512]);
+        assert_eq!(mixed_scan.automatic_batch_size_bytes(), None);
+        let warm_mixed_counts = mixed_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(warm_mixed_counts, [512]);
+
+        let cold_ds = DatasetBuilder::from_uri(written.uri()).load().await?;
+        let mut dict_scan = cold_ds.scan();
+        dict_scan.project(&["tag"])?;
+        assert_eq!(dict_scan.automatic_batch_size_bytes(), None);
+        let cold_counts = dict_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(cold_counts, [512]);
+        assert_eq!(dict_scan.automatic_batch_size_bytes(), None);
+        let warm_counts = dict_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(warm_counts, [512]);
+
+        let mut narrow_scan = cold_ds.scan();
+        narrow_scan.project(&["narrow"])?;
+        assert_eq!(narrow_scan.automatic_batch_size_bytes(), Some(16 << 20));
+        assert_eq!(narrow_scan.try_into_batch().await?.num_rows(), 512);
+        assert_eq!(narrow_scan.automatic_batch_size_bytes(), None);
+        Ok(())
+    }
 
     #[rstest]
     #[case::missing_fragment(42, 0, 1, "not present")]

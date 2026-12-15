@@ -11,6 +11,7 @@ use crate::format::{Fragment, Manifest};
 use crate::io::deletion::relative_deletion_file_path;
 use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
+use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -1128,6 +1129,66 @@ fn shared_field_binding_changes(prior: &Field, new: &Field) -> Option<String> {
     }
 }
 
+/// Metadata keys that decide how a field's stored data decodes: whether a
+/// nested field is packed into a single column, and whether it holds blobs.
+///
+/// Readers and writers parse the packed keys in different ways, so the raw
+/// values are compared rather than one parse of them. That also refuses a few
+/// harmless edits, such as `true` to `TRUE` or switching to the other spelling
+/// of the packed key.
+const DECODING_KEYS: [&str; 3] = ["packed", "lance-encoding:packed", BLOB_META_KEY];
+
+/// The metadata key through which `after` could decode its stored data
+/// differently from `before`, if any: a key of [`DECODING_KEYS`] whose value
+/// is changed, added or removed, or the extension name of a field that is
+/// Blob v2 on either side.
+fn changed_decoding_key(before: &Field, after: &Field) -> Option<&'static str> {
+    let changed = |key: &str| before.metadata.get(key) != after.metadata.get(key);
+    if (before.is_blob_v2() || after.is_blob_v2()) && changed(ARROW_EXT_NAME_KEY) {
+        return Some(ARROW_EXT_NAME_KEY);
+    }
+    DECODING_KEYS.into_iter().find(|key| changed(key))
+}
+
+/// Reject a field metadata update that changes how a field of `before`
+/// decodes, `after` being the schema the update produces. Fields only `after`
+/// has are new, and take their layout from their first write.
+///
+/// A data file keeps the layout it was written with, so such a change makes
+/// existing data read back wrong, a struct as all nulls, or not at all. It is
+/// refused for every existing field, stored or not: a writer that read the old
+/// schema can still be committing a file in the old layout, and nothing here
+/// sees it until after the update lands.
+///
+/// That holds for a same-id re-encode too. Rewriting a field's base files with
+/// [`TombstoneFieldData`](super::action::TombstoneFieldData) and
+/// [`AddDataFile`](super::action::AddDataFile) leaves its overlays in the old
+/// layout, and a writer staged against the old schema can still commit after
+/// it. A re-encode stays supported as long as it keeps these keys; an
+/// operation that changes them is refused whatever else it does.
+pub(super) fn check_field_decoding_unchanged(before: &Schema, after: &Schema) -> Result<()> {
+    let before_by_id = before
+        .fields_pre_order()
+        .map(|field| (field.id, field))
+        .collect::<HashMap<_, _>>();
+    for field in after.fields_pre_order() {
+        let Some(previous) = before_by_id.get(&field.id) else {
+            continue;
+        };
+        if let Some(key) = changed_decoding_key(previous, field) {
+            return Err(Error::invalid_input(format!(
+                "Cannot update the metadata of field '{}': changing its '{key}' metadata would \
+                 change how the field's data decodes, so existing data would read back \
+                 wrong or fail to read. Keep that metadata as it is (a replace must restate \
+                 it). To use another encoding, add a new column with it, or overwrite a \
+                 table that holds no data yet with the schema you want",
+                after.field_path(field.id)?
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2123,38 +2184,35 @@ mod tests {
 
     #[rstest::rstest]
     #[case::add_field(
-        Action::AddField(AddField {
-            local: 0,
-            parent: None,
-            def: LanceCoreField::try_from(ArrowField::new("detached", DataType::Int32, true))
-                .unwrap(),
-        }),
+        Action::AddField(AddField::new(
+            0,
+            LanceCoreField::try_from(ArrowField::new("detached", DataType::Int32, true)).unwrap(),
+        )),
         false
     )]
     #[case::rename(
-        Action::AlterField(AlterField {
-            field: FieldRef::Committed(0),
-            name: Some("renamed".into()),
-            nullable: None,
-        }),
+        Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name("renamed")),
         true
     )]
-    #[case::drop_field(Action::DropField(DropField { field: FieldRef::Committed(0) }), true)]
+    #[case::drop_field(Action::DropField(DropField::new(FieldRef::Committed(0))), true)]
     #[case::data_only(
-        Action::SetDeletionFile(SetDeletionFile {
-            fragment: Ref::Committed(0),
-            deletion_file: crate::format::DeletionFile {
-                read_version: 1,
-                id: 1,
-                file_type: crate::format::DeletionFileType::Array,
-                num_deleted_rows: Some(1),
-                base_id: None,
-                path: None,
-                inline: None,
-            },
-            data_change: true,
-            base: None,
-        }),
+        Action::SetDeletionFile(
+            SetDeletionFile::try_new_unchecked(
+                Ref::Committed(0),
+                crate::format::DeletionFile {
+                    read_version: 1,
+                    id: 1,
+                    file_type: crate::format::DeletionFileType::Array,
+                    num_deleted_rows: Some(1),
+                    base_id: None,
+                    path: None,
+                    inline: None,
+                },
+                None,
+                true,
+            )
+            .unwrap()
+        ),
         true
     )]
     #[test]
@@ -2747,5 +2805,86 @@ mod tests {
         // This should succeed — the old manifest's LEGACY format should not
         // cause strict validation of the new STABLE fragments.
         validate_operation(Some(&legacy_manifest), &operation).unwrap();
+    }
+
+    /// `arrow` as a Lance field carrying `metadata`, set after the conversion so
+    /// no key is interpreted on the way in.
+    fn field_with(arrow: ArrowField, metadata: &[(&str, &str)]) -> LanceCoreField {
+        let mut field = LanceCoreField::try_from(&arrow).unwrap();
+        field.metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        field
+    }
+
+    fn a_struct() -> ArrowField {
+        ArrowField::new(
+            "s",
+            DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into()),
+            true,
+        )
+    }
+
+    fn a_list() -> ArrowField {
+        ArrowField::new_list("l", ArrowField::new_list_field(DataType::Int32, true), true)
+    }
+
+    fn binary() -> ArrowField {
+        ArrowField::new("b", DataType::LargeBinary, true)
+    }
+
+    #[rstest::rstest]
+    #[case::same_value(a_struct(), &[("packed", "true")], &[("packed", "true")], None)]
+    #[case::unrelated_key(a_struct(), &[("packed", "true")], &[("packed", "true"), ("k", "v")], None)]
+    #[case::mark_struct_packed(a_struct(), &[], &[("packed", "true")], Some("packed"))]
+    #[case::drop_packed(a_struct(), &[("packed", "true")], &[], Some("packed"))]
+    #[case::false_added(a_struct(), &[], &[("packed", "false")], Some("packed"))]
+    #[case::case_change(a_struct(), &[("packed", "true")], &[("packed", "TRUE")], Some("packed"))]
+    #[case::mark_list_packed(a_list(), &[], &[("packed", "true")], Some("packed"))]
+    #[case::leaf(binary(), &[], &[("packed", "true")], Some("packed"))]
+    #[case::alias(
+        a_struct(),
+        &[("packed", "true")],
+        &[("lance-encoding:packed", "true")],
+        Some("packed")
+    )]
+    #[case::encoding_key_false_added(
+        a_struct(),
+        &[],
+        &[("lance-encoding:packed", "false")],
+        Some("lance-encoding:packed")
+    )]
+    #[case::mark_blob(binary(), &[], &[(BLOB_META_KEY, "true")], Some(BLOB_META_KEY))]
+    #[case::drop_blob(binary(), &[(BLOB_META_KEY, "true")], &[], Some(BLOB_META_KEY))]
+    #[case::blob_value(
+        binary(),
+        &[(BLOB_META_KEY, "true")],
+        &[(BLOB_META_KEY, "false")],
+        Some(BLOB_META_KEY)
+    )]
+    #[case::mark_blob_v2(
+        a_struct(),
+        &[],
+        &[(ARROW_EXT_NAME_KEY, lance_arrow::BLOB_V2_EXT_NAME)],
+        Some(ARROW_EXT_NAME_KEY)
+    )]
+    #[case::drop_blob_v2(
+        a_struct(),
+        &[(ARROW_EXT_NAME_KEY, lance_arrow::BLOB_V2_EXT_NAME)],
+        &[],
+        Some(ARROW_EXT_NAME_KEY)
+    )]
+    // Other extension types do not change how stored data decodes.
+    #[case::other_extension(binary(), &[(ARROW_EXT_NAME_KEY, "arrow.json")], &[], None)]
+    fn test_changed_decoding_key(
+        #[case] arrow: ArrowField,
+        #[case] before: &[(&str, &str)],
+        #[case] after: &[(&str, &str)],
+        #[case] expected: Option<&str>,
+    ) {
+        let before = field_with(arrow.clone(), before);
+        let after = field_with(arrow, after);
+        assert_eq!(changed_decoding_key(&before, &after), expected);
     }
 }

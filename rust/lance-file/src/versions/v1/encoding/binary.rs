@@ -182,6 +182,7 @@ impl<'a, T: ByteArrayType> BinaryDecoder<'a, T> {
     ///
     ///  - *positions*: position array for the batch.
     ///  - *range*: range of rows to read.
+    #[expect(deprecated, reason = "The V1 decoder uses pointer-sized file offsets")]
     async fn get_range(&self, positions: &Int64Array, range: Range<usize>) -> Result<ArrayRef> {
         assert!(positions.len() >= range.end);
         let start = positions.value(range.start);

@@ -27,12 +27,12 @@ use std::sync::Arc;
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use std::sync::{LazyLock, Weak};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use lance_core::utils::aimd::{AimdConfig, AimdController, RequestOutcome};
 use lance_core::utils::tracing::TRACE_OBJECT_STORE_THROTTLE;
+use lance_derive::async_trait;
 use object_store::ObjectStoreExt;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 use object_store::client::{
@@ -65,6 +65,11 @@ const DELETE_CONCURRENCY: usize = 10;
 /// Native cloud stores wrap HTTP errors in a private `RetryError`. Inspect the
 /// underlying error message for a 503, including responses without a body or
 /// retry count. Keep the existing message checks for other store implementations.
+///
+/// Retry metadata (`after N retries, max_retries: ...`) is not a throttle signal:
+/// `RetryError` adds it to every error that was retried, including 5xx responses
+/// and transport timeouts. Treating those as throttles would cut the rate and
+/// restart the retry loop without any evidence of throttling.
 pub fn is_throttle_error(err: &object_store::Error) -> bool {
     // Only Generic errors can carry throttle responses
     if let object_store::Error::Generic { source, .. } = err {
@@ -76,7 +81,6 @@ pub fn is_throttle_error(err: &object_store::Error) -> bool {
         let message = source.to_string();
         let lowercase = message.to_ascii_lowercase();
         is_service_unavailable
-            || lowercase.contains("retries, max_retries")
             || lowercase.contains("serverbusy")
             || lowercase.contains("server busy")
             || lowercase.contains("egress is over the account limit")
@@ -118,6 +122,9 @@ pub struct AimdThrottleConfig {
     pub min_backoff_ms: u64,
     /// Maximum backoff in milliseconds between retry attempts.
     pub max_backoff_ms: u64,
+    /// Factor used to grow the backoff cap on each retry. A value of 1.0
+    /// keeps the cap fixed at `max_backoff_ms`.
+    pub backoff_multiplier: f64,
 }
 
 impl Default for AimdThrottleConfig {
@@ -132,6 +139,7 @@ impl Default for AimdThrottleConfig {
             max_retries: 3,
             min_backoff_ms: 100,
             max_backoff_ms: 300,
+            backoff_multiplier: 1.0,
         }
     }
 }
@@ -198,6 +206,10 @@ impl AimdThrottleConfig {
     /// Burst capacity and retry/backoff settings are shared by all categories.
     /// They accept the generic storage option and its uppercase environment
     /// variable, for example `lance_aimd_max_retries` and `LANCE_AIMD_MAX_RETRIES`.
+    ///
+    /// Set `lance_aimd_backoff_multiplier` (or `LANCE_AIMD_BACKOFF_MULTIPLIER`)
+    /// to a finite value greater than 1.0 to grow the random backoff cap
+    /// from `lance_aimd_min_backoff_ms` up to `lance_aimd_max_backoff_ms`.
     pub fn from_storage_options(
         storage_options: Option<&HashMap<String, String>>,
     ) -> lance_core::Result<Self> {
@@ -213,7 +225,14 @@ impl AimdThrottleConfig {
             storage_options,
             get_env,
         };
+        let backoff_multiplier = options.resolve(
+            "lance_aimd_backoff_multiplier",
+            None,
+            self.backoff_multiplier,
+        )?;
+        validate_backoff_multiplier(backoff_multiplier)?;
         Ok(Self {
+            backoff_multiplier,
             read: options.controller("read", self.read)?,
             write: options.controller("write", self.write)?,
             delete: options.controller("delete", self.delete)?,
@@ -238,21 +257,29 @@ impl AimdThrottleConfig {
     }
 }
 
+fn validate_backoff_multiplier(multiplier: f64) -> lance_core::Result<()> {
+    if !multiplier.is_finite() || multiplier < 1.0 {
+        return Err(lance_core::Error::invalid_input(format!(
+            "lance_aimd_backoff_multiplier must be finite and >= 1.0, got {multiplier}"
+        )));
+    }
+    Ok(())
+}
+
 struct AimdOptions<'a, F> {
     storage_options: Option<&'a HashMap<String, String>>,
     get_env: F,
 }
 
 impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
-    fn resolve<T: std::str::FromStr>(
+    fn resolve_optional<T: std::str::FromStr>(
         &self,
         generic_key: &str,
         category_key: Option<&str>,
-        default: T,
-    ) -> lance_core::Result<T> {
+    ) -> lance_core::Result<Option<T>> {
         for key in category_key.into_iter().chain(std::iter::once(generic_key)) {
             if let Some(value) = self.storage_options.and_then(|options| options.get(key)) {
-                return value.parse().map_err(|_| {
+                return value.parse().map(Some).map_err(|_| {
                     lance_core::Error::invalid_input(format!(
                         "Invalid value for storage option '{key}': '{value}'"
                     ))
@@ -260,14 +287,25 @@ impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
             }
             let env_key = key.to_ascii_uppercase();
             if let Some(value) = (self.get_env)(&env_key) {
-                return value.parse().map_err(|_| {
+                return value.parse().map(Some).map_err(|_| {
                     lance_core::Error::invalid_input(format!(
                         "Invalid value for env var '{env_key}': '{value}'"
                     ))
                 });
             }
         }
-        Ok(default)
+        Ok(None)
+    }
+
+    fn resolve<T: std::str::FromStr>(
+        &self,
+        generic_key: &str,
+        category_key: Option<&str>,
+        default: T,
+    ) -> lance_core::Result<T> {
+        Ok(self
+            .resolve_optional(generic_key, category_key)?
+            .unwrap_or(default))
     }
 
     fn controller(&self, category: &str, defaults: AimdConfig) -> lance_core::Result<AimdConfig> {
@@ -287,6 +325,139 @@ impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
             ..defaults
         })
     }
+
+    /// Resolve a category controller where a provider raised `defaults.initial_rate`
+    /// above `AimdConfig::default().initial_rate` (currently native AWS S3 Express
+    /// reads). If the caller lowers `max_rate` into
+    /// `[AimdConfig::default().initial_rate, defaults.initial_rate)` without
+    /// setting `initial_rate`, clamp the implicit default `initial_rate` down to
+    /// `max_rate` so existing `max_rate`-only configs keep working. Explicit
+    /// `initial_rate` overrides, `max_rate = 0` (unlimited), `max_rate` below the
+    /// generic default initial rate, and non-Express stores keep exact existing
+    /// validation behavior.
+    #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+    fn controller_with_raised_default_initial(
+        &self,
+        category: &str,
+        defaults: AimdConfig,
+    ) -> lance_core::Result<AimdConfig> {
+        let generic_default_initial = AimdConfig::default().initial_rate;
+        if defaults.initial_rate <= generic_default_initial {
+            return self.controller(category, defaults);
+        }
+        let explicit_initial: Option<f64> = self.resolve_optional(
+            "lance_aimd_initial_rate",
+            Some(&format!("lance_aimd_{category}_initial_rate")),
+        )?;
+        let resolve = |field, default| {
+            self.resolve(
+                &format!("lance_aimd_{field}"),
+                Some(&format!("lance_aimd_{category}_{field}")),
+                default,
+            )
+        };
+        let min_rate = resolve("min_rate", defaults.min_rate)?;
+        let max_rate = resolve("max_rate", defaults.max_rate)?;
+        let initial_rate = match explicit_initial {
+            Some(rate) => rate,
+            None if max_rate.is_finite()
+                && max_rate >= generic_default_initial
+                && max_rate < defaults.initial_rate
+                && min_rate <= max_rate =>
+            {
+                max_rate
+            }
+            None => defaults.initial_rate,
+        };
+        Ok(AimdConfig {
+            initial_rate,
+            min_rate,
+            max_rate,
+            decrease_factor: resolve("decrease_factor", defaults.decrease_factor)?,
+            additive_increment: resolve("additive_increment", defaults.additive_increment)?,
+            ..defaults
+        })
+    }
+}
+
+/// Provider-specific internal AIMD defaults passed into [`shared_throttle_state`].
+///
+/// Allows a provider (e.g., native AWS S3 Express) to configure a higher default
+/// read burst capacity without raising the burst capacity of `write`, `delete`,
+/// or `list` operations and without altering the public [`AimdThrottleConfig`] API.
+#[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThrottleDefaults {
+    pub(crate) config: AimdThrottleConfig,
+    pub(crate) read_burst_capacity: Option<u32>,
+}
+
+#[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+impl From<AimdThrottleConfig> for ThrottleDefaults {
+    fn from(config: AimdThrottleConfig) -> Self {
+        Self {
+            config,
+            read_burst_capacity: None,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+impl ThrottleDefaults {
+    #[cfg(any(test, feature = "aws"))]
+    pub(crate) fn with_read_burst_capacity(self, read_burst_capacity: u32) -> Self {
+        Self {
+            read_burst_capacity: Some(read_burst_capacity),
+            ..self
+        }
+    }
+
+    fn resolve_options(
+        self,
+        storage_options: Option<&HashMap<String, String>>,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> lance_core::Result<(AimdThrottleConfig, u32)> {
+        let options = AimdOptions {
+            storage_options,
+            get_env,
+        };
+        let backoff_multiplier = options.resolve(
+            "lance_aimd_backoff_multiplier",
+            None,
+            self.config.backoff_multiplier,
+        )?;
+        validate_backoff_multiplier(backoff_multiplier)?;
+        let explicit_burst: Option<u32> =
+            options.resolve_optional("lance_aimd_burst_capacity", None)?;
+        let burst_capacity = explicit_burst.unwrap_or(self.config.burst_capacity);
+        let read_burst_capacity = explicit_burst
+            .or(self.read_burst_capacity)
+            .unwrap_or(self.config.burst_capacity);
+        let config = AimdThrottleConfig {
+            backoff_multiplier,
+            read: options.controller_with_raised_default_initial("read", self.config.read)?,
+            write: options.controller("write", self.config.write)?,
+            delete: options.controller("delete", self.config.delete)?,
+            list: options.controller("list", self.config.list)?,
+            burst_capacity,
+            max_retries: options.resolve(
+                "lance_aimd_max_retries",
+                None,
+                self.config.max_retries,
+            )?,
+            min_backoff_ms: options.resolve(
+                "lance_aimd_min_backoff_ms",
+                None,
+                self.config.min_backoff_ms,
+            )?,
+            max_backoff_ms: options.resolve(
+                "lance_aimd_max_backoff_ms",
+                None,
+                self.config.max_backoff_ms,
+            )?,
+        };
+        Ok((config, read_burst_capacity))
+    }
 }
 
 struct TokenBucketState {
@@ -303,16 +474,16 @@ struct OperationThrottle {
     max_retries: usize,
     min_backoff_ms: u64,
     max_backoff_ms: u64,
+    backoff_multiplier: f64,
 }
 
 impl OperationThrottle {
     fn new(
         aimd_config: AimdConfig,
-        burst_capacity: f64,
-        max_retries: usize,
-        min_backoff_ms: u64,
-        max_backoff_ms: u64,
+        burst_capacity: u32,
+        config: &AimdThrottleConfig,
     ) -> lance_core::Result<Self> {
+        let burst_capacity = f64::from(burst_capacity);
         let initial_rate = aimd_config.initial_rate;
         let controller = AimdController::new(aimd_config)?;
         Ok(Self {
@@ -323,9 +494,10 @@ impl OperationThrottle {
                 rate: initial_rate,
             }),
             burst_capacity,
-            max_retries,
-            min_backoff_ms,
-            max_backoff_ms,
+            max_retries: config.max_retries,
+            min_backoff_ms: config.min_backoff_ms,
+            max_backoff_ms: config.max_backoff_ms,
+            backoff_multiplier: config.backoff_multiplier,
         })
     }
 
@@ -393,6 +565,26 @@ impl OperationThrottle {
         }
     }
 
+    fn backoff_cap_ms(&self, attempt: usize) -> u64 {
+        if self.backoff_multiplier == 1.0 {
+            self.max_backoff_ms
+        } else if attempt == 0 || self.min_backoff_ms == 0 {
+            self.min_backoff_ms
+        } else {
+            let cap = self.min_backoff_ms as f64 * self.backoff_multiplier.powf(attempt as f64);
+            (cap as u64).clamp(self.min_backoff_ms, self.max_backoff_ms)
+        }
+    }
+
+    /// Sample a backoff in milliseconds for the zero-based retry attempt.
+    ///
+    /// When `backoff_multiplier == 1.0`, returns a uniform random value in
+    /// `[min_backoff_ms, max_backoff_ms]` (flat random).
+    /// Otherwise the upper bound grows exponentially up to `max_backoff_ms`.
+    fn compute_backoff(&self, attempt: usize) -> u64 {
+        rand::rng().random_range(self.min_backoff_ms..=self.backoff_cap_ms(attempt))
+    }
+
     fn record_outcome(
         &self,
         outcome: RequestOutcome,
@@ -423,13 +615,21 @@ impl OperationThrottle {
 
     /// Execute an operation with throttling: acquire token, run, classify result.
     /// On throttle errors, retries up to `max_retries` times with a random
-    /// backoff between `min_backoff_ms` and `max_backoff_ms` between attempts.
+    /// backoff sampled by `compute_backoff` between attempts.
     async fn throttled<T, F, Fut>(&self, f: F) -> OSResult<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = OSResult<T>>,
     {
-        for attempt in 0..=self.max_retries {
+        self.throttled_with_retries(f, self.max_retries).await
+    }
+
+    async fn throttled_with_retries<T, F, Fut>(&self, f: F, max_retries: usize) -> OSResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = OSResult<T>>,
+    {
+        for attempt in 0..=max_retries {
             self.acquire_token().await;
             let result = f().await;
             let outcome = match &result {
@@ -452,9 +652,8 @@ impl OperationThrottle {
             self.update_bucket_rate(new_rate).await;
 
             match &result {
-                Err(err) if is_throttle_error(err) && attempt < self.max_retries => {
-                    let backoff_ms =
-                        rand::rng().random_range(self.min_backoff_ms..=self.max_backoff_ms);
+                Err(err) if is_throttle_error(err) && attempt < max_retries => {
+                    let backoff_ms = self.compute_backoff(attempt);
                     debug!(
                         target: TRACE_OBJECT_STORE_THROTTLE,
                         attempt = attempt + 1,
@@ -494,6 +693,14 @@ pub(crate) struct AimdThrottleState {
 
 impl AimdThrottleState {
     pub(crate) fn new(config: AimdThrottleConfig) -> lance_core::Result<Self> {
+        let burst_capacity = config.burst_capacity;
+        Self::new_with_read_burst(config, burst_capacity)
+    }
+
+    pub(crate) fn new_with_read_burst(
+        config: AimdThrottleConfig,
+        read_burst_capacity: u32,
+    ) -> lance_core::Result<Self> {
         // A retry draws its backoff from `min..=max`, and sampling an empty
         // range panics, so a range that cannot be sampled is rejected while
         // the store is being built rather than on the first throttled request.
@@ -504,38 +711,27 @@ impl AimdThrottleState {
                 config.min_backoff_ms, config.max_backoff_ms
             )));
         }
-        let burst_capacity = config.burst_capacity as f64;
-        let max_retries = config.max_retries;
-        let min_backoff_ms = config.min_backoff_ms;
-        let max_backoff_ms = config.max_backoff_ms;
+        validate_backoff_multiplier(config.backoff_multiplier)?;
         Ok(Self {
             read: Arc::new(OperationThrottle::new(
-                config.read,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
+                config.read.clone(),
+                read_burst_capacity,
+                &config,
             )?),
             write: Arc::new(OperationThrottle::new(
-                config.write,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
+                config.write.clone(),
+                config.burst_capacity,
+                &config,
             )?),
             delete: Arc::new(OperationThrottle::new(
-                config.delete,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
+                config.delete.clone(),
+                config.burst_capacity,
+                &config,
             )?),
             list: Arc::new(OperationThrottle::new(
-                config.list,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
+                config.list.clone(),
+                config.burst_capacity,
+                &config,
             )?),
         })
     }
@@ -589,9 +785,9 @@ static SHARED_THROTTLE_STATES: LazyLock<
 pub(crate) fn shared_throttle_state(
     store_prefix: &str,
     params: &ObjectStoreParams,
-    defaults: AimdThrottleConfig,
+    defaults: ThrottleDefaults,
 ) -> lance_core::Result<Option<AimdThrottleState>> {
-    let config =
+    let (config, read_burst_capacity) =
         defaults.resolve_options(params.storage_options(), |key| std::env::var(key).ok())?;
     if config.is_disabled() {
         return Ok(None);
@@ -603,7 +799,7 @@ pub(crate) fn shared_throttle_state(
     if let Some(state) = states.get(&key).and_then(WeakThrottleState::upgrade) {
         return Ok(Some(state));
     }
-    let state = AimdThrottleState::new(config)?;
+    let state = AimdThrottleState::new_with_read_burst(config, read_burst_capacity)?;
     // Entries whose stores are gone can only be replaced, never hit, so drop them
     // while the map is being grown anyway.
     states.retain(|_, weak| weak.upgrade().is_some());
@@ -632,7 +828,7 @@ impl<C> AimdHttpConnector<C> {
 
 /// The caller's connector from [`ObjectStoreParams::http_connector`], or object_store's default.
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Transport(Arc<dyn HttpConnector>);
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -715,6 +911,12 @@ struct AimdHttpService {
     delete: Option<Arc<OperationThrottle>>,
 }
 
+/// The cloud SDK clones request extensions when retrying a single conditional PUT.
+/// A second attempt could report a conflict against our own successful write.
+#[cfg(any(feature = "gcp", feature = "azure"))]
+#[derive(Clone, Default)]
+pub(super) struct GenerationPut(Arc<std::sync::atomic::AtomicBool>);
+
 /// Whether the request completes a multipart upload.
 ///
 /// S3 and the GCS XML API complete with `POST ?uploadId=<id>` (no
@@ -796,7 +998,7 @@ fn is_delete_request(request: &HttpRequest) -> bool {
 /// carry, so an object key echoed in `<Key>` or `<Location>` cannot be
 /// mistaken for an error code.
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-fn error_document_code(body: &str) -> Option<String> {
+pub(super) fn error_document_code(body: &str) -> Option<String> {
     use quick_xml::events::Event;
 
     let mut reader = quick_xml::Reader::from_str(body);
@@ -942,6 +1144,15 @@ impl AimdHttpService {
 #[async_trait]
 impl HttpService for AimdHttpService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        if let Some(attempted) = request.extensions().get::<GenerationPut>()
+            && attempted.0.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other("outcome of the previous conditional PUT is unknown"),
+            ));
+        }
         if let Some(delete) = self.delete.as_ref().filter(|_| is_delete_request(&request)) {
             // The cloud client owns retry and bulk response handling. Each HTTP
             // attempt draws one token, including retries of a bulk request.
@@ -976,7 +1187,15 @@ impl HttpService for AimdHttpService {
         }
         let is_complete = is_multipart_complete_request(&request);
 
-        for attempt in 0..=write.max_retries {
+        // Retrying a completed conditional update can turn an unknown outcome
+        // into a mismatch against the client's own write.
+        let max_retries = if is_complete && request.headers().contains_key(::http::header::IF_MATCH)
+        {
+            0
+        } else {
+            write.max_retries
+        };
+        for attempt in 0..=max_retries {
             write.acquire_token().await;
             let (http_attempt, mut result) = self.execute(request.clone()).await;
             let mut is_retryable = result.as_ref().err().is_some_and(is_retryable_http_error);
@@ -1041,9 +1260,8 @@ impl HttpService for AimdHttpService {
             let new_rate = write.record_outcome(outcome, error);
             write.update_bucket_rate(new_rate).await;
 
-            if is_retryable && attempt < write.max_retries {
-                let backoff_ms =
-                    rand::rng().random_range(write.min_backoff_ms..=write.max_backoff_ms);
+            if is_retryable && attempt < max_retries {
+                let backoff_ms = write.compute_backoff(attempt);
                 debug!(
                     target: TRACE_OBJECT_STORE_THROTTLE,
                     attempt = attempt + 1,
@@ -1122,8 +1340,7 @@ impl MultipartUpload for ThrottledMultipartUpload {
 
             match &result {
                 Err(err) if is_throttle_error(err) && attempt < self.write.max_retries => {
-                    let backoff_ms = rand::rng()
-                        .random_range(self.write.min_backoff_ms..=self.write.max_backoff_ms);
+                    let backoff_ms = self.write.compute_backoff(attempt);
                     tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
@@ -1279,8 +1496,28 @@ impl ObjectStore for AimdThrottledStore {
         bytes: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
+        let max_retries = self.write.max_retries;
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        let max_retries = if opts.extensions.get::<GenerationPut>().is_some() {
+            0
+        } else {
+            max_retries
+        };
+        #[cfg(feature = "aws")]
+        let max_retries = if opts
+            .extensions
+            .get::<super::providers::aws::ConditionalUpdate>()
+            .is_some()
+        {
+            0
+        } else {
+            max_retries
+        };
         self.write
-            .throttled(|| self.target.put_opts(location, bytes.clone(), opts.clone()))
+            .throttled_with_retries(
+                || self.target.put_opts(location, bytes.clone(), opts.clone()),
+                max_retries,
+            )
             .await
     }
 
@@ -1611,7 +1848,270 @@ mod tests {
         assert!(err.to_string().contains("lance_aimd_read_max_rate"));
     }
 
-    const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id";
+    #[test]
+    fn test_read_only_burst_default_leaves_other_categories_at_100() {
+        let express_defaults = ThrottleDefaults::from(
+            AimdThrottleConfig::default().with_read_aimd(
+                AimdConfig::default()
+                    .with_initial_rate(5_000.0)
+                    .with_additive_increment(2_000.0)
+                    .with_max_rate(20_000.0),
+            ),
+        )
+        .with_read_burst_capacity(250);
+
+        let (config, read_burst) = express_defaults
+            .clone()
+            .resolve_options(None, |_| None)
+            .unwrap();
+        assert_eq!(read_burst, 250);
+        assert_eq!(config.burst_capacity, 100);
+        let state = AimdThrottleState::new_with_read_burst(config, read_burst).unwrap();
+        assert_eq!(state.read.burst_capacity, 250.0);
+        assert_eq!(state.write.burst_capacity, 100.0);
+        assert_eq!(state.delete.burst_capacity, 100.0);
+        assert_eq!(state.list.burst_capacity, 100.0);
+
+        // Explicit burst_capacity storage option overrides all four categories.
+        let params = params_with(&[("lance_aimd_burst_capacity", "150")]);
+        let (config, read_burst) = express_defaults
+            .clone()
+            .resolve_options(params.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(read_burst, 150);
+        assert_eq!(config.burst_capacity, 150);
+        let state = AimdThrottleState::new_with_read_burst(config, read_burst).unwrap();
+        assert_eq!(state.read.burst_capacity, 150.0);
+        assert_eq!(state.write.burst_capacity, 150.0);
+        assert_eq!(state.delete.burst_capacity, 150.0);
+        assert_eq!(state.list.burst_capacity, 150.0);
+
+        // Explicit burst_capacity env var also overrides all four categories.
+        let (config, read_burst) = express_defaults
+            .resolve_options(None, |key| {
+                (key == "LANCE_AIMD_BURST_CAPACITY").then(|| "120".to_owned())
+            })
+            .unwrap();
+        assert_eq!(read_burst, 120);
+        assert_eq!(config.burst_capacity, 120);
+    }
+
+    #[test]
+    fn test_raised_express_default_initial_rate_max_rate_compatibility() {
+        let standard_defaults = ThrottleDefaults::from(
+            AimdThrottleConfig::default().with_read_aimd(
+                AimdConfig::default()
+                    .with_additive_increment(600.0)
+                    .with_max_rate(20_000.0),
+            ),
+        );
+        let express_defaults = ThrottleDefaults::from(
+            AimdThrottleConfig::default().with_read_aimd(
+                AimdConfig::default()
+                    .with_initial_rate(5_000.0)
+                    .with_additive_increment(2_000.0)
+                    .with_max_rate(20_000.0),
+            ),
+        )
+        .with_read_burst_capacity(250);
+
+        // max_rate = 1000 (< generic default initial 2000) still fails on standard S3,
+        // S3 Express, and public AimdThrottleConfig::from_storage_options.
+        let low_max = params_with(&[("lance_aimd_read_max_rate", "1000")]);
+        let public_cfg =
+            AimdThrottleConfig::from_storage_options(low_max.storage_options()).unwrap();
+        assert_eq!(public_cfg.read.initial_rate, 2_000.0);
+        assert!(AimdThrottleState::new(public_cfg).is_err());
+
+        for defaults in [standard_defaults.clone(), express_defaults.clone()] {
+            let (cfg, read_burst) = defaults
+                .resolve_options(low_max.storage_options(), |_| None)
+                .unwrap();
+            let Err(err) = AimdThrottleState::new_with_read_burst(cfg, read_burst) else {
+                panic!("expected InvalidInput when max_rate=1000 < default initial_rate");
+            };
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains("initial_rate"));
+        }
+
+        // max_rate = 3500 (in [2000, 5000)) keeps standard S3 at initial 2000 and
+        // clamps implicit S3 Express read initial_rate to 3500 so existing configs stay valid.
+        let mid_max = params_with(&[("lance_aimd_read_max_rate", "3500")]);
+        let (std_cfg, std_burst) = standard_defaults
+            .clone()
+            .resolve_options(mid_max.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(std_cfg.read.initial_rate, 2_000.0);
+        assert!(AimdThrottleState::new_with_read_burst(std_cfg, std_burst).is_ok());
+
+        let (exp_cfg, exp_burst) = express_defaults
+            .clone()
+            .resolve_options(mid_max.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(exp_cfg.read.initial_rate, 3_500.0);
+        assert_eq!(exp_cfg.read.max_rate, 3_500.0);
+        assert_eq!(exp_cfg.write.initial_rate, 2_000.0);
+        assert!(AimdThrottleState::new_with_read_burst(exp_cfg, exp_burst).is_ok());
+
+        // max_rate = 0 keeps unlimited semantics and preserves Express default initial_rate.
+        let unlimited = params_with(&[("lance_aimd_read_max_rate", "0")]);
+        let (exp_cfg, exp_burst) = express_defaults
+            .clone()
+            .resolve_options(unlimited.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(exp_cfg.read.initial_rate, 5_000.0);
+        assert_eq!(exp_cfg.read.max_rate, 0.0);
+        assert!(AimdThrottleState::new_with_read_burst(exp_cfg, exp_burst).is_ok());
+
+        // Explicit initial_rate > max_rate is still rejected on both paths.
+        let bad_explicit = params_with(&[
+            ("lance_aimd_read_initial_rate", "12000"),
+            ("lance_aimd_read_max_rate", "5000"),
+        ]);
+        for defaults in [standard_defaults.clone(), express_defaults.clone()] {
+            let (cfg, read_burst) = defaults
+                .resolve_options(bad_explicit.storage_options(), |_| None)
+                .unwrap();
+            let Err(err) = AimdThrottleState::new_with_read_burst(cfg, read_burst) else {
+                panic!("expected InvalidInput when explicit initial_rate > max_rate");
+            };
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains("initial_rate"));
+        }
+
+        // Invalid min_rate > max_rate still reports min_rate error on both paths.
+        let bad_min = params_with(&[
+            ("lance_aimd_read_min_rate", "6000"),
+            ("lance_aimd_read_max_rate", "5000"),
+        ]);
+        for defaults in [standard_defaults, express_defaults] {
+            let (cfg, read_burst) = defaults
+                .resolve_options(bad_min.storage_options(), |_| None)
+                .unwrap();
+            let Err(err) = AimdThrottleState::new_with_read_burst(cfg, read_burst) else {
+                panic!("expected InvalidInput when min_rate > max_rate");
+            };
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains("min_rate"));
+        }
+    }
+
+    #[rstest]
+    #[case::flat_first(100, 300, 1.0, 0, 300)]
+    #[case::flat_later(100, 300, 1.0, usize::MAX, 300)]
+    #[case::exponential_first(100, 10_000, 2.0, 0, 100)]
+    #[case::exponential_second(100, 10_000, 2.0, 1, 200)]
+    #[case::exponential_third(100, 10_000, 2.0, 2, 400)]
+    #[case::fractional_multiplier(100, 10_000, 1.5, 2, 225)]
+    #[case::capped(100, 300, 2.0, 2, 300)]
+    #[case::large_attempt(100, 300, 2.0, i32::MAX as usize + 1, 300)]
+    #[case::overflow(100, 300, f64::MAX, usize::MAX, 300)]
+    #[case::zero_minimum(0, 300, 2.0, usize::MAX, 0)]
+    #[case::equal_bounds(100, 100, 2.0, 3, 100)]
+    #[case::large_minimum(u64::MAX - 1, u64::MAX, 2.0, 0, u64::MAX - 1)]
+    fn test_backoff_cap_ms(
+        #[case] min: u64,
+        #[case] max: u64,
+        #[case] multiplier: f64,
+        #[case] attempt: usize,
+        #[case] expected_cap: u64,
+    ) {
+        let state = AimdThrottleState::new(AimdThrottleConfig {
+            min_backoff_ms: min,
+            max_backoff_ms: max,
+            backoff_multiplier: multiplier,
+            ..Default::default()
+        })
+        .unwrap();
+        for throttle in [&state.read, &state.write, &state.delete, &state.list] {
+            assert_eq!(throttle.backoff_cap_ms(attempt), expected_cap);
+            for _ in 0..10 {
+                assert!((min..=expected_cap).contains(&throttle.compute_backoff(attempt)));
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::default(None, None, 1.0)]
+    #[case::environment(None, Some("2.5"), 2.5)]
+    #[case::option(Some("3.0"), Some("invalid"), 3.0)]
+    fn test_backoff_multiplier_precedence(
+        #[case] option: Option<&str>,
+        #[case] environment: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        let options = option.map(|value| {
+            HashMap::from([("lance_aimd_backoff_multiplier".to_owned(), value.to_owned())])
+        });
+        let config = AimdThrottleConfig::default()
+            .resolve_options(options.as_ref(), |key| {
+                if key == "LANCE_AIMD_BACKOFF_MULTIPLIER" {
+                    environment.map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(config.backoff_multiplier, expected);
+    }
+
+    #[rstest]
+    #[case::below_one("0.5")]
+    #[case::nan("NaN")]
+    #[case::infinite("inf")]
+    #[case::negative_infinite("-inf")]
+    #[case::invalid("invalid")]
+    fn test_backoff_multiplier_rejects_invalid_values(
+        #[case] value: &str,
+        #[values(false, true)] from_env: bool,
+    ) {
+        let options = if from_env {
+            None
+        } else {
+            Some(HashMap::from([(
+                "lance_aimd_backoff_multiplier".to_owned(),
+                value.to_owned(),
+            )]))
+        };
+        let error = AimdThrottleConfig::default()
+            .resolve_options(options.as_ref(), |key| {
+                (key == "LANCE_AIMD_BACKOFF_MULTIPLIER")
+                    .then(|| if from_env { value } else { "2" }.to_owned())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("lance_aimd_backoff_multiplier"),
+            "{error}"
+        );
+
+        if let Ok(multiplier) = value.parse::<f64>() {
+            let error = AimdThrottledStore::new(
+                Arc::new(InMemory::new()),
+                AimdThrottleConfig {
+                    backoff_multiplier: multiplier,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, lance_core::Error::InvalidInput { .. }),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("lance_aimd_backoff_multiplier"),
+                "{error}"
+            );
+        }
+    }
+
+    const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: ServerBusy: x-ms-request-id: azure-request-id";
 
     fn make_generic_error(msg: &str) -> object_store::Error {
         object_store::Error::Generic {
@@ -1689,10 +2189,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::retry_error("Error after 10 retries, max_retries: 10, retry_timeout: 180s", true)]
+    #[case::retry_metadata_only(
+        "Error after 10 retries, max_retries: 10, retry_timeout: 180s",
+        false
+    )]
     #[case::retries_in_message(
         "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s",
+        false
+    )]
+    // object_store's RetryError appends retry metadata to every error that was
+    // retried at least once, whatever the cause. Only the status decides.
+    #[case::server_error_after_retries(
+        "Error performing GET s3://bucket/key in 3.2s, after 10 retries, max_retries: 10, retry_timeout: 180s  - Server returned non-2xx status code: 500 Internal Server Error: ",
+        false
+    )]
+    #[case::timeout_after_retries(
+        "Error performing GET s3://bucket/key in 30.1s, after 10 retries, max_retries: 10, retry_timeout: 180s  - HTTP error: error sending request",
+        false
+    )]
+    #[case::too_many_requests_after_retries(
+        "Error performing GET s3://bucket/key in 3.2s, after 10 retries, max_retries: 10, retry_timeout: 180s  - Server returned non-2xx status code: 429 Too Many Requests: ",
         true
+    )]
+    // A bare 503 in the message is an outage, not a throttle: namespace callers
+    // map it to ServiceUnavailable. Real object_store 503s are still caught
+    // through the RetryError cause chain.
+    #[case::service_unavailable_message_only(
+        "Error performing list request: 503 Service Unavailable",
+        false
     )]
     #[case::not_found("Object not found", false)]
     #[case::permission_denied("Access denied", false)]
@@ -2043,7 +2567,7 @@ mod tests {
             self.requests.fetch_add(1, Ordering::SeqCst);
             if self
                 .failures_remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()
@@ -2644,8 +3168,7 @@ mod tests {
             let errors = futures::stream::iter((0..n).map(|_| {
                 Err(object_store::Error::Generic {
                     store: "ThrottlingListMock",
-                    source: "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s"
-                        .into(),
+                    source: THROTTLE_ERROR_RESPONSE.into(),
                 })
             }));
             errors.chain(inner_stream).boxed()
@@ -3459,8 +3982,14 @@ mod tests {
     /// `MultipartUpload::put_part` would allocate a new part number and leave a
     /// gap that makes `complete` fail with "Missing part".
     #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::flat(1.0, [300, 300, 300])]
+    #[case::exponential(2.0, [100, 200, 300])]
     #[tokio::test(start_paused = true)]
-    async fn test_multipart_http_retry_reuses_part_number() {
+    async fn test_multipart_http_retry_reuses_part_number(
+        #[case] multiplier: f64,
+        #[case] expected_caps: [u64; 3],
+    ) {
         use object_store::RetryConfig;
         use object_store::aws::AmazonS3Builder;
 
@@ -3471,7 +4000,11 @@ mod tests {
             complete_bodies: std::sync::Mutex::new(Vec::new()),
             complete_error_on_200: false,
         });
-        let throttle_state = AimdThrottleState::new(AimdThrottleConfig::default()).unwrap();
+        let throttle_state = AimdThrottleState::new(AimdThrottleConfig {
+            backoff_multiplier: multiplier,
+            ..Default::default()
+        })
+        .unwrap();
         let connector = AimdHttpConnector::new(
             MultipartRetryConnector {
                 state: Arc::clone(&retry_state),
@@ -3546,13 +4079,20 @@ mod tests {
                 .count(),
             4
         );
-        assert_eq!(
-            observed
-                .iter()
-                .filter(|e| matches!(e, Event::Backoff { .. }))
-                .count(),
-            3
-        );
+        let backoffs: Vec<_> = observed
+            .iter()
+            .filter_map(|event| match event {
+                Event::Backoff { duration } => Some(duration.as_millis()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backoffs.len(), 3);
+        for (delay, cap) in backoffs.into_iter().zip(expected_caps) {
+            assert!(
+                (100..=u128::from(cap)).contains(&delay),
+                "delay {delay} exceeds cap {cap}"
+            );
+        }
         let part_uris = retry_state.part_uris.lock().unwrap();
         assert_eq!(part_uris.len(), 4);
         assert!(part_uris.iter().all(|uri| uri == &part_uris[0]));

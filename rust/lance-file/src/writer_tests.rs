@@ -73,8 +73,8 @@ mod tests {
         DataType, Field, Field as ArrowField, Fields as ArrowFields, Schema, Schema as ArrowSchema,
     };
     use futures::TryStreamExt;
-    use lance_arrow::ARROW_EXT_NAME_KEY;
     use lance_arrow::json::{ARROW_JSON_EXT_NAME, JSON_EXT_NAME, JsonArray, json_field};
+    use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt};
     use lance_core::cache::LanceCache;
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_core::utils::tempfile::TempObjFile;
@@ -82,8 +82,9 @@ mod tests {
     use lance_encoding::compression_config::{CompressionFieldParams, CompressionParams};
     use lance_encoding::constants::{
         ALP_META_KEY, BSS_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
-        MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_META_KEY, RLE_THRESHOLD_META_KEY,
-        STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+        DICT_SIZE_RATIO_META_KEY, MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_META_KEY,
+        RLE_THRESHOLD_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
     };
     use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding, PageInfo};
     use lance_encoding::encoder::{
@@ -105,6 +106,61 @@ mod tests {
         options: FileWriterOptions,
     ) -> lance_core::Result<FileWriter> {
         versions::create_writer(version, object_writer, schema, options)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn metadata_size_opens_current_file_in_one_read(
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let fs = FsFixture::default();
+        let num_columns = 128;
+        let arrow_schema = Arc::new(ArrowSchema::new(
+            (0..num_columns)
+                .map(|index| ArrowField::new(format!("value_{index}"), DataType::Int32, false))
+                .collect::<Vec<_>>(),
+        ));
+        let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            (0..num_columns)
+                .map(|index| {
+                    Arc::new(Int32Array::from(vec![index, index + 1, index + 2])) as ArrayRef
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let result = writer.finish_with_metadata_size().await.unwrap();
+        let summary = result.summary();
+        assert!(result.metadata_size_bytes().get() >= crate::reader::FOOTER_LEN as u64);
+        assert!(result.metadata_size_bytes().get() <= summary.size_bytes);
+
+        fs.object_store.io_stats_incremental();
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::new(summary.size_bytes))
+            .await
+            .unwrap()
+            .with_metadata_read_size(result.metadata_size_bytes().get() as usize)
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&scheduler).await.unwrap();
+        let stats = fs.object_store.io_stats_incremental();
+        assert_eq!(metadata.num_rows, 3);
+        assert_eq!(stats.read_iops, 1);
     }
 
     fn create_v2_1_writer_with_compression(
@@ -187,7 +243,7 @@ mod tests {
             .open(&fs.tmp_path)
             .await
             .unwrap()
-            .get_range(offset as usize..(offset + size) as usize)
+            .get_range_u64(offset..offset + size)
             .await
             .unwrap();
         if version == ConcreteFileVersion::V2_1 {
@@ -323,9 +379,9 @@ mod tests {
                 panic!("expected {codec} compression, got {encoding:?}");
             };
             let expected_scheme = if codec == "zstd" {
-                metadata::CompressionScheme::CompressionAlgorithmZstd
+                metadata::CompressionScheme::Zstd
             } else {
-                metadata::CompressionScheme::CompressionAlgorithmLz4
+                metadata::CompressionScheme::Lz4
             };
             assert_eq!(
                 general.compression.as_ref().unwrap().scheme,
@@ -347,6 +403,55 @@ mod tests {
                 assert!(matches!(inner, Compression::Flat(_)), "{inner:?}");
             }
             assert!(page.buffer_offsets_and_sizes[1].1 < (rows * 8) as u64);
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    #[tokio::test]
+    async fn test_integer_bitpacking_respects_explicit_minichunk_size() {
+        // Unique, full-width values select Flat on the configured paths. Their
+        // constant stride selects IntegerBitpacking with the default settings.
+        let rows = 769_usize;
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..rows).map(|row| i64::MIN + row as i64),
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("default", DataType::Int64, false),
+            ArrowField::new("metadata", DataType::Int64, false).with_metadata(HashMap::from([(
+                MINICHUNK_SIZE_META_KEY.into(),
+                "2048".into(),
+            )])),
+            ArrowField::new("programmatic", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![values; 3]).unwrap();
+        let mut params = CompressionParams::new();
+        params.columns.insert(
+            "programmatic".into(),
+            CompressionFieldParams {
+                minichunk_size: Some(1024),
+                ..Default::default()
+            },
+        );
+        let fs = FsFixture::default();
+        let version = ConcreteFileVersion::V2_3;
+        let reader = write_minichunk_fixture(&fs, version, &batch, params).await;
+        let columns = &reader.metadata().column_infos;
+        assert!(matches!(
+            minichunk_value_encoding(&columns[0].page_infos[0]),
+            Compression::IntegerBitpacking(_)
+        ));
+        for (column, log_values) in columns[1..].iter().zip([8, 7]) {
+            assert_eq!(column.page_infos.len(), 1);
+            let page = &column.page_infos[0];
+            assert!(matches!(
+                minichunk_value_encoding(page),
+                Compression::Flat(_)
+            ));
+            let words = minichunk_words(&fs, page, version).await;
+            assert_eq!(words.len(), rows.div_ceil(1 << log_values));
+            let (tail, full) = words.split_last().unwrap();
+            assert!(full.iter().all(|word| word & 15 == log_values));
+            assert_eq!(tail & 15, 0);
         }
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
@@ -404,6 +509,302 @@ mod tests {
             other => other,
         };
         assert!(matches!(inner, Compression::Rle(_)), "{encoding:?}");
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// An explicit `lz4` or `zstd` request keeps the 2.3 codecs that store
+    /// these columns smaller: integer bitpacking for ids, plain index codecs
+    /// for dictionary indices, and FSST for short text.
+    #[rstest]
+    #[case::lz4("lz4")]
+    #[case::zstd("zstd")]
+    #[tokio::test]
+    async fn test_v2_3_explicit_general_compression_keeps_domain_codecs(#[case] codec: &str) {
+        let rows = 100_000_usize;
+        let ids = UInt64Array::from_iter_values(0..rows as u64);
+        // Fifty distinct values with no runs, so the page uses a dictionary.
+        let categories = arrow_array::Float64Array::from_iter_values(
+            (0..rows).map(|row| (row * 7 % 50) as f64 + 0.5),
+        );
+        // Distinct passages of a few hundred bytes drawn from a small vocabulary.
+        let words = [
+            "the",
+            "history",
+            "of",
+            "city",
+            "river",
+            "was",
+            "founded",
+            "in",
+            "century",
+            "population",
+            "grew",
+            "during",
+            "industrial",
+            "railway",
+            "region",
+            "markets",
+        ];
+        let text = StringArray::from_iter_values((0..rows / 25).map(|row| {
+            let mut state = (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..60)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    words[(state % words.len() as u64) as usize]
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }));
+        let compression = HashMap::from([(COMPRESSION_META_KEY.into(), codec.into())]);
+        let mut text_metadata = compression.clone();
+        text_metadata.insert(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        );
+        text_metadata.insert(DICT_DIVISOR_META_KEY.into(), "1000000".into());
+        let fields = [
+            ArrowField::new("id", DataType::UInt64, false).with_metadata(compression.clone()),
+            ArrowField::new("category", DataType::Float64, false).with_metadata(compression),
+        ];
+        let numeric = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(fields.to_vec())),
+            vec![Arc::new(ids), Arc::new(categories)],
+        )
+        .unwrap();
+        let text = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("text", DataType::Utf8, false).with_metadata(text_metadata),
+            ])),
+            vec![Arc::new(text)],
+        )
+        .unwrap();
+        let version = ConcreteFileVersion::V2_3;
+
+        let fs = FsFixture::default();
+        let reader =
+            write_minichunk_fixture(&fs, version, &numeric, CompressionParams::new()).await;
+        let columns = &reader.metadata().column_infos;
+        for page in columns[0].page_infos.iter() {
+            assert!(
+                matches!(
+                    minichunk_value_encoding(page),
+                    Compression::IntegerBitpacking(_)
+                ),
+                "{:?}",
+                minichunk_value_encoding(page)
+            );
+        }
+        let id_bytes: u64 = columns[0]
+            .page_infos
+            .iter()
+            .flat_map(|page| page.buffer_offsets_and_sizes.iter().map(|(_, size)| size))
+            .sum();
+        assert!(id_bytes < (rows as u64) * 8 / 16, "{id_bytes} bytes");
+        for page in columns[1].page_infos.iter() {
+            let PageEncoding::Planar(layout) = &page.encoding else {
+                panic!("expected a planar page");
+            };
+            let Some(pb23::value_plane::Codec::Chunked(values)) =
+                layout.values.as_ref().unwrap().codec.as_ref()
+            else {
+                panic!("expected chunked dictionary values");
+            };
+            assert!(
+                values.dictionary.is_some(),
+                "expected dictionary indices: {values:?}"
+            );
+            let indices = match minichunk_value_encoding(page) {
+                Compression::General(general) => general
+                    .values
+                    .as_ref()
+                    .unwrap()
+                    .compression
+                    .as_ref()
+                    .unwrap(),
+                other => other,
+            };
+            assert!(
+                !matches!(indices, Compression::ByteStreamSplit(_)),
+                "{indices:?}"
+            );
+        }
+        assert_minichunk_scan_and_take(&reader, &numeric).await;
+
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &text, CompressionParams::new()).await;
+        for page in reader.metadata().column_infos[0].page_infos.iter() {
+            let PageEncoding::Planar(layout) = &page.encoding else {
+                panic!("expected a planar page");
+            };
+            let Some(pb23::value_plane::Codec::Zipped(values)) =
+                layout.values.as_ref().unwrap().codec.as_ref()
+            else {
+                panic!("expected zipped text values, got {layout:?}");
+            };
+            assert!(
+                matches!(
+                    values.compression.as_ref().unwrap().compression,
+                    Some(Compression::Fsst(_))
+                ),
+                "{:?}",
+                values.compression
+            );
+        }
+        assert_minichunk_scan_and_take(&reader, &text).await;
+    }
+
+    /// Lance 2.1 and 2.2 writers keep the requested codec: short text stays
+    /// per-value zstd and automatic BSS still splits integers.
+    #[rstest]
+    #[tokio::test]
+    async fn test_explicit_general_compression_unchanged_before_v2_3(
+        #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
+        version: ConcreteFileVersion,
+    ) {
+        let rows = 12_000;
+        let text = StringArray::from_iter_values((0..rows).map(|i| format!("compressme{i}")));
+        // A few varying low bytes, which pass the BSS entropy check.
+        let ints =
+            Int32Array::from_iter_values((0..rows).map(|row| 0x1000_0000 + (row * 37 % 4096)));
+        let metadata = |structural: &str| {
+            HashMap::from([
+                (COMPRESSION_META_KEY.into(), "zstd".into()),
+                (STRUCTURAL_ENCODING_META_KEY.into(), structural.into()),
+                (DICT_DIVISOR_META_KEY.into(), "1000000".into()),
+                (DICT_SIZE_RATIO_META_KEY.into(), "0.0001".into()),
+            ])
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("text", DataType::Utf8, false)
+                .with_metadata(metadata(STRUCTURAL_ENCODING_FULLZIP)),
+            ArrowField::new("ints", DataType::Int32, false)
+                .with_metadata(metadata(STRUCTURAL_ENCODING_MINIBLOCK)),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(text), Arc::new(ints)]).unwrap();
+
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &batch, CompressionParams::new()).await;
+        let columns = &reader.metadata().column_infos;
+        for page in columns[0].page_infos.iter() {
+            let PageEncoding::Structural(layout) = &page.encoding else {
+                panic!("expected a structural page");
+            };
+            let Some(metadata::page_layout::Layout::FullZipLayout(full_zip)) = &layout.layout
+            else {
+                panic!("expected a full-zip page, got {layout:?}");
+            };
+            let compression = full_zip.value_compression.as_ref().unwrap();
+            let Some(Compression::General(general)) = &compression.compression else {
+                panic!("expected per-value zstd, got {compression:?}");
+            };
+            assert_eq!(
+                general.compression.as_ref().unwrap().scheme,
+                metadata::CompressionScheme::Zstd as i32
+            );
+        }
+        for page in columns[1].page_infos.iter() {
+            let Compression::General(general) = minichunk_value_encoding(page) else {
+                panic!("expected General, got {:?}", minichunk_value_encoding(page));
+            };
+            let inner = general
+                .values
+                .as_ref()
+                .unwrap()
+                .compression
+                .as_ref()
+                .unwrap();
+            assert!(
+                matches!(inner, Compression::ByteStreamSplit(_)),
+                "{inner:?}"
+            );
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// Integer bitpacking compares itself with a measured RLE fallback whose
+    /// chunks hold different value counts. The definition levels written with
+    /// the selected chunks must follow that exact partition.
+    #[tokio::test]
+    async fn test_v2_3_measured_rle_fallback_with_non_uniform_chunks_round_trips() {
+        let values = Int64Array::from_iter((0_i64..2048).map(|i| match i {
+            1333 => None,
+            0..960 if i % 2 == 0 => Some(i64::MIN),
+            0..960 => Some(i64::MAX - 77),
+            _ => Some(17),
+        }));
+        let field =
+            ArrowField::new("values", DataType::Int64, true).with_metadata(HashMap::from([
+                (COMPRESSION_META_KEY.into(), "zstd".into()),
+                (
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_MINIBLOCK.into(),
+                ),
+                (DICT_DIVISOR_META_KEY.into(), "1000000".into()),
+                (DICT_SIZE_RATIO_META_KEY.into(), "0.0001".into()),
+            ]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new([Ok(batch.clone())], schema),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let batches = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(batch.schema_ref(), &batches).unwrap();
+        assert_eq!(actual, batch);
+    }
+
+    /// Pages of at least 8 MiB compress asynchronously. With definition levels
+    /// they must still consider integer bitpacking against the General codec.
+    #[tokio::test]
+    async fn test_v2_3_large_nullable_page_keeps_integer_bitpacking() {
+        let rows = 1_100_000_i64;
+        // A null slot breaks the stride of its chunk, so keep nulls sparse.
+        let values = Int64Array::from_iter(
+            (0..rows).map(|i| (i % 100_003 != 7).then_some(1_000_000_000 + i * 3)),
+        );
+        let field =
+            ArrowField::new("values", DataType::Int64, true).with_metadata(HashMap::from([
+                (COMPRESSION_META_KEY.into(), "zstd".into()),
+                (
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_MINIBLOCK.into(),
+                ),
+            ]));
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(values)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        assert!(
+            matches!(
+                minichunk_value_encoding(&pages[0]),
+                Compression::IntegerBitpacking(_)
+            ),
+            "{:?}",
+            minichunk_value_encoding(&pages[0])
+        );
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 
@@ -474,6 +875,133 @@ mod tests {
             "{:?}",
             encoding(4)
         );
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// Half-precision floats in `[1, 2)` keep the sign and exponent in their
+    /// high byte, which 16-bit byte stream split turns into a constant stream.
+    fn half_float_column(kind: &str, fsl: bool, nullable: bool) -> (ArrowField, ArrayRef) {
+        let rows = 4099;
+        let dimension = if fsl { 3 } else { 1 };
+        let words: Vec<u16> = (0..rows * dimension)
+            .map(|index| 0x3c00 | ((index * 37) % 1021) as u16)
+            .collect();
+        let validity =
+            nullable.then(|| NullBuffer::from_iter((0..words.len()).map(|i| i % 11 != 3)));
+        let (item_type, mut item_metadata) = match kind {
+            "float16" => (DataType::Float16, HashMap::new()),
+            "bfloat16" => (
+                DataType::FixedSizeBinary(2),
+                HashMap::from([
+                    (
+                        ARROW_EXT_NAME_KEY.to_string(),
+                        lance_arrow::bfloat16::BFLOAT16_EXT_NAME.to_string(),
+                    ),
+                    (lance_arrow::ARROW_EXT_META_KEY.to_string(), String::new()),
+                ]),
+            ),
+            "fixed_size_binary" => (DataType::FixedSizeBinary(2), HashMap::new()),
+            _ => unreachable!(),
+        };
+        // Both types store the 16-bit patterns as two little-endian bytes.
+        let items = arrow_array::make_array(
+            arrow_data::ArrayData::try_new(
+                item_type.clone(),
+                words.len(),
+                validity.map(|validity| validity.into_inner().into_inner()),
+                0,
+                vec![Buffer::from_vec(words)],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let compression = HashMap::from([
+            (COMPRESSION_META_KEY.to_string(), "zstd".to_string()),
+            (BSS_META_KEY.to_string(), "auto".to_string()),
+        ]);
+        if !fsl {
+            item_metadata.extend(compression);
+            let field = ArrowField::new("value", item_type, nullable).with_metadata(item_metadata);
+            return (field, items);
+        }
+        let item = Arc::new(ArrowField::new("item", item_type, true).with_metadata(item_metadata));
+        let list = FixedSizeListArray::new(item, dimension, items, None);
+        let field =
+            ArrowField::new("value", list.data_type().clone(), false).with_metadata(compression);
+        (field, Arc::new(list))
+    }
+
+    fn inner_value_compression(encoding: &Compression) -> &Compression {
+        match encoding {
+            Compression::FixedSizeList(list) => {
+                inner_value_compression(list.values.as_ref().unwrap().compression.as_ref().unwrap())
+            }
+            Compression::General(general) => inner_value_compression(
+                general
+                    .values
+                    .as_ref()
+                    .unwrap()
+                    .compression
+                    .as_ref()
+                    .unwrap(),
+            ),
+            other => other,
+        }
+    }
+
+    #[rstest]
+    #[case::float16(ConcreteFileVersion::V2_3, "float16", false, false, true)]
+    #[case::float16_nullable(ConcreteFileVersion::V2_3, "float16", false, true, true)]
+    #[case::float16_fsl(ConcreteFileVersion::V2_3, "float16", true, false, true)]
+    #[case::float16_fsl_nullable(ConcreteFileVersion::V2_3, "float16", true, true, true)]
+    #[case::bfloat16(ConcreteFileVersion::V2_3, "bfloat16", false, false, true)]
+    #[case::bfloat16_fsl(ConcreteFileVersion::V2_3, "bfloat16", true, false, true)]
+    #[case::plain_fixed_size_binary(
+        ConcreteFileVersion::V2_3,
+        "fixed_size_binary",
+        false,
+        false,
+        false
+    )]
+    #[case::plain_fixed_size_binary_fsl(
+        ConcreteFileVersion::V2_3,
+        "fixed_size_binary",
+        true,
+        false,
+        false
+    )]
+    #[case::stable_v2_1_float16(ConcreteFileVersion::V2_1, "float16", false, false, false)]
+    #[case::stable_v2_2_float16(ConcreteFileVersion::V2_2, "float16", false, false, false)]
+    #[case::stable_v2_2_bfloat16_fsl(ConcreteFileVersion::V2_2, "bfloat16", true, false, false)]
+    #[tokio::test]
+    async fn test_half_float_byte_stream_split(
+        #[case] version: ConcreteFileVersion,
+        #[case] kind: &str,
+        #[case] fsl: bool,
+        #[case] nullable: bool,
+        #[case] expect_split: bool,
+    ) {
+        let (field, array) = half_float_column(kind, fsl, nullable);
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &batch, CompressionParams::new()).await;
+        for page in reader.metadata().column_infos[0].page_infos.iter() {
+            let compression = minichunk_value_encoding(page);
+            let leaf = inner_value_compression(compression);
+            if expect_split {
+                assert_eq!(
+                    leaf,
+                    &Compression::ByteStreamSplit(metadata::ByteStreamSplit { bits_per_value: 16 }),
+                    "{compression:?}"
+                );
+            } else {
+                assert!(
+                    !matches!(leaf, Compression::ByteStreamSplit(_)),
+                    "{compression:?}"
+                );
+            }
+        }
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 
@@ -626,6 +1154,409 @@ mod tests {
             metadata::compressive_encoding::Compression::FixedSizeList(_)
         ));
         assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// Float tensor shapes for default codec selection of fixed-size lists.
+    #[derive(Clone, Copy, Debug)]
+    enum FloatTensor {
+        /// f16 values widened to f32, as in Cohere embeddings.
+        WidenedF16,
+        /// bf16 values widened to f32.
+        WidenedBf16,
+        /// Full-precision f32 values with a narrow exponent range and non-zero
+        /// low mantissa bits (no trailing zero bits, so ShiftedBitpacking does
+        /// not apply, while BSS + LZ4 compresses the exponent/sign streams).
+        NarrowExponent,
+        /// Full-precision f32 noise that general compression cannot shrink.
+        FullPrecision,
+        /// Two-decimal values that ALP encodes exactly.
+        Decimal,
+        /// One-decimal values with periodic NaNs in component 0 (1.17% overall)
+        /// that used to alias with a fixed-stride 32-value ALP sample.
+        DecimalWithFirstComponentNans,
+    }
+
+    impl FloatTensor {
+        fn values(self, count: usize) -> Vec<f32> {
+            if matches!(self, Self::DecimalWithFirstComponentNans) {
+                let mut x = 57u64;
+                return (0..count)
+                    .map(|i| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        if i % 64 == 0 && (i / 2048) % 4 != 0 {
+                            f32::NAN
+                        } else {
+                            (x % 256) as f32 / 10.0
+                        }
+                    })
+                    .collect();
+            }
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut unit = move || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 40) as f32 / (1 << 24) as f32 - 0.5
+            };
+            (0..count)
+                .map(|index| match self {
+                    Self::WidenedF16 => {
+                        <Float16Type as ArrowPrimitiveType>::Native::from_f32(unit() * 0.2).to_f32()
+                    }
+                    Self::WidenedBf16 => f32::from_bits(unit().to_bits() & 0xffff_0000),
+                    Self::NarrowExponent => {
+                        let base =
+                            <Float16Type as ArrowPrimitiveType>::Native::from_f32(unit() * 0.2)
+                                .to_f32()
+                                .to_bits();
+                        f32::from_bits(base | ((index as u32) & 1))
+                    }
+                    Self::FullPrecision => (unit() + unit() + unit() + unit()) * 0.05,
+                    // Distinct across the page so dictionary encoding does not apply.
+                    Self::Decimal => (index % 100_000) as f32 / 100.0 + (unit() * 4.0).round(),
+                    Self::DecimalWithFirstComponentNans => unreachable!(),
+                })
+                .collect()
+        }
+    }
+
+    /// The leaf codec of a fixed-size-list value plane.
+    #[derive(Debug, PartialEq)]
+    enum FloatLeaf {
+        Split(metadata::CompressionScheme),
+        Shifted,
+        Alp,
+        Flat,
+        Other,
+    }
+
+    fn float_leaf(page: &PageInfo) -> (FloatLeaf, bool) {
+        let PageEncoding::Planar(layout) = &page.encoding else {
+            panic!("expected a planar page, got {:?}", page.encoding);
+        };
+        let (mut encoding, chunked) = match layout.values.as_ref().unwrap().codec.as_ref() {
+            Some(pb23::value_plane::Codec::Chunked(values)) => {
+                (values.compression.as_ref().unwrap(), true)
+            }
+            Some(pb23::value_plane::Codec::Zipped(values)) => {
+                (values.compression.as_ref().unwrap(), false)
+            }
+            other => panic!("unexpected value plane {other:?}"),
+        };
+        while let Some(Compression::FixedSizeList(list)) = &encoding.compression {
+            encoding = list.values.as_deref().unwrap();
+        }
+        let leaf = match encoding.compression.as_ref().unwrap() {
+            Compression::General(general)
+                if matches!(
+                    general
+                        .values
+                        .as_deref()
+                        .and_then(|v| v.compression.as_ref()),
+                    Some(Compression::ByteStreamSplit(_))
+                ) =>
+            {
+                FloatLeaf::Split(general.compression.as_ref().unwrap().scheme())
+            }
+            Compression::ShiftedBitpacking(_) => FloatLeaf::Shifted,
+            Compression::Alp(_) => FloatLeaf::Alp,
+            Compression::Flat(_) => FloatLeaf::Flat,
+            _ => FloatLeaf::Other,
+        };
+        (leaf, chunked)
+    }
+
+    const LZ4_SPLIT: FloatLeaf = FloatLeaf::Split(metadata::CompressionScheme::Lz4);
+
+    /// Lance 2.3 stores trailing-zero float tensors (such as widened f16/bf16
+    /// embeddings) with lossless ShiftedBitpacking by default, and stores other
+    /// compressible float tensors as chunked ByteStreamSplit + LZ4. ALP keeps
+    /// precedence where it applies, and explicit codec or layout requests,
+    /// small pages, wide rows and sparse pages keep their original encoding.
+    #[rstest]
+    #[case::widened_f16(FloatTensor::WidenedF16, 1024, 64, &[], false, FloatLeaf::Shifted)]
+    #[case::widened_bf16(FloatTensor::WidenedBf16, 512, 128, &[], false, FloatLeaf::Shifted)]
+    #[case::narrow_exponent_split(FloatTensor::NarrowExponent, 1024, 64, &[], false, LZ4_SPLIT)]
+    #[case::full_precision(FloatTensor::FullPrecision, 1024, 64, &[], false, FloatLeaf::Flat)]
+    #[case::decimal_prefers_alp(FloatTensor::Decimal, 64, 1024, &[], false, FloatLeaf::Alp)]
+    #[case::decimal_first_component_nans_prefers_alp(
+        FloatTensor::DecimalWithFirstComponentNans,
+        64,
+        1024,
+        &[],
+        false,
+        FloatLeaf::Alp
+    )]
+    #[case::wide_rows(FloatTensor::NarrowExponent, 16384, 8, &[], false, FloatLeaf::Flat)]
+    #[case::small_page(FloatTensor::NarrowExponent, 1024, 8, &[], false, FloatLeaf::Flat)]
+    #[case::compression_none(
+        FloatTensor::WidenedF16, 1024, 64, &[(COMPRESSION_META_KEY, "none")], false, FloatLeaf::Flat
+    )]
+    #[case::bss_off(FloatTensor::NarrowExponent, 1024, 64, &[(BSS_META_KEY, "off")], false, FloatLeaf::Flat)]
+    #[case::fullzip(
+        FloatTensor::NarrowExponent,
+        1024,
+        64,
+        &[(STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_FULLZIP)],
+        false,
+        FloatLeaf::Flat
+    )]
+    #[case::zstd(
+        FloatTensor::WidenedF16,
+        1024,
+        64,
+        &[(COMPRESSION_META_KEY, "zstd"), (BSS_META_KEY, "on")],
+        false,
+        FloatLeaf::Split(metadata::CompressionScheme::Zstd)
+    )]
+    #[case::sparse_nulls(FloatTensor::NarrowExponent, 1024, 64, &[], true, FloatLeaf::Flat)]
+    #[tokio::test]
+    async fn test_v2_3_float_fixed_size_list_default_split(
+        #[case] tensor: FloatTensor,
+        #[case] dimension: i32,
+        #[case] rows: usize,
+        #[case] metadata: &[(&str, &str)],
+        #[case] mostly_null: bool,
+        #[case] expected: FloatLeaf,
+    ) {
+        let values = Float32Array::from(tensor.values(rows * dimension as usize));
+        let nulls = mostly_null.then(|| NullBuffer::from_iter((0..rows).map(|row| row % 3 == 0)));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            dimension,
+            Arc::new(values),
+            nulls,
+        );
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<HashMap<_, _>>();
+        let field =
+            ArrowField::new("vectors", vectors.data_type().clone(), true).with_metadata(metadata);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let (leaf, chunked) = float_leaf(page);
+        assert_eq!(leaf, expected, "{:?}", page.encoding);
+        // Split and ALP leaves are chunked; Flat and ShiftedBitpacking wide rows stay zipped.
+        assert_eq!(
+            chunked,
+            matches!(leaf, FloatLeaf::Split(_) | FloatLeaf::Alp) || dimension <= 64
+        );
+        if let PageEncoding::Planar(layout) = &page.encoding {
+            assert_eq!(layout.sparse().is_some(), mostly_null);
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// When default BSS + LZ4 is cheaper than ShiftedBitpacking on raw bytes
+    /// but fails its own 15% Flat savings threshold, ShiftedBitpacking must
+    /// still win instead of both candidates being dropped to Flat.
+    #[tokio::test]
+    async fn test_v2_3_rejected_default_split_preserves_shifted_bitpacking() {
+        let rows = 4096usize;
+        let dim = 64usize;
+        let rows_per_chunk = 32usize;
+        let num_chunks = rows / rows_per_chunk;
+        let probe_chunks: [usize; 4] = std::array::from_fn(|i| i * (num_chunks - 1) / 3);
+        let mut state = 0x1234_5678_9abc_def1_u64;
+        // All values have 4 trailing zero bits (b = 28, ~87.5% of Flat), so
+        // ShiftedBitpacking qualifies without replacing default split (< 25%
+        // savings). Zeroing 18 chunks including the 4 probe points lets the
+        // probe pass and puts full-page BSS+LZ4 right around 86% of Flat
+        // (cheaper than ShiftedBitpacking, yet rejected by the 85% gate).
+        let values: Vec<f32> = (0..rows * dim)
+            .map(|idx| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let chunk = (idx / dim) / rows_per_chunk;
+                if probe_chunks.contains(&chunk) || (1..=14).contains(&chunk) {
+                    0.0
+                } else {
+                    f32::from_bits((state as u32) & !0xf)
+                }
+            })
+            .collect();
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            dim as i32,
+            Arc::new(Float32Array::from(values)),
+            None,
+        );
+        let field = ArrowField::new("vectors", vectors.data_type().clone(), false).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            )]),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let (leaf, chunked) = float_leaf(page);
+        assert_eq!(leaf, FloatLeaf::Shifted, "{:?}", page.encoding);
+        assert!(chunked);
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// On pages >= 8 MiB, dirty bytes inside outer null list rows must not
+    /// prevent deferred_bss_config from recognizing ShiftedBitpacking.
+    #[tokio::test]
+    async fn test_v2_3_large_nullable_fsl_dirty_nulls_keep_shifted_bitpacking() {
+        let rows = 32768usize;
+        let dim = 64usize;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let values: Vec<f32> = (0..rows * dim)
+            .map(|idx| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let row = idx / dim;
+                if row.is_multiple_of(11) {
+                    // Dirty non-zero trailing bit inside a null outer list row.
+                    f32::from_bits(1)
+                } else {
+                    let unit = (state >> 40) as f32 / (1 << 24) as f32 - 0.5;
+                    f32::from_bits(unit.to_bits() & 0xffff_0000)
+                }
+            })
+            .collect();
+        let nulls = NullBuffer::from_iter((0..rows).map(|row| !row.is_multiple_of(11)));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            dim as i32,
+            Arc::new(Float32Array::from(values)),
+            Some(nulls),
+        );
+        let field = ArrowField::new("vectors", vectors.data_type().clone(), true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        for page in reader.metadata().column_infos[0].page_infos.iter() {
+            let (leaf, _) = float_leaf(page);
+            assert_eq!(leaf, FloatLeaf::Shifted, "{:?}", page.encoding);
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// Lance 2.2 keeps its original default for float tensors.
+    #[tokio::test]
+    async fn test_v2_2_float_fixed_size_list_default_unchanged() {
+        let rows = 64;
+        let values = Float32Array::from(FloatTensor::WidenedF16.values(rows * 1024));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            1024,
+            Arc::new(values),
+            None,
+        );
+        let field = ArrowField::new("vectors", vectors.data_type().clone(), true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_2,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            panic!("expected a 2.2 structural page, got {:?}", page.encoding);
+        };
+        assert!(
+            matches!(
+                layout.layout,
+                Some(metadata::page_layout::Layout::FullZipLayout(_))
+            ),
+            "{layout:?}"
+        );
+        assert!(!format!("{layout:?}").contains("ByteStreamSplit"));
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_stable_miniblock_rejects_all_null_fixed_size_list_children(
+        #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
+        version: ConcreteFileVersion,
+    ) {
+        let values = Arc::new(UInt64Array::new_null(6));
+        let lists = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::UInt64, true)),
+            3,
+            values,
+            None,
+        );
+        let field = ArrowField::new("lists", lists.data_type().clone(), false).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.into(),
+                STRUCTURAL_ENCODING_MINIBLOCK.into(),
+            )]),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap();
+        let fs = FsFixture::default();
+        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let mut writer = create_writer(
+            object_writer,
+            lance_schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let error = match writer.write_batch(&batch).await {
+            Ok(()) => writer.finish().await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, lance_core::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("All-null fixed-size list children require full-zip")
+        );
     }
 
     #[rstest]
@@ -1865,8 +2796,11 @@ mod tests {
                 encoding.to_string(),
             )
         });
-        let tags_field = ArrowField::new("tags", tags.data_type().clone(), true)
-            .with_metadata(metadata.into_iter().collect());
+        let tags_field = ArrowField::new("tags", tags.data_type().clone(), true).with_metadata(
+            metadata
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+        );
         let schema = Arc::new(ArrowSchema::new(vec![tags_field]));
         let batch = RecordBatch::try_new(schema.clone(), vec![tags]).unwrap();
         let fs = FsFixture::default();
@@ -2159,6 +3093,109 @@ mod tests {
         .await;
         let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
         assert_eq!(actual.column(0), expected.column(0));
+    }
+
+    /// Writers only pack structs, so the packed key on a list or map leaves
+    /// its children in their own columns. Readers must map columns the same
+    /// way, or the full read fails and projected columns read a neighbor's data.
+    #[rstest]
+    #[case::list_v2_1(ConcreteFileVersion::V2_1, false)]
+    #[case::list_v2_2(ConcreteFileVersion::V2_2, false)]
+    #[case::list_v2_3(ConcreteFileVersion::V2_3, false)]
+    #[case::map_v2_2(ConcreteFileVersion::V2_2, true)]
+    #[case::map_v2_3(ConcreteFileVersion::V2_3, true)]
+    #[tokio::test]
+    async fn test_packed_key_on_non_struct_field_is_ignored(
+        #[case] version: ConcreteFileVersion,
+        #[case] map: bool,
+    ) {
+        let entries = StructArray::new(
+            ArrowFields::from(vec![
+                ArrowField::new("keys", DataType::Int32, false),
+                ArrowField::new("values", DataType::Int32, true),
+            ]),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![5, 6, 7, 8])),
+            ],
+            None,
+        );
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 3, 4]));
+        let nested: ArrayRef = if map {
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    entries.data_type().clone(),
+                    false,
+                )),
+                offsets,
+                entries,
+                None,
+                false,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                Arc::new(ArrowField::new("item", entries.data_type().clone(), true)),
+                offsets,
+                Arc::new(entries),
+                None,
+            ))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", nested.data_type().clone(), true).with_metadata(packed_metadata()),
+            ArrowField::new("b", DataType::Int32, true),
+            ArrowField::new("c", DataType::Int32, true),
+        ]));
+        let expected = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                nested,
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![100, 200, 300])),
+            ],
+        )
+        .unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], schema.clone()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+
+        let reader = crate::testing::open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let projection =
+            reader_projection_from_column_names(version, reader.schema(), &["c"]).unwrap();
+        let batches: Vec<RecordBatch> = reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                1024,
+                16,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0), expected.column(2));
     }
 
     fn struct_array(fields: ArrowFields, nulls: Option<NullBuffer>) -> StructArray {
@@ -2510,45 +3547,22 @@ mod tests {
         writer.finish().await.unwrap();
     }
 
-    /// Fixed-size-list child slots under null parent rows are not logically
-    /// encoded, while null structs under valid parent rows remain invalid.
-    #[rstest]
-    #[case::masked_child_null(true, false, true)]
-    #[case::masked_non_nullable_child_null(true, true, true)]
-    #[case::selected_child_null(false, false, false)]
+    /// The 2.0 reader cannot decode a fixed-size list of structs, so the 2.0
+    /// writer must refuse one instead of writing a file that cannot be read.
     #[tokio::test]
-    async fn test_v2_0_writer_validates_logical_fixed_size_list_structs(
-        #[case] mask_child_null: bool,
-        #[case] has_non_nullable_child_null: bool,
-        #[case] should_succeed: bool,
-    ) {
+    async fn test_v2_0_writer_rejects_fixed_size_list_of_structs() {
         let struct_fields: ArrowFields = vec![
-            ArrowField::new("a", DataType::Int32, !has_non_nullable_child_null),
+            ArrowField::new("a", DataType::Int32, true),
             ArrowField::new("b", DataType::Int32, true),
         ]
         .into();
-        let struct_values = if has_non_nullable_child_null {
-            StructArray::new(
-                struct_fields.clone(),
-                vec![
-                    Arc::new(Int32Array::from(vec![None, Some(99), Some(30)])),
-                    Arc::new(Int32Array::from(vec![11, 98, 31])),
-                ],
-                Some(NullBuffer::from(vec![false, true, true])),
-            )
-        } else {
-            struct_array(
-                struct_fields.clone(),
-                Some(NullBuffer::from(vec![false, true, true])),
-            )
-        };
+        let struct_values = struct_array(struct_fields.clone(), None);
         let item_field = Arc::new(ArrowField::new(
             "item",
             DataType::Struct(struct_fields),
             true,
         ));
-        let parent_nulls = mask_child_null.then(|| NullBuffer::from(vec![false, true, true]));
-        let list = FixedSizeListArray::new(item_field, 1, Arc::new(struct_values), parent_nulls);
+        let list = FixedSizeListArray::new(item_field, 1, Arc::new(struct_values), None);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
             ArrowField::new("items", list.data_type().clone(), true),
@@ -2561,23 +3575,23 @@ mod tests {
         let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
         let fs = FsFixture::default();
-        let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
-            lance_schema,
-            ConcreteFileVersion::V2_0,
-            FileWriterOptions::default(),
-        )
-        .unwrap();
-
-        let result = writer.write_batch(&batch).await;
-        if !should_succeed {
-            let error = result.unwrap_err();
-            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
-            assert!(error.to_string().contains("struct validity"));
-            return;
+        let result = async {
+            let mut writer = create_writer(
+                fs.object_store.create(&fs.tmp_path).await?,
+                lance_schema,
+                ConcreteFileVersion::V2_0,
+                FileWriterOptions::default(),
+            )?;
+            writer.write_batch(&batch).await?;
+            writer.finish().await
         }
-        result.unwrap();
-        writer.finish().await.unwrap();
+        .await;
+        let error = result.expect_err("a 2.0 fixed-size list of structs was written");
+        assert!(
+            matches!(error, lance_core::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("FixedSizeList"), "{error}");
     }
 
     /// The public in-memory v2.0 encoder must enforce the invariant for both
@@ -2924,6 +3938,162 @@ mod tests {
         assert_eq!(total_page_num, 8)
     }
 
+    /// Values above the 32 KiB per-value threshold get default zstd only when it saves space.
+    #[rstest]
+    #[case::random_binary(DataType::Binary, false)]
+    #[case::random_large_binary(DataType::LargeBinary, false)]
+    #[case::text_utf8(DataType::Utf8, true)]
+    #[case::text_large_utf8(DataType::LargeUtf8, true)]
+    #[tokio::test]
+    async fn test_large_values_use_default_compression_only_when_compressible(
+        #[case] data_type: DataType,
+        #[case] compressible: bool,
+        #[values(
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        use rand::{RngCore, SeedableRng, rngs::SmallRng};
+
+        let mut rng = SmallRng::seed_from_u64(7);
+        let values: Vec<Option<Vec<u8>>> = (0..24)
+            .map(|row| match row % 3 {
+                0 if compressible => Some(
+                    (0..1200)
+                        .map(|line| format!("row {row} line {line}: the quick brown fox\n"))
+                        .collect::<String>()
+                        .into_bytes(),
+                ),
+                0 => {
+                    let mut bytes = vec![0u8; 48 * 1024];
+                    rng.fill_bytes(&mut bytes);
+                    Some(bytes)
+                }
+                1 => None,
+                _ => Some(Vec::new()),
+            })
+            .collect();
+        let column: ArrayRef = match data_type {
+            DataType::Binary => Arc::new(arrow_array::BinaryArray::from_iter(values)),
+            DataType::LargeBinary => Arc::new(LargeBinaryArray::from_iter(values)),
+            DataType::Utf8 => {
+                Arc::new(StringArray::from_iter(values.into_iter().map(|value| {
+                    value.map(|bytes| String::from_utf8(bytes).unwrap())
+                })))
+            }
+            DataType::LargeUtf8 => Arc::new(arrow_array::LargeStringArray::from_iter(
+                values
+                    .into_iter()
+                    .map(|value| value.map(|bytes| String::from_utf8(bytes).unwrap())),
+            )),
+            _ => unreachable!(),
+        };
+        let fs = FsFixture::default();
+        write_single_column(
+            &fs,
+            ArrowField::new("data", data_type, true),
+            column.clone(),
+            version,
+        )
+        .await
+        .unwrap();
+
+        let file_reader = crate::testing::open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let pages = &file_reader.metadata().column_metadatas[0].pages;
+        assert_eq!(pages.len(), 1);
+        let encoding = describe_encoding(&pages[0]);
+        let expected_scheme = if version == ConcreteFileVersion::V2_3 {
+            "scheme: Zstd"
+        } else {
+            "CompressionAlgorithmZstd"
+        };
+        assert_eq!(
+            encoding.contains(expected_scheme),
+            compressible,
+            "{encoding}"
+        );
+
+        let batches: Vec<RecordBatch> = file_reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                1024,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0).to_data(), column.to_data());
+    }
+
+    #[rstest]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_max_page_bytes_splits_wide_values(#[case] version: ConcreteFileVersion) {
+        let suffix = "x".repeat(40 * 1024 - 8);
+        let values: Vec<_> = (0..20).map(|row| format!("{row:08}{suffix}")).collect();
+        let batch = arrow_array::record_batch!(("data", LargeUtf8, values)).unwrap();
+        let lance_schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+        let options = FileWriterOptions {
+            max_page_bytes: Some(200 * 1024),
+            ..Default::default()
+        };
+
+        let fs = FsFixture::default();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            lance_schema,
+            version,
+            options,
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let file_reader = FileReader::try_open(
+            file_scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(file_reader.metadata().column_metadatas[0].pages.len(), 4);
+
+        let batches: Vec<RecordBatch> = file_reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                20,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let read = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
+        assert_eq!(read, batch);
+    }
+
     fn assert_zero_max_page_bytes_error(error: lance_core::Error) {
         assert!(
             matches!(error, lance_core::Error::InvalidInput { .. }),
@@ -3054,7 +4224,6 @@ mod tests {
 
         let path = TempObjFile::default();
         let object_store = ObjectStore::local();
-        // Only the 2.0 encoder splits pages by `max_page_bytes`.
         let mut writer = create_writer(
             object_store.create(&path).await.unwrap(),
             lance_schema.clone(),
@@ -3447,7 +4616,8 @@ mod tests {
     #[tokio::test]
     async fn test_v2_3_default_alp_auto_gate() {
         // With no ALP metadata, the v2.3 writer defaults to AlpMode::Auto: finite
-        // decimal floats pass the entropy gate, high-entropy floats stay flat.
+        // decimal floats pass the entropy gate, high-entropy floats stay flat, and
+        // run-heavy floats pick RLE instead of inflating 4-9x under ALP.
         use futures::TryStreamExt;
         use lance_encoding::decoder::FilterExpression;
         use lance_io::ReadBatchParams;
@@ -3455,6 +4625,7 @@ mod tests {
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("prices", DataType::Float64, false),
             ArrowField::new("random", DataType::Float64, false),
+            ArrowField::new("runs", DataType::Float32, false),
         ]));
         let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
@@ -3472,9 +4643,15 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             ((state >> 11) as f64 * (2e12 / (1u64 << 53) as f64)) - 1e12
         }));
+        let runs =
+            arrow_array::Float32Array::from_iter_values((0..n).map(|i| match (i / 128) % 3 {
+                0 => 0.0_f32,
+                1 => 1.0_f32,
+                _ => -1.0_f32,
+            }));
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
-            vec![Arc::new(prices), Arc::new(random)],
+            vec![Arc::new(prices), Arc::new(random), Arc::new(runs.clone())],
         )
         .unwrap();
 
@@ -3509,6 +4686,8 @@ mod tests {
         let column_metadatas = &file_reader.metadata().column_metadatas;
         let prices_encoding = describe_encoding(&column_metadatas[0].pages[0]);
         let random_encoding = describe_encoding(&column_metadatas[1].pages[0]);
+        let runs_encoding = describe_encoding(&column_metadatas[2].pages[0]);
+        let runs_bytes: u64 = column_metadatas[2].pages[0].buffer_sizes.iter().sum();
         assert!(
             prices_encoding.contains("Alp"),
             "prices column should use ALP via the Auto gate, got: {prices_encoding}"
@@ -3517,12 +4696,20 @@ mod tests {
             !random_encoding.contains("Alp"),
             "random column should stay flat under the Auto gate, got: {random_encoding}"
         );
+        assert!(
+            runs_encoding.contains("Rle") && !runs_encoding.contains("Alp"),
+            "run-heavy float column should pick RLE over ALP under Auto, got: {runs_encoding}"
+        );
+        assert!(
+            runs_bytes < 1024,
+            "run-heavy float column should compress under 1 KiB with RLE, got {runs_bytes} bytes"
+        );
 
-        // Both columns must round-trip bitwise; this also exercises the reader.
+        // All columns must round-trip bitwise; this also exercises the reader.
         let projection = reader_projection_from_column_names(
             ConcreteFileVersion::V2_3,
             &lance_schema,
-            &["prices", "random"],
+            &["prices", "random", "runs"],
         )
         .unwrap();
         let batches: Vec<RecordBatch> = file_reader
@@ -3554,6 +4741,25 @@ mod tests {
             got_prices,
             (0..n)
                 .map(|i| (((i * 73) % 10000) as f64 / 100.0).to_bits())
+                .collect::<Vec<_>>()
+        );
+        let got_runs: Vec<u32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(2)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Float32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+            })
+            .collect();
+        assert_eq!(
+            got_runs,
+            runs.values()
+                .iter()
+                .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         );
     }
@@ -4220,5 +5426,579 @@ mod tests {
             .unwrap();
         let actual = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
         assert_eq!(actual, batch);
+    }
+
+    fn pq_code_batches(
+        arrow_schema: &Arc<Schema>,
+        num_batches: u64,
+        width: i32,
+    ) -> Vec<RecordBatch> {
+        (0..num_batches)
+            .map(|i| {
+                let rows = 300 + (i as usize * 37) % 200;
+                let ids = UInt64Array::from_iter_values((0..rows as u64).map(|r| i * 10_000 + r));
+                let bytes = arrow_array::UInt8Array::from_iter_values(
+                    (0..rows * width as usize).map(|b| (b as u64 * 31 + i * 7) as u8),
+                );
+                let codes = FixedSizeListArray::try_new_from_values(bytes, width).unwrap();
+                RecordBatch::try_new(
+                    arrow_schema.clone(),
+                    vec![Arc::new(ids) as ArrayRef, Arc::new(codes) as ArrayRef],
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Deferring page writes behind later batches' encodes writes the same bytes.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_writes_match_inline(#[case] version: ConcreteFileVersion) {
+        let obj_store = Arc::new(ObjectStore::local());
+        let width = 64_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 12, width);
+
+        let mut outputs = Vec::new();
+        for max_pending in [None, Some(0), Some(1), Some(4), Some(100)] {
+            let tmp_path = TempObjFile::default();
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let mut writer = create_writer(
+                obj_store.create(&tmp_path).await.unwrap(),
+                lance_schema,
+                version,
+                FileWriterOptions::default(),
+            )
+            .unwrap();
+            for batch in &batches {
+                match max_pending {
+                    None => writer.write_batch(batch).await.unwrap(),
+                    Some(n) => writer.write_batch_deferred(batch, n).await.unwrap(),
+                }
+            }
+            writer.add_schema_metadata("foo", "bar");
+            writer.finish().await.unwrap();
+            outputs.push(obj_store.read_one_all(&tmp_path).await.unwrap());
+        }
+        for output in &outputs[1..] {
+            assert_eq!(&outputs[0], output);
+        }
+    }
+
+    /// A writer that fails every write once `fail_after` bytes were accepted.
+    struct FailingWriter {
+        written: usize,
+        fail_after: usize,
+    }
+
+    impl tokio::io::AsyncWrite for FailingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.written >= self.fail_after {
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    "injected write failure",
+                )));
+            }
+            self.written += buf.len();
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl Writer for FailingWriter {
+        async fn tell(&mut self) -> lance_core::Result<usize> {
+            Ok(self.written)
+        }
+
+        async fn shutdown(&mut self) -> lance_core::Result<lance_io::object_writer::WriteResult> {
+            Ok(lance_io::object_writer::WriteResult {
+                size: self.written,
+                e_tag: None,
+            })
+        }
+    }
+
+    /// When a deferred page write fails, the error is returned, the encodes
+    /// still pending are drained, and the writer can no longer be finished.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_write_failure_drains_pending(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let width = 64_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 40, width);
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        // Small buffers make every batch emit pages, so writes (and failures) happen early.
+        let options = FileWriterOptions {
+            data_cache_bytes: Some(1024),
+            max_page_bytes: Some(1024),
+            keep_original_array: None,
+        };
+        let mut writer = create_writer(
+            Box::new(FailingWriter {
+                written: 0,
+                fail_after: 4096,
+            }),
+            lance_schema,
+            version,
+            options,
+        )
+        .unwrap();
+
+        let mut failed = false;
+        for batch in &batches {
+            if writer.write_batch_deferred(batch, 4).await.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "the injected write failure was never hit");
+        // The failed call drained the pending encodes and discarded their pages, so the
+        // writer must refuse to produce a file that is missing them.
+        assert!(writer.write_pending().await.is_err());
+        assert!(writer.write_batch_deferred(&batches[0], 4).await.is_err());
+        assert!(writer.write_batch(&batches[0]).await.is_err());
+        assert!(writer.finish().await.is_err());
+    }
+
+    /// Interleaving deferred writes with `write_batch`, `tell` and
+    /// `add_global_buffer` writes the same bytes as writing everything inline.
+    #[tokio::test]
+    async fn test_deferred_batch_writes_mixed_with_other_operations() {
+        let obj_store = Arc::new(ObjectStore::local());
+        let width = 8_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 6, width);
+
+        let mut outputs = Vec::new();
+        for deferred in [false, true] {
+            let tmp_path = TempObjFile::default();
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let mut writer = create_writer(
+                obj_store.create(&tmp_path).await.unwrap(),
+                lance_schema,
+                ConcreteFileVersion::V2_1,
+                FileWriterOptions::default(),
+            )
+            .unwrap();
+            for (i, batch) in batches.iter().enumerate() {
+                if deferred && i % 3 != 2 {
+                    writer.write_batch_deferred(batch, 4).await.unwrap();
+                } else {
+                    writer.write_batch(batch).await.unwrap();
+                }
+                if i == 1 {
+                    writer.tell().await.unwrap();
+                }
+                if i == 3 {
+                    writer
+                        .add_global_buffer(bytes::Bytes::from_static(b"gb"))
+                        .await
+                        .unwrap();
+                }
+            }
+            let summary = writer.finish().await.unwrap();
+            let expected_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(summary.num_rows, expected_rows as u64);
+            outputs.push(obj_store.read_one_all(&tmp_path).await.unwrap());
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    /// A deferred batch that needs out-of-line buffers cannot be positioned
+    /// while earlier batches are unwritten, so it is rejected.
+    #[tokio::test]
+    async fn test_deferred_batch_with_out_of_line_buffers_is_rejected() {
+        let obj_store = Arc::new(ObjectStore::local());
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(arrow_array::LargeBinaryArray::from_iter_values([
+                    b"abc".as_slice(),
+                    b"defg".as_slice(),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let tmp_path = TempObjFile::default();
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer = create_writer(
+            obj_store.create(&tmp_path).await.unwrap(),
+            lance_schema,
+            ConcreteFileVersion::V2_1,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        // With nothing pending the first batch is positioned correctly.
+        writer.write_batch_deferred(&batch, 4).await.unwrap();
+        let err = writer.write_batch_deferred(&batch, 4).await.unwrap_err();
+        assert!(
+            err.to_string().contains("out-of-line buffers"),
+            "unexpected error: {err}"
+        );
+        // The encoders consumed the rejected batch, so the file cannot be completed.
+        assert!(writer.write_batch_deferred(&batch, 4).await.is_err());
+        assert!(writer.finish().await.is_err());
+    }
+
+    /// The number of rows stored in the pages of the first column of a finished file.
+    async fn stored_rows(obj_store: &ObjectStore, path: &object_store::path::Path) -> u64 {
+        use prost::Message;
+        let file = obj_store.read_one_all(path).await.unwrap();
+        let footer = &file[file.len() - 40..];
+        let table = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
+        let offset = u64::from_le_bytes(file[table..table + 8].try_into().unwrap()) as usize;
+        let length = u64::from_le_bytes(file[table + 8..table + 16].try_into().unwrap()) as usize;
+        let column =
+            crate::format::pbfile::ColumnMetadata::decode(&file[offset..offset + length]).unwrap();
+        column.pages.iter().map(|page| page.length).sum()
+    }
+
+    /// A batch rejected by validation leaves the accepted batches intact, so skipping it
+    /// and finishing writes every accepted row.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_rejected_by_validation_keeps_accepted_rows(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let obj_store = Arc::new(ObjectStore::local());
+        let good =
+            arrow_array::record_batch!(("id", UInt64, (0..2048_u64).collect::<Vec<_>>())).unwrap();
+        let bad = arrow_array::record_batch!(("id", Utf8, ["bad"])).unwrap();
+        let tmp_path = TempObjFile::default();
+        let mut writer = create_writer(
+            obj_store.create(&tmp_path).await.unwrap(),
+            LanceSchema::try_from(good.schema().as_ref()).unwrap(),
+            version,
+            FileWriterOptions {
+                data_cache_bytes: Some(1024),
+                max_page_bytes: Some(1024),
+                keep_original_array: None,
+            },
+        )
+        .unwrap();
+        writer.write_batch_deferred(&good, 4).await.unwrap();
+        assert!(writer.write_batch_deferred(&bad, 4).await.is_err());
+        let summary = writer.finish().await.unwrap();
+        assert_eq!(summary.num_rows, 2048);
+        assert_eq!(stored_rows(&obj_store, &tmp_path).await, 2048);
+    }
+    /// Eight rows with nulls, both signs and each precision's largest magnitude.
+    fn decimal32_and_decimal64_batch() -> RecordBatch {
+        let units = [
+            Some(-999_999_999),
+            None,
+            Some(5),
+            Some(-1),
+            Some(999_999_999),
+            None,
+            Some(0),
+            Some(42),
+        ];
+        let d32 = arrow_array::Decimal32Array::from(units.to_vec())
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let d64 = arrow_array::Decimal64Array::from_iter(
+            units
+                .iter()
+                .map(|v| v.map(|v| i64::from(v) * 1_000_000_000 - 1)),
+        )
+        .with_precision_and_scale(18, 2)
+        .unwrap();
+        RecordBatch::try_from_iter([
+            ("d32", Arc::new(d32) as arrow_array::ArrayRef),
+            ("d64", Arc::new(d64) as arrow_array::ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    /// A standalone file records `decimal:32` and `decimal:64` in its own schema,
+    /// so only file version 2.3 may write them.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[tokio::test]
+    async fn test_decimal32_and_decimal64_files_require_v2_3(#[case] version: ConcreteFileVersion) {
+        let batch = decimal32_and_decimal64_batch();
+        let fs = FsFixture::default();
+        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let schema = LanceSchema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let error = create_writer(object_writer, schema, version, FileWriterOptions::default())
+            .err()
+            .expect("only 2.3 files store Decimal32 and Decimal64");
+        assert!(
+            error.to_string().contains("Decimal32(9, 2)"),
+            "{version}: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decimal32_and_decimal64_files_round_trip_on_v2_3() {
+        let batch = decimal32_and_decimal64_batch();
+        let fs = FsFixture::default();
+        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let schema = LanceSchema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let mut writer = create_writer(
+            object_writer,
+            schema,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let summary = writer.finish().await.unwrap();
+        let file = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::new(summary.size_bytes))
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    async fn write_primitive_fsl(
+        fs: &FsFixture,
+        lists: &FixedSizeListArray,
+        version: ConcreteFileVersion,
+        is_column_write: bool,
+    ) -> u64 {
+        let batch =
+            RecordBatch::try_from_iter(vec![("lists", Arc::new(lists.clone()) as ArrayRef)])
+                .unwrap();
+        let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        for part in [batch.slice(0, 1), batch.slice(1, batch.num_rows() - 1)] {
+            if is_column_write {
+                writer.write_column(0, part.column(0).clone()).await
+            } else {
+                writer.write_batch(&part).await
+            }
+            .expect("Arrow-valid fixed-size lists should be writable");
+        }
+        writer.add_schema_metadata("foo", "bar");
+        writer.finish().await.unwrap().size_bytes
+    }
+
+    #[rstest]
+    #[case::masked_values(true, false)]
+    #[case::sliced_masked_values(true, true)]
+    #[case::nullable_item(false, false)]
+    #[tokio::test]
+    async fn test_primitive_fsl_masked_items(
+        #[case] item_is_non_nullable: bool,
+        #[case] is_sliced: bool,
+        #[values(
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+        #[values(false, true)] is_column_write: bool,
+    ) {
+        let item = Arc::new(ArrowField::new(
+            "item",
+            DataType::Int32,
+            !item_is_non_nullable,
+        ));
+        let values = Arc::new(Int32Array::from(vec![
+            Some(1),
+            Some(3),
+            None,
+            None,
+            Some(7),
+            item_is_non_nullable.then_some(9),
+        ]));
+        let lists = FixedSizeListArray::try_new(
+            item,
+            2,
+            values,
+            Some(NullBuffer::from(vec![true, false, true])),
+        )
+        .unwrap();
+        let lists = if is_sliced { lists.slice(1, 2) } else { lists };
+        let fs = FsFixture::default();
+        let size = write_primitive_fsl(&fs, &lists, version, is_column_write).await;
+
+        let batches = crate::testing::read_lance_file(
+            &fs,
+            Arc::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let output = batch["lists"]
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(output.len(), lists.len());
+        assert_eq!(output.nulls(), lists.nulls());
+        for row in 0..lists.len() {
+            if lists.is_valid(row) {
+                assert_eq!(output.value(row).to_data(), lists.value(row).to_data());
+            }
+        }
+
+        // The stable format already treats the primitive list item field
+        // as nullable. Compare against writing the same data with that schema.
+        if version != ConcreteFileVersion::V2_3 && item_is_non_nullable {
+            let canonical = FixedSizeListArray::new(
+                Arc::new(ArrowField::new("item", DataType::Int32, true)),
+                2,
+                lists.values().clone(),
+                lists.nulls().cloned(),
+            );
+            let control = FsFixture::default();
+            let control_size =
+                write_primitive_fsl(&control, &canonical, version, is_column_write).await;
+            let actual = fs
+                .object_store
+                .open(&fs.tmp_path)
+                .await
+                .unwrap()
+                .get_range_u64(0..size)
+                .await
+                .unwrap();
+            let expected = control
+                .object_store
+                .open(&control.tmp_path)
+                .await
+                .unwrap()
+                .get_range_u64(0..control_size)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_primitive_fsl_masked_items_sparse_mixed_chunks() {
+        let fs = FsFixture::default();
+        let width = 64;
+        let values = Int32Array::from_iter(
+            (0..width)
+                .map(Some)
+                .chain(std::iter::repeat_n(None, 4 * width as usize)),
+        );
+        let lists = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, false)),
+            width,
+            Arc::new(values),
+            Some(NullBuffer::from(vec![true, false, false, false, false])),
+        );
+        write_primitive_fsl(&fs, &lists, ConcreteFileVersion::V2_3, false).await;
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        assert!(matches!(
+            &pages[0].encoding,
+            lance_encoding::decoder::PageEncoding::Planar(layout) if layout.sparse().is_some()
+        ));
+        let batches = futures::TryStreamExt::try_collect::<Vec<RecordBatch>>(
+            reader
+                .read_stream(
+                    lance_io::ReadBatchParams::RangeFull,
+                    2,
+                    1,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let output = batch["lists"]
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(output.nulls(), lists.nulls());
+        assert_eq!(output.value(0).to_data(), lists.value(0).to_data());
     }
 }

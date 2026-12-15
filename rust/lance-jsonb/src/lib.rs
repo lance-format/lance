@@ -75,7 +75,7 @@
 //! 0x76          string encoding value ("v")
 //! ```
 
-mod constants;
+pub mod constants;
 mod core;
 mod error;
 mod extension;

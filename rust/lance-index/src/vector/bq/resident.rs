@@ -365,20 +365,46 @@ impl CacheKey for ResidentColumnsKey<'_> {
 }
 
 /// The index cache's entry of a loaded resident store: RAM only, charged
-/// what the store's arrays allocate. Eviction releases only this reference;
-/// live index handles continue to own the store.
+/// what the store's arrays allocate. Eviction releases this reference along
+/// with any live query handles pinned to this entry's lifetime.
 pub struct ResidentColumnsEntry {
     slot: Arc<ResidentSlot>,
+    live_handles: Mutex<std::collections::VecDeque<(usize, Arc<dyn std::any::Any + Send + Sync>)>>,
 }
+
+const MAX_PINNED_RESIDENT_HANDLES: usize = 4;
 
 impl ResidentColumnsEntry {
     fn new(slot: Arc<ResidentSlot>) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            live_handles: Mutex::new(std::collections::VecDeque::new()),
+        }
     }
 
     /// Bytes of values the store holds; see [`resident_columns_bytes`].
     pub fn loaded_bytes(&self) -> Option<u64> {
         self.slot.store.get().map(|store| store.bytes)
+    }
+
+    /// Pin a reconstructed query handle to this cache entry's lifetime so it
+    /// drops immediately when this entry is evicted from the index cache.
+    pub fn pin_live_handle(&self, id: usize, handle: Arc<dyn std::any::Any + Send + Sync>) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.iter().any(|(existing_id, _)| *existing_id == id) {
+            return;
+        }
+        if guard.len() >= MAX_PINNED_RESIDENT_HANDLES {
+            guard.pop_front();
+        }
+        guard.push_back((id, handle));
+    }
+
+    /// Remove a previously pinned handle (e.g. when its companion IVF state
+    /// entry is evicted from `LanceCache` first).
+    pub fn unpin_live_handle(&self, id: usize) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(existing_id, _)| *existing_id != id);
     }
 }
 
@@ -526,6 +552,10 @@ impl ResidentColumns {
         self.slot.store.get().map(|store| store.bytes)
     }
 
+    pub fn loaded_store(&self) -> Option<&ResidentColumnStore> {
+        self.slot.store.get()
+    }
+
     /// The live views of the store's rows (see [`resident_store_views`]),
     /// `None` until it has loaded. The count outlives the store: views keep
     /// the store's memory, not the store.
@@ -585,7 +615,10 @@ impl ResidentColumnStore {
             .filter_map(|field| Some((field.as_ref(), resident_width(field)?)))
             .collect();
         let num_rows = reader.num_rows();
-        let load_stats = IoStats::new();
+        let load_stats = match io_stats {
+            Some(stats) => IoStats::with_recorder(stats.recorder()),
+            None => IoStats::new(),
+        };
         let batch = if fields.is_empty() || num_rows == 0 {
             None
         } else {
@@ -650,9 +683,6 @@ impl ResidentColumnStore {
         stats.resident_columns_load_requests.add(loaded.iops);
         stats.resident_columns_load_bytes.add(loaded.bytes_read);
         stats.resident_columns_load_ns.add_elapsed(started);
-        if let Some(io_stats) = io_stats {
-            io_stats.add_scan_stats(&loaded);
-        }
         Ok(Self {
             columns,
             num_rows,
@@ -664,6 +694,11 @@ impl ResidentColumnStore {
     /// Resident column `name`, `None` for a column reads fetch from the file.
     pub(crate) fn column(&self, name: &str) -> Option<&ResidentColumn> {
         self.columns.get(name)
+    }
+
+    /// Borrow the underlying Arrow array for resident column `name`.
+    pub fn column_values(&self, name: &str) -> Option<&ArrayRef> {
+        self.columns.get(name).map(|col| &col.values)
     }
 
     /// Rows of the file.
@@ -878,6 +913,31 @@ pub struct ResidentColumn {
 }
 
 impl ResidentColumn {
+    /// The primitive value bytes that a whole-range attach can share.
+    fn shareable_bytes(&self, range: Range<usize>) -> Option<Buffer> {
+        if range.start > range.end || range.end > self.values.len() {
+            return None;
+        }
+        let data = self.values.to_data();
+        let (None, [values]) = (data.nulls(), data.buffers()) else {
+            return None;
+        };
+        let width = data.data_type().primitive_width()?;
+        let start = data.offset().checked_add(range.start)?.checked_mul(width)?;
+        let len = range.len().checked_mul(width)?;
+        (start.checked_add(len)? <= values.len()).then(|| values.slice_with_length(start, len))
+    }
+
+    /// A nonempty aligned f32 slice takes the shared attach path. Arrow
+    /// charges its custom-owned buffer for exactly the slice length.
+    pub(crate) fn can_share_f32_rows(&self, range: Range<usize>) -> bool {
+        self.values.data_type() == &arrow_schema::DataType::Float32
+            && !range.is_empty()
+            && self
+                .shareable_bytes(range)
+                .is_some_and(|bytes| bytes.as_ptr().cast::<f32>().is_aligned())
+    }
+
     /// Bytes of `rows` rows of the column's values, which have a fixed width
     /// (see [`resident_width`]).
     fn row_bytes(&self, rows: usize) -> u64 {
@@ -913,18 +973,9 @@ impl ResidentColumn {
         if range.is_empty() {
             return Ok((new_empty_array(self.values.data_type()), true));
         }
-        let data = self.values.to_data();
-        if let (None, [values], Some(width)) = (
-            data.nulls(),
-            data.buffers(),
-            data.data_type().primitive_width(),
-        ) {
-            // The store's buffers come from `exact_batch`, aligned for their
-            // type, so the rows' first byte keeps that alignment.
-            let rows = values
-                .slice_with_length((data.offset() + range.start) * width, range.len() * width);
+        if let Some(rows) = self.shareable_bytes(range.clone()) {
             let view = Buffer::from(bytes::Bytes::from_owner(StoreRows::new(rows, store_views)));
-            if let Ok(view) = ArrayData::builder(data.data_type().clone())
+            if let Ok(view) = ArrayData::builder(self.values.data_type().clone())
                 .len(range.len())
                 .add_buffer(view)
                 .build()
@@ -1451,6 +1502,102 @@ mod tests {
         assert_eq!(resident_store_views(), baseline);
     }
 
+    #[tokio::test]
+    async fn resident_fast_shared_factor_allocation_releases_after_last_view() {
+        struct BackingOwner(Arc<Buffer>);
+
+        impl AsRef<[u8]> for BackingOwner {
+            fn as_ref(&self) -> &[u8] {
+                self.0.as_slice()
+            }
+        }
+
+        let file = test_file("resident-fast-last-view");
+        let cache = LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(8192)));
+        let key = ResidentColumnsKey::new(&file);
+        let values: Vec<_> = (0..64).map(|row| row as f32).collect();
+        let reader = factor_file(values.len()).await;
+        let mut store = ResidentColumnStore::load(&reader, None, ResidentLoadTrigger::Read)
+            .await
+            .unwrap();
+        let column = store.columns.get_mut("factor").unwrap();
+        let allocation = Arc::new(
+            column
+                .values
+                .as_primitive::<Float32Type>()
+                .values()
+                .inner()
+                .clone(),
+        );
+        let allocation_address = allocation.data_ptr().as_ptr() as usize;
+        let allocation_bytes = allocation.capacity();
+        let witness = Arc::downgrade(&allocation);
+        // Put a witness on the loaded allocation without copying its values.
+        let values_buffer =
+            Buffer::from(bytes::Bytes::from_owner(BackingOwner(allocation.clone())));
+        column.values = Arc::new(Float32Array::new(values_buffer.into(), None));
+        let store_views = store.views.clone();
+        let slot = Arc::new(ResidentSlot::default());
+        slot.store.set(store).unwrap();
+        let handle = handle_on_slot(&cache, &file, &slot, ResidentLifetime::Index).await;
+        assert!(cache.peek_resident_with_key(&key).await);
+        let serial = ATTACH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "factor",
+            DataType::Float32,
+            false,
+        )]));
+        let store = slot.store.get().unwrap();
+        let make_view = |range| {
+            store
+                .attach(
+                    schema.clone(),
+                    None,
+                    ResidentRows::Range(range),
+                    ResidentAttach::Share,
+                )
+                .unwrap()
+        };
+        let first = make_view(7..8);
+        let last = make_view(31..34);
+        assert_eq!(store_views.live(), 2);
+        assert_eq!(
+            first.deep_size_of_children(&mut Context::new()),
+            size_of::<Float32Array>() + 4
+        );
+        assert_eq!(
+            last.deep_size_of_children(&mut Context::new()),
+            size_of::<Float32Array>() + 12
+        );
+
+        let check_view = |batch: &RecordBatch, range: Range<usize>| {
+            let viewed = batch["factor"].as_primitive::<Float32Type>().values();
+            assert_eq!(viewed.as_ref(), &values[range.clone()]);
+            let base = (viewed.as_ptr() as usize) - range.start * size_of::<f32>();
+            assert_eq!(base, allocation_address);
+            (base, allocation_bytes)
+        };
+
+        cache.set_capacity(0).unwrap();
+        drop((handle, slot, allocation));
+        assert!(witness.upgrade().is_some());
+        let backing: HashMap<_, _> = [check_view(&first, 7..8), check_view(&last, 31..34)].into();
+        assert_eq!(backing.len(), 1);
+        assert_eq!(backing.values().copied().sum::<usize>(), allocation_bytes);
+        drop(first);
+        assert_eq!(store_views.live(), 1);
+        let backing: HashMap<_, _> = [check_view(&last, 31..34)].into();
+        assert_eq!(backing.values().copied().sum::<usize>(), allocation_bytes);
+        assert!(witness.upgrade().is_some());
+        drop(last);
+        assert_eq!(store_views.live(), 0);
+        assert!(witness.upgrade().is_none());
+        drop(serial);
+        assert!(!cache.peek_resident_with_key(&key).await);
+    }
+
     /// A column with a validity buffer cannot be viewed as one buffer, so
     /// `share_rows` copies it, and the attach counts a whole copy. Arrow
     /// keeps a validity buffer only where a value is null, so the column
@@ -1466,6 +1613,7 @@ mod tests {
             page_ends: vec![40, 40, 100],
         };
         assert!(column.values.to_data().nulls().is_some());
+        assert!(!column.can_share_f32_rows(10..30));
         let store_views = ResidentStoreViews::default();
         let (copied, shared) = column.share_rows(10..30, &store_views).unwrap();
         assert!(!shared);

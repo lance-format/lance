@@ -8,6 +8,7 @@
 //! offsets while Blob v2 leaves are converted from stored descriptors to the
 //! payload representation accepted by writers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{LargeBinaryBuilder, PrimitiveBuilder, StringBuilder};
@@ -21,16 +22,18 @@ use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef,
 };
-use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
 use lance_arrow::{list::ListArrayExt, r#struct::StructArrayExt};
 use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
 };
 use lance_core::{Error, Result};
 
-use super::{collect_blob_v2_descriptor_files, preserve_managed_descriptors};
+use super::managed::preserve_managed_descriptors_with_reservation;
+use super::{collect_blob_v2_descriptor_files, read_blob_files};
 use crate::Table;
+use crate::optimize::budget::ActiveBatchReservation;
 
 /// Classification for one blob v2 row during rewrite.
 ///
@@ -178,6 +181,7 @@ fn external_blob_uri(base_uri: &str, relative_path: &str) -> Result<String> {
 ///
 /// Reads blob data lazily using row addresses to avoid materializing all blob
 /// payloads in memory at once.
+#[allow(clippy::too_many_arguments)]
 async fn descriptor_to_logical_blob_array(
     dataset: &Table,
     blob_field_id: u32,
@@ -186,6 +190,7 @@ async fn descriptor_to_logical_blob_array(
     classification: &RowClassification,
     row_addrs: &[u64],
     field_name: &str,
+    batch_reservation: Option<&ActiveBatchReservation>,
 ) -> Result<StructArray> {
     if struct_arr.len() != row_addrs.len() {
         return Err(Error::internal(format!(
@@ -221,7 +226,6 @@ async fn descriptor_to_logical_blob_array(
         collect_blob_v2_descriptor_files(dataset, blob_field_id, descriptions, &data_row_addrs)
             .await?
     };
-
     let data_capacity =
         classification
             .data_blob_indices
@@ -249,13 +253,24 @@ async fn descriptor_to_logical_blob_array(
                 })
             })?;
 
+    if let Some(reservation) = batch_reservation {
+        reservation.grow_by(data_capacity as u64);
+    }
+
+    // One planned read for the batch coalesces neighbouring payloads and keeps
+    // requests in flight, instead of a round trip per row. Consume it as a
+    // stream so packed and dedicated payloads, which can be large, are copied
+    // into the builder one at a time rather than all held at once.
+    let mut payloads = read_blob_files(blob_files.iter().map(Option::as_ref))
+        .try_into_stream()
+        .await?;
+
     let num_rows = struct_arr.len();
     let mut data_builder = LargeBinaryBuilder::with_capacity(num_rows, data_capacity);
     let mut uri_builder = StringBuilder::with_capacity(num_rows, 0);
     let mut out_position_builder = PrimitiveBuilder::<UInt64Type>::with_capacity(num_rows);
     let mut out_size_builder = PrimitiveBuilder::<UInt64Type>::with_capacity(num_rows);
 
-    let mut blob_file_idx = 0;
     #[allow(clippy::needless_range_loop)]
     for i in 0..num_rows {
         match classification.row_classes[i] {
@@ -294,17 +309,16 @@ async fn descriptor_to_logical_blob_array(
                 }
             }
             RowClass::DataBlob => {
-                let blob_file = blob_files
-                    .get(blob_file_idx)
-                    .and_then(Option::as_ref)
+                let data = payloads
+                    .try_next()
+                    .await?
+                    .and_then(|payload| payload.data)
                     .ok_or_else(|| {
                         Error::internal(format!(
                             "Non-null blob row {} in field '{}' resolved to null",
                             i, field_name
                         ))
                     })?;
-                let data = blob_file.read().await?;
-                blob_file_idx += 1;
                 data_builder.append_value(data.as_ref());
                 uri_builder.append_null();
                 out_position_builder.append_null();
@@ -446,12 +460,23 @@ impl BlobV2FieldRewritePlan {
                         input_children.len()
                     )));
                 }
-                let children = field
+                // Child arrays arrive in input order, while Blob field IDs belong to the dataset.
+                let mut dataset_children: HashMap<_, _> = field
                     .children
                     .iter()
-                    .zip(input_children.iter())
-                    .map(|(child, input_child)| Self::try_new(child, input_child, preserve_managed))
-                    .collect::<Result<Vec<_>>>()?;
+                    .map(|child| (child.name.as_str(), child))
+                    .collect();
+                let mut children = Vec::with_capacity(input_children.len());
+                for input_child in input_children {
+                    let name = input_child.name().as_str();
+                    let child = dataset_children.remove(name).ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Struct field '{}' has an unknown or repeated input child '{name}'",
+                            field.name
+                        ))
+                    })?;
+                    children.push(Self::try_new(child, input_child, preserve_managed)?);
+                }
                 let output_children = children
                     .iter()
                     .map(|child| child.output_field().clone())
@@ -521,6 +546,7 @@ impl BlobV2FieldRewritePlan {
         dataset: &'a Table,
         array: ArrayRef,
         row_addrs: Arc<[u64]>,
+        batch_reservation: Option<&'a ActiveBatchReservation>,
     ) -> BoxFuture<'a, Result<ArrayRef>> {
         async move {
             match self {
@@ -537,9 +563,27 @@ impl BlobV2FieldRewritePlan {
                         Some(BlobV2Layout::Descriptor) => {
                             if matches!(output_field.data_type(), ArrowDataType::Struct(fields) if BlobV2Layout::classify(fields) == Some(BlobV2Layout::Prepared)) {
                                 if let Some(sidecars) = sidecars {
-                                    return sidecars.prepare(dataset, *field_id, struct_arr, &row_addrs, output_field).await;
+                                    return sidecars
+                                        .prepare(
+                                            dataset,
+                                            *field_id,
+                                            struct_arr,
+                                            &row_addrs,
+                                            output_field,
+                                            batch_reservation,
+                                        )
+                                        .await;
                                 }
-                                return preserve_managed_descriptors(dataset, *field_id, struct_arr, &row_addrs, output_field, None).await;
+                                return preserve_managed_descriptors_with_reservation(
+                                    dataset,
+                                    *field_id,
+                                    struct_arr,
+                                    &row_addrs,
+                                    output_field,
+                                    None,
+                                    batch_reservation,
+                                )
+                                .await;
                             }
                             let descriptor =
                                 BlobV2Descriptor::try_from_struct(struct_arr, field_name)?;
@@ -553,6 +597,7 @@ impl BlobV2FieldRewritePlan {
                                 &classification,
                                 row_addrs.as_ref(),
                                 field_name,
+                                batch_reservation,
                             )
                             .await?;
                             Ok(Arc::new(logical) as ArrayRef)
@@ -588,7 +633,12 @@ impl BlobV2FieldRewritePlan {
                     for (child, child_array) in children.iter().zip(struct_arr.columns()) {
                         child_arrays.push(
                             child
-                                .transform(dataset, child_array.clone(), row_addrs.clone())
+                                .transform(
+                                    dataset,
+                                    child_array.clone(),
+                                    row_addrs.clone(),
+                                    batch_reservation,
+                                )
                                 .await?,
                         );
                     }
@@ -614,6 +664,7 @@ impl BlobV2FieldRewritePlan {
                         child,
                         array.as_list::<i32>(),
                         row_addrs,
+                        batch_reservation,
                     )
                     .await
                 }
@@ -626,6 +677,7 @@ impl BlobV2FieldRewritePlan {
                         child,
                         array.as_list::<i64>(),
                         row_addrs,
+                        batch_reservation,
                     )
                     .await
                 }
@@ -641,6 +693,7 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     child: &BlobV2FieldRewritePlan,
     list_array: &GenericListArray<O>,
     row_addrs: Arc<[u64]>,
+    batch_reservation: Option<&ActiveBatchReservation>,
 ) -> Result<ArrayRef> {
     let list_array = if list_array.null_count() > 0 {
         list_array.filter_garbage_nulls()
@@ -684,7 +737,12 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
 
     let values = list_array.values().slice(values_start, values_len);
     let values = child
-        .transform(dataset, values, Arc::<[u64]>::from(child_row_addrs))
+        .transform(
+            dataset,
+            values,
+            Arc::<[u64]>::from(child_row_addrs),
+            batch_reservation,
+        )
         .await?;
     let list_array = GenericListArray::<O>::try_new(
         child.output_field().clone(),
@@ -702,13 +760,15 @@ pub struct BlobV2BatchRewritePlan {
     row_addr_idx: usize,
     columns: Vec<(usize, BlobV2FieldRewritePlan)>,
     output_schema: SchemaRef,
+    batch_reservation: Option<ActiveBatchReservation>,
 }
 
 impl BlobV2BatchRewritePlan {
     /// Build a plan from the dataset schema and scanned batch schema.
     ///
-    /// Input must include `_rowaddr`; Struct children must be complete and in
-    /// dataset order. Scan legacy blobs as binary and Blob v2 as descriptors.
+    /// Input must include `_rowaddr`. Structs containing Blob v2 fields must
+    /// include all children. Children are matched by name and retain their input order.
+    /// Scan legacy blobs as binary and Blob v2 as descriptors.
     /// `keep_row_addr` retains `_rowaddr` in the output.
     ///
     /// `preserve_managed` keeps payload references instead of materializing bytes.
@@ -755,7 +815,13 @@ impl BlobV2BatchRewritePlan {
                 output_fields,
                 input_schema.metadata().clone(),
             )),
+            batch_reservation: None,
         })
+    }
+
+    pub(crate) fn with_batch_reservation(mut self, reservation: ActiveBatchReservation) -> Self {
+        self.batch_reservation = Some(reservation);
+        self
     }
 
     /// Build the prepared rewrite used by ordinary sidecar compaction.
@@ -815,6 +881,7 @@ impl BlobV2BatchRewritePlan {
                         dataset,
                         batch.column(*column_idx).clone(),
                         row_addrs.clone(),
+                        self.batch_reservation.as_ref(),
                     )
                     .await?,
             );

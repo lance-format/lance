@@ -5,7 +5,7 @@ mod create_index;
 mod rewrite;
 
 use super::*;
-use lance_table::transaction::action::Footprint;
+use lance_table::transaction::action::{Footprint, Verdict, Window};
 
 impl<'a> TransactionRebase<'a> {
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
@@ -77,8 +77,8 @@ impl<'a> TransactionRebase<'a> {
                 self.check_update_mem_wal_state_txn(other_transaction, other_version)
             }
             // Clone has no checker of its own, so the cross-form rule has to be
-            // stated here: it is compatible with every named operation, but a
-            // concurrent action set still fails closed like everywhere else.
+            // stated here: it is compatible with every named operation, and an
+            // action set, checked alone, conflicts (see check_action_txn).
             Operation::Clone { .. } => {
                 if matches!(
                     &other_transaction.operation,
@@ -104,44 +104,120 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
-    /// Whether an action-based transaction conflicts with `other_transaction`.
+    /// Check this transaction against `committed`: the transactions committed
+    /// after `since`, in version order, ending at `latest`.
     ///
-    /// Reached from both directions: when the transaction being committed is
-    /// action-based, and when a concurrent one is.
-    ///
-    /// Two action sets are compared by footprint. Anything else -- a named
-    /// operation on the other side -- conflicts unconditionally. The two forms
-    /// describe a change in different vocabularies, and deciding whether a
-    /// named operation's post-image overlaps an action set's coordinates would
-    /// mean specifying every named operation in terms of coordinates. Until that
-    /// exists, a mixed pair fails closed rather than guessing.
+    /// An action set is checked once, against the change from `since` to
+    /// `latest` (see [`Footprint`]). A named operation is checked pair by
+    /// pair, as [`Self::check_txn`] does, except that a stated one meets the
+    /// action sets together, over the whole window, holding it to their facts.
+    /// What the other commits changed then conflicts too, which fails safe.
+    pub fn check_txns(
+        &mut self,
+        since: &Manifest,
+        latest: &Manifest,
+        committed: &[(u64, &Transaction)],
+    ) -> Result<()> {
+        // On a retry `since` is newer than what this transaction read, but it
+        // was already checked against what came before.
+        if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
+            let pending = Footprint::of(&self.transaction, since);
+            return self.check_window(&pending, since, latest, committed, |_| true);
+        }
+        let is_action_set = |index: usize| {
+            matches!(
+                committed[index].1.operation,
+                Operation::CompositeOperation(_)
+            )
+        };
+        // A named operation needs its footprint only to meet action sets, so
+        // most named commits skip building it.
+        let mut windowed = false;
+        if (0..committed.len()).any(is_action_set) {
+            let pending = Footprint::of(&self.transaction, since);
+            windowed = !pending.is_opaque();
+            if windowed {
+                self.check_window(&pending, since, latest, committed, is_action_set)?;
+            }
+        }
+        for (index, &(version, transaction)) in committed.iter().enumerate() {
+            if windowed && is_action_set(index) {
+                self.record_row_changes(transaction, version);
+            } else {
+                self.check_txn(transaction, version)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check `pending`, this transaction's footprint, against the change from
+    /// `since` to `latest`, holding it to what the commits in `committed` that
+    /// `stated` picks did. The rest count toward the window but state nothing,
+    /// so a change is never blamed on one commit while others could have made
+    /// it. A compatible action set is adapted here as the verdict says.
+    fn check_window(
+        &mut self,
+        pending: &Footprint,
+        since: &Manifest,
+        latest: &Manifest,
+        committed: &[(u64, &Transaction)],
+        stated: impl Fn(usize) -> bool,
+    ) -> Result<()> {
+        let Some(&(latest_version, _)) = committed.last() else {
+            return Ok(());
+        };
+        // Of a committed footprint only what it did is read. `since` stands
+        // in for the manifest each one read; `Window::new` corrects the
+        // removals that shows twice.
+        let footprints = committed
+            .iter()
+            .enumerate()
+            .map(|(index, (_, transaction))| {
+                if stated(index) {
+                    Footprint::of(transaction, since)
+                } else {
+                    Footprint::default()
+                }
+            })
+            .collect();
+        match pending.check(&Window::new(since, latest, footprints)) {
+            Verdict::Compatible(rebase) => {
+                if let Operation::CompositeOperation(composite_operation) =
+                    &mut self.transaction.operation
+                {
+                    composite_operation.forget_dropped_fields(&rebase.dropped_fields);
+                }
+                Ok(())
+            }
+            Verdict::Conflict(conflict) => {
+                let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
+                let version = conflict
+                    .committed
+                    .map_or(latest_version, |index| committed[index].0);
+                Err(Error::retryable_commit_conflict_source(
+                    version,
+                    message::window_conflict_message(
+                        &conflict,
+                        &self.transaction.operation,
+                        read_schema,
+                        committed,
+                    )
+                    .into(),
+                ))
+            }
+        }
+    }
+
+    /// A pair where at least one side is an action set, checked alone,
+    /// conflicts: an action set is checked against a whole window, which only
+    /// [`Self::check_txns`] has, and some named operations cannot state what
+    /// they touch.
     fn check_action_txn(
         &mut self,
         other_transaction: &Transaction,
         other_version: u64,
     ) -> Result<()> {
-        let (Operation::CompositeOperation(ours), Operation::CompositeOperation(theirs)) =
-            (&self.transaction.operation, &other_transaction.operation)
-        else {
-            return Err(self.retryable_conflict_err(other_transaction, other_version));
-        };
-
-        // Field ids only nest one way for good, so resolving them in both the
-        // read and the latest schema finds every relation either side named:
-        // a child added since the read, or a field dropped since.
-        let schemas = [self.read_schema.as_ref(), self.current_schema.as_ref()];
-        let footprint = |operation| {
-            schemas
-                .iter()
-                .flatten()
-                .fold(Footprint::from(operation), |footprint, schema| {
-                    footprint.with_field_ancestry(schema)
-                })
-        };
-        if footprint(ours).conflicts_with(&footprint(theirs)) {
-            return Err(self.retryable_conflict_err(other_transaction, other_version));
-        }
-        Ok(())
+        Err(self.retryable_conflict_err(other_transaction, other_version))
     }
 
     fn check_delete_txn(
@@ -151,7 +227,7 @@ impl<'a> TransactionRebase<'a> {
     ) -> Result<()> {
         if let Operation::Delete { .. } = &self.transaction.operation {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -161,11 +237,41 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Project { .. }
                 | Operation::Append { .. }
                 | Operation::UpdateConfig { .. }
-                // A concurrent overlay is inert against the rows we delete
-                // (deletions take precedence over overlays) and otherwise
-                // preserves physical offsets, so it never conflicts.
-                | Operation::DataOverlay { .. }
                 | Operation::UpdateBases { .. } => Ok(()),
+                Operation::DataOverlay { groups } => {
+                    // An overlay preserves physical offsets and is inert on a
+                    // deleted row, so the two commute structurally. But we
+                    // chose our rows by reading values at our read version,
+                    // and an overlay covering one of those rows may have
+                    // changed the value our predicate matched on. Retry so
+                    // the predicate is re-evaluated against the overlaid
+                    // values; an overlay that only covers rows we keep is
+                    // compatible.
+                    //
+                    // `affected_rows` holds the physical offsets (per
+                    // fragment) we delete, the same space as the overlay's
+                    // coverage. Without offsets for the fragment (a
+                    // whole-fragment removal, or a commit that did not supply
+                    // them) we cannot be precise, so we fall back to a
+                    // fragment-granular conflict.
+                    for group in groups {
+                        if !self.modified_fragment_ids.contains(&group.fragment_id) {
+                            continue;
+                        }
+                        let deleted = self
+                            .affected_rows
+                            .and_then(|rows| rows.get_fragment_bitmap(group.fragment_id as u32));
+                        let misses_overlay = deleted.is_some_and(|deleted| {
+                            deleted.is_disjoint(&overlay_group_coverage(group))
+                        });
+                        if !misses_overlay {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
+                        }
+                    }
+                    Ok(())
+                }
                 Operation::Rewrite { groups, .. } => {
                     if groups
                         .iter()
@@ -197,9 +303,12 @@ impl<'a> TransactionRebase<'a> {
                     updated_fragments,
                     deleted_fragment_ids: removed_fragment_ids,
                     ..
-                } => {
-                    self.check_named_row_changes(updated_fragments, removed_fragment_ids, other_transaction, other_version)
-                }
+                } => self.check_named_row_changes(
+                    updated_fragments,
+                    removed_fragment_ids,
+                    other_transaction,
+                    other_version,
+                ),
                 Operation::Merge { .. } => {
                     Err(self.retryable_conflict_err(other_transaction, other_version))
                 }
@@ -209,7 +318,9 @@ impl<'a> TransactionRebase<'a> {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => Err(self.incompatible_conflict_err(other_transaction, other_version)),
+                Operation::Unknown { .. } => {
+                    Err(self.incompatible_conflict_err(other_transaction, other_version))
+                }
             }
         } else {
             Err(wrong_operation_err(&self.transaction.operation))
@@ -223,6 +334,18 @@ impl<'a> TransactionRebase<'a> {
         other: &Transaction,
         version: u64,
     ) -> Result<()> {
+        let moves_rows = |operation: &Operation| {
+            matches!(
+                operation,
+                Operation::Update {
+                    update_mode: Some(UpdateMode::RewriteRows) | None,
+                    new_fragments,
+                    ..
+                } if !new_fragments.is_empty()
+            )
+        };
+        let check_inherited_stamps =
+            moves_rows(&self.transaction.operation) && moves_rows(&other.operation);
         for id in removed_fragment_ids {
             if self.modified_fragment_ids.contains(id) {
                 return Err(self.retryable_conflict_err(other, version));
@@ -239,6 +362,16 @@ impl<'a> TransactionRebase<'a> {
             if self.affected_rows.is_none() || !staged_update::same_row_layout(original, updated) {
                 return Err(self.retryable_conflict_err(other, version));
             }
+            if original.last_updated_at_version_meta != updated.last_updated_at_version_meta {
+                let Some(history) = self
+                    .row_history
+                    .as_mut()
+                    .filter(|_| check_inherited_stamps && original.row_id_meta.is_some())
+                else {
+                    return Err(self.retryable_conflict_err(other, version));
+                };
+                history.require_inherited_stamp(version, updated);
+            }
             *needs_rewrite |= updated.deletion_file != original.deletion_file;
         }
         Ok(())
@@ -254,6 +387,7 @@ impl<'a> TransactionRebase<'a> {
             compacted_sstables: self_compacted_sstables,
             new_fragments: self_new_fragments,
             update_mode: self_update_mode,
+            removed_fragment_ids: self_removed_fragment_ids,
             updated_fragments: self_updated_fragments,
             fields_modified: self_fields_modified,
             fields_for_preserving_frag_bitmap,
@@ -320,7 +454,7 @@ impl<'a> TransactionRebase<'a> {
             }
 
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -372,7 +506,20 @@ impl<'a> TransactionRebase<'a> {
                                     field >= 0 && self_fields_modified.contains(&(field as u32))
                                 })
                             });
-                            if overlaps_rewritten_field {
+                            // Old writers did not supply offsets. A staged
+                            // stamp cannot be merged with a newer overlay's
+                            // stamp without knowing which rows were rewritten.
+                            let loses_overlay_stamp = self
+                                .initial_fragments
+                                .get(&group.fragment_id)
+                                .is_some_and(|(read, _)| read.row_id_meta.is_some())
+                                && !self_removed_fragment_ids.contains(&group.fragment_id)
+                                && updated_fragment_offsets
+                                    .as_ref()
+                                    .and_then(|offsets| offsets.0.get(&group.fragment_id))
+                                    .is_none_or(|offsets| offsets.is_empty())
+                                && overlay_group_has_rows(group);
+                            if overlaps_rewritten_field || loses_overlay_stamp {
                                 return Err(
                                     self.retryable_conflict_err(other_transaction, other_version)
                                 );
@@ -387,9 +534,6 @@ impl<'a> TransactionRebase<'a> {
                     // moved rows intersect the overlay's coverage.
                     let moves_rows = !self_new_fragments.is_empty()
                         && matches!(self_update_mode, Some(UpdateMode::RewriteRows) | None);
-                    if !moves_rows {
-                        return Ok(());
-                    }
                     // `affected_rows` holds the physical offsets (per fragment)
                     // this update moved. The overlay's coverage is in the same
                     // physical-offset space, so we can intersect the two in
@@ -397,6 +541,26 @@ impl<'a> TransactionRebase<'a> {
                     // fall back to a fragment-granular conflict.
                     for group in groups {
                         if !self.modified_fragment_ids.contains(&group.fragment_id) {
+                            continue;
+                        }
+                        // Mode-less raw operations can also replace retained
+                        // data. Do not treat those post-images as mask-only
+                        // writes whose version metadata can be carried forward.
+                        if self_update_mode.is_none()
+                            && !self_removed_fragment_ids.contains(&group.fragment_id)
+                            && let Some((read, _)) = self.initial_fragments.get(&group.fragment_id)
+                            && read.row_id_meta.is_some()
+                            && self_updated_fragments
+                                .iter()
+                                .find(|f| f.id == group.fragment_id)
+                                .is_some_and(|staged| !is_deletion_only_post_image(staged, read))
+                            && overlay_group_has_rows(group)
+                        {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
+                        }
+                        if !moves_rows {
                             continue;
                         }
                         let Some(affected_rows) = self.affected_rows else {
@@ -495,7 +659,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -555,7 +719,7 @@ impl<'a> TransactionRebase<'a> {
             return Err(wrong_operation_err(&self.transaction.operation));
         };
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -607,7 +771,7 @@ impl<'a> TransactionRebase<'a> {
     ) -> Result<()> {
         if let Operation::DataReplacement { replacements, .. } = &self.transaction.operation {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -800,7 +964,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -927,7 +1091,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -972,7 +1136,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1007,7 +1171,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1041,7 +1205,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1085,7 +1249,7 @@ impl<'a> TransactionRebase<'a> {
         } = &self.transaction.operation
         {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -1156,7 +1320,7 @@ impl<'a> TransactionRebase<'a> {
         } = &self.transaction.operation
         {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -1262,7 +1426,7 @@ impl<'a> TransactionRebase<'a> {
                     }
                     Ok(())
                 }
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }

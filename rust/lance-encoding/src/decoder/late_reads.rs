@@ -125,6 +125,10 @@ impl Drop for LateReadGuard {
 }
 
 impl EncodingsIo for LateReadGuard {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.batch.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,
@@ -227,10 +231,11 @@ impl BatchShared {
         let should_reserve = self.outer.is_none();
         state.reads.retain(|read| !read.tx.is_canceled());
         let bytes = RequestBatch::queued_bytes(&state.reads);
+        state.queued_bytes = bytes;
         if state.reads.is_empty() || !window.admit(bytes, should_reserve, self) {
             return Vec::new();
         }
-        let mut reads = std::mem::take(&mut state.reads);
+        let mut reads = state.take_reads();
         if should_reserve {
             for read in &mut reads {
                 read.charge = Some(Charge {
@@ -250,22 +255,23 @@ impl BatchShared {
     pub(super) fn submit_queued(self: &Arc<Self>, is_nested_step: bool) {
         let mut state = self.state.lock().unwrap();
         if !is_nested_step {
-            let reads = std::mem::take(&mut state.reads);
+            let reads = state.take_reads();
             drop(state);
             RequestBatch::submit_batch(&self.inner, reads);
             return;
         }
         let reads = if state.is_scheduling_finished && self.window().is_full_size() {
-            let (mut steps, late): (Vec<_>, Vec<_>) = std::mem::take(&mut state.reads)
+            let (mut steps, late): (Vec<_>, Vec<_>) = state
+                .take_reads()
                 .into_iter()
                 .partition(|read| read.is_nested_step);
-            state.reads = late;
+            state.replace_reads(late);
             if self.outer.is_none() {
                 steps.extend(self.take_admitted(&mut state));
             }
             steps
         } else {
-            std::mem::take(&mut state.reads)
+            state.take_reads()
         };
         drop(state);
         RequestBatch::submit_batch(&self.step_io(), reads);
@@ -301,6 +307,10 @@ impl RequestBatch {
 struct NestedSteps(RequestBatch);
 
 impl EncodingsIo for NestedSteps {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.0.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

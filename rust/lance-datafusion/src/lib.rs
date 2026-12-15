@@ -24,11 +24,14 @@ pub mod pb {
     include!("pb/lance.datafusion.rs");
 }
 mod numeric_coercion;
+mod orderable_scalar;
+pub use orderable_scalar::OrderableScalarValue;
 #[doc(hidden)]
 pub mod signed_zero;
 pub mod spill;
 pub mod sql;
 #[cfg(feature = "substrait")]
 pub mod substrait;
+mod timestamp_coercion;
 pub mod udf;
 pub use lance_datafusion_exec::utils;

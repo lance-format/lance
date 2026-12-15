@@ -15,7 +15,7 @@ mod lineage;
 mod overlays;
 mod planning;
 mod repack;
-mod undeferrable_withdrawal;
+pub mod undeferrable_withdrawal;
 mod vector;
 use self::remapping::RemappedIndex;
 use super::*;
@@ -36,7 +36,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::{load_frag_reuse_index_details, open_frag_reuse_index};
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::vector::{StageParams, VectorIndexParams};
-use crate::session::caches::{ManifestKey, TransactionKey};
+use crate::session::caches::{ManifestKey, ManifestTransactionKey};
 use crate::session::index_caches::RowIdIndexKey;
 use crate::utils::test::{
     AmbiguousCommitHandler, AmbiguousFailure, DatagenExt, FragmentCount, FragmentRowCount,
@@ -50,7 +50,6 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Field as ArrowField, Schema, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::{BLOB_META_KEY, FixedSizeListArrayExt};
 use lance_core::Error;
@@ -60,6 +59,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGeneratorExt, BatchCount, Dimension, RowCount};
+use lance_derive::async_trait;
 use lance_file::reader::FileReader as LFReader;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::version::LanceFileVersion;
@@ -125,6 +125,15 @@ async fn can_use_binary_copy(
 ) -> bool {
     runtime::execution::can_use_binary_copy(&dataset.table_view().to_table(), options, fragments)
         .await
+}
+
+struct SavedCompactionPlan(CompactionPlan);
+
+#[async_trait]
+impl CompactionPlanner for SavedCompactionPlan {
+    async fn plan(&self, _dataset: &Dataset) -> Result<CompactionPlan> {
+        Ok(self.0.clone())
+    }
 }
 
 fn sample_data() -> RecordBatch {
@@ -335,10 +344,10 @@ enum IndexPresence {
 }
 
 /// `cat` is a Utf8 column alongside the numeric `i` one so a test can build
-/// a row-id-domain index (e.g. NGram) over it -- every remaining
-/// row-id-domain scalar index type requires a text column, unlike BTree,
-/// Bitmap, and LabelList, which moved to row-address domain and no longer
-/// serve as that fixture.
+/// a text-column scalar index (e.g. Inverted) over it. No scalar index type
+/// is row-id-domain anymore (Inverted's migration to
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION` was the last one), so this is purely
+/// about needing a text column, not about domain.
 async fn stable_row_id_dataset(uri: &str, num_fragments: u32) -> Dataset {
     lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
@@ -529,6 +538,10 @@ impl RaceBeforeRewrite {
 
 #[async_trait]
 impl CommitHandler for RaceBeforeRewrite {
+    fn is_manifest_write_once(&self) -> bool {
+        ConditionalPutCommitHandler.is_manifest_write_once()
+    }
+
     // Every real write goes through the built-in conditional put handler, whose
     // "version not found" is definitive.
     fn is_version_not_found_definitive(&self) -> bool {
@@ -1016,10 +1029,10 @@ async fn assert_id_idx_answers_every_row(dataset: &Dataset, index_name: &str) {
 /// 12 rows over 3 fragments with a zone map on `value`, stable row ids on.
 ///
 /// `cat` is a Utf8 column alongside the numeric `id`/`value` ones so a test
-/// can build a row-id-domain index (e.g. NGram) over it -- every remaining
-/// row-id-domain scalar index type requires a text column, unlike BTree and
-/// Bitmap, which moved to row-address domain and no longer serve as that
-/// fixture.
+/// can build a text-column scalar index (e.g. Inverted) over it. No scalar
+/// index type is row-id-domain anymore (Inverted's migration to
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION` was the last one), so this is purely
+/// about needing a text column, not about domain.
 async fn zonemap_stable_row_id_dataset(uri: &str) -> Dataset {
     let batch = arrow_array::record_batch!(
         ("id", Int32, (0..12).collect::<Vec<_>>()),
@@ -1196,9 +1209,7 @@ enum RaceOutcome {
     ConflictThenRejected,
 }
 
-/// How the second commit's rebase sees the first commit's transaction. An
-/// uncached manifest is decoded again and its inline transaction replaces the
-/// cached one; a decoded rewrite lacks the fragment reuse index.
+/// Whether the rebasing writer shares the first commit's session.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FirstCommitSeenAs {
     /// The shared session caches the manifest under the key the rebase lists.

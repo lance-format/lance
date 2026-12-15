@@ -4,8 +4,8 @@ appendOnly: true
 # https://www.conventionalcommits.org/en/v1.0.0/
 # These labels are later used in release notes. See .github/release.yml
 #
-# Path-based area labels (A-*) are handled separately by actions/labeler.
-# See .github/labeler-area.yml and .github/workflows/labeler.yml.
+# Path-based area labels (A-*) are configured separately in
+# .github/labeler-area.yml.
 labels:
 # If the PR title has an ! before the : it will be considered a breaking change
 # For example, `feat!: add new feature` will be considered a breaking change

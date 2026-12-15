@@ -10,6 +10,7 @@ use arrow_array::{
     builder::LargeBinaryBuilder,
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_data::ArrayData;
 use arrow_schema::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef,
 };
@@ -17,10 +18,11 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance_io::read_budget::{Admission, Reservation};
 use tokio::sync::Notify;
 
 use super::execution::{BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution};
-use super::locate::{BlobLocator, StoredBlob, blob_version_from_descriptions};
+use super::locate::{BlobLocator, ExternalBlobSizes, StoredBlob, blob_version_from_descriptions};
 use crate::Table;
 use lance_core::datatypes::{BlobVersion, Field as LanceField, Schema};
 use lance_core::{Error, ROW_ADDR, Result};
@@ -62,12 +64,13 @@ impl BlobMaterializationBudget {
             budget: Some(self.clone()),
             ticket,
             acquired: false,
+            read_budget: None,
         }
     }
 
     #[cfg(test)]
     async fn reserve(self: &Arc<Self>, bytes: u64) -> BlobMaterializationReservation {
-        self.admission().reserve(bytes).await.unwrap()
+        self.admission().reserve_own(bytes).await.unwrap()
     }
 }
 
@@ -75,10 +78,30 @@ pub struct BlobMaterializationAdmission {
     budget: Option<Arc<BlobMaterializationBudget>>,
     ticket: u64,
     acquired: bool,
+    /// The payloads' place in line for the session's read memory budget,
+    /// when the read is under one. The caller has already charged the input
+    /// batch, so only the payloads are reserved here.
+    read_budget: Option<Admission>,
 }
 
 impl BlobMaterializationAdmission {
-    async fn reserve(mut self, bytes: u64) -> Option<BlobMaterializationReservation> {
+    /// Waits for a materialized batch of `bytes` under the scan's own
+    /// readahead limit, and for its `payload_bytes` under the session's read
+    /// memory budget, whichever apply.
+    async fn reserve(mut self, bytes: u64, payload_bytes: u64) -> Vec<Arc<dyn Send + Sync>> {
+        let read_budget = self.read_budget.take();
+        let mut reservations: Vec<Arc<dyn Send + Sync>> = Vec::new();
+        if let Some(own) = self.reserve_own(bytes).await {
+            reservations.push(Arc::new(own));
+        }
+        if let Some(admission) = read_budget {
+            let reservation: Reservation = admission.reserve(payload_bytes).await;
+            reservations.push(Arc::new(reservation));
+        }
+        reservations
+    }
+
+    async fn reserve_own(&mut self, bytes: u64) -> Option<BlobMaterializationReservation> {
         let Some(budget) = self.budget.clone() else {
             self.acquired = true;
             return None;
@@ -170,16 +193,21 @@ impl BlobMaterializationContext {
         })
     }
 
+    /// The next batch's place in line, under the session's read memory
+    /// budget too when `read_budget` is given.
     #[doc(hidden)]
-    pub fn admission(&self) -> BlobMaterializationAdmission {
-        match &self.budget {
+    pub fn admission(&self, read_budget: Option<Admission>) -> BlobMaterializationAdmission {
+        let mut admission = match &self.budget {
             Some(budget) => budget.admission(),
             None => BlobMaterializationAdmission {
                 budget: None,
                 ticket: 0,
                 acquired: false,
+                read_budget: None,
             },
-        }
+        };
+        admission.read_budget = read_budget;
+        admission
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -198,7 +226,7 @@ pub struct MaterializedBlobBatch {
     /// Reservations are reference-counted so that splitting a batch into
     /// multiple chunks keeps the original memory reservation alive until the
     /// last chunk is dropped.
-    _reservations: Vec<Arc<BlobMaterializationReservation>>,
+    _reservations: Vec<Arc<dyn Send + Sync>>,
 }
 
 impl MaterializedBlobBatch {
@@ -211,14 +239,24 @@ impl MaterializedBlobBatch {
     }
 
     #[cfg(test)]
-    fn with_reservations(
-        batch: RecordBatch,
-        reservations: Vec<Arc<BlobMaterializationReservation>>,
-    ) -> Self {
+    fn with_reservations(batch: RecordBatch, reservations: Vec<Arc<dyn Send + Sync>>) -> Self {
         Self {
             batch,
             _reservations: reservations,
         }
+    }
+
+    /// Keeps `reservation` until every chunk of this batch is dropped.
+    #[doc(hidden)]
+    pub fn with_reservation(mut self, reservation: Arc<dyn Send + Sync>) -> Self {
+        self._reservations.push(reservation);
+        self
+    }
+
+    /// The batch and the reservations that keep its memory accounted for.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (RecordBatch, Vec<Arc<dyn Send + Sync>>) {
+        (self.batch, self._reservations)
     }
 
     #[doc(hidden)]
@@ -226,6 +264,9 @@ impl MaterializedBlobBatch {
         &self.batch
     }
 
+    /// Replaces the batch, keeping its reservations unchanged. They are not
+    /// resized, so a caller whose new batch retains more memory charges the
+    /// difference.
     #[doc(hidden)]
     pub fn with_batch(self, batch: RecordBatch) -> Self {
         Self {
@@ -270,6 +311,7 @@ impl MaterializedBlobBatch {
             .collect())
     }
 
+    /// The batch, releasing its reservations: called when it is emitted.
     #[doc(hidden)]
     pub fn into_batch(self) -> RecordBatch {
         self.batch
@@ -324,7 +366,7 @@ pub fn schema_has_blob_v2_binary_view(schema: &Schema) -> bool {
 
 fn blob_v2_descriptor_field(mut field: LanceField) -> LanceField {
     if is_blob_v2_binary_view(&field) {
-        field.unloaded_mut();
+        field.unload();
         return field;
     }
 
@@ -372,31 +414,140 @@ pub async fn materialize_blob_v2_binary_batch(
     )
 }
 
-/// Split `batch` into row-aligned chunks whose total array memory size is at
-/// most `max_bytes`.
+fn collect_array_data_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize)>) {
+    for buf in data.buffers() {
+        // Deduplicate by backing allocation pointer and count full retained capacity
+        // (matching `lance_arrow::memory::MemoryAccumulator`) so sliced arrays
+        // retain accounting for their parent allocation while shared buffers are
+        // counted once.
+        let cap = buf.capacity();
+        if cap > 0 {
+            seen.insert((buf.data_ptr().as_ptr() as usize, cap));
+        }
+    }
+    if let Some(nulls) = data.nulls() {
+        let buf = nulls.inner().inner();
+        let cap = buf.capacity();
+        if cap > 0 {
+            seen.insert((buf.data_ptr().as_ptr() as usize, cap));
+        }
+    }
+    for child in data.child_data() {
+        collect_array_data_buffers(child, seen);
+    }
+}
+
+/// Collect the unique non-empty backing Arrow allocation `(data_ptr, capacity)`
+/// identities referenced by `batch`.
+///
+/// Deduplicating by backing allocation pointer ensures buffers shared across
+/// columns or sliced batches (such as `DictionaryArray` values buffers or
+/// multi-file slice alignment) are counted once at their retained capacity.
+pub fn collect_batch_buffers(batch: &RecordBatch) -> HashSet<(usize, usize)> {
+    let mut seen = HashSet::new();
+    for column in batch.columns() {
+        collect_array_data_buffers(&column.to_data(), &mut seen);
+    }
+    seen
+}
+
+/// Sum the retained allocation capacities of unique Arrow buffers referenced by
+/// `batch`.
+pub fn unique_batch_memory_size(batch: &RecordBatch) -> usize {
+    collect_batch_buffers(batch)
+        .into_iter()
+        .map(|(_, cap)| cap)
+        .sum()
+}
+
+fn collect_dictionary_value_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize)>) {
+    if matches!(data.data_type(), ArrowDataType::Dictionary(_, _)) {
+        for child in data.child_data() {
+            collect_array_data_buffers(child, seen);
+        }
+    } else {
+        for child in data.child_data() {
+            collect_dictionary_value_buffers(child, seen);
+        }
+    }
+}
+
+/// Split `batch`'s memory footprint into `(row_proportional_bytes, dictionary_values_bytes)`.
+///
+/// Shared dictionary values buffers do not scale linearly with row count when
+/// `batch` is a partial slice of a fragment, so callers extrapolating fragment
+/// decoded memory or deciding whether to split by rows must exclude them from
+/// row-proportional scaling.
+pub fn split_and_dictionary_memory_size(batch: &RecordBatch) -> (usize, usize) {
+    let mut dict_bufs = HashSet::new();
+    for column in batch.columns() {
+        collect_dictionary_value_buffers(&column.to_data(), &mut dict_bufs);
+    }
+    let dict_bytes: usize = dict_bufs.into_iter().map(|(_, cap)| cap).sum();
+    if dict_bytes == 0 {
+        return (batch.get_array_memory_size(), 0);
+    }
+    // Arrow's `DictionaryArray::get_array_memory_size` can double-count dictionary
+    // value buffers, so compute row-proportional bytes from deduplicated allocations.
+    let unique_total = unique_batch_memory_size(batch);
+    (unique_total.saturating_sub(dict_bytes), dict_bytes)
+}
+
+/// Memory attributable to rows that can be reduced by row-slicing `batch`.
+///
+/// Shared dictionary values buffers remain attached to every sliced piece after
+/// `deep_copy_batch_sliced`, so excluding them prevents row-splitting from
+/// degenerating into single-row batches when dictionary values exceed `max_bytes`.
+fn splittable_batch_memory_size(batch: &RecordBatch) -> usize {
+    split_and_dictionary_memory_size(batch).0
+}
+
+/// Split `batch` into row-aligned chunks whose splittable array memory size is
+/// at most `max_bytes`.
 ///
 /// The split estimates chunk boundaries from average bytes per row and then
 /// recursively re-checks each deep-copied slice. Because `RecordBatch::slice`
 /// shares backing buffers, each slice is deep-copied so that
-/// `get_array_memory_size` reflects the true chunk size. Splitting stops when
-/// a chunk is within budget or contains a single indivisible row.
+/// `get_array_memory_size` reflects the true chunk size. Shared dictionary
+/// values buffers cannot be shrunk by row-splitting and are excluded from the
+/// split threshold so dictionary-encoded batches do not degenerate into
+/// single-row chunks. Splitting stops when a chunk is within budget or
+/// contains a single indivisible row.
 pub fn split_batch_by_bytes(batch: RecordBatch, max_bytes: usize) -> Result<Vec<RecordBatch>> {
-    split_batch_by_bytes_recursive(batch, max_bytes)
+    split_batch_by_bytes_with_observer(batch, max_bytes, &mut |_| {})
 }
 
-fn split_batch_by_bytes_recursive(
+/// Like [`split_batch_by_bytes`], invoking `on_copied` immediately after each
+/// deep-copied slice is allocated while the source batch and prior slices are
+/// still alive in memory.
+pub fn split_batch_by_bytes_with_observer<F>(
     batch: RecordBatch,
     max_bytes: usize,
-) -> Result<Vec<RecordBatch>> {
+    on_copied: &mut F,
+) -> Result<Vec<RecordBatch>>
+where
+    F: FnMut(&RecordBatch),
+{
+    split_batch_by_bytes_recursive(batch, max_bytes, on_copied)
+}
+
+fn split_batch_by_bytes_recursive<F>(
+    batch: RecordBatch,
+    max_bytes: usize,
+    on_copied: &mut F,
+) -> Result<Vec<RecordBatch>>
+where
+    F: FnMut(&RecordBatch),
+{
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
-    let total_bytes = batch.get_array_memory_size();
+    let splittable_bytes = splittable_batch_memory_size(&batch);
     let num_rows = batch.num_rows();
-    if total_bytes <= max_bytes || num_rows == 1 {
+    if splittable_bytes <= max_bytes || num_rows == 1 {
         return Ok(vec![batch]);
     }
-    let bytes_per_row = total_bytes / num_rows;
+    let bytes_per_row = splittable_bytes / num_rows;
     let rows_per_chunk = (max_bytes / bytes_per_row.max(1)).max(1);
     // Make sure we make progress: never take all rows in one slice.
     let rows_per_chunk = rows_per_chunk.min(num_rows - 1).max(1);
@@ -410,7 +561,15 @@ fn split_batch_by_bytes_recursive(
         // size rather than the parent buffer's size, allowing recursion to
         // catch skewed rows that still exceed the budget.
         let copied = lance_arrow::deepcopy::deep_copy_batch_sliced(&sliced)?;
-        chunks.extend(split_batch_by_bytes_recursive(copied, max_bytes)?);
+        on_copied(&copied);
+        let copied_splittable = splittable_batch_memory_size(&copied);
+        if copied_splittable <= max_bytes || copied.num_rows() <= 1 {
+            chunks.push(copied);
+        } else {
+            chunks.extend(split_batch_by_bytes_recursive(
+                copied, max_bytes, on_copied,
+            )?);
+        }
         offset += rows;
     }
     Ok(chunks)
@@ -422,7 +581,7 @@ pub fn materialize_blob_v2_binary_batch_with_context<'a>(
     batch: RecordBatch,
     context: &'a Arc<BlobMaterializationContext>,
 ) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
-    let admission = context.admission();
+    let admission = context.admission(None);
     materialize_blob_v2_binary_batch_with_admission(
         dataset,
         output_schema,
@@ -440,9 +599,18 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
     admission: BlobMaterializationAdmission,
 ) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
     async move {
-        let materialized_bytes =
-            estimate_blob_v2_materialized_batch_bytes(dataset, output_schema, &batch).await?;
-        let reservation = admission.reserve(materialized_bytes).await;
+        // The estimate resolves the lengths of External blobs written without a
+        // size; carry them into materialization so each object is asked once.
+        let mut external_sizes = ExternalBlobSizes::new();
+        let materialized_bytes = estimate_blob_v2_materialized_batch_bytes(
+            dataset,
+            output_schema,
+            &batch,
+            &mut external_sizes,
+        )
+        .await?;
+        let payload_bytes = materialized_bytes.saturating_sub(batch.get_array_memory_size() as u64);
+        let reservations = admission.reserve(materialized_bytes, payload_bytes).await;
         let row_addr_idx = batch
             .schema()
             .column_with_name(ROW_ADDR)
@@ -480,9 +648,15 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
                     ))
                 })?
                 .clone();
-            let materialized =
-                materialize_blob_v2_binary_array(dataset, field, input, row_addrs.clone(), context)
-                    .await?;
+            let materialized = materialize_blob_v2_binary_array(
+                dataset,
+                field,
+                input,
+                row_addrs.clone(),
+                context,
+                &mut external_sizes,
+            )
+            .await?;
             columns.push(materialized);
             let output_field = public_blob_v2_binary_output_field(field.clone());
             fields.push(ArrowField::from(&output_field));
@@ -496,7 +670,7 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
                 )),
                 columns,
             )?,
-            _reservations: reservation.into_iter().map(Arc::new).collect(),
+            _reservations: reservations,
         })
     }
     .boxed()
@@ -506,6 +680,7 @@ async fn estimate_blob_v2_materialized_batch_bytes(
     dataset: &Table,
     output_schema: &Schema,
     batch: &RecordBatch,
+    external_sizes: &mut ExternalBlobSizes,
 ) -> Result<u64> {
     let mut bytes = u64::try_from(batch.get_array_memory_size()).unwrap_or(u64::MAX);
     let row_addr_idx = batch
@@ -525,8 +700,14 @@ async fn estimate_blob_v2_materialized_batch_bytes(
             ))
         })?;
         bytes = bytes.saturating_add(
-            estimate_blob_v2_materialized_array_bytes(dataset, field, input, row_addrs.as_ref())
-                .await?,
+            estimate_blob_v2_materialized_array_bytes(
+                dataset,
+                field,
+                input,
+                row_addrs.as_ref(),
+                external_sizes,
+            )
+            .await?,
         );
     }
     Ok(bytes)
@@ -537,6 +718,7 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
     field: &'a LanceField,
     array: &'a ArrayRef,
     row_addrs: &'a [u64],
+    external_sizes: &'a mut ExternalBlobSizes,
 ) -> BoxFuture<'a, Result<u64>> {
     async move {
         if is_blob_v2_binary_view(field) {
@@ -558,7 +740,9 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 )));
             }
             let table = dataset;
-            let mut locator = BlobLocator::new(table, field.id as u32);
+            let mut locator = BlobLocator::new(table, field.id as u32)
+                .with_external_sizes(std::mem::take(external_sizes));
+            locator.prefetch_external_sizes(descriptions).await?;
             let mut payload_bytes = 0_u64;
             for (idx, row_addr) in row_addrs.iter().copied().enumerate() {
                 let blob = match StoredBlob::parse(descriptions, idx)? {
@@ -568,6 +752,7 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let file = locator.locate(&blob, row_addr).await?;
                 payload_bytes = payload_bytes.saturating_add(file.size());
             }
+            *external_sizes = locator.into_external_sizes();
             let offsets_bytes =
                 u64::try_from((descriptions.len() + 1).saturating_mul(std::mem::size_of::<i64>()))
                     .unwrap_or(u64::MAX);
@@ -580,8 +765,14 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let mut total = 0_u64;
                 for (child, array) in field.children.iter().zip(array.columns()) {
                     total = total.saturating_add(
-                        estimate_blob_v2_materialized_array_bytes(dataset, child, array, row_addrs)
-                            .await?,
+                        estimate_blob_v2_materialized_array_bytes(
+                            dataset,
+                            child,
+                            array,
+                            row_addrs,
+                            external_sizes,
+                        )
+                        .await?,
                     );
                 }
                 Ok(total)
@@ -597,8 +788,14 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let (values_start, child_row_addrs) =
                     list_child_row_addrs(array.value_offsets(), row_addrs)?;
                 let values = array.values().slice(values_start, child_row_addrs.len());
-                estimate_blob_v2_materialized_array_bytes(dataset, child, &values, &child_row_addrs)
-                    .await
+                estimate_blob_v2_materialized_array_bytes(
+                    dataset,
+                    child,
+                    &values,
+                    &child_row_addrs,
+                    external_sizes,
+                )
+                .await
             }
             ArrowDataType::LargeList(_) => {
                 let array = array.as_list::<i64>();
@@ -611,8 +808,14 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let (values_start, child_row_addrs) =
                     list_child_row_addrs(array.value_offsets(), row_addrs)?;
                 let values = array.values().slice(values_start, child_row_addrs.len());
-                estimate_blob_v2_materialized_array_bytes(dataset, child, &values, &child_row_addrs)
-                    .await
+                estimate_blob_v2_materialized_array_bytes(
+                    dataset,
+                    child,
+                    &values,
+                    &child_row_addrs,
+                    external_sizes,
+                )
+                .await
             }
             _ => Ok(0),
         }
@@ -652,6 +855,7 @@ fn materialize_blob_v2_binary_array<'a>(
     array: ArrayRef,
     row_addrs: Arc<[u64]>,
     context: &'a Arc<BlobMaterializationContext>,
+    external_sizes: &'a mut ExternalBlobSizes,
 ) -> BoxFuture<'a, Result<ArrayRef>> {
     async move {
         if is_blob_v2_binary_view(field) {
@@ -662,6 +866,7 @@ fn materialize_blob_v2_binary_array<'a>(
                 descriptions,
                 row_addrs.as_ref(),
                 context,
+                external_sizes,
             )
             .await;
         }
@@ -680,6 +885,7 @@ fn materialize_blob_v2_binary_array<'a>(
                             child_array.clone(),
                             row_addrs.clone(),
                             context,
+                            external_sizes,
                         )
                         .await?,
                     );
@@ -697,14 +903,24 @@ fn materialize_blob_v2_binary_array<'a>(
             ArrowDataType::List(_) => {
                 let list_array = array.as_list::<i32>();
                 materialize_blob_v2_list_array::<i32>(
-                    dataset, field, list_array, row_addrs, context,
+                    dataset,
+                    field,
+                    list_array,
+                    row_addrs,
+                    context,
+                    external_sizes,
                 )
                 .await
             }
             ArrowDataType::LargeList(_) => {
                 let list_array = array.as_list::<i64>();
                 materialize_blob_v2_list_array::<i64>(
-                    dataset, field, list_array, row_addrs, context,
+                    dataset,
+                    field,
+                    list_array,
+                    row_addrs,
+                    context,
+                    external_sizes,
                 )
                 .await
             }
@@ -720,6 +936,7 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
     list_array: &GenericListArray<O>,
     row_addrs: Arc<[u64]>,
     context: &Arc<BlobMaterializationContext>,
+    external_sizes: &mut ExternalBlobSizes,
 ) -> Result<ArrayRef> {
     let offsets = list_array.value_offsets();
     let values_start = offsets[0].as_usize();
@@ -765,8 +982,15 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
         ))
     })?;
     let values = list_array.values().slice(values_start, values_len);
-    let values =
-        materialize_blob_v2_binary_array(dataset, child, values, child_row_addrs, context).await?;
+    let values = materialize_blob_v2_binary_array(
+        dataset,
+        child,
+        values,
+        child_row_addrs,
+        context,
+        external_sizes,
+    )
+    .await?;
     let child_field = public_blob_v2_binary_output_field(child.clone());
     let list_array = GenericListArray::<O>::try_new(
         Arc::new(ArrowField::from(&child_field)),
@@ -783,6 +1007,7 @@ async fn materialize_blob_v2_descriptors(
     descriptions: &StructArray,
     row_addrs: &[u64],
     context: &Arc<BlobMaterializationContext>,
+    external_sizes: &mut ExternalBlobSizes,
 ) -> Result<ArrayRef> {
     if descriptions.len() != row_addrs.len() {
         return Err(Error::internal(format!(
@@ -801,7 +1026,9 @@ async fn materialize_blob_v2_descriptors(
     }
 
     let table = dataset;
-    let mut locator = BlobLocator::new(table, blob_field_id);
+    let mut locator =
+        BlobLocator::new(table, blob_field_id).with_external_sizes(std::mem::take(external_sizes));
+    locator.prefetch_external_sizes(descriptions).await?;
     let mut entries = Vec::with_capacity(descriptions.len());
     let mut payloads = vec![None; descriptions.len()];
     let mut null_blobs = vec![false; descriptions.len()];
@@ -825,6 +1052,7 @@ async fn materialize_blob_v2_descriptors(
             requested_range: None,
         });
     }
+    *external_sizes = locator.into_external_sizes();
 
     let blobs = execute_blob_entries_with_execution(
         entries,
@@ -909,9 +1137,9 @@ mod tests {
             state: std::sync::Mutex::new(BlobMaterializationBudgetState::default()),
             notify: Notify::new(),
         });
-        let first = budget.admission();
-        let second = budget.admission();
-        let later = tokio::spawn(async move { second.reserve(60).await.unwrap() });
+        let mut first = budget.admission();
+        let mut second = budget.admission();
+        let later = tokio::spawn(async move { second.reserve_own(60).await.unwrap() });
         assert!(
             tokio::time::timeout(Duration::from_millis(20), waiting_budget_wait(&later))
                 .await
@@ -919,7 +1147,7 @@ mod tests {
         );
         assert_eq!(budget.state.lock().unwrap().reserved, 0);
 
-        let earlier = first.reserve(80).await.unwrap();
+        let earlier = first.reserve_own(80).await.unwrap();
         assert_eq!(budget.state.lock().unwrap().reserved, 80);
         drop(earlier);
         let later = later.await.unwrap();
@@ -1042,5 +1270,51 @@ mod tests {
             0,
             "reservation should be released after chunks drop"
         );
+    }
+
+    #[test]
+    fn test_split_batch_by_bytes_skewed_mixed_dictionary_splits_all_oversized_multi_row_chunks() {
+        use arrow_array::{
+            BinaryArray, DictionaryArray, Int32Array, StringArray, types::Int32Type,
+        };
+
+        // Two 512 KiB rows at the front plus 98 empty rows alongside a shared 4 MiB
+        // dictionary: the first half-slice retains both 512 KiB rows (~1 MiB, matching
+        // or exceeding the parent splittable capacity after alignment) and must keep
+        // recursing so no multi-row chunk exceeds max_bytes = 600 KiB.
+        let dict_values = Arc::new(StringArray::from_iter_values(
+            (0..4).map(|i| format!("{i:02}{}", "d".repeat((1 << 20) - 2))),
+        ));
+        let dict_keys: Int32Array = (0..100).map(|row| row % 4).collect();
+        let dict = DictionaryArray::<Int32Type>::try_new(dict_keys, dict_values).unwrap();
+        let heavy = vec![0xABu8; 512 * 1024];
+        let empty = Vec::<u8>::new();
+        let payloads: Vec<&[u8]> = (0..2)
+            .map(|_| heavy.as_slice())
+            .chain((0..98).map(|_| empty.as_slice()))
+            .collect();
+        let batch = RecordBatch::try_from_iter([
+            ("tag", Arc::new(dict) as ArrayRef),
+            ("payload", Arc::new(BinaryArray::from(payloads)) as ArrayRef),
+        ])
+        .unwrap();
+
+        let max_bytes = 600 * 1024;
+        let chunks = split_batch_by_bytes(batch, max_bytes).unwrap();
+        let total_rows: usize = chunks.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 100);
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks {
+            if chunk.num_rows() > 1 {
+                let splittable = splittable_batch_memory_size(chunk);
+                assert!(
+                    splittable <= max_bytes,
+                    "multi-row chunk ({} rows) exceeded max_bytes ({}): splittable={}",
+                    chunk.num_rows(),
+                    max_bytes,
+                    splittable
+                );
+            }
+        }
     }
 }

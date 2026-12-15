@@ -13,6 +13,7 @@ from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
 from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
+from ._dataset.refs import _timestamp_from_nanos
 from ._dataset.scanner import LanceScanner
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
@@ -31,6 +32,7 @@ from .blob import (
     read_blob_file_ranges,
     read_blob_files,
 )
+from .commit import AppendAlreadyCommittedError
 from .dataset import (
     LanceDataset,
     Session,
@@ -38,7 +40,7 @@ from .dataset import (
     batch_udf,
     write_dataset,
 )
-from .fragment import FragmentMetadata, LanceFragment
+from .fragment import FragmentMetadata, FragmentSlice, LanceFragment
 from .lance import (
     CleanupCandidateFile,
     CleanupExplanation,
@@ -55,6 +57,7 @@ from .lance import (
     simd_info,
     tokenize,
 )
+from .lance import _ObjectStoreRegistry as ObjectStoreRegistry
 from .mem_wal import (
     CompactedSsTable,
     ExecutionPlan,
@@ -80,6 +83,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AppendAlreadyCommittedError",
     "Blob",
     "BlobArray",
     "BlobColumn",
@@ -107,6 +111,7 @@ __all__ = [
     "FieldStatistics",
     "FragmentAddColumnsCleanup",
     "FragmentMetadata",
+    "FragmentSlice",
     "FtsToken",
     "Index",
     "IndexFile",
@@ -116,6 +121,7 @@ __all__ = [
     "LanceOperation",
     "LanceScanner",
     "MergeInsertBuilder",
+    "ObjectStoreRegistry",
     "ScanStatistics",
     "Transaction",
     "__version__",
@@ -206,12 +212,11 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
-        For datasets with additional registered base paths, a key of the form
-        ``base_<id>.<key>`` applies ``<key>`` only to the base path with that
-        manifest id, overriding the unscoped options that every base inherits.
-        For example ``{"account_key": "shared", "base_1.account_key": "abc"}``
-        makes base 1 use ``account_key = abc`` while all other options are
-        shared.
+        Unscoped options apply to the primary store and registered bases
+        within the same storage authority. A ``base_<id>.<key>`` entry overrides
+        ``<key>`` for the base with that manifest ID within that authority.
+        Use ``base_store_params`` to supply independent options for a base,
+        including when it uses a different storage authority.
     default_scan_options : optional, dict
         Default scan options that are used when scanning the dataset.  This accepts
         the same arguments described in :py:meth:`lance.LanceDataset.scanner`.  The
@@ -234,9 +239,17 @@ def dataset(
           large string/binary columns. This is enabled by default. You can disable
           it globally by setting LANCE_READ_CACHE_REPETITION_INDEX=false.
         - validate_on_decode (bool): Whether to validate data during decoding
+        - allow_external_blob_outside_bases (bool): Allow trusted legacy tables
+          to read unregistered External Blobs (``base_id = 0``) and cross-store
+          registered bases without explicit ``base_store_params``. Defaults to
+          False. Cross-store reads never inherit primary credentials, and
+          remote tables still reject local destinations.
     session : optional, lance.Session
-        A session to use for this dataset. This contains the caches used by the
-        across multiple datasets.
+        A session to use for this dataset. It holds the caches shared by the
+        datasets opened with it, and its ``store_registry`` (a
+        :class:`lance.ObjectStoreRegistry`) resolves the dataset URI to an
+        object store, so a URI whose scheme is registered there opens through
+        the registered provider.
     namespace_client : optional, LanceNamespace
         A namespace client from which to fetch table location and storage options.
         Use lance.namespace.connect() to create a namespace instance.
@@ -247,12 +260,15 @@ def dataset(
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by base path URI. Each key
-        is a base path URI (e.g., "s3://bucket/path") and each value is a dict
-        of storage options (credentials, endpoint, etc.) for that base.  These
-        take precedence over ``base_<id>.<key>`` entries in ``storage_options``.
-        When a base has no explicit entry here, the top-level
-        ``storage_options`` is used as a fallback.
+        Runtime-only object store parameters keyed by registered base path URI
+        or URI prefix (e.g. ``"s3://bucket/path"``). The most specific matching
+        prefix within the same canonical scheme and storage authority supplies
+        that base's independent storage options and takes precedence over
+        primary store reuse and ``base_<id>.<key>`` entries. Registered bases
+        in the same storage authority as the dataset reuse the primary store by
+        default; cross-store registered bases require explicit entries here
+        (or ``read_params={"allow_external_blob_outside_bases": True}`` for
+        trusted legacy tables).
 
     Notes
     -----
@@ -339,18 +355,12 @@ def dataset(
         # A tzinfo whose utcoffset() is None does not make the cutoff aware:
         # Python still compares such datetimes as naive local times.
         is_aware = ts_cutoff.utcoffset() is not None
-        ver_cutoff = max(
-            [
-                v["version"]
-                for v in ds.versions()
-                # Version timestamps are naive local times. An aware cutoff is
-                # compared as an instant, which their fold keeps exact even in a
-                # repeated local hour.
-                if (v["timestamp"].astimezone() if is_aware else v["timestamp"])
-                < ts_cutoff
-            ],
-            default=None,
-        )
+
+        def older(ts_nanos: int) -> bool:
+            ts = _timestamp_from_nanos(ts_nanos)
+            return (ts.astimezone() if is_aware else ts) < ts_cutoff
+
+        ver_cutoff = ds._ds._version_as_of(older)
         if ver_cutoff is None:
             raise ValueError(
                 f"{ts_cutoff} is earlier than the first version of this dataset"
@@ -363,6 +373,8 @@ def dataset(
                 commit_lock=commit_lock,
                 index_cache_size=index_cache_size,
                 storage_options=storage_options,
+                # The first open already consumed any scope iterators.
+                default_scan_options=ds._default_scan_options,
                 metadata_cache_size_bytes=metadata_cache_size_bytes,
                 index_cache_size_bytes=index_cache_size_bytes,
                 read_params=read_params,

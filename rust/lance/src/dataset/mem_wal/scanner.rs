@@ -40,6 +40,7 @@ use lance_core::{Error, Result};
 mod block_list;
 mod builder;
 mod collector;
+mod count;
 mod data_source;
 pub mod exec;
 mod fts_search;
@@ -49,6 +50,9 @@ mod point_lookup;
 mod projection;
 pub(crate) mod sstable_cache;
 mod vector_search;
+
+#[cfg(test)]
+mod overlay_tests;
 
 pub use block_list::write_pk_sidecar;
 pub use builder::LsmScanner;

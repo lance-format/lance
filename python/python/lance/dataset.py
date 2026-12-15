@@ -11,8 +11,10 @@ import random
 import re
 import time
 import warnings
-from datetime import timedelta
+from contextlib import nullcontext
+from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -52,7 +54,10 @@ from ._dataset.scanner import (
     LanceScanner,
     ScannerBuilder,
     VectorSearchQuery,
+    _check_non_negative,
+    _check_positive,
     _serialize_expression,
+    _without_pagination_and_ordering,
 )
 from ._dataset.sql import SqlQueryBuilder
 from ._dataset.stats import LanceStats
@@ -69,6 +74,7 @@ from ._dataset.transaction import (
 # is what registers `Bitmap` as a `collections.abc.MutableSet`.
 from .bitmap import Bitmap  # noqa: TC001
 from .blob import DEFAULT_BLOB_BUFFER_SIZE, BlobFile, _validate_buffer_size
+from .cuvs import is_cuvs_accelerator
 from .dependencies import (
     _check_for_numpy,
     _check_for_torch,
@@ -79,8 +85,8 @@ from .dependencies import (
 )
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
-from .fragment import LanceFragment
-from .indices import IndexConfig, IndexSegment, SupportedDistributedIndices
+from .fragment import FragmentSlice, LanceFragment
+from .indices import IndexConfig, IndexSegment
 from .lance import (
     CleanupExplanation,
     CleanupStats,
@@ -97,11 +103,12 @@ from .lance import (
 from .lance import __version__ as __version__
 from .lance import _Session as Session
 from .query import DocumentGranularity, FullTextQuery, MinHashQuery
-from .types import _coerce_reader, _coerce_source, _WriteSource
+from .types import _coerce_merge_reader, _coerce_reader, _coerce_source, _WriteSource
 from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
 from .util import (
+    _check_take_indices,
     _normalize_index_segment_ids,
     _target_partition_size_to_num_partitions,
     td_to_micros,
@@ -117,7 +124,13 @@ if TYPE_CHECKING:
     from . import mem_wal
     from ._dataset.index import Index, IndexInformation
     from .commit import CommitLock
-    from .lance.indices import IndexDescription, IndexScanStatistics
+    from .lance.indices import (
+        IndexDescription,
+        IndexLabelStatistics,
+        IndexNGramStatistics,
+        IndexScanStatistics,
+        IndexTermStatistics,
+    )
     from .progress import FragmentWriteProgress, IndexProgress
     from .types import ReaderLike
 
@@ -135,12 +148,33 @@ def _resolve_blob_selection(
         raise ValueError("Exactly one of ids, indices, or addresses must be specified")
 
     if ids is not None:
+        _check_take_indices(ids, "ids")
         return "ids", ids
     if addresses is not None:
+        _check_take_indices(addresses, "addresses")
         return "addresses", addresses
     if indices is not None:
+        _check_take_indices(indices)
         return "indices", indices
     raise ValueError("Either ids, addresses, or indices must be specified")
+
+
+def _check_cleanup_args(
+    retain_versions: Optional[int] = None,
+    delete_rate_limit: Optional[int] = None,
+    delete_concurrency: Optional[int] = None,
+    versions: Optional[List[int]] = None,
+    before_version: Optional[int] = None,
+) -> None:
+    """Reject negative counts and versions before they reach unsigned bindings."""
+    _check_non_negative("retain_versions", retain_versions)
+    _check_non_negative("delete_rate_limit", delete_rate_limit)
+    _check_non_negative("delete_concurrency", delete_concurrency)
+    _check_non_negative("before_version", before_version)
+    # versions can be a NumPy array, whose truth value is ambiguous.
+    if versions is not None:
+        for version in versions:
+            _check_non_negative("versions", version)
 
 
 def _snapshot_scan_scope_defaults(
@@ -149,8 +183,19 @@ def _snapshot_scan_scope_defaults(
     if options is None:
         return None
     # Schema access and subsequent scans must not exhaust a scope iterator.
-    for key in ("fragments", "index_segments"):
+    for key in (
+        "fragments",
+        "fragment_slices",
+        "index_segments",
+        "ignored_scalar_indices",
+    ):
         scope = options.get(key)
+        if key == "ignored_scalar_indices":
+            if isinstance(scope, dict) and scope.keys() == {"index_names"}:
+                scope = scope["index_names"]
+            # Reusable iterables can reflect changes to the names between scans.
+            if not isinstance(scope, Iterator):
+                continue
         if scope is not None:
             selection = (
                 _normalize_index_segment_ids(scope)
@@ -185,9 +230,19 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
-        self._uri = uri
         self._storage_options = storage_options
         self._base_store_params = base_store_params
+        # operator.index raises TypeError for a non-integer, as the bindings do.
+        if block_size is not None:
+            _check_positive("block_size", operator.index(block_size))
+        for name, value in (
+            ("index_cache_size", index_cache_size),
+            ("metadata_cache_size", metadata_cache_size),
+            ("metadata_cache_size_bytes", metadata_cache_size_bytes),
+            ("index_cache_size_bytes", index_cache_size_bytes),
+        ):
+            if value is not None:
+                _check_non_negative(name, operator.index(value))
 
         # Handle deprecation warning for index_cache_size
         if index_cache_size is not None:
@@ -224,6 +279,7 @@ class LanceDataset(pa.dataset.Dataset):
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
         )
+        self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
         self._read_params = read_params
 
@@ -237,6 +293,9 @@ class LanceDataset(pa.dataset.Dataset):
         default_scan_options: Optional[Dict[str, Any]],
         read_params: Optional[Dict[str, Any]] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        namespace_client: Optional["LanceNamespace"] = None,
+        table_id: Optional[List[str]] = None,
+        namespace_client_managed_versioning: bool = False,
     ):
         return cls(
             uri,
@@ -246,6 +305,9 @@ class LanceDataset(pa.dataset.Dataset):
             default_scan_options=default_scan_options,
             read_params=read_params,
             base_store_params=base_store_params,
+            namespace_client=namespace_client,
+            table_id=table_id,
+            namespace_client_managed_versioning=namespace_client_managed_versioning,
         )
 
     @classmethod
@@ -260,9 +322,9 @@ class LanceDataset(pa.dataset.Dataset):
         """Create a LanceDataset from a Pydantic model class and a list of instances.
 
         The table name is inferred from the model class name converted to snake_case.
-        The schema is inferred from the model class's field annotations, not from
-        the data, so optional fields are typed correctly even if every value in a
-        given batch happens to be None.
+        Unless you pass an Arrow schema, Lance infers the schema from the model's
+        field annotations, so optional fields keep their type even when all values
+        in a batch are None.
 
         Parameters
         ----------
@@ -276,7 +338,8 @@ class LanceDataset(pa.dataset.Dataset):
         mode : str, optional
             The write mode. One of "create", "overwrite", or "append".
         **kwargs
-            Additional arguments passed to write_dataset().
+            Additional arguments for write_dataset(). Pass ``schema=dataset.schema``
+            to append a mixed tuple whose values fit the existing column.
         """
         if not _is_pydantic_base_model_class(model_class):
             raise TypeError(
@@ -290,15 +353,21 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import pydantic_to_schema
+        from .pydantic import _pydantic_table_with_schema, pydantic_to_schema
 
-        dicts = [model_to_dict(item) for item in data]
-        schema = pydantic_to_schema(model_class)
-        table = pa.Table.from_pylist(dicts, schema=schema)
+        schema = kwargs.pop("schema", None)
+        if schema is None:
+            dicts = [model_to_dict(item, use_field_names=True) for item in data]
+            table = pa.Table.from_pylist(dicts, schema=pydantic_to_schema(model_class))
+        else:
+            table = _pydantic_table_with_schema(model_class, data, schema)
         return write_dataset(table, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
-        return type(self).__deserialize__, (
+        return type(self).__deserialize__, self.__getstate__()
+
+    def __getstate__(self):
+        state = (
             self.uri,
             self._storage_options,
             self._ds.version(),
@@ -307,16 +376,15 @@ class LanceDataset(pa.dataset.Dataset):
             self._read_params,
             self._base_store_params,
         )
-
-    def __getstate__(self):
-        return (
-            self.uri,
-            self._storage_options,
-            self._ds.version(),
-            self._ds.serialized_manifest(),
-            self._default_scan_options,
-            self._read_params,
-            self._base_store_params,
+        if self._namespace_client is None:
+            return state
+        # The namespace client supplies credential refresh and, when it manages
+        # versioning, the commit handler. Dropping it would make a restored
+        # dataset commit straight to storage and bypass the namespace.
+        return state + (
+            self._namespace_client,
+            self._table_id,
+            self._namespace_client_managed_versioning,
         )
 
     def __setstate__(self, state):
@@ -390,14 +458,15 @@ class LanceDataset(pa.dataset.Dataset):
 
         Examples
         --------
-
-        .. code-block:: python
-
-            ds = lance.open("dataset.lance")
-            ds.tags.create("v2-prod-20250203", 10, metadata={"owner": "analytics"})
-
-            tags = ds.tags.list()
-
+        >>> from tempfile import TemporaryDirectory
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with TemporaryDirectory() as uri:
+        ...     _ = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     ds = lance.dataset(uri)
+        ...     ds.tags.create("prod", ds.version, metadata={"owner": "analytics"})
+        ...     ds.tags.list()["prod"]["metadata"]["owner"]
+        'analytics'
         """
         return Tags(self._ds)
 
@@ -407,15 +476,15 @@ class LanceDataset(pa.dataset.Dataset):
 
         Examples
         --------
-        --------
-
-        .. code-block:: python
-
-            ds = lance.open("dataset.lance")
-            ds.create_branch("v2-prod-20250203", metadata={"owner": "analytics"})
-
-            branches = ds.branches.list()
-
+        >>> from tempfile import TemporaryDirectory
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with TemporaryDirectory() as uri:
+        ...     _ = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     ds = lance.dataset(uri)
+        ...     branch = ds.create_branch("prod", metadata={"owner": "analytics"})
+        ...     ds.branches.list()["prod"]["metadata"]["owner"]
+        'analytics'
         """
         return Branches(self._ds)
 
@@ -458,13 +527,15 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if storage_options is None:
             storage_options = self._storage_options
+        else:
+            storage_options = dict(storage_options)
         new_ds = self._ds.create_branch(
             branch, reference, storage_options, metadata=metadata
         )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds
         ds._uri = new_ds.uri
-        ds._storage_options = self._storage_options
+        ds._storage_options = storage_options
         ds._base_store_params = self._base_store_params
         ds._namespace_client = self._namespace_client
         ds._table_id = self._table_id
@@ -523,7 +594,16 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.remap_row_addrs(addrs)
 
     def index_scan_statistics(
-        self, index_name: str, *, include_segment_stats: bool = False
+        self,
+        index_name: str,
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
     ) -> IndexScanStatistics:
         """Inspect a named data index at this dataset version.
 
@@ -536,7 +616,30 @@ class LanceDataset(pa.dataset.Dataset):
         For overlapping legacy vector segments that store stable row IDs,
         coverage remains unknown even in detailed mode. Detailed statistics
         return one entry count per partition of each eligible vector segment.
-        Each data byte total counts a file once by storage base and path.
+        Set ``include_partition_bytes=True`` with ``include_segment_stats=True``
+        to report encoded payload bytes in the same partition order. The
+        measurement excludes file-wide metadata and is ``None`` when the
+        layout cannot attribute all payload bytes to individual partitions.
+        Each data byte total counts a whole file once by storage base and path.
+        A file shared by covered and uncovered fragments contributes once to
+        each coverage total. Set ``resolve_data_file_sizes=True`` to issue HEAD
+        requests for sizes missing from the manifest.
+
+        Set ``include_scalar_stats=True`` to read scalar lookup files, summaries,
+        footers, and projected key dictionaries. Set ``include_fts_stats=True``
+        to read document footers, token dictionaries, and posting lengths for
+        FTS corpus statistics. These flags preserve the default coverage
+        inspection. Stored entries may refer to stale or deleted rows.
+
+        Set ``include_hnsw_stats=True`` to read stored graph summaries from
+        supported IVF-HNSW root files. This does not open graph partitions
+        or enable coverage verification.
+        Set ``include_coverage_gaps=True`` to count eligible live rows missing
+        from supported single-vector IVF indices in covered fragments. This
+        scans the covered vector column and stored index row IDs, and can
+        read deletion and row-ID mapping metadata. The result is available as
+        ``coverage.missing_live_rows`` when membership can be verified.
+        Rows requiring overlay replay are reported separately.
         JSON details report ``target_index_type`` and include
         ``target_index_version`` when the wrapper recorded a version.
 
@@ -544,6 +647,8 @@ class LanceDataset(pa.dataset.Dataset):
         ------
         KeyError
             If the name is absent from the snapshot.
+        ValueError
+            If partition bytes are requested without segment statistics.
 
         Examples
         --------
@@ -552,8 +657,97 @@ class LanceDataset(pa.dataset.Dataset):
         True
         """
         return self._ds.index_scan_statistics(
-            index_name, include_segment_stats=include_segment_stats
+            index_name,
+            include_segment_stats=include_segment_stats,
+            resolve_data_file_sizes=resolve_data_file_sizes,
+            include_scalar_stats=include_scalar_stats,
+            include_fts_stats=include_fts_stats,
+            include_hnsw_stats=include_hnsw_stats,
+            include_partition_bytes=include_partition_bytes,
+            include_coverage_gaps=include_coverage_gaps,
         )
+
+    def index_scan_statistics_many(
+        self,
+        index_names: Sequence[str],
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
+    ) -> list[IndexScanStatistics]:
+        """Inspect named indices at this version in input order.
+
+        Repeated names share work. An empty sequence requires no reads.
+        The first absent name raises ``KeyError``. The options have the same
+        read costs as :meth:`index_scan_statistics`.
+        """
+        return self._ds.index_scan_statistics_many(
+            index_names,
+            include_segment_stats=include_segment_stats,
+            resolve_data_file_sizes=resolve_data_file_sizes,
+            include_scalar_stats=include_scalar_stats,
+            include_fts_stats=include_fts_stats,
+            include_hnsw_stats=include_hnsw_stats,
+            include_partition_bytes=include_partition_bytes,
+            include_coverage_gaps=include_coverage_gaps,
+        )
+
+    def index_term_statistics(
+        self, index_name: str, terms: Sequence[str]
+    ) -> list[IndexTermStatistics]:
+        """Look up exact dictionary tokens for a named full-text index.
+
+        Pass terms already normalized for the target index. Results preserve
+        input order and repeats. Frequencies count stored documents, including
+        individual list elements, and can include stale entries. Missing tokens
+        have frequency zero when all contributing segments can be inspected.
+        Unsupported contributors yield ``None`` for unknown frequencies.
+
+        This reads index metadata, dictionaries, and matching posting lengths.
+        Encoded posting bytes are currently unknown. An absent index raises
+        ``KeyError``. An index of another family raises ``ValueError``.
+        """
+        return self._ds.index_term_statistics(index_name, terms)
+
+    def index_label_statistics(
+        self, index_name: str, labels: Sequence[Any]
+    ) -> list[IndexLabelStatistics]:
+        """Measure postings for typed, non-null keys in a native LabelList index.
+
+        Cold lookups can read the entire label dictionary and matching postings.
+        Warm lookups can reuse the dictionary. Repeated keys share I/O and
+        results preserve input order. Counts include stale and deleted entries.
+        Serialized bitmap lengths exclude file metadata and shared page overhead.
+        An absent index raises ``KeyError``. An invalid key or family raises
+        ``ValueError``.
+
+        Examples
+        --------
+        >>> dataset.index_label_statistics("tags_idx", ["red"])  # doctest: +SKIP
+        """
+        return self._ds.index_label_statistics(index_name, labels)
+
+    def index_ngram_statistics(
+        self, index_name: str, ngrams: Sequence[str]
+    ) -> list[IndexNGramStatistics]:
+        """Measure postings for exact trigram keys in a native NGram index.
+
+        Use three ASCII lowercase letters or digits per key. A cold lookup can
+        read the token dictionary and matching postings. Warm lookups can reuse
+        the dictionary. Counts and byte lengths describe original stored
+        postings. Repeated keys share I/O and results preserve input order.
+        An absent index raises ``KeyError``. An invalid key or family raises
+        ``ValueError``.
+
+        Examples
+        --------
+        >>> dataset.index_ngram_statistics("text_idx", ["abc"])  # doctest: +SKIP
+        """
+        return self._ds.index_ngram_statistics(index_name, ngrams)
 
     def index_statistics(self, index_name: str) -> Dict[str, Any]:
         warnings.warn(
@@ -613,13 +807,16 @@ class LanceDataset(pa.dataset.Dataset):
         ] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
         scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
         strict_batch_size: Optional[bool] = None,
         order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
+        fragment_slices: Optional[Iterable[FragmentSlice]] = None,
     ) -> LanceScanner:
         """Return a Scanner that can support various pushdowns.
 
@@ -637,6 +834,10 @@ class LanceDataset(pa.dataset.Dataset):
              <https://lance.org/guide/read_and_write/#filter-push-down>`_
              for valid SQL expressions. Expression filter is applied to filtered scan,
              full text search and vector search.
+             PyArrow ``is_in``/``isin`` expressions with nulls in the value set
+             raise ``ValueError`` because serialization loses ``skip_nulls``.
+             Use a null-free value set combined with an explicit ``is_null()``
+             expression to match null rows.
 
             - VectorSearchQuery is a vector search that can only be applied to full
              text search. Example:
@@ -657,7 +858,9 @@ class LanceDataset(pa.dataset.Dataset):
              filter=PhraseQuery("hello world", "col")
 
             - Dictionary is a combined filter containing both expression filter with
-             key `expr_filter` and search filter with key `search_filter`. Example:
+             key `expr_filter` and search filter with key `search_filter`. An FTS
+             search filter can also specify its logical index with `index_name`.
+             Example:
            .. code-block:: python
 
                 scanner = ds.scanner(
@@ -745,6 +948,15 @@ class LanceDataset(pa.dataset.Dataset):
             even with ``prefilter=False``. Index segments cannot return rows outside
             it. Ordinary scans preserve the given order when ``scan_in_order=True``;
             vector search ranks results by distance.
+        fragment_slices: iterable of FragmentSlice, default None
+            Restrict the scan to physical row ranges of this dataset version; an
+            empty iterable returns no rows. Overlapping slices select a row once.
+            A deleted row keeps its offset and is omitted unless
+            ``include_deleted_rows=True``. A zero-length slice
+            selects nothing, but its offset must be in bounds. ``fragments`` is
+            intersected with the slices, and rows follow scan order, not slice
+            order. Not supported with ``nearest`` (including MinHash),
+            ``full_text_query`` or legacy storage.
         index_segments: iterable of str or uuid.UUID, default None
             Restrict vector index search to these segment UUIDs. When omitted, Lance
             selects a suitable logical index and its relevant segments automatically.
@@ -778,13 +990,22 @@ class LanceDataset(pa.dataset.Dataset):
             corner cases this can make query performance worse and this parameter can
             be used to disable scalar indices in these cases.
         ignored_scalar_indices: iterable of str, default None
-            Logical scalar index names to ignore during expression-filter planning.
+            Logical scalar index names to ignore during expression-filter planning
+            and ordered reads.
             Other scalar indices remain eligible, and the original filter is still
             evaluated. Inverted indices used by ``contains_tokens`` filters are
             included; vector index segments and explicit full-text search queries
             are unaffected. If no index query remains, ``fast_search`` falls back
             to scanning all selected fragments and may return more matching rows.
             See ``ScannerBuilder.ignored_scalar_indices`` for more information.
+        ordered_index: str, default None
+            Whether a scan with ``order_by`` and a limit may read a B-tree index in
+            key order instead of sorting.  ``"auto"``, the default, reads the index
+            when it can serve the ordering, and ``"off"`` always sorts.
+            ``"required"`` reads the index as ``"auto"`` does, and raises
+            ``ValueError`` with the reason instead of sorting when it cannot.  An index
+            named in ``ignored_scalar_indices`` never serves the read.  See
+            ``ScannerBuilder.ordered_index`` for more information.
         late_materialization: bool or List[str], default None
             Allows custom control over late materialization.  Late materialization
             fetches non-query columns using a take operation after the filter.  This
@@ -808,7 +1029,7 @@ class LanceDataset(pa.dataset.Dataset):
             - "all_binary": read blob columns as binary / large_binary values
             - "blobs_descriptions": read blob columns as descriptions (default)
             - "all_descriptions": read all binary columns as descriptions
-        full_text_query: str or dict, optional
+        full_text_query: str, FullTextQuery or dict, optional
             query string to search for, the results will be ranked by BM25.
             e.g. "hello world", would match documents containing "hello" or "world".
             or a dictionary with the following keys:
@@ -816,8 +1037,14 @@ class LanceDataset(pa.dataset.Dataset):
             - columns: list[str]
                 The columns to search,
                 currently only supports a single column in the columns list.
-            - query: str
-                The query string to search for.
+            - query: str or FullTextQuery
+                The query string or typed query to search for.
+            - index_name: str, optional
+                Select a logical FTS index. Missing or incompatible names raise
+                an error. If columns are omitted, use the named index's field.
+                Unindexed rows retain that index's analyzer during fallback.
+                Without a name, the first compatible index in snapshot metadata
+                order is selected, including indices with empty coverage.
         fast_search:  bool, default False
             If True, then vector search, full text search, and scalar-indexed
             filters will only search indexed fragments, which yields faster
@@ -846,6 +1073,11 @@ class LanceDataset(pa.dataset.Dataset):
             if scan_in_order is true. Otherwise it will fellow as a random order.
             If specified, the return rows will follow the orderings. If a string is
             specified, it will assume ascending and nulls last ordering.
+        ordered_results: bool, default True
+            Vector and full-text searches normally return rows in score order.
+            Set False when you need the selected hits and scores in any order.
+            Ties at the cutoff follow the search's usual tie handling.
+            Explicit order_by and pages with a positive offset retain their order.
         disable_scoring_autoprojection: bool, default False
             Currently, when a search (vector or full text) is performed, the scoring
             column (_distance, _score) is added to the end of the output even when a
@@ -953,6 +1185,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.fragment_readahead, fragment_readahead)
         setopt(builder.scan_in_order, scan_in_order)
         setopt(builder.with_fragments, fragments)
+        setopt(builder.with_fragment_slices, fragment_slices)
         setopt(builder.with_index_segments, index_segments)
         setopt(builder.late_materialization, late_materialization)
         setopt(builder.blob_handling, blob_handling)
@@ -961,11 +1194,13 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.use_stats, use_stats)
         setopt(builder.use_scalar_index, use_scalar_index)
         setopt(builder.ignored_scalar_indices, ignored_scalar_indices)
+        setopt(builder.ordered_index, ordered_index)
         setopt(builder.fast_search, fast_search)
         setopt(builder.include_deleted_rows, include_deleted_rows)
         setopt(builder.scan_stats_callback, scan_stats_callback)
         setopt(builder.strict_batch_size, strict_batch_size)
         setopt(builder.order_by, order_by)
+        setopt(builder.ordered_results, ordered_results)
         setopt(builder.disable_scoring_autoprojection, disable_scoring_autoprojection)
         # columns=None has a special meaning. we can't treat it as "user didn't specify"
         if self._default_scan_options is None:
@@ -1071,7 +1306,11 @@ class LanceDataset(pa.dataset.Dataset):
             row_ids = row_ids.cast(pa.uint64())
         else:
             row_ids = pa.array(row_ids, type=pa.uint64())
-        return pa.array(self._ds.row_ids_to_row_addrs(row_ids))
+        dataset = self._ds
+        if dataset.has_stable_row_ids:
+            return pa.array(dataset.row_ids_to_row_addrs(row_ids))
+        # Physical IDs are addresses. Keep the result independent of the input.
+        return pa.concat_arrays([row_ids])
 
     @property
     def max_field_id(self) -> int:
@@ -1104,9 +1343,12 @@ class LanceDataset(pa.dataset.Dataset):
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
+        fragment_slices: Optional[Iterable[FragmentSlice]] = None,
     ) -> pa.Table:
         """Read the data into memory as a :py:class:`pyarrow.Table`
 
@@ -1171,8 +1413,12 @@ class LanceDataset(pa.dataset.Dataset):
             Allows custom control over scalar index usage.  See
             ``ScannerBuilder.use_scalar_index`` for more information.
         ignored_scalar_indices: iterable of str, default None
-            Scalar index names to ignore during expression-filter planning. See
-            ``ScannerBuilder.ignored_scalar_indices`` for more information.
+            Scalar index names to ignore during expression-filter planning and
+            ordered reads. See ``ScannerBuilder.ignored_scalar_indices`` for more
+            information.
+        ordered_index: str, default None
+            ``"auto"``, ``"off"``, or ``"required"``.  See
+            ``ScannerBuilder.ordered_index`` for more information.
         with_row_id: bool, optional, default False
             Return row ID.
         with_row_address: bool, optional, default False
@@ -1182,7 +1428,7 @@ class LanceDataset(pa.dataset.Dataset):
         fast_search: bool, optional, default False
             Only search indexed fragments for vector, full text, and scalar-indexed
             filter queries. This may skip recently appended unindexed data.
-        full_text_query: str or dict, optional
+        full_text_query: str, FullTextQuery or dict, optional
             query string to search for, the results will be ranked by BM25.
             e.g. "hello world", would match documents contains "hello" or "world".
             or a dictionary with the following keys:
@@ -1190,8 +1436,14 @@ class LanceDataset(pa.dataset.Dataset):
             - columns: list[str]
                 The columns to search,
                 currently only supports a single column in the columns list.
-            - query: str
-                The query string to search for.
+            - query: str or FullTextQuery
+                The query string or typed query to search for.
+            - index_name: str, optional
+                Select a logical FTS index. Missing or incompatible names raise
+                an error. If columns are omitted, use the named index's field.
+                Unindexed rows retain that index's analyzer during fallback.
+                Without a name, the first compatible index in snapshot metadata
+                order is selected, including indices with empty coverage.
         include_deleted_rows: bool, optional, default False
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
@@ -1205,6 +1457,11 @@ class LanceDataset(pa.dataset.Dataset):
             if scan_in_order is true. Otherwise it will fellow as a random order.
             If specified, the return rows will follow the orderings. If a string is
             specified, it will assume ascending and nulls last ordering.
+        ordered_results: bool, default True
+            Vector and full-text searches normally return rows in score order.
+            Set False when you need the selected hits and scores in any order.
+            Ties at the cutoff follow the search's usual tie handling.
+            Explicit order_by and pages with a positive offset retain their order.
         disable_scoring_autoprojection: bool, default False
             Currently, when a search (vector or full text) is performed, the scoring
             column (_distance, _score) is added to the end of the output even when a
@@ -1214,6 +1471,9 @@ class LanceDataset(pa.dataset.Dataset):
 
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
+        fragment_slices: iterable of FragmentSlice, default None
+            Restrict the scan to physical row ranges. See :meth:`scanner` for
+            details.
 
         Notes
         -----
@@ -1237,6 +1497,7 @@ class LanceDataset(pa.dataset.Dataset):
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
             ignored_scalar_indices=ignored_scalar_indices,
+            ordered_index=ordered_index,
             scan_in_order=scan_in_order,
             prefilter=prefilter,
             with_row_id=with_row_id,
@@ -1247,6 +1508,8 @@ class LanceDataset(pa.dataset.Dataset):
             include_deleted_rows=include_deleted_rows,
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
+            ordered_results=ordered_results,
+            fragment_slices=fragment_slices,
         ).to_table()
 
     def to_pandas(
@@ -1270,11 +1533,14 @@ class LanceDataset(pa.dataset.Dataset):
         io_buffer_size: Optional[int] = None,
         late_materialization: Optional[bool | List[str]] = None,
         blob_mode: str = _BLOB_PANDAS_MODE_LAZY,
+        batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
         **kwargs,
     ) -> "pd.DataFrame":
         """Read the data into a :py:class:`pandas.DataFrame`.
@@ -1284,6 +1550,8 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
+        batch_size_bytes: int, optional
+            Approximate byte target per scan batch.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned.
 
@@ -1300,12 +1568,14 @@ class LanceDataset(pa.dataset.Dataset):
             offset=offset,
             nearest=nearest,
             batch_size=batch_size,
+            batch_size_bytes=batch_size_bytes,
             io_buffer_size=io_buffer_size,
             batch_readahead=batch_readahead,
             fragment_readahead=fragment_readahead,
             late_materialization=late_materialization,
             use_scalar_index=use_scalar_index,
             ignored_scalar_indices=ignored_scalar_indices,
+            ordered_index=ordered_index,
             scan_in_order=scan_in_order,
             prefilter=prefilter,
             with_row_id=with_row_id,
@@ -1316,6 +1586,7 @@ class LanceDataset(pa.dataset.Dataset):
             include_deleted_rows=include_deleted_rows,
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
+            ordered_results=ordered_results,
         ).to_pandas(blob_mode=blob_mode, **kwargs)
 
     @property
@@ -1325,16 +1596,19 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("partitioning not yet supported")
 
+    # Calling the inherited PyArrow implementation on a LanceDataset can segfault.
     def replace_schema(self, schema: Schema):
-        """
-        Not implemented (just override pyarrow dataset to prevent segfault)
+        """Replacing the dataset schema is unsupported.
 
-        See :py:method:`replace_schema_metadata` or :py:method:`replace_field_metadata`
+        Use :meth:`update_schema_metadata` or :meth:`update_field_metadata`
+        to change metadata. By default, only the supplied keys are updated.
+        Pass ``replace=True`` to replace all metadata on the schema or on
+        each specified field.
         """
         raise NotImplementedError(
-            "Cannot replace the schema of a dataset.  This method exists for backwards"
-            " compatibility with pyarrow.  Use replace_schema_metadata or "
-            "replace_field_metadata to change the metadata"
+            "Cannot replace the schema of a dataset. Use update_schema_metadata "
+            "or update_field_metadata to change metadata. Pass replace=True to "
+            "replace all metadata on the schema or each specified field."
         )
 
     def replace_schema_metadata(self, new_metadata: Dict[str, str]):
@@ -1445,6 +1719,14 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.update_metadata(values, replace=replace)
 
+    def start_tracking_index_minor_versions(self) -> None:
+        """Record the minor version of the layout each new index segment is
+        written in, so ``optimize.optimize_indices(max_rows_to_upgrade=...)``
+        can rebuild segments that are behind. This refuses writers that do not
+        record minor versions, and cannot be undone.
+        """
+        self._ds.start_tracking_index_minor_versions()
+
     def update_config(
         self, values: Dict[str, Optional[str]], *, replace: bool = False
     ) -> Dict[str, str]:
@@ -1544,6 +1826,17 @@ class LanceDataset(pa.dataset.Dataset):
             If True, completely replace all metadata for the specified fields.
             If False, incrementally update only the specified keys for each field.
 
+            A replace removes every key it does not restate, so restate the
+            annotations needed to decode or interpret the values a field
+            already holds: the packed markers (``packed``,
+            ``lance-encoding:packed``), the blob marker
+            (``lance-encoding:blob``), and extension-type metadata
+            (``ARROW:extension:name``, ``ARROW:extension:metadata``), with
+            their values unchanged. The update is refused if it changes, adds
+            or drops a packed or blob key, or the extension name of a Blob v2
+            field. Other extension-type metadata is not checked, and dropping
+            it makes readers return the values as their storage type.
+
         Examples
         --------
         >>> import lance
@@ -1568,24 +1861,47 @@ class LanceDataset(pa.dataset.Dataset):
         # Use the new path-based Rust function directly
         self._ds.update_field_metadata_by_path(field_updates, replace=replace)
 
-    def get_fragments(self, filter: Optional[Expression] = None) -> List[LanceFragment]:
-        """Get all fragments from the dataset.
+    def get_fragments(
+        self, filter: Optional[Union[str, Expression]] = None
+    ) -> List[LanceFragment]:
+        """Get candidate fragments in manifest order.
 
-        Note: filter is not supported yet.
+        If supplied, a SQL predicate or PyArrow expression can rule out
+        fragments using scalar index metadata. Read the returned fragments at
+        the same dataset version with the same resolved filter. Bind
+        query-scoped values such as ``now()`` once before planning and reuse
+        that filter on workers. With no filter, return all fragments.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> dataset = lance.write_dataset(
+        ...     pa.table({"x": [0, 1, 2, 3]}), "memory://", max_rows_per_file=2
+        ... )
+        >>> dataset.create_scalar_index("x", "ZONEMAP")
+        >>> fragments = dataset.get_fragments(filter="x >= 2")
+        >>> scan = dataset.scanner(fragments=fragments, filter="x >= 2")
+        >>> scan.to_table()["x"].to_pylist()
+        [2, 3]
         """
-        if filter is not None:
-            raise ValueError("get_fragments() does not support filter yet")
         snapshot = copy.copy(self)
+        encoded_filter = snapshot._encode_fragment_filter(filter)
         return [
             LanceFragment(snapshot, None, fragment=fragment, _dataset_is_snapshot=True)
-            for fragment in snapshot._ds.get_fragments()
+            for fragment in snapshot._ds.get_fragments(encoded_filter)
         ]
 
-    def fragment_ids(self) -> Bitmap:
-        """Get the ids of all fragments in the currently checked out version.
+    def fragment_ids(self, filter: Optional[Union[str, Expression]] = None) -> Bitmap:
+        """Get candidate fragment IDs in the currently checked out version.
 
-        Unlike :meth:`get_fragments`, this does not create an object for every
-        fragment.
+        If supplied, a SQL predicate or PyArrow expression can rule out
+        fragments using scalar index metadata. Fragments with incomplete index
+        coverage or inconclusive statistics are retained. Apply the same
+        resolved filter at the same dataset version when reading or updating
+        candidates. Bind query-scoped values such as ``now()`` once before
+        planning and reuse that filter on workers.
+        With no filter, return all fragment IDs.
 
         Examples
         --------
@@ -1597,11 +1913,25 @@ class LanceDataset(pa.dataset.Dataset):
         ... )
         >>> list(dataset.fragment_ids())
         [0, 1]
+        >>> dataset.create_scalar_index("x", "ZONEMAP")
+        >>> list(dataset.fragment_ids(filter=pa.compute.field("x") >= 2))
+        [1]
         """
-        return self._ds.fragment_ids()
+        return self._ds.fragment_ids(self._encode_fragment_filter(filter))
+
+    def _encode_fragment_filter(
+        self, filter: Optional[Union[str, Expression]]
+    ) -> Optional[Union[str, bytes]]:
+        if isinstance(filter, pa.compute.Expression):
+            return _serialize_expression(filter, self._ds.schema)
+        if filter is not None and not isinstance(filter, str):
+            raise TypeError("filter must be a SQL string or a PyArrow expression")
+        return filter
 
     def get_fragment(self, fragment_id: int) -> Optional[LanceFragment]:
         """Get the fragment with fragment id."""
+        if fragment_id < 0:
+            raise ValueError(f"fragment_id must be non-negative, got {fragment_id}")
         snapshot = copy.copy(self)
         raw_fragment = snapshot._ds.get_fragment(fragment_id)
         if raw_fragment is None:
@@ -1714,9 +2044,19 @@ class LanceDataset(pa.dataset.Dataset):
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         strict_batch_size: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
+        fragments: Optional[Iterable[LanceFragment]] = None,
+        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        fast_search: Optional[bool] = None,
+        include_deleted_rows: Optional[bool] = None,
+        scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
+        fragment_slices: Optional[Iterable[FragmentSlice]] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
@@ -1745,6 +2085,7 @@ class LanceDataset(pa.dataset.Dataset):
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
             ignored_scalar_indices=ignored_scalar_indices,
+            ordered_index=ordered_index,
             scan_in_order=scan_in_order,
             prefilter=prefilter,
             with_row_id=with_row_id,
@@ -1754,6 +2095,15 @@ class LanceDataset(pa.dataset.Dataset):
             strict_batch_size=strict_batch_size,
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
+            ordered_results=ordered_results,
+            fragments=fragments,
+            index_segments=index_segments,
+            fast_search=fast_search,
+            include_deleted_rows=include_deleted_rows,
+            scan_stats_callback=scan_stats_callback,
+            row_addr_allowlist=row_addr_allowlist,
+            row_addr_blocklist=row_addr_blocklist,
+            fragment_slices=fragment_slices,
         ).to_batches()
 
     def sample(
@@ -1828,6 +2178,7 @@ class LanceDataset(pa.dataset.Dataset):
                 raise TypeError("io_parallelism must be an integer") from err
             if io_parallelism <= 0:
                 raise ValueError("io_parallelism must be greater than 0")
+        _check_take_indices(indices)
         columns_with_transform = None
         if isinstance(columns, dict):
             columns_with_transform = list(columns.items())
@@ -1845,10 +2196,11 @@ class LanceDataset(pa.dataset.Dataset):
 
     def take_row_ids(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.Table:
         """Select rows by their row IDs, in the requested order.
 
@@ -1863,8 +2215,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        row_ids : list of int or pyarrow.Array
-            Row IDs to select. Duplicate IDs produce duplicate rows.
+        row_ids : list of int, pyarrow.Array or pyarrow.ChunkedArray
+            Row IDs to select. Duplicate IDs produce duplicate rows. Arrow
+            integers, such as a ``_rowid`` column, are read without converting
+            each value to Python.
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
@@ -1878,11 +2232,26 @@ class LanceDataset(pa.dataset.Dataset):
             the result is only complete for live ids: use it only for ids known
             to be live, for example ids read from an index built after the
             last deletion.
+        missing_row_policy: {"ignore", "error"}, default "ignore"
+            How to handle IDs that do not name a live row. With ``"ignore"``,
+            deleted rows are omitted, though ``ignore_deletions=True`` may
+            return them. An unknown ID is omitted when stable row IDs are
+            enabled. Otherwise IDs are physical addresses: an unknown fragment
+            or offset raises ``OSError``, and so does a deleted row when
+            ``columns`` reads the ``_rowoffset`` system column. With
+            ``"error"``, a deleted or unknown ID raises ``ValueError``. With
+            stable row IDs, the message counts the missing IDs and lists the
+            first few. With physical addresses, it repeats the default's error
+            message, or gives the returned and requested row counts.
+            ``"error"`` cannot be combined with ``ignore_deletions=True``.
 
         Returns
         -------
         table : pyarrow.Table
-            Selected rows in input order. By default, deleted rows are omitted.
+            Selected rows in input order. Under ``missing_row_policy="ignore"``,
+            a result shorter than the input shows that rows were omitted.
+            Projecting ``_rowid`` and comparing it with the input identifies
+            them.
 
         Examples
         --------
@@ -1894,7 +2263,7 @@ class LanceDataset(pa.dataset.Dataset):
         ... )
         >>> row_ids = ds.to_table(
         ...     columns=[], filter="a > 1", with_row_id=True
-        ... )["_rowid"].to_pylist()
+        ... )["_rowid"]
         >>> ds.take_row_ids(row_ids, columns=["b"]).to_pydict()
         {'b': ['y', 'z']}
         """
@@ -1909,21 +2278,28 @@ class LanceDataset(pa.dataset.Dataset):
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
+                    missing_row_policy=missing_row_policy,
                 )
             ]
         )
 
     def _take_rows(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
         **kargs,
     ) -> pa.Table:
         """Compatibility alias for :py:meth:`take_row_ids`."""
+        # Omit only the built-in default, so a default call works with an older
+        # `take_row_ids` override and any other value reaches Rust validation.
+        kwargs = {}
+        if type(missing_row_policy) is not str or missing_row_policy != "ignore":
+            kwargs["missing_row_policy"] = missing_row_policy
         return self.take_row_ids(
-            row_ids, columns=columns, ignore_deletions=ignore_deletions
+            row_ids, columns=columns, ignore_deletions=ignore_deletions, **kwargs
         )
 
     def take_blobs(
@@ -2186,6 +2562,9 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> int:
         """Count rows in the dataset matching the filter.
 
+        Arrow-filtered counts on ordinary scans ignore saved ``limit``,
+        ``offset``, and ``order_by``.
+
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
@@ -2207,9 +2586,8 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if isinstance(filter, pa.compute.Expression):
             # TODO: consolidate all to use scanner
-            return self.scanner(
-                columns=[], with_row_id=True, filter=filter
-            ).count_rows()
+            scanner = self.scanner(columns=[], with_row_id=True, filter=filter)
+            return _without_pagination_and_ordering(scanner).count_rows()
 
         return self._ds.count_rows(filter)
 
@@ -2229,7 +2607,7 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
 
-    def alter_columns(self, *alterations: Iterable[AlterColumn]):
+    def alter_columns(self, *alterations: AlterColumn):
         """Alter column name, data type, and nullability.
 
         Columns that are renamed can keep any indices that are on them. If a
@@ -2259,8 +2637,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        alterations : Iterable[Dict[str, Any]]
-            A sequence of dictionaries, each with the following keys:
+        *alterations : AlterColumn
+            One or more dictionaries, each passed as its own argument and each
+            with the following keys:
 
             - "path": str
                 The column path to alter. For a top-level column, this is the name.
@@ -2357,7 +2736,7 @@ class LanceDataset(pa.dataset.Dataset):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
 
         self._ds.merge(reader, left_on, right_on)
 
@@ -2503,6 +2882,7 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         conflict_retries: int = 10,
         retry_timeout: timedelta = timedelta(seconds=30),
+        commit_message: Optional[str] = None,
     ) -> DeleteResult:
         """
         Delete rows from the dataset.
@@ -2523,6 +2903,9 @@ class LanceDataset(pa.dataset.Dataset):
             the operation before giving up. At least one attempt will be made,
             regardless of how long it takes to complete. Subsequent attempts will be
             cancelled once this timeout is reached. Default is 30 seconds.
+        commit_message : str, optional
+            Message to store on the delete transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Returns
         -------
@@ -2536,15 +2919,18 @@ class LanceDataset(pa.dataset.Dataset):
         >>> import pyarrow as pa
         >>> table = pa.table({"a": [1, 2, 3], "b": ["a", "b", "c"]})
         >>> dataset = lance.write_dataset(table, "example")
-        >>> dataset.delete("a = 1 or b in ('a', 'b')")
+        >>> dataset.delete("a = 1 or b in ('a', 'b')", commit_message="Remove matches")
         {'num_deleted_rows': 2}
         """
+        _check_non_negative("conflict_retries", conflict_retries)
         encoded_predicate = (
             _serialize_expression(predicate, self._ds.schema)
             if isinstance(predicate, pa.compute.Expression)
             else predicate
         )
-        return self._ds.delete(encoded_predicate, conflict_retries, retry_timeout)
+        return self._ds.delete(
+            encoded_predicate, conflict_retries, retry_timeout, commit_message
+        )
 
     def truncate_table(self) -> None:
         """
@@ -2689,12 +3075,8 @@ class LanceDataset(pa.dataset.Dataset):
         ...             .when_not_matched_insert_all() \\
         ...             .execute(new_table)
         {'num_inserted_rows': 1, 'num_updated_rows': 2, 'num_deleted_rows': 0}
-        >>> dataset.to_table().sort_by("a").to_pandas()
-           a  b    c
-        0  1  a    x
-        1  2  x    y
-        2  3  y    z
-        3  4  z  NaN
+        >>> dataset.to_table().sort_by("a").to_pydict()
+        {'a': [1, 2, 3, 4], 'b': ['a', 'x', 'y', 'z'], 'c': ['x', 'y', 'z', None]}
         """
         return MergeInsertBuilder(self._ds, on)
 
@@ -2705,6 +3087,8 @@ class LanceDataset(pa.dataset.Dataset):
         conflict_retries: int = 10,
         retry_timeout: timedelta = timedelta(seconds=30),
         data_storage_version: Optional[str] = None,
+        *,
+        commit_message: Optional[str] = None,
     ) -> UpdateResult:
         """
         Update column values for rows matching where.
@@ -2712,7 +3096,10 @@ class LanceDataset(pa.dataset.Dataset):
         Parameters
         ----------
         updates : dict of str to str
-            A mapping of column names to a SQL expression.
+            A mapping of column names to a SQL expression. A key may also name a
+            field nested in struct columns, such as ``"s.x"``, which keeps the
+            other fields of ``s``. In a row where ``s`` is null, ``s`` becomes a
+            struct with ``x`` set and its other fields null.
         where : str or pa.compute.Expression, optional
             A SQL predicate or pyarrow Expression indicating which rows should
             be updated.
@@ -2728,6 +3115,9 @@ class LanceDataset(pa.dataset.Dataset):
             Output data file version, such as "2.2", "stable", or "next". If
             omitted, use the dataset's default write version without changing it.
             V1/V2 cross-family targets are rejected.
+        commit_message : str, optional
+            Message to store on the update transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Returns
         -------
@@ -2748,6 +3138,7 @@ class LanceDataset(pa.dataset.Dataset):
         1  4  b
         2  5  c
         """
+        _check_non_negative("conflict_retries", conflict_retries)
         encoded_where = (
             _serialize_expression(where, self._ds.schema)
             if isinstance(where, pa.compute.Expression)
@@ -2759,6 +3150,7 @@ class LanceDataset(pa.dataset.Dataset):
             conflict_retries,
             retry_timeout,
             data_storage_version,
+            commit_message,
         )
 
     def versions(
@@ -2944,6 +3336,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds = copy.copy(self)
         if version != ds.version:
             ds._ds = self._ds.checkout_version(version)
+            ds._uri = ds._ds.uri
         return ds
 
     def restore(self):
@@ -2953,6 +3346,45 @@ class LanceDataset(pa.dataset.Dataset):
         This creates a new commit.
         """
         self._ds.restore()
+
+    def restore_from(self, expected_latest_version: int) -> None:
+        """
+        Restore the currently checked out version as the latest version of the
+        dataset, but only if ``expected_latest_version`` is still the latest.
+
+        ``expected_latest_version`` is a fence, not the version to restore from:
+        the version restored is the one this dataset is checked out at.
+
+        Unlike :meth:`restore`, this never rebases over commits that landed after
+        the caller inspected the table. If the latest version has advanced, or
+        another writer publishes while the restore is being committed, the call
+        raises :class:`lance.commit.CommitConflictError` with ``retryable`` set
+        and the dataset is left unchanged. Reload the latest version, validate it
+        again and retry.
+
+        The restore is published through the commit handler of this dataset,
+        including namespace-managed version registration.
+
+        Parameters
+        ----------
+        expected_latest_version : int
+            The latest version the caller observed and validated before deciding
+            to restore.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(pa.table({"a": [1]}), tmp)
+        ...     ds = lance.write_dataset(pa.table({"a": [2]}), tmp, mode="append")
+        ...     target = ds.checkout_version(1)
+        ...     target.restore_from(expected_latest_version=ds.version)
+        ...     target.version
+        3
+        """
+        self._ds.restore_from(expected_latest_version)
 
     def base_paths(self) -> Dict[int, DatasetBasePath]:
         """Return the base paths registered in the current dataset snapshot.
@@ -3045,6 +3477,14 @@ class LanceDataset(pa.dataset.Dataset):
         Once this cleanup task has run you will not be able to checkout or restore
         these older versions.
 
+        Open a table with managed versioning through its namespace to protect
+        both storage tags and catalog tags. Cleanup stops before deleting files
+        if the catalog cannot list all tags or confirm the storage location.
+        For manual and automatic cleanup, have the namespace return the same
+        storage options (including custom endpoints) in `describe_table`, then
+        reopen the table. Vended credentials can rotate.
+        Opening a storage URI directly gives cleanup access only to storage tags.
+
         Parameters
         ----------
 
@@ -3130,6 +3570,12 @@ class LanceDataset(pa.dataset.Dataset):
         ):
             policy = CleanupPolicy()
 
+        _check_cleanup_args(
+            retain_versions=retain_versions,
+            delete_rate_limit=delete_rate_limit,
+            delete_concurrency=delete_concurrency,
+            versions=versions,
+        )
         return self._ds.cleanup_old_versions(
             td_to_micros(older_than) if older_than is not None else None,
             retain_versions,
@@ -3169,6 +3615,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         The newest version, tags on the current branch, and versions a branch is rooted
         at are never removed.
+
+        When a table with managed versioning is opened through its namespace,
+        expiry requires the same storage location and complete catalog tag list
+        as :meth:`cleanup_old_versions` before removing manifests.
 
         Parameters
         ----------
@@ -3213,6 +3663,9 @@ class LanceDataset(pa.dataset.Dataset):
         With no ``before`` and no ``before_version`` this expires nothing, rather than
         everything.
         """
+        _check_cleanup_args(
+            delete_rate_limit=delete_rate_limit, before_version=before_version
+        )
         return self._ds.expire_versions(
             td_to_micros(before) if before is not None else None,
             before_version,
@@ -3234,6 +3687,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         Takes the same arguments as :meth:`expire_versions`.
         """
+        _check_cleanup_args(
+            delete_rate_limit=delete_rate_limit, before_version=before_version
+        )
         return self._ds.explain_expire_versions(
             td_to_micros(before) if before is not None else None,
             before_version,
@@ -3312,6 +3768,11 @@ class LanceDataset(pa.dataset.Dataset):
         if max_files <= 0:
             raise ValueError("max_files must be positive")
 
+        _check_cleanup_args(
+            retain_versions=retain_versions,
+            delete_rate_limit=delete_rate_limit,
+            versions=versions,
+        )
         return self._ds.explain_cleanup_old_versions(
             td_to_micros(older_than) if older_than is not None else None,
             retain_versions,
@@ -3339,6 +3800,16 @@ class LanceDataset(pa.dataset.Dataset):
         """Validate and normalize a scalar-index request for the native
         ``create_index`` call.
         """
+        has_covering_option = "covering_columns" in kwargs or (
+            isinstance(index_type, IndexConfig)
+            and "covering_columns" in index_type.parameters
+        )
+        if has_covering_option and self._normalized_index_type(index_type) not in (
+            "INVERTED",
+            "FTS",
+        ):
+            raise ValueError("covering_columns requires an FTS index")
+
         if isinstance(column, str):
             column = [column]
 
@@ -3366,11 +3837,9 @@ class LanceDataset(pa.dataset.Dataset):
                 "FM",
             ]:
                 raise NotImplementedError(
-                    (
-                        'Only "BTREE", "BITMAP", "NGRAM", "ZONEMAP", "LABEL_LIST", '
-                        '"INVERTED", "BLOOMFILTER", "RTREE", "MINHASHLSH" or "FM" are '
-                        f"supported for scalar columns.  Received {index_type}",
-                    )
+                    'Only "BTREE", "BITMAP", "NGRAM", "ZONEMAP", "LABEL_LIST", '
+                    '"INVERTED", "BLOOMFILTER", "RTREE", "MINHASHLSH" or "FM" are '
+                    f"supported for scalar columns.  Received {index_type}"
                 )
 
             if lance_field is None:
@@ -3387,6 +3856,10 @@ class LanceDataset(pa.dataset.Dataset):
                 field_type = field_type.storage_type
 
             if index_type in ["BTREE", "BITMAP"]:
+                # Dictionary columns (e.g. pandas categoricals) are indexed by
+                # their values, so validate the value type.
+                if pa.types.is_dictionary(field_type):
+                    field_type = field_type.value_type
                 if (
                     not pa.types.is_integer(field_type)
                     and not pa.types.is_floating(field_type)
@@ -3396,14 +3869,13 @@ class LanceDataset(pa.dataset.Dataset):
                     and not pa.types.is_binary(field_type)
                     and not pa.types.is_large_binary(field_type)
                     and not pa.types.is_temporal(field_type)
-                    and not pa.types.is_decimal128(field_type)
-                    and not pa.types.is_decimal256(field_type)
+                    and not pa.types.is_decimal(field_type)
                     and not pa.types.is_fixed_size_binary(field_type)
                 ):
                     raise TypeError(
-                        f"BTREE/BITMAP index column {column} must be int",
+                        f"BTREE/BITMAP index column {column} must be int"
                         ", float, bool, str, large_str, binary, large_binary, "
-                        "decimal, fixed-size-binary, or temporal",
+                        "decimal, fixed-size-binary, or temporal"
                     )
             elif index_type == "LABEL_LIST":
                 if not (
@@ -3426,7 +3898,8 @@ class LanceDataset(pa.dataset.Dataset):
                     and not pa.types.is_large_string(value_type)
                     and not (
                         pa.types.is_large_binary(value_type)
-                        and field_meta[b"ARROW:extension:name"] == b"lance.json"
+                        and (field_meta or {}).get(b"ARROW:extension:name")
+                        == b"lance.json"
                     )
                 ):
                     raise TypeError(
@@ -3441,7 +3914,9 @@ class LanceDataset(pa.dataset.Dataset):
                 raise KeyError(f"{column} not found in schema")
             parameters = dict(index_type.parameters)
             if logical_index_type in ["INVERTED", "FTS"]:
-                parameters["document_granularity"] = kwargs["document_granularity"]
+                for key in ("document_granularity", "covering_columns"):
+                    if key in kwargs:
+                        parameters[key] = kwargs[key]
             config = json.dumps(parameters)
             kwargs["config"] = indices.IndexConfig(index_type.index_type, config)
             return column, "scalar", logical_index_type
@@ -3466,23 +3941,6 @@ class LanceDataset(pa.dataset.Dataset):
             "BITMAP",
             "INVERTED",
             "FTS",
-            "NGRAM",
-            "RTREE",
-            "ZONEMAP",
-            "BLOOMFILTER",
-            "LABEL_LIST",
-            "MINHASHLSH",
-            "FM",
-        }
-
-    @classmethod
-    def _requires_uncommitted_scalar_index(
-        cls,
-        index_type: Union[str, IndexConfig],
-    ) -> bool:
-        return cls._normalized_index_type(index_type) in {
-            "BTREE",
-            "BITMAP",
             "NGRAM",
             "RTREE",
             "ZONEMAP",
@@ -3518,6 +3976,7 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         format_version: Optional[Union[int, str]] = None,
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
+        covering_columns: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> None:
         """Create a scalar index on a column.
@@ -3624,17 +4083,11 @@ class LanceDataset(pa.dataset.Dataset):
             structure. If False, an empty index will be created that can be
             populated later.
         fragment_ids : List[int], optional
-            If provided, the index will be created only on the specified fragments.
-            This enables distributed/fragment-level indexing. When provided, the
-            method returns metadata for one segment but does not commit
-            the index to the dataset. The segment can be optionally merged with
-            other segments and committed later with
-            ``commit_existing_index_segments(...)``.
-            This parameter is passed via kwargs internally.
+            Use :meth:`create_index_uncommitted` to build an index over a
+            fragment subset.
         index_uuid : str, optional
-            A UUID to use for the segment written by this call.
-            If not provided, a new UUID will be generated. This parameter is
-            passed via kwargs internally.
+            A UUID to use for the index written by this call. If omitted,
+            Lance generates one.
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
@@ -3652,6 +4105,11 @@ class LanceDataset(pa.dataset.Dataset):
             never more segments than fragments. ``create_index_uncommitted``
             ignores it and always writes one segment.
 
+        covering_columns: list of str, optional
+            Top-level columns to store alongside a row-level FTS index. A search
+            that projects these columns can read them from the index. For example,
+            use ``covering_columns=["id", "tenant"]`` to carry both fields.
+            The default and an empty list create an ordinary FTS index.
         document_granularity: DocumentGranularity, default ROW
             This is for the ``INVERTED`` / ``FTS`` index. ``ROW`` treats all
             selected text in one dataset row as one document. ``LIST_ELEMENT``
@@ -3731,13 +4189,17 @@ class LanceDataset(pa.dataset.Dataset):
             ``split_identifiers=False``, ``split_on_numerics=True``,
             ``preserve_original=True``, ``stem=False``, and
             ``remove_stop_words=False``. If unset, the profile is inferred from
-            ``base_tokenizer="code"``. Explicit arguments override the profile
-            defaults. Code analysis requires FTS format v3.
+            ``base_tokenizer="code"``. Explicit values override the profile defaults.
+            Tokenizer options set to ``None`` use these defaults, except
+            ``max_token_length=None``, which disables the length limit.
+            Code analysis requires FTS format v3.
         split_identifiers: bool, default False
             This is for the ``INVERTED`` index with the code analyzer. If True,
             identifiers such as ``getUserName`` are split into subwords
-            (``get``, ``User``, ``Name``) so each subword is searchable. When
-            False, an identifier is only indexed as a whole, so ``getUserName``
+            (``get``, ``User``, ``Name``) so each subword is searchable. Plural
+            acronyms such as ``URLs`` in ``parseURLs`` produce both ``URLs`` and
+            ``URL`` at the same position. When False, an identifier is only
+            indexed as a whole, so ``getUserName``
             is not matched by ``user``.
         split_on_numerics: bool, default False (True for the "code" analyzer)
             This is for the ``INVERTED`` index with the code analyzer. If True,
@@ -3790,12 +4252,14 @@ class LanceDataset(pa.dataset.Dataset):
             raise TypeError(
                 "document_granularity must be a lance.query.DocumentGranularity"
             )
+        if covering_columns is not None:
+            kwargs["covering_columns"] = covering_columns
         kwargs["document_granularity"] = document_granularity.value
         column, index_type, logical_index_type = self._prepare_scalar_index_request(
             column, index_type, kwargs
         )
 
-        if fragment_ids is not None and self._requires_uncommitted_scalar_index(
+        if fragment_ids is not None and self._is_segment_native_scalar_index_type(
             logical_index_type
         ):
             raise ValueError(
@@ -3845,6 +4309,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         require_commit: bool = True,
@@ -3860,6 +4325,51 @@ class LanceDataset(pa.dataset.Dataset):
         # the internal implementation might support building multi-column index later.
         if isinstance(column, str):
             column = [column]
+
+        index_type = index_type.upper()
+        use_cuvs = index_type == "IVF_PQ" and is_cuvs_accelerator(accelerator)
+        if use_cuvs:
+            if fragment_ids is not None:
+                raise ValueError("accelerator='cuvs' requires a whole-dataset build")
+            if not train:
+                raise ValueError("accelerator='cuvs' requires train=True")
+            index_file_version = kwargs.get("index_file_version", "V3")
+            if (
+                not isinstance(index_file_version, str)
+                or index_file_version.lower() != "v3"
+            ):
+                raise ValueError("accelerator='cuvs' requires index_file_version='V3'")
+            if kwargs.get("retrain"):
+                raise ValueError("accelerator='cuvs' requires retrain=False")
+            if (
+                any(
+                    value is not None
+                    for value in (
+                        ivf_centroids,
+                        ivf_centroids_file,
+                        pq_codebook,
+                        precomputed_partition_dataset,
+                    )
+                )
+                or any(
+                    key in kwargs
+                    for key in (
+                        "precomputed_partitions_file",
+                        "precomputed_shuffle_buffers",
+                        "precomputed_shuffle_buffers_path",
+                    )
+                )
+                or kwargs.get("precomputed_partition_artifact_uri") is not None
+            ):
+                raise ValueError(
+                    "accelerator='cuvs' cannot be combined with precomputed inputs"
+                )
+            if len(column) != 1:
+                raise ValueError("accelerator='cuvs' requires a single vector column")
+            if num_sub_vectors is None or num_sub_vectors <= 0:
+                raise ValueError("accelerator='cuvs' requires positive num_sub_vectors")
+            if target_partition_size is not None and target_partition_size <= 0:
+                raise ValueError("target_partition_size must be greater than zero")
 
         # validate args
         for c in column:
@@ -3925,7 +4435,6 @@ class LanceDataset(pa.dataset.Dataset):
 
         kwargs["metric_type"] = metric
 
-        index_type = index_type.upper()
         valid_index_types = [
             "IVF_FLAT",
             "IVF_PQ",
@@ -3955,7 +4464,7 @@ class LanceDataset(pa.dataset.Dataset):
         torch_detected = False
         try:
             if accelerator is not None:
-                torch_detected = True
+                torch_detected = not use_cuvs
             else:
                 impl = kwargs.get("implementation")
                 use_torch_flag = kwargs.get("use_torch") is True
@@ -3991,18 +4500,17 @@ class LanceDataset(pa.dataset.Dataset):
                     )
                 index_uuid = None
 
-        if accelerator is not None:
+        if accelerator is not None and num_partitions is None:
+            num_partitions = _target_partition_size_to_num_partitions(
+                self.count_rows(), target_partition_size
+            )
+        if accelerator is not None and not use_cuvs:
             from .vector import (
                 one_pass_assign_ivf_pq_on_accelerator,
                 one_pass_train_ivf_pq_on_accelerator,
             )
 
             LOGGER.info("Doing one-pass ivfpq accelerated computations")
-            if num_partitions is None:
-                num_rows = self.count_rows()
-                num_partitions = _target_partition_size_to_num_partitions(
-                    num_rows, target_partition_size
-                )
             timers["ivf+pq_train:start"] = time.time()
             (
                 ivf_centroids,
@@ -4074,6 +4582,8 @@ class LanceDataset(pa.dataset.Dataset):
                 kwargs["streaming_coreset_rate"] = streaming_coreset_rate
             if streaming_refine_passes is not None:
                 kwargs["streaming_refine_passes"] = streaming_refine_passes
+            if kmeans_algorithm is not None:
+                kwargs["kmeans_algorithm"] = kmeans_algorithm
 
             if (precomputed_partition_dataset is not None) and (ivf_centroids is None):
                 raise ValueError(
@@ -4204,10 +4714,61 @@ class LanceDataset(pa.dataset.Dataset):
         if index_uuid is not None:
             kwargs["index_uuid"] = index_uuid
 
-        timers["final_create_index:start"] = time.time()
-        index = self._ds.create_index(
-            column, index_type, name, replace, train, storage_options, kwargs
-        )
+        native_dataset = self._ds
+        with (
+            TemporaryDirectory(prefix="lance-cuvs-artifact-")
+            if use_cuvs
+            else nullcontext()
+        ) as artifact_dir:
+            if artifact_dir is not None:
+                from .cuvs import build_vector_index_on_cuvs
+
+                cuvs_batch_size = operator.index(
+                    kwargs.pop("cuvs_batch_size", 128 * 1024)
+                )
+                if cuvs_batch_size <= 0:
+                    raise ValueError("cuvs_batch_size must be greater than zero")
+                dataset_uri = native_dataset.uri
+                dataset_version = native_dataset.version()
+                if storage_options is None:
+                    storage_options = native_dataset.latest_storage_options()
+                start = time.time()
+                artifact_uri, ivf_centroids, pq_codebook = build_vector_index_on_cuvs(
+                    dataset_uri,
+                    column[0],
+                    artifact_dir,
+                    dataset_version=dataset_version,
+                    dimension=dimension,
+                    metric_type=metric,
+                    num_partitions=num_partitions,
+                    num_sub_vectors=num_sub_vectors,
+                    sample_rate=kwargs.get("sample_rate", 256),
+                    max_iters=kwargs.get("max_iters", 50),
+                    num_bits=kwargs.get("num_bits", 8),
+                    batch_size=cuvs_batch_size,
+                    filter_nan=filter_nan,
+                    storage_options=storage_options,
+                )
+                LOGGER.info("cuVS ivf+pq build time: %ss", time.time() - start)
+                kwargs["precomputed_partition_artifact_uri"] = artifact_uri
+                kwargs["ivf_centroids"] = pa.RecordBatch.from_arrays(
+                    [ivf_centroids], ["_ivf_centroids"]
+                )
+                kwargs["pq_codebook"] = pa.RecordBatch.from_arrays(
+                    [pq_codebook], ["_pq_codebook"]
+                )
+                kwargs["_expected_dataset_version"] = dataset_version
+                # insert() replaces the native handle, leaving the old version intact.
+                if self._ds is not native_dataset:
+                    raise RuntimeError(
+                        "The dataset changed during cuVS index preparation. "
+                        "Retry create_index on the current dataset."
+                    )
+
+            timers["final_create_index:start"] = time.time()
+            index = native_dataset.create_index(
+                column, index_type, name, replace, train, storage_options, kwargs
+            )
         timers["final_create_index:end"] = time.time()
         final_create_index_time = (
             timers["final_create_index:end"] - timers["final_create_index:start"]
@@ -4256,6 +4817,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         **kwargs,
@@ -4304,9 +4866,11 @@ class LanceDataset(pa.dataset.Dataset):
         num_sub_vectors : int, optional
             The number of sub-vectors for PQ (Product Quantization).
         accelerator : str or ``torch.Device``, optional
-            If set, use an accelerator to speed up the training process.
-            Accepted accelerator: "cuda" (Nvidia GPU) and "mps" (Apple Silicon GPU).
-            If not set, use the CPU.
+            Use ``"cuda"`` (Nvidia GPU) or ``"mps"`` (Apple Silicon GPU) with
+            PyTorch, or ``"cuvs"`` with the optional ``pylance-cuvs`` loader and
+            a compatible backend. The cuVS path builds a whole-dataset V3
+            ``IVF_PQ`` index from the current snapshot. It requires ``train=True``
+            and trains its own centroids and codebook. If omitted, use the CPU.
         index_cache_size : int, optional
             Deprecated and ignored. Index building does not read the index cache;
             size it on the dataset with
@@ -4375,6 +4939,15 @@ class LanceDataset(pa.dataset.Dataset):
             Number of extra streaming Lloyd refinement passes to run after streaming
             coreset training. Each pass loads at most
             ``num_partitions * streaming_sample_rate`` raw vectors at a time.
+        kmeans_algorithm : str, optional
+            The clustering that trains IVF centroids and PQ codebooks:
+            ``"lloyd"`` (the default) or ``"emeans"``. e-means supports only
+            ``l2`` and ``cosine``; other metrics are rejected, even with
+            ``ivf_centroids``. It ignores ``max_iters``. IVF uses it at each
+            node of hierarchical k-means, when more than 256 partitions are
+            trained from a sample; streaming training and retraining from
+            ``ivf_centroids`` always run Lloyd. PQ uses it for codebooks trained
+            from scratch on at least 16 rows per code.
         kwargs :
             Parameters passed to the index building process.
 
@@ -4400,6 +4973,15 @@ class LanceDataset(pa.dataset.Dataset):
                 Only 4, 8 are supported.
             - index_file_version
                 The version of the index file. Default is "V3".
+            - cuvs_batch_size
+                Rows per encoding batch with ``accelerator="cuvs"``. The
+                default is 131072 rows. ``sample_rate``, ``max_iters``,
+                ``num_bits``, and ``filter_nan`` are passed to cuVS training.
+            - precomputed_partition_artifact_uri
+                URI of a partition artifact for a whole-dataset V3 IVF_PQ build.
+                Supply the IVF centroids and PQ codebook used to produce that
+                artifact for the dataset snapshot. Use ``retrain=False`` and
+                omit other precomputed partition inputs.
 
         Optional parameters for `IVF_RQ` and `IVF_HNSW_RQ`:
 
@@ -4440,11 +5022,7 @@ class LanceDataset(pa.dataset.Dataset):
                 num_partitions=256,
             )
 
-        Experimental Accelerator (GPU) support:
-
-        - *accelerate*: use GPU to train IVF partitions.
-            Only supports CUDA (Nvidia) or MPS (Apple) currently.
-            Requires PyTorch being installed.
+        This example builds IVF_PQ using PyTorch's CUDA accelerator.
 
         .. code-block:: python
 
@@ -4457,6 +5035,19 @@ class LanceDataset(pa.dataset.Dataset):
                 num_partitions=256,
                 num_sub_vectors=16,
                 accelerator="cuda"
+            )
+
+        The cuVS backend uses the same index type and accepts an encoding batch size.
+
+        .. code-block:: python
+
+            dataset.create_index(
+                "vector",
+                "IVF_PQ",
+                num_partitions=256,
+                num_sub_vectors=16,
+                accelerator="cuvs",
+                cuvs_batch_size=65536,
             )
 
         Note: GPU acceleration is currently supported only for the ``IVF_PQ`` index
@@ -4499,6 +5090,7 @@ class LanceDataset(pa.dataset.Dataset):
             streaming_sample_rate=streaming_sample_rate,
             streaming_coreset_rate=streaming_coreset_rate,
             streaming_refine_passes=streaming_refine_passes,
+            kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             require_commit=True,
             **kwargs,
@@ -4536,8 +5128,10 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
+        covering_columns: Optional[list[str]] = None,
         **kwargs,
     ) -> Index:
         """
@@ -4572,6 +5166,8 @@ class LanceDataset(pa.dataset.Dataset):
         requirement:
 
         - ``fragment_ids`` must be provided
+        - For FTS, ``covering_columns`` has the same meaning as in
+          :meth:`create_scalar_index`.
         - Vector segments support both shared and independent model scopes. Pass
           the same IVF centroids, and for IVF_PQ the same PQ codebook, to each
           worker when segments need shared model semantics or physical merge
@@ -4593,6 +5189,10 @@ class LanceDataset(pa.dataset.Dataset):
         Index
             Metadata for the segment that was written by this call.
         """
+        if covering_columns is not None:
+            if not self._is_segment_native_scalar_index_type(index_type):
+                raise ValueError("covering_columns requires an FTS index")
+            kwargs["covering_columns"] = covering_columns
         is_scalar_segment_request = self._is_segment_native_scalar_index_type(
             index_type
         )
@@ -4646,6 +5246,7 @@ class LanceDataset(pa.dataset.Dataset):
             streaming_sample_rate=streaming_sample_rate,
             streaming_coreset_rate=streaming_coreset_rate,
             streaming_refine_passes=streaming_refine_passes,
+            kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             rabitq_model=rabitq_model,
             require_commit=False,
@@ -4707,48 +5308,23 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
     ):
         """
-        Merge distributed scalar index metadata.
-
-        Vector and Bitmap distributed indexing no longer use this API. For
-        those index families, build segments with
-        :meth:`create_index_uncommitted`, optionally merge caller-defined
-        groups with :meth:`merge_existing_index_segments`, and publish them with
-        :meth:`commit_existing_index_segments`.
-
-        This method does NOT commit changes.
-
-        This API merges temporary scalar index files (for example per-fragment
-        BTree or inverted index outputs).
-        After this method returns, callers MUST explicitly commit
-        the index manifest using lance.LanceDataset.commit(...)
-        with a LanceOperation.CreateIndex.
-
-        Parameters
-        ----------
-        index_uuid: str
-            The shared UUID used when building fragment-level scalar indices.
-        index_type: str
-            Index type name. Must be one of the enum values in
-            :class:`lance.indices.SupportedDistributedIndices`
-            supported by scalar distributed merge.
-        batch_readhead: int, optional
-            Prefetch concurrency used by BTREE merge reader. Default: 1.
-        progress_callback: callable, optional
-            A callback that receives :class:`lance.progress.IndexProgress` events while
-            metadata is being merged.
+        Deprecated. Build segments with :meth:`create_index_uncommitted`,
+        optionally merge them with :meth:`merge_existing_index_segments`,
+        then publish them with :meth:`commit_existing_index_segments`.
         """
-        # Normalize type
-        t = index_type.upper()
-
-        valid = {member.name for member in SupportedDistributedIndices}
-        if t not in valid:
-            raise NotImplementedError(
-                f"Only {', '.join(sorted(valid))} are supported, received {index_type}"
-            )
-
-        # Merge physical index files at the index directory
-        self._ds.merge_index_metadata(index_uuid, t, batch_readhead, progress_callback)
-        return None
+        migration = (
+            "Use create_index_uncommitted(), optionally "
+            "merge_existing_index_segments(), then commit_existing_index_segments()."
+        )
+        warnings.warn(
+            f"LanceDataset.merge_index_metadata() is deprecated. {migration}",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        raise ValueError(
+            f"{index_type} distributed indexing no longer supports "
+            f"merge_index_metadata. {migration}"
+        )
 
     def merge_existing_index_segments(self, segments: List[Index]) -> Index:
         """
@@ -4781,6 +5357,27 @@ class LanceDataset(pa.dataset.Dataset):
         return base_store_params
 
     @staticmethod
+    def _inherit_connection(ds: LanceDataset, source: Optional[LanceDataset]) -> None:
+        """Fill connection settings the caller left unset from the source dataset.
+
+        The native handle of a dataset committed onto ``source`` keeps the
+        source's object store and commit handler. Pickling and clones rebuild
+        from these Python fields instead, so a restored copy would otherwise
+        lose the source's credentials and commit straight to storage instead
+        of through its namespace.
+        """
+        if source is None:
+            return
+        if ds._storage_options is None:
+            ds._storage_options = source._storage_options
+        if ds._namespace_client is None and ds._table_id is None:
+            ds._namespace_client = source._namespace_client
+            ds._table_id = source._table_id
+            ds._namespace_client_managed_versioning = (
+                source._namespace_client_managed_versioning
+            )
+
+    @staticmethod
     def _commit(
         base_uri: Union[str, Path],
         operation: LanceOperation.BaseOperation,
@@ -4811,6 +5408,7 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         commit_timeout: Optional[timedelta] = _DEFAULT_COMMIT_TIMEOUT,
+        append_idempotency_property: Optional[str] = None,
     ) -> LanceDataset:
         """Create a new version of dataset
 
@@ -4838,15 +5436,16 @@ class LanceDataset(pa.dataset.Dataset):
             The base uri of the dataset, or the dataset object itself. Using
             the dataset object can be more efficient because it can re-use the
             file metadata cache.
-        operation: BaseOperation
-            The operation to apply to the dataset.  This describes what changes
-            have been made. See available operations under :class:`LanceOperation`.
+        operation: BaseOperation or Transaction
+            The operation to apply (see :class:`LanceOperation`) or a transaction
+            that includes the operation and its read version.
         read_version: int, optional
-            The version of the dataset that was used as the base for the changes.
-            This is not needed for overwrite or restore operations.
+            The base version for a bare operation. Optional for overwrite and
+            restore. For a Transaction, omit this argument or supply the same
+            value as ``Transaction.read_version``. A mismatch raises ``ValueError``.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
-            atomic commits.  See the user guide for more details.
+            atomic commits. Omit this for a namespace-managed destination.
         storage_options : optional, dict
             Extra options that make sense for a particular storage connection. This is
             used to store connection parameters like credentials, endpoint, etc.
@@ -4889,6 +5488,36 @@ class LanceDataset(pa.dataset.Dataset):
             conflict) to complete. Defaults to 30 minutes. Pass ``None`` to
             disable the timeout entirely. Must be a positive duration.
 
+        append_idempotency_property : str, optional
+            Name of a transaction property whose nonempty value identifies a
+            logical append, for example ``"job_id"``. Requires an Append Transaction
+            on an existing dataset and a non-detached commit. Use a distinct
+            value for each append. Only versions after ``Transaction.read_version``
+            are checked. Preserve that version and the same property name and
+            value on retries. Retain the intervening history.
+            The first matching append on this branch wins even if files differ.
+            All writers of the logical append must use this option.
+
+            .. code-block:: python
+
+                txn = lance.Transaction(
+                    base.version,
+                    lance.LanceOperation.Append(fragments),
+                    transaction_properties={"job_id": "batch-42"},
+                )
+                try:
+                    version = lance.LanceDataset.commit(
+                        base, txn, append_idempotency_property="job_id"
+                    ).version
+                except lance.AppendAlreadyCommittedError as exc:
+                    version = exc.committed_version
+
+        Raises
+        ------
+        lance.AppendAlreadyCommittedError
+            The append already committed. Its original version is available
+            as ``committed_version``. No new version is published.
+
         Returns
         -------
         LanceDataset
@@ -4918,6 +5547,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params = LanceDataset._inherit_base_store_params(
             base_uri, base_store_params
         )
+        source = base_uri if isinstance(base_uri, LanceDataset) else None
 
         if isinstance(base_uri, Path):
             base_uri = str(base_uri)
@@ -4928,11 +5558,7 @@ class LanceDataset(pa.dataset.Dataset):
                 f"base_uri must be str, Path, or LanceDataset, got {type(base_uri)}"
             )
 
-        if commit_lock:
-            if not callable(commit_lock):
-                raise TypeError(
-                    f"commit_lock must be a function, got {type(commit_lock)}"
-                )
+        _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
 
         if (
             isinstance(operation, LanceOperation.BaseOperation)
@@ -4949,6 +5575,11 @@ class LanceDataset(pa.dataset.Dataset):
         # Storage options provider is automatically created in Rust when
         # namespace_client and table_id are provided
         if isinstance(operation, Transaction):
+            if read_version is not None and read_version != operation.read_version:
+                raise ValueError(
+                    f"read_version ({read_version}) does not match "
+                    f"Transaction.read_version ({operation.read_version})"
+                )
             if commit_message is not None:
                 raise ValueError(
                     "commit_message is not supported when calling commit with "
@@ -4968,8 +5599,15 @@ class LanceDataset(pa.dataset.Dataset):
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
+                append_idempotency_property=append_idempotency_property,
+                base_store_params=base_store_params,
             )
         elif isinstance(operation, LanceOperation.BaseOperation):
+            if append_idempotency_property is not None:
+                raise ValueError(
+                    "append_idempotency_property requires a Transaction with "
+                    "transaction_properties"
+                )
             new_ds = _Dataset.commit(
                 base_uri,
                 operation,
@@ -4985,6 +5623,7 @@ class LanceDataset(pa.dataset.Dataset):
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
+                base_store_params=base_store_params,
             )
         else:
             raise TypeError(
@@ -4998,6 +5637,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._namespace_client = namespace_client
         ds._table_id = table_id
         ds._namespace_client_managed_versioning = namespace_client_managed_versioning
+        LanceDataset._inherit_connection(ds, source)
         ds._ds = new_ds
         ds._uri = new_ds.uri
         ds._default_scan_options = None
@@ -5075,6 +5715,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params = LanceDataset._inherit_base_store_params(
             dest, base_store_params
         )
+        source = dest if isinstance(dest, LanceDataset) else None
 
         if isinstance(dest, Path):
             dest = str(dest)
@@ -5100,6 +5741,7 @@ class LanceDataset(pa.dataset.Dataset):
             detached=detached,
             max_retries=max_retries,
             commit_timeout=commit_timeout,
+            base_store_params=base_store_params,
         )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds
@@ -5109,6 +5751,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._namespace_client = None
         ds._table_id = None
         ds._namespace_client_managed_versioning = False
+        LanceDataset._inherit_connection(ds, source)
         ds._default_scan_options = None
         ds._read_params = None
         return BulkCommitResult(
@@ -5404,6 +6047,31 @@ class LanceDataset(pa.dataset.Dataset):
         """
         self._ds.migrate_to_stable_row_ids()
 
+    def migrate_to_non_reusable_field_ids(self) -> None:
+        """
+        Stop reusing field IDs in this dataset.
+
+        By default, the highest field ID can be reused after its column is
+        dropped. The migration records the largest currently referenced field
+        ID as a persistent high-water mark. Later schema changes assign new
+        IDs above this mark and advance it as needed.
+
+        Activation commits a new version and updates this dataset handle.
+        The migration is one-way and idempotent.
+
+        WARNING: before running this, make sure every client that writes to the
+        dataset enforces writer feature flags. A client that ignores them may
+        discard the high-water mark and reuse field IDs.
+
+        Examples
+        --------
+        To migrate an existing dataset::
+
+            dataset = lance.dataset("example.lance")
+            dataset.migrate_to_non_reusable_field_ids()
+        """
+        self._ds.migrate_to_non_reusable_field_ids()
+
     def delete_config_keys(self, keys: list[str]) -> None:
         """Delete specified configuration keys from the dataset.
 
@@ -5479,6 +6147,10 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> "SqlQueryBuilder":
         """Execute SQL query on the dataset.
 
+        The ``hybrid`` table function combines vector and full-text search on this
+        dataset snapshot. Use the SQL table name (default ``dataset``) as its
+        first argument.
+
         Parameters
         ----------
         sql : str
@@ -5514,13 +6186,15 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         begin_version: Optional[int] = None,
         end_version: Optional[int] = None,
+        begin_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
     ) -> "DatasetDelta":
         """
         Compare changes between two versions of this dataset.
 
         You must specify either ``compared_against`` (shorthand for comparing the
-        current version against a specific version) or both ``begin_version``
-        and ``end_version`` for an explicit range.
+        current version against a specific version), both ``begin_version``
+        and ``end_version`` for an explicit range, or a ``begin_date`` window.
 
         Delta accessors raise ``ValueError`` if ``begin_version`` is greater than
         ``end_version``.
@@ -5540,6 +6214,25 @@ class LanceDataset(pa.dataset.Dataset):
         end_version : int, optional
             The end version (inclusive) for the comparison range.
             Must be used together with ``begin_version``.
+        begin_date : datetime, optional
+            Exclusive start of a time window. A naive datetime, or one whose
+            ``utcoffset()`` is ``None``, is a local wall time, matching
+            :meth:`versions` and ``asof``. An aware datetime converts as an
+            instant. Must not be combined with a version range.
+
+            Bounds use the microsecond precision :meth:`versions` and
+            :meth:`get_version` expose. Those methods floor manifest
+            nanoseconds; passing a reported timestamp back selects that same
+            commit. The latest commit at or before this microsecond is
+            excluded. Commits that share a microsecond are one boundary, the
+            later commit, so this start skips every commit in that microsecond.
+        end_date : datetime, optional
+            Inclusive end of a time window, interpreted the same way as
+            ``begin_date``. The latest commit at or before this microsecond is
+            included, which keeps every commit that shares it. Requires
+            ``begin_date``. When omitted, the latest committed version is the
+            end, including commits from another writer, and row reads use that
+            same snapshot.
 
         Returns
         -------
@@ -5588,6 +6281,10 @@ class LanceDataset(pa.dataset.Dataset):
             builder = builder.with_begin_version(begin_version)
         if end_version is not None:
             builder = builder.with_end_version(end_version)
+        if begin_date is not None:
+            builder = builder.with_begin_date(begin_date)
+        if end_date is not None:
+            builder = builder.with_end_date(end_date)
 
         return builder.build()
 
@@ -5968,6 +6665,17 @@ class LanceDataset(pa.dataset.Dataset):
 # LanceOperation is a namespace for operations that can be applied to a dataset.
 
 
+def _validate_commit_lock(
+    commit_lock: Optional[CommitLock], managed_versioning: bool
+) -> None:
+    if commit_lock is None:
+        return
+    if not callable(commit_lock):
+        raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
+    if managed_versioning:
+        raise ValueError("Omit commit_lock for a namespace-managed table")
+
+
 def write_dataset(
     data_obj: ReaderLike,
     uri: Optional[Union[str, Path, LanceDataset]] = None,
@@ -5988,6 +6696,7 @@ def write_dataset(
     use_legacy_format: Optional[bool] = None,
     enable_v2_manifest_paths: bool = True,
     enable_stable_row_ids: bool = False,
+    enable_non_reusable_field_ids: bool = False,
     auto_cleanup_options: Optional[AutoCleanupConfig] = None,
     disable_transaction_file: bool = False,
     commit_message: Optional[str] = None,
@@ -6011,6 +6720,8 @@ def write_dataset(
         The data to be written. Acceptable types are:
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
+        - An object exposing the Arrow PyCapsule stream protocol (requires
+          PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)
         - A dict of columns, or a non-empty list of row dicts
         - A non-empty list of instances of the same Pydantic model class
@@ -6020,8 +6731,9 @@ def write_dataset(
         the session will be reused.
         Either `uri` or (`namespace_client` + `table_id`) must be provided.
     schema: Schema, optional
-        If specified and the input is a pandas DataFrame, use this schema
-        instead of the default pandas to arrow table conversion.
+        If specified, the input is converted or cast to this schema. For a
+        pandas DataFrame it is used instead of the default pandas to arrow
+        conversion. Input that cannot be cast to it raises an error.
     mode: str
         **create** - create a new dataset (raises if uri already exists).
         **overwrite** - create a new snapshot version
@@ -6045,8 +6757,9 @@ def write_dataset(
         Best-effort maximum page size in bytes. If not set, the current file
         writer uses its configured default. Ignored for legacy V1 files.
     commit_lock : CommitLock, optional
-        A custom commit lock.  Only needed if your object store does not support
-        atomic commits.  See the user guide for more details.
+        A custom commit lock for stores without atomic commits. A managed
+        namespace coordinates creation itself. Omit the lock when appending
+        to or overwriting a managed table.
     progress: FragmentWriteProgress, optional
         *Experimental API*. Progress tracking for writing the fragment. Pass
         a custom class that defines hooks to be called when each fragment is
@@ -6082,6 +6795,12 @@ def write_dataset(
         insert relocate or rewrite the row without changing its id. This only
         applies to new datasets; a write to an existing dataset keeps that
         dataset's own setting.
+    enable_non_reusable_field_ids : bool, default False
+        If True, and this creates a new dataset, field IDs are never reused: a
+        field added after another is dropped gets an ID above every ID the
+        dataset has used. This only applies to new datasets; to enable it on an
+        existing dataset, use
+        :meth:`LanceDataset.migrate_to_non_reusable_field_ids`.
     auto_cleanup_options: optional, AutoCleanupConfig
         Config options for automatic cleanup of the dataset.
         If set, and this is a new dataset, old dataset versions will be automatically
@@ -6247,6 +6966,12 @@ def write_dataset(
     else:
         namespace_client_managed_versioning = False
 
+    # A managed declaration already reserved the name. As in Rust, let the
+    # namespace publish the initial version instead of abandoning the reservation.
+    if namespace_client_managed_versioning and mode == "create":
+        commit_lock = None
+    _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
+
     if use_legacy_format is not None:
         warnings.warn(
             "use_legacy_format is deprecated, use data_storage_version instead",
@@ -6279,6 +7004,7 @@ def write_dataset(
         "data_storage_version": data_storage_version,
         "enable_v2_manifest_paths": enable_v2_manifest_paths,
         "enable_stable_row_ids": enable_stable_row_ids,
+        "enable_non_reusable_field_ids": enable_non_reusable_field_ids,
         "auto_cleanup_options": auto_cleanup_options,
         "disable_transaction_file": disable_transaction_file,
         "transaction_properties": merged_properties,
@@ -6302,8 +7028,6 @@ def write_dataset(
         )
 
     if commit_lock:
-        if not callable(commit_lock):
-            raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
         params["commit_handler"] = commit_lock
 
     if isinstance(uri, Path):

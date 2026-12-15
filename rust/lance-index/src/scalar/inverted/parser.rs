@@ -26,14 +26,17 @@ impl JsonParser for MatchQuery {
             .as_f64()
             .map(|v| v as f32)
             .unwrap_or(Self::default_boost());
-        let fuzziness = match &value["fuzziness"] {
-            Value::String(s) if s.eq_ignore_ascii_case("auto") => None,
-            Value::String(s) => {
+        let fuzziness = match value.get("fuzziness") {
+            None => Self::default_fuzziness(),
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") => None,
+            Some(Value::String(s)) => {
                 return Err(Error::invalid_input(format!(
                     "fuzziness must be a non-negative integer or \"auto\", got \"{s}\""
                 )));
             }
-            other => parse_bounded_u64(other, "fuzziness", u32::MAX as u64)?.map(|v| v as u32),
+            Some(other) => {
+                parse_bounded_u64(other, "fuzziness", u32::MAX as u64)?.map(|v| v as u32)
+            }
         };
         let max_expansions = parse_bounded_u64(
             &value["max_expansions"],
@@ -204,7 +207,13 @@ impl JsonParser for CombinedFieldsQuery {
             .transpose()?
             .unwrap_or_default();
 
-        Ok(query.with_operator(operator))
+        let query = query.with_operator(operator);
+        match value.get("query_boost") {
+            Some(value) => query.try_with_boost(value.as_f64().ok_or_else(|| {
+                Error::invalid_input("query_boost must be a number in combined_fields query")
+            })? as f32),
+            None => Ok(query),
+        }
     }
 }
 
@@ -317,11 +326,9 @@ mod tests {
             );
         }
 
-        // "auto", in any case like the operator, keeps its "determine
-        // automatically" meaning.
-        for auto in ["auto", "AUTO"] {
+        for auto in [r#""auto""#, r#""AUTO""#, "null"] {
             let json = format!(
-                r#"{{ "match": {{ "column": "text", "terms": "hello", "fuzziness": "{auto}" }} }}"#
+                r#"{{ "match": {{ "column": "text", "terms": "hello", "fuzziness": {auto} }} }}"#
             );
             let FtsQuery::Match(query) = from_json(&json).unwrap() else {
                 panic!("expected match query");
@@ -431,9 +438,7 @@ mod tests {
         }"#;
         let fts_query = from_json(json).unwrap();
         let positive_query = Box::new(FtsQuery::Match(
-            MatchQuery::new("hello".to_string())
-                .with_column(Some("title".to_string()))
-                .with_fuzziness(None),
+            MatchQuery::new("hello".to_string()).with_column(Some("title".to_string())),
         ));
         let negative_query = Box::new(FtsQuery::Phrase(
             PhraseQuery::new("world".to_string()).with_column(Some("body".to_string())),
@@ -465,12 +470,8 @@ mod tests {
         }"#;
         let fts_query = from_json(json).unwrap();
         let match_queries = vec![
-            MatchQuery::new("hello".to_string())
-                .with_column(Some("title".to_string()))
-                .with_fuzziness(None),
-            MatchQuery::new("world".to_string())
-                .with_column(Some("body".to_string()))
-                .with_fuzziness(None),
+            MatchQuery::new("hello".to_string()).with_column(Some("title".to_string())),
+            MatchQuery::new("world".to_string()).with_column(Some("body".to_string())),
         ];
         let expected_query = FtsQuery::MultiMatch(MultiMatchQuery { match_queries });
         assert_eq!(fts_query, expected_query);
@@ -501,9 +502,7 @@ mod tests {
         }"#;
         let fts_query = from_json(json).unwrap();
         let must_query = FtsQuery::Match(
-            MatchQuery::new("hello".to_string())
-                .with_column(Some("text".to_string()))
-                .with_fuzziness(None),
+            MatchQuery::new("hello".to_string()).with_column(Some("text".to_string())),
         );
         let should_query = FtsQuery::Phrase(
             PhraseQuery::new("world".to_string()).with_column(Some("text".to_string())),
@@ -524,6 +523,7 @@ mod tests {
                 "query": "hello world",
                 "columns": ["title", "body"],
                 "boost": [2.0, 1.0],
+                "query_boost": 3.0,
                 "operator": "and"
             }
         }"#;
@@ -534,6 +534,8 @@ mod tests {
         )
         .unwrap()
         .try_with_boosts(vec![2.0, 1.0])
+        .unwrap()
+        .try_with_boost(3.0)
         .unwrap()
         .with_operator(Operator::And);
         assert_eq!(fts_query, FtsQuery::CombinedFields(expected));
@@ -551,6 +553,14 @@ mod tests {
             vec![("a", 1.0), ("b", 1.0)]
         );
         assert_eq!(query.operator(), Operator::Or);
+
+        for boost in ["-1", "1e100", "null", r#""high""#] {
+            let json = format!(
+                r#"{{"combined_fields": {{"query":"hi","columns":["a"],"query_boost":{boost}}}}}"#
+            );
+            assert!(from_json(&json).unwrap_err().to_string().contains("boost"));
+            assert!(serde_json::from_str::<FtsQuery>(&json).is_err());
+        }
 
         // A weight below 1 is rejected.
         let json = r#"{ "combined_fields": { "query": "hi", "columns": ["a", "b"], "boost": [0.5, 1.0] } }"#;

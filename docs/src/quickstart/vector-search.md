@@ -61,6 +61,16 @@ Now, perform nearest neighbor search without an index:
 
 Without the index, the search will scan throughout the whole dataset to compute the distance between each data point. For practical real-time performance on large datasets, you will get much better performance with an ANN index.
 
+If you consume the selected neighbors as a set, you can allow Lance to deliver
+them in any order. This preserves the query's candidate selection and distances.
+
+```python
+hits = dataset.to_table(
+    nearest={"column": "vector", "q": samples.iloc[0], "k": 5},
+    ordered_results=False,
+)
+```
+
 ## Build the Search Index
 
 If you build an ANN index, you can dramatically speed up vector search operations while maintaining high accuracy. We recommend starting with the `IVF_RQ` index for most workloads:

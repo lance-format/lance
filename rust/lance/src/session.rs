@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicUsize};
 
 use datafusion::execution::context::SessionContext;
 
@@ -15,8 +15,12 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
 use lance_io::object_store::ObjectStoreRegistry;
-use lance_io::spill::{LocalSpillStore, SpillStore};
+use lance_io::read_budget::ReadMemoryBudget;
+use lance_io::spill::SpillStore;
 
+pub use lance_core::utils::request_planner::{
+    RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
+};
 pub use lance_index::vector::storage::{OriginLatencyClass, ResidentColumnsSetting};
 
 use crate::index::vector::ivf::v2::rabit_scan::RabitScanFactory;
@@ -85,11 +89,15 @@ pub struct Session {
     /// datasets and indices.
     pub(crate) index_cache: GlobalIndexCache,
 
+    /// Speculative document column reads across all FTS queries sharing this session.
+    /// Resident payloads are charged separately to the existing index cache.
+    pub(crate) fts_covering_fill_bytes: Arc<AtomicUsize>,
+
     pub(crate) table_session: Arc<TableSession>,
 
-    pub(crate) index_extensions: HashMap<(IndexType, String), Arc<dyn IndexExtension>>,
+    pub(crate) row_id_fragment_registry: Arc<crate::dataset::rowids::cache::RowIdFragmentRegistry>,
 
-    spill_store: Arc<dyn SpillStore>,
+    pub(crate) index_extensions: HashMap<(IndexType, String), Arc<dyn IndexExtension>>,
 
     /// The origin latency class the process declares for the IVF_RQ indexes
     /// this session opens; see [`Self::with_index_origin_latency`]. `None`
@@ -99,6 +107,11 @@ pub struct Session {
     /// Whether the IVF_RQ indexes this session opens keep their small columns
     /// resident; see [`Self::with_index_resident_columns`].
     index_resident_columns: ResidentColumnsSetting,
+
+    /// How the IVF indexes this session opens plan the reads of the
+    /// partitions a search probes; see [`Self::with_ivf_request_planner`].
+    /// `None` reads each partition on its own.
+    ivf_request_planner: Option<RequestPlannerConfig>,
 
     /// Optional runtime strategy, rebound for each opened index.
     pub(crate) rabit_scan_factory: Option<Arc<dyn RabitScanFactory>>,
@@ -114,6 +127,7 @@ impl DeepSizeOf for Session {
         // Measure the actual cache contents through the wrapper types
         size += self.index_cache.deep_size_of_children(context);
         size += self.metadata_cache().deep_size_of_children(context);
+        size += self.row_id_fragment_registry.deep_size_of_children(context);
         for ext in self.index_extensions.values() {
             size += ext.deep_size_of_children(context);
         }
@@ -145,6 +159,7 @@ impl std::fmt::Debug for Session {
             )
             .field("index_origin_latency", &self.index_origin_latency)
             .field("index_resident_columns", &self.index_resident_columns)
+            .field("ivf_request_planner", &self.ivf_request_planner)
             .field("has_rabit_scan_factory", &self.rabit_scan_factory.is_some())
             .field("has_datafusion_session", &self.datafusion_session.is_some())
             .finish()
@@ -240,7 +255,7 @@ impl Session {
     ///     .with_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 30).unwrap()));
     /// ```
     pub fn with_spill_store(mut self, store: Arc<dyn SpillStore>) -> Self {
-        self.spill_store = store;
+        Arc::make_mut(&mut self.table_session).set_spill_store(store);
         self
     }
 
@@ -304,9 +319,53 @@ impl Session {
         self.index_resident_columns
     }
 
+    /// Plan the object-store reads of IVF searches with WaRP (see
+    /// [`lance_core::utils::request_planner`]). A search that scores every
+    /// partition it probes then reads all of the uncached ones in one request,
+    /// whose byte ranges the planner groups into range reads, instead of
+    /// reading each partition on its own. Results do not depend on it; only
+    /// the number and size of the reads change. `None` (the default) reads
+    /// each partition on its own.
+    ///
+    /// It applies to IVF indexes with a flat sub-index other than IVF_RQ
+    /// (e.g. IVF_PQ, IVF_SQ and IVF_FLAT), opened after it is set.
+    /// `LANCE_IVF_REQUEST_PLANNER` set to `off` or `warp` overrides it.
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit loads
+    /// each partition after reservation, which can issue more I/O requests.
+    ///
+    /// Scoring waits until the planned read finishes, and that read holds all
+    /// of a search's uncached partitions in memory at once. Concurrent
+    /// searches that miss the same partitions each read them, where loading
+    /// partitions one at a time shares one in-flight read per partition.
+    ///
+    /// ```rust
+    /// # use lance::session::{RequestPlannerConfig, Session};
+    /// let session = Session::default().with_ivf_request_planner(Some(RequestPlannerConfig {
+    ///     parallelism: 16.0,
+    ///     ..Default::default()
+    /// }));
+    /// assert_eq!(session.ivf_request_planner().unwrap().parallelism, 16.0);
+    /// ```
+    pub fn with_ivf_request_planner(mut self, config: Option<RequestPlannerConfig>) -> Self {
+        self.ivf_request_planner = config;
+        self
+    }
+
+    /// The request planner configuration of the IVF indexes this session
+    /// opens, `None` when it reads each partition on its own; see
+    /// [`Self::with_ivf_request_planner`].
+    pub fn ivf_request_planner(&self) -> Option<&RequestPlannerConfig> {
+        self.ivf_request_planner.as_ref()
+    }
+
     /// Install a runtime scan strategy for native RaBitQ indices
     /// with current plane storage, including reconstruction from cached metadata.
     /// Without a factory, queries use Lance's built-in full scan.
+    ///
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit uses the
+    /// built-in scorer so preparations can be reserved per partition. Index
+    /// opening still creates the strategy and resolves its cache layout. Its
+    /// search methods are skipped, which can lose sparse reads and promotion.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -355,12 +414,83 @@ impl Session {
             .and_then(|session| session.downcast_ref())
     }
 
+    /// Bounds the memory that reads of this session's datasets hold to
+    /// `limit_bytes`. The index and metadata caches are bounded by their own
+    /// capacities and are not counted.
+    ///
+    /// Each read reserves the bytes it is about to load and waits while read
+    /// ahead would exceed the limit. A read that holds nothing still proceeds
+    /// when its next unit does not fit, one query at a time, so the limit can
+    /// be exceeded by what that query needs at once. [`Dataset::take`] is
+    /// charged without waiting, since its caller may hold a paused scan.
+    ///
+    /// Budgeted scan units charge variable-width FullZip row indices before
+    /// allocation and release them with the page decoder. Like extra page
+    /// bytes discovered after admission, these bytes can exceed the limit
+    /// and count against subsequent read-ahead.
+    ///
+    /// Readers belong to the query whose DataFusion task context they run
+    /// with, and the readers of one query share its permission to go over the
+    /// limit, so give each execution its own task context.
+    ///
+    /// Supported query-time index loads reserve their estimated size for entries
+    /// not already resident in RAM. If the cache does not retain the data in RAM,
+    /// the query holds the read reservation while using it. IVF partitions and
+    /// full-text posting lists release the read reservation after loading when
+    /// the task pool already accounts for them during scoring.
+    ///
+    /// It limits what reads admit, not the process's memory. It does not
+    /// count operators after the scan such as sorts and joins, or output a
+    /// read has handed on. Datasets share one limit when they are
+    /// opened with the same session:
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::dataset::builder::DatasetBuilder;
+    /// # use lance::session::Session;
+    /// # async fn open(first: &str, second: &str) -> lance::Result<()> {
+    /// let session = Arc::new(Session::default().with_read_memory_limit(2 << 30));
+    /// let first = DatasetBuilder::from_uri(first)
+    ///     .with_session(session.clone())
+    ///     .load()
+    ///     .await?;
+    /// let second = DatasetBuilder::from_uri(second)
+    ///     .with_session(session)
+    ///     .load()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`Dataset::take`]: crate::Dataset::take
+    pub fn with_read_memory_limit(self, limit_bytes: u64) -> Self {
+        self.with_read_memory_budget(ReadMemoryBudget::new(limit_bytes))
+    }
+
+    /// [`Self::with_read_memory_limit`] with a budget configured beyond its
+    /// limit, such as how many units it splits reads into, or with a budget
+    /// another session already uses, so the reads of both share one limit.
+    pub fn with_read_memory_budget(mut self, budget: impl Into<Arc<ReadMemoryBudget>>) -> Self {
+        self.table_session = Arc::new(
+            self.table_session
+                .as_ref()
+                .clone()
+                .with_read_budget(budget.into()),
+        );
+        self
+    }
+
+    /// The budget bounding the memory of this session's reads, if any.
+    pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
+        self.table_session.read_budget()
+    }
+
     /// Return a reference to the session's spill store.
     ///
     /// Callers use this to obtain reclaimable scratch space for intermediate
     /// state that overflows memory (e.g. index builders).
     pub fn spill_store(&self) -> &dyn SpillStore {
-        &*self.spill_store
+        self.table_session.spill_store()
     }
 
     /// Create a session with custom backends for both caches.
@@ -398,6 +528,7 @@ impl Session {
         metadata_cache: CacheSpec,
         store_registry: Arc<ObjectStoreRegistry>,
     ) -> Self {
+        let metadata_cache_is_shared = matches!(metadata_cache, CacheSpec::Backend(_));
         let index_cache = Self::build_cache(
             index_cache,
             DEFAULT_INDEX_CACHE_SIZE,
@@ -411,18 +542,23 @@ impl Session {
             CacheMetricsKind::Metadata,
         );
         let index_cache = GlobalIndexCache(index_cache);
-        let table_session =
+        let mut table_session =
             TableSession::with_caches(index_cache.0.clone(), metadata_cache, store_registry)
                 .with_index_metadata_observer(
                     crate::index::loading::warn_about_unsupported_indices,
                 );
+        if !metadata_cache_is_shared {
+            table_session = table_session.with_private_metadata_cache();
+        }
         Self {
             index_cache,
+            fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
+            row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),
-            spill_store: Arc::new(LocalSpillStore::default()),
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
+            ivf_request_planner: None,
             rabit_scan_factory: None,
             datafusion_session: None,
         }
@@ -514,11 +650,16 @@ impl Session {
         self.table_session.metadata_cache()
     }
 
-    /// Clone this session with both caches scoped to a snapshot identity.
+    /// Clone this session with caches and row ID preparation scoped to a snapshot identity.
     ///
-    /// Equal identities reuse entries. Distinct identities share capacity and
-    /// keep their entries separate. An unknown identity disables caching.
-    /// Scoped manifest reads require an ETag because a branch can republish a version.
+    /// A known identity extends the current namespace and shares its cache
+    /// capacity. Handles derived with the same identity from the same scope
+    /// reuse entries and active row ID preparation for a dataset. Scoped
+    /// manifest reads require an ETag because a branch can republish a version.
+    ///
+    /// An unknown identity creates fresh disabled caches and an independent
+    /// preparation registry. Clones of that handle can share active preparation
+    /// within a dataset, and child scopes inherit the disabled caches.
     /// All handles retain the original providers and runtime settings.
     ///
     /// ```
@@ -530,11 +671,14 @@ impl Session {
     /// ```
     pub fn with_cache_identity(&self, identity: Option<&str>) -> Self {
         let table_session = self.table_session.with_cache_identity(identity);
-        Self {
-            index_cache: GlobalIndexCache(table_session.index_cache().clone()),
-            table_session: Arc::new(table_session),
-            ..self.clone()
+        let mut session = self.clone();
+        session.index_cache = GlobalIndexCache(table_session.index_cache().clone());
+        session.table_session = Arc::new(table_session);
+        if identity.is_none() {
+            // Disabled caches start at the root namespace on a fresh backend.
+            session.row_id_fragment_registry = Arc::default();
         }
+        session
     }
 
     /// Get a reference to the raw metadata cache (for use in index reconstruction).
@@ -1112,7 +1256,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_custom_spill_store_injected() {
-        let capped = Arc::new(LocalSpillStore::with_cap(50).unwrap());
+        let capped = Arc::new(lance_io::spill::LocalSpillStore::with_cap(50).unwrap());
         let session = Session::default().with_spill_store(capped);
 
         let (mut writer, _spill) = session.spill_store().new_spill().await.unwrap();

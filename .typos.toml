@@ -5,6 +5,9 @@ extend-ignore-re = [
     "(?s)-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----",
 ]
 
+[default.extend-identifiers]
+UDOTs = "UDOTs"
+
 [default.extend-words]
 DNE = "DNE"
 arange = "arange"

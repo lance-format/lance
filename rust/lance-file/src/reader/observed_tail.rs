@@ -54,8 +54,13 @@ impl FileReader {
         )?;
         let descriptors = Self::do_decode_gbo_table(&global, &footer).ok()?;
         let schema = descriptors.first()?;
+        let version = match footer.minor_version {
+            1 => ConcreteFileVersion::V2_1,
+            2 => ConcreteFileVersion::V2_2,
+            _ => return None,
+        };
         let (file_rows, schema) =
-            Self::decode_schema(tail.range(schema.position, schema.size)?).ok()?;
+            Self::decode_schema(tail.range(schema.position, schema.size)?, version).ok()?;
         let field = schema.field_by_id(field_id)?;
         if super::structural::field_id_to_column_index(&schema).get(&u32::try_from(field_id).ok()?)
             != Some(&column)

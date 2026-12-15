@@ -1177,12 +1177,10 @@ mod tests {
             ),
         ]));
         let blob = ArrowField::new("blob", descriptor.data_type().clone(), true).with_metadata(
-            [(
+            std::collections::HashMap::from([(
                 lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
                 lance_arrow::BLOB_V2_EXT_NAME.to_string(),
-            )]
-            .into_iter()
-            .collect(),
+            )]),
         );
         let arrow_schema = Arc::new(ArrowSchema::new(vec![blob]));
         let base = RecordBatch::try_new(arrow_schema.clone(), vec![descriptor]).unwrap();

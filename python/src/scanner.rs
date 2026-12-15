@@ -28,7 +28,7 @@ use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use futures::{Stream, TryStreamExt};
 use lance::dataset::scanner::{
-    ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap,
+    ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap, SplitOptions,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -189,6 +189,16 @@ impl Scanner {
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
+    /// Clone this scan without limit, offset, and ordering.
+    ///
+    /// The clone reads the dataset version this scanner captured.
+    fn without_pagination_and_ordering(&self) -> PyResult<Self> {
+        let mut scanner = self.scanner.as_ref().clone();
+        scanner.limit(None, None).infer_error()?;
+        scanner.order_by(None).infer_error()?;
+        Ok(Self::new(Arc::new(scanner)))
+    }
+
     fn take_sorted_positions(
         self_: PyRef<'_, Self>,
         positions: Vec<u64>,
@@ -227,13 +237,46 @@ impl Scanner {
         Ok((scanner, name))
     }
 
+    /// Plan splits as `(fragment_id, row_offset, row_count)` slices.
+    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    fn plan_splits(
+        self_: PyRef<'_, Self>,
+        max_rows: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> PyResult<Vec<Vec<(u32, u64, u64)>>> {
+        let scanner = self_.scanner.clone();
+        let options = SplitOptions {
+            max_rows,
+            max_bytes,
+        };
+        let splits = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner.plan_splits(&options).await
+            })?
+            .infer_error()?;
+        Ok(splits
+            .into_iter()
+            .map(|split| {
+                split
+                    .into_iter()
+                    .map(|slice| (slice.fragment_id, slice.row_offset, slice.row_count))
+                    .collect()
+            })
+            .collect())
+    }
+
+    #[pyo3(signature = (output_limit=None))]
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
+        output_limit: Option<usize>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
         let scanner = self_.scanner.clone();
         let reader = rt()
             .spawn(Some(self_.py()), async move {
-                LanceReader::try_new(scanner).await
+                scanner
+                    .try_into_stream_with_output_limit(output_limit)
+                    .await
+                    .map(LanceReader::from_stream)
             })?
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
@@ -322,7 +365,7 @@ pub struct PyFullTextQuery {
 #[pymethods]
 impl PyFullTextQuery {
     #[staticmethod]
-    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None))]
+    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None, json_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn match_query(
         query: String,
@@ -333,6 +376,7 @@ impl PyFullTextQuery {
         operator: &str,
         prefix_length: u32,
         document_granularity: Option<&str>,
+        json_path: Option<&str>,
     ) -> PyResult<Self> {
         let mut query = MatchQuery::new(query)
             .with_column(Some(column))
@@ -349,6 +393,9 @@ impl PyFullTextQuery {
                 DocumentGranularity::try_from(document_granularity)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
             );
+        }
+        if let Some(json_path) = json_path {
+            query = query.with_json_path(json_path).infer_error()?;
         }
         Ok(Self {
             inner: query.into(),
@@ -675,16 +722,18 @@ pub(crate) fn vector_query_params_from_dict(
 #[derive(Debug, Clone)]
 pub struct PySearchFilter {
     pub(crate) inner: QueryFilter,
+    pub(crate) index_name: Option<String>,
 }
 
 #[pymethods]
 impl PySearchFilter {
     /// Create a search filter from a full text query.
     #[staticmethod]
-    #[pyo3(signature = (query))]
-    fn from_full_text_query(query: PyFullTextQuery) -> PyResult<Self> {
+    #[pyo3(signature = (query, index_name=None))]
+    fn from_full_text_query(query: PyFullTextQuery, index_name: Option<String>) -> PyResult<Self> {
         Ok(Self {
             inner: QueryFilter::Fts(FullTextSearchQuery::new_query(query.inner.clone())),
+            index_name,
         })
     }
 
@@ -737,6 +786,7 @@ impl PySearchFilter {
             approx_mode,
             rq_graph_scoring,
             search_effort,
+            segment_ef: Default::default(),
         };
         vector_query
             .validate_search_effort()
@@ -744,6 +794,7 @@ impl PySearchFilter {
 
         Ok(Self {
             inner: QueryFilter::Vector(vector_query),
+            index_name: None,
         })
     }
 }

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::blocking_scanner::build_full_text_search_query;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -22,10 +23,12 @@ use lance::dataset::Dataset;
 use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::optimize::OptimizeOptions;
-use lance_index::progress::{IndexBuildProgress, noop_progress};
+use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::{IndexParams, IndexType};
+use lance_table::io::manifest::read_manifest_indexes;
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -36,6 +39,34 @@ impl BlockingDataset {
         let indexes = block_on(self.inner.load_indices())?;
         Ok(indexes)
     }
+}
+
+async fn stored_index_bitmaps(dataset: &Dataset) -> Result<HashMap<Uuid, IndexMetadata>> {
+    if dataset
+        .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+        .await?
+        .is_none()
+    {
+        return Ok(HashMap::new());
+    }
+    let store = dataset.object_store(None).await?;
+    let stored =
+        read_manifest_indexes(&store, dataset.manifest_location(), dataset.manifest()).await?;
+    Ok(stored
+        .into_iter()
+        .map(|index| (index.uuid, index))
+        .collect())
+}
+
+fn use_stored_bitmap(
+    index: &IndexMetadata,
+    stored: &HashMap<Uuid, IndexMetadata>,
+) -> IndexMetadata {
+    let mut index = index.clone();
+    if let Some(stored) = stored.get(&index.uuid) {
+        index.fragment_bitmap = stored.fragment_bitmap.clone();
+    }
+    index
 }
 
 #[unsafe(no_mangle)]
@@ -208,6 +239,7 @@ fn inner_create_index<'local>(
     let batch_reader = if let Some(arrow_stream_addr) = arrow_stream_addr_opt {
         let stream_ptr = arrow_stream_addr as *mut FFI_ArrowArrayStream;
         let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+        reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
         Some(reader)
     } else {
         None
@@ -416,129 +448,6 @@ fn inner_drop_index(env: &mut JNIEnv, java_dataset: JObject, name: JString) -> R
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_innerMergeIndexMetadata<'local>(
-    mut env: JNIEnv<'local>,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject, // Optional<Integer>
-) {
-    ok_or_throw_without_return!(
-        env,
-        inner_merge_index_metadata(
-            &mut env,
-            java_dataset,
-            index_uuid,
-            index_type_code_jobj,
-            batch_readhead_jobj
-        )
-    );
-}
-
-fn inner_merge_index_metadata(
-    env: &mut JNIEnv,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject, // Optional<Integer>
-) -> Result<()> {
-    let (index_uuid, index_type, batch_readhead) = parse_merge_index_metadata_args(
-        env,
-        index_uuid,
-        index_type_code_jobj,
-        batch_readhead_jobj,
-    )?;
-
-    // Clone the inner Dataset out of the `get_rust_field` guard and drop the
-    // guard before the long-lived merge. Otherwise nested JNI callbacks that
-    // touch the same Dataset would deadlock on the native field mutex.
-    let inner_dataset = unsafe {
-        let dataset_guard =
-            env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET)?;
-        dataset_guard.inner.clone()
-    };
-
-    block_on(async {
-        inner_dataset
-            .merge_index_metadata(&index_uuid, index_type, batch_readhead, noop_progress())
-            .await
-    })?;
-    Ok(())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_innerMergeIndexMetadataWithProgress<'local>(
-    mut env: JNIEnv<'local>,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject,
-    progress_jobj: JObject,
-) {
-    ok_or_throw_without_return!(
-        env,
-        inner_merge_index_metadata_with_progress(
-            &mut env,
-            java_dataset,
-            index_uuid,
-            index_type_code_jobj,
-            batch_readhead_jobj,
-            progress_jobj,
-        )
-    );
-}
-
-fn inner_merge_index_metadata_with_progress(
-    env: &mut JNIEnv,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject,
-    progress_jobj: JObject,
-) -> Result<()> {
-    let (index_uuid, index_type, batch_readhead) = parse_merge_index_metadata_args(
-        env,
-        index_uuid,
-        index_type_code_jobj,
-        batch_readhead_jobj,
-    )?;
-    let progress = Arc::new(JavaIndexBuildProgress::new(env, &progress_jobj)?);
-
-    // Clone the inner Dataset out of the `get_rust_field` guard and drop the
-    // guard before the long-lived merge. Progress callbacks are allowed to
-    // re-enter Dataset JNI methods; holding the guard across those callbacks
-    // would deadlock on the native field mutex (see update.rs).
-    let inner_dataset = unsafe {
-        let dataset_guard =
-            env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET)?;
-        dataset_guard.inner.clone()
-    };
-
-    block_on(async {
-        inner_dataset
-            .merge_index_metadata(&index_uuid, index_type, batch_readhead, progress)
-            .await
-    })?;
-    Ok(())
-}
-
-fn parse_merge_index_metadata_args(
-    env: &mut JNIEnv,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject,
-) -> Result<(Uuid, IndexType, Option<usize>)> {
-    let index_uuid_str = index_uuid.extract(env)?;
-    let index_uuid = Uuid::parse_str(&index_uuid_str)
-        .map_err(|e| Error::input_error(format!("Invalid UUID string for index_uuid: {e}")))?;
-    let index_type = IndexType::try_from(index_type_code_jobj)?;
-    let batch_readhead = env
-        .get_int_opt(&batch_readhead_jobj)?
-        .map(|val| val as usize);
-    Ok((index_uuid, index_type, batch_readhead))
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeMergeExistingIndexSegments<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -615,12 +524,13 @@ fn inner_commit_existing_index_segments<'local>(
     // never run while the mutable dataset guard is held.
     let dataset = clone_dataset(env, &java_dataset)?;
     let fallback_details = resolve_missing_index_details(&dataset.inner, &committed);
+    let stored = block_on(stored_index_bitmaps(&dataset.inner))?;
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
     for index_meta in committed.iter() {
         let java_index = index_metadata_to_java(
             env,
-            index_meta,
+            &use_stored_bitmap(index_meta, &stored),
             fallback_details.get(&index_meta.uuid).map(Arc::as_ref),
         )?;
         env.call_method(
@@ -660,6 +570,9 @@ pub(crate) fn optimize_options_from_java(
     if !java_options.is_null() {
         options.num_indices_to_merge =
             env.get_optional_usize_from_method(java_options, "getNumIndicesToMerge")?;
+        options.enable_partition_rebalancing = env
+            .call_method(java_options, "isEnablePartitionRebalancing", "()Z", &[])?
+            .z()?;
 
         // getIndexNames(): Optional<List<String>>
         let index_names_obj = env
@@ -680,6 +593,8 @@ pub(crate) fn optimize_options_from_java(
             env.get_optional_u64_from_method(java_options, "getMaxRowsPerSegment")?;
         options.max_rows_to_consolidate =
             env.get_optional_u64_from_method(java_options, "getMaxRowsToConsolidate")?;
+        options.max_rows_to_upgrade =
+            env.get_optional_u64_from_method(java_options, "getMaxRowsToUpgrade")?;
     }
 
     Ok(options)
@@ -694,6 +609,27 @@ fn inner_optimize_indices(
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
     block_on(dataset_guard.inner.optimize_indices(&options))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeStartTrackingIndexMinorVersions(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_start_tracking_index_minor_versions(&mut env, java_dataset)
+    );
+}
+
+fn inner_start_tracking_index_minor_versions(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+) -> Result<()> {
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.start_tracking_index_minor_versions())?;
     Ok(())
 }
 
@@ -714,13 +650,14 @@ fn inner_get_indexes<'local>(
     let dataset = clone_dataset(env, &java_dataset)?;
     let indexes = dataset.list_indexes()?;
     let fallback_details = resolve_missing_index_details(&dataset.inner, &indexes);
+    let stored = block_on(stored_index_bitmaps(&dataset.inner))?;
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
 
     for index_meta in indexes.iter() {
         let java_index = index_metadata_to_java(
             env,
-            index_meta,
+            &use_stored_bitmap(index_meta, &stored),
             fallback_details.get(&index_meta.uuid).map(Arc::as_ref),
         )?;
         env.call_method(
@@ -888,10 +825,11 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetFtsGlobalStatistics(
     mut env: JNIEnv,
     java_dataset: JObject,
     query_obj: JObject,
+    index_name_obj: JObject,
 ) -> jbyteArray {
     ok_or_throw_with_return!(
         env,
-        inner_get_fts_global_statistics(&mut env, java_dataset, query_obj),
+        inner_get_fts_global_statistics(&mut env, java_dataset, query_obj, index_name_obj),
         std::ptr::null_mut()
     )
 }
@@ -900,6 +838,7 @@ fn inner_get_fts_global_statistics(
     env: &mut JNIEnv,
     java_dataset: JObject,
     query_obj: JObject,
+    index_name_obj: JObject,
 ) -> Result<jbyteArray> {
     let query = build_full_text_search_query(env, query_obj)?;
     let mut scanner = {
@@ -907,6 +846,9 @@ fn inner_get_fts_global_statistics(
         dataset.inner.scan()
     };
     scanner.full_text_search(FullTextSearchQuery::new_query(query))?;
+    if let Some(index_name) = env.get_string_opt(&index_name_obj)? {
+        scanner.with_fts_index_name(index_name)?;
+    }
     let statistics = block_on(scanner.fts_global_statistics())?;
     Ok(**env.byte_array_from_slice(&statistics)?)
 }
@@ -972,9 +914,10 @@ fn inner_describe_indices<'local>(
     };
 
     if include_metadata {
+        let stored = block_on(stored_index_bitmaps(&dataset.inner))?;
         let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
         for desc in &descriptions {
-            let java_desc = index_description_to_java(desc, env, true, &fallback_details)?;
+            let java_desc = index_description_to_java(desc, env, true, &fallback_details, &stored)?;
             env.call_method(
                 &array_list,
                 "add",
@@ -1208,9 +1151,13 @@ fn inner_get_zonemap_stats<'local>(
                             .await
                             .map_err(Error::from)?;
                         batches.push(
-                            ZoneMapIndex::load_zone_statistics(&store, version)
-                                .await
-                                .map_err(Error::from)?,
+                            ZoneMapIndex::load_zone_statistics(
+                                &store,
+                                version,
+                                &index.local_fragment_aliases,
+                            )
+                            .await
+                            .map_err(Error::from)?,
                         );
                     }
                     // A UInt64 bound fits a Java long only up to i64::MAX. One

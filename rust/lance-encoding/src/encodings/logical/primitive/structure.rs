@@ -6,7 +6,9 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
-use lance_core::cache::{CacheKey, CacheKeySchema, Context, DeepSizeOf, KeyBuilder, LanceCache};
+use lance_core::cache::{
+    CacheKey, CacheKeySchema, Context, DeepSizeOf, KeyBuilder, WeakLanceCache,
+};
 use lance_core::{Error, Result};
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
@@ -27,43 +29,63 @@ pub(super) struct StructuralProjection {
 }
 
 impl StructuralProjection {
-    pub fn placeholder_values(&self, len: u64) -> Result<DataBlock> {
-        if matches!(&self.data_type, DataType::Struct(fields) if fields.is_empty()) {
-            return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
-                num_values: len,
-            }));
-        }
-        fn valid_placeholder(data: ArrayData) -> Result<ArrayData> {
-            if data.data_type() == &DataType::Null {
-                return Ok(data);
-            }
-            let children = if let DataType::Dictionary(_, value) = data.data_type() {
-                vec![valid_placeholder(ArrayData::new_null(
-                    value,
-                    usize::from(!data.is_empty()),
-                ))?]
-            } else {
-                data.child_data()
-                    .iter()
-                    .cloned()
-                    .map(valid_placeholder)
-                    .collect::<Result<Vec<_>>>()?
-            };
-            Ok(data
-                .into_builder()
-                .nulls(None)
-                .child_data(children)
-                .build()?)
-        }
-        let len = usize::try_from(len).map_err(|_| {
-            Error::invalid_input("Structural leaf length exceeds addressable memory")
-        })?;
-        let array = make_array(valid_placeholder(ArrayData::new_null(
+    /// Includes placeholders, restored validity and per-layer Arrow allocation padding.
+    pub fn estimate(
+        &self,
+        max_items: u64,
+        structural_layers: usize,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let bytes = super::field::empty_materialization_bytes(
             &self.data_type,
-            len,
-        ))?);
-        Ok(DataBlock::from_decoded_array(array))
+            max_items,
+            super::field::EmptyMaterialization::Projected,
+        )?;
+        let bytes = (structural_layers as u64)
+            .checked_mul(64)
+            .and_then(|padding| bytes.checked_add(padding))
+            .ok_or_else(|| Error::not_supported("Projected buffers overflowed u64"))?;
+        Ok(crate::decoder::RepeatedSizeEstimate { bytes, max_items })
     }
+
+    pub fn placeholder_values(&self, len: u64) -> Result<DataBlock> {
+        placeholder_values(&self.data_type, len)
+    }
+}
+
+/// Build valid, zero-valued slots hidden by an ancestor or a structural projection.
+pub(super) fn placeholder_values(data_type: &DataType, len: u64) -> Result<DataBlock> {
+    if matches!(data_type, DataType::Struct(fields) if fields.is_empty()) {
+        return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
+            num_values: len,
+        }));
+    }
+    let len = usize::try_from(len)
+        .map_err(|_| Error::invalid_input("Structural leaf length exceeds addressable memory"))?;
+    let array = make_array(valid_placeholder(ArrayData::new_null(data_type, len))?);
+    Ok(DataBlock::from_decoded_array(array))
+}
+
+pub(super) fn valid_placeholder(data: ArrayData) -> Result<ArrayData> {
+    if data.data_type() == &DataType::Null {
+        return Ok(data);
+    }
+    let children = if let DataType::Dictionary(_, value) = data.data_type() {
+        vec![valid_placeholder(ArrayData::new_null(
+            value,
+            usize::from(!data.is_empty()),
+        ))?]
+    } else {
+        data.child_data()
+            .iter()
+            .cloned()
+            .map(valid_placeholder)
+            .collect::<Result<Vec<_>>>()?
+    };
+    Ok(data
+        .into_builder()
+        .nulls(None)
+        .child_data(children)
+        .build()?)
 }
 
 struct MetadataBytes(Bytes);
@@ -99,15 +121,15 @@ impl CacheKey for MetadataRange {
 #[derive(Debug)]
 pub(super) struct StructuralMetadataIo {
     inner: Arc<dyn EncodingsIo>,
-    cache: Arc<LanceCache>,
+    cache: WeakLanceCache,
 }
 
 impl StructuralMetadataIo {
     pub fn wrap(
         inner: Arc<dyn EncodingsIo>,
-        cache: Option<Arc<LanceCache>>,
+        cache: Option<WeakLanceCache>,
     ) -> Arc<dyn EncodingsIo> {
-        match cache.filter(|cache| cache.capacity_bytes() != Some(0)) {
+        match cache {
             Some(cache) => Arc::new(Self { inner, cache }),
             None => inner,
         }
@@ -115,6 +137,10 @@ impl StructuralMetadataIo {
 }
 
 impl EncodingsIo for StructuralMetadataIo {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.inner.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,
@@ -153,6 +179,16 @@ impl EncodingsIo for StructuralMetadataIo {
         }))
     }
 
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            inner: self.inner.with_request_planner(planner)?,
+            cache: self.cache.clone(),
+        }))
+    }
+
     fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             inner: self.inner.with_bypass_backpressure()?,
@@ -173,8 +209,11 @@ impl EncodingsIo for StructuralMetadataIo {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::StructuralMetadataIo;
+    use super::{StructuralMetadataIo, StructuralProjection};
     use crate::EncodingsIo;
+    use crate::decoder::ListReadMode;
+    use arrow_array::Array;
+    use arrow_schema::{DataType, Field};
     use bytes::Bytes;
     use futures::{FutureExt, future::BoxFuture};
     use lance_core::Result;
@@ -183,6 +222,37 @@ pub(super) mod tests {
         ops::Range,
         sync::{Arc, Mutex},
     };
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[case::dictionary(DataType::Dictionary(
+        Box::new(DataType::Int8),
+        Box::new(DataType::LargeUtf8)
+    ))]
+    #[case::fsl(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::LargeUtf8, true)),
+        3
+    ))]
+    #[case::structure(DataType::Struct(vec![Field::new("value", DataType::LargeUtf8, true)].into()))]
+    fn test_plan_decoded_bytes_projected_placeholder_capacity(
+        #[case] data_type: DataType,
+        #[values(0, 1, 100, 1024)] rows: u64,
+    ) {
+        let projection = StructuralProjection {
+            mode: ListReadMode::Length,
+            data_type: data_type.clone(),
+        };
+        let bound = projection.estimate(rows, 0).unwrap().bytes;
+        let data = projection.placeholder_values(rows).unwrap();
+        let array = arrow_array::make_array(data.into_arrow(data_type, true).unwrap());
+        assert!(
+            bound >= array.get_buffer_memory_size() as u64,
+            "planned {bound}, retained {}",
+            array.get_buffer_memory_size()
+        );
+        assert!(projection.estimate(u64::MAX, 0).is_err());
+    }
 
     #[derive(Debug)]
     pub struct GuardIo {
@@ -223,8 +293,11 @@ pub(super) mod tests {
             reads: Mutex::default(),
         });
         let cache = LanceCache::with_capacity(1024 * 1024);
-        let first =
-            StructuralMetadataIo::wrap(io.clone(), Some(Arc::new(cache.with_key_prefix("file-a"))));
+        let first_cache = cache.with_key_prefix("file-a");
+        let first = StructuralMetadataIo::wrap(
+            io.clone(),
+            Some(lance_core::cache::WeakLanceCache::from(&first_cache)),
+        );
         let ranges = vec![0..8, 40..48];
         let before = first.submit_request(ranges.clone(), 0).await.unwrap();
         let after = first
@@ -234,8 +307,11 @@ pub(super) mod tests {
         assert_eq!(before[0], after[1]);
         assert_eq!(before[1], after[0]);
         assert_eq!(io.reads.lock().unwrap().len(), 2);
-        let second =
-            StructuralMetadataIo::wrap(io.clone(), Some(Arc::new(cache.with_key_prefix("file-b"))));
+        let second_cache = cache.with_key_prefix("file-b");
+        let second = StructuralMetadataIo::wrap(
+            io.clone(),
+            Some(lance_core::cache::WeakLanceCache::from(&second_cache)),
+        );
         second.submit_single(0..8, 0).await.unwrap();
         assert_eq!(io.reads.lock().unwrap().len(), 3);
     }

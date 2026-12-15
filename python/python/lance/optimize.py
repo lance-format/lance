@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-from typing import Literal, Optional, TypedDict
+from dataclasses import dataclass
+from typing import Literal, NamedTuple, Optional, TypedDict
 
 # Re-exported from native module. See src/dataset/optimize.rs and
 # src/dataset/optimize_indices.rs for implementation.
@@ -16,7 +17,79 @@ from .lance import OptimizeIndices as OptimizeIndices
 from .lance import OptimizeIndicesPlan as OptimizeIndicesPlan
 from .lance import RewriteResult as RewriteResult
 
-# from .lance import CompactionPlan as CompactionPlan
+
+@dataclass(frozen=True)
+class SourceBudgetSummary:
+    """Source work considered and admitted for one compaction plan.
+
+    ``candidate_tasks`` counts eligible tasks before budgets apply. Selected
+    totals count admitted tasks, live rows, source fragments and source bytes.
+    The next-task fields describe the first excluded task and are ``None``
+    when every candidate fits. Add its requirements to the selected totals
+    to find the budgets needed to admit it in the same run.
+
+    Bytes count source data and overlay files under ``max_source_bytes``.
+    An empty plan with a byte limit selects zero bytes. Without a byte limit
+    both byte counts are ``None``. A missing source size raises an error in
+    hard byte mode. Soft mode can admit an unmeasurable first task with
+    ``selected_source_bytes=None``. After an oversized or unmeasurable first
+    task it leaves the next task's bytes unmeasured.
+
+    ``limiting_budgets`` names the limits that stopped admission.
+    ``budget_exhausted`` means a budget held back eligible work.
+    ``is_blocked`` means it held back even the first task.
+    """
+
+    candidate_tasks: int
+    selected_tasks: int
+    selected_source_rows: int
+    selected_source_fragments: int
+    selected_source_bytes: Optional[int]
+    next_task_source_rows: Optional[int]
+    next_task_source_fragments: Optional[int]
+    next_task_source_bytes: Optional[int]
+    limiting_budgets: tuple[Literal["fragments", "rows", "bytes"], ...]
+    is_blocked: bool
+    budget_exhausted: bool
+
+
+class CompactionPlanningResult(NamedTuple):
+    """A worker-ready plan and the source budgets applied to its candidates."""
+
+    plan: CompactionPlan
+    source_budget: SourceBudgetSummary
+
+
+class CompactionPhaseOutcome(NamedTuple):
+    """Publication evidence for one data phase of this commit invocation."""
+
+    status: Literal["not_published", "unknown", "published"]
+    version: Optional[int]
+    metrics: Optional[CompactionMetrics]
+
+
+class CompactionCommitError(OSError):
+    """A distributed commit failed. Published phases carry a version and metrics.
+
+    Inspect ``rewrite`` and ``repack`` to report completed work. An unknown phase
+    may have published even if the caller's dataset has not advanced. Reopen
+    the dataset and plan fresh work after a conflict. The original exception
+    is available as ``__cause__``.
+    """
+
+    def __init__(
+        self,
+        cause: OSError,
+        rewrite: CompactionPhaseOutcome,
+        repack: CompactionPhaseOutcome,
+    ) -> None:
+        super().__init__(str(cause))
+        self.__cause__ = cause
+        self.rewrite = rewrite
+        self.repack = repack
+
+    def __reduce__(self):
+        return type(self), (self.__cause__, self.rewrite, self.repack)
 
 
 class CompactionOptions(TypedDict, total=False):
@@ -161,16 +234,21 @@ class CompactionOptions(TypedDict, total=False):
     Maximum number of data files a fragment may hold columns in before its
     columns are repacked into fewer files. Each ``add_columns`` backfill adds
     one file per fragment. A repack rewrites only the columns that move and
-    keeps rows, fragment ids and indices as they are. The file count is the
-    only repack trigger. (default: the table config
-    ``lance.compaction.max_data_files_per_fragment``, else None, no repack)
+    keeps rows, fragment ids and indices as they are. (default: the table config
+    ``lance.compaction.max_data_files_per_fragment``, else None)
+    """
+    reclaim_dead_columns: bool
+    """
+    Repack one eligible V2 file per fragment holding both live and dead
+    columns. Whole-fragment rewrites take precedence. Requires a scope that
+    allows repacks and a mode that allows re-encoding. (default: False)
     """
     scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]]
     """
     Which tasks to plan: ``"rewrite_fragments"`` only rewrites fragments,
     ``"repack_columns"`` only repacks columns, ``"all"`` does both.
-    ``"repack_columns"`` requires ``max_data_files_per_fragment``, as an option
-    or from the table config, and refuses the ``"force_binary_copy"`` mode.
+    ``"repack_columns"`` requires ``max_data_files_per_fragment`` or
+    ``reclaim_dead_columns=True`` and refuses the ``"force_binary_copy"`` mode.
     (default: "all")
     """
     data_storage_version: Optional[str]

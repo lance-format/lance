@@ -12,10 +12,9 @@ use arrow_schema::{DataType, Field as ArrowField};
 use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use lance_arrow::DataTypeExt;
 use lance_core::{
     Error, Result,
-    datatypes::{Field, Projection, Schema},
+    datatypes::{Projection, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
@@ -29,6 +28,7 @@ use super::schema_evolution::optimize::{
 use super::statistics::FieldStatistics;
 use super::write::GenericWriter;
 use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
+use crate::io::exec::read_budget::ScanBudget;
 use crate::io::exec::{
     AddRowAddrExec, FilterPlan as ExprFilterPlan, LanceScanConfig, LanceStream, TakeExec,
 };
@@ -44,6 +44,7 @@ pub fn create_scan_stream(
     offsets: Option<Range<u64>>,
     projection: Arc<Schema>,
     config: LanceScanConfig,
+    scan_budget: Option<ScanBudget>,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
     fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
@@ -63,7 +64,14 @@ pub fn create_scan_stream(
         | ConcreteFileVersion::V2_1
         | ConcreteFileVersion::V2_2
         | ConcreteFileVersion::V2_3 => LanceStream::try_new_v2(
-            dataset, fragments, offsets, projection, config, metrics, partition,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            scan_budget,
+            metrics,
+            partition,
         ),
     }
 }
@@ -267,36 +275,6 @@ pub fn check_field_conflict(
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => allow_nested,
     };
     super::schema_evolution::check_field_conflict_with(left, right, validate)
-}
-
-fn exclude_struct_field(field: &Field, other: &Field) -> Option<Field> {
-    field
-        .data_type()
-        .is_struct()
-        .then(|| field.exclude(other))
-        .flatten()
-}
-
-fn exclude_nested_field(field: &Field, other: &Field) -> Option<Field> {
-    field
-        .data_type()
-        .is_nested()
-        .then(|| field.exclude(other))
-        .flatten()
-}
-
-pub fn exclude_schema(
-    version: ConcreteFileVersion,
-    source: &Schema,
-    other: &Schema,
-) -> Result<Schema> {
-    let exclude = match version {
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
-            exclude_struct_field
-        }
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => exclude_nested_field,
-    };
-    super::schema_evolution::exclude_with(source, other, exclude)
 }
 
 pub fn configure_new_column_optimizers(

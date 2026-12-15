@@ -17,9 +17,16 @@ from typing import Any, Dict, List, Literal, Optional
 from lance import LanceDataset
 from lance.fragment import FragmentMetadata
 
-from ..optimize import CompactionOptions
+from ..optimize import CompactionOptions, CompactionPlanningResult
 
 class CompactionMetrics:
+    def __init__(
+        self,
+        fragments_removed: int,
+        fragments_added: int,
+        files_removed: int,
+        files_added: int,
+    ) -> None: ...
     fragments_removed: int
     fragments_added: int
     files_removed: int
@@ -134,6 +141,10 @@ class Compaction:
     ) -> CompactionMetrics: ...
     @staticmethod
     def plan(dataset: "LanceDataset", options: CompactionOptions) -> CompactionPlan: ...
+    @staticmethod
+    def plan_with_budget(
+        dataset: "LanceDataset", options: CompactionOptions
+    ) -> CompactionPlanningResult: ...
     @staticmethod
     def commit(
         dataset: "LanceDataset",

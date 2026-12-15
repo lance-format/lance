@@ -7,6 +7,7 @@ use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_addrs_tree_map_async};
 use std::{
     any::Any,
+    collections::HashSet,
     fmt::Debug,
     sync::{Arc, Mutex},
 };
@@ -16,7 +17,6 @@ use arrow_array::{
     Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, UInt64Array, types::UInt64Type,
 };
 use arrow_schema::{DataType, Field, Schema, SortOptions};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, ScalarValue};
 use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
@@ -25,33 +25,39 @@ use datafusion_physical_plan::{
     stream::RecordBatchStreamAdapter,
 };
 use futures::{StreamExt, TryStream, TryStreamExt, future::Either, stream::BoxStream};
-use lance_arrow::deepcopy::deep_copy_batch_sliced;
-use lance_arrow::list::ListArrayExt;
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
     KeyBuilder, LanceCache,
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::error::LanceOptionExt;
+use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion_exec::exec::{
-    HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
+    LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
 };
+use lance_derive::async_trait;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
+use super::btree::OrderableScalarValue;
+use super::scan_postings::{StoredPostingStatistics, dictionary, read_posting_statistics};
 use super::{
     AnyQuery, IndexFile, IndexStore, LabelListQuery, OldIndexDataFilter, ScalarIndex,
     SearchOptions, bitmap::BitmapIndex,
 };
 use super::{BuiltinIndexType, SargableQuery, ScalarIndexParams};
 use super::{MetricsCollector, SearchResult};
+use crate::metrics::reserve_index_load;
 use crate::pbold;
 use crate::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+#[cfg(test)]
+use crate::scalar::bitmap::new_bitmap_batch_writer;
 use crate::scalar::bitmap::{
     BitmapIndexState, OldSegment, PostingRemap, build_index_map, merge_index_maps,
-    merge_source_entry_count, new_bitmap_batch_writer, remap_index_map,
+    merge_source_entry_count, new_bounded_bitmap_batch_writer, remap_index_map,
 };
 use crate::scalar::expression::{LabelListQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
@@ -64,6 +70,10 @@ use crate::{Index, IndexType};
 pub const BITMAP_LOOKUP_NAME: &str = "bitmap_page_lookup.lance";
 pub const LABEL_LIST_NULLS_METADATA_KEY: &str = "lance:label_list_nulls";
 pub const LABEL_LIST_NULLS_MIN_VERSION: i32 = 1;
+/// Limit speculative work on an intersection whose next posting can empty it.
+const INTERSECTION_POSTING_READS: usize = 8;
+/// A wide union can benefit from the storage scheduler's I/O parallelism.
+const UNION_POSTING_READS: usize = 64;
 /// LabelList index format version 1: the underlying bitmap stores row ids
 /// (`_rowid`). Also the version floor for list-null metadata support (see
 /// [`LABEL_LIST_NULLS_MIN_VERSION`]); row-address-domain support came later,
@@ -212,9 +222,127 @@ impl Index for LabelListIndex {
 }
 
 impl LabelListIndex {
+    fn can_resolve_labels(&self, labels: &[ScalarValue]) -> bool {
+        labels.len() > 1
+            && labels.iter().all(|value| {
+                !value.is_null() && value.data_type() == *self.values_index.value_type()
+            })
+    }
+
+    async fn search_all_labels(
+        &self,
+        labels: &[ScalarValue],
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
+        if !self.can_resolve_labels(labels) {
+            return self
+                .set_intersection(self.search_values(labels, metrics), labels.len() == 1)
+                .await;
+        }
+
+        // An absent key rules out every positive match in this segment.
+        // Resolve all keys before loading any posting. The caller adds NULL lists.
+        let offsets: Option<Vec<_>> = labels
+            .iter()
+            .map(|value| {
+                self.values_index
+                    .bitmap_offset(&OrderableScalarValue(value.clone()))
+            })
+            .collect();
+        let Some(offsets) = offsets else {
+            return Ok(NullableRowAddrSet::empty());
+        };
+
+        // Keep the first two reads serial, so a disjoint pair doesn't open a
+        // window of speculative reads. The initial posting can also be empty.
+        let mut result = self
+            .values_index
+            .search_exact_at(offsets[0], metrics, true)
+            .await?;
+        if !result.is_empty() {
+            result &= &self
+                .values_index
+                .search_exact_at(offsets[1], metrics, true)
+                .await?;
+        }
+        if result.is_empty() || offsets.len() == 2 {
+            return Ok(result);
+        }
+
+        let mut seen = HashSet::from([offsets[0], offsets[1]]);
+        let remaining: Vec<_> = offsets[2..]
+            .iter()
+            .copied()
+            .filter(|row| seen.insert(*row))
+            .collect();
+        self.combine_label_postings(remaining, Some(result), metrics)
+            .await
+    }
+
+    async fn search_any_labels(
+        &self,
+        labels: &[ScalarValue],
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
+        if !self.can_resolve_labels(labels) {
+            return self
+                .set_union(self.search_values(labels, metrics), labels.len() == 1)
+                .await;
+        }
+        let mut offsets: Vec<_> = labels
+            .iter()
+            .filter_map(|label| {
+                self.values_index
+                    .bitmap_offset(&OrderableScalarValue(label.clone()))
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        metrics.record_comparisons(labels.len() - offsets.len());
+        self.combine_label_postings(offsets, None, metrics).await
+    }
+
+    async fn combine_label_postings(
+        &self,
+        offsets: Vec<usize>,
+        intersection: Option<NullableRowAddrSet>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
+        let cap = if intersection.is_some() {
+            INTERSECTION_POSTING_READS
+        } else {
+            UNION_POSTING_READS
+        };
+        let parallel = self
+            .values_index
+            .parallel_posting_reads(&offsets, cap, metrics)
+            .await?;
+        // Reserve one window outside all point-cache loads. If admission isn't
+        // bounded we use each point's ordinary reservation and consume serially.
+        let _window = match parallel {
+            Some((_, bytes)) => reserve_index_load(metrics, || async { Ok(bytes) }).await,
+            None => None,
+        };
+        let mut postings = futures::stream::iter(offsets)
+            .map(|row| {
+                self.values_index
+                    .search_exact_at(row, metrics, parallel.is_none())
+            })
+            .buffer_unordered(parallel.map_or(1, |(width, _)| width));
+        let Some(mut result) = intersection else {
+            return self.set_union(postings, false).await;
+        };
+        while !result.is_empty()
+            && let Some(posting) = postings.try_next().await?
+        {
+            result &= &posting;
+        }
+        Ok(result)
+    }
+
     fn search_values<'a>(
         &'a self,
-        values: &'a Vec<ScalarValue>,
+        values: &'a [ScalarValue],
         metrics: &'a dyn MetricsCollector,
     ) -> BoxStream<'a, Result<NullableRowAddrSet>> {
         futures::stream::iter(values)
@@ -230,7 +358,9 @@ impl LabelListIndex {
         mut sets: impl TryStream<Ok = NullableRowAddrSet, Error = Error> + 'a + Unpin,
         single_set: bool,
     ) -> Result<NullableRowAddrSet> {
-        let mut union_bitmap = sets.try_next().await?.unwrap();
+        let Some(mut union_bitmap) = sets.try_next().await? else {
+            return Ok(NullableRowAddrSet::empty());
+        };
         if single_set {
             return Ok(union_bitmap);
         }
@@ -276,10 +406,11 @@ impl LabelListIndex {
     ) -> Result<CreatedIndex> {
         let mut mapping = PostingRemap::new(mapping);
         let remapped_nulls = mapping.apply(&self.list_nulls).await?;
-        let mut writer = new_bitmap_batch_writer(
+        let mut writer = new_bounded_bitmap_batch_writer(
             dest_store,
             BITMAP_LOOKUP_NAME,
             self.values_index.value_type(),
+            cgroup_memory_limit_bytes(),
         )
         .await?;
         writer
@@ -405,20 +536,28 @@ impl LabelListIndex {
                 )));
             }
 
+            let memory_limit = cgroup_memory_limit_bytes();
             let new_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
-            let new_data = unnest_labels(new_data, new_nulls.clone(), ROW_ADDR)?;
-            let new_value_type = new_data.schema().field(0).data_type().clone();
+            let (sorted, _sort_plan) =
+                sort_labels_by_value(new_data, new_nulls.clone(), None, memory_limit)?;
+            let new_value_type = sorted.schema().field(0).data_type().clone();
             if &new_value_type != value_type {
                 return Err(Error::invalid_input(format!(
                     "Cannot update a LabelList index with value type {value_type} \
                      from new data whose list items are {new_value_type}"
                 )));
             }
-            let (sorted, _sort_plan) = sort_labels_by_value(new_data, None)?;
-            write_label_list_index(dest_store, value_type, sorted, old_segments, || {
-                list_nulls |= &*new_nulls.lock().unwrap();
-                list_nulls
-            })
+            write_label_list_index(
+                dest_store,
+                value_type,
+                sorted,
+                old_segments,
+                memory_limit,
+                || {
+                    list_nulls |= &*new_nulls.lock().unwrap();
+                    list_nulls
+                },
+            )
             .await?
         } else {
             let entry_count =
@@ -427,8 +566,13 @@ impl LabelListIndex {
                 .stage_start("merge_label_list_segments", Some(entry_count), "entries")
                 .await?;
 
-            let mut writer =
-                new_bitmap_batch_writer(dest_store, BITMAP_LOOKUP_NAME, value_type).await?;
+            let mut writer = new_bounded_bitmap_batch_writer(
+                dest_store,
+                BITMAP_LOOKUP_NAME,
+                value_type,
+                cgroup_memory_limit_bytes(),
+            )
+            .await?;
             writer
                 .add_global_buffer(
                     LABEL_LIST_NULLS_METADATA_KEY.to_string(),
@@ -481,15 +625,8 @@ impl ScalarIndex for LabelListIndex {
         let query = query.as_any().downcast_ref::<LabelListQuery>().unwrap();
 
         let row_ids = match query {
-            LabelListQuery::HasAllLabels(labels) => {
-                let values_results = self.search_values(labels, metrics);
-                self.set_intersection(values_results, labels.len() == 1)
-                    .await
-            }
-            LabelListQuery::HasAnyLabel(labels) => {
-                let values_results = self.search_values(labels, metrics);
-                self.set_union(values_results, labels.len() == 1).await
-            }
+            LabelListQuery::HasAllLabels(labels) => self.search_all_labels(labels, metrics).await,
+            LabelListQuery::HasAnyLabel(labels) => self.search_any_labels(labels, metrics).await,
         }?;
         let row_ids = if !options.track_nulls() || self.list_nulls.as_ref().is_empty() {
             row_ids
@@ -552,29 +689,201 @@ impl ScalarIndex for LabelListIndex {
     }
 }
 
-fn expand_labels<O: OffsetSizeTrait>(
-    lists: &GenericListArray<O>,
-    rows: &UInt64Array,
-    list_nulls: &Mutex<RowAddrTreeMap>,
-) -> Vec<ArrayRef> {
-    let mut labels = lists.trimmed_values();
-    let mut identifiers = Vec::with_capacity(labels.len());
-    let mut nulls = RowAddrTreeMap::new();
-    for (i, len) in lists.offsets().lengths().enumerate() {
-        if lists.is_null(i) {
-            nulls.insert(rows.value(i));
+/// Return the byte size of an unnested label slice plus its paired row addresses.
+fn label_slice_bytes(slice: &dyn Array) -> Result<usize> {
+    let view_bytes = match slice.data_type() {
+        DataType::Utf8View => slice.as_string_view().total_buffer_bytes_used(),
+        DataType::BinaryView => slice.as_binary_view().total_buffer_bytes_used(),
+        _ => 0,
+    };
+    let bytes = slice.to_data().get_slice_memory_size()?;
+    Ok(bytes
+        .saturating_add(view_bytes)
+        .saturating_add(slice.len().saturating_mul(size_of::<u64>())))
+}
+
+/// Return the largest prefix of this contiguous child window that fits `max_bytes`,
+/// plus whether the result is an oversized singleton (`singleton_bytes > max_bytes`).
+///
+/// If even a single label exceeds `max_singleton_bytes` (the sort's memory pool),
+/// fail fast with `ResourcesExhausted` before allocating or copying the label.
+fn labels_that_fit(
+    labels: &dyn Array,
+    max_bytes: usize,
+    max_singleton_bytes: Option<usize>,
+) -> datafusion_common::Result<(usize, bool)> {
+    let fits = |len| -> datafusion_common::Result<bool> {
+        let bytes =
+            label_slice_bytes(labels.slice(0, len).as_ref()).map_err(DataFusionError::from)?;
+        Ok(bytes <= max_bytes)
+    };
+    let mut upper = labels.len();
+    if upper == 0 {
+        return Ok((0, false));
+    }
+    if fits(upper)? {
+        return Ok((upper, false));
+    }
+    let singleton_bytes =
+        label_slice_bytes(labels.slice(0, 1).as_ref()).map_err(DataFusionError::from)?;
+    if singleton_bytes > max_bytes {
+        if let Some(pool_bytes) = max_singleton_bytes
+            && singleton_bytes > pool_bytes
+        {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "Single LabelList element requires {singleton_bytes} bytes, exceeding sort memory pool of {pool_bytes} bytes"
+            )));
+        }
+        return Ok((1, true));
+    }
+    let mut lower = 1;
+    while upper - lower > 1 {
+        let middle = lower.midpoint(upper);
+        if fits(middle)? {
+            lower = middle;
         } else {
-            identifiers.extend(std::iter::repeat_n(rows.value(i), len));
+            upper = middle;
         }
     }
-    if !nulls.is_empty() {
-        *list_nulls.lock().unwrap() |= &nulls;
-        // Arrow permits null lists to contain child slots; those labels have no owner.
-        if identifiers.len() != labels.len() {
-            labels = lists.filter_garbage_nulls().trimmed_values();
+    Ok((lower, false))
+}
+
+fn expand_labels<O: OffsetSizeTrait>(
+    lists: GenericListArray<O>,
+    rows: UInt64Array,
+    list_nulls: Arc<Mutex<RowAddrTreeMap>>,
+    schema: Arc<Schema>,
+    max_rows: usize,
+    max_bytes: usize,
+    max_singleton_bytes: Option<usize>,
+) -> impl Iterator<Item = datafusion_common::Result<RecordBatch>> {
+    // Compute once per input batch so alternating visible/masked chunks stay O(n).
+    let view_has_unreferenced_bytes = match lists.values().data_type() {
+        DataType::Utf8View => {
+            let view = lists.values().as_string_view();
+            let allocated: usize = view.data_buffers().iter().map(|b| b.len()).sum();
+            allocated > view.total_buffer_bytes_used()
         }
-    }
-    vec![labels, Arc::new(UInt64Array::from(identifiers))]
+        DataType::BinaryView => {
+            let view = lists.values().as_binary_view();
+            let allocated: usize = view.data_buffers().iter().map(|b| b.len()).sum();
+            allocated > view.total_buffer_bytes_used()
+        }
+        _ => false,
+    };
+    let mut row = 0;
+    let mut child = lists.value_offsets()[0].as_usize();
+    std::iter::from_fn(move || {
+        let offsets = lists.value_offsets();
+        let mut nulls = list_nulls.lock().unwrap();
+        while row < lists.len() {
+            let end = offsets[row + 1].as_usize();
+            if lists.is_null(row) {
+                nulls.insert(rows.value(row));
+            } else if child < end {
+                break;
+            }
+            child = end;
+            row += 1;
+        }
+        if row == lists.len() {
+            return None;
+        }
+
+        // Bound the candidate window to the contiguous visible child run before
+        // sizing or reserving row identifiers, so masked children in null lists
+        // cannot amplify identifier allocation capacity.
+        let start = child;
+        let max_end = start.saturating_add(max_rows);
+        let mut contiguous_end = start;
+        let mut scan_row = row;
+        while scan_row < lists.len() && contiguous_end < max_end {
+            let end = offsets[scan_row + 1].as_usize();
+            if lists.is_null(scan_row) {
+                if contiguous_end < end {
+                    break;
+                }
+            } else {
+                contiguous_end = end.min(max_end);
+            }
+            scan_row += 1;
+        }
+        let available = contiguous_end - start;
+        let values = lists.values();
+        let window = values.slice(start, available);
+        let (count, oversized_singleton) =
+            match labels_that_fit(window.as_ref(), max_bytes, max_singleton_bytes) {
+                Ok(res) => res,
+                Err(err) => {
+                    row = lists.len();
+                    return Some(Err(err));
+                }
+            };
+        let can_zero_copy_singleton = oversized_singleton
+            && !view_has_unreferenced_bytes
+            && values.get_array_memory_size() <= max_singleton_bytes.unwrap_or(usize::MAX);
+        if oversized_singleton
+            && !can_zero_copy_singleton
+            && let Some(pool_bytes) = max_singleton_bytes
+        {
+            row = lists.len();
+            return Some(Err(DataFusionError::ResourcesExhausted(format!(
+                "Oversized LabelList element exceeds per-batch target ({max_bytes} bytes) and cannot be detached zero-copy within sort memory pool ({pool_bytes} bytes)"
+            ))));
+        }
+
+        let limit = start + count;
+        let mut identifiers = Vec::with_capacity(count);
+        while child < limit {
+            let end = offsets[row + 1].as_usize();
+            if lists.is_null(row) {
+                debug_assert_eq!(child, end);
+                nulls.insert(rows.value(row));
+            } else {
+                let next = end.min(limit);
+                identifiers.extend(std::iter::repeat_n(rows.value(row), next - child));
+                child = next;
+            }
+            if child == end {
+                row += 1;
+            }
+        }
+        drop(nulls);
+
+        // Detach the output before the sorter can retain a whole scan batch.
+        // For byte views, compact via `.gc()` before deep-copying so unreferenced
+        // backing buffers are never duplicated.
+        let whole_array = start == 0 && child == values.len();
+        let labels: ArrayRef = if whole_array
+            && !view_has_unreferenced_bytes
+            && values.get_array_memory_size() <= max_bytes
+        {
+            values.clone()
+        } else if can_zero_copy_singleton {
+            // Avoid doubling a large singleton buffer while the input batch is live.
+            values.slice(start, child - start)
+        } else {
+            let slice = values.slice(start, child - start);
+            match slice.data_type() {
+                DataType::Utf8View => {
+                    let compacted = slice.as_string_view().gc();
+                    deep_copy_array_sliced(&compacted)
+                }
+                DataType::BinaryView => {
+                    let compacted = slice.as_binary_view().gc();
+                    deep_copy_array_sliced(&compacted)
+                }
+                _ => deep_copy_array_sliced(slice.as_ref()),
+            }
+        };
+        Some(
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![labels, Arc::new(UInt64Array::from(identifiers))],
+            )
+            .map_err(DataFusionError::from),
+        )
+    })
 }
 
 /// Expand each list into (label, identifier) pairs. A null list emits no labels,
@@ -582,8 +891,11 @@ fn expand_labels<O: OffsetSizeTrait>(
 fn unnest_labels(
     source: SendableRecordBatchStream,
     list_nulls: Arc<Mutex<RowAddrTreeMap>>,
-    row_column: &'static str,
+    max_rows: usize,
+    max_bytes: usize,
+    max_singleton_bytes: Option<usize>,
 ) -> Result<SendableRecordBatchStream> {
+    let row_column = ROW_ADDR;
     let schema = source.schema();
     let values = schema.field_with_name(VALUE_COLUMN_NAME)?;
     let (DataType::List(item) | DataType::LargeList(item)) = values.data_type() else {
@@ -608,29 +920,132 @@ fn unnest_labels(
         id.clone(),
     ]));
     let output_schema = output.clone();
-    let batches = source.map(move |batch| {
-        let batch = batch?;
-        let values = batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?;
-        let rows = batch
-            .column_by_name(row_column)
-            .expect_ok()?
-            .as_primitive::<UInt64Type>();
-        if rows.null_count() != 0 {
-            return Err(DataFusionError::Execution(format!(
-                "LabelList {row_column} contains null identifiers"
-            )));
-        }
-        let columns = if let Some(lists) = values.as_list_opt::<i32>() {
-            expand_labels(lists, rows, &list_nulls)
-        } else {
-            expand_labels(values.as_list::<i64>(), rows, &list_nulls)
-        };
-        Ok(RecordBatch::try_new(output.clone(), columns)?)
-    });
+    let batches = source
+        .map(move |batch| {
+            let batch = batch?;
+            let values = batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?;
+            let rows = batch
+                .column_by_name(row_column)
+                .expect_ok()?
+                .as_primitive::<UInt64Type>();
+            if rows.null_count() != 0 {
+                return Err(DataFusionError::Execution(format!(
+                    "LabelList {row_column} contains null identifiers"
+                )));
+            }
+            let chunks = if let Some(lists) = values.as_list_opt::<i32>() {
+                Either::Left(futures::stream::iter(expand_labels(
+                    lists.clone(),
+                    rows.clone(),
+                    list_nulls.clone(),
+                    output.clone(),
+                    max_rows,
+                    max_bytes,
+                    max_singleton_bytes,
+                )))
+            } else {
+                Either::Right(futures::stream::iter(expand_labels(
+                    values.as_list::<i64>().clone(),
+                    rows.clone(),
+                    list_nulls.clone(),
+                    output.clone(),
+                    max_rows,
+                    max_bytes,
+                    max_singleton_bytes,
+                )))
+            };
+            Ok(chunks)
+        })
+        .try_flatten();
     Ok(Box::pin(RecordBatchStreamAdapter::new(
         output_schema,
         batches,
     )))
+}
+
+/// Dictionary structure of a stored LabelList index.
+pub struct LabelListScanSummary {
+    pub num_labels: u64,
+    pub has_null_element_bitmap: bool,
+    pub has_null_list_bitmap: bool,
+}
+
+/// Inspect the native LabelList dictionary without reading bitmap values.
+pub async fn read_label_list_scan_summary(
+    store: &dyn IndexStore,
+    label_type: &DataType,
+) -> Result<LabelListScanSummary> {
+    let reader = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+    let keys = dictionary(
+        reader.as_ref(),
+        BITMAP_LOOKUP_NAME,
+        "keys",
+        label_type,
+        "bitmaps",
+        |_| true,
+    )
+    .await?;
+    let reference = reader.schema().metadata.get(LABEL_LIST_NULLS_METADATA_KEY);
+    if let Some(reference) = reference
+        && !reference.parse::<u32>().is_ok_and(|index| index > 0)
+    {
+        return Err(Error::corrupt_file_named(
+            BITMAP_LOOKUP_NAME,
+            format!("invalid {LABEL_LIST_NULLS_METADATA_KEY} buffer reference {reference:?}"),
+        ));
+    }
+    Ok(LabelListScanSummary {
+        num_labels: keys.keys.len() as u64,
+        has_null_element_bitmap: keys.has_null,
+        has_null_list_bitmap: reference.is_some(),
+    })
+}
+
+/// Measure raw postings for distinct non-null native LabelList keys.
+pub async fn read_label_list_postings(
+    store: &dyn IndexStore,
+    label_type: &DataType,
+    labels: &[ScalarValue],
+) -> Result<Vec<StoredPostingStatistics>> {
+    if labels
+        .iter()
+        .any(|label| label.is_null() || label.data_type() != *label_type)
+    {
+        return Err(Error::invalid_input(format!(
+            "expected non-null LabelList keys of type {label_type}"
+        )));
+    }
+    let reader = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+    let keys = dictionary(
+        reader.as_ref(),
+        BITMAP_LOOKUP_NAME,
+        "keys",
+        label_type,
+        "bitmaps",
+        |_| true,
+    )
+    .await?;
+    read_posting_statistics(
+        reader.as_ref(),
+        BITMAP_LOOKUP_NAME,
+        "bitmaps",
+        labels
+            .iter()
+            .map(|label| keys.keys.get(&OrderableScalarValue(label.clone())).copied())
+            .collect(),
+        store.io_parallelism(),
+        |value| {
+            super::bitmap::deserialize_bitmap(value, BITMAP_LOOKUP_NAME)?
+                .len()
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BITMAP_LOOKUP_NAME,
+                        "bitmap has non-enumerable memberships",
+                    )
+                })
+        },
+    )
+    .await
 }
 
 async fn read_list_nulls(
@@ -688,7 +1103,7 @@ fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
 /// Sort unnested `(label, row_addr)` pairs by label so that
 /// [`build_index_map`] can stream one label at a time.
 ///
-/// This is DataFusion's sort, so it spills under `LANCE_MEM_POOL_SIZE` to
+/// This is DataFusion's sort, so it spills under its memory budget to
 /// `LANCE_MAX_TEMP_DIRECTORY_SIZE` rather than through a mechanism belonging to
 /// this index. `JsonIndexPlugin::sort_stream_by_value` sorts its training
 /// stream the same way. Note this is a full blocking sort, which buffers or
@@ -703,8 +1118,8 @@ fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
 /// training scan produces.
 ///
 /// `mem_pool_size`, when set, overrides the session's memory pool for this
-/// sort instead of leaving it to `LANCE_MEM_POOL_SIZE`. Production callers
-/// pass `None`; the spilling-equivalence test passes an explicit size so it
+/// sort instead of leaving it to `LANCE_MEM_POOL_SIZE` or the cgroup-aware
+/// default. Production callers pass `None`; the spill test sets an explicit size so it
 /// can force a spill without mutating the process-wide environment variable
 /// that every other cached session shares.
 ///
@@ -714,14 +1129,25 @@ fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
 /// `_`; the spilling-equivalence test uses it to confirm a forced-spill build
 /// actually spilled, rather than trusting the pool-size math alone.
 fn sort_labels_by_value(
-    unnested: SendableRecordBatchStream,
+    data: SendableRecordBatchStream,
+    list_nulls: Arc<Mutex<RowAddrTreeMap>>,
     mem_pool_size: Option<u64>,
+    memory_limit: Option<u64>,
 ) -> Result<(SendableRecordBatchStream, Arc<dyn ExecutionPlan>)> {
     let mut options = LanceExecutionOptions {
         use_spilling: true,
         mem_pool_size,
         ..Default::default()
     };
+    if let Some(limit) = memory_limit
+        && mem_pool_size.is_none()
+        && !std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok())
+        && options.use_spilling()
+    {
+        // The DataFusion pool covers reservations for this sort alone. Leave
+        // room for the reader, bitmap writer, and memory outside reservations.
+        options.mem_pool_size = Some(options.mem_pool_size().min((limit / 4).max(1)));
+    }
 
     // Keep each input batch within one sorted output chunk. DataFusion's
     // in-memory merge reserves comparison keys as it reads each chunk;
@@ -729,25 +1155,19 @@ fn sort_labels_by_value(
     let chunk_rows = new_session_config(&options).batch_size();
     // Pin the sort's chunk size to the split's, so the two cannot drift apart.
     options.batch_size = Some(chunk_rows);
-    let schema = unnested.schema();
-    let pieces = unnested
-        .map_ok(move |batch| {
-            let num_rows = batch.num_rows();
-            if num_rows <= chunk_rows {
-                return Either::Left(futures::stream::once(std::future::ready(Ok(batch))));
-            }
-            Either::Right(futures::stream::iter(
-                (0..num_rows).step_by(chunk_rows).map(move |offset| {
-                    // Copy the slice so memory accounting excludes the parent's
-                    // unused buffers.
-                    let piece = batch.slice(offset, chunk_rows.min(num_rows - offset));
-                    deep_copy_batch_sliced(&piece).map_err(DataFusionError::from)
-                }),
-            ))
-        })
-        .try_flatten();
-    let unnested: SendableRecordBatchStream =
-        Box::pin(RecordBatchStreamAdapter::new(schema, pieces));
+    // Leave room for sort and merge overhead. Apply the byte limit before
+    // copying labels, even when the row count is already within one chunk.
+    let max_batch_bytes = (options.mem_pool_size() / 6).max(1) as usize;
+    let max_singleton_bytes = options
+        .use_spilling()
+        .then(|| usize::try_from(options.mem_pool_size()).unwrap_or(usize::MAX));
+    let unnested = unnest_labels(
+        data,
+        list_nulls,
+        chunk_rows,
+        max_batch_bytes,
+        max_singleton_bytes,
+    )?;
 
     let input: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::new(unnested));
     // Resolved by name: `Column::evaluate` only bounds-checks the index it is
@@ -763,14 +1183,7 @@ fn sort_labels_by_value(
         },
     };
 
-    // The row cap alone cannot bound bytes when label widths vary. DataFusion
-    // must reserve space for each incoming batch even with spilling enabled.
-    // Cap batches at a sixth of the pool to leave room for sort/merge overhead.
-    let max_batch_bytes = (options.mem_pool_size() / 6).max(1) as usize;
-    let capped: Arc<dyn ExecutionPlan> =
-        Arc::new(HardCapBatchSizeExec::new(input, max_batch_bytes));
-
-    let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+    let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), input));
     let stream = execute_plan(sorted.clone(), options)?;
     Ok((stream, sorted))
 }
@@ -789,9 +1202,14 @@ async fn write_label_list_index(
     value_type: &DataType,
     sorted_labels: SendableRecordBatchStream,
     old_segments: Vec<OldSegment<'_>>,
+    memory_limit: Option<u64>,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
-    let mut writer = new_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type).await?;
+    // The sort is still streaming when postings start to accumulate. Tightening
+    // writer staging and encoder cache under small cgroups avoids overlapping peaks.
+    let mut writer =
+        new_bounded_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type, memory_limit)
+            .await?;
     build_index_map(sorted_labels, old_segments, &mut writer, ROW_ADDR).await?;
     writer
         .add_global_buffer(
@@ -823,17 +1241,23 @@ async fn train_label_list_index_with_plan(
     progress: &dyn crate::progress::IndexBuildProgress,
 ) -> Result<(IndexFile, Arc<dyn ExecutionPlan>)> {
     let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
-    let data = unnest_labels(data, list_nulls.clone(), ROW_ADDR)?;
-    let value_type = data.schema().field(0).data_type().clone();
-    let (sorted, sort_plan) = sort_labels_by_value(data, mem_pool_size)?;
+    let memory_limit = cgroup_memory_limit_bytes();
+    let (sorted, sort_plan) =
+        sort_labels_by_value(data, list_nulls.clone(), mem_pool_size, memory_limit)?;
+    let value_type = sorted.schema().field(0).data_type().clone();
     let sorted = crate::progress::stage_until_first_batch(progress, "sort_values", sorted).await?;
 
     progress
         .stage_start("write_label_list_index", None, "files")
         .await?;
-    let file = write_label_list_index(index_store, &value_type, sorted, Vec::new(), || {
-        list_nulls.lock().unwrap().clone()
-    })
+    let file = write_label_list_index(
+        index_store,
+        &value_type,
+        sorted,
+        Vec::new(),
+        memory_limit,
+        || list_nulls.lock().unwrap().clone(),
+    )
     .await?;
     progress.stage_complete("write_label_list_index").await?;
     Ok((file, sort_plan))
@@ -1114,6 +1538,14 @@ impl ScalarIndexPlugin for LabelListIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         LABEL_LIST_INDEX_VERSION
     }
@@ -1149,6 +1581,18 @@ impl ScalarIndexPlugin for LabelListIndexPlugin {
     }
 
     fn supports_batch_row_id_remapping(&self) -> bool {
+        true
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(LABEL_LIST_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
         true
     }
 
@@ -1225,7 +1669,7 @@ mod tests {
     use lance_core::utils::row_addr_remap::RowAddrRemap;
     use std::collections::BTreeMap;
 
-    use std::sync::atomic::Ordering;
+    use std::{ops::Range, sync::atomic::Ordering, time::Duration};
 
     use arrow_array::builder::{GenericListBuilder, LargeListBuilder, ListBuilder, StringBuilder};
     use arrow_schema::SchemaRef;
@@ -1233,6 +1677,7 @@ mod tests {
     use lance_core::cache::CacheCodec;
     use lance_core::utils::address::RowAddress;
     use rstest::rstest;
+    use tokio::{sync::Notify, time::timeout};
 
     use super::super::bitmap::BitmapIndexState;
     use super::super::btree::OrderableScalarValue;
@@ -1240,6 +1685,7 @@ mod tests {
     use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
     use crate::progress::NoopIndexBuildProgress;
     use crate::scalar::bitmap::test_util::{self, row_addrs};
+    use crate::scalar::{IndexReader, budget_test_util::budgeted};
     use lance_core::utils::tempfile::TempObjDir;
 
     #[rstest]
@@ -1809,6 +2255,248 @@ mod tests {
             2,
             "the search must stop after the label that empties the intersection"
         );
+    }
+
+    #[rstest]
+    #[case::missing_last(["a", "missing"])]
+    #[case::missing_first(["missing", "a"])]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_has_all_missing_key_skips_postings(#[case] labels: [&str; 2]) {
+        let rows = [
+            (0, Some(vec![Some("a".into()), None])),
+            (1, None),
+            (2, Some(vec![])),
+        ];
+        let (_dir, index) = build_label_list_segment(&rows).await;
+        let query = LabelListQuery::HasAllLabels(
+            labels
+                .map(|label| ScalarValue::Utf8(Some(label.into())))
+                .to_vec(),
+        );
+        for track_nulls in [false, true] {
+            let metrics = LocalMetricsCollector::default();
+            let SearchResult::Exact(found) = index
+                .search_with_options(
+                    &query,
+                    SearchOptions::default().with_track_nulls(track_nulls),
+                    &metrics,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("label-list search must be exact");
+            };
+            assert!(found.true_rows().is_empty());
+            assert_eq!(
+                row_addrs(found.null_rows()),
+                if track_nulls { vec![1] } else { vec![] }
+            );
+            assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_has_any_labels_unions_distinct_postings_with_a_budget() {
+        let rows = [
+            (0, Some(vec![Some("a".into()), None])),
+            (1, Some(vec![Some("b".into())])),
+            (2, Some(vec![Some("a".into()), Some("b".into())])),
+            (3, None),
+            (4, Some(vec![Some("other".into())])),
+        ];
+        let (_dir, index) = build_label_list_segment(&rows).await;
+        let query = LabelListQuery::HasAnyLabel(
+            ["b", "a", "missing", "a"]
+                .map(|label| ScalarValue::Utf8(Some(label.into())))
+                .to_vec(),
+        );
+        let (budget, metrics) = budgeted();
+        let SearchResult::Exact(found) =
+            timeout(Duration::from_secs(5), index.search(&query, &metrics))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![0, 1, 2]);
+        assert_eq!(row_addrs(found.null_rows()), vec![3]);
+        assert!(budget.stats().peak_reserved_bytes > 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_parallel_labels_release_the_read_window() {
+        use arrow_array::Int32Array;
+
+        use crate::scalar::budget_test_util::PausedBitmapLoads;
+
+        let postings = [17u64, 23].map(|row| {
+            let mut result = RowAddrTreeMap::default();
+            result.insert(row);
+            result
+        });
+        let (_directory, store) =
+            test_util::full_zip_posting_store(Arc::new(Int32Array::from(vec![7, 9])), &postings)
+                .await;
+        let paused = Arc::new(PausedBitmapLoads::new());
+        let cache = LanceCache::with_backend(paused.clone());
+        let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+        let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
+        let (budget, metrics) = budgeted();
+        let (width, charge) = index
+            .values_index
+            .parallel_posting_reads(&[0, 1], UNION_POSTING_READS, &metrics)
+            .await
+            .unwrap()
+            .expect("the native fixture must qualify for parallel reads");
+        assert_eq!(width, 2);
+        let query = LabelListQuery::HasAnyLabel(vec![7.into(), 9.into()]);
+        let mut search = Box::pin(index.search(&query, &metrics));
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("label reads completed before cancellation: {result:?}"),
+                started = paused.started.acquire_many(2) => started.unwrap().forget(),
+            }
+        })
+        .await
+        .expect("both label reads must be in flight");
+        assert_eq!(budget.reserved_bytes(), charge);
+        drop(search);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        paused.resume.add_permits(2);
+        let SearchResult::Exact(found) =
+            timeout(Duration::from_secs(5), index.search(&query, &metrics))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![17, 23]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_has_all_present_posting_error_and_cancellation_release_budget() {
+        #[derive(Clone, Copy)]
+        enum PostingRead {
+            Pause,
+            Fail,
+            Pass,
+        }
+
+        struct ControlledReader {
+            inner: Arc<dyn IndexReader>,
+            mode: Mutex<PostingRead>,
+            started: Notify,
+        }
+
+        #[async_trait]
+        impl IndexReader for ControlledReader {
+            async fn read_record_batch(&self, n: u64, size: u64) -> Result<RecordBatch> {
+                self.inner.read_record_batch(n, size).await
+            }
+            async fn estimate_read(
+                &self,
+                ranges: &[Range<usize>],
+                columns: Option<&[&str]>,
+            ) -> Result<u64> {
+                self.inner.estimate_read(ranges, columns).await
+            }
+            async fn read_range(
+                &self,
+                range: Range<usize>,
+                columns: Option<&[&str]>,
+            ) -> Result<RecordBatch> {
+                assert_eq!(columns, Some(["bitmaps"].as_slice()));
+                let mode = *self.mode.lock().unwrap();
+                match mode {
+                    PostingRead::Pause => {
+                        self.started.notify_one();
+                        std::future::pending().await
+                    }
+                    PostingRead::Fail => Err(Error::io("injected posting read failure")),
+                    PostingRead::Pass => self.inner.read_range(range, columns).await,
+                }
+            }
+            async fn num_batches(&self, size: u64) -> u32 {
+                self.inner.num_batches(size).await
+            }
+            fn num_rows(&self) -> usize {
+                self.inner.num_rows()
+            }
+            fn schema(&self) -> &lance_core::datatypes::Schema {
+                self.inner.schema()
+            }
+        }
+
+        let (_dir, store) = test_util::index_store();
+        let rows = [(0, Some(vec![Some("a".into()), Some("b".into())]))];
+        train_label_list_index(
+            sample_rows_to_stream(&rows),
+            store.as_ref(),
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        let index = LabelListIndex::load(store.clone(), None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        // Intercept the posting read itself, even if the file reader can satisfy
+        // that range from bytes it already prefetched while opening the file.
+        let reader = Arc::new(ControlledReader {
+            inner: store.open_index_file(BITMAP_LOOKUP_NAME).await.unwrap(),
+            mode: Mutex::new(PostingRead::Pause),
+            started: Notify::new(),
+        });
+        test_util::set_posting_reader(&index.values_index, reader.clone()).await;
+        let query = LabelListQuery::HasAllLabels(
+            ["a", "b"]
+                .map(|label| ScalarValue::Utf8(Some(label.into())))
+                .to_vec(),
+        );
+        let (budget, metrics) = budgeted();
+        let mut search = Box::pin(index.search(&query, &metrics));
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("posting completed before cancellation: {result:?}"),
+                _ = reader.started.notified() => {},
+            }
+        })
+        .await
+        .expect("posting did not start");
+        assert!(budget.reserved_bytes() > 0);
+        drop(search);
+        assert_eq!(budget.reserved_bytes(), 0);
+        *reader.mode.lock().unwrap() = PostingRead::Fail;
+        let failure = timeout(Duration::from_secs(5), index.search(&query, &metrics))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(failure, Error::IO { .. }), "{failure}");
+        assert!(
+            failure
+                .to_string()
+                .contains("injected posting read failure"),
+            "{failure}"
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+        *reader.mode.lock().unwrap() = PostingRead::Pass;
+        let SearchResult::Exact(found) =
+            timeout(Duration::from_secs(5), index.search(&query, &metrics))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![0]);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     /// `remap` carries `list_nulls` in a global buffer written through the
@@ -2425,6 +3113,370 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(read_index_contents(store.as_ref()).await, expected);
+    }
+
+    #[rstest]
+    #[case::list(ListBuilder::new(StringBuilder::new()))]
+    #[case::large_list(LargeListBuilder::new(StringBuilder::new()))]
+    #[tokio::test]
+    async fn test_unnest_splits_wide_labels_before_copying<O: OffsetSizeTrait>(
+        #[case] mut lists: GenericListBuilder<O, StringBuilder>,
+    ) {
+        const MAX_ROWS: usize = 64;
+        const MAX_BYTES: usize = 2_000;
+        const FIRST: u64 = 11;
+        const LAST: u64 = (1 << 32) + 7;
+        let wide_label = "x".repeat(512);
+
+        lists.values().append_value("outside the slice");
+        lists.append(true);
+        for _ in 0..10 {
+            lists.values().append_value(&wide_label);
+        }
+        lists.append(true);
+        lists.values().append_value("masked");
+        lists.append(false);
+        lists.values().append_null();
+        lists.values().append_value("tail");
+        lists.append(true);
+        let input = lists.finish().slice(1, 3);
+        lists.append(false);
+        lists.append(true);
+        let tail = lists.finish();
+
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(input) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![FIRST, 25, LAST]))),
+        ])
+        .unwrap();
+        let tail = RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                Arc::new(tail),
+                Arc::new(UInt64Array::from(vec![LAST + 2, LAST + 3])),
+            ],
+        )
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch), Ok(tail)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches =
+            unnest_labels(input, list_nulls.clone(), MAX_ROWS, MAX_BYTES, None).unwrap();
+        let mut pairs = Vec::new();
+        while let Some(batch) = batches.try_next().await.unwrap() {
+            if pairs.is_empty() {
+                assert_eq!(batch.num_rows(), 3);
+            }
+            let bytes: usize = batch
+                .columns()
+                .iter()
+                .map(|col| col.get_buffer_memory_size())
+                .sum();
+            assert!(bytes <= MAX_BYTES);
+            let values = batch[VALUE_COLUMN_NAME].as_string::<i32>();
+            let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+            pairs.extend(
+                values
+                    .iter()
+                    .zip(addresses.values())
+                    .map(|(value, address)| (value.map(str::to_owned), *address)),
+            );
+        }
+        let mut expected = vec![(Some(wide_label), FIRST); 10];
+        expected.extend([(None, LAST), (Some("tail".to_string()), LAST)]);
+        assert_eq!(pairs, expected);
+        assert_eq!(
+            *list_nulls.lock().unwrap(),
+            [25, LAST + 2].into_iter().collect::<RowAddrTreeMap>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unnest_alternating_masked_null_gaps_bound_identifier_capacity() {
+        const PAIRS: usize = 64;
+        const MAX_ROWS: usize = 8_192;
+        const MAX_BYTES: usize = 1 << 20;
+
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        let mut row_ids = Vec::with_capacity(PAIRS * 2);
+        let mut expected_pairs = Vec::with_capacity(PAIRS);
+        let mut expected_nulls = RowAddrTreeMap::new();
+        for i in 0..PAIRS {
+            let valid_row = (i * 2) as u64;
+            let null_row = (i * 2 + 1) as u64;
+            let label = format!("k{i}");
+            lists.values().append_value(&label);
+            lists.append(true);
+            row_ids.push(valid_row);
+            expected_pairs.push((Some(label), valid_row));
+
+            // Null list with one physical masked child slot.
+            lists.values().append_value("masked");
+            lists.append(false);
+            row_ids.push(null_row);
+            expected_nulls.insert(null_row);
+        }
+
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(lists.finish()) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(row_ids))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches =
+            unnest_labels(input, list_nulls.clone(), MAX_ROWS, MAX_BYTES, None).unwrap();
+        let mut actual_pairs = Vec::new();
+        while let Some(out) = batches.try_next().await.unwrap() {
+            assert_eq!(out.num_rows(), 1);
+            // Must reserve for the 1-element visible run, not the 8,192-row cap (64 KiB).
+            let id_bytes = out[ROW_ADDR].get_buffer_memory_size();
+            assert!(
+                id_bytes <= 64,
+                "identifier buffer amplified across null gap: {id_bytes} bytes for 1 row"
+            );
+            let values = out[VALUE_COLUMN_NAME].as_string::<i32>();
+            let addresses = out[ROW_ADDR].as_primitive::<UInt64Type>();
+            actual_pairs.push((values.value(0).to_string().into(), addresses.value(0)));
+        }
+        assert_eq!(actual_pairs, expected_pairs);
+        assert_eq!(*list_nulls.lock().unwrap(), expected_nulls);
+    }
+
+    #[tokio::test]
+    async fn test_oversized_singleton_errors_before_copy_and_fits_pool_zero_copy() {
+        // Case 1: Single label larger than the sort pool fails fast with ResourcesExhausted.
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        lists.values().append_value("x".repeat(2_048));
+        lists.append(true);
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(lists.finish()) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![7_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch.clone())]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256, Some(1_024)).unwrap();
+        let err = batches.try_next().await.unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+
+        // Also verify full train_label_list_index_with_plan surfaces a controlled error.
+        let (_dir, store) = test_util::index_store();
+        let train_input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let train_err = train_label_list_index_with_plan(
+            train_input,
+            store.as_ref(),
+            Some(1_024),
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            train_err.to_string().contains("exceeding sort memory pool"),
+            "unexpected training error: {train_err}"
+        );
+
+        // Case 2: Singleton > max_bytes but <= pool with parent <= pool reuses the slice zero-copy.
+        let mut lists = ListBuilder::with_capacity(StringBuilder::with_capacity(1, 512), 1);
+        lists.values().append_value("y".repeat(512));
+        lists.append(true);
+        let list_array = lists.finish();
+        assert!(list_array.values().get_array_memory_size() <= 1_024);
+        let orig_ptr = list_array.values().as_string::<i32>().value_data().as_ptr();
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(list_array) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![9_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256, Some(1_024)).unwrap();
+        let out = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(out.num_rows(), 1);
+        assert_eq!(
+            out[VALUE_COLUMN_NAME]
+                .as_string::<i32>()
+                .value_data()
+                .as_ptr(),
+            orig_ptr,
+            "oversized singleton within pool should avoid doubling buffer"
+        );
+        assert!(batches.try_next().await.unwrap().is_none());
+
+        // Case 3: Singleton > max_bytes and <= pool, but parent buffer > pool:
+        // must fail fast with ResourcesExhausted instead of copying while parent is live.
+        let mut lists = ListBuilder::with_capacity(StringBuilder::with_capacity(3, 1_536), 3);
+        for _ in 0..3 {
+            lists.values().append_value("z".repeat(512));
+            lists.append(true);
+        }
+        let list_array = lists.finish();
+        assert!(list_array.values().get_array_memory_size() > 1_024);
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(list_array) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![1_u64, 2, 3]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256, Some(1_024)).unwrap();
+        let err = batches.try_next().await.unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted when oversized singleton cannot detach zero-copy, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unnest_compacts_short_byte_view_slices_from_large_buffers() {
+        const TOTAL_ITEMS: usize = 256;
+        let large_padding = "p".repeat(512);
+
+        // Utf8View: short visible slice backed by a >128 KiB buffer.
+        let mut str_items: Vec<String> = (0..TOTAL_ITEMS)
+            .map(|i| format!("{i:04}_{large_padding}"))
+            .collect();
+        str_items[10] = "visible_label_alpha_01".to_string();
+        str_items[11] = "visible_label_beta_02".to_string();
+        let full_str_views = arrow_array::StringViewArray::from_iter_values(&str_items);
+        let sliced_str_views: ArrayRef = Arc::new(full_str_views.slice(10, 2));
+        assert!(sliced_str_views.get_array_memory_size() > 64 * 1024);
+
+        let str_list = arrow_array::ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8View, true)),
+            arrow::buffer::OffsetBuffer::from_lengths([2]),
+            sliced_str_views,
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(str_list) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![42_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        // Even with a large max_bytes ceiling, unreferenced view buffer bytes must be compacted.
+        let mut batches = unnest_labels(input, list_nulls, 64, 256 * 1024, None).unwrap();
+        let out = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(out.num_rows(), 2);
+        assert!(
+            out[VALUE_COLUMN_NAME].get_array_memory_size() < 2_048,
+            "Utf8View slice retained oversized backing buffer: {} bytes",
+            out[VALUE_COLUMN_NAME].get_array_memory_size()
+        );
+        let vals = out[VALUE_COLUMN_NAME].as_string_view();
+        assert_eq!(vals.value(0), "visible_label_alpha_01");
+        assert_eq!(vals.value(1), "visible_label_beta_02");
+        assert!(batches.try_next().await.unwrap().is_none());
+
+        // BinaryView: short visible slice backed by a >128 KiB buffer.
+        let bin_items: Vec<Vec<u8>> = str_items.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let full_bin_views =
+            arrow_array::BinaryViewArray::from_iter_values(bin_items.iter().map(|v| v.as_slice()));
+        let sliced_bin_views: ArrayRef = Arc::new(full_bin_views.slice(10, 2));
+        assert!(sliced_bin_views.get_array_memory_size() > 64 * 1024);
+
+        let bin_list = arrow_array::ListArray::try_new(
+            Arc::new(Field::new("item", DataType::BinaryView, true)),
+            arrow::buffer::OffsetBuffer::from_lengths([2]),
+            sliced_bin_views,
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(bin_list) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![99_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256 * 1024, None).unwrap();
+        let out = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(out.num_rows(), 2);
+        assert!(
+            out[VALUE_COLUMN_NAME].get_array_memory_size() < 2_048,
+            "BinaryView slice retained oversized backing buffer: {} bytes",
+            out[VALUE_COLUMN_NAME].get_array_memory_size()
+        );
+        let vals = out[VALUE_COLUMN_NAME].as_binary_view();
+        assert_eq!(vals.value(0), b"visible_label_alpha_01");
+        assert_eq!(vals.value(1), b"visible_label_beta_02");
+        assert!(batches.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_bounded_writer_merges_new_postings_and_list_nulls() {
+        let (_source_dir, source) = build_label_list_segment(&[
+            (0, Some(vec![Some("a".into()), Some("c".into())])),
+            (1, None),
+        ])
+        .await;
+        let new_rows = [
+            (4, Some(vec![Some("a".into()), Some("b".into()), None])),
+            (5, None),
+        ];
+        let new_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let (sorted, _) = sort_labels_by_value(
+            sample_rows_to_stream(&new_rows),
+            new_nulls.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        let (_dest_dir, dest) = test_util::index_store();
+        // A 64-byte staging target forces consecutive keys into separate batches.
+        write_label_list_index(
+            dest.as_ref(),
+            &DataType::Utf8,
+            sorted,
+            vec![OldSegment {
+                index: &source.values_index,
+                filter: None,
+            }],
+            Some(4096),
+            || source.list_nulls.as_ref().clone() | &*new_nulls.lock().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_index_contents(dest.as_ref()).await,
+            IndexContents {
+                labels: vec![
+                    (None, vec![4]),
+                    (Some("a".into()), vec![0, 4]),
+                    (Some("b".into()), vec![4]),
+                    (Some("c".into()), vec![0]),
+                ],
+                list_nulls: vec![1, 5],
+            }
+        );
     }
 
     /// A null element has a posting, a null list is recorded in the list-null

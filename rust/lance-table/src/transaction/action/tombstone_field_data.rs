@@ -3,7 +3,7 @@
 
 //! Tombstone the data-file binding of committed fields within one fragment.
 
-use super::apply::{ApplyState, TOMBSTONED_FIELD};
+use super::apply::{ApplyError, ApplyResult, TOMBSTONED_FIELD, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
@@ -24,21 +24,53 @@ use std::collections::HashSet;
 /// of its fields still in the schema.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct TombstoneFieldData {
-    pub fragment: Ref,
-    /// The fields whose current backing is tombstoned.
-    pub field_ids: Vec<FieldRef>,
-    /// `false` marks one half of a re-encode: every tombstoned field is
-    /// re-bound in this fragment by an [`AddDataFile`](super::AddDataFile) in
-    /// the same operation that is also `false`, holding the same base values.
-    /// Such a tombstone keeps the fields' overlays and index coverage, the
-    /// way a `DataReplacement` with `data_change` false does. `true` tombstones
-    /// the fields out of the fragment's overlays and withdraws every index on
-    /// them from the fragment.
-    pub data_change: bool,
+    fragment: Ref,
+    field_ids: Vec<FieldRef>,
+    data_change: bool,
 }
 
 impl TombstoneFieldData {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    /// Tombstone the current backing of `field_ids` in `fragment`, dropping
+    /// their values: the fields are tombstoned out of the fragment's overlays
+    /// and every index on them is withdrawn from the fragment.
+    pub fn new(fragment: Ref, field_ids: Vec<FieldRef>) -> Self {
+        Self::new_unchecked(fragment, field_ids, true)
+    }
+
+    /// Tombstone the current backing of `field_ids` in `fragment`, saying
+    /// whether their values change. `data_change = true` is the same as
+    /// [`new`](Self::new).
+    ///
+    /// `false` marks one half of a re-encode. Such a tombstone keeps the
+    /// fields' overlays and index coverage, the way a `DataReplacement` with
+    /// `data_change` false does.
+    ///
+    /// # Contract
+    ///
+    /// With `data_change = false` the caller certifies, and nothing downstream
+    /// checks, that each field is re-bound in this fragment by an
+    /// [`AddDataFile`](super::AddDataFile) in the same operation, also not a
+    /// data change, holding the same base values. Apply checks the re-binding
+    /// exists, not what it holds.
+    pub fn new_unchecked(fragment: Ref, field_ids: Vec<FieldRef>, data_change: bool) -> Self {
+        Self {
+            fragment,
+            field_ids,
+            data_change,
+        }
+    }
+
+    /// The fragment whose fields are tombstoned.
+    pub fn fragment(&self) -> Ref {
+        self.fragment
+    }
+
+    /// The fields whose current backing is tombstoned.
+    pub fn field_ids(&self) -> &[FieldRef] {
+        &self.field_ids
+    }
+
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let fragment_id = state.resolve_fragment(self.fragment)?;
         if self.data_change {
             state.reject_data_change_to_rearranged(fragment_id, "TombstoneFieldData")?;
@@ -47,12 +79,13 @@ impl TombstoneFieldData {
             .field_ids
             .iter()
             .map(|field| state.resolve_schema_field(*field, "TombstoneFieldData"))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let schema_field_ids: HashSet<i32> = state
             .schema()
             .fields_pre_order()
             .map(|field| field.id)
             .collect();
+        let (read_version, new_version) = (state.read_version(), state.new_version());
         let fragment = state.fragment_mut(fragment_id, "TombstoneFieldData")?;
 
         let mut found: HashSet<i32> = HashSet::with_capacity(field_ids.len());
@@ -65,13 +98,13 @@ impl TombstoneFieldData {
             // file's fields, so tombstoning one slot would decode its siblings
             // from the wrong pages. Like `DataReplacement`, a V1 file is only
             // replaced whole.
-            if file.file_version()? == ConcreteFileVersion::V1 {
+            if file.file_version().map_err(ApplyError::Unsupported)? == ConcreteFileVersion::V1 {
                 if let Some(live) = file
                     .fields
                     .iter()
                     .find(|id| !field_ids.contains(id) && schema_field_ids.contains(id))
                 {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "TombstoneFieldData for fragment {fragment_id} names fields \
                          {field_ids:?} of legacy V1 file {}, which also backs live field {live}; \
                          a V1 file's fields can only be tombstoned all together",
@@ -95,20 +128,34 @@ impl TombstoneFieldData {
             }
         }
         if let Some(field_id) = field_ids.iter().find(|id| !found.contains(*id)) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "TombstoneFieldData names field {field_id}, which no data file in fragment \
                  {fragment_id} backs"
             )));
         }
 
         if self.data_change {
-            // New values for these fields supersede any overlay still shadowing
-            // them, so the drop is not silently masked by stale overlay cells.
+            // New values for these fields supersede the overlays this operation
+            // read, and any it added itself, so the drop is not silently masked
+            // by stale overlay cells. An overlay committed concurrently is newer
+            // than what this operation read and stays on top, as it does over a
+            // legacy DataReplacement. The AddDataFile installing the new values
+            // still tombstones it, so footprints keep the two from commuting.
             let overlaid: Vec<u32> = field_ids
                 .iter()
                 .filter_map(|id| u32::try_from(*id).ok())
                 .collect();
-            crate::format::overlay::tombstone_overlay_fields(&mut fragment.overlays, &overlaid);
+            let mut overlays = Vec::with_capacity(fragment.overlays.len());
+            for overlay in fragment.overlays.drain(..) {
+                let mut one = vec![overlay];
+                if one[0].committed_version <= read_version
+                    || one[0].committed_version == new_version
+                {
+                    crate::format::overlay::tombstone_overlay_fields(&mut one, &overlaid);
+                }
+                overlays.extend(one);
+            }
+            fragment.overlays = overlays;
             state.rebind_fields(fragment_id, field_ids.iter().copied())?;
             state.note_value_change(fragment_id);
         }
@@ -120,17 +167,23 @@ impl TombstoneFieldData {
         Ok(())
     }
 
+    /// Whether the fields' values change. See
+    /// [`new_unchecked`](Self::new_unchecked).
     pub(super) fn is_data_change(&self) -> bool {
         self.data_change
     }
 
     /// The data of each named field in this fragment, and nothing else: another
-    /// field's data in the same fragment is untouched.
+    /// field's data in the same fragment is untouched. New values also
+    /// supersede the fields' overlays; see [`Footprint::supersede_overlays`].
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        footprint.write_field_data(
+            self.fragment,
+            self.field_ids.iter().copied(),
+            self.data_change,
+        );
         if self.data_change {
-            footprint.write_field_data(self.fragment, self.field_ids.iter().copied());
-        } else {
-            footprint.move_field_data(self.fragment, self.field_ids.iter().copied());
+            footprint.supersede_overlays(self.fragment, self.field_ids.iter().copied());
         }
     }
 }
@@ -149,15 +202,15 @@ impl TryFrom<pb_actions::TombstoneFieldData> for TombstoneFieldData {
     type Error = Error;
 
     fn try_from(message: pb_actions::TombstoneFieldData) -> Result<Self> {
-        Ok(Self {
-            fragment: required(message.fragment, "TombstoneFieldData.fragment")?.try_into()?,
-            field_ids: message
+        Ok(Self::new_unchecked(
+            required(message.fragment, "TombstoneFieldData.fragment")?.try_into()?,
+            message
                 .field_ids
                 .into_iter()
                 .map(FieldRef::try_from)
                 .collect::<Result<Vec<_>>>()?,
-            data_change: !message.data_unchanged,
-        })
+            !message.data_unchanged,
+        ))
     }
 }
 
@@ -168,28 +221,34 @@ mod tests {
     use crate::transaction::action::test_support::{
         added_field, apply, apply_with_indices, backed_manifest, one_column_file,
     };
-    use crate::transaction::action::{Action, AddDataFile, AddField};
-    use crate::transaction::test_support::{overlay_with_field, sample_index_metadata};
+    use crate::transaction::action::{Action, AddDataFile, AddField, CompositeOperation, UserStep};
+    use crate::transaction::test_support::{
+        default_build_config, overlay_with_field, sample_index_metadata,
+    };
+    use crate::transaction::{Operation, ReadVersionState, Transaction};
     use lance_file::version::ConcreteFileVersion;
     use rstest::rstest;
     use std::sync::Arc;
 
     fn tombstone_field_zero(data_change: bool) -> Action {
-        Action::TombstoneFieldData(TombstoneFieldData {
-            fragment: Ref::Committed(0),
-            field_ids: vec![FieldRef::Committed(0)],
+        Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
+            Ref::Committed(0),
+            vec![FieldRef::Committed(0)],
             data_change,
-        })
+        ))
     }
 
     fn rebind_field_zero(data_change: bool) -> Action {
-        Action::AddDataFile(AddDataFile {
-            fragment: Ref::Committed(0),
-            file: one_column_file("data/reencoded.lance"),
-            field_ids: vec![FieldRef::Committed(0)],
-            data_change,
-            base: None,
-        })
+        Action::AddDataFile(
+            AddDataFile::try_new_unchecked(
+                Ref::Committed(0),
+                one_column_file("data/reencoded.lance"),
+                vec![FieldRef::Committed(0)],
+                None,
+                data_change,
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -235,15 +294,14 @@ mod tests {
 
         let result = apply(
             &manifest,
-            vec![Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(0),
-                field_ids: tombstoned
+            vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(0),
+                tombstoned
                     .iter()
                     .copied()
                     .map(FieldRef::Committed)
                     .collect(),
-                data_change: true,
-            })],
+            ))],
         );
 
         match expected {
@@ -261,6 +319,50 @@ mod tests {
                 assert!(error.to_string().contains(message), "{error}");
             }
         }
+    }
+
+    /// New base values supersede the overlays the writer read, but an overlay
+    /// committed after it read is the newer value and stays, as legacy
+    /// `DataReplacement` keeps it.
+    #[test]
+    fn test_tombstone_field_data_keeps_overlays_committed_after_the_read_version() {
+        let mut read = backed_manifest();
+        read.version = 2;
+        let mut fragment = read.fragments[0].clone();
+        fragment.overlays = vec![overlay_with_field(0, 2)];
+        read.fragments = Arc::new(vec![fragment.clone()]);
+        let mut manifest = read.clone();
+        manifest.version = 3;
+        fragment.overlays.push(overlay_with_field(0, 3));
+        manifest.fragments = Arc::new(vec![fragment]);
+        let read_at_two = Transaction::new(
+            2,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "step",
+                vec![tombstone_field_zero(true)],
+            )])),
+            None,
+        );
+
+        let (next, _) = read_at_two
+            .build_manifest_with_read_version(
+                Some(&manifest),
+                vec![],
+                "tx.txn",
+                &default_build_config(),
+                Some(ReadVersionState {
+                    manifest: &read,
+                    indices: &[],
+                }),
+            )
+            .unwrap();
+
+        let versions: Vec<u64> = next.fragments[0]
+            .overlays
+            .iter()
+            .map(|overlay| overlay.committed_version)
+            .collect();
+        assert_eq!(versions, vec![3]);
     }
 
     #[test]
@@ -334,11 +436,10 @@ mod tests {
     fn test_tombstone_field_data_rejects_a_field_no_file_backs() {
         let error = apply(
             &backed_manifest(),
-            vec![Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(0),
-                field_ids: vec![FieldRef::Committed(7)],
-                data_change: true,
-            })],
+            vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(0),
+                vec![FieldRef::Committed(7)],
+            ))],
         )
         .unwrap_err();
 
@@ -353,23 +454,21 @@ mod tests {
         let next = apply(
             &backed_manifest(),
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("fresh"),
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(0),
-                    file: DataFile::new_unstarted("data/fresh.lance", ConcreteFileVersion::V1),
-                    field_ids: vec![FieldRef::Local(0)],
-                    data_change: true,
-                    base: None,
-                }),
-                Action::TombstoneFieldData(TombstoneFieldData {
-                    fragment: Ref::Committed(0),
-                    field_ids: vec![FieldRef::Local(0)],
-                    data_change: true,
-                }),
+                Action::AddField(AddField::new(0, added_field("fresh"))),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(0),
+                        DataFile::new_unstarted("data/fresh.lance", ConcreteFileVersion::V1),
+                        vec![FieldRef::Local(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(0),
+                    vec![FieldRef::Local(0)],
+                )),
             ],
         )
         .unwrap();

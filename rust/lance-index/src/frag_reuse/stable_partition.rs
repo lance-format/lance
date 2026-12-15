@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lance_core::Result;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::fragment_reuse::MappingReader;
+use lance_derive::async_trait;
 use lance_table::format::pb::fragment_reuse_index_details::FragmentDigest;
 use lance_table::system_index::frag_reuse::stable_partition;
 

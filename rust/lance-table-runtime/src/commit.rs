@@ -3,11 +3,13 @@
 
 //! Publish transactions over prewritten table fragments.
 
+mod artifacts;
 mod builder;
 mod create;
 mod detached;
 mod hooks;
 pub(crate) mod index;
+mod lineage;
 mod migration;
 mod publish;
 mod transaction;
@@ -18,17 +20,20 @@ pub mod conflict_resolver;
 #[doc(hidden)]
 pub mod retry;
 
-pub use builder::{BatchCommitResult, CommitBuilder, CommitDestination, DEFAULT_COMMIT_TIMEOUT};
-pub use hooks::CommitIndexHook;
-
+pub use artifacts::CommitArtifacts;
+pub(crate) use builder::validate_commit_handler_override;
+pub use builder::{
+    BatchCommitResult, CommitBuilder, CommitDecision, CommitDestination, DEFAULT_COMMIT_TIMEOUT,
+    PreparedCommit,
+};
 #[doc(hidden)]
-pub use builder::resolve_commit_handler;
-#[doc(hidden)]
+pub use builder::{can_retry_on_conflict, resolve_commit_handler, run_decision_loop};
 pub use create::{assign_new_table_field_ids, commit_new_dataset};
+pub use hooks::CommitIndexHook;
 #[doc(hidden)]
 pub use hooks::{CommitHooks, CommitLifecycleHook};
 #[doc(hidden)]
-pub use index::load_all_indices;
+pub use index::{load_all_indices, load_all_indices_from_metadata};
 #[doc(hidden)]
 pub use migration::{
     BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,
@@ -39,8 +44,12 @@ pub use publish::{
     MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,
     write_transaction_file,
 };
+pub(crate) use transaction::ManifestPublication;
 #[doc(hidden)]
-pub use transaction::{CommitTransactionOptions, ReclaimOnLoss, commit_transaction};
+pub use transaction::{
+    CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss, check_versions_since_read,
+    commit_attempt_budget, commit_transaction,
+};
 #[doc(hidden)]
 pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 

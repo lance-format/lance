@@ -52,6 +52,17 @@ fn commit_conflict_error(py: Python<'_>, err: &LanceError, retryable: bool) -> P
     }
 }
 
+pub(crate) fn io_or_commit_conflict(err: LanceError) -> PyErr {
+    match err.find_root() {
+        root @ (LanceError::RetryableCommitConflict { .. }
+        | LanceError::CommitConflict { .. }
+        | LanceError::IncompatibleTransaction { .. }) => {
+            Python::attach(|py| commit_conflict_error(py, root, commit_conflict_retryable(root)))
+        }
+        _ => PyIOError::new_err(err.to_string()),
+    }
+}
+
 /// Try to convert a NamespaceError to the corresponding Python exception.
 /// Returns the appropriate Python exception from lance_namespace.errors module.
 fn namespace_error_to_pyerr(py: Python<'_>, ns_err: &NamespaceError) -> PyErr {
@@ -98,10 +109,8 @@ fn namespace_error_to_pyerr(py: Python<'_>, ns_err: &NamespaceError) -> PyErr {
 pub trait PythonErrorExt<T> {
     /// Convert to a python error based on the Lance error type
     fn infer_error(self) -> PyResult<T>;
-    /// Convert to PyTimeoutError for `Error::Timeout`, otherwise PyIoError.
-    ///
-    /// Used by call sites that historically mapped every `lance::Error` to
-    /// PyIoError but should surface timeouts distinctly.
+    /// Preserve typed errors for duplicate appends, commit conflicts, and
+    /// timeouts. Map other errors to PyIOError.
     fn io_or_timeout_error(self) -> PyResult<T>;
     /// Convert commit conflicts to `CommitConflictError`, otherwise PyIoError.
     ///
@@ -153,6 +162,14 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
         let Err(err) = &self else {
             return Ok(self.unwrap());
         };
+        if let Some(version) = err.append_already_committed_version() {
+            return Python::attach(|py| {
+                let exception = PyModule::import(py, "lance.commit")?
+                    .getattr("AppendAlreadyCommittedError")?
+                    .call1((version,))?;
+                Err(PyErr::from_value(exception))
+            });
+        }
         match err.find_root() {
             LanceError::Timeout { .. } => Err(PyTimeoutError::new_err(err.to_string())),
             root @ (LanceError::RetryableCommitConflict { .. }
@@ -166,17 +183,6 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
     }
 
     fn io_or_commit_conflict_error(self) -> PyResult<T> {
-        let Err(err) = &self else {
-            return Ok(self.unwrap());
-        };
-        match err.find_root() {
-            root @ (LanceError::RetryableCommitConflict { .. }
-            | LanceError::CommitConflict { .. }
-            | LanceError::IncompatibleTransaction { .. }) => {
-                let retryable = commit_conflict_retryable(root);
-                Python::attach(|py| Err(commit_conflict_error(py, root, retryable)))
-            }
-            _ => Err(PyIOError::new_err(err.to_string())),
-        }
+        self.map_err(io_or_commit_conflict)
     }
 }

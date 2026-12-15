@@ -714,14 +714,10 @@ async fn test_merge_insert_subcols_v2_camel_case_column() {
 #[tokio::test]
 async fn test_merge_insert_subcols_v2_bloom_filter() {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
-                "lance-schema:unenforced-primary-key".to_string(),
-                "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+        Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )])),
         Field::new("value", DataType::UInt32, true),
         Field::new("tag", DataType::Utf8, true),
     ]));
@@ -742,14 +738,10 @@ async fn test_merge_insert_subcols_v2_bloom_filter() {
 
     // Partial source — only `id` and `value`, missing nullable `tag`.
     let partial_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
-                "lance-schema:unenforced-primary-key".to_string(),
-                "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+        Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )])),
         Field::new("value", DataType::UInt32, true),
     ]));
     let partial = RecordBatch::try_new(
@@ -1872,8 +1864,8 @@ async fn test_merge_insert_key_only_concurrent_write(
         .unwrap();
     // Compaction physically rewrites fragments, and on a
     // stable-row-id dataset the "id" BTree index stores row
-    // addresses. Unlike ZoneMap/BloomFilter/FM, BTree supports remap,
-    // so an eager compaction remaps it in place instead of dropping
+    // addresses. BTree supports eager remap, so compaction rewrites
+    // its stored addresses instead of dropping
     // its coverage of the rewritten fragment -- the in-place patch
     // below still finds the fragment covered and writes zero files.
     let commit = CommitBuilder::new(Arc::new(other.clone()))
@@ -2686,4 +2678,201 @@ async fn test_merge_insert_rewrite_columns_rejects_nested_blob() {
             "key {key} should hold a {expected_tag}-* blob, got {text}"
         );
     }
+}
+
+#[rstest]
+#[case::full_source(
+    record_batch!(("id", Int64, [2, 5]), ("a`b", Int64, [200, 500]), ("`c`", Utf8, ["X", "V"]))
+        .unwrap(),
+    record_batch!(
+        ("id", Int64, [1, 2, 3, 4, 5]),
+        ("a`b", Int64, [10, 200, 30, 40, 500]),
+        ("`c`", Utf8, ["w", "X", "y", "z", "V"])
+    )
+    .unwrap()
+)]
+#[case::source_without_quoted_name(
+    record_batch!(("id", Int64, [2, 5]), ("a`b", Int64, [200, 500])).unwrap(),
+    record_batch!(
+        ("id", Int64, [1, 2, 3, 4, 5]),
+        ("a`b", Int64, [10, 200, 30, 40, 500]),
+        ("`c`", Utf8, [Some("w"), Some("x"), Some("y"), Some("z"), None])
+    )
+    .unwrap()
+)]
+#[case::source_without_backtick_name(
+    record_batch!(("id", Int64, [2, 5]), ("`c`", Utf8, ["X", "V"])).unwrap(),
+    record_batch!(
+        ("id", Int64, [1, 2, 3, 4, 5]),
+        ("a`b", Int64, [Some(10), Some(20), Some(30), Some(40), None]),
+        ("`c`", Utf8, ["w", "X", "y", "z", "V"])
+    )
+    .unwrap()
+)]
+#[tokio::test]
+async fn test_merge_insert_literal_column_names(
+    #[case] source: RecordBatch,
+    #[case] expected: RecordBatch,
+) {
+    let data = record_batch!(
+        ("id", Int64, [1, 2, 3, 4]),
+        ("a`b", Int64, [10, 20, 30, 40]),
+        ("`c`", Utf8, ["w", "x", "y", "z"])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+
+    let actual = dataset
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn test_merge_insert_literal_column_names_delete_not_matched_by_source() {
+    let data = record_batch!(
+        ("id", Int64, [1, 2, 3, 4]),
+        ("a`b", Int64, [10, 20, 30, 40]),
+        ("note", Utf8, ["w", "x", "y", "z"])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let source = record_batch!(("id", Int64, [2, 3]), ("a`b", Int64, [200, 300])).unwrap();
+    let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+
+    let actual = dataset
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = record_batch!(
+        ("id", Int64, [2, 3]),
+        ("a`b", Int64, [200, 300]),
+        ("note", Utf8, ["x", "y"])
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+}
+
+/// A sparse update of an indexed table moves the matched rows rather than
+/// patching the column, which reads the columns the source omits.
+#[tokio::test]
+async fn test_merge_insert_literal_column_names_move_rows() {
+    let ids = Int64Array::from_iter_values(0..1000);
+    let data = RecordBatch::try_from_iter([
+        ("id", Arc::new(ids.clone()) as ArrayRef),
+        (
+            "a`b",
+            Arc::new(Int64Array::from_iter_values((0..1000).map(|id| id * 10))) as ArrayRef,
+        ),
+        ("value", Arc::new(ids.clone()) as ArrayRef),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let source = record_batch!(("id", Int64, [5]), ("value", Int64, [-5])).unwrap();
+    let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+
+    let actual = dataset
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut values = ids.values().to_vec();
+    values[5] = -5;
+    let expected = RecordBatch::try_new(
+        data.schema(),
+        vec![
+            data["id"].clone(),
+            data["a`b"].clone(),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
 }

@@ -9,11 +9,12 @@
 /// assert!(is_pwr_two(1));
 /// assert!(is_pwr_two(2));
 /// assert!(is_pwr_two(1024));
+/// assert!(!is_pwr_two(0));
 /// assert!(!is_pwr_two(3));
 /// assert!(!is_pwr_two(1000));
 /// ```
 pub fn is_pwr_two(n: u64) -> bool {
-    n & (n - 1) == 0
+    n.is_power_of_two()
 }
 
 /// Returns the number of padding bytes needed to align `n` to `ALIGN`.
@@ -116,6 +117,7 @@ mod tests {
     #[test]
     fn test_bit_utils() {
         // Test values not in doctests
+        assert!(!is_pwr_two(0));
         assert!(is_pwr_two(4));
         assert!(is_pwr_two(1024));
         assert!(!is_pwr_two(5));

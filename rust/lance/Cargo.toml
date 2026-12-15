@@ -21,6 +21,7 @@ ignored = ["tracing-chrome"]
 
 [dependencies]
 arc-swap = { workspace = true }
+async-channel.workspace = true
 lance-arrow = { workspace = true }
 lance-core = { workspace = true }
 lance-datafusion = { workspace = true }
@@ -48,6 +49,7 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 async-recursion.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -66,6 +68,7 @@ rustc-hash = "2.1"
 fst.workspace = true
 itertools.workspace = true
 moka.workspace = true
+metrics = { workspace = true, optional = true }
 num-traits.workspace = true
 object_store = { workspace = true }
 pin-project.workspace = true
@@ -91,6 +94,7 @@ snafu = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 permutation = { version = "0.4.0" }
 aws-sdk-dynamodb = { workspace = true, optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 tracing.workspace = true
@@ -127,7 +131,7 @@ tracing-mock.workspace = true
 env_logger.workspace = true
 tempfile.workspace = true
 test-log.workspace = true
-sha2.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-chrome = "0.7.1"
 rstest = { workspace = true }
 serial_test = { workspace = true }
@@ -178,8 +182,8 @@ tencent = ["lance-io/tencent", "lance-table-runtime/tencent"]
 goosefs = ["lance-io/goosefs", "lance-table-runtime/goosefs"]
 tos = ["lance-io/tos", "lance-table-runtime/tos"]
 huggingface = ["lance-io/huggingface", "lance-table-runtime/huggingface"]
-# Publish object store and memory metrics via the `metrics` crate.
-metrics = ["lance-core/metrics", "lance-io/metrics"]
+# Publish object store, memory and cleanup metrics via the `metrics` crate.
+metrics = ["dep:metrics", "lance-core/metrics", "lance-io/metrics"]
 geo = ["dep:lance-geo", "lance-datafusion/geo"]
 # Enable slow integration tests (disabled by default in CI)
 slow_tests = []
@@ -228,6 +232,10 @@ required-features = ["update-join-bench"]
 
 [[bench]]
 name = "scan"
+harness = false
+
+[[bench]]
+name = "deletion_scan"
 harness = false
 
 [[bench]]
@@ -399,5 +407,17 @@ harness = false
 name = "cleanup"
 harness = false
 
+[[bench]]
+name = "stable_row_ids"
+harness = false
+
+[[bench]]
+name = "srid_workloads"
+harness = false
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "fts_update"
+harness = false

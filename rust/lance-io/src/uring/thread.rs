@@ -413,7 +413,7 @@ pub(super) fn push_to_sq(
         (
             state.buffer[br..].as_mut_ptr(),
             request.offset + br as u64,
-            (request.length - br) as u32,
+            u32::try_from(request.length - br).unwrap_or(u32::MAX),
         )
     };
 

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod composition;
+mod total_hits;
 
 #[path = "dataset_index_json_recovery.rs"]
 mod json_recovery;
@@ -62,6 +63,7 @@ use lance_index::scalar::inverted::{
     query::{BooleanQuery, BoostQuery, MatchQuery, Occur, Operator, PhraseQuery},
     tokenizer::InvertedIndexParams,
 };
+use lance_index::scalar::json::JsonIndexParameters;
 use lance_index::scalar::registry::StoreBoundScalarIndexCacheEntry;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndex};
 use lance_index::{FtsPrewarmOptions, PrewarmOptions};
@@ -2488,6 +2490,65 @@ async fn test_multimatch_shared_prefilter_when_first_field_is_flat_only() {
 }
 
 #[tokio::test]
+async fn test_fuzzy_and_budget_preserves_exact_groups_across_index_coverage() {
+    // All neighbors sort before "alpa", which occurs only in the indexed fragment.
+    let indexed = arrow_array::record_batch!(
+        ("body", Utf8, ["alpa beta", "aapa", "abpa", "acpa"]),
+        ("title", Utf8, ["target", "other", "other", "other"])
+    )
+    .unwrap();
+    let batch_reader = |batch: RecordBatch| {
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)].into_iter(), schema)
+    };
+    let mut dataset = Dataset::write(batch_reader(indexed), "memory://", None)
+        .await
+        .unwrap();
+    create_fragmented_fts_index(&mut dataset, "body", true).await;
+    let tail =
+        arrow_array::record_batch!(("body", Utf8, ["adpa"]), ("title", Utf8, ["other"])).unwrap();
+    dataset.append(batch_reader(tail), None).await.unwrap();
+    create_fragmented_fts_index(&mut dataset, "title", true).await;
+
+    let mut previous = Vec::new();
+    for full in [false, true] {
+        if full {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        for terms in ["alpa beta", "beta alpa"] {
+            let query: FtsQuery = MatchQuery::new(terms.into())
+                .with_column(Some("body".into()))
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(1))
+                .with_max_expansions(2)
+                .into();
+            let plan = compound_fts_plan(&dataset, query.clone(), 10).await;
+            assert_eq!(plan.contains("FlatMatchQuery"), !full, "{plan}");
+            let hits = compound_fts_results(&dataset, query.clone(), Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+            assert!(hits[0].1 > 0.0);
+            if previous.is_empty() {
+                previous = hits;
+            } else {
+                assert_scored_rows_close("fair_fuzzy_budget", &hits, &previous);
+            }
+            let title: FtsQuery = MatchQuery::new("target".into())
+                .with_column(Some("title".into()))
+                .into();
+            let nested: FtsQuery =
+                BooleanQuery::new([(Occur::Must, query), (Occur::Must, title)]).into();
+            let hits = compound_fts_results(&dataset, nested, Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_multimatch_fields_have_independent_fuzzy_expansion_budgets() {
     let batch = arrow_array::record_batch!(
         ("title", Utf8, ["alpha", "nothing"]),
@@ -2539,7 +2600,7 @@ async fn test_multimatch_fields_have_independent_fuzzy_expansion_budgets() {
 }
 
 #[tokio::test]
-async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
+async fn test_auto_fuzziness_for_partial_indices() {
     let indexed = arrow_array::record_batch!(
         ("title", Utf8, ["alpha"]),
         ("body", Utf8, ["alpha"]),
@@ -2592,7 +2653,7 @@ async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
 
     for (case_name, query, expected_ids) in [
         ("match_exact", auto_match("ALPHA"), &[0, 1][..]),
-        ("match_typo", auto_match("alphx"), &[][..]),
+        ("match_typo", auto_match("alphx"), &[0, 1][..]),
         (
             "multimatch_exact",
             FtsQuery::MultiMatch(auto_multimatch("ALPHA")),
@@ -2601,7 +2662,7 @@ async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
         (
             "multimatch_typo",
             FtsQuery::MultiMatch(auto_multimatch("alphx")),
-            &[][..],
+            &[0, 1][..],
         ),
         (
             "nested_multimatch_exact",
@@ -2613,7 +2674,7 @@ async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
             "nested_multimatch_typo",
             BooleanQuery::new([(Occur::Must, FtsQuery::MultiMatch(auto_multimatch("alphx")))])
                 .into(),
-            &[][..],
+            &[0, 1][..],
         ),
     ] {
         let batch = dataset
@@ -7715,7 +7776,7 @@ impl SingleScalarContainerCacheBackend {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CacheBackend for SingleScalarContainerCacheBackend {
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
         self.inner.get(key, codec).await
@@ -8434,6 +8495,161 @@ async fn test_label_list_index_on_int32_items() {
             "{filter}: {plan}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_nested_index_sibling_projection() {
+    let nested = StructArray::from(vec![
+        (
+            Arc::new(Field::new("x", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![1, 2, 1, 2])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("text", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec!["one", "two", "three", "four"])) as ArrayRef,
+        ),
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("s", Arc::new(nested) as ArrayRef),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["s.x"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.project(&["s.text"])
+        .unwrap()
+        .filter("s.x = 1 AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains("projection=[id]"),
+        "{plan}"
+    );
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(result.column(0).as_string::<i32>().value(0), "three");
+}
+
+#[tokio::test]
+async fn test_projected_ngram_recheck_is_materialized_once() {
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..64)) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from_iter_values(
+                (0..64).map(|i| format!("needle {i}")),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 32,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::NGram,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.project(&["id", "text"])
+        .unwrap()
+        .filter("contains(text, 'needle') AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains("projection=[id, text]"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Take:"), "{plan}");
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 63);
+}
+
+#[tokio::test]
+async fn test_label_list_refine_projection_with_partial_coverage() {
+    let batch = |start: i32| {
+        let labels = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(7)]),
+            Some(vec![Some(9)]),
+            Some(vec![Some(7)]),
+        ]);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(start..start + 3)) as ArrayRef,
+            ),
+            ("labels", Arc::new(labels) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(batch(0), &dir, None).await.unwrap();
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset.append(batch(3), None).await.unwrap();
+
+    let mut scan = dataset.scan();
+    scan.project(&["id"])
+        .unwrap()
+        .filter("array_has(labels, 7) AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("LabelList") && plan.contains("projection=[id], num_fragments=2"),
+        "{plan}"
+    );
+    let result = scan.try_into_batch().await.unwrap();
+    let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 5]);
 }
 
 /// LabelList analogue: after prewarming, an `array_has_any` query against a
@@ -9360,10 +9576,7 @@ async fn stable_row_id_json_dataset(uri: &str) -> Dataset {
 }
 
 fn json_index_params(target_index_type: &str) -> ScalarIndexParams {
-    ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
-        "target_index_type": target_index_type,
-        "path": "val",
-    }))
+    JsonIndexParameters::new("val", ScalarIndexParams::new(target_index_type.to_string())).into()
 }
 
 /// Asserts the JSON index answers `json_get_int(json, 'val') = {val}` for each
@@ -9537,6 +9750,37 @@ async fn test_optimize_append_json_btree_preserves_float_type() {
     assert_eq!(indexed.num_rows(), baseline.num_rows());
 }
 
+/// The typed JSONPath functions are evaluated, not routed to a JSON index, and agree
+/// with the unindexed scan.
+#[tokio::test]
+async fn test_json_extract_typed_filters_ignore_json_index() {
+    let dataset = json_btree_dataset(
+        vec![
+            r#"{"val": 1, "user": {"name": "a", "score": 1.5, "ok": true}}"#,
+            r#"{"val": 2, "user": {"name": "b", "score": 2.5, "ok": false}}"#,
+            r#"{"val": 3, "user": {"name": "c"}}"#,
+            r#"{"val": 4}"#,
+        ],
+        "val",
+    )
+    .await;
+
+    for (predicate, expected) in [
+        ("json_extract_int(json, '$.val') >= 3", 2),
+        ("json_extract_string(json, '$.user.name') = 'b'", 1),
+        ("json_extract_float(json, '$.user.score') > 2", 1),
+        ("json_extract_bool(json, '$.user.ok')", 1),
+        ("json_extract_string(json, '$.user.missing') IS NULL", 4),
+    ] {
+        let mut scan = dataset.scan();
+        scan.filter(predicate).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("ScalarIndexQuery"), "{predicate}: {plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), expected, "{predicate}");
+    }
+}
+
 /// A JSON-wrapped zonemap answers in row addresses, which differ from stable
 /// row ids past fragment 0, so the wrapper must report its target's domain.
 #[tokio::test]
@@ -9561,78 +9805,134 @@ async fn test_json_zonemap_index_with_stable_row_ids() {
     assert_eq!(indexed.num_rows(), 6);
 }
 
-/// `json_extract` evaluates to serialized JSON text (`"click"`, `9`) while a JSON-path
-/// index stores decoded native values (`click`, `9`). The index must decline these
-/// predicates instead of answering them against a different representation.
-///
-/// The cases run sequentially rather than as separate `rstest` cases because each
-/// index build reserves a fixed slice of the shared DataFusion memory pool, and
-/// several concurrent builds exhaust it.
-///
+/// A JSON index stores decoded keys. Test both the physical plan and the result
+/// of comparing the original serialized text, including rows outside the index.
 /// Regression test for https://github.com/lance-format/lance/issues/8806.
 #[tokio::test]
 async fn test_json_extract_matches_unindexed_results() {
-    let cases = [
-        (
-            vec![
-                r#"{"val": "click"}"#,
-                r#"{"val": "view"}"#,
-                r#"{"val": "click"}"#,
-            ],
-            r#"json_extract(json, 'val') = '"click"'"#,
-        ),
-        (
-            vec![r#"{"val": "a"}"#, r#"{"val": "m"}"#, r#"{"val": "z"}"#],
-            r#"json_extract(json, 'val') > '"m"'"#,
-        ),
-        (
-            vec![r#"{"val": 9}"#, r#"{"val": 10}"#, r#"{"val": 9}"#],
-            "json_extract(json, 'val') = '9'",
-        ),
-        (
-            vec![r#"{"val": 9}"#, r#"{"val": 10}"#, r#"{"val": 100}"#],
-            "json_extract(json, 'val') < '100'",
-        ),
-    ];
+    let batch = json_batch(vec![
+        r#"{"payload":{"commits":[{"sha":"ab"},{"sha":"other"}]},"user":{"age":2},"user.age":9,"b":true,"f":2.0}"#,
+        r#"{"payload":{"commits":[{"sha":"ab!"}]},"user":{"age":10},"user.age":2,"b":false,"f":2}"#,
+        r#"{"payload":{"commits":[{"sha":null}]},"user":{"age":null},"b":null}"#,
+        r#"{"payload":{"commits":[]}}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
 
-    fn sorted_matches(batch: &RecordBatch) -> Vec<String> {
-        let mut rows = batch
-            .column_by_name("json")
-            .unwrap()
-            .as_string::<i32>()
-            .iter()
-            .map(|value| value.unwrap().to_string())
-            .collect::<Vec<_>>();
-        rows.sort();
-        rows
+    for (path, index) in [
+        ("$.payload.commits[0].sha", "sha_idx"),
+        ("$.user.age", "age_idx"),
+        ("$.b", "bool_idx"),
+        ("$.f", "float_idx"),
+    ] {
+        let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+            "target_index_type": "btree",
+            "path": path,
+        }));
+        dataset
+            .create_index(
+                &["json"],
+                IndexType::Scalar,
+                Some(index.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
     }
+    // The unindexed fragment also contains a numeric string on the indexed integer path.
+    let tail = json_batch(vec![
+        r#"{"payload":{"commits":[{"sha":"ab"}]},"user":{"age":"2"},"b":true}"#,
+    ]);
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+            None,
+        )
+        .await
+        .unwrap();
 
-    for (values, predicate) in cases {
-        let dataset = json_btree_dataset(values, "val").await;
-
-        let indexed = dataset
-            .scan()
-            .filter(predicate)
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let mut baseline_scan = dataset.scan();
-        baseline_scan.use_scalar_index(false);
-        let baseline = baseline_scan
-            .filter(predicate)
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-
-        // Guard against both scans matching nothing, which would pass vacuously.
-        assert!(baseline.num_rows() > 0, "no rows matched {predicate}");
-        assert_eq!(
-            sorted_matches(&indexed),
-            sorted_matches(&baseline),
-            "index changed results for {predicate}"
-        );
+    let sha = "json_extract(json, '$.payload.commits[0].sha')";
+    let age = "json_extract(json, '$.user.age')";
+    let flag = "json_extract(json, '$.b')";
+    let float = "json_extract(json, '$.f')";
+    for (predicate, index, expected_ids) in [
+        (format!(r#"{sha} = '"ab"'"#), Some("sha_idx"), vec![0, 4]),
+        // Four elements keep this as an IN expression after DataFusion simplification.
+        (
+            format!(r#"{sha} IN ('"ab"', '"ab!"', '"x"', '"y"')"#),
+            Some("sha_idx"),
+            vec![0, 1, 4],
+        ),
+        (format!("{age} = '2'"), Some("age_idx"), vec![0]),
+        // JSON whitespace decodes to the same value but does not match its serialized text.
+        (format!("{age} = ' 2'"), None, vec![]),
+        (format!("{flag} = 'true'"), Some("bool_idx"), vec![0, 4]),
+        // A closing quote sorts after '!', reversing the decoded string order.
+        (format!(r#"{sha} < '"ab"'"#), None, vec![1]),
+        (
+            format!(r#"{sha} BETWEEN '"ab!"' AND '"ab"'"#),
+            None,
+            vec![0, 1, 4],
+        ),
+        (format!("{age} > '10'"), None, vec![0, 2]),
+        // JSON null serializes as 'null'; the missing path yields SQL NULL.
+        (format!("{age} = 'null'"), None, vec![2]),
+        (format!("{age} IS NULL"), None, vec![3]),
+        (format!("NOT ({age} = '2')"), None, vec![1, 2, 4]),
+        (
+            format!("NOT ({age} = '2' OR {flag} = 'true')"),
+            None,
+            vec![1, 2],
+        ),
+        (
+            format!("{age} NOT IN ('2', '10', '20', '30')"),
+            None,
+            vec![2, 4],
+        ),
+        // Wrong JSON type for the index, including a match in the unindexed fragment.
+        (format!(r#"{age} = '"2"'"#), None, vec![4]),
+        (
+            format!(r#"{age} IN ('2', '"2"', '10', '20')"#),
+            None,
+            vec![0, 1, 4],
+        ),
+        // One Float64 key represents both serialized spellings.
+        (format!("{float} = '2.0'"), None, vec![0]),
+        (format!("{float} = '2'"), None, vec![1]),
+        (
+            "json_get_int(json, 'user.age') = 2".to_owned(),
+            None,
+            vec![1],
+        ),
+    ] {
+        for indexed in [false, true] {
+            let mut scan = dataset.scan();
+            scan.with_row_id()
+                .use_scalar_index(indexed)
+                .filter(&predicate)
+                .unwrap();
+            let plan = scan.explain_plan(false).await.unwrap();
+            if let Some(expected) = index.filter(|_| indexed) {
+                assert!(plan.contains(expected), "{predicate}: {plan}");
+            } else {
+                assert!(!plan.contains("ScalarIndexQuery"), "{predicate}: {plan}");
+            }
+            let rows = scan.try_into_batch().await.unwrap();
+            let mut ids = rows[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected_ids, "{predicate}, indexed={indexed}");
+        }
     }
 }
 
@@ -11077,11 +11377,12 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
         zone_size: Some(2),
         range_id: None,
     };
-    let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
-        "path": "val",
-        "target_index_type": "btree",
-        "target_index_parameters": serde_json::to_string(&target_params).unwrap(),
-    }));
+    let params: ScalarIndexParams = JsonIndexParameters::new(
+        "val",
+        ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree)
+            .with_params(&target_params),
+    )
+    .into();
     dataset
         .create_index(
             &["json"],
@@ -11411,4 +11712,31 @@ async fn test_compaction_withdraws_a_covered_index_without_failing() {
         "a withdrawn covered index must stop covering fragments, got {:?}",
         after[0].fragment_bitmap
     );
+}
+
+/// An append that leaves the index stale must be visible in the plan: the
+/// query and index name stay the same, so row-level coverage is the only
+/// signal that explains why the filtered read got slower.
+#[tokio::test]
+async fn test_scalar_index_plan_reports_row_coverage() {
+    let test_uri = TempStrDir::default();
+    let mut dataset = covering::write_three_int_column_dataset(&test_uri).await;
+    covering::create_btree_index(&mut dataset, "a", Some("a_idx")).await;
+
+    let mut scan = dataset.scan();
+    scan.filter("a = 7").unwrap();
+    let full = scan.explain_plan(false).await.unwrap();
+    assert!(full.contains("ScalarIndexQuery"), "{full}");
+    assert!(full.contains("indexed_rows=64/64"), "{full}");
+
+    covering::append_three_int_column_rows(&mut dataset, 64).await;
+    let mut scan = dataset.scan();
+    scan.filter("a = 7").unwrap();
+    let stale = scan.explain_plan(false).await.unwrap();
+    assert!(stale.contains("ScalarIndexQuery"), "{stale}");
+    assert!(stale.contains("indexed_rows=64/128"), "{stale}");
+    assert!(stale.contains("num_fragments=2"), "{stale}");
+
+    let analyzed = scan.analyze_plan().await.unwrap();
+    assert!(analyzed.contains("indexed_rows=64/128"), "{analyzed}");
 }

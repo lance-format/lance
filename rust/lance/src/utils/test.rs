@@ -296,7 +296,7 @@ impl From<u32> for FragmentRowCount {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait DatagenExt {
     async fn into_dataset(
         self,
@@ -354,7 +354,7 @@ pub trait DatagenExt {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl DatagenExt for BatchGeneratorBuilder {
     async fn into_dataset_with_params(
         self,
@@ -887,6 +887,7 @@ enum AmbiguousFailureTarget {
     Any,
     Rewrite,
     ReserveFragments,
+    External,
 }
 
 #[derive(Debug)]
@@ -944,6 +945,11 @@ impl AmbiguousCommitHandler {
         *self.fail_next_commit.lock().unwrap() = Some((failure, AmbiguousFailureTarget::Rewrite));
     }
 
+    /// Skip small inline commits (including fragment reservations).
+    pub fn fail_next_external(&self, failure: AmbiguousFailure) {
+        *self.fail_next_commit.lock().unwrap() = Some((failure, AmbiguousFailureTarget::External));
+    }
+
     /// Arm the failure for the next ReserveFragments commit only.
     pub fn fail_next_reserve(&self, failure: AmbiguousFailure) {
         *self.fail_next_commit.lock().unwrap() =
@@ -967,8 +973,12 @@ impl AmbiguousCommitHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for AmbiguousCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        ConditionalPutCommitHandler.is_manifest_write_once()
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         self.not_found_is_definitive.load(Ordering::SeqCst)
     }
@@ -994,11 +1004,12 @@ impl CommitHandler for AmbiguousCommitHandler {
                 PbOperation::Rewrite(_) => AmbiguousFailureTarget::Rewrite,
                 PbOperation::ReserveFragments(_) => AmbiguousFailureTarget::ReserveFragments,
                 _ => AmbiguousFailureTarget::Any,
-            });
+            })
+            .unwrap_or(AmbiguousFailureTarget::External);
         let failure = {
             let mut armed = self.fail_next_commit.lock().unwrap();
             let matches_target = armed.as_ref().is_some_and(|(_, target)| {
-                *target == AmbiguousFailureTarget::Any || operation == Some(*target)
+                *target == AmbiguousFailureTarget::Any || operation == *target
             });
             matches_target.then(|| armed.take().unwrap().0)
         };
@@ -1339,4 +1350,202 @@ pub async fn data_file_schema(dataset: &Dataset, path: &str) -> Schema {
     .await
     .unwrap();
     reader.schema().as_ref().clone()
+}
+
+/// Relabel a freshly built index segment as a pre-migration, row-id-domain
+/// one.
+///
+/// Every builtin scalar index type now trains in the row-address domain
+/// unconditionally, so a row-id-domain segment -- what every segment
+/// predating its type's `*_ROW_ADDR_DOMAIN_VERSION` is -- can only be
+/// obtained by relabeling a fresh one's `index_version` down. That is the
+/// same signal `IndexMetadata::results_are_row_addrs` reads to tell the two
+/// apart, and a real legacy segment on disk differs from a fresh one only in
+/// that label: each plugin's `load_index` derives the domain from the version
+/// its caller passes in, never from the file itself.
+///
+/// **The returned segment's stored identifiers are still row addresses while
+/// it claims to store row ids.** That makes it right for testing that the
+/// system *detects* the domain -- a guard, a rejected commit, a forced
+/// rebuild -- and wrong for testing what a query through it returns, which
+/// would read addresses as ids and silently produce wrong rows. For a
+/// queryable legacy segment the identities have to be remapped too, not just
+/// relabeled.
+#[cfg(test)]
+pub fn as_legacy_row_id_segment(
+    segment: lance_table::format::IndexMetadata,
+) -> lance_table::format::IndexMetadata {
+    lance_table::format::IndexMetadata {
+        index_version: 0,
+        ..segment
+    }
+}
+
+/// Construct a two-partition fixture without letting a merge coalesce the
+/// small inputs. Both inputs must be single-partition builds with the same params.
+#[cfg(test)]
+pub async fn two_partition_fts_segment(
+    dataset: &Dataset,
+    first: &lance_table::format::IndexMetadata,
+    second: &lance_table::format::IndexMetadata,
+) -> crate::Result<lance_table::format::IndexMetadata> {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use crate::index::scalar::inverted::read_fts_partition_ids;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::inverted::METADATA_FILE;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    let uuid = uuid::Uuid::new_v4();
+    let dest = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let mut files = Vec::new();
+    for (id, segment) in [first, second].into_iter().enumerate() {
+        let source = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+        let partitions = read_fts_partition_ids(&source).await?.unwrap();
+        assert_eq!(partitions.len(), 1);
+        for suffix in ["tokens.lance", "invert.lance", "docs.lance"] {
+            files.push(
+                source
+                    .copy_index_file_to(
+                        &format!("part_{}_{suffix}", partitions[0]),
+                        &format!("part_{id}_{suffix}"),
+                        &dest,
+                    )
+                    .await?,
+            );
+        }
+    }
+    let source = LanceIndexStore::from_dataset_for_existing(dataset, first).await?;
+    let reader = source.open_index_file(METADATA_FILE).await?;
+    let mut metadata = reader.schema().metadata.clone();
+    metadata.insert("partitions".into(), "[0,1]".into());
+    let fields = reader
+        .schema()
+        .fields
+        .iter()
+        .map(arrow_schema::Field::from)
+        .collect::<Vec<_>>();
+    let mut writer = dest
+        .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::new(fields)))
+        .await?;
+    if reader.num_rows() > 0 {
+        writer
+            .write_record_batch(reader.read_range(0..reader.num_rows(), None).await?)
+            .await?;
+    }
+    files.push(writer.finish_with_metadata(metadata).await?);
+    Ok(lance_table::format::IndexMetadata {
+        uuid,
+        fragment_bitmap: Some(
+            first.fragment_bitmap.as_ref().unwrap() | second.fragment_bitmap.as_ref().unwrap(),
+        ),
+        files: Some(dest.enrich_table_index_files(files)),
+        ..first.clone()
+    })
+}
+
+/// Rewrite every `docs.lance` in `store` to name its identity column
+/// [`lance_core::ROW_ID`], as a pre-`INVERTED_ROW_ADDR_DOMAIN_VERSION` writer
+/// did. The values are untouched: on a dataset that turned stable row ids on
+/// after the index was built, they are exactly the addresses such a writer
+/// would have stored.
+#[cfg(test)]
+pub async fn rewrite_fts_docs_to_row_id_column(
+    dataset: &Dataset,
+    uuid: &uuid::Uuid,
+) -> crate::Result<()> {
+    use arrow_schema::{Field, Schema};
+    use lance_core::cache::LanceCache;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::inverted::METADATA_FILE;
+    use lance_index::scalar::inverted::builder::doc_file_path;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    // Deliberately cache-free: a store that already read these files would
+    // serve their old schema back from cache after the rewrite.
+    let store = LanceIndexStore::new(
+        dataset.table_state.object_store.clone(),
+        dataset.indices_dir().join(uuid.to_string()),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let store = &store;
+    let metadata = store.open_index_file(METADATA_FILE).await?;
+    let partitions: Vec<u64> = serde_json::from_str(
+        metadata
+            .schema()
+            .metadata
+            .get("partitions")
+            .expect("an FTS segment records its partitions"),
+    )?;
+    for partition in partitions {
+        let path = doc_file_path(partition);
+        let reader = store.open_index_file(&path).await?;
+        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        let fields = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == lance_core::ROW_ADDR {
+                    Arc::new(Field::new(
+                        lance_core::ROW_ID,
+                        field.data_type().clone(),
+                        field.is_nullable(),
+                    ))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let renamed = arrow_array::RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
+        let mut writer = store.new_index_file(&path, schema).await?;
+        writer.write_record_batch(renamed).await?;
+        writer
+            .finish_with_metadata(reader.schema().metadata.clone())
+            .await?;
+    }
+    Ok(())
+}
+
+/// Relabel a freshly built Inverted segment as a pre-migration row-id-domain
+/// one *and rewrite its document files to match*, so the result is a segment a
+/// pre-migration writer could actually have produced.
+///
+/// Unlike [`as_legacy_row_id_segment`], this is safe to open and query: FTS is
+/// the one migrated type whose stored layout differs between the domains (the
+/// `docs.lance` identity column is named for the domain it holds, and
+/// `InvertedIndex::load` rejects a segment where the two disagree), so a bare
+/// relabel would produce a file no writer makes. The stored identifiers are
+/// still row addresses, which is what a dataset that enabled stable row ids
+/// after the index was built would have.
+#[cfg(test)]
+pub async fn as_legacy_row_id_fts_segment(
+    dataset: &Dataset,
+    segment: lance_table::format::IndexMetadata,
+) -> crate::Result<lance_table::format::IndexMetadata> {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use lance_index::scalar::inverted::{InvertedIndexParams, InvertedIndexPlugin, METADATA_FILE};
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::{IndexStore, index_files_to_table};
+
+    rewrite_fts_docs_to_row_id_column(dataset, &segment.uuid).await?;
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
+
+    // The version a pre-migration writer would have stamped for these
+    // parameters, so the relabelled segment is one such a writer could produce.
+    let params = store
+        .open_index_file(METADATA_FILE)
+        .await?
+        .schema()
+        .metadata
+        .get("params")
+        .map(|params| serde_json::from_str::<InvertedIndexParams>(params))
+        .transpose()?
+        .unwrap_or_default();
+    // The rewrite changed the files on disk, so refresh their recorded sizes.
+    Ok(lance_table::format::IndexMetadata {
+        index_version: InvertedIndexPlugin::legacy_index_version(&params) as i32,
+        files: Some(index_files_to_table(store.list_files_with_sizes().await?)),
+        ..segment
+    })
 }

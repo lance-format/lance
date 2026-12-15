@@ -14,6 +14,7 @@
 package org.lance;
 
 import org.lance.compaction.Compaction;
+import org.lance.compaction.CompactionGroup;
 import org.lance.compaction.CompactionMetrics;
 import org.lance.compaction.CompactionMode;
 import org.lance.compaction.CompactionOptions;
@@ -25,6 +26,7 @@ import org.lance.compaction.RewriteResult;
 import org.lance.compaction.SourceBudgetMode;
 import org.lance.compaction.TaskData;
 import org.lance.file.LanceFileReader;
+import org.lance.operation.ReserveFragments;
 import org.lance.schema.SqlExpressions;
 
 import com.google.protobuf.CodedInputStream;
@@ -39,6 +41,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -197,6 +200,58 @@ public class CompactionTest {
             assertThrows(IllegalArgumentException.class, () -> invalid.execute(dataset))
                 .getMessage()
                 .contains("data_cache_bytes"));
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testIoBufferSize(boolean distributed, @TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("io_buffer").toString());
+      fixture.createEmptyDataset().close();
+      fixture.write(1, 10).close();
+      try (Dataset dataset = fixture.write(2, 10)) {
+        long ioBufferSize = 64L * 1024 * 1024;
+        CompactionOptions options =
+            serializeAndDeserialize(
+                CompactionOptions.builder()
+                    .withTargetRowsPerFragment(100)
+                    .withIoBufferSize(ioBufferSize)
+                    .build());
+        assertEquals(Optional.of(ioBufferSize), options.getIoBufferSize());
+        if (distributed) {
+          CompactionPlan plan = Compaction.planCompaction(dataset, options);
+          assertEquals(Optional.of(ioBufferSize), plan.getCompactionOptions().getIoBufferSize());
+          CompactionTask task = serializeAndDeserialize(plan.getCompactionTasks().get(0));
+          assertEquals(Optional.of(ioBufferSize), task.getCompactionOptions().getIoBufferSize());
+          RewriteResult result = task.execute(dataset);
+          Compaction.commitCompaction(
+              dataset, Collections.singletonList(result), plan.getCompactionOptions());
+          dataset.checkoutLatest();
+        } else {
+          dataset.compact(options);
+        }
+        assertEquals(1, dataset.getFragments().size());
+        assertEquals(20, dataset.countRows());
+      }
+    }
+  }
+
+  @Test
+  public void testNegativeIoBufferSize(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("negative_io").toString());
+      fixture.createEmptyDataset().close();
+      fixture.write(1, 2).close();
+      try (Dataset dataset = fixture.write(2, 2)) {
+        CompactionOptions options = CompactionOptions.builder().withIoBufferSize(-1).build();
+        assertTrue(
+            assertThrows(IllegalArgumentException.class, () -> dataset.compact(options))
+                .getMessage()
+                .contains("io_buffer_size must be non-negative, got -1"));
       }
     }
   }
@@ -398,6 +453,73 @@ public class CompactionTest {
         CompactionTask task = serializeAndDeserialize(plan.getCompactionTasks().get(0));
         assertEquals(
             Arrays.asList(1L, 1L, 999L), task.getCompactionOptions().getExcludedFragmentIds());
+      }
+    }
+  }
+
+  @Test
+  public void testPlanCompactionGroups(@TempDir Path tempDir) throws Exception {
+    String datasetPath = tempDir.resolve("test_plan_compaction_groups").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      try (Dataset first = testDataset.write(1, 10);
+          Transaction reserve =
+              new Transaction.Builder()
+                  .readVersion(first.version())
+                  .operation(ReserveFragments.builder().numFragments(Integer.MAX_VALUE).build())
+                  .build();
+          Dataset reserved = new CommitBuilder(first).execute(reserve)) {
+        testDataset.write(reserved.version(), 10).close();
+      }
+      testDataset.write(4, 10).close();
+      try (Dataset dataset = testDataset.write(5, 10)) {
+        List<Fragment> fragments = dataset.getFragments();
+        int second = fragments.get(1).metadata().getId();
+        int third = fragments.get(2).metadata().getId();
+        int fourth = fragments.get(3).metadata().getId();
+        assertEquals(1L << 31, Integer.toUnsignedLong(second));
+        CompactionOptions options =
+            CompactionOptions.builder().withTargetRowsPerFragment(100).build();
+
+        IllegalArgumentException refused =
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    Compaction.planCompactionGroups(
+                        dataset,
+                        Arrays.asList(
+                            new CompactionGroup(Collections.singletonList(0)),
+                            new CompactionGroup(Arrays.asList(0, second))),
+                        options));
+        assertTrue(refused.getMessage().contains("more than one compaction group"));
+
+        // Groups need not be adjacent, and fragments of different groups never share a task.
+        CompactionPlan plan =
+            Compaction.planCompactionGroups(
+                dataset,
+                Arrays.asList(
+                    new CompactionGroup(Arrays.asList(0, third)),
+                    new CompactionGroup(Arrays.asList(second, fourth))),
+                options);
+        List<List<Integer>> planned = new ArrayList<>();
+        List<RewriteResult> results = new ArrayList<>();
+        for (CompactionTask task : plan.getCompactionTasks()) {
+          List<Integer> ids = new ArrayList<>();
+          for (FragmentMetadata fragment : task.getTaskData().getFragments()) {
+            ids.add(fragment.getId());
+          }
+          planned.add(ids);
+          results.add(serializeAndDeserialize(task).execute(dataset));
+        }
+        assertEquals(
+            Arrays.asList(Arrays.asList(0, third), Arrays.asList(second, fourth)), planned);
+
+        Compaction.commitCompaction(dataset, results, plan.getCompactionOptions());
+        dataset.checkoutLatest();
+        assertEquals(2, dataset.getFragments().size());
+        assertEquals(40, dataset.countRows());
       }
     }
   }

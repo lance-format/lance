@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::read_budget::ReadMemoryBudget;
+use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
@@ -23,6 +26,16 @@ pub enum UnregisteredExternalBlobPolicy {
     Deny,
 }
 
+const RECENT_MANIFEST_VERSIONS_CAP: usize = 1024;
+
+#[derive(Default)]
+struct RecentManifestVersions {
+    clear_epoch: (u64, Option<u64>),
+    entries: HashMap<String, HashSet<u64>>,
+    count: usize,
+    saturated: bool,
+}
+
 /// Shared caches and object store providers for table metadata operations.
 ///
 /// Pass the same session to multiple [builders](crate::TableBuilder) to reuse
@@ -30,11 +43,16 @@ pub enum UnregisteredExternalBlobPolicy {
 #[derive(Clone)]
 pub struct TableSession {
     metadata_cache: GlobalMetadataCache,
+    metadata_cache_is_shared: bool,
+    recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
     index_cache: LanceCache,
     store_registry: Arc<ObjectStoreRegistry>,
+    spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     index_metadata_observer: Option<fn(&Manifest, &[IndexMetadata])>,
+    /// Bounds the memory that reads of this session's tables hold.
+    read_budget: Option<Arc<ReadMemoryBudget>>,
 }
 
 impl TableSession {
@@ -48,13 +66,107 @@ impl TableSession {
         metadata_cache: LanceCache,
         store_registry: Arc<ObjectStoreRegistry>,
     ) -> Self {
+        let initial_epoch = metadata_cache.clear_epoch();
         Self {
             metadata_cache: GlobalMetadataCache(metadata_cache),
+            metadata_cache_is_shared: true,
+            recent_manifest_versions: Arc::new(Mutex::new(RecentManifestVersions {
+                clear_epoch: initial_epoch,
+                ..Default::default()
+            })),
             index_cache,
             store_registry,
+            spill_store: Arc::new(LocalSpillStore::default()),
             require_manifest_etag: false,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
+            read_budget: None,
             index_metadata_observer: None,
+        }
+    }
+
+    /// Mark this session's metadata cache as exclusively owned by this session
+    /// (not externally supplied or shared across independent sessions).
+    #[doc(hidden)]
+    pub fn with_private_metadata_cache(mut self) -> Self {
+        self.metadata_cache_is_shared = false;
+        self
+    }
+
+    /// Whether a cold manifest open may fuse metadata lookup and tail fetch
+    /// into a single suffix `GET`.
+    ///
+    /// `metadata_cache_is_shared` is checked first: any externally shared
+    /// metadata backend (even one reporting `capacity_bytes() == Some(0)`)
+    /// always keeps the existing `HEAD` + cache lookup path.
+    pub(crate) fn should_fuse_manifest_tail(&self, uri: &str, version: u64) -> bool {
+        if self.metadata_cache_is_shared {
+            return false;
+        }
+        let cache = self.metadata_cache.cache();
+        if cache.capacity_bytes() == Some(0) {
+            return true;
+        }
+        let epoch = cache.clear_epoch();
+        let mut recent = self
+            .recent_manifest_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if recent.clear_epoch != epoch {
+            recent.entries.clear();
+            recent.count = 0;
+            recent.saturated = false;
+            recent.clear_epoch = epoch;
+        }
+        if recent.saturated {
+            return false;
+        }
+        !recent
+            .entries
+            .get(uri)
+            .is_some_and(|versions| versions.contains(&version))
+    }
+
+    pub(crate) fn record_cached_manifest_version(&self, uri: &str, version: u64) {
+        if self.metadata_cache_is_shared {
+            return;
+        }
+        let cache = self.metadata_cache.cache();
+        if cache.capacity_bytes() == Some(0) {
+            return;
+        }
+        let epoch = cache.clear_epoch();
+        let mut recent = self
+            .recent_manifest_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if recent.clear_epoch != epoch {
+            recent.entries.clear();
+            recent.count = 0;
+            recent.saturated = false;
+            recent.clear_epoch = epoch;
+        }
+        if recent.saturated {
+            return;
+        }
+        if recent
+            .entries
+            .get(uri)
+            .is_some_and(|versions| versions.contains(&version))
+        {
+            return;
+        }
+        if recent.count >= RECENT_MANIFEST_VERSIONS_CAP {
+            recent.saturated = true;
+            recent.entries.clear();
+            return;
+        }
+        if recent
+            .entries
+            .entry(uri.to_string())
+            .or_default()
+            .insert(version)
+        {
+            recent.count += 1;
         }
     }
 
@@ -77,12 +189,16 @@ impl TableSession {
                 role,
             ),
         };
+        let metadata_cache = scope(self.metadata_cache.cache(), CacheMetricsKind::Metadata);
+        let initial_epoch = metadata_cache.clear_epoch();
         Self {
             require_manifest_etag: identity.is_some(),
-            metadata_cache: GlobalMetadataCache(scope(
-                self.metadata_cache.cache(),
-                CacheMetricsKind::Metadata,
-            )),
+            metadata_cache_is_shared: identity.is_some(),
+            recent_manifest_versions: Arc::new(Mutex::new(RecentManifestVersions {
+                clear_epoch: initial_epoch,
+                ..Default::default()
+            })),
+            metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
             ..self.clone()
         }
@@ -104,12 +220,12 @@ impl TableSession {
         uri: &str,
         key: &crate::caches::IndexMetadataKey<'_>,
         manifest: &Manifest,
-        indices: Vec<IndexMetadata>,
+        indices: Arc<Vec<IndexMetadata>>,
     ) {
         self.observe_index_metadata(manifest, &indices);
         self.index_cache
             .with_key_prefix(uri)
-            .insert_with_key(key, Arc::new(indices))
+            .insert_with_key(key, indices)
             .await;
     }
 
@@ -134,6 +250,24 @@ impl TableSession {
         self.store_registry.clone()
     }
 
+    /// Supply the temporary storage used for operations requiring an immutable snapshot.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_io::spill::LocalSpillStore;
+    /// use lance_table_runtime::session::TableSession;
+    /// let mut session = TableSession::default();
+    /// session.set_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 20).unwrap()));
+    /// ```
+    pub fn set_spill_store(&mut self, store: Arc<dyn SpillStore>) {
+        self.spill_store = store;
+    }
+
+    /// Borrow the shared spill store configured by [Self::set_spill_store].
+    pub fn spill_store(&self) -> &dyn SpillStore {
+        self.spill_store.as_ref()
+    }
+
     /// Set the policy for external blob descriptors without a registered base.
     pub fn with_unregistered_external_blob_policy(
         mut self,
@@ -141,6 +275,17 @@ impl TableSession {
     ) -> Self {
         self.unregistered_external_blob_policy = policy;
         self
+    }
+
+    /// Bounds the memory that reads of this session's tables hold.
+    pub fn with_read_budget(mut self, budget: Arc<ReadMemoryBudget>) -> Self {
+        self.read_budget = Some(budget);
+        self
+    }
+
+    /// The budget bounding the memory of this session's reads, if any.
+    pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
+        self.read_budget.as_ref()
     }
 
     /// The policy for external blob descriptors without a registered base.
@@ -156,6 +301,7 @@ impl std::fmt::Debug for TableSession {
                 "unregistered_external_blob_policy",
                 &self.unregistered_external_blob_policy,
             )
+            .field("read_budget", &self.read_budget)
             .finish_non_exhaustive()
     }
 }
@@ -185,6 +331,7 @@ impl Default for TableSession {
             ),
             Arc::default(),
         )
+        .with_private_metadata_cache()
     }
 }
 

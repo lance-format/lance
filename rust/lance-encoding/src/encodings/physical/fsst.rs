@@ -4,7 +4,7 @@
 //! FSST encoding
 //!
 //! FSST is a lightweight encoding for variable width data.  This module includes
-//! adapters for both miniblock and per-value encoding.
+//! adapters for block, miniblock and per-value encoding.
 //!
 //! FSST encoding creates a small symbol table that is needed for decoding.  Currently
 //! we create one symbol table per disk page and store it in the description.
@@ -15,24 +15,31 @@
 //!
 //! FSST encoding is transparent.
 
+use arrow_array::OffsetSizeTrait;
 use fsst::fsst::FsstDecompressor;
 use lance_core::{Error, Result};
 
 use crate::{
     buffer::LanceBuffer,
-    compression::{MiniBlockDecompressor, VariablePerValueDecompressor},
+    compression::{
+        BlockCompressor, BlockDecompressor, MiniBlockDecompressor, VariablePerValueDecompressor,
+        require_block_payload,
+    },
     data::{BlockInfo, DataBlock, VariableWidthBlock},
-    encodings::logical::primitive::{
-        fullzip::{PerValueCompressor, PerValueDataBlock},
-        miniblock::{MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor},
+    encodings::{
+        logical::primitive::{
+            fullzip::{PerValueCompressor, PerValueDataBlock},
+            miniblock::{MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor},
+        },
+        physical::block::BufferCompressor,
     },
     format::{
         EncodingUtils,
-        metadata::{self, CompressiveEncoding},
+        metadata::{self, CompressiveEncoding, compressive_encoding::Compression},
     },
 };
 
-use super::binary::BinaryMiniBlockEncoder;
+use super::binary::{BinaryBlockDecompressor, BinaryMiniBlockEncoder, VariableEncoder};
 
 pub(crate) fn map_fsst_error(err: std::io::Error) -> Error {
     match err.kind() {
@@ -130,6 +137,174 @@ impl FsstCompressed {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct FsstBlockEncoder;
+
+impl BlockCompressor for FsstBlockEncoder {
+    fn compress(&self, data: DataBlock) -> Result<(Option<LanceBuffer>, CompressiveEncoding)> {
+        let DataBlock::VariableWidth(block) = &data else {
+            return Err(Error::invalid_input(
+                "FSST blocks require variable-width values",
+            ));
+        };
+        let width = match block.bits_per_offset {
+            32 if block.data.len() > i32::MAX as usize => {
+                return Err(Error::invalid_input(
+                    "FSST data exceeds the signed 32-bit offset range",
+                ));
+            }
+            32 if block.offsets.len() > u32::MAX as usize - 8 => {
+                return Err(Error::invalid_input(
+                    "FSST block data position exceeds 32 bits",
+                ));
+            }
+            32 => 4,
+            64 => 8,
+            bits => {
+                return Err(Error::invalid_input(format!(
+                    "Unsupported FSST offset width {bits}"
+                )));
+            }
+        };
+        let expected = block
+            .num_values
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(width as u64));
+        if expected != Some(block.offsets.len() as u64) {
+            return Err(Error::invalid_input(format!(
+                "FSST block has {} offset bytes for {} values with {}-bit offsets",
+                block.offsets.len(),
+                block.num_values,
+                block.bits_per_offset
+            )));
+        }
+        // The FSST library validates monotonicity but also accepts slices.
+        let end = (block.data.len() as u64).to_le_bytes();
+        if !block.offsets.starts_with(&[0; 8][..width]) || !block.offsets.ends_with(&end[..width]) {
+            return Err(Error::invalid_input(
+                "FSST block offsets must cover the entire data buffer",
+            ));
+        }
+        let compressed = FsstCompressed::fsst_compress(data)?;
+        let (payload, values) = BlockCompressor::compress(
+            &VariableEncoder::default(),
+            DataBlock::VariableWidth(compressed.data),
+        )?;
+        Ok((
+            payload,
+            EncodingUtils::fsst(values, compressed.symbol_table),
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FsstBlockDecompressor {
+    // The scheduler owns this codec behind an Arc and charges its concrete size.
+    decoder: FsstDecompressor,
+    bits_per_offset: u64,
+    symbol_count: Option<u8>,
+}
+
+impl FsstBlockDecompressor {
+    pub(crate) fn try_new(description: &metadata::Fsst) -> Result<Self> {
+        let Some(Compression::Variable(variable)) = description
+            .values
+            .as_deref()
+            .and_then(|v| v.compression.as_ref())
+        else {
+            return Err(Error::invalid_input("FSST block requires Variable values"));
+        };
+        let Some(Compression::Flat(flat)) = variable
+            .offsets
+            .as_deref()
+            .and_then(|v| v.compression.as_ref())
+        else {
+            return Err(Error::invalid_input("FSST block requires Flat offsets"));
+        };
+        if !matches!(flat.bits_per_value, 32 | 64) {
+            return Err(Error::invalid_input(
+                "FSST block requires plain 32 or 64-bit offsets and no nested compression",
+            ));
+        }
+        let table = &description.symbol_table;
+        let decoder = FsstDecompressor::try_new(table)
+            .map_err(|e| Error::corrupt_file_named("FSST block", e.to_string()))?;
+        if table[4..8] != 0x46535354_u32.to_le_bytes() || table[3] > 1 {
+            return Err(Error::corrupt_file_named(
+                "FSST block",
+                "Invalid symbol table header",
+            ));
+        }
+        Ok(Self {
+            decoder,
+            bits_per_offset: flat.bits_per_value,
+            symbol_count: (table[3] == 1).then_some(table[0]),
+        })
+    }
+
+    fn decode<T: OffsetSizeTrait>(&self, block: VariableWidthBlock) -> Result<DataBlock> {
+        let offsets = block.offsets.borrow_to_typed_slice::<T>();
+        if offsets.last().copied() != T::from_usize(block.data.len()) {
+            return Err(Error::corrupt_file_named(
+                "FSST block",
+                "Final offset must equal the compressed data length",
+            ));
+        }
+        // The shared decoder treats undeclared codes as zero-length symbols.
+        // It checks escape boundaries and monotonic offsets during expansion.
+        if let Some(count) = self.symbol_count.filter(|&count| count < u8::MAX) {
+            let mut codes = block.data.iter().copied();
+            while let Some(code) = codes.next() {
+                if code == u8::MAX {
+                    codes.next();
+                } else if code >= count {
+                    return Err(Error::corrupt_file_named(
+                        "FSST block",
+                        format!("Undeclared symbol {code} in table of {count} symbols"),
+                    ));
+                }
+            }
+        }
+        let (mut data, offsets) = self
+            .decoder
+            .decompress_into(&block.data, offsets.as_ref())
+            .map_err(map_fsst_error)?;
+        // Release the decoder's 8x headroom before the page cache retains the dictionary.
+        data.shrink_to_fit();
+        Ok(DataBlock::VariableWidth(VariableWidthBlock {
+            data: LanceBuffer::from(data),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            ..block
+        }))
+    }
+}
+
+impl BlockDecompressor for FsstBlockDecompressor {
+    fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
+        let data = require_block_payload(data, "FSST block")?;
+        // Require the standard Variable header before invoking its legacy-aware parser.
+        let width = self.bits_per_offset as usize / 8;
+        if !data.starts_with(&self.bits_per_offset.to_le_bytes()[..width]) {
+            return Err(Error::corrupt_file_named(
+                "FSST block",
+                format!("Expected a {}-bit Variable header", self.bits_per_offset),
+            ));
+        }
+        let DataBlock::VariableWidth(block) =
+            BinaryBlockDecompressor::default().decompress(Some(data), num_values)?
+        else {
+            return Err(Error::internal(
+                "Variable block decoder returned fixed-width values",
+            ));
+        };
+        if self.bits_per_offset == 32 {
+            self.decode::<i32>(block)
+        } else {
+            self.decode::<i64>(block)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FsstMiniBlockEncoder {
     minichunk_size: Option<i64>,
@@ -191,6 +366,153 @@ impl PerValueCompressor for FsstPerValueEncoder {
     }
 }
 
+/// String bytes sampled to compare FSST with per-value general compression.
+const PER_VALUE_SAMPLE_BYTES: usize = 64 * 1024;
+/// Values sampled to compare FSST with per-value general compression. Empty
+/// values add no bytes, so the byte budget alone does not bound the sample.
+const PER_VALUE_SAMPLE_VALUES: usize = 1024;
+/// Evenly spaced windows of consecutive values that make up a large page's sample.
+const PER_VALUE_SAMPLE_WINDOWS: usize = 16;
+
+/// Whether FSST stores `data` in fewer bytes than compressing each value on its
+/// own with `compressor`.
+///
+/// Per-value compression cannot reuse context across values, so short values
+/// often compress better with one page-wide FSST symbol table. The estimate
+/// compresses a bounded sample of the page both ways and charges FSST for its
+/// symbol table. Per-value compression also frames every value, empty ones
+/// included, so that overhead is projected by value count and the compressed
+/// content by bytes. Both encodings keep one offset per value, so offsets are
+/// not counted.
+pub(crate) fn fsst_beats_per_value_compression(
+    data: &VariableWidthBlock,
+    compressor: &dyn BufferCompressor,
+) -> Result<bool> {
+    match data.bits_per_offset {
+        32 => fsst_beats_per_value_compression_typed::<i32>(data, compressor),
+        64 => fsst_beats_per_value_compression_typed::<i64>(data, compressor),
+        _ => Ok(false),
+    }
+}
+
+fn fsst_beats_per_value_compression_typed<T: OffsetSizeTrait>(
+    data: &VariableWidthBlock,
+    compressor: &dyn BufferCompressor,
+) -> Result<bool> {
+    let offsets = data.offsets.borrow_to_typed_slice::<T>();
+    let offsets = offsets.as_ref();
+    let Some(num_values) = offsets.len().checked_sub(1).filter(|&count| count > 0) else {
+        return Ok(false);
+    };
+    let bytes = data.data.as_ref();
+    let first_byte = offsets[0].as_usize();
+    let page_bytes = offsets[num_values].as_usize() - first_byte;
+    if page_bytes == 0 {
+        return Ok(false);
+    }
+    let windows = if page_bytes <= PER_VALUE_SAMPLE_BYTES && num_values <= PER_VALUE_SAMPLE_VALUES {
+        1
+    } else {
+        PER_VALUE_SAMPLE_WINDOWS
+    };
+    let window_bytes_budget = (page_bytes.min(PER_VALUE_SAMPLE_BYTES) / windows).max(1);
+    let window_values_budget = (PER_VALUE_SAMPLE_VALUES / windows).max(1);
+
+    // The frame a value gets regardless of its content.
+    let mut compressed_value = Vec::new();
+    compressor.compress(&[], &mut compressed_value)?;
+    let frame_bytes = compressed_value.len();
+
+    let mut sample = Vec::with_capacity(page_bytes.min(PER_VALUE_SAMPLE_BYTES));
+    let mut sample_offsets = Vec::with_capacity(PER_VALUE_SAMPLE_VALUES + 1);
+    sample_offsets.push(T::zero());
+    let mut per_value_bytes = 0_usize;
+
+    for window in 0..windows {
+        let first = (window as u128 * num_values as u128 / windows as u128) as usize;
+        let end = (((window + 1) as u128 * num_values as u128 / windows as u128) as usize)
+            .min(first.saturating_add(window_values_budget));
+        let mut window_bytes = 0;
+        for index in first..end {
+            let value = &bytes[offsets[index].as_usize()..offsets[index + 1].as_usize()];
+            if !value.is_empty()
+                && ((window_bytes > 0 && window_bytes + value.len() > window_bytes_budget)
+                    || sample.len() + value.len() > PER_VALUE_SAMPLE_BYTES)
+            {
+                break;
+            }
+            if value.is_empty() {
+                per_value_bytes += frame_bytes;
+            } else {
+                compressed_value.clear();
+                compressor.compress(value, &mut compressed_value)?;
+                per_value_bytes += compressed_value.len();
+                sample.extend_from_slice(value);
+            }
+            sample_offsets.push(T::from_usize(sample.len()).ok_or_else(|| {
+                Error::internal("FSST sample offsets overflow the page offset type")
+            })?);
+            window_bytes += value.len();
+        }
+    }
+
+    // If row-strided windows landed exclusively on empty strings in a sparse
+    // page with non-empty text, sample by content byte position so we still
+    // measure real text content and compare per-value frame overhead.
+    if sample.is_empty() {
+        sample_offsets.truncate(1);
+        per_value_bytes = 0;
+        let mut previous_index = None;
+        for slot in 0..PER_VALUE_SAMPLE_WINDOWS {
+            let target = first_byte
+                + ((2 * slot + 1) as u128 * page_bytes as u128
+                    / (2 * PER_VALUE_SAMPLE_WINDOWS) as u128) as usize;
+            let (mut low, mut high) = (0, num_values);
+            while high - low > 1 {
+                let mid = low + (high - low) / 2;
+                if offsets[mid].as_usize() <= target {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            if previous_index == Some(low) {
+                continue;
+            }
+            let value = &bytes[offsets[low].as_usize()..offsets[low + 1].as_usize()];
+            if value.is_empty() || sample.len() + value.len() > PER_VALUE_SAMPLE_BYTES {
+                continue;
+            }
+            previous_index = Some(low);
+            compressed_value.clear();
+            compressor.compress(value, &mut compressed_value)?;
+            per_value_bytes += compressed_value.len();
+            sample.extend_from_slice(value);
+            sample_offsets.push(T::from_usize(sample.len()).ok_or_else(|| {
+                Error::internal("FSST sample offsets overflow the page offset type")
+            })?);
+        }
+    }
+    if sample.is_empty() {
+        return Ok(false);
+    }
+    let sampled_values = sample_offsets.len() - 1;
+
+    // FSST copies a sample below its minimum input size. The page itself is
+    // large enough for a symbol table, so that copy only understates FSST.
+    let mut symbol_table = vec![0_u8; fsst::fsst::FSST_SYMBOL_TABLE_SIZE];
+    let (fsst_bytes, _) = fsst::fsst::compress_into(&mut symbol_table, &sample, &sample_offsets)?;
+
+    let scale_by_bytes =
+        |sampled: usize| sampled as u128 * page_bytes as u128 / sample.len() as u128;
+    let per_value_content = per_value_bytes.saturating_sub(sampled_values * frame_bytes);
+    let page_per_value_bytes =
+        num_values as u128 * frame_bytes as u128 + scale_by_bytes(per_value_content);
+    let page_fsst_bytes =
+        scale_by_bytes(fsst_bytes.len()) + fsst::fsst::FSST_SYMBOL_TABLE_SIZE as u128;
+    Ok(page_fsst_bytes < page_per_value_bytes)
+}
+
 #[derive(Debug)]
 pub struct FsstPerValueDecompressor {
     decompressor: ParsedFsstDecompressor,
@@ -212,6 +534,15 @@ impl FsstPerValueDecompressor {
 impl VariablePerValueDecompressor for FsstPerValueDecompressor {
     fn allocates_output(&self) -> bool {
         true
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .decompressor
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<FsstDecompressor>())
+            + self.inner_decompressor.estimated_size_bytes()
     }
 
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
@@ -312,6 +643,15 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
         self.inner_decompressor.num_buffers()
     }
 
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .decompressor
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<FsstDecompressor>())
+            + self.inner_decompressor.estimated_size_bytes()
+    }
+
     fn decoded_bytes_from_chunk(
         &self,
         chunk_buffers: &[LanceBuffer],
@@ -320,6 +660,18 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
     ) -> Option<u64> {
         self.inner_decompressor
             .decoded_bytes_from_chunk(chunk_buffers, offset_in_chunk, num_rows)?
+            .checked_mul(8)
+    }
+
+    fn decoded_bytes_from_buffer_sizes(
+        &self,
+        buffer_sizes: &[u64],
+        offset_in_chunk: u64,
+        num_rows: u64,
+    ) -> Option<u64> {
+        // FSST expands values by at most 8x; scaling offset bytes too is conservative.
+        self.inner_decompressor
+            .decoded_bytes_from_buffer_sizes(buffer_sizes, offset_in_chunk, num_rows)?
             .checked_mul(8)
     }
 
@@ -371,8 +723,125 @@ mod tests {
     use lance_core::Error;
     use lance_datagen::{ByteCount, RowCount};
 
-    use super::map_fsst_error;
-    use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
+    use super::{FsstBlockEncoder, FsstMiniBlockDecompressor, map_fsst_error};
+    use crate::{
+        buffer::LanceBuffer,
+        compression::{
+            BlockCompressor, DecompressionStrategy, DefaultDecompressionStrategy,
+            MiniBlockDecompressor, PlanarDecompressionStrategy,
+        },
+        data::DataBlock,
+        encodings::physical::{binary::BinaryMiniBlockDecompressor, value::ValueDecompressor},
+        format::{EncodingUtils, metadata},
+        testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data},
+    };
+
+    #[test]
+    fn fsst_block_preserves_empty_items_and_uses_the_standard_variable_header() {
+        let (payload, encoding) = FsstBlockEncoder
+            .compress(DataBlock::from_array(StringArray::from(vec!["", "a", ""])))
+            .unwrap();
+        let payload = payload.unwrap();
+        let mut expected = [32_u32, 24, 0, 0, 1, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        expected.push(b'a');
+        assert_eq!(payload.as_ref(), expected.as_slice());
+        let base = DefaultDecompressionStrategy::default();
+        let error = base.create_block_decompressor(&encoding).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("fsst"), "{error}");
+        let decoder = PlanarDecompressionStrategy::new(&base)
+            .create_block_decompressor(&encoding)
+            .unwrap();
+        let decoded = decoder
+            .decompress(Some(payload), 3)
+            .unwrap()
+            .as_variable_width()
+            .unwrap();
+        assert_eq!(decoded.data.as_ref(), b"a");
+        assert_eq!(
+            decoded.offsets.borrow_to_typed_slice::<i32>().as_ref(),
+            &[0, 0, 1, 1]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::wrong_width(&[64, 20, 0, 1, 2], &[0, 0], "header")]
+    #[case::missing_offset(&[32, 16, 0, 1, 2], &[0, 0], "offset bytes")]
+    #[case::nonzero_start(&[32, 20, 1, 1, 2], &[0, 0], "first offset")]
+    #[case::out_of_bounds(&[32, 20, 0, 2, 1], &[0], "out of bounds")]
+    #[case::decreasing(&[32, 24, 0, 2, 1, 2], &[0, 0], "decreases")]
+    #[case::trailing_data(&[32, 20, 0, 0, 1], &[0, 0], "Final offset")]
+    #[case::undeclared(&[32, 20, 0, 0, 1], &[1], "Undeclared symbol")]
+    #[case::split_escape(&[32, 20, 0, 1, 2], &[255, 0], "escape")]
+    fn fsst_block_rejects_corrupt_payloads(
+        #[case] words: &[u32],
+        #[case] bytes: &[u8],
+        #[case] message: &str,
+    ) {
+        // One symbol, code 0, expands to the byte 'x'.
+        let mut table = vec![0; FSST_SYMBOL_TABLE_SIZE];
+        table[..8].copy_from_slice(&0x46535354_01000001_u64.to_le_bytes());
+        table[8] = b'x';
+        table[16] = 1;
+        let encoding = EncodingUtils::fsst(EncodingUtils::variable(EncodingUtils::flat(32)), table);
+        let base = DefaultDecompressionStrategy::default();
+        let decoder = PlanarDecompressionStrategy::new(&base)
+            .create_block_decompressor(&encoding)
+            .unwrap();
+        let mut payload = words
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        payload.extend_from_slice(bytes);
+        let error = decoder
+            .decompress(Some(LanceBuffer::from(payload)), words.len() as u64 - 3)
+            .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::valid(&[64], 1, 2, Some(512))]
+    #[case::empty_selection(&[16], 1, 0, Some(128))]
+    #[case::largest_aligned_bound(&[u64::MAX / 8 - 7], 0, 1, Some(u64::MAX - 63))]
+    #[case::expansion_overflow(&[u64::MAX / 8 + 1], 0, 1, None)]
+    #[case::missing_buffer(&[], 0, 1, None)]
+    #[case::extra_buffer(&[16, 16], 0, 1, None)]
+    #[case::unaligned(&[15], 0, 1, None)]
+    #[case::missing_offsets(&[0], 0, 1, None)]
+    #[case::range_exceeds_buffer(&[16], 3, 1, None)]
+    #[case::range_overflow(&[16], u64::MAX, 1, None)]
+    fn test_fsst_miniblock_buffer_size_estimate(
+        #[case] sizes: &[u64],
+        #[case] offset: u64,
+        #[case] num_rows: u64,
+        #[case] expected: Option<u64>,
+        #[values(32, 64)] bits_per_offset: u8,
+    ) {
+        let decoder = FsstMiniBlockDecompressor::new(
+            &metadata::Fsst::default(),
+            Box::new(BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap()),
+        );
+        assert_eq!(
+            decoder.decoded_bytes_from_buffer_sizes(sizes, offset, num_rows),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_fsst_miniblock_buffer_size_estimate_requires_inner_bound() {
+        let decoder = FsstMiniBlockDecompressor::new(
+            &metadata::Fsst::default(),
+            Box::new(ValueDecompressor::from_flat(&metadata::Flat {
+                bits_per_value: 32,
+            })),
+        );
+        assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[64], 0, 1), None);
+    }
 
     #[rstest::rstest]
     #[test_log::test(tokio::test)]
@@ -441,5 +910,115 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
         assert!(err.to_string().contains("symbol length"), "{err}");
+    }
+
+    /// A page of mostly empty strings stops sampling at the value budget,
+    /// and still charges per-value compression its frame for every row.
+    #[test]
+    fn test_fsst_per_value_probe_bounds_empty_values() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::data::{BlockInfo, VariableWidthBlock};
+        use crate::encodings::physical::block::{BufferCompressor, CompressionConfig};
+
+        /// Stores each value uncompressed behind an 8-byte length frame.
+        #[derive(Debug, Default)]
+        struct FramedCopy {
+            calls: AtomicUsize,
+            input_bytes: AtomicUsize,
+        }
+        impl BufferCompressor for FramedCopy {
+            fn compress(&self, input: &[u8], output: &mut Vec<u8>) -> lance_core::Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.input_bytes.fetch_add(input.len(), Ordering::Relaxed);
+                output.extend_from_slice(&(input.len() as u64).to_le_bytes());
+                output.extend_from_slice(input);
+                Ok(())
+            }
+            fn decompress(&self, _input: &[u8], _output: &mut Vec<u8>) -> lance_core::Result<()> {
+                unreachable!()
+            }
+            fn config(&self) -> CompressionConfig {
+                CompressionConfig::default()
+            }
+        }
+
+        let num_values = 1_000_000;
+        let text = b"the history of the city by the river was founded in a century";
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0_i32];
+        for row in 0..num_values {
+            if row % 1000 == 0 {
+                bytes.extend_from_slice(text);
+            }
+            offsets.push(bytes.len() as i32);
+        }
+        let data = VariableWidthBlock {
+            data: LanceBuffer::from(bytes),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            bits_per_offset: 32,
+            num_values: num_values as u64,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = FramedCopy::default();
+        assert!(super::fsst_beats_per_value_compression(&data, &compressor).unwrap());
+        let calls = compressor.calls.load(Ordering::Relaxed);
+        let input_bytes = compressor.input_bytes.load(Ordering::Relaxed);
+        assert!(calls <= super::PER_VALUE_SAMPLE_VALUES + 1, "{calls} calls");
+        assert!(
+            input_bytes <= super::PER_VALUE_SAMPLE_BYTES,
+            "{input_bytes} bytes"
+        );
+
+        // 1,024 rows of 4,095 bytes must still respect the 64 KiB sample cap.
+        let near_max = b"the quick brown fox jumps over the lazy dog 0123456789 ".repeat(75);
+        let near_max = &near_max[..4095];
+        let mut bytes = Vec::with_capacity(1024 * near_max.len());
+        let mut offsets = Vec::with_capacity(1025);
+        offsets.push(0_i32);
+        for _ in 0..1024 {
+            bytes.extend_from_slice(near_max);
+            offsets.push(bytes.len() as i32);
+        }
+        let data = VariableWidthBlock {
+            data: LanceBuffer::from(bytes),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            bits_per_offset: 32,
+            num_values: 1024,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = FramedCopy::default();
+        assert!(super::fsst_beats_per_value_compression(&data, &compressor).unwrap());
+        assert!(
+            compressor.input_bytes.load(Ordering::Relaxed) <= super::PER_VALUE_SAMPLE_BYTES,
+            "compressed {} bytes",
+            compressor.input_bytes.load(Ordering::Relaxed)
+        );
+
+        // Sparse text where row-strided windows miss every non-empty row:
+        // byte-position fallback still locates non-empty text and selects FSST.
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::with_capacity(65_537);
+        offsets.push(0_i32);
+        for row in 0..65_536 {
+            if row % 4096 == 100 {
+                bytes.extend_from_slice(near_max);
+            }
+            offsets.push(bytes.len() as i32);
+        }
+        let data = VariableWidthBlock {
+            data: LanceBuffer::from(bytes),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            bits_per_offset: 32,
+            num_values: 65_536,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = FramedCopy::default();
+        assert!(super::fsst_beats_per_value_compression(&data, &compressor).unwrap());
+        assert!(
+            compressor.input_bytes.load(Ordering::Relaxed) <= super::PER_VALUE_SAMPLE_BYTES,
+            "compressed {} bytes",
+            compressor.input_bytes.load(Ordering::Relaxed)
+        );
     }
 }

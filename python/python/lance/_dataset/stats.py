@@ -27,7 +27,8 @@ class FieldStatistics:
 class DataStatistics:
     """Statistics about the data in the dataset"""
 
-    fields: FieldStatistics  #: Statistics about the fields in the dataset
+    fields: List[FieldStatistics]  #: Encoded page-buffer bytes for each field
+    referenced_blob_object_bytes: Optional[int] = None
 
 
 class DatasetStats(TypedDict):
@@ -84,11 +85,34 @@ class LanceStats:
         index_stats = json.loads(self._ds.index_statistics(index_name))
         return index_stats
 
-    def data_stats(self) -> DataStatistics:
+    def data_stats(self, *, include_blob_objects: bool = False) -> DataStatistics:
         """
-        Statistics about the data in the dataset.
+        Return field storage statistics for this snapshot.
+
+        With ``include_blob_objects=True``, also report the full lengths of distinct
+        Lance-owned Blob v2 objects referenced by live rows. A shared pack counts
+        once, including its unused space. Inline payloads are stored inside data
+        files and external objects are excluded. Objects reached through separately
+        configured storage clients can count separately.
+
+        This option scans blob descriptors, may spill object keys to disk, and
+        requests each object's length. The default leaves
+        ``referenced_blob_object_bytes`` unset and only reads field statistics.
+        Neither measure includes all dataset files or retained versions.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> from pathlib import Path
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(pa.table({"id": [1]}), Path(tmp) / "items")
+        ...     stats = ds.stats.data_stats(include_blob_objects=True)
+        ...     stats.referenced_blob_object_bytes
+        0
         """
-        return self._ds.data_stats()
+        return self._ds.data_stats(include_blob_objects=include_blob_objects)
 
     def column_value_range(self, column: str) -> Optional[Tuple[Any, Any]]:
         """

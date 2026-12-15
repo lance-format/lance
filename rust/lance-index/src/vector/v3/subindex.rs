@@ -169,6 +169,15 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
         false
     }
 
+    /// Construct an empty sub-index directly without reading or materializing a
+    /// sub-index batch when the sub-index carries no per-partition state (e.g. `FlatIndex`).
+    fn try_load_empty() -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Search this partition and accumulate candidates into a caller-owned top-k heap.
     #[allow(clippy::too_many_arguments)]
     fn accumulate_topk(
@@ -299,6 +308,7 @@ mod tests {
             query_parallelism: 0,
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
         };
 

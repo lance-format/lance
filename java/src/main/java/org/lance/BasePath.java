@@ -23,6 +23,16 @@ public final class BasePath {
   private final String path;
   private final boolean isDatasetRoot;
 
+  /**
+   * Creates a storage base.
+   *
+   * @param id the unsigned 32-bit ID stored in the bits of an {@code int}, or {@code 0} to let
+   *     Lance assign the ID on registration. For example, {@code (int) 0x80000000L} represents base
+   *     ID {@code 2147483648}.
+   * @param name optional name for the base
+   * @param path storage path for the base
+   * @param isDatasetRoot whether the path points to a dataset root
+   */
   public BasePath(int id, Optional<String> name, String path, boolean isDatasetRoot) {
     this.id = id;
     this.name = name;
@@ -30,6 +40,10 @@ public final class BasePath {
     this.isDatasetRoot = isDatasetRoot;
   }
 
+  /**
+   * Returns the base ID as unsigned {@code int} bits. Use {@link Integer#toUnsignedLong(int)} to
+   * get its numeric value.
+   */
   public int getId() {
     return id;
   }

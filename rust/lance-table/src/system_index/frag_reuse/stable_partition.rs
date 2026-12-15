@@ -5,7 +5,6 @@
 
 use super::row_map::{RowMapBlockCache, RowMapReader, open_file};
 use crate::format::pb::fragment_reuse_index_details::FragmentDigest;
-use async_trait::async_trait;
 use futures::future::BoxFuture;
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::{Context, DeepSizeOf};
@@ -13,6 +12,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::fragment_reuse::MappingReader;
 use lance_core::utils::stable_partition::CountsMatrix;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use lance_io::utils::CachedFileSize;
 use object_store::path::Path;
@@ -362,6 +362,24 @@ mod tests {
             reader.translate_many(&[4, 1, 0, 4]).await.unwrap(),
             vec![Some((0, 1)), None, Some((1, 0)), Some((0, 1))]
         );
+    }
+
+    #[tokio::test]
+    async fn block_labels_rejects_blocks_on_an_empty_row_map() {
+        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let path = directory.join(MAPPING_FILE);
+        let size = write_labels(&store, &path, vec![], 8).await;
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let file = open_file(store, &path, &CachedFileSize::new(size), &cache)
+            .await
+            .unwrap();
+        let reader = RowMapReader::open(Arc::new(file)).await.unwrap();
+
+        // An empty row map has zero blocks; `block_labels` used to underflow
+        // `num_blocks() - 1` instead of reporting the boundary.
+        let error = reader.block_labels(0).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("0 blocks"), "{error}");
     }
 
     /// Counts the label reads the row-map reader performs and the rows they

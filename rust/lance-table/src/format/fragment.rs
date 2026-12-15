@@ -9,6 +9,7 @@ use bytes::Bytes;
 use lance_core::Error;
 use lance_core::deepsize::DeepSizeOf;
 use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::ObjectStore;
 use lance_io::utils::CachedFileSize;
 use object_store::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -32,7 +33,7 @@ use lance_core::error::Result;
 /// A data file is one piece of file storing data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFile {
-    /// Relative path of the data file to dataset root.
+    /// Path relative to the data directory selected by `base_id`.
     pub path: String,
     /// The ids of fields in this file.
     ///
@@ -128,6 +129,26 @@ impl<'de> Deserialize<'de> for DataFile {
 }
 
 impl DataFile {
+    /// Resolve this manifest path in its data directory using the file's backing store.
+    #[doc(hidden)]
+    pub fn path_in(&self, directory: Path, store: &ObjectStore) -> Path {
+        Self::resolve_path(directory, &self.path, store)
+    }
+
+    /// Resolve a path using the same rules as manifest data files.
+    #[doc(hidden)]
+    pub fn resolve_path(mut directory: Path, path: &str, store: &ObjectStore) -> Path {
+        if path.contains('/') && store.uses_opendal_path_encoding() {
+            // Older OpenDAL adapters decoded a slash in the joined part as
+            // a separator. Use those same nested keys without encoding it.
+            directory.extend(path.split('/'));
+            directory
+        } else {
+            // Native stores retain the escaped separator as part of the key.
+            directory.join(path)
+        }
+    }
+
     /// Create a `DataFile` and encode its exact format version for manifest storage.
     pub fn new(
         path: impl Into<String>,
@@ -212,7 +233,9 @@ impl DataFile {
             mapped_columns: &HashSet<i32>,
             is_v2_0: bool,
         ) -> Option<lance_core::datatypes::Field> {
-            if field.is_blob() || field.is_packed_struct() {
+            // Older writers ignored some truthy packed values and stored the
+            // children separately. Their mapped children still belong to this file.
+            if field.is_blob() || (field.is_packed_struct() && mapped_columns.contains(&field.id)) {
                 return mapped_columns.contains(&field.id).then(|| field.clone());
             }
 
@@ -632,6 +655,10 @@ impl DeletionFile {
         self.inline.is_some()
     }
 
+    pub fn uses_derived_path(&self) -> bool {
+        self.path.is_none() && !self.is_inline()
+    }
+
     pub fn validate_location(&self) -> Result<()> {
         self.check_location().map_err(Error::invalid_input)
     }
@@ -801,13 +828,16 @@ impl Fragment {
             // Known fragment length, no deletion file.
             (Some(len), None) => Some(len),
             // Known fragment length, but don't know deletion file size.
+            //
+            // A deletion count larger than the physical row count is corrupt
+            // metadata; report the row count as unknown instead of underflowing.
             (
                 Some(len),
                 Some(DeletionFile {
                     num_deleted_rows: Some(num_deleted_rows),
                     ..
                 }),
-            ) => Some(len - num_deleted_rows),
+            ) => len.checked_sub(*num_deleted_rows),
             _ => None,
         }
     }
@@ -837,6 +867,13 @@ impl Fragment {
         files
             .iter()
             .chain(overlays.iter().map(|overlay| &overlay.data_file))
+    }
+
+    /// Gets the data file for a given field.
+    pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
+        self.files
+            .iter()
+            .find(|f| f.fields.contains(&(field_id as i32)))
     }
 
     /// Mutable counterpart of [`Self::referenced_lance_files`], for rewriting
@@ -1804,5 +1841,29 @@ mod tests {
         data_file
             .validate(&base_path)
             .expect("validation should allow extra columns without field ids");
+    }
+
+    #[test]
+    fn test_num_rows_with_corrupt_deletion_count() {
+        let deletion_file = DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(2),
+            base_id: None,
+            path: None,
+            inline: None,
+        };
+        let mut fragment = Fragment {
+            physical_rows: Some(3),
+            deletion_file: Some(deletion_file),
+            ..Fragment::new(0)
+        };
+        assert_eq!(fragment.num_rows(), Some(1));
+
+        // More deleted rows than physical rows cannot happen in valid metadata.
+        // Report the count as unknown instead of underflowing.
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = Some(4);
+        assert_eq!(fragment.num_rows(), None);
     }
 }

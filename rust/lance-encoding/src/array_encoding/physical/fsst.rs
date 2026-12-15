@@ -58,9 +58,21 @@ impl PageScheduler for FsstPageScheduler {
     }
 }
 
-struct FsstPageDecoder {
+pub struct FsstPageDecoder {
     inner_decoder: Box<dyn PrimitivePageDecoder>,
     decompressor: Arc<ParsedFsstDecompressor>,
+}
+
+impl FsstPageDecoder {
+    pub(crate) fn new(
+        inner_decoder: Box<dyn PrimitivePageDecoder>,
+        decompressor: Arc<ParsedFsstDecompressor>,
+    ) -> Self {
+        Self {
+            inner_decoder,
+            decompressor,
+        }
+    }
 }
 
 impl PrimitivePageDecoder for FsstPageDecoder {
@@ -137,6 +149,12 @@ impl ArrayEncoder for FsstArrayEncoder {
                 (data, Some(nullable.nulls))
             }
             DataBlock::VariableWidth(variable) => (variable, None),
+            // An all-null (or empty) page has no bytes to compress, so there is nothing
+            // for FSST to do.  Let the inner encoder write it as a plain binary page
+            // instead of attaching an empty symbol table.
+            DataBlock::AllNull(_) => {
+                return self.inner_encoder.encode(data, data_type, buffer_index);
+            }
             _ => panic!("Expected variable width data block"),
         };
         assert_eq!(data.bits_per_offset, 32);

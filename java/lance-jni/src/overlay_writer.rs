@@ -13,6 +13,7 @@ use lance::dataset::OverlayWriter;
 use lance::datatypes::Schema;
 use lance_core::is_system_column;
 
+use crate::arrow_compat::reject_java_narrow_decimals_in_type;
 use crate::blocking_dataset::clone_dataset;
 use crate::traits::IntoJava;
 use crate::{Error, JNIEnvExt, Result, block_on};
@@ -103,6 +104,7 @@ fn write_batch(
     let array = unsafe { FFI_ArrowArray::from_raw(batch_address as *mut FFI_ArrowArray) };
     let schema = unsafe { FFI_ArrowSchema::from_raw(schema_address as *mut FFI_ArrowSchema) };
     let data_type = DataType::try_from(&schema)?;
+    reject_java_narrow_decimals_in_type(&data_type)?;
     let array_data = unsafe { from_ffi_and_data_type(array, data_type) }?;
     let batch = RecordBatch::from(StructArray::from(array_data));
     let mut writer = unsafe { env.get_rust_field::<_, _, OverlayWriter>(jwriter, NATIVE_WRITER) }?;

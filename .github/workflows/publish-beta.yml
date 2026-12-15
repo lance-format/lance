@@ -109,7 +109,7 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "✅ Beta release ${{ steps.publish.outputs.BETA_TAG }} published!" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Publishing:** Beta artifacts will be published to fury.io" >> $GITHUB_STEP_SUMMARY
+          echo "Preview packages will be published to fury.io for Python, https://maven.lance.org for Java, and Buf Schema Registry for Protobuf." >> $GITHUB_STEP_SUMMARY
           echo "**GitHub Pre-Release:** Created with release notes" >> $GITHUB_STEP_SUMMARY
           if [ -n "${{ steps.publish.outputs.RELEASE_ROOT_TAG }}" ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
