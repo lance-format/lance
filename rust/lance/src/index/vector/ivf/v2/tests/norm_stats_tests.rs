@@ -1070,7 +1070,7 @@ async fn test_mixed_segment_selective_filter_exercises_late_search_shared_barrie
     let mut base_ids = Vec::new();
     let mut base_sel = Vec::new();
     let mut base_vecs = Vec::new();
-    for p in 0..num_parts {
+    for (p, centroid) in unit_centroids.iter().enumerate().take(num_parts) {
         for r in 0..4 {
             let id = (p * 4 + r) as i32;
             base_ids.push(id);
@@ -1079,7 +1079,7 @@ async fn test_mixed_segment_selective_filter_exercises_late_search_shared_barrie
             } else {
                 0
             });
-            base_vecs.extend_from_slice(&unit_centroids[p]);
+            base_vecs.extend_from_slice(centroid);
         }
     }
     let base_batch = RecordBatch::try_new(
@@ -1131,12 +1131,12 @@ async fn test_mixed_segment_selective_filter_exercises_late_search_shared_barrie
     let mut delta_ids = Vec::new();
     let mut delta_sel = Vec::new();
     let mut delta_vecs = Vec::new();
-    for p in 0..num_parts {
+    for (p, centroid) in unit_centroids.iter().enumerate().take(num_parts) {
         for r in 0..4 {
             let id = 10_000 + (p * 4 + r) as i32;
             delta_ids.push(id);
             delta_sel.push(if (0..4).contains(&p) && r == 0 { 1 } else { 0 });
-            for &x in &unit_centroids[p] {
+            for &x in centroid {
                 delta_vecs.push(x * 3.0);
             }
         }
@@ -1271,8 +1271,8 @@ async fn test_mixed_segment_selective_filter_exercises_late_search_shared_barrie
     // Segment 1 eligible rows (p in 0..4): dot = 3.0 * cos(theta_p) > 2.9 (top 4!)
     // Segment 0 eligible rows (p in 40..56): dot = cos(theta_p) strictly decreasing with p
     // -> next 6 closest are Segment 0's p = 40..46!
-    let mut expected_top_k: HashSet<i32> = (0..4).map(|p| 10_000 + (p * 4) as i32).collect();
-    expected_top_k.extend((40..46).map(|p| (p * 4) as i32));
+    let mut expected_top_k: HashSet<i32> = (0..4).map(|p| 10_000 + (p * 4)).collect();
+    expected_top_k.extend((40..46).map(|p| p * 4));
     let actual_set: HashSet<i32> = returned_ids.iter().copied().collect();
     assert_eq!(
         actual_set, expected_top_k,
