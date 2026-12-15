@@ -13,28 +13,213 @@
 //! The repair is read off the manifests, not off the transactions that
 //! produced them: a fragment's data for a field changed when the data files
 //! backing that field differ between the version the segment was built from
-//! and the latest. Its cost grows with the fragments the segment covers and
-//! the number of versions committed since, never with the table.
+//! and the latest. Of the versions between, it keeps only a [`FragmentTrace`]
+//! of the fragments they created and removed, never a manifest per version.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use lance_core::datatypes::Schema;
 
 use crate::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use crate::format::{Fragment, Manifest};
+use crate::io::commit::ManifestLocation;
 use uuid::Uuid;
 
 /// What committed after a pending transaction read, as the repair sees it.
 pub struct CommittedSince<'a> {
-    /// The manifest the transaction read.
-    pub read: &'a Manifest,
-    /// The manifests committed since, in ascending version order; the last
-    /// is the latest. It may start with `read` itself.
-    pub committed: Vec<&'a Manifest>,
+    /// The window from the manifest the transaction read to the latest.
+    pub history: &'a CommittedHistory,
     /// The fragments a fragment reuse history records `fragment`'s rows as
     /// moved into, following one compaction after another: empty when it
     /// records no move of `fragment`, `None` when the history cannot be walked.
     pub moved_to: &'a dyn Fn(u64) -> Option<Vec<u64>>,
+}
+
+/// The fragments created and removed across a run of manifests: each created
+/// fragment as it first appeared, and each removed one as it last was.
+///
+/// That is all the repair reads of the versions between the read and the
+/// latest: a covered fragment still live is compared from where it first
+/// appears to the latest, and one removed is judged by what it carried when
+/// it left.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct FragmentTrace {
+    created: HashMap<u64, Fragment>,
+    removed: HashMap<u64, Fragment>,
+}
+
+impl FragmentTrace {
+    /// Record what changed from `before` to `after`, the next manifest
+    /// committed. Fragment ids are never reused, so each fragment is created
+    /// and removed in one pair at most, and the pairs can be observed in any
+    /// order. Both list their fragments sorted by id, which [`Manifest`]
+    /// maintains.
+    fn observe(&mut self, before: &Manifest, after: &Manifest) {
+        let mut before = before.fragments.iter().peekable();
+        let mut after = after.fragments.iter().peekable();
+        loop {
+            match (before.peek(), after.peek()) {
+                (None, None) => break,
+                (Some(old), Some(new)) if old.id == new.id => {
+                    before.next();
+                    after.next();
+                }
+                (None, Some(new)) => {
+                    self.created.insert(new.id, (*new).clone());
+                    after.next();
+                }
+                (Some(old), Some(new)) if old.id > new.id => {
+                    self.created.insert(new.id, (*new).clone());
+                    after.next();
+                }
+                (Some(old), _) => {
+                    self.removed.insert(old.id, (*old).clone());
+                    before.next();
+                }
+            }
+        }
+    }
+}
+
+/// A window of commits: the manifest it starts from, the latest, and the
+/// [`FragmentTrace`] of the commits between.
+#[derive(Debug)]
+pub struct CommittedHistory {
+    since: Arc<Manifest>,
+    latest: Arc<Manifest>,
+    trace: FragmentTrace,
+}
+
+impl CommittedHistory {
+    /// The history of `manifests`, the one a window starts from followed by
+    /// every one committed since. `None` without any.
+    pub fn of(manifests: impl IntoIterator<Item = Arc<Manifest>>) -> Option<Self> {
+        let mut manifests = manifests.into_iter();
+        let mut tracer = Tracer::new(manifests.next()?);
+        manifests.for_each(|manifest| tracer.arrive(manifest));
+        Some(tracer.finish())
+    }
+
+    /// How many fragments the trace holds.
+    pub fn traced_fragments(&self) -> usize {
+        self.trace.created.len() + self.trace.removed.len()
+    }
+}
+
+/// Builds a [`CommittedHistory`] from manifests arriving in any order, folding
+/// them into its [`FragmentTrace`] one adjacent pair at a time and dropping
+/// each once both its neighbours are folded.
+pub struct Tracer {
+    since: Arc<Manifest>,
+    latest: Arc<Manifest>,
+    trace: FragmentTrace,
+    /// Manifests still waiting on a neighbour, by version, with which of their
+    /// adjacent pairs are folded.
+    pending: BTreeMap<u64, Pending>,
+    /// The versions reported without their manifest, to arrive later.
+    unseen: Vec<ManifestLocation>,
+}
+
+struct Pending {
+    manifest: Arc<Manifest>,
+    folded_below: bool,
+    folded_above: bool,
+}
+
+impl Tracer {
+    /// A window starting from `since`.
+    pub fn new(since: Arc<Manifest>) -> Self {
+        let pending = Pending {
+            manifest: since.clone(),
+            // The window starts here: nothing below to fold.
+            folded_below: true,
+            folded_above: false,
+        };
+        Self {
+            latest: since.clone(),
+            pending: BTreeMap::from([(since.version, pending)]),
+            since,
+            trace: FragmentTrace::default(),
+            unseen: Vec::new(),
+        }
+    }
+
+    /// Fold in a manifest of the window, in any order.
+    pub fn arrive(&mut self, manifest: Arc<Manifest>) {
+        let version = manifest.version;
+        if version > self.latest.version {
+            self.latest = manifest.clone();
+        }
+        self.pending.insert(
+            version,
+            Pending {
+                manifest,
+                folded_below: false,
+                folded_above: false,
+            },
+        );
+        if let Some(below) = version.checked_sub(1) {
+            self.fold(below, version);
+        }
+        self.fold(version, version + 1);
+    }
+
+    /// Record that the version at `location` was committed in the window but
+    /// its manifest has yet to be read.
+    pub fn miss(&mut self, location: ManifestLocation) {
+        self.unseen.push(location);
+    }
+
+    /// The locations of the versions [missed](Self::miss) since the last call,
+    /// sorted so arriving them in order folds each at once.
+    pub fn take_unseen(&mut self) -> Vec<ManifestLocation> {
+        let mut unseen = std::mem::take(&mut self.unseen);
+        unseen.sort_by_key(|location| location.version);
+        unseen
+    }
+
+    fn fold(&mut self, lower: u64, upper: u64) {
+        let (Some(before), Some(after)) = (self.pending.get(&lower), self.pending.get(&upper))
+        else {
+            return;
+        };
+        self.trace.observe(&before.manifest, &after.manifest);
+        if let Some(before) = self.pending.get_mut(&lower) {
+            before.folded_above = true;
+        }
+        if let Some(after) = self.pending.get_mut(&upper) {
+            after.folded_below = true;
+        }
+        for version in [lower, upper] {
+            if self
+                .pending
+                .get(&version)
+                .is_some_and(|pending| pending.folded_below && pending.folded_above)
+            {
+                self.pending.remove(&version);
+            }
+        }
+    }
+
+    /// Fold the pairs left across versions that never arrived; a fragment
+    /// created and removed inside such a gap goes unseen.
+    pub fn finish(mut self) -> CommittedHistory {
+        let mut pending = self.pending.into_values();
+        if let Some(mut before) = pending.next() {
+            for after in pending {
+                if !after.folded_below {
+                    self.trace.observe(&before.manifest, &after.manifest);
+                }
+                before = after;
+            }
+        }
+        CommittedHistory {
+            since: self.since,
+            latest: self.latest,
+            trace: self.trace,
+        }
+    }
 }
 
 /// The coverage a pending transaction gives one index segment.
@@ -71,13 +256,10 @@ pub struct NewCoverage {
 ///   moves at all.
 /// - Where the history cannot be walked, coverage goes.
 pub fn stale_coverage(since: &CommittedSince<'_>, coverage: &NewCoverage) -> Vec<u64> {
-    let Some(latest) = since.committed.last() else {
-        return Vec::new();
-    };
-    if latest.version == since.read.version {
+    if since.history.latest.version == since.history.since.version {
         return Vec::new();
     }
-    let history = History::new(since, latest, coverage);
+    let history = History::new(since, coverage);
     coverage
         .fragments
         .iter()
@@ -86,11 +268,12 @@ pub fn stale_coverage(since: &CommittedSince<'_>, coverage: &NewCoverage) -> Vec
         .collect()
 }
 
-/// The read manifest and every one committed since, as the repair walks them.
+/// The read manifest, the latest, and the trace between them, as the repair
+/// reads them.
 struct History<'a> {
-    /// The read manifest followed by every one committed since, ascending.
-    manifests: Vec<&'a Manifest>,
+    read: &'a Manifest,
     latest: &'a Manifest,
+    trace: &'a FragmentTrace,
     schemas: [&'a Schema; 2],
     /// The fields that are, contain, or are nested in one of the coverage's
     /// fields in either schema. Computed once: the ancestry walk behind it is
@@ -101,16 +284,9 @@ struct History<'a> {
 }
 
 impl<'a> History<'a> {
-    fn new(since: &CommittedSince<'a>, latest: &'a Manifest, coverage: &NewCoverage) -> Self {
-        let mut manifests = vec![since.read];
-        manifests.extend(
-            since
-                .committed
-                .iter()
-                .copied()
-                .filter(|manifest| manifest.version > since.read.version),
-        );
-        let schemas = [&since.read.schema, &latest.schema];
+    fn new(since: &CommittedSince<'a>, coverage: &NewCoverage) -> Self {
+        let history = since.history;
+        let schemas = [&history.since.schema, &history.latest.schema];
         let backing_fields = schemas
             .iter()
             .flat_map(|schema| {
@@ -123,8 +299,9 @@ impl<'a> History<'a> {
             .filter(|id| *id >= 0)
             .collect();
         Self {
-            manifests,
-            latest,
+            read: &history.since,
+            latest: &history.latest,
+            trace: &history.trace,
             schemas,
             backing_fields,
             moved_to: since.moved_to,
@@ -149,14 +326,18 @@ impl<'a> History<'a> {
     /// counts too: a compaction output carries the rewritten values from the
     /// start, so the rewrite shows only on the fragment it moved rows out of.
     fn rewritten(&self, fragment: u64) -> bool {
-        let mut appearances = self
-            .manifests
-            .iter()
-            .filter_map(|manifest| manifest.fragment_by_id(fragment));
-        let Some(first) = appearances.next() else {
+        let Some(first) = self
+            .read
+            .fragment_by_id(fragment)
+            .or_else(|| self.trace.created.get(&fragment))
+        else {
             return false;
         };
-        let Some(last) = appearances.next_back() else {
+        let Some(last) = self
+            .latest
+            .fragment_by_id(fragment)
+            .or_else(|| self.trace.removed.get(&fragment))
+        else {
             return false;
         };
         self.backing(first) != self.backing(last)
@@ -170,10 +351,10 @@ impl<'a> History<'a> {
             return false;
         }
         let Some(last) = self
-            .manifests
-            .iter()
-            .rev()
-            .find_map(|manifest| manifest.fragment_by_id(fragment))
+            .trace
+            .removed
+            .get(&fragment)
+            .or_else(|| self.read.fragment_by_id(fragment))
         else {
             return false;
         };
@@ -366,10 +547,15 @@ mod tests {
                 Some(moved) => moved.clone(),
                 None => Some(Vec::new()),
             };
+            let history = CommittedHistory::of(
+                std::iter::once(read)
+                    .chain(self.committed.iter().cloned())
+                    .map(Arc::new),
+            )
+            .unwrap();
             stale_coverage(
                 &CommittedSince {
-                    read: &read,
-                    committed: self.committed.iter().collect(),
+                    history: &history,
                     moved_to: &moved_to,
                 },
                 &NewCoverage {
@@ -581,5 +767,40 @@ mod tests {
         let read = read();
         let committed = manifest(2, rewrite(&read.fragments, 0, "a"));
         assert_eq!(Case::new(vec![committed], &["a"]).stale(), vec![0]);
+    }
+
+    /// Manifests arriving in any order build the history an ordered walk
+    /// gives, holding only those still missing a neighbour. Version 5 never
+    /// arrives, so whatever it alone carried goes unseen either way.
+    #[test]
+    fn test_tracer_folds_arrivals_in_any_order() {
+        let fragments = |ids: &[u64]| ids.iter().copied().map(fragment).collect::<Vec<_>>();
+        let since = Arc::new(manifest(1, fragments(&[0, 1])));
+        let arrivals = [
+            manifest(2, fragments(&[0, 1, 2])),
+            manifest(3, rewrite(&fragments(&[0, 1, 2]), 2, "a")),
+            manifest(4, rewrite(&fragments(&[0, 2]), 2, "a")),
+            manifest(6, rewrite(&fragments(&[0, 2, 4]), 2, "a")),
+        ]
+        .map(Arc::new);
+        let walked =
+            CommittedHistory::of(std::iter::once(since.clone()).chain(arrivals.iter().cloned()))
+                .unwrap();
+
+        for order in [[0, 1, 2, 3], [3, 1, 0, 2], [2, 3, 1, 0]] {
+            let mut tracer = Tracer::new(since.clone());
+            for position in order {
+                tracer.arrive(arrivals[position].clone());
+            }
+            assert_eq!(
+                tracer.pending.keys().copied().collect::<Vec<_>>(),
+                vec![4, 6],
+                "arrival order {order:?}"
+            );
+            let traced = tracer.finish();
+            assert_eq!(traced.trace, walked.trace, "arrival order {order:?}");
+            assert_eq!(traced.since.version, 1);
+            assert_eq!(traced.latest.version, 6);
+        }
     }
 }
