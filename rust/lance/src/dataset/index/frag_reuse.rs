@@ -164,7 +164,8 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         return Ok(());
     };
     // The entry is kept even when every version is removed; the commit
-    // validates the trim against the manifest it publishes.
+    // validates the trim against the manifest it publishes. v0 entries have
+    // always been stamped with only the destination fragments.
     let new_index_meta = build_frag_reuse_entry(
         &dataset.table_view().to_table(),
         format,

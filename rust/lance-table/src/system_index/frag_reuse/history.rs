@@ -222,8 +222,7 @@ impl FragReuseHistory {
     }
 
     /// The history holding `versions`, in the given order, under a legacy
-    /// format. Each version is encoded once; the history keeps the bytes and
-    /// drops the row mappings from its decoded view.
+    /// format.
     pub fn from_legacy_versions<'a>(
         format: HistoryFormat,
         versions: impl IntoIterator<Item = &'a FragReuseVersion>,

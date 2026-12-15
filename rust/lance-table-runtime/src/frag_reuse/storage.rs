@@ -519,8 +519,9 @@ pub async fn build_frag_reuse_entry(
         index_version: format.index_version(),
         created_at: Some(chrono::Utc::now()),
         base_id: None,
-        // The row-map files live in their own directories referenced from the
-        // transitions, not under this entry's uuid.
+        // No files live under this entry's uuid: an external details file is
+        // referenced from `index_details`, and tagged row maps from their
+        // transitions.
         files: None,
         clustering_id: None,
         metadata: Default::default(),

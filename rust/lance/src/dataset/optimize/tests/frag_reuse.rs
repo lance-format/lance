@@ -1888,6 +1888,7 @@ async fn test_reuse_details_cache_holds_what_a_read_decodes() {
             .is_sorted_by_key(|version| version.dataset_version)
     );
 }
+
 /// A v0 cleanup that keeps more than the inline limit writes the kept
 /// versions byte for byte, row mappings included, to a new external file.
 #[tokio::test]
