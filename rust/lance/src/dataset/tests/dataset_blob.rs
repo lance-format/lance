@@ -2700,11 +2700,12 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
             .await
             .unwrap(),
     );
+    let data_file_name = &dataset.fragments()[0].files[0].path;
     let data_file_path = dataset.data_dir().join(data_file_name.as_str());
     let file_bytes = std::fs::read(
         std::path::Path::new(test_dir.as_ref())
             .join("data")
-            .join(&data_file_name),
+            .join(data_file_name),
     )
     .unwrap();
     let metadata_region = super::dataset_common::column_metadata_region(&file_bytes);

@@ -29,7 +29,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
 use lance_io::scheduler::FileScheduler;
-use lance_table::format::{DataFile, Fragment};
+use lance_table::format::DataFile;
 use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 use object_store::path::Path;
 
@@ -80,7 +80,7 @@ pub(super) fn packed_struct_layouts(
     stored_schema: Option<&Schema>,
     num_columns: usize,
     data_file: &DataFile,
-    fragment: Option<&Fragment>,
+    replacement_schema: Option<&Schema>,
     path: &Path,
 ) -> Result<PackedStructLayouts> {
     let mut layouts = HashMap::new();
@@ -129,9 +129,9 @@ pub(super) fn packed_struct_layouts(
                 .and_then(|fields| fields.get(index).copied()),
         }
         .ok_or_else(|| corrupt("stored parent is missing".into()))?;
-        let mapped_ids = packed_struct::mapped_child_ids(fragment, data_file, field.id)?;
-        let (children, _) = packed_struct::resolve_children(field, stored, mapped_ids.as_deref())
-            .map_err(corrupt)?;
+        let original = replacement_schema.and_then(|schema| schema.field_by_id(field.id));
+        let (children, _) =
+            packed_struct::resolve_children(field, stored, original).map_err(corrupt)?;
         if children.as_ref() != field.children.as_slice() {
             layouts.insert(field.id, children.into_owned());
         }
@@ -732,7 +732,7 @@ mod tests {
     #[case::missing_child(0, [1, 3], DataType::Int32, "child field ID 2 is missing")]
     #[case::duplicate_child(0, [2, 2], DataType::Int32, "duplicate stored child field ID 2")]
     #[case::incompatible_type(0, [1, 2], DataType::Int64, "child field ID 2 has stored type Int64")]
-    #[case::wrong_parent(4, [1, 2], DataType::Int32, "replacement footer does not match")]
+    #[case::wrong_parent(4, [1, 2], DataType::Int32, "stored parent ID does not match")]
     fn test_packed_struct_layout_validation(
         #[case] stored_parent_id: i32,
         #[case] stored_child_ids: [i32; 2],

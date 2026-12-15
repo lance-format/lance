@@ -8,10 +8,13 @@ use bytes::Bytes;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
 use lance_io::object_store::ObjectStore;
+use lance_io::scheduler::FileScheduler;
 use object_store::path::Path;
 use prost::Message;
 use prost_types::Any;
 
+use crate::reader::{FileReader, RawFileMetadataOpen};
+use crate::version::ConcreteFileVersion;
 use crate::{format::pbfile, versions};
 
 mod field_types;
@@ -68,6 +71,93 @@ impl FileWriteResult {
             metadata_size_bytes,
         })
     }
+}
+
+/// Copy a V2.1 or V2.2 file with a descriptor whose field IDs were
+/// normalized against its table. All encoded page and buffer positions stay
+/// intact. The caller must preserve the physical schema and copy any sidecars.
+#[doc(hidden)]
+pub async fn copy_with_normalized_schema(
+    source: &FileScheduler,
+    writer: Box<dyn lance_io::traits::Writer>,
+    schema: &Schema,
+) -> Result<FileWriteResult> {
+    let RawFileMetadataOpen::Current {
+        version: ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2,
+        metadata,
+    } = FileReader::read_raw_metadata_for_dispatch(source).await?
+    else {
+        return Err(Error::invalid_input(
+            "field ID normalization requires a V2.1 or V2.2 file",
+        ));
+    };
+    let footer = metadata.footer;
+    let mut sink = structural::StructuralFileSink::new(writer);
+    sink.initialize_columns(footer.num_columns);
+
+    // The page data and global buffers may be interleaved in older files.
+    // Copy that prefix intact, then insert the new descriptor between it and
+    // the original serialized column metadata.
+    const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+    for start in (0..footer.column_meta_start).step_by(CHUNK_SIZE as usize) {
+        let end = (start + CHUNK_SIZE).min(footer.column_meta_start);
+        sink.write_raw(&source.submit_single(start..end, 0).await?)
+            .await?;
+    }
+    let descriptor = structural::make_file_descriptor(schema, metadata.num_rows)?.encode_to_vec();
+    let descriptor_offset = sink.write_external_buffer(&descriptor).await?;
+    let column_metadata_start = sink.tell().await?;
+    let delta = column_metadata_start - footer.column_meta_start;
+    for start in
+        (footer.column_meta_start..footer.column_meta_offsets_start).step_by(CHUNK_SIZE as usize)
+    {
+        let end = (start + CHUNK_SIZE).min(footer.column_meta_offsets_start);
+        sink.write_raw(&source.submit_single(start..end, 0).await?)
+            .await?;
+    }
+    let offset_bytes = if footer.num_columns == 0 {
+        Bytes::new()
+    } else {
+        source
+            .submit_single(
+                footer.column_meta_offsets_start..footer.global_buff_offsets_start,
+                0,
+            )
+            .await?
+    };
+    let column_offsets = FileReader::decode_cmo_table(offset_bytes, &footer)?;
+    let column_offsets = column_offsets
+        .iter()
+        .map(|&(position, size)| (position + delta, size))
+        .collect::<Vec<_>>();
+    let column_offsets_start = sink.write_offset_table(&column_offsets).await?;
+    let global_offsets = std::iter::once(descriptor_offset)
+        .chain(
+            metadata
+                .file_buffers
+                .iter()
+                .skip(1)
+                .map(|buffer| (buffer.position, buffer.size)),
+        )
+        .collect::<Vec<_>>();
+    let global_offsets_start = sink.write_offset_table(&global_offsets).await?;
+    sink.write_footer(
+        column_metadata_start,
+        column_offsets_start,
+        global_offsets_start,
+        footer.num_global_buffers,
+        footer.major_version,
+        footer.minor_version,
+    )
+    .await?;
+    let size_bytes = sink.shutdown().await?;
+    FileWriteResult::try_new(
+        FileWriteSummary {
+            num_rows: metadata.num_rows,
+            size_bytes,
+        },
+        descriptor_offset.0,
+    )
 }
 
 /// Runtime options shared by all current-format writers.

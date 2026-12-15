@@ -247,16 +247,17 @@ async fn can_use_binary_copy_current(
             }
             if !packed_fields.is_empty() {
                 let stored_fields = structural_fields_by_column(&file_meta.file_schema);
+                let replacement_schema = Box::pin(packed_struct::replacement_schema(
+                    dataset, fragment, data_file,
+                ))
+                .await?;
                 for &(index, field) in &packed_fields {
-                    let mapped_ids =
-                        packed_struct::mapped_child_ids(Some(fragment), data_file, field.id)?;
+                    let original = replacement_schema
+                        .as_ref()
+                        .and_then(|schema| schema.field_by_id(field.id));
                     let matching_layout = stored_fields.len() == expected_column_count
-                        && packed_struct::resolve_children(
-                            field,
-                            stored_fields[index],
-                            mapped_ids.as_deref(),
-                        )
-                        .is_ok_and(|(_, same_order)| same_order);
+                        && packed_struct::resolve_children(field, stored_fields[index], original)
+                            .is_ok_and(|(_, same_order)| same_order);
                     if !matching_layout {
                         return Err(Error::not_supported(format!(
                             "binary copy cannot describe the stored packed layout of field '{}' (field ID {}) in data file '{}' with the output footer",

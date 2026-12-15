@@ -10,6 +10,8 @@ use crate::dataset::{
     ColumnAlteration, MergeInsertBuilder, NewColumnTransform, WhenMatched, WhenNotMatched,
     WriteMode, WriteParams, write_manifest_file,
 };
+use crate::utils::test::copy_test_data_to_tmp;
+use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, ArrayRef, Decimal32Array, Decimal64Array, FixedSizeListArray, Int32Array, Int64Array,
     ListArray, NullArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
@@ -546,6 +548,136 @@ async fn replace_packed_fragments(
 }
 
 #[rstest]
+#[case::colliding("colliding", 0, [2, 1])]
+#[case::independent("independent", 10, [11, 12])]
+#[tokio::test]
+async fn test_v15_0_0_packed_struct_replacement(
+    #[case] name: &str,
+    #[case] parent_id: i32,
+    #[case] child_ids: [i32; 2],
+    #[values(false, true)] evolve: bool,
+) -> crate::Result<()> {
+    let dir = copy_test_data_to_tmp(&format!("v15.0.0/packed_struct_replacement/{name}"))?;
+    let mut dataset = Dataset::open(&dir.path_str()).await?;
+    assert_eq!(dataset.version().version, 4);
+    let replaced = dataset.checkout_version(2).await?;
+    let file = &replaced.fragments()[0].files[0];
+    let store = replaced.object_store(file.base_id).await?;
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+    let file = scheduler
+        .open_file(
+            &replaced.data_dir().join(file.path.as_str()),
+            &file.file_size_bytes,
+        )
+        .await?;
+    let metadata = FileReader::read_all_metadata(&file).await?;
+    let stored = &metadata.file_schema.fields[0];
+    assert_eq!(stored.id, parent_id);
+    assert_eq!(
+        stored
+            .children
+            .iter()
+            .map(|field| field.id)
+            .collect::<Vec<_>>(),
+        child_ids
+    );
+
+    let full = replaced.scan().try_into_batch().await?;
+    let packed = full["s"].as_struct();
+    assert_eq!(
+        packed
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        &[5, 6, 7, 8]
+    );
+    assert_eq!(
+        packed
+            .column(1)
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        &[50, 60, 70, 80]
+    );
+    let dropped = dataset
+        .checkout_version(3)
+        .await?
+        .scan()
+        .try_into_batch()
+        .await?;
+    let renamed = dataset.scan().try_into_batch().await?;
+    assert_eq!(dropped["s"].as_struct().fields()[0].name(), "b");
+    assert_eq!(renamed["s"].as_struct().fields()[0].name(), "a");
+    for batch in [&dropped, &renamed] {
+        assert_eq!(
+            batch["s"].as_struct().column(0).as_ref(),
+            packed.column(1).as_ref()
+        );
+    }
+
+    dataset.checkout_version(2).await?.restore().await?;
+    dataset = Dataset::open(&dir.path_str()).await?;
+    if evolve {
+        dataset.drop_columns(&["s.a"]).await?;
+        assert_eq!(dataset.scan().try_into_batch().await?, dropped);
+        dataset
+            .alter_columns(&[ColumnAlteration::new("s.b".into()).rename("a".into())])
+            .await?;
+        assert_eq!(dataset.scan().try_into_batch().await?, renamed);
+        let result = compact_files(
+            &mut dataset,
+            CompactionOptions {
+                compaction_mode: Some(CompactionMode::TryBinaryCopy),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(result.fragments_removed, 2);
+        assert_eq!(read_compacted_file(&dataset).await?, renamed);
+    } else {
+        assert_packed_binary_copy(&mut dataset, &full).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_packed_struct_project_keeps_field_identity() -> crate::Result<()> {
+    let dir = TempStrDir::default();
+    let (dataset, original) =
+        packed_struct_drop_fixture(&dir, LanceFileVersion::V2_2, false).await?;
+    let mut schema = dataset.schema().clone();
+    let children = &mut schema.fields[0].children;
+    children.swap(0, 1);
+    children[0].name = "a".into();
+    children[1].name = "b".into();
+
+    let dataset = CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            1,
+            Operation::Project {
+                schema,
+                preserves_nullability: true,
+            },
+            None,
+        ))
+        .await?;
+    let scan = dataset.scan().try_into_batch().await?;
+    let packed = scan["s"].as_struct();
+    let old = original["s"].as_struct();
+    assert_eq!(packed.fields()[0].name(), "a");
+    assert_eq!(packed.fields()[1].name(), "b");
+    assert_eq!(packed.nulls(), old.nulls());
+    for row in (0..old.len()).filter(|&row| old.is_valid(row)) {
+        let value = |column: &ArrayRef| column.as_primitive::<Int32Type>().value(row);
+        assert_eq!(value(packed.column(0)), value(old.column(1)));
+        assert_eq!(value(packed.column(1)), value(old.column(0)));
+    }
+    Ok(())
+}
+
+#[rstest]
 #[case::colliding_child_ids(false)]
 #[case::independent_ids(true)]
 #[tokio::test]
@@ -557,6 +689,27 @@ async fn test_packed_struct_replacement_field_identity(
     let dir = TempStrDir::default();
     let (dataset, original) = packed_struct_drop_fixture(&dir, version, false).await?;
     let expected = original.take(&UInt32Array::from(vec![3, 2, 1, 0]))?;
+    let metadata_key = format!("lance.packed_replacement.{}", dataset.schema().fields[0].id);
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.version += 1;
+    for fragment in Arc::make_mut(&mut manifest.fragments) {
+        fragment
+            .metadata
+            .insert(metadata_key.clone(), "user metadata".into());
+    }
+    write_manifest_file(
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &dataset.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default().with_auto_set_feature_flags(false),
+        dataset.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await?;
+    let dataset = Dataset::open(&dir).await?;
 
     fn offset_ids(fields: &mut [lance_core::datatypes::Field]) {
         for field in fields {
@@ -579,6 +732,27 @@ async fn test_packed_struct_replacement_field_identity(
     let dataset = replace_packed_fragments(dataset, version, &file_schema, &expected).await?;
     let replacement_version = dataset.version().version;
     let mut dataset = Dataset::open(&dir).await?;
+    for fragment in dataset.fragments().iter() {
+        assert_eq!(
+            fragment.metadata.get(&metadata_key).map(String::as_str),
+            Some("user metadata")
+        );
+        let file = &fragment.files[0];
+        assert!(
+            !file.path.starts_with("replacement-"),
+            "published the original footer"
+        );
+        let store = dataset.object_store(file.base_id).await?;
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let file = scheduler
+            .open_file(
+                &dataset.data_dir().join(file.path.as_str()),
+                &file.file_size_bytes,
+            )
+            .await?;
+        let metadata = FileReader::read_all_metadata(&file).await?;
+        assert_eq!(metadata.file_schema.fields[0], dataset.schema().fields[0]);
+    }
     assert_eq!(dataset.scan().try_into_batch().await?, expected);
     if evolve {
         dataset.drop_columns(&["s.a"]).await?;

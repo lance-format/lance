@@ -671,6 +671,18 @@ impl FragmentReadContext {
             }
         }
 
+        let replacement_schema = if matches!(
+            file_version,
+            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+        ) && schema_per_file.fields_pre_order().any(|field| {
+            field.is_packed_struct()
+                && !field.is_blob()
+                && field_id_to_column_idx.contains_key(&(field.id as u32))
+        }) {
+            self.packed_replacement_schema(fragment, data_file).await?
+        } else {
+            None
+        };
         // This layout belongs to the file, even when fragments share the same
         // manifest mapping and cached open state.
         let projection_for_file = |stored_schema: Option<&Schema>, num_columns| {
@@ -680,7 +692,7 @@ impl FragmentReadContext {
                 stored_schema,
                 num_columns,
                 data_file,
-                fragment,
+                replacement_schema.as_ref(),
                 &path,
             )?;
             let projection = if layouts.is_empty() {
