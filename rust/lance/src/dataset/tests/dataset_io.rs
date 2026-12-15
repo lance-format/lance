@@ -2965,14 +2965,16 @@ async fn test_deep_clone_rejects_path_collisions_before_copying(
     let source_dir = test_dir.join("source");
     let target_dir = test_dir.join("target");
     let bases = [source_dir.join("a"), source_dir.join("b")];
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, false),
-        blob_field_with_options(
-            "blob",
-            false,
-            BlobFieldOptions::default().with_inline_size_threshold(1),
-        ),
-    ]));
+    let schema = Arc::new(crate::dataset::blob::test_util::unmanaged_blob_schema(
+        vec![
+            ArrowField::new("id", DataType::Int32, false),
+            blob_field_with_options(
+                "blob",
+                false,
+                BlobFieldOptions::default().with_inline_size_threshold(1),
+            ),
+        ],
+    ));
     let reader = |start| {
         let mut blobs = BlobArrayBuilder::new(3);
         for _ in 0..3 {

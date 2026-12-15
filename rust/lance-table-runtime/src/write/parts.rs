@@ -71,10 +71,11 @@ impl Table {
 
     /// Encode one managed part and return its serializable description.
     ///
-    /// Lance generates a unique staging name in the target's base. With schema
-    /// metadata `lance.blob.managed=true`, Managed Blob payloads use independent
-    /// `_blobs/<uuid>.blob` objects in that base. Otherwise payloads use sidecars
-    /// addressed relative to the final data file. Every
+    /// Lance generates a unique staging name in the target's base. When the
+    /// table has `lance.blob.managed=true` (the default for newly created v2.2+
+    /// Blob v2 tables), Managed Blob payloads use independent
+    /// `_blobs/<uuid>.blob` objects in that base. Otherwise payloads use
+    /// sidecars addressed relative to the final data file. Every
     /// non-empty logical Inline value is spilled so final concatenation never
     /// copies Blob payload bytes. Managed parts accept `blob_ids=None`; only
     /// file-relative sidecars require disjoint reservations. Supplied ranges
@@ -213,10 +214,11 @@ impl Table {
             ));
         }
 
+        let mut resolver = None;
         let mut preprocessor = if has_blob || blob_ids.is_some() {
             let data_dir = self.view().data_file_dir_for_base(target.base_id)?;
             let object_store = self.object_store(target.base_id).await?;
-            let external_base_resolver = blob_v2_external_base_resolver(
+            resolver = blob_v2_external_base_resolver(
                 Some(self),
                 &WriteParams::default(),
                 target.schema.as_ref(),
@@ -228,7 +230,7 @@ impl Table {
                     data_dir,
                     target.data_file_key().to_string(),
                     target.schema.as_ref(),
-                    external_base_resolver,
+                    resolver.clone(),
                     false,
                     ExternalBlobMode::Reference,
                     self.session().store_registry(),
@@ -253,7 +255,7 @@ impl Table {
         let mut writer = V2WriterAdapter::new(
             file_versions::create_writer(
                 target.version,
-                store.create(&path).await?,
+                super::file::create_blob_data_writer(&store, &path, resolver.as_deref()).await?,
                 target.schema.as_ref().clone(),
                 file_writer_options,
             )?,

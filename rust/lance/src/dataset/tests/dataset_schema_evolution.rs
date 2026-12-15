@@ -24,6 +24,101 @@ use std::sync::Arc;
 
 #[rstest]
 #[tokio::test]
+async fn test_drop_columns_from_packed_struct(
+    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+) -> crate::Result<()> {
+    let dir = TempStrDir::default();
+    let children = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let packed = StructArray::new(
+        children.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+            Arc::new(Int32Array::from(vec![11, 22, 33, 44])),
+        ],
+        None,
+    );
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("s", DataType::Struct(children), false)
+            .with_metadata(HashMap::from([("packed".into(), "true".into())])),
+    ]));
+    let original = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            Arc::new(packed),
+        ],
+    )?;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(original.slice(0, 0))], original.schema()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert!(dataset.fragments().is_empty());
+    let mut stale = dataset.clone();
+    let stale_version = stale.version().version;
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(original.clone())], original.schema()),
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    assert_eq!(dataset.fragments().len(), 2);
+    let before = dataset.version().version;
+
+    let plan_error = dataset.plan_drop_columns(&["s.a"]).unwrap_err();
+    assert!(
+        matches!(plan_error, crate::Error::NotSupported { .. }),
+        "{plan_error}"
+    );
+    assert!(
+        plan_error
+            .to_string()
+            .contains("Cannot drop part of packed struct 's'"),
+        "{plan_error}"
+    );
+
+    // Planning uses the stale snapshot, which has no packed data files.
+    // The commit must check again after rebasing over the append.
+    assert!(stale.plan_drop_columns(&["s.a"])?.field("s.a").is_none());
+    for (handle, version) in [(&mut dataset, before), (&mut stale, stale_version)] {
+        let error = handle.drop_columns(&["s.a"]).await.unwrap_err();
+        assert!(
+            matches!(error, crate::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert_eq!(error.to_string(), plan_error.to_string());
+        assert_eq!(handle.version().version, version);
+    }
+    let reopened = Dataset::open(&dir).await?;
+    assert_eq!(reopened.version().version, before);
+    assert_eq!(reopened.scan().try_into_batch().await?, original);
+
+    let planned = dataset.plan_drop_columns(&["s"])?;
+    dataset.drop_columns(&["s"]).await?;
+    let reopened = Dataset::open(&dir).await?;
+    assert_eq!(reopened.version().version, before + 1);
+    assert_eq!(reopened.schema(), &planned);
+    assert_eq!(
+        reopened.scan().try_into_batch().await?,
+        original.project(&[0])?
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_add_sub_column_to_packed_struct_col(
     #[values(LanceFileVersion::V2_2)] version: LanceFileVersion,
 ) {

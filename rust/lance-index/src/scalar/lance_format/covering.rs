@@ -99,7 +99,7 @@ impl CoveringFile {
             FileReaderOptions::default(),
         )
         .await?;
-        Ok(Arc::new(CurrentIndexReader(reader)))
+        Ok(Arc::new(CurrentIndexReader(reader, 0)))
     }
 
     /// Collect only the encoded buffers of this field, independent of compression

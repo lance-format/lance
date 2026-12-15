@@ -504,9 +504,12 @@ pub(super) async fn prepare_managed_history(
         .last()
         .filter(|base| base.version == version)
         .ok_or_else(|| {
-            Error::commit_conflict_source(
-                version,
-                format!("Missing registered version {version} of {}", state.base).into(),
+            Error::incompatible_transaction_source(
+                format!(
+                    "Missing registered version {version} of {}. Reload the table through the namespace and rebuild the transaction",
+                    state.base
+                )
+                .into(),
             )
         })?;
     let source = TransactionReadSource::SessionCache;
@@ -516,10 +519,9 @@ pub(super) async fn prepare_managed_history(
     if !Arc::ptr_eq(&snapshot.manifest, &dataset.manifest)
         && !same_read_snapshot(&dataset.manifest, &snapshot.manifest)
     {
-        return Err(Error::commit_conflict_source(
-            version,
+        return Err(Error::incompatible_transaction_source(
             format!(
-                "Read manifest {} differs from registered version {version} at {}",
+                "Read manifest {} differs from registered version {version} at {}. Reload the table through the namespace and rebuild the transaction",
                 state.manifest_location.path, base.path
             )
             .into(),

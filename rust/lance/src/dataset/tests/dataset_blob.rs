@@ -4,7 +4,7 @@
 use crate::dataset::blob::test_util::{
     BlobTestFixture, TrackedExternalBlob, complete_blob_v2_array, complete_blob_v2_field,
     create_multi_base_blob_v2_fixture, managed_blob_schema, nested_blob_v2_batch,
-    nested_blob_v2_batch_with_field,
+    nested_blob_v2_batch_with_field, unmanaged_blob_schema,
 };
 use crate::dataset::blob::{BlobFile, BlobRangeRequest, BlobReadRange};
 use crate::utils::test::AmbiguousCommitHandler;
@@ -67,6 +67,8 @@ use lance_io::{
 };
 use lance_table::feature_flags::{FLAG_MANAGED_BLOBS, MANAGED_BLOBS_META_KEY};
 use lance_table::format::BasePath;
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+use lance_table::transaction::action::{Action, AddOverlays, CompositeOperation, Ref, UserStep};
 use rstest::rstest;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -584,9 +586,9 @@ async fn managed_prepared_write_validates_registered_base(
         (field, values)
     };
     let schema = Arc::new(if enabled {
-        managed_blob_schema(vec![field])
-    } else {
         Schema::new(vec![field])
+    } else {
+        unmanaged_blob_schema(vec![field])
     });
     let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
     let result = Dataset::write(
@@ -607,7 +609,7 @@ async fn managed_prepared_write_validates_registered_base(
         let message = if enabled {
             "unknown base_id"
         } else {
-            "lance.blob.managed=true"
+            "requires schema metadata lance.blob.managed=true"
         };
         assert!(error.to_string().contains(message), "{error}");
     } else {
@@ -663,7 +665,7 @@ async fn managed_compaction_preserves_sidecars_after_source_gc(
         ),
     ]));
     field = field.with_metadata(metadata);
-    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let schema = Arc::new(Schema::new(vec![field]));
     let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
     let old_data = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
     let mut dataset = if released {
@@ -678,6 +680,7 @@ async fn managed_compaction_preserves_sidecars_after_source_gc(
             .update_schema_metadata([(MANAGED_BLOBS_META_KEY, "true")])
             .await
             .unwrap();
+        assert!(dataset.manifest.has_managed_blobs());
         dataset
     } else {
         Dataset::write(
@@ -854,7 +857,7 @@ async fn managed_flag_survives_restore_of_unflagged_snapshot() {
 #[tokio::test]
 async fn managed_flag_activates_only_on_opted_in_blob_write(
     #[case] mode: WriteMode,
-    #[values(false, true)] enabled: bool,
+    #[values(None, Some("false"), Some("true"))] setting: Option<&str>,
     #[values(6, 16, 32)] size: usize,
 ) {
     let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
@@ -865,14 +868,16 @@ async fn managed_flag_activates_only_on_opted_in_blob_write(
     assert_eq!(dataset.manifest.fragments[0].files, files);
     assert!(dataset.manifest.fragments[0].deletion_file.is_some());
 
-    dataset
-        .update_schema_metadata([(
-            MANAGED_BLOBS_META_KEY,
-            if enabled { "true" } else { "false" },
-        )])
-        .await
-        .unwrap();
-    assert_eq!(dataset.manifest.has_managed_blobs(), enabled);
+    if let Some(value) = setting {
+        dataset
+            .update_schema_metadata([(MANAGED_BLOBS_META_KEY, value)])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        dataset.manifest.has_managed_blobs(),
+        setting == Some("true")
+    );
     let metadata = dataset.schema().field("blob").unwrap().metadata.clone();
     let schema = Arc::new(Schema::new_with_metadata(
         vec![blob_field("blob", true).with_metadata(metadata)],
@@ -894,7 +899,7 @@ async fn managed_flag_activates_only_on_opted_in_blob_write(
     .await
     .unwrap();
     let flag = FLAG_MANAGED_BLOBS;
-    let expected_flags = if enabled { flag } else { 0 };
+    let expected_flags = if setting == Some("true") { flag } else { 0 };
     assert_eq!(dataset.manifest.reader_feature_flags & flag, expected_flags);
     assert_eq!(dataset.manifest.writer_feature_flags & flag, expected_flags);
     let mut scan = dataset.scan();
@@ -908,11 +913,18 @@ async fn managed_flag_activates_only_on_opted_in_blob_write(
 
 #[rstest]
 #[tokio::test]
-async fn blob_compaction_does_not_enable_managed_by_default(
+async fn blob_compaction_does_not_enable_managed_by_default_on_existing_table(
     #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(None, Some("false"))] setting: Option<&str>,
 ) {
     let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    if let Some(value) = setting {
+        dataset
+            .update_schema_metadata([(MANAGED_BLOBS_META_KEY, value)])
+            .await
+            .unwrap();
+    }
     crate::dataset::optimize::compact_files(
         &mut dataset,
         crate::dataset::optimize::CompactionOptions {
@@ -937,6 +949,375 @@ async fn blob_compaction_does_not_enable_managed_by_default(
         blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
         b"pppppppppppppppp"
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn new_blob_v2_table_enables_managed_blobs_by_default(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    let blob_options = BlobFieldOptions::default()
+        .with_inline_size_threshold(4)
+        .with_dedicated_size_threshold(std::num::NonZeroUsize::new(16).unwrap());
+    let empty_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field_with_options("blob", true, blob_options.clone()),
+    ]));
+    let empty_dir = TempStrDir::default();
+    let empty_dataset = Dataset::write(
+        RecordBatchIterator::new(std::iter::empty(), empty_schema.clone()),
+        &empty_dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        empty_dataset
+            .schema()
+            .metadata
+            .get(MANAGED_BLOBS_META_KEY)
+            .map(String::as_str),
+        Some("true")
+    );
+    assert!(empty_dataset.manifest.has_managed_blobs());
+
+    // Subsequent append using a caller schema without lance.blob.managed inherits "true".
+    let mut blobs = BlobArrayBuilder::new(2);
+    blobs.push_bytes(b"packed-payload-1").unwrap();
+    blobs.push_bytes(b"dedicated-sized-payload-012345").unwrap();
+    let batch = RecordBatch::try_new(
+        empty_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            blobs.finish().unwrap(),
+        ],
+    )
+    .unwrap();
+    let appended = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], empty_schema.clone()),
+        &empty_dir,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(appended.manifest.has_managed_blobs());
+    let taken = Arc::new(appended)
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    assert_eq!(taken[0].as_ref().unwrap().kind(), BlobKind::Managed);
+    assert_eq!(taken[1].as_ref().unwrap().kind(), BlobKind::Managed);
+
+    // Explicit opt-out on creation keeps file-relative sidecars and leaves FLAG_MANAGED_BLOBS unset.
+    let opted_out_dir = TempStrDir::default();
+    let opted_out_schema = Arc::new(unmanaged_blob_schema(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field_with_options("blob", true, blob_options.clone()),
+    ]));
+    let opted_out_batch =
+        RecordBatch::try_new(opted_out_schema.clone(), batch.columns().to_vec()).unwrap();
+    let opted_out = Dataset::write(
+        RecordBatchIterator::new([Ok(opted_out_batch)], opted_out_schema),
+        &opted_out_dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        opted_out
+            .schema()
+            .metadata
+            .get(MANAGED_BLOBS_META_KEY)
+            .map(String::as_str),
+        Some("false")
+    );
+    assert!(!opted_out.manifest.has_managed_blobs());
+    let taken = Arc::new(opted_out)
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    assert_eq!(taken[0].as_ref().unwrap().kind(), BlobKind::Packed);
+    assert_eq!(taken[1].as_ref().unwrap().kind(), BlobKind::Dedicated);
+
+    // FragmentCreateBuilder + CommitBuilder on a brand-new table writes Managed blobs and sets flag.
+    let frag_new_dir = TempStrDir::default();
+    let frag_params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let fragments = crate::dataset::fragment::write::FragmentCreateBuilder::new(&frag_new_dir)
+        .write_params(&frag_params)
+        .write_fragments(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            empty_schema.clone(),
+        ))
+        .await
+        .unwrap();
+    let lance_schema = lance_core::datatypes::Schema::try_from(empty_schema.as_ref()).unwrap();
+    let committed = crate::dataset::CommitBuilder::new(frag_new_dir.as_str())
+        .execute(crate::dataset::transaction::Transaction::new(
+            0,
+            crate::dataset::transaction::Operation::Overwrite {
+                fragments,
+                schema: lance_schema,
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(committed.manifest.has_managed_blobs());
+    assert_eq!(
+        committed
+            .schema()
+            .metadata
+            .get(MANAGED_BLOBS_META_KEY)
+            .map(String::as_str),
+        Some("true")
+    );
+    let taken = Arc::new(committed)
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    assert_eq!(taken[0].as_ref().unwrap().kind(), BlobKind::Managed);
+    assert_eq!(taken[1].as_ref().unwrap().kind(), BlobKind::Managed);
+
+    // FragmentCreateBuilder against an existing unflagged table stays conservative (Packed/Dedicated)
+    // even when caller leaves WriteMode at default Create before committing Append.
+    let legacy_dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
+    let legacy_dataset = Dataset::open(&legacy_dir.path_str()).await.unwrap();
+    let legacy_field = blob_field("blob", true).with_metadata(
+        legacy_dataset
+            .schema()
+            .field("blob")
+            .unwrap()
+            .metadata
+            .clone(),
+    );
+    let legacy_schema = Arc::new(Schema::new(vec![legacy_field]));
+    let mut legacy_blobs = BlobArrayBuilder::new(1);
+    legacy_blobs.push_bytes(b"packed-payload-1").unwrap();
+    let legacy_batch =
+        RecordBatch::try_new(legacy_schema.clone(), vec![legacy_blobs.finish().unwrap()]).unwrap();
+    let legacy_fragments =
+        crate::dataset::fragment::write::FragmentCreateBuilder::new(&legacy_dir.path_str())
+            .write_params(&frag_params)
+            .write_fragments(RecordBatchIterator::new([Ok(legacy_batch)], legacy_schema))
+            .await
+            .unwrap();
+    let legacy_committed = crate::dataset::CommitBuilder::new(Arc::new(legacy_dataset.clone()))
+        .execute(crate::dataset::transaction::Transaction::new(
+            legacy_dataset.version_id(),
+            crate::dataset::transaction::Operation::Append {
+                fragments: legacy_fragments,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!legacy_committed.manifest.has_managed_blobs());
+    let last_row = (legacy_committed.count_rows(None).await.unwrap() - 1) as u64;
+    let taken = Arc::new(legacy_committed)
+        .take_blobs_by_indices(&[last_row], "blob")
+        .await
+        .unwrap();
+    assert_eq!(taken[0].as_ref().unwrap().kind(), BlobKind::Packed);
+}
+
+#[rstest]
+#[tokio::test]
+async fn fragment_create_builder_explicit_schema_append_follows_committed_managed_policy(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(false, true)] multi: bool,
+) {
+    let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
+    let uri = dir.path_str();
+    let dataset = Dataset::open(&uri).await.unwrap();
+    assert!(!dataset.manifest.has_managed_blobs());
+
+    // Clone the unflagged table schema and set lance.blob.managed=true only on the
+    // explicit fragment schema passed to FragmentCreateBuilder in Append mode.
+    let mut explicit_schema = dataset.schema().clone();
+    explicit_schema
+        .metadata
+        .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
+
+    let packed_payload = vec![b'x'; 16];
+    let dedicated_payload = vec![b'y'; 32];
+    let mut blobs = BlobArrayBuilder::new(2);
+    blobs.push_bytes(&packed_payload).unwrap();
+    blobs.push_bytes(&dedicated_payload).unwrap();
+    let batch_schema =
+        Arc::new(Schema::new(vec![blob_field("blob", true).with_metadata(
+            dataset.schema().field("blob").unwrap().metadata.clone(),
+        )]));
+    let batch = RecordBatch::try_new(batch_schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+
+    let append_params = WriteParams {
+        mode: WriteMode::Append,
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let builder = crate::dataset::fragment::write::FragmentCreateBuilder::new(&uri)
+        .schema(&explicit_schema)
+        .write_params(&append_params);
+    let source = RecordBatchIterator::new([Ok(batch)], batch_schema);
+    let fragments = if multi {
+        builder.write_fragments(source).await.unwrap()
+    } else {
+        vec![builder.write(source, None).await.unwrap()]
+    };
+
+    let committed = crate::dataset::CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(crate::dataset::transaction::Transaction::new(
+            dataset.version_id(),
+            crate::dataset::transaction::Operation::Append { fragments },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!committed.manifest.has_managed_blobs());
+
+    // Cleanup with delete_unverified must keep all committed payloads intact.
+    crate::dataset::cleanup::cleanup_old_versions(
+        &committed,
+        crate::dataset::cleanup::CleanupPolicy {
+            before_timestamp: Some(Utc::now() + chrono::TimeDelta::seconds(1)),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let total_rows = committed.count_rows(None).await.unwrap();
+    let appended_indices = [(total_rows - 2) as u64, (total_rows - 1) as u64];
+    let taken = Arc::new(committed.clone())
+        .take_blobs_by_indices(&appended_indices, "blob")
+        .await
+        .unwrap();
+    assert_eq!(taken[0].as_ref().unwrap().kind(), BlobKind::Packed);
+    assert_eq!(
+        taken[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        packed_payload.as_slice()
+    );
+    assert_eq!(taken[1].as_ref().unwrap().kind(), BlobKind::Dedicated);
+    assert_eq!(
+        taken[1].as_ref().unwrap().read().await.unwrap().as_ref(),
+        dedicated_payload.as_slice()
+    );
+
+    let mut scan = committed.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    let scanned = scan.try_into_batch().await.unwrap();
+    assert_eq!(scanned.num_rows(), total_rows);
+    assert_eq!(
+        scanned["blob"].as_binary::<i64>().value(total_rows - 2),
+        packed_payload.as_slice()
+    );
+    assert_eq!(
+        scanned["blob"].as_binary::<i64>().value(total_rows - 1),
+        dedicated_payload.as_slice()
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn write_columns_follows_destination_managed_policy_across_cleanup(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(false, true)] copy_source_metadata: bool,
+) {
+    let dir = TempStrDir::default();
+    let source_dir = TempStrDir::default();
+    let field = blob_field_with_options(
+        "blob",
+        true,
+        BlobFieldOptions::default()
+            .with_inline_size_threshold(8)
+            .with_dedicated_size_threshold(std::num::NonZeroUsize::new(24).unwrap()),
+    );
+    let schema = Arc::new(Schema::new(vec![field.clone()]));
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(vec![b'x'; 32]).unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema),
+        &source_dir,
+        Some(params.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(source.manifest.has_managed_blobs());
+
+    let target_schema = Arc::new(unmanaged_blob_schema(vec![field]));
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], target_schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_schema_metadata(std::iter::empty::<(&str, &str)>())
+        .replace()
+        .await
+        .unwrap();
+    assert!(!dataset.manifest.has_managed_blobs());
+
+    let mut supplied = dataset.schema().clone();
+    if copy_source_metadata {
+        supplied.metadata.clone_from(&source.schema().metadata);
+    }
+    let replacement = dataset.get_fragments()[0]
+        .write_columns(futures::stream::iter([Ok(batch)]), &supplied)
+        .await
+        .unwrap();
+    let dataset = crate::dataset::CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(crate::dataset::transaction::Transaction::new(
+            dataset.version_id(),
+            crate::dataset::transaction::Operation::DataReplacement {
+                replacements: vec![replacement],
+                data_change: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!dataset.manifest.has_managed_blobs());
+
+    for phase in 0..2 {
+        let mut scan = dataset.scan();
+        scan.blob_handling(BlobHandling::AllBinary);
+        let values = scan.try_into_batch().await.unwrap();
+        assert_eq!(values["blob"].as_binary::<i64>().value(0), vec![b'x'; 32]);
+        if phase == 0 {
+            crate::dataset::cleanup::cleanup_old_versions(
+                &dataset,
+                crate::dataset::cleanup::CleanupPolicy {
+                    before_timestamp: Some(Utc::now() + chrono::TimeDelta::seconds(1)),
+                    delete_unverified: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
 }
 
 #[rstest]
@@ -993,6 +1374,139 @@ async fn managed_flag_survives_removing_blob_columns(#[case] overwrite: bool) {
     assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
     assert!(dataset.schema().field("blob").is_none());
     assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 1);
+}
+
+#[rstest]
+#[case::inline(BlobKind::Inline, 8, 16)]
+#[case::packed(BlobKind::Packed, 0, 16)]
+#[case::dedicated(BlobKind::Dedicated, 0, 1)]
+#[case::managed_cross_base(BlobKind::Managed, 0, 1)]
+#[tokio::test]
+async fn deep_clone_blanks_deleted_non_nullable_overlay_blobs(
+    #[case] kind: BlobKind,
+    #[case] inline: usize,
+    #[case] dedicated: usize,
+) {
+    let source_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let base_dir = TempStrDir::default();
+    let schema = managed_blob_schema(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field("blob", false).with_metadata(HashMap::from([
+            (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+            (
+                BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                inline.to_string(),
+            ),
+            (
+                BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                dedicated.to_string(),
+            ),
+        ])),
+    ]);
+    let batch = |schema: Schema, ids: Vec<i32>, values: &[&str]| {
+        let mut blobs = BlobArrayBuilder::new(values.len());
+        for value in values {
+            blobs.push_bytes(value.as_bytes()).unwrap();
+        }
+        let schema = Arc::new(schema);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(ids)), blobs.finish().unwrap()],
+        )
+        .unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
+    let mut source = Dataset::write(
+        batch(schema.clone(), vec![0, 1, 2], &["base", "old", "keep"]),
+        &source_dir,
+        Some(WriteParams {
+            initial_bases: Some(vec![BasePath::new(7, base_dir.to_string(), None, true)]),
+            target_bases: Some(vec![7]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut schema = schema;
+    if matches!(kind, BlobKind::Packed | BlobKind::Dedicated) {
+        source
+            .update_schema_metadata([(MANAGED_BLOBS_META_KEY, "false")])
+            .await
+            .unwrap();
+        schema.metadata = source.schema().metadata.clone();
+    }
+    source
+        .append(batch(schema, vec![3, 4], &["live", "deleted"]), None)
+        .await
+        .unwrap();
+    assert_eq!(source.fragments()[0].files[0].base_id, Some(7));
+    assert_eq!(source.fragments()[1].files[0].base_id, None);
+    let mut scan = source.scan();
+    scan.blob_handling(BlobHandling::BlobsDescriptions);
+    let rows = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        descriptor_kinds(rows["blob"].as_struct())[3],
+        Some(kind as u8)
+    );
+    // Reuse the second file as a dense overlay on the first fragment.
+    let overlay = DataOverlayFile {
+        data_file: source.fragments()[1].files[0].clone(),
+        coverage: OverlayCoverage::dense([0, 1].into_iter().collect()),
+        committed_version: 0,
+    };
+    source.delete("id >= 3").await.unwrap();
+    let action = Action::AddOverlays(AddOverlays::new_unchecked(
+        Ref::Committed(source.fragments()[0].id),
+        vec![overlay],
+    ));
+    let transaction = Transaction::new(
+        source.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "overlay",
+            vec![action],
+        )])),
+        None,
+    );
+    let mut source = CommitBuilder::new(Arc::new(source))
+        .with_experimental_composite_operations(true)
+        .execute(transaction)
+        .await
+        .unwrap();
+    source.delete("id = 4").await.unwrap();
+    assert!(source.fragments()[0].deletion_file.is_some());
+    source
+        .deep_clone(&target_dir, source.version_id(), None)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(source_dir.as_ref()).unwrap();
+    std::fs::remove_dir_all(base_dir.as_ref()).unwrap();
+    let cloned = Dataset::open(target_dir.as_str()).await.unwrap();
+    assert!(!cloned.schema().field("blob").unwrap().nullable);
+    let mut scan = cloned.scan();
+    scan.with_row_id()
+        .include_deleted_rows()
+        .blob_handling(BlobHandling::BlobsDescriptions);
+    let rows = scan.try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_primitive::<Int32Type>().values(), &[3, 4, 2]);
+    assert!(rows[ROW_ID].is_null(1));
+    let descriptors = rows["blob"].as_struct();
+    assert!(descriptors.is_valid(1));
+    assert_eq!(
+        descriptor_kinds(descriptors)[1],
+        Some(BlobKind::Inline as u8)
+    );
+    // An empty inline buffer follows any live inline bytes already written.
+    if kind != BlobKind::Inline {
+        assert_eq!(descriptor_positions(descriptors)[1], Some(0));
+    }
+    assert_eq!(descriptor_sizes(descriptors)[1], Some(0));
+    let mut scan = cloned.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    let rows = scan.try_into_batch().await.unwrap();
+    let values = rows["blob"].as_binary::<i64>();
+    assert_eq!(values.value(0), b"live");
+    assert_eq!(values.value(1), b"keep");
 }
 
 #[rstest]
@@ -1107,8 +1621,28 @@ async fn managed_clone_preserves_existing_retention_contract(
     assert!(cloned.manifest.has_managed_blobs());
     assert_eq!(cloned.schema().metadata, source.schema().metadata);
     if deep && !registered {
-        assert_eq!(source.manifest.fragments, cloned.manifest.fragments);
         for fragment in source.get_fragments() {
+            let target = cloned.get_fragment(fragment.id()).unwrap();
+            if fragment.metadata().deletion_file.is_some() {
+                assert_eq!(
+                    target.metadata().deletion_file,
+                    fragment.metadata().deletion_file
+                );
+                let mut scan = target.scan();
+                scan.with_row_id()
+                    .include_deleted_rows()
+                    .blob_handling(BlobHandling::AllBinary);
+                let rows = scan.try_into_batch().await.unwrap();
+                assert_eq!(rows.num_rows(), 3);
+                assert!(rows[ROW_ID].null_count() > 0);
+                for row in 0..rows.num_rows() {
+                    if rows[ROW_ID].is_null(row) {
+                        assert!(rows["blob"].as_binary::<i64>().value(row).is_empty());
+                    }
+                }
+                continue;
+            }
+            assert_eq!(target.metadata(), fragment.metadata());
             for file in &fragment.metadata().files {
                 let relative = format!("data/{}", file.path);
                 assert_eq!(
@@ -3421,6 +3955,62 @@ fn blob_list_batch(payload: &[u8], item: Field) -> RecordBatch {
     .unwrap()
 }
 
+#[rstest]
+#[tokio::test]
+async fn managed_cleanup_keeps_nested_blob_lists(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    let lists = blob_list_batch(
+        b"nested",
+        blob_field_with_options(
+            "item",
+            true,
+            // Give each leaf its own object so scanning only one cannot protect both.
+            BlobFieldOptions::default()
+                .with_inline_size_threshold(0)
+                .with_dedicated_size_threshold(std::num::NonZeroUsize::MIN),
+        ),
+    );
+    let info = StructArray::from(lists);
+    let schema = Arc::new(managed_blob_schema(vec![Field::new(
+        "info",
+        info.data_type().clone(),
+        false,
+    )]));
+    let batch = prepend_int_columns(
+        RecordBatch::try_new(schema, vec![Arc::new(info)]).unwrap(),
+        8,
+    );
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let objects = std::path::Path::new(dir.as_ref()).join("_blobs");
+    assert_eq!(std::fs::read_dir(objects).unwrap().count(), 2);
+    dataset
+        .cleanup(crate::dataset::cleanup::CleanupPolicy {
+            before_version: Some(dataset.version_id()),
+            delete_unverified: true,
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    let batch = scan.try_into_batch().await.unwrap();
+    let info = batch["info"].as_struct();
+    check_blob_lists::<i32>(info.column(0).as_ref(), &[b"nested"]);
+    check_blob_lists::<i64>(info.column(1).as_ref(), &[b"nested"]);
+}
+
 fn check_blob_lists<O: OffsetSizeTrait>(column: &dyn Array, expected: &[&[u8]]) {
     let lists = column.as_list::<O>();
     assert_eq!(lists.len(), expected.len() * 3);
@@ -3974,7 +4564,7 @@ async fn write_blob_v2_payloads(
         BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
         dedicated_threshold.to_string(),
     );
-    let schema = Arc::new(Schema::new(vec![field.with_metadata(metadata)]));
+    let schema = Arc::new(unmanaged_blob_schema(vec![field.with_metadata(metadata)]));
     let batch = RecordBatch::try_new(schema.clone(), vec![blob_builder.finish().unwrap()]).unwrap();
     let dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
@@ -5012,6 +5602,14 @@ async fn test_deep_clone_preserves_registered_external_blob_bases() {
     );
     let (schema, batch) =
         nested_blob_v2_batch_with_field(complete_blob_v2_field("blob", true), values);
+    let schema = Arc::new(unmanaged_blob_schema(
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect(),
+    ));
+    let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec()).unwrap();
     let mut source = Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
         &source_uri,
@@ -5448,7 +6046,7 @@ async fn test_blob_v2_external_ingest_respects_inline_threshold() {
         "1024".to_string(),
     );
     field = field.with_metadata(metadata);
-    let schema = Arc::new(Schema::new(vec![field]));
+    let schema = Arc::new(unmanaged_blob_schema(vec![field]));
     let batch = RecordBatch::try_new(schema.clone(), vec![blob_array]).unwrap();
     let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
 
@@ -6284,9 +6882,9 @@ async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: 
         .filter(|row| kind(*row) == BlobKind::Inline)
         .count();
     let metadata = if managed {
-        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())])
-    } else {
         HashMap::new()
+    } else {
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())])
     };
     let field = blob_field("blob", true);
     let mut field_metadata = field.metadata().clone();

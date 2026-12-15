@@ -3483,6 +3483,11 @@ class LanceDataset(pa.dataset.Dataset):
         For manual and automatic cleanup, have the namespace return the same
         storage options (including custom endpoints) in `describe_table`, then
         reopen the table. Vended credentials can rotate.
+        Cleanup can remove files only if the namespace derives its version
+        history from storage, as the native DirectoryNamespace does. For REST
+        and custom Python namespaces, use namespace-managed maintenance.
+        You can still preview candidates with :meth:`explain_cleanup_old_versions`.
+        Automatic cleanup follows the same restriction without failing a write.
         Opening a storage URI directly gives cleanup access only to storage tags.
 
         Parameters
@@ -3617,8 +3622,10 @@ class LanceDataset(pa.dataset.Dataset):
         at are never removed.
 
         When a table with managed versioning is opened through its namespace,
-        expiry requires the same storage location and complete catalog tag list
-        as :meth:`cleanup_old_versions` before removing manifests.
+        expiry has the same requirements as :meth:`cleanup_old_versions`.
+        For REST and custom Python namespaces, you can preview expiry with
+        :meth:`explain_expire_versions`, but removing manifests requires
+        namespace-managed maintenance.
 
         Parameters
         ----------

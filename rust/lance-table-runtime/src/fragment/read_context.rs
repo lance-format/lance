@@ -183,6 +183,13 @@ impl FragmentReadContext {
         }
     }
 
+    pub(crate) fn without_metadata_cache(&self) -> Self {
+        let mut context = self.clone();
+        Arc::make_mut(&mut context.storage).metadata_cache =
+            Arc::new(crate::caches::DSMetadataCache::no_cache());
+        context
+    }
+
     pub fn storage(&self) -> &Arc<TableStorage> {
         &self.storage
     }

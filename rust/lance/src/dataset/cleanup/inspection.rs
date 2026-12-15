@@ -253,15 +253,15 @@ impl<'a> CleanupTask<'a> {
         expiry: &VersionExpiry,
         retain_bucket_survivor: bool,
     ) -> Result<Option<ThinningCandidate>> {
-        // Reading an expired manifest only ever produced `verified_files`, the evidence
-        // that a file came from a version we are deleting. `delete_unverified` says that
-        // evidence is not required, so there is nothing left to learn from the read: the
-        // path, version, size and store identity all come from the listing.
-        //
-        // This is the whole cost on a table that has accumulated versions faster than it
-        // cleaned them, where almost every manifest is expired. Retained branch roots
-        // must also be read so all of their files join the working set.
-        if self.policy.delete_unverified && expiry.is_expired_by_version(location.version) {
+        // Unverified deletion waives proof of ownership, never validation of
+        // Managed URIs. A cascade preview must also inspect historical snapshots
+        // independently of the current schema and feature flags.
+        let validate_managed = self.dataset.manifest.has_managed_blobs()
+            || matches!(self.action, super::CleanupAction::CascadePreflight);
+        if self.policy.delete_unverified
+            && !validate_managed
+            && expiry.is_expired_by_version(location.version)
+        {
             let mut inspection = inspection.lock().unwrap();
             inspection.expire_manifest(location);
             // The commit time stays unknown, which is safe because `delete_unverified`

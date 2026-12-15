@@ -79,12 +79,12 @@ pub fn validate_commit_handler(
     catalog: &dyn VersionTagResolver,
     handler: &dyn CommitHandler,
 ) -> Result<()> {
-    if handler
-        .version_tag_resolver()
-        .is_none_or(|other| other.table_identity() != catalog.table_identity())
-    {
+    if handler.version_tag_resolver().is_none_or(|other| {
+        other.table_identity() != catalog.table_identity()
+            || other.versions_derived_from_storage() != catalog.versions_derived_from_storage()
+    }) {
         return Err(Error::invalid_input(
-            "commit_handler must preserve the managed table's namespace and table identity",
+            "commit_handler must preserve the managed table's namespace and table identity and version storage semantics",
         ));
     }
     Ok(())

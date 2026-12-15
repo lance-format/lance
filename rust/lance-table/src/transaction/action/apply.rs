@@ -2234,8 +2234,8 @@ fn load_mem_wal_details(
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS,
-        FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
+        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MANAGED_BLOBS, FLAG_MIXED_DATA_FILE_VERSIONS,
+        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::format::{DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
@@ -3380,6 +3380,15 @@ mod tests {
 
         assert_ne!(manifest.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
         assert_ne!(manifest.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+
+        // Non-Blob tables do not activate FLAG_MANAGED_BLOBS on unrelated metadata edits.
+        let untouched = apply(
+            &backed_manifest(),
+            vec![set_schema_metadata("note", "unrelated")],
+        )
+        .unwrap();
+        assert_eq!(untouched.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        assert_eq!(untouched.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
 
         let error = apply(
             &backed_manifest(),

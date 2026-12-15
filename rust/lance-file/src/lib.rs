@@ -3,6 +3,7 @@
 
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+pub mod blob_ref_summary;
 pub mod concat;
 pub mod datatypes;
 pub mod format;

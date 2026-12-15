@@ -2764,6 +2764,8 @@ pub struct StructuralBatchDecodeStream {
     /// If set, target this many bytes per batch while retaining `rows_per_batch`
     /// as an independent upper bound.
     batch_size_bytes: Option<u64>,
+    /// Enforcement strategy for `batch_size_bytes`.
+    batch_size_bytes_mode: BatchSizeBytesMode,
     /// Schema-based estimate of bytes per row, computed once at construction.
     /// Only meaningful when `batch_size_bytes` is `Some`.
     schema_bytes_per_row: f64,
@@ -2803,10 +2805,12 @@ impl StructuralBatchDecodeStream {
             root_decoder,
             spawn_batch_decode_tasks,
             batch_size_bytes,
+            BatchSizeBytesMode::Strict,
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_context(
         context: DecoderContext,
         rows_per_batch: u32,
@@ -2814,6 +2818,7 @@ impl StructuralBatchDecodeStream {
         root_decoder: StructuralStructDecoder,
         spawn_batch_decode_tasks: bool,
         batch_size_bytes: Option<u64>,
+        batch_size_bytes_mode: BatchSizeBytesMode,
         io_keepalive: Option<Arc<dyn EncodingsIo>>,
     ) -> Self {
         let schema_bytes_per_row = if batch_size_bytes.is_some() {
@@ -2834,12 +2839,17 @@ impl StructuralBatchDecodeStream {
             emitted_batch_size_warning: Arc::new(Once::new()),
             spawn_batch_decode_tasks,
             batch_size_bytes,
+            batch_size_bytes_mode,
             schema_bytes_per_row,
             has_variable_width,
             bytes_per_row_feedback: Arc::new(AtomicU64::new(0)),
             pending_probe: None,
             _io_keepalive: io_keepalive,
         }
+    }
+
+    fn enforces_strict_batch_size_bytes(&self) -> bool {
+        self.batch_size_bytes.is_some() && self.batch_size_bytes_mode == BatchSizeBytesMode::Strict
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2849,10 +2859,10 @@ impl StructuralBatchDecodeStream {
         }
         let mut pages = Vec::new();
         let mut scheduling_error = None;
-        let stop_on_byte_target = self
-            .has_variable_width
-            .then_some(self.batch_size_bytes)
-            .flatten();
+        let stop_on_byte_target = (self.has_variable_width
+            && self.enforces_strict_batch_size_bytes())
+        .then_some(self.batch_size_bytes)
+        .flatten();
         while self.rows_scheduled < scheduled_need {
             let next_message = self.context.recv().await;
             match next_message {
@@ -2988,6 +2998,7 @@ impl StructuralBatchDecodeStream {
         };
         let queued_rows = self.rows_scheduled.saturating_sub(self.rows_drained);
         if self.has_variable_width
+            && self.enforces_strict_batch_size_bytes()
             && queued_rows > 0
             && queued_rows < to_take
             && let Some(byte_target) = self.batch_size_bytes
@@ -3035,7 +3046,8 @@ impl StructuralBatchDecodeStream {
         {
             to_take = self.initial_utf8_batch_rows(to_take, byte_target);
         }
-        if let Some(byte_target) = self.batch_size_bytes
+        if self.enforces_strict_batch_size_bytes()
+            && let Some(byte_target) = self.batch_size_bytes
             && to_take > 1
         {
             match self.root_decoder.decoded_bytes(to_take) {
@@ -3312,6 +3324,29 @@ pub enum ListReadMode {
     NonEmpty,
 }
 
+/// Controls how structural decoders enforce `batch_size_bytes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BatchSizeBytesMode {
+    /// Enforce `batch_size_bytes` before decoding each batch via `decoded_bytes`
+    /// planning, stopping page admission once the budget is reached,
+    /// binary-searching oversized prefixes, and falling back to single-row
+    /// batches when a variable-width column lacks pre-decode byte bounds.
+    ///
+    /// Used by default for explicit caller budgets (such as
+    /// `Scanner::batch_size_bytes`, `FileReaderOptions::batch_size_bytes`, and
+    /// `update_columns`).
+    #[default]
+    Strict,
+    /// Size batches using post-decode `bytes_per_row_feedback` (with a bounded
+    /// initial probe batch) without running synchronous pre-decode
+    /// `decoded_bytes` scans on every batch or scan line.
+    ///
+    /// Used for automatic scanner byte targets so ordinary scans preserve
+    /// parallel page loading and avoid main-thread byte-planning stalls or
+    /// conservative single-row fallback on wide tables.
+    Feedback,
+}
+
 /// Configuration for decoder behavior
 #[derive(Debug, Clone)]
 pub struct DecoderConfig {
@@ -3347,6 +3382,8 @@ pub struct DecoderConfig {
     /// * `Some(false)` - always spawn a task for scheduling so that it can
     ///   overlap with consumption of the decode stream.
     pub inline_scheduling: Option<bool>,
+    /// Enforcement strategy when `batch_size_bytes` is set on structural reads.
+    pub batch_size_bytes_mode: BatchSizeBytesMode,
 }
 
 impl Default for DecoderConfig {
@@ -3356,6 +3393,7 @@ impl Default for DecoderConfig {
             cache_repetition_index: default_cache_repetition_index(),
             validate_on_decode: false,
             inline_scheduling: None,
+            batch_size_bytes_mode: BatchSizeBytesMode::Strict,
         }
     }
 }
@@ -3469,13 +3507,15 @@ pub(crate) fn create_decode_stream_with_options(
             /*nullable=*/ false,
         )?
         .with_column_contexts(root_column_contexts(schema));
-        Ok(StructuralBatchDecodeStream::new(
-            rx,
+        Ok(StructuralBatchDecodeStream::with_context(
+            DecoderContext::new(rx),
             batch_size,
             num_rows,
             structural_decoder,
             spawn_structural_batch_decode_tasks,
             batch_size_bytes,
+            BatchSizeBytesMode::Strict,
+            None,
         )
         .into_stream_with_probe(probe_width))
     } else {
@@ -3635,6 +3675,7 @@ pub struct ReusableStructuralScheduler {
     column_contexts: Arc<[ColumnContext]>,
     validate_on_decode: bool,
     inline_scheduling: Option<bool>,
+    batch_size_bytes_mode: BatchSizeBytesMode,
 }
 
 impl ReusableStructuralScheduler {
@@ -3679,6 +3720,7 @@ impl ReusableStructuralScheduler {
             column_contexts,
             validate_on_decode: decoder_config.validate_on_decode,
             inline_scheduling: decoder_config.inline_scheduling,
+            batch_size_bytes_mode: decoder_config.batch_size_bytes_mode,
         })
     }
 
@@ -3789,6 +3831,7 @@ impl ReusableStructuralScheduler {
                 structural_decoder,
                 spawn_batch_decode_tasks,
                 batch_size_bytes,
+                self.batch_size_bytes_mode,
                 Some(io),
             )
             .into_stream_with_probe(probe_width))
@@ -3801,6 +3844,7 @@ impl ReusableStructuralScheduler {
                 structural_decoder,
                 spawn_batch_decode_tasks,
                 batch_size_bytes,
+                self.batch_size_bytes_mode,
                 Some(io.clone()),
             )
             .into_stream_with_probe(probe_width);
@@ -3895,6 +3939,7 @@ impl ReusableStructuralScheduler {
             structural_decoder,
             false,
             batch_size_bytes,
+            self.batch_size_bytes_mode,
             Some(io),
         )
         .into_direct_batch_stream())
@@ -4056,6 +4101,7 @@ async fn create_scheduler_decoder(
             structural_decoder,
             spawn_structural_batch_decode_tasks,
             config.batch_size_bytes,
+            config.decoder_config.batch_size_bytes_mode,
             None,
         )
         .into_stream_with_probe(is_range_request && filter.is_noop()));
@@ -4063,19 +4109,42 @@ async fn create_scheduler_decoder(
 
     let (tx, rx) = mpsc::unbounded_channel();
 
-    let decode_stream = create_decode_stream_with_options(
-        &target_schema,
-        num_rows,
-        batch_size,
-        is_structural,
-        config.decoder_config.validate_on_decode,
-        spawn_structural_batch_decode_tasks,
-        rx,
-        config.batch_size_bytes,
-        true,
-        is_range_request && filter.is_noop(),
-        v20_admission,
-    )?;
+    let probe_width = is_range_request && filter.is_noop();
+    let decode_stream = if is_structural {
+        let arrow_schema = ArrowSchema::from(target_schema.as_ref());
+        let structural_decoder = StructuralStructDecoder::new(
+            arrow_schema.fields,
+            config.decoder_config.validate_on_decode,
+            /*is_root=*/ true,
+            /*nullable=*/ false,
+        )?
+        .with_column_contexts(root_column_contexts(&target_schema));
+        StructuralBatchDecodeStream::with_context(
+            DecoderContext::new(rx),
+            batch_size,
+            num_rows,
+            structural_decoder,
+            spawn_structural_batch_decode_tasks,
+            config.batch_size_bytes,
+            config.decoder_config.batch_size_bytes_mode,
+            None,
+        )
+        .into_stream_with_probe(probe_width)
+    } else {
+        create_decode_stream_with_options(
+            &target_schema,
+            num_rows,
+            batch_size,
+            false,
+            config.decoder_config.validate_on_decode,
+            spawn_structural_batch_decode_tasks,
+            rx,
+            config.batch_size_bytes,
+            true,
+            probe_width,
+            v20_admission,
+        )?
+    };
 
     if inline_scheduling {
         decode_scheduler.schedule_ranges(&requested_ranges, &filter, tx, config.io);
@@ -7357,6 +7426,66 @@ mod tests {
             nested_input
         );
         assert!(nested_batches.len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn test_feedback_mode_avoids_single_row_collapse_on_wide_lists() {
+        use arrow_array::builder::{Int64Builder, ListBuilder};
+
+        // 64 List<Int64> columns x 256 rows (~200 KiB decoded total) fits comfortably
+        // inside a 512 KiB budget, even though whole-chunk repeated_bytes bounds summed
+        // across all 64 columns exceed 512 KiB for a single row.
+        let num_cols = 64;
+        let num_rows = 256;
+        let columns: Vec<(String, ArrayRef)> = (0..num_cols)
+            .map(|col| {
+                let mut builder = ListBuilder::new(Int64Builder::new());
+                for row in 0..num_rows {
+                    builder.values().append_value((col * 1000 + row) as i64);
+                    builder.append(true);
+                }
+                (format!("c{col}"), Arc::new(builder.finish()) as ArrayRef)
+            })
+            .collect();
+        let input = RecordBatch::try_from_iter(columns).unwrap();
+        let encoded = encode_structural_batch(&input).await;
+
+        let feedback_tasks = schedule_and_decode(
+            encoded.page_table,
+            RequestedRows::Ranges(vec![0..encoded.num_rows]),
+            FilterExpression::no_filter(),
+            encoded.top_level_columns,
+            encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 8192,
+                io: Arc::new(BufferScheduler::new(encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig {
+                    batch_size_bytes_mode: BatchSizeBytesMode::Feedback,
+                    ..Default::default()
+                },
+                batch_size_bytes: Some(512 * 1024),
+            },
+        )
+        .await
+        .unwrap();
+        let feedback_batches: Vec<RecordBatch> = feedback_tasks
+            .map(|t| t.task)
+            .buffered(4)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&input.schema(), &feedback_batches).unwrap(),
+            input
+        );
+        // Probe batch (128 rows) + remaining 128 rows = 2 batches, never 256 1-row batches.
+        assert!(
+            feedback_batches.len() <= 2,
+            "Feedback mode collapsed 256 rows into {} batches",
+            feedback_batches.len()
+        );
     }
 
     #[rstest::rstest]

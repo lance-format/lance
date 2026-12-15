@@ -10,6 +10,7 @@ use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask, DeleteExecution,
 };
 use crate::dataset::refs::REFS_DIR;
+use crate::dataset::version_retention::ensure_storage_cleanup_supported;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance_core::utils::tracing::{
@@ -339,6 +340,15 @@ impl<'a> CleanupTask<'a> {
                 .await?;
             Ok((!pinned).then_some(file))
         });
+        // Even an apparent orphan may belong to a version missing from the
+        // storage listing. Preserve no-ops without starting any deletion.
+        if deletes_files && let Err(error) = ensure_storage_cleanup_supported(self.dataset) {
+            let mut files = std::pin::pin!(all_files);
+            if !inspection.retired_records.is_empty() || files.try_next().await?.is_some() {
+                return Err(error);
+            }
+            return Ok(CleanupRunResult::default());
+        }
         let all_files_to_remove = all_files.map(|file| -> Result<CleanupFile> {
             let file = file?;
             if deletes_files {

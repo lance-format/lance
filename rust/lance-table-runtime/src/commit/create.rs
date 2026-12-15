@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
@@ -79,6 +80,8 @@ pub async fn commit_new_dataset(
         hooks,
         None,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -102,6 +105,8 @@ pub(super) async fn commit_new_dataset_with_publication(
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
     source_snapshot: Option<&Table>,
+    store_params: Option<&ObjectStoreParams>,
+    base_store_params: Option<&HashMap<String, ObjectStoreParams>>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_handler.check_can_commit()?;
     super::transaction::ensure_prepared_on_published(transaction)?;
@@ -375,10 +380,23 @@ pub(super) async fn commit_new_dataset_with_publication(
     let mut submitted = false;
     let mut initial_publication = InitialManifestPublication::Unverified;
     let result = write_manifest_file_for_transaction(
+        || {
+            let mut storage =
+                crate::TableStorage::simple(Arc::new(object_store.clone()), base_path.clone(), uri)
+                    .with_store_registry(session.store_registry());
+            if let Some(params) = store_params {
+                storage = storage.with_store_params(params.clone());
+            }
+            if let Some(params) = base_store_params {
+                storage = storage.with_base_store_params(params.clone());
+            }
+            storage
+        },
         object_store,
         commit_handler.as_ref(),
         base_path,
         &mut manifest,
+        None,
         if indices.is_empty() {
             None
         } else {
