@@ -28,12 +28,8 @@ use crate::dataset::{WhenMatched, WhenNotMatchedBySource, WriteParams};
 
 use super::{MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams};
 
-/// Which write half a planned merge insert will use.
-///
-/// This is the *resolved* choice, so it has no `Auto`: the caller's
-/// [`MergeInsertWriteMode`](super::MergeInsertWriteMode) is resolved against the
-/// operation by [`MergeInsertJob::select_write_sink`](super::MergeInsertJob) before
-/// the plan is built.
+/// Which write sink a planned merge insert will use. The adaptive sink
+/// resolves its final strategy once the join reveals how many rows matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum WriteSink {
     /// Delete the matched rows and write whole rows into new fragments.
@@ -42,6 +38,8 @@ pub enum WriteSink {
     /// already hold the matched rows and tombstone the old versions of those
     /// columns.
     RewriteColumns,
+    /// Choose between both modes after the join reveals the matched row count.
+    AdaptiveColumns,
 }
 
 /// Conditions over target columns, evaluated by [`MergeConditionExec`] on the
@@ -212,8 +210,10 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
             "MergeInsertWrite: on=[{}], when_matched={}, when_not_matched={}, when_not_matched_by_source={}",
             on_keys, when_matched, when_not_matched, when_not_matched_by_source
         )?;
-        if self.write_sink == WriteSink::RewriteColumns {
-            write!(f, ", mode=RewriteColumns")?;
+        match self.write_sink {
+            WriteSink::RewriteColumns => write!(f, ", mode=RewriteColumns")?,
+            WriteSink::AdaptiveColumns => write!(f, ", mode=AdaptiveColumns")?,
+            WriteSink::RewriteRows => {}
         }
         Ok(())
     }
@@ -391,7 +391,10 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.params.clone(),
                         write_node.source_skipped_duplicates.clone(),
                     )?)
-                } else if write_node.write_sink == WriteSink::RewriteColumns {
+                } else if matches!(
+                    write_node.write_sink,
+                    WriteSink::RewriteColumns | WriteSink::AdaptiveColumns
+                ) {
                     let exec = InPlaceMergeInsertExec::try_new(
                         input,
                         write_node.dataset.clone(),
@@ -400,7 +403,8 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.spill_session_context.clone(),
                         write_node.spill_execution_options.clone(),
                         self.write_params.clone(),
-                    )?;
+                    )?
+                    .with_adaptive_write(write_node.write_sink == WriteSink::AdaptiveColumns);
                     match update_if_deferred {
                         true => Arc::new(exec.with_update_if_deferred()),
                         false => Arc::new(exec),

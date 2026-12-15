@@ -19,6 +19,9 @@ use super::{
 use super::{analysis, row_ids};
 use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
+use crate::dataset::write::column_patch::{
+    PatchReplay, can_patch, can_patch_field_name, narrow_scalar_width, wide_omitted_field,
+};
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{
     CommitArtifacts, CommitBuilder, write_fragments_internal, write_fragments_internal_impl,
@@ -1072,6 +1075,7 @@ impl MergeInsertJob {
             prepared_source: (source_mode == SourceProviderMode::RetryReplay)
                 .then(|| Arc::new(PreparedSource::new())),
             attempt_count: Arc::new(AtomicU32::new(0)),
+            patch_replay: Arc::default(),
         };
 
         let result = Box::pin(execute_with_retry(
@@ -1218,8 +1222,54 @@ impl MergeInsertJob {
         }
     }
 
+    fn can_adapt_v2_write(&self, source_schema: &Schema) -> bool {
+        let table = self.dataset.schema();
+        if self.params.write_mode != MergeInsertWriteMode::Auto
+            || !matches!(self.params.when_matched, WhenMatched::UpdateAll)
+            || self.params.insert_not_matched
+            || !matches!(
+                self.params.delete_not_matched_by_source,
+                WhenNotMatchedBySource::Keep
+            )
+            || self.params.mem_wal_dir_id.is_some()
+            || !self.params.compacted_sstables.is_empty()
+            || self.params.primary_key_field_ids(table).is_some()
+            || self.dataset.manifest.uses_stable_row_ids()
+            || table.fields.iter().any(|field| {
+                !can_patch_field_name(&field.name)
+                    || field.name.eq_ignore_ascii_case(MERGE_ACTION_COLUMN)
+                    || field.name.eq_ignore_ascii_case(MERGE_SOURCE_SENTINEL)
+            })
+            || table
+                .fields_pre_order()
+                .any(|field| field.is_blob() || field.is_blob_v2())
+            || !can_patch(&self.dataset, self.params.write_version(&self.dataset))
+        {
+            return false;
+        }
+
+        let disk = self
+            .spill_session_context
+            .runtime_env()
+            .disk_manager
+            .clone();
+        if !disk.tmp_files_enabled() || disk.max_temp_directory_size() == 0 {
+            return false;
+        }
+        let updated = source_schema
+            .fields()
+            .iter()
+            .filter(|field| !self.params.on.contains(field.name()));
+        let mut updated = updated.peekable();
+        updated.peek().is_some()
+            && updated.all(|field| narrow_scalar_width(field.data_type()).is_some())
+            && table.fields.iter().any(|field| {
+                source_schema.column_with_name(&field.name).is_none() && wide_omitted_field(field)
+            })
+    }
+
     async fn create_plan(self, provider: Arc<dyn TableProvider>) -> Result<Arc<dyn ExecutionPlan>> {
-        self.create_plan_with_source(provider, SourceProviderMode::Rescannable, None)
+        self.create_plan_with_source(provider, SourceProviderMode::Rescannable, None, false)
             .await
     }
 
@@ -1228,13 +1278,18 @@ impl MergeInsertJob {
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
+        adaptive: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // Goal: we shouldn't manually have to specify which columns to scan.
         //       DataFusion's optimizer should be able to automatically perform
         //       projection pushdown for us.
         // Goal: we shouldn't have to add new branches in this code to handle
         //       indexed vs non-indexed cases. That should be handled by optimizer rules.
-        let write_sink = self.select_write_sink(provider.schema().as_ref())?;
+        let write_sink = if adaptive {
+            WriteSink::AdaptiveColumns
+        } else {
+            self.select_write_sink(provider.schema().as_ref())?
+        };
         let session_ctx = if self.uses_caller_runtime {
             self.spill_session_context.clone()
         } else {
@@ -1437,6 +1492,7 @@ impl MergeInsertJob {
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
+        adaptive: bool,
     ) -> Result<(
         Transaction,
         MergeStats,
@@ -1449,7 +1505,7 @@ impl MergeInsertJob {
             Arc::new(TaskContext::default())
         };
         let plan = self
-            .create_plan_with_source(provider, source_mode, prepared_source)
+            .create_plan_with_source(provider, source_mode, prepared_source, adaptive)
             .await?;
 
         // Execute the plan
@@ -1497,10 +1553,9 @@ impl MergeInsertJob {
             let transaction = in_place_exec.transaction().ok_or_else(|| {
                 Error::internal("Transaction not available - execution may not have completed")
             })?;
-            // An in-place patch rewrites column data rather than only touching
-            // deletion files, so the affected rows cannot be expressed as a row
-            // address set (same reasoning as the legacy in-place path).
-            (stats, transaction, None, None)
+            // Only the adaptive row-moving arm changes deletion vectors.
+            let affected_rows = in_place_exec.moved_rows().map(RowAddrTreeMap::from);
+            (stats, transaction, affected_rows, None)
         } else if let Some(delete_exec) = plan.downcast_ref::<exec::DeleteOnlyMergeInsertExec>() {
             let stats = delete_exec.merge_stats().ok_or_else(|| {
                 Error::internal("Merge stats not available - execution may not have completed")
@@ -1838,6 +1893,18 @@ impl MergeInsertJob {
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
     ) -> Result<UncommittedMergeInsert> {
+        self.execute_attempt(provider, source_mode, prepared_source, false)
+            .await
+            .map(|(merge, _)| merge)
+    }
+
+    async fn execute_attempt(
+        self,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+        prepared_source: Option<&PreparedSource>,
+        allow_adaptive: bool,
+    ) -> Result<(UncommittedMergeInsert, bool)> {
         let provider = source_in_table_representation(
             provider,
             self.dataset.schema(),
@@ -1849,15 +1916,29 @@ impl MergeInsertJob {
         let can_use_fast_path = self.can_use_create_plan(provider.schema().as_ref()).await?;
 
         if can_use_fast_path {
+            let adaptive = allow_adaptive
+                && source_mode.supports_retries()
+                && self.can_adapt_v2_write(&provider.schema());
             let (transaction, stats, affected_rows, inserted_rows_filter) = self
-                .execute_uncommitted_v2(provider, source_mode, prepared_source)
+                .execute_uncommitted_v2(provider, source_mode, prepared_source, adaptive)
                 .await?;
-            return Ok(UncommittedMergeInsert {
-                transaction,
-                affected_rows,
-                stats,
-                inserted_rows_filter,
-            });
+            let fence = adaptive
+                && matches!(
+                    &transaction.operation,
+                    Operation::Update {
+                        update_mode: Some(RewriteColumns),
+                        ..
+                    }
+                );
+            return Ok((
+                UncommittedMergeInsert {
+                    transaction,
+                    affected_rows,
+                    stats,
+                    inserted_rows_filter,
+                },
+                fence,
+            ));
         }
 
         let target_bases_info = resolve_target_bases(&self.dataset, &self.params).await?;
@@ -2197,12 +2278,15 @@ impl MergeInsertJob {
 
         let transaction = Transaction::new(self.dataset.manifest.version, operation, None);
 
-        Ok(UncommittedMergeInsert {
-            transaction,
-            affected_rows,
-            stats,
-            inserted_rows_filter,
-        })
+        Ok((
+            UncommittedMergeInsert {
+                transaction,
+                affected_rows,
+                stats,
+                inserted_rows_filter,
+            },
+            false,
+        ))
     }
 
     /// Generate the execution plan and return it as a formatted string for debugging.
@@ -2442,7 +2526,7 @@ impl MergeInsertJob {
                 job.validate_source(provider.schema().as_ref())?;
             }
             let plan = job
-                .create_plan_with_source(provider, source_mode, None)
+                .create_plan_with_source(provider, source_mode, None, false)
                 .instrument(span.clone())
                 .await?;
             let mode = if plan.is::<exec::DeleteOnlyMergeInsertExec>() {
@@ -2722,7 +2806,7 @@ impl MergeInsertJob {
         }
         let plan = self
             .clone()
-            .create_plan_with_source(provider, source_mode, None)
+            .create_plan_with_source(provider, source_mode, None, false)
             .await?;
 
         // Use the analyze_plan function from lance_datafusion, but strip out the wrapper lines
@@ -2866,10 +2950,11 @@ struct MergeInsertJobWithProvider {
     source_mode: SourceProviderMode,
     prepared_source: Option<Arc<PreparedSource>>,
     attempt_count: Arc<AtomicU32>,
+    patch_replay: Arc<PatchReplay>,
 }
 
 impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
-    type Data = UncommittedMergeInsert;
+    type Data = (UncommittedMergeInsert, bool);
     type Result = (Arc<Dataset>, MergeStats);
 
     async fn execute_impl(&self) -> Result<Self::Data> {
@@ -2877,23 +2962,45 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
         self.attempt_count.fetch_add(1, Ordering::SeqCst);
 
         // Re-scan the provider on each retry attempt.
+        let is_patch_replay = self.patch_replay.check(&self.job.dataset).await?;
         self.job
             .clone_for_retry()
-            .execute_uncommitted_impl(
+            .execute_attempt(
                 self.provider.clone(),
                 self.source_mode,
                 self.prepared_source.as_deref(),
+                !is_patch_replay,
             )
             .await
     }
 
-    async fn commit(&self, dataset: Arc<Dataset>, mut data: Self::Data) -> Result<Self::Result> {
+    async fn commit(
+        &self,
+        dataset: Arc<Dataset>,
+        (mut data, fence): Self::Data,
+    ) -> Result<Self::Result> {
         // Update stats with the current attempt count
         data.stats.num_attempts = self.attempt_count.load(Ordering::SeqCst);
 
-        // The dataset argument is the refreshed per-attempt dataset (the same
-        // manifest execute_impl resolved against); keep a handle so target-base
-        // cleanup resolves bases added between attempts.
+        // This is the refreshed per-attempt snapshot used by execute_impl.
+        let mut commit_builder = CommitBuilder::new(dataset.clone())
+            .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
+            .with_inserted_row_count(data.stats.num_inserted_rows);
+        if let Some(commit_retries) = self.job.params.commit_retries {
+            commit_builder = commit_builder.with_max_retries(commit_retries);
+        }
+        if let Some(affected_rows) = data.affected_rows {
+            commit_builder = commit_builder.with_affected_rows(affected_rows);
+        }
+
+        if fence {
+            let dataset = self
+                .patch_replay
+                .commit(dataset, commit_builder, data.transaction)
+                .await?;
+            return Ok((Arc::new(dataset), data.stats));
+        }
+
         let new_fragments = match &data.transaction.operation {
             Operation::Update { new_fragments, .. } => new_fragments.clone(),
             _ => Vec::new(),
@@ -2906,22 +3013,14 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
                 .ok()
                 .flatten()
         };
-        let mut commit_builder = CommitBuilder::new(dataset)
-            .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
-            .with_inserted_row_count(data.stats.num_inserted_rows)
+        let new_dataset = commit_builder
             .with_artifacts(
                 CommitArtifacts::new()
                     .with_data_fragments(new_fragments)
                     .with_target_bases(target_bases_info),
-            );
-        if let Some(commit_retries) = self.job.params.commit_retries {
-            commit_builder = commit_builder.with_max_retries(commit_retries);
-        }
-        if let Some(affected_rows) = data.affected_rows {
-            commit_builder = commit_builder.with_affected_rows(affected_rows);
-        }
-
-        let new_dataset = commit_builder.execute(data.transaction).await?;
+            )
+            .execute(data.transaction)
+            .await?;
         Ok((Arc::new(new_dataset), data.stats))
     }
 
@@ -2940,7 +3039,7 @@ impl Clone for MergeInsertJob {
     }
 }
 
-pub(super) fn merge_insert_execution_options() -> LanceExecutionOptions {
+pub(in crate::dataset::write) fn merge_insert_execution_options() -> LanceExecutionOptions {
     let options = LanceExecutionOptions {
         use_spilling: true,
         batch_size: Some(INDEXED_JOIN_BATCH_ROWS),
@@ -3118,6 +3217,7 @@ impl Clone for MergeInsertJobWithProvider {
             source_mode: self.source_mode,
             prepared_source: self.prepared_source.clone(),
             attempt_count: self.attempt_count.clone(),
+            patch_replay: self.patch_replay.clone(),
         }
     }
 }

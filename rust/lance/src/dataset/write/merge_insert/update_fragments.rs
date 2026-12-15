@@ -8,6 +8,7 @@ use super::{MergeInsertJob, PatchedFragments};
 use crate::dataset::rowids::load_spilled_row_lineage;
 use crate::dataset::utils::SchemaAdapter;
 use crate::dataset::write::cleanup_data_fragments;
+use crate::dataset::write::column_patch::FRAGMENT_GROUP_COLUMN;
 use crate::dataset::write::seeds::collect_write_seeds;
 use crate::dataset::write::{
     TargetBaseInfo, WriteParams, write_fragments_internal, write_fragments_internal_impl,
@@ -147,7 +148,7 @@ impl MergeInsertJob {
         clippy::too_many_arguments,
         reason = "Partial updates carry operation-scoped spill resources and caller file-write parameters"
     )]
-    pub(super) async fn update_fragments(
+    pub(in crate::dataset::write) async fn update_fragments(
         dataset: Arc<Dataset>,
         source: SendableRecordBatchStream,
         target_bases_info: Option<Vec<TargetBaseInfo>>,
@@ -168,17 +169,19 @@ impl MergeInsertJob {
         // in-memory allowance would weaken the operation's bounded-memory
         // contract.
         let staged_source = analysis::replay(source, 0, spill_session_context).await?;
-        let counts = provider_to_stream(staged_source.clone())
-            .await?
-            .try_fold(MatchCounts::default(), |mut counts, batch| async move {
-                if may_move_rows {
+        let counts = if may_move_rows {
+            provider_to_stream(staged_source.clone())
+                .await?
+                .try_fold(MatchCounts::default(), |mut counts, batch| async move {
                     counts
                         .observe(&batch)
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                }
-                Ok::<_, DataFusionError>(counts)
-            })
-            .await?;
+                    Ok::<_, DataFusionError>(counts)
+                })
+                .await?
+        } else {
+            MatchCounts::default()
+        };
         let source = provider_to_stream(staged_source).await?;
         let source_schema = source.schema();
         let update_projection: Vec<usize> = source_schema
@@ -208,7 +211,7 @@ impl MergeInsertJob {
         // a warning.
         let sorted = session_ctx
             .read_one_shot(source)?
-            .with_column("_fragment_id", col(ROW_ADDR) >> lit(32))?
+            .with_column(FRAGMENT_GROUP_COLUMN, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
         let sorted_plan = sorted.create_physical_plan().await?;
         // Walk the physical plan and insert HardCapBatchSizeExec below every
@@ -241,7 +244,7 @@ impl MergeInsertJob {
         } else {
             capped_plan.execute(0, session_ctx.task_ctx())?
         };
-        let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
+        let mut group_stream = BatchStreamGrouper::new(capped_stream, FRAGMENT_GROUP_COLUMN.into());
 
         if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
             return adaptive::move_rows(

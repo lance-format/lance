@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod column_patch;
 mod staging;
 
 use super::cleanup_data_fragments;
@@ -16,6 +17,7 @@ use crate::dataset::blob::logical_blob_field;
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
 };
+use crate::dataset::scanner::Scanner;
 use crate::dataset::transaction::UpdateMode::RewriteRows;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
 use crate::dataset::utils::make_rowid_capture_stream;
@@ -34,7 +36,7 @@ use datafusion::common::DFSchema;
 use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::ExprSchemable;
-use datafusion::physical_plan::PhysicalExpr;
+use datafusion::physical_plan::{PhysicalExpr, SendableRecordBatchStream as DataFusionStream};
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::FieldExt;
@@ -406,6 +408,12 @@ pub struct UpdateJob {
     transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
+enum RowInput {
+    Filter,
+    Selection(RowAddrTreeMap),
+    Prepared(DataFusionStream),
+}
+
 /// An update planned against one dataset version, so a retry after a
 /// concurrent schema change reads and writes that version's columns.
 struct UpdatePlan {
@@ -414,8 +422,7 @@ struct UpdatePlan {
     updates: Arc<BTreeMap<String, Assignment>>,
     /// Assigned columns holding blob v2 fields, as the dataset schema declares them.
     blob_columns: Arc<HashMap<String, Arc<Field>>>,
-    /// The top-level columns the update reads: all but the columns assigned
-    /// whole that no SET expression reads.
+    /// The top-level columns read to evaluate assignments and supply the writer.
     scan_schema: LanceSchema,
 }
 
@@ -430,6 +437,14 @@ enum Assignment {
 
 impl UpdatePlan {
     fn try_new(dataset: &Dataset, updates: &HashMap<Vec<String>, String>) -> Result<Self> {
+        Self::try_new_with_projection(dataset, updates, false)
+    }
+
+    fn try_new_with_projection(
+        dataset: &Dataset,
+        updates: &HashMap<Vec<String>, String>,
+        patch_columns: bool,
+    ) -> Result<Self> {
         let schema = dataset.schema();
         let assignments = updates
             .iter()
@@ -498,8 +513,8 @@ impl UpdatePlan {
                 .fields
                 .iter()
                 .filter(|field| {
-                    !assigned_columns.contains(field.name.as_str())
-                        || read_columns.contains(field.name.as_str())
+                    read_columns.contains(field.name.as_str())
+                        || (!patch_columns && !assigned_columns.contains(field.name.as_str()))
                 })
                 .cloned()
                 .collect(),
@@ -707,7 +722,14 @@ impl UpdateJob {
             retry_timeout: self.retry_timeout,
         };
 
-        let result = Box::pin(execute_with_retry(self, dataset, config, &scope.stages())).await?;
+        let executor = column_patch::CommittingUpdate::new(self);
+        let result = Box::pin(execute_with_retry(
+            executor,
+            dataset,
+            config,
+            &scope.stages(),
+        ))
+        .await?;
         scope.finish();
         Ok(result)
     }
@@ -730,6 +752,12 @@ impl UpdateJob {
     }
 
     async fn execute_impl(self) -> Result<UncommittedUpdate> {
+        let (plan, spill_budget) = self.plan_row_rewrite()?;
+        self.execute_rows(plan, spill_budget, RowInput::Filter)
+            .await
+    }
+
+    fn plan_row_rewrite(&self) -> Result<(UpdatePlan, Option<usize>)> {
         let plan = UpdatePlan::try_new(&self.dataset, &self.updates)?;
         // Resolved before any IO, so a malformed budget fails the update
         // before it rewrites the rows rather than after. Only a table with
@@ -740,6 +768,10 @@ impl UpdateJob {
         } else {
             None
         };
+        Ok((plan, spill_budget))
+    }
+
+    fn scan(&self) -> Scanner {
         let mut scanner = self.dataset.scan();
         let legacy_blob_ids = self
             .dataset
@@ -751,6 +783,15 @@ impl UpdateJob {
         if !legacy_blob_ids.is_empty() {
             scanner.blob_handling(BlobHandling::SomeBlobsBinary(legacy_blob_ids));
         }
+        scanner
+    }
+
+    async fn execute_rows(
+        self,
+        plan: UpdatePlan,
+        spill_budget: Option<usize>,
+        input: RowInput,
+    ) -> Result<UncommittedUpdate> {
         let use_row_addr_staging = self.dataset.manifest.uses_stable_row_ids()
             && self.dataset.supports_physical_row_selection();
         let has_blob_v2_columns = self
@@ -758,39 +799,40 @@ impl UpdateJob {
             .schema()
             .fields_pre_order()
             .any(|field| field.is_blob_v2());
-        let mut projection = plan.scan_schema.clone();
-        if use_row_addr_staging {
-            // Capture physical addresses directly from the matched scan so we
-            // avoid eager per-fragment lineage reads on unmatched fragments and
-            // skip the dataset-wide reverse row-ID index build for deletions.
-            scanner.with_row_address();
+        let stream = if let RowInput::Prepared(stream) = input {
+            stream
         } else {
-            if has_blob_v2_columns {
+            let mut scanner = self.scan();
+            let mut projection = plan.scan_schema.clone();
+            if use_row_addr_staging {
+                // Read physical addresses to avoid eager lineage reads on unmatched
+                // fragments and a dataset-wide reverse row-ID index for deletions.
                 scanner.with_row_address();
+            } else {
+                if has_blob_v2_columns {
+                    scanner.with_row_address();
+                }
+                scanner.with_row_id();
+                // Carry created-at versions while the source rows are in hand when
+                // lineage can spill or the caller is staging an uncommitted update.
+                if self.dataset.manifest.uses_stable_row_ids()
+                    && (spill_budget.is_some() || self.carry_created_at)
+                {
+                    projection
+                        .fields
+                        .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+                }
             }
-            scanner.with_row_id();
-            // The rewritten rows keep their created-at versions. On a table that
-            // may spill, read them here, where the source rows are in hand: once
-            // their row ids spill the commit can no longer look them up. Elsewhere
-            // the commit looks them up from the inline row ids, and reading them
-            // would only build a column for every scanned row.
-            if self.dataset.manifest.uses_stable_row_ids()
-                && (spill_budget.is_some() || self.carry_created_at)
-            {
-                projection
-                    .fields
-                    .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+            scanner.project_with_schema(&projection)?;
+            if let RowInput::Selection(selection) = input {
+                scanner.with_physical_row_addr_prefilter(selection);
+            } else if let Some(expr) = &self.condition {
+                scanner.filter_expr(expr.clone());
             }
-        }
-        scanner.project_with_schema(&projection)?;
-
-        if let Some(expr) = &self.condition {
-            scanner.filter_expr(expr.clone());
-        }
-
-        let stream = scanner
-            .try_into_dfstream(scanner.execution_options())
-            .await?;
+            scanner
+                .try_into_dfstream(scanner.execution_options())
+                .await?
+        };
 
         // Track matched row identities/addresses so we can delete them from the
         // existing fragments and carry lineage onto the rewritten fragments.
@@ -2327,6 +2369,152 @@ mod tests {
 
         let values = data["value"].as_primitive::<UInt32Type>().values();
         assert_eq!(values, &[99]);
+    }
+
+    #[tokio::test]
+    async fn narrow_patch_retries_after_a_competing_delete() {
+        let mut latest = crate::dataset::write::column_patch::tests::dataset(false, false).await;
+        let original = Arc::new(latest.clone());
+        let properties = HashMap::from([("note".into(), "checked replay".into())]);
+        let job = UpdateBuilder::new(original.clone())
+            .with_transaction_properties(properties.clone())
+            .update_where("id < 1500")
+            .unwrap()
+            .set("flag", "id * 5")
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut executor = column_patch::CommittingUpdate::new(job);
+        let prepared = executor.execute_impl().await.unwrap();
+        let column_patch::PreparedUpdate::Columns {
+            updated_fragments, ..
+        } = &prepared
+        else {
+            panic!("expected a column patch");
+        };
+        let paths: Vec<_> = updated_fragments
+            .iter()
+            .map(|fragment| {
+                let new_file = fragment.files.last().unwrap();
+                latest
+                    .table_state
+                    .base
+                    .clone()
+                    .join("data")
+                    .join(new_file.path.as_str())
+            })
+            .collect();
+
+        latest.delete("id = 17").await.unwrap();
+        let error = executor.commit(original, prepared).await.unwrap_err();
+        assert!(crate::io::commit::ConcurrentVersion::caused(&error));
+        for path in paths {
+            assert!(!latest.table_state.object_store.exists(&path).await.unwrap());
+        }
+        let latest = Arc::new(latest);
+        executor.update_dataset(latest.clone());
+        let replayed = executor.execute_impl().await.unwrap();
+        assert!(matches!(replayed, column_patch::PreparedUpdate::Rows(_)));
+        let result = executor.commit(latest, replayed).await.unwrap();
+        assert_eq!(result.rows_updated, 1500 - 7 - 1);
+        let transaction = result
+            .new_dataset
+            .read_transaction()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            transaction.transaction_properties.as_deref(),
+            Some(&properties)
+        );
+        assert_eq!(
+            result
+                .new_dataset
+                .count_rows(Some("id = 17".into()))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn narrow_uncommitted_update_stages_row_rewrite_artifacts() {
+        let dataset =
+            Arc::new(crate::dataset::write::column_patch::tests::dataset(false, false).await);
+        let staged = UpdateBuilder::new(dataset.clone())
+            .update_where("id >= 1024 AND id < 1792")
+            .unwrap()
+            .set("flag", "id * 5")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert_eq!(staged.read_version, dataset.version_id());
+        assert_eq!(staged.rows_updated, 768);
+        assert!(!staged.new_fragments.is_empty());
+        assert_eq!(staged.deletions.updated.len(), 1);
+        let transaction = build_update_transaction(staged, dataset.table_view(), None)
+            .unwrap()
+            .expect("matching rows must produce a transaction");
+        assert!(matches!(
+            transaction.operation,
+            Operation::Update {
+                update_mode: Some(RewriteRows),
+                ..
+            }
+        ));
+        let mut latest = (*dataset).clone();
+        latest.checkout_latest().await.unwrap();
+        assert_eq!(latest.version_id(), dataset.version_id());
+    }
+
+    #[tokio::test]
+    async fn narrow_committed_update_honors_deletion_options() {
+        let dataset =
+            Arc::new(crate::dataset::write::column_patch::tests::dataset(false, false).await);
+        let updated = UpdateBuilder::new(dataset)
+            .update_where("id >= 1024 AND id < 1792")
+            .unwrap()
+            .set("flag", "id * 5")
+            .unwrap()
+            .build()
+            .unwrap()
+            .with_deletion_options(
+                DeletionWriteOptions::default()
+                    .with_read_version(1)
+                    .with_explicit_paths(),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(updated.rows_updated, 768);
+        let transaction = updated
+            .new_dataset
+            .read_transaction()
+            .await
+            .unwrap()
+            .unwrap();
+        let Operation::Update {
+            updated_fragments,
+            update_mode: Some(RewriteRows),
+            ..
+        } = transaction.operation
+        else {
+            panic!("expected a row rewrite");
+        };
+        let [fragment] = updated_fragments.as_slice() else {
+            panic!("expected one updated source fragment");
+        };
+        let deletion = fragment
+            .deletion_file
+            .as_ref()
+            .expect("partial-fragment deletion");
+        assert_eq!(deletion.read_version, 1);
+        assert!(deletion.path.is_some());
     }
 
     #[tokio::test]

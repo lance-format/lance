@@ -3364,21 +3364,7 @@ impl FilteredReadExec {
         let carried_schema =
             Self::carried_schema(source.plan.schema().as_ref(), &self.options.projection);
         let output_schema = self.schema();
-        let fixed_row_limit = source
-            .read_options
-            .file_reader_options
-            .as_ref()
-            .and_then(|options| options.batch_size_bytes)
-            .zip(self.bytes_per_row)
-            .filter(|_| {
-                versions::supports_byte_bounded_decode(
-                    dataset.manifest().data_storage_format.lance_file_format(),
-                ) && output_schema
-                    .fields()
-                    .iter()
-                    .all(|field| schema_fixes_width(field.data_type()))
-            })
-            .map(|(bytes, width)| ((bytes as f64 / width) as usize).max(1));
+        let fixed_row_limit = self.row_stream_fixed_limit(&source);
         let metrics = self.metrics.clone();
         let materialization_context = self.materialization_context.clone();
 
