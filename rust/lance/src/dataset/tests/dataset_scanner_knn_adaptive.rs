@@ -983,23 +983,21 @@ async fn test_batch_knn_adaptive_nprobes_matches_single(
     let k = 10;
 
     for (filter, maximum_nprobes) in [
-        (None, None),
-        // Late search.
-        (Some("i % 97 = 0"), None),
-        (Some("i % 97 = 0"), Some(3)),
-        // The maximum exceeds the partition count.
-        (Some("i % 97 = 0"), Some(99)),
-        // Fewer than k rows match.
-        (Some("i < 5"), None),
-        (Some("i < 0"), None),
+        (None, None),                   // No filter.
+        (Some("i % 97 = 0"), None),     // Late search.
+        (Some("i % 97 = 0"), Some(3)),  // Late search, capped.
+        (Some("i % 97 = 0"), Some(99)), // The maximum exceeds the partition count.
+        (Some("i < 5"), None),          // Fewer than k rows match.
+        (Some("i < 0"), None),          // No matches.
     ] {
+        let context = format!("{index_type} {filter:?} max={maximum_nprobes:?}");
         let mut scan = dataset.scan();
         configure_adaptive_scan(&mut scan, &queries, k, filter, maximum_nprobes, true);
         let plan = scan.explain_plan(false).await.unwrap();
         assert_eq!(
             plan.contains("ANNIvfBatch"),
             index_type != "IVF_RQ",
-            "{index_type} {filter:?} max={maximum_nprobes:?}: adaptive RQ must preserve the per-query path; other types share scans:\n{plan}"
+            "{context}: adaptive RQ must preserve the per-query path; other types share scans:\n{plan}"
         );
         let batch = scan.try_into_batch().await.unwrap();
 
@@ -1016,12 +1014,12 @@ async fn test_batch_knn_adaptive_nprobes_matches_single(
             assert_eq!(
                 batch_rows["i"].as_primitive::<Int32Type>().values(),
                 single["i"].as_primitive::<Int32Type>().values(),
-                "{index_type} {filter:?} max={maximum_nprobes:?} query {query_index}: batch rows must match single-query rows"
+                "{context} query {query_index}: batch rows must match single-query rows"
             );
             assert_eq!(
                 batch_rows[DIST_COL].as_primitive::<Float32Type>().values(),
                 single[DIST_COL].as_primitive::<Float32Type>().values(),
-                "{index_type} {filter:?} max={maximum_nprobes:?} query {query_index}: batch distances must match single-query"
+                "{context} query {query_index}: batch distances must match single-query"
             );
 
             let mut flat_scan = dataset.scan();
@@ -1050,7 +1048,6 @@ async fn test_batch_knn_adaptive_nprobes_matches_single(
                 "{index_type} {filter:?}: recall {recall} below 0.5"
             );
         }
-        let context = format!("{index_type} {filter:?} max={maximum_nprobes:?}");
         if filter == Some("i < 0") {
             assert_eq!(batch.num_rows(), 0, "{context}");
         } else if filter == Some("i < 5") {
