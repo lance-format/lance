@@ -29,6 +29,7 @@ use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
 use lance_table::transaction::action::{Action, Ref as ActionRef};
+use lance_table::transaction::coverage_repair::CommittedHistory;
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -131,13 +132,12 @@ struct CoverageRepair {
     /// `AdjustIndexCoverage` carries no index details of its own, so they are
     /// looked up by [`TransactionRebase::load_current_lineage`].
     ngram_segments: HashSet<uuid::Uuid>,
-    /// The manifest the window starts from, then every one committed since in
-    /// version order. Recorded only for a transaction that adds index
-    /// coverage over committed fragments, and for a legacy `CreateIndex` only
-    /// once an action set committed underneath it, since its own checks
-    /// settle what a named operation did. Empty otherwise, and then nothing is
-    /// repaired.
-    history: Vec<Arc<Manifest>>,
+    /// What committed in the window. Recorded only for a transaction that
+    /// adds index coverage over committed fragments, and for a legacy
+    /// `CreateIndex` only once an action set committed underneath it, since
+    /// its own checks settle what a named operation did. `None` otherwise,
+    /// and then nothing is repaired.
+    history: Option<CommittedHistory>,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
@@ -317,6 +317,7 @@ fn updates_schema_or_field_metadata(operation: &Operation) -> bool {
 }
 
 mod check;
+pub use check::adds_index_coverage;
 mod finish;
 mod init;
 pub(crate) mod message;

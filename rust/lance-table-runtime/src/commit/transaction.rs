@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
@@ -20,6 +21,7 @@ use lance_table::io::commit::{
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::action::ApplyError;
+use lance_table::transaction::coverage_repair::Tracer;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     validate_non_reusable_field_id_transition, validate_operation,
@@ -613,8 +615,14 @@ async fn check_commit_window<'a>(
     } else {
         TransactionReadSource::SessionCache
     };
+    // Traced as the catch-up reads each manifest, so the coverage repair need
+    // not load or hold them all again. Whether the repair runs depends on what
+    // committed, known only after the catch-up.
+    let mut tracer = conflict_resolver::adds_index_coverage(&transaction)
+        .then(|| Tracer::new(checked_since.clone()));
     let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source, registered).await?;
+        load_and_sort_new_transactions_with_location(dataset, source, registered, tracer.as_mut())
+            .await?;
 
     ensure_can_write_manifest(&dataset.manifest)?;
 
@@ -694,15 +702,21 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
-    if !committed.is_empty() && rebase.needs_committed_history(&committed) {
-        let mut history = vec![checked_since.clone()];
-        for &(version, _) in &committed {
-            if version != dataset.manifest.version {
-                history.push(dataset.checkout_version(version).await?.manifest.clone());
-            }
+    if let Some(mut tracer) = tracer
+        && !committed.is_empty()
+        && rebase.needs_committed_history(&committed)
+    {
+        let state = &dataset.state;
+        let mut unseen = stream::iter(tracer.take_unseen())
+            .map(|location| async move {
+                Table::get_manifest(&state.object_store, &location, &state.uri, &state.session)
+                    .await
+            })
+            .buffered(state.object_store.io_parallelism());
+        while let Some(manifest) = unseen.try_next().await? {
+            tracer.arrive(manifest);
         }
-        history.push(dataset.manifest.clone());
-        rebase.record_history(history);
+        rebase.record_history(tracer.finish());
     }
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
@@ -733,7 +747,7 @@ pub async fn check_versions_since_read(
     let mut current = dataset.clone();
     let history = prepare_managed_history(&mut current).await?;
     let identity_fence = clustering_identity_fence(&current, build_config);
-    let window = check_commit_window(
+    let window = Box::pin(check_commit_window(
         &current,
         &current,
         &current,
@@ -744,7 +758,7 @@ pub async fn check_versions_since_read(
         None,
         identity_fence.as_ref(),
         history,
-    )
+    ))
     .await?;
     Ok(window.dataset)
 }

@@ -1152,7 +1152,9 @@ async fn repaired_coverage(
     let mut rebase = TransactionRebase::try_new(dataset, create_index, None)
         .await
         .unwrap();
-    rebase.record_history(vec![dataset.manifest.clone(), latest.clone()]);
+    rebase.record_history(
+        CommittedHistory::of(vec![dataset.manifest.clone(), latest.clone()]).unwrap(),
+    );
     rebase
         .check_txns(&dataset.manifest, &latest, &[(2, theirs)])
         .unwrap();
@@ -1161,6 +1163,78 @@ async fn repaired_coverage(
         panic!("expected CreateIndex operation");
     };
     new_indices[0].fragment_bitmap.clone().unwrap()
+}
+
+/// A retry repairs the coverage an index build adds as one attempt catching
+/// up on every commit would: what an earlier attempt's window committed is
+/// still seen. Here an overlay lands on a covered fragment in the first
+/// attempt's window, and the fragment is removed in the retry's.
+#[tokio::test]
+async fn test_a_retry_repairs_coverage_as_one_attempt_would() {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::action::AddOverlays;
+
+    let dataset = test_dataset(10, 2).await;
+    let overlay = DataOverlayFile {
+        data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+        committed_version: 2,
+    };
+    let overlaid = action_txn(vec![TxnAction::AddOverlays(AddOverlays::new_unchecked(
+        ActionRef::Committed(0),
+        vec![overlay.clone()],
+    ))]);
+    let removed = action_txn(vec![TxnAction::RemoveFragment(
+        RemoveFragment::new_unchecked(ActionRef::Committed(0), true),
+    )]);
+    let read = dataset.manifest.clone();
+    let mut with_overlay = read.as_ref().clone();
+    with_overlay.version = 2;
+    Arc::make_mut(&mut with_overlay.fragments)[0]
+        .overlays
+        .push(overlay);
+    let with_overlay = Arc::new(with_overlay);
+    let mut latest = with_overlay.as_ref().clone();
+    latest.version = 3;
+    latest.fragments = Arc::new(latest.fragments[1..].to_vec());
+    let latest = Arc::new(latest);
+    let coverage = |rebase: &TransactionRebase| {
+        let Operation::CreateIndex { new_indices, .. } = &rebase.transaction.operation else {
+            panic!("expected CreateIndex operation");
+        };
+        new_indices[0].fragment_bitmap.clone().unwrap()
+    };
+
+    let mut one_attempt = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
+        .await
+        .unwrap();
+    one_attempt.record_history(
+        CommittedHistory::of(vec![read.clone(), with_overlay.clone(), latest.clone()]).unwrap(),
+    );
+    one_attempt
+        .check_txns(&read, &latest, &[(2, &overlaid), (3, &removed)])
+        .unwrap();
+    one_attempt.repair_index_coverage();
+
+    let mut first = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
+        .await
+        .unwrap();
+    first.record_history(CommittedHistory::of(vec![read.clone(), with_overlay.clone()]).unwrap());
+    first
+        .check_txns(&read, &with_overlay, &[(2, &overlaid)])
+        .unwrap();
+    first.repair_index_coverage();
+    let mut retry = TransactionRebase::try_new(&dataset, first.transaction.clone(), None)
+        .await
+        .unwrap();
+    retry.record_history(CommittedHistory::of(vec![with_overlay.clone(), latest.clone()]).unwrap());
+    retry
+        .check_txns(&with_overlay, &latest, &[(3, &removed)])
+        .unwrap();
+    retry.repair_index_coverage();
+
+    assert_eq!(coverage(&one_attempt), RoaringBitmap::from_iter([1u32]));
+    assert_eq!(coverage(&retry), coverage(&one_attempt));
 }
 
 /// Commit each transaction in turn on top of `dataset`, each read at the
