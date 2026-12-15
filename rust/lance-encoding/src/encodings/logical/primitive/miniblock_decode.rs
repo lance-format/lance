@@ -3898,7 +3898,6 @@ mod tests {
         let flat = |bits_per_value| {
             Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                 bits_per_value,
-                data: None,
             }))
         };
         let mut chunk = Vec::new();
@@ -4113,12 +4112,7 @@ mod tests {
             }
         }
 
-        let flat = || {
-            ValueDecompressor::from_flat(&metadata::Flat {
-                bits_per_value: 32,
-                data: None,
-            })
-        };
+        let flat = || ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 32 });
         let values = Arc::new(Counted {
             inner: if dictionary {
                 Box::new(flat()) as Box<dyn MiniBlockDecompressor>

@@ -221,10 +221,7 @@ impl FsstBlockDecompressor {
         else {
             return Err(Error::invalid_input("FSST block requires Flat offsets"));
         };
-        if variable.values.is_some()
-            || flat.data.is_some()
-            || !matches!(flat.bits_per_value, 32 | 64)
-        {
+        if !matches!(flat.bits_per_value, 32 | 64) {
             return Err(Error::invalid_input(
                 "FSST block requires plain 32 or 64-bit offsets and no nested compression",
             ));

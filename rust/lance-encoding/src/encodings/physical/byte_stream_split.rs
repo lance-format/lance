@@ -1759,10 +1759,7 @@ mod tests {
         }
 
         let inner: Box<dyn MiniBlockDecompressor> = if bits_per_value == 8 {
-            Box::new(ValueDecompressor::from_flat(&Flat {
-                bits_per_value: 8,
-                data: None,
-            }))
+            Box::new(ValueDecompressor::from_flat(&Flat { bits_per_value: 8 }))
         } else {
             Box::new(ByteStreamSplitDecompressor::new(bits_per_value))
         };

@@ -919,14 +919,7 @@ mod grammar_tests {
     #[case::block_fsst_flat(EncodingPosition::BufferBackedBlock, fsst_block(flat(32)))]
     #[case::block_fsst_offsets(
         EncodingPosition::BufferBackedBlock,
-        fsst_block(EncodingUtils::variable(flat(16), None))
-    )]
-    #[case::block_fsst_nested(
-        EncodingPosition::BufferBackedBlock,
-        fsst_block(EncodingUtils::variable(
-            flat(64),
-            Some(metadata::BufferCompression::default())
-        ))
+        fsst_block(EncodingUtils::variable(flat(16)))
     )]
     #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
     #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(8))]

@@ -5150,7 +5150,6 @@ pub(super) mod tests {
                 value_decompressor: PerValueDecompressor::Fixed(Arc::new(
                     ValueDecompressor::from_flat(&crate::format::metadata::Flat {
                         bits_per_value: 32,
-                        data: None,
                     }),
                 )),
                 def_meaning: Arc::new([crate::repdef::DefinitionInterpretation::AllValidItem]),

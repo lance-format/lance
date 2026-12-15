@@ -745,8 +745,6 @@ fn plain_full_zip_index_bytes(page: &PageInfo) -> Option<u64> {
         && layout.layers == [RepDefLayer::RepdefAllValidItem as i32]
         && u64::from(layout.num_items) == page.num_rows
         && layout.num_visible_items == layout.num_items
-        && values.values.is_none()
-        && offsets.data.is_none()
         && matches!(offsets.bits_per_value, 32 | 64)
         && matches!(index_width, 1 | 2 | 4 | 8)
         && (page.num_rows + 1) * index_width == *index_bytes)
