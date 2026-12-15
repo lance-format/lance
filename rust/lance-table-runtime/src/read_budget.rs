@@ -1134,7 +1134,11 @@ mod tests {
     async fn intermediate_blocks_read_ahead_until_released() {
         let budget = Arc::new(ReadMemoryBudget::new(1024));
         let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
-        let unit = scan.admission().reserve(3, estimate(32, 32, 0)).await;
+        let unit = scan
+            .admission()
+            .reserve(3, estimate(32, 32, 0))
+            .await
+            .unwrap();
         let scratch = unit.reserve_intermediate(1024).unwrap();
         let batch = small_batch();
         unit.observe_decoded(&batch);
@@ -1147,6 +1151,7 @@ mod tests {
         drop(scratch);
         let second = tokio::time::timeout(std::time::Duration::from_secs(1), next)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(budget.reserved_bytes(), 32 + decoded + 64);
         drop((unit, output, second));
@@ -1157,7 +1162,11 @@ mod tests {
     async fn intermediate_keeps_overdraft_after_unit_cancellation() {
         let budget = Arc::new(ReadMemoryBudget::new(1));
         let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
-        let unit = scan.admission().reserve(1, estimate(2, 0, 0)).await;
+        let unit = scan
+            .admission()
+            .reserve(1, estimate(2, 0, 0))
+            .await
+            .unwrap();
         let scratch = unit.reserve_intermediate(16).unwrap();
         drop(unit);
         assert_eq!(budget.reserved_bytes(), 16);
