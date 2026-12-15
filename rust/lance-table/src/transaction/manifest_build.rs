@@ -1311,6 +1311,14 @@ impl Transaction {
                     });
                 }
 
+                // Pure update fragments only have row ids on every row before new row ids are assigned.
+                let pure_updated_frag_ids =
+                    if config.use_stable_row_ids() && *update_mode == Some(RewriteRows) {
+                        Self::collect_pure_rewrite_row_update_frags_ids(&new_fragments)?
+                    } else {
+                        Vec::new()
+                    };
+
                 if let Some(next_row_id) = &mut next_row_id {
                     resolve_update_version_metadata(
                         existing_fragments,
@@ -1321,13 +1329,7 @@ impl Transaction {
                     )?;
                 }
 
-                if config.use_stable_row_ids()
-                    && update_mode.is_some()
-                    && *update_mode == Some(RewriteRows)
-                {
-                    let pure_updated_frag_ids =
-                        Self::collect_pure_rewrite_row_update_frags_ids(&new_fragments)?;
-
+                if !pure_updated_frag_ids.is_empty() {
                     // collect all the original frag ids that contains the updated rows
                     let original_fragment_ids: Vec<u64> = removed_fragment_ids
                         .iter()
@@ -1356,13 +1358,6 @@ impl Transaction {
                         &original_overlaid_frags,
                         &schema,
                     )?;
-                }
-
-                if let Some(next_row_id) = &mut next_row_id {
-                    Self::assign_row_ids(next_row_id, new_fragments.as_mut_slice())?;
-                    // Note: Version metadata is already set above (lines 1627-1755)
-                    // for Update operations, preserving created_at from original fragments.
-                    // Don't overwrite it here.
                 }
                 // Identify fragments that were updated or newly created in this update
                 let mut target_ids: HashSet<u64> = HashSet::new();
@@ -8883,5 +8878,79 @@ mod tests {
         )
         .await;
         assert_eq!(next.fragments[1].files.len(), 1);
+    }
+
+    #[test]
+    fn test_update_rewrite_rows_only_registers_pure_update_fragments_in_indices() {
+        let make_frag = |id: u64, name: &str, rows: usize, row_ids: Option<RowIdSequence>| {
+            let mut f = Fragment::new(id).with_physical_rows(rows);
+            f.add_file(
+                name,
+                vec![0, 1],
+                vec![0, 1],
+                ConcreteFileVersion::V2_0,
+                None,
+            );
+            if let Some(seq) = row_ids {
+                f.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&seq).into()));
+            }
+            f
+        };
+
+        let orig = make_frag(0, "orig.lance", 4, Some(RowIdSequence::from(0..4)));
+        let mut manifest = make_stable_row_id_manifest(vec![orig]);
+        manifest.next_row_id = 4;
+        let arrow_schema = arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("a", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("b", arrow_schema::DataType::Int32, false),
+        ]);
+        manifest.schema = lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap();
+
+        let mut idx = sample_index_metadata("b_idx");
+        idx.fields = vec![1];
+        idx.index_version = 0;
+        idx.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".to_string(),
+            value: Vec::new(),
+        }));
+        idx.fragment_bitmap = Some(RoaringBitmap::from_iter([0]));
+        assert!(idx.can_follow_stable_row_ids());
+
+        let pure_update = make_frag(0, "pure_update.lance", 2, Some(RowIdSequence::from(0..2)));
+        let mixed = make_frag(0, "mixed.lance", 3, Some(RowIdSequence::from(2..3)));
+        let pure_insert = make_frag(0, "pure_insert.lance", 2, None);
+
+        let txn = Transaction::new(
+            manifest.version,
+            Operation::Update {
+                removed_fragment_ids: vec![0],
+                updated_fragments: vec![],
+                new_fragments: vec![pure_update, mixed, pure_insert],
+                fields_modified: vec![0],
+                fields_for_preserving_frag_bitmap: vec![0],
+                update_mode: Some(RewriteRows),
+                inserted_rows_filter: None,
+                updated_fragment_offsets: None,
+                compacted_sstables: vec![],
+                mem_wal_dir_id: None,
+            },
+            None,
+        );
+        let config = ManifestBuildConfig::new().with_use_stable_row_ids(true);
+        let (next, next_indices) = txn
+            .build_manifest(Some(&manifest), vec![idx], "upd.txn", &config)
+            .unwrap();
+
+        assert_eq!(next.fragments.len(), 3);
+        let bm = next_indices[0].fragment_bitmap.as_ref().unwrap();
+        assert!(bm.contains(1), "pure-update fragment 1 must be indexed");
+        assert!(
+            !bm.contains(2),
+            "mixed update+insert fragment 2 MUST NOT be registered as indexed"
+        );
+        assert!(
+            !bm.contains(3),
+            "pure-insert fragment 3 MUST NOT be registered as indexed"
+        );
     }
 }
