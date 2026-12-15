@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::cast::AsArray;
 use arrow_array::types::{Int8Type, Int32Type};
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
@@ -32,8 +33,8 @@ use crate::compression_config::{BssMode, CompressionFieldParams};
 use crate::constants::{
     AXIS_DELTA_META_KEY, COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
     DICT_SIZE_RATIO_META_KEY, DICT_VALUES_COMPRESSION_LEVEL_META_KEY,
-    DICT_VALUES_COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
-    STRUCTURAL_ENCODING_SPARSE,
+    DICT_VALUES_COMPRESSION_META_KEY, PACKED_STRUCT_META_KEY, STRUCTURAL_ENCODING_META_KEY,
+    STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
 };
 use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
 use crate::decoder::PageEncoding;
@@ -2707,6 +2708,102 @@ async fn test_per_value_zstd_parallel_page_round_trip() {
         metadata,
     )
     .await;
+}
+
+/// Readers return null children for a null struct, so the writer has to accept them.
+#[rstest::rstest]
+#[case::nullable_fixed(
+    Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None])),
+    true,
+    TestEncoding::StructuralU16
+)]
+#[case::required_fixed(
+    Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None])),
+    false,
+    TestEncoding::StructuralU16
+)]
+#[case::required_string(
+    Arc::new(StringArray::from(vec![Some("a"), None, Some("ccc"), None])),
+    false,
+    TestEncoding::StructuralU32
+)]
+#[case::required_vector(
+    Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", DataType::UInt16, true)),
+        2,
+        Arc::new(UInt16Array::from(vec![
+            Some(1), Some(2), None, None, Some(5), Some(6), None, None,
+        ])),
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    )),
+    false,
+    TestEncoding::StructuralU32
+)]
+#[case::nested_struct(
+    Arc::new(StructArray::new(
+        vec![ArrowField::new("leaf", DataType::UInt64, false)].into(),
+        vec![Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None]))],
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    )),
+    false,
+    TestEncoding::StructuralSparse
+)]
+#[tokio::test]
+async fn test_packed_struct_accepts_masked_child_nulls(
+    #[case] child: ArrayRef,
+    #[case] nullable: bool,
+    #[case] min_encoding: TestEncoding,
+) {
+    let fields = vec![
+        ArrowField::new("child", child.data_type().clone(), nullable),
+        ArrowField::new("id", DataType::UInt32, false),
+    ];
+    let ids = Arc::new(UInt32Array::from(vec![Some(1), None, Some(3), None]));
+    let array = Arc::new(StructArray::new(
+        fields.into(),
+        vec![child, ids],
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    )) as ArrayRef;
+
+    let encodings = [
+        TestEncoding::StructuralU16,
+        TestEncoding::StructuralU32,
+        TestEncoding::StructuralSparse,
+    ];
+    let first = encodings
+        .iter()
+        .position(|encoding| *encoding == min_encoding)
+        .unwrap();
+    let test_cases = TestCases::default()
+        .with_encodings(encodings[first..].iter().copied())
+        .with_range(0..3)
+        .with_range(1..2)
+        .with_indices(vec![0, 1, 3]);
+    let metadata = HashMap::from([(PACKED_STRUCT_META_KEY.to_string(), "true".to_string())]);
+    check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
+/// A null in a valid struct has to survive so that the value encoders can reject it.
+#[test]
+fn test_drop_masked_child_nulls_keeps_visible_nulls() {
+    let validity = NullBuffer::from(vec![true, false, true]);
+    let masked = Arc::new(UInt64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef;
+    let visible = Arc::new(UInt64Array::from(vec![Some(1), None, None])) as ArrayRef;
+    let array = Arc::new(StructArray::new(
+        vec![
+            ArrowField::new("masked", DataType::UInt64, true),
+            ArrowField::new("visible", DataType::UInt64, true),
+        ]
+        .into(),
+        vec![masked, visible.clone()],
+        Some(validity.clone()),
+    )) as ArrayRef;
+
+    let result = PrimitiveStructuralEncoder::drop_masked_child_nulls(&array, &validity).unwrap();
+    let result = result.as_struct();
+    assert_eq!(result.nulls(), Some(&validity));
+    assert_eq!(result.column(0).null_count(), 0);
+    assert_eq!(result.column(1), &visible);
 }
 
 #[rstest::rstest]
