@@ -111,6 +111,8 @@ pub(super) struct PlanRoute {
     /// The type of `source JOIN target`. The physical planner may still swap
     /// the sides or pick another algorithm.
     pub join_type: JoinType,
+    /// Probe the loaded scalar index instead of planning a hash join.
+    pub index_join: bool,
     pub write: MergeInsertWriteStrategy,
 }
 
@@ -154,6 +156,23 @@ pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
         )
 }
 
+/// Only an unconditional, full-schema merge can restrict the target scan
+/// to a single key and row locators. Other indexed merges keep the legacy probe.
+pub(super) fn may_join_index(
+    params: &MergeInsertParams,
+    shape: &SourceShape,
+    target: &TargetFacts,
+) -> bool {
+    *shape == SourceShape::Full
+        && params.on.len() == 1
+        && may_probe_index(params)
+        && target.indexed_keys.contains(&params.on[0])
+        && !matches!(
+            params.when_matched,
+            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
+        )
+}
+
 /// Resolve the engine, join and write strategy of a merge.
 ///
 /// Errors for an insert from a partial-schema source that leaves a non-nullable
@@ -165,9 +184,9 @@ pub(super) fn resolve_route(
     params: &MergeInsertParams,
     source: &Schema,
     target: &TargetFacts,
+    shape: SourceShape,
+    index_join: bool,
 ) -> Result<MergeRoute> {
-    let shape = classify_source(params, source, target)?;
-
     // Inserted rows get NULL for every column the source omits, which a
     // non-nullable column cannot hold. Reject early with a descriptive error
     // instead of failing later in the writer.
@@ -221,11 +240,12 @@ pub(super) fn resolve_route(
             .iter()
             .all(|key| target.indexed_keys.contains(key));
 
-    if !probes_index && shape != SourceShape::Unplannable {
+    if (!probes_index || index_join) && shape != SourceShape::Unplannable {
         return Ok(MergeRoute {
             shape,
             engine: EngineRoute::Plan(PlanRoute {
                 join_type: plan_join_type(params),
+                index_join,
                 write: plan_write(params, source, target.schema)?,
             }),
         });
@@ -279,7 +299,7 @@ pub(super) fn resolve_route(
 }
 
 /// Classify the source for the plan engine. Columns are matched by name.
-fn classify_source(
+pub(super) fn classify_source(
     params: &MergeInsertParams,
     source: &Schema,
     target: &TargetFacts,
@@ -795,11 +815,16 @@ mod tests {
             write_version: ConcreteFileVersion::V2_1,
             indexed_keys: indexed_keys.iter().map(|key| key.to_string()).collect(),
         };
-        resolve_route(params, source, &facts)
+        let shape = classify_source(params, source, &facts)?;
+        resolve_route(params, source, &facts, shape, false)
     }
 
     fn plan(join_type: JoinType, write: MergeInsertWriteStrategy) -> EngineRoute {
-        EngineRoute::Plan(PlanRoute { join_type, write })
+        EngineRoute::Plan(PlanRoute {
+            join_type,
+            write,
+            index_join: false,
+        })
     }
 
     fn legacy(join: LegacyJoin, write: MergeInsertWriteStrategy) -> EngineRoute {
@@ -1021,6 +1046,28 @@ mod tests {
         if let EngineRoute::Legacy(route) = route.engine {
             route.check_supported().unwrap();
         }
+    }
+
+    #[test]
+    fn test_index_join_route() {
+        let params = upsert();
+        let source = full_source();
+        let target = TargetFacts {
+            schema: &target_schema(),
+            write_version: ConcreteFileVersion::V2_1,
+            indexed_keys: vec!["key".into()],
+        };
+        let shape = classify_source(&params, &source, &target).unwrap();
+        assert!(may_join_index(&params, &shape, &target));
+        let route = resolve_route(&params, &source, &target, shape, true).unwrap();
+        assert_eq!(
+            route.engine,
+            EngineRoute::Plan(PlanRoute {
+                join_type: JoinType::Left,
+                write: MergeInsertWriteStrategy::RewriteRows,
+                index_join: true,
+            })
+        );
     }
 
     #[test]

@@ -495,6 +495,7 @@ impl MergeInsertBuilder {
             uses_caller_runtime,
             staged_context: None,
             pending_data_uploads: None,
+            key_lookup_index: Default::default(),
         })
     }
 }

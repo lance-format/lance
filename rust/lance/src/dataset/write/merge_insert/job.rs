@@ -35,6 +35,8 @@ use crate::index::visibility::IndexVisibility;
 use crate::{
     Dataset,
     datafusion::dataframe::{LanceTableProvider, SessionContextExt},
+    datafusion::index_join::{self, IndexJoinPlanner, IndexJoinRule, MAX_UNCOVERED_MAP_BYTES},
+    datafusion::lookup_index::load_lookup_index,
     dataset::{versions, write::merge_insert::logical_plan::MergeInsertPlanner},
     index::loading::DatasetIndexInternalExt,
     io::exec::{
@@ -57,7 +59,7 @@ use datafusion::{
     datasource::{MemTable, provider_as_source, source_as_provider},
     execution::{
         context::{SessionConfig, SessionContext},
-        memory_pool::PeakRecordingPool,
+        memory_pool::{MemoryLimit, PeakRecordingPool},
         runtime_env::RuntimeEnv,
         session_state::SessionStateBuilder,
     },
@@ -147,6 +149,7 @@ impl MergeInsertJob {
             uses_caller_runtime: self.uses_caller_runtime,
             staged_context: self.staged_context.clone(),
             pending_data_uploads: self.pending_data_uploads.clone(),
+            key_lookup_index: self.key_lookup_index.clone(),
         }
     }
 
@@ -172,6 +175,18 @@ impl MergeInsertJob {
         self.execute(stream).await
     }
 
+    /// The largest estimated map of unindexed rows the index join is planned
+    /// with. The map cannot spill, so it must fit in the merge pool.
+    fn uncovered_map_limit(&self) -> u64 {
+        let pool = &self.spill_session_context.runtime_env().memory_pool;
+        match pool.memory_limit() {
+            MemoryLimit::Finite(bytes) => {
+                MAX_UNCOVERED_MAP_BYTES.min(bytes.saturating_sub(pool.reserved()) as u64)
+            }
+            MemoryLimit::Infinite | MemoryLimit::Unknown => MAX_UNCOVERED_MAP_BYTES,
+        }
+    }
+
     /// Gather what the route needs to know about the target, then resolve it.
     ///
     /// Also returns the indexed join keys with their index metadata, which an
@@ -191,7 +206,25 @@ impl MergeInsertJob {
             write_version: self.params.write_version(&self.dataset),
             indexed_keys: indexed_keys.iter().map(|(key, _)| key.clone()).collect(),
         };
-        let route = route::resolve_route(&self.params, source_schema, &facts)?;
+        let shape = route::classify_source(&self.params, source_schema, &facts)?;
+        let index_join = if route::may_join_index(&self.params, &shape, &facts) {
+            let lookup = self
+                .key_lookup_index
+                .get_or_try_init(|| async {
+                    Ok::<_, Error>(
+                        load_lookup_index(&self.dataset, &self.params.on[0])
+                            .await?
+                            .map(|key| (Arc::new(key), self.uncovered_map_limit())),
+                    )
+                })
+                .await?;
+            lookup
+                .as_ref()
+                .is_some_and(|(key, limit)| index_join::serves_key(key, *limit))
+        } else {
+            false
+        };
+        let route = route::resolve_route(&self.params, source_schema, &facts, shape, index_join)?;
         Ok((route, indexed_keys))
     }
 
@@ -1176,7 +1209,7 @@ impl MergeInsertJob {
 
     /// Plans the merge; execute the plan with the returned budget's task context.
     ///
-    /// The join collects one side into a hash table and streams the other
+    /// A hash join collects one side into a hash table and streams the other
     /// through it. [`choose_build_side`] picks that side from size estimates, so
     /// memory scales with the smaller input rather than always with the table.
     async fn create_plan_with_source(
@@ -1211,6 +1244,22 @@ impl MergeInsertJob {
                 fallback_to_target: false,
             },
         );
+        // A paused one-shot source can hold the only read overdraft while
+        // the index join waits for an uncovered scan or a cold index read.
+        let provider = if route.index_join
+            && source_mode == SourceProviderMode::OneShot
+            && self.dataset.session.read_budget().is_some()
+        {
+            let source = self.scan_source(provider).await?;
+            let memory_limit = if self.uses_caller_runtime {
+                0
+            } else {
+                MergeInsertBudget::new(&self.spill_execution_options).batch_bytes
+            };
+            analysis::replay(source, memory_limit, &source_budget.session_ctx).await?
+        } else {
+            provider
+        };
         let mut target_provider =
             crate::datafusion::dataframe::LanceTableProvider::new_with_ordering(
                 self.dataset.clone(),
@@ -1266,6 +1315,17 @@ impl MergeInsertJob {
         };
 
         let (budget, logical_plan, build_plan) = match build_side {
+            // Index probes stream the source without building a hash table on either side.
+            _ if route.index_join => {
+                let plan = self.merge_logical_plan(&inputs, &source_budget).await?;
+                (
+                    source_budget,
+                    plan,
+                    BuildPlan::Source {
+                        fallback_to_target: false,
+                    },
+                )
+            }
             BuildSideChoice::Target => {
                 let build_plan = BuildPlan::Target { pinned: true };
                 let budget = MergeBudget::new(&self, build_plan);
@@ -1313,12 +1373,14 @@ impl MergeInsertJob {
             }
         };
 
-        let planner =
-            DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(MergeInsertPlanner {
+        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(MergeInsertPlanner {
                 write_params: self.write_params.clone(),
                 staged_context: self.staged_context.clone(),
                 pending_data_uploads: self.pending_data_uploads.clone(),
-            })]);
+            }),
+            Arc::new(IndexJoinPlanner),
+        ]);
         // This method already does the optimization for us.
         let plan = planner
             .create_physical_plan(&logical_plan, &budget.session_ctx.state())
@@ -1341,7 +1403,9 @@ impl MergeInsertJob {
         budget: &MergeBudget,
     ) -> Result<LogicalPlan> {
         let session_ctx = &budget.session_ctx;
-        let PlanRoute { join_type, write } = inputs.route;
+        let PlanRoute {
+            join_type, write, ..
+        } = inputs.route;
         let scan = session_ctx.read_table(inputs.target.clone())?;
         let dataset_schema: Schema = self.dataset.schema().into();
         let provider = inputs.source.clone();
@@ -1506,6 +1570,16 @@ impl MergeInsertJob {
             node: Arc::new(write_node),
         });
 
+        let session_state = if inputs.route.index_join {
+            let Some(Some((key, limit))) = self.key_lookup_index.get() else {
+                return Err(Error::internal("Missing lookup index for index join"));
+            };
+            SessionStateBuilder::new_from_existing(session_state)
+                .with_optimizer_rule(Arc::new(IndexJoinRule::new(key.clone(), *limit)))
+                .build()
+        } else {
+            session_state
+        };
         Ok(session_state.optimize(&logical_plan)?)
     }
 
@@ -2705,7 +2779,34 @@ impl MergeInsertJob {
             .all_times
             .get("merge_write_time")
             .map(|value| Duration::from_nanos(*value as u64));
-        let mapped_target_rows = subplans
+        // The v2 plan joins through the index in `IndexJoinExec`, whose
+        // metrics stand in for the legacy path's index-probe subplan.
+        let index_join_metrics = || {
+            execution
+                .operators
+                .iter()
+                .filter(|node| node.name == "IndexJoinExec")
+                .flat_map(|node| &node.metrics)
+        };
+        let index_join_mapped_rows = index_join_metrics()
+            .filter_map(|metric| match (&*metric.name, &metric.value) {
+                (
+                    crate::io::exec::index_join::MAPPED_ROWS_METRIC,
+                    lance_datafusion::exec::ExecutionMetricValue::Count(count),
+                ) => Some(*count),
+                _ => None,
+            })
+            .reduce(|a, b| a + b);
+        let index_join_segments = index_join_metrics()
+            .filter_map(|metric| match (&*metric.name, &metric.value) {
+                (
+                    crate::io::exec::index_join::INDEX_SEGMENTS_METRIC,
+                    lance_datafusion::exec::ExecutionMetricValue::Gauge(segments),
+                ) => Some(*segments),
+                _ => None,
+            })
+            .max();
+        let legacy_mapped_target_rows = subplans
             .iter()
             .filter(|plan| plan.purpose == "index_probe")
             .flat_map(|plan| &plan.execution.operators)
@@ -2718,8 +2819,10 @@ impl MergeInsertJob {
                 _ => None,
             })
             .reduce(|a, b| a + b);
+        let mapped_target_rows = index_join_mapped_rows.or(legacy_mapped_target_rows);
         let complete = execution.outcome == ExecutionOutcome::Complete;
-        let observed_probe = subplans.iter().any(|plan| plan.purpose == "index_probe");
+        let observed_probe = subplans.iter().any(|plan| plan.purpose == "index_probe")
+            || index_join_mapped_rows.is_some();
         let index_used = if complete || observed_probe {
             Some(observed_probe)
         } else {
@@ -2740,11 +2843,13 @@ impl MergeInsertJob {
             fragments_read,
             index_used,
             join_index_segments: index_used.map(|_| {
-                scope
-                    .segments
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .len()
+                index_join_segments.unwrap_or_else(|| {
+                    scope
+                        .segments
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len()
+                })
             }),
             join_duration,
             merge_write_duration,
@@ -2945,6 +3050,7 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {
         self.job.dataset = dataset;
+        self.job.key_lookup_index = Default::default();
     }
 }
 
