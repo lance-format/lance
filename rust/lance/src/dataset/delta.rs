@@ -31,6 +31,7 @@ use lance_core::ROW_ID;
 use lance_core::ROW_ID_FIELD;
 use lance_core::ROW_LAST_UPDATED_AT_VERSION;
 use lance_core::WILDCARD;
+use lance_core::datatypes::escape_field_path_for_project;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
@@ -830,13 +831,19 @@ impl DatasetDelta {
                         "Column '{column}' not found in dataset version {end_version}"
                     )));
                 }
-                projection.push(column.as_str());
+                // The projection planner expands a bare `*` expression as a wildcard.
+                let expression = if column == WILDCARD {
+                    "`*`".to_owned()
+                } else {
+                    escape_field_path_for_project(column)
+                };
+                projection.push((column.as_str(), expression));
             }
         } else {
-            projection.push(WILDCARD);
+            projection.push((WILDCARD, WILDCARD.to_owned()));
         }
-        projection.extend(system_columns);
-        scanner.project(&projection)?;
+        projection.extend(system_columns.map(|column| (column, column.to_owned())));
+        scanner.project_with_transform(&projection)?;
 
         // Fragment pruning is conservative; the row filter determines the exact result.
         scanner.filter(&filter)?;
@@ -1489,12 +1496,15 @@ mod tests {
         #[case] expected_keys: Vec<i32>,
     ) {
         let dir = lance_core::utils::tempfile::TempStrDir::default();
-        let data = lance_datagen::gen_batch()
-            .col("key", array::step::<Int32Type>())
-            .col("value", array::fill_utf8("initial".into()))
-            .into_reader_rows(RowCount::from(4), BatchCount::from(3));
+        let data = |start_key, batches: u32, value: &str| {
+            lance_datagen::gen_batch()
+                .col("key", array::step_custom::<Int32Type>(start_key, 1))
+                .col("*", array::step_custom::<Int32Type>(100 + start_key, 1))
+                .col("value", array::fill_utf8(value.into()))
+                .into_reader_rows(RowCount::from(4), BatchCount::from(batches))
+        };
         let mut dataset = Dataset::write(
-            data,
+            data(0, 3, "initial"),
             dir.as_str(),
             Some(WriteParams {
                 max_rows_per_file: 4,
@@ -1506,7 +1516,7 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 3);
 
-        dataset = write_dataset_temp(&dir, 12, 4, 1, "inserted", true, true).await;
+        dataset.append(data(12, 1, "inserted"), None).await.unwrap();
         let inserted_file = dataset.manifest.fragments.last().unwrap().files[0]
             .path
             .clone();
@@ -1568,7 +1578,7 @@ mod tests {
         assert!(read_files.len() < full_scan_files.len());
 
         dataset.session().file_metadata_cache().clear().await;
-        let options = DeltaScanOptions::default().with_columns(["key"]);
+        let options = DeltaScanOptions::default().with_columns(["*"]);
         let projected = match change {
             RowChange::Inserted => delta.get_inserted_rows_with_options(&options).await,
             RowChange::Updated => delta.get_updated_rows_with_options(&options).await,
@@ -1577,7 +1587,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             collect_stream(projected).await,
-            expected.project(&[0, 2, 3, 4]).unwrap()
+            expected.project(&[1, 3, 4, 5]).unwrap()
         );
         assert_eq!(take_read_data_files(&dataset), expected_files);
         assert_eq!(collect_changes(&delta).await, expected);

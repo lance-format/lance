@@ -59,6 +59,7 @@ def test_delta_rows_projection(tmp_path, method, expected_ids, expected_created)
         pa.table(
             {
                 "id": [1, 2],
+                "*": ["first", "second"],
                 "val": ["a", "b"],
                 "payload": [random_bytes.randbytes(payload_size), b"b"],
             }
@@ -69,7 +70,12 @@ def test_delta_rows_projection(tmp_path, method, expected_ids, expected_created)
     )
     ds.insert(
         pa.table(
-            {"id": [3], "val": ["c"], "payload": [random_bytes.randbytes(payload_size)]}
+            {
+                "id": [3],
+                "*": ["third"],
+                "val": ["c"],
+                "payload": [random_bytes.randbytes(payload_size)],
+            }
         )
     )
     ds.update({"val": "'updated'"}, where="id IN (1, 3)")
@@ -78,23 +84,23 @@ def test_delta_rows_projection(tmp_path, method, expected_ids, expected_created)
     system = ["_rowid", "_row_created_at_version", "_row_last_updated_at_version"]
 
     ds.io_stats_incremental()
-    projected = read_rows(columns=["id"]).read_all()
+    projected = read_rows(columns=["*"]).read_all()
     projected_bytes = ds.io_stats_incremental().read_bytes
     full = read_rows().read_all()
     full_bytes = ds.io_stats_incremental().read_bytes
-    assert projected_bytes * 2 < full_bytes, (projected_bytes, full_bytes)
-    assert full_bytes - projected_bytes >= 1024 * 1024
+    assert projected_bytes < payload_size // 2, projected_bytes
+    assert full_bytes >= payload_size * len(expected_ids), full_bytes
 
     full = full.sort_by("_rowid")
-    assert full.column_names == ["id", "val", "payload", *system]
+    assert full.column_names == ["id", "*", "val", "payload", *system]
     assert full["id"].to_pylist() == expected_ids
     assert full["val"].to_pylist() == ["updated"] * len(expected_ids)
     assert full["_row_created_at_version"].to_pylist() == expected_created
     assert full["_row_last_updated_at_version"].to_pylist() == [3] * len(expected_ids)
-    assert projected.sort_by("_rowid").equals(full.select(["id", *system]))
+    assert projected.sort_by("_rowid").equals(full.select(["*", *system]))
 
-    reordered = read_rows(columns=["val", "id"]).read_all().sort_by("_rowid")
-    assert reordered.equals(full.select(["val", "id", *system]))
+    reordered = read_rows(columns=["*", "id"]).read_all().sort_by("_rowid")
+    assert reordered.equals(full.select(["*", "id", *system]))
     assert (
         read_rows(columns=[]).read_all().sort_by("_rowid").equals(full.select(system))
     )

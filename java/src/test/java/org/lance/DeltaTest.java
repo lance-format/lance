@@ -231,7 +231,7 @@ public class DeltaTest {
           new Schema(
               List.of(
                   Field.notNullable("id", new ArrowType.Int(32, true)),
-                  Field.nullable("val", ArrowType.Utf8.INSTANCE)));
+                  Field.nullable("*", ArrowType.Utf8.INSTANCE)));
       byte[] batch = writeBatch(allocator, schema, new int[] {1, 2}, new String[] {"a", "b"});
       try (ArrowStreamReader reader =
               new ArrowStreamReader(new ByteArrayReadableSeekableByteChannel(batch), allocator);
@@ -242,25 +242,36 @@ public class DeltaTest {
 
       try (Dataset base = Dataset.open(uri, allocator);
           Dataset updated =
-              base.update(new UpdateParams(Map.of("val", "'updated'")).withWhere("id = 1"))
-                  .getDataset();
+              base.update(new UpdateParams(Map.of("id", "11")).withWhere("id = 1")).getDataset();
           DatasetDelta delta = updated.delta(1L)) {
         List<String> systemColumns =
             List.of("_rowid", "_row_created_at_version", "_row_last_updated_at_version");
         DeltaScanOptions projection =
-            DeltaScanOptions.builder().columns(List.of("val", "id")).build();
+            DeltaScanOptions.builder().columns(List.of("*", "id")).build();
         try (ArrowReader reader = delta.getUpdatedRows(projection)) {
           VectorSchemaRoot root = reader.getVectorSchemaRoot();
           Assertions.assertEquals(
-              List.of(
-                  "val", "id", systemColumns.get(0), systemColumns.get(1), systemColumns.get(2)),
+              List.of("*", "id", systemColumns.get(0), systemColumns.get(1), systemColumns.get(2)),
               root.getSchema().getFields().stream()
                   .map(Field::getName)
                   .collect(Collectors.toList()));
           Assertions.assertTrue(reader.loadNextBatch());
           Assertions.assertEquals(1, root.getRowCount());
-          Assertions.assertEquals(1, ((IntVector) root.getVector("id")).get(0));
-          Assertions.assertEquals("updated", root.getVector("val").getObject(0).toString());
+          Assertions.assertEquals(11, ((IntVector) root.getVector("id")).get(0));
+          Assertions.assertEquals("a", root.getVector("*").getObject(0).toString());
+          Assertions.assertFalse(reader.loadNextBatch());
+        }
+        DeltaScanOptions star = DeltaScanOptions.builder().columns(List.of("*")).build();
+        try (ArrowReader reader = delta.getUpdatedRows(star)) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          Assertions.assertEquals(
+              List.of("*", systemColumns.get(0), systemColumns.get(1), systemColumns.get(2)),
+              root.getSchema().getFields().stream()
+                  .map(Field::getName)
+                  .collect(Collectors.toList()));
+          Assertions.assertTrue(reader.loadNextBatch());
+          Assertions.assertEquals(1, root.getRowCount());
+          Assertions.assertEquals("a", root.getVector("*").getObject(0).toString());
           Assertions.assertFalse(reader.loadNextBatch());
         }
         try (ArrowReader reader = delta.getUpdatedRows()) {
@@ -269,7 +280,8 @@ public class DeltaTest {
           Assertions.assertEquals(5, root.getFieldVectors().size());
           Assertions.assertTrue(reader.loadNextBatch());
           Assertions.assertEquals(1, root.getRowCount());
-          Assertions.assertEquals("updated", root.getVector("val").getObject(0).toString());
+          Assertions.assertEquals(11, ((IntVector) root.getVector("id")).get(0));
+          Assertions.assertEquals("a", root.getVector("*").getObject(0).toString());
           Assertions.assertFalse(reader.loadNextBatch());
         }
         DeltaScanOptions empty = DeltaScanOptions.builder().columns(List.of()).build();
@@ -398,7 +410,7 @@ public class DeltaTest {
     }
   }
 
-  /** Helper: serialize a single Arrow batch with the given schema and (id, val) pairs. */
+  /** Serialize a single Arrow batch with the given schema and (id, string) pairs. */
   private static byte[] writeBatch(RootAllocator allocator, Schema schema, int[] ids, String[] vals)
       throws IOException {
     Assertions.assertEquals(ids.length, vals.length, "ids and vals must align");
@@ -406,7 +418,7 @@ public class DeltaTest {
     try {
       root.allocateNew();
       IntVector idVec = (IntVector) root.getVector("id");
-      VarCharVector valVec = (VarCharVector) root.getVector("val");
+      VarCharVector valVec = (VarCharVector) root.getVector(1);
       for (int i = 0; i < ids.length; i++) {
         idVec.setSafe(i, ids[i]);
         valVec.setSafe(i, vals[i].getBytes(java.nio.charset.StandardCharsets.UTF_8));
