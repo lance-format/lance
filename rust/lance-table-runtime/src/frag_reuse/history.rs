@@ -421,8 +421,12 @@ fn first_needing_indices<'a>(
 /// rule, which reads neither live fragments nor usability.
 fn v0_retention(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> Result<Vec<bool>> {
     let no_fragments = RoaringBitmap::new();
-    FragReuseHistory::from_legacy_versions(HistoryFormat::Legacy, versions)?
-        .retention(&RetentionContext::new(indices, &no_fragments))
+    let versions: Vec<&FragReuseVersion> = versions.iter().collect();
+    FragReuseHistory::legacy_retention(
+        HistoryFormat::Legacy,
+        &versions,
+        &RetentionContext::new(indices, &no_fragments),
+    )
 }
 
 fn find_version(
@@ -1184,13 +1188,16 @@ mod tests {
     /// removes.
     fn trimmable_versions(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> usize {
         let no_fragments = RoaringBitmap::new();
-        FragReuseHistory::from_legacy_versions(HistoryFormat::LegacyStableRowIds, versions)
-            .unwrap()
-            .retention(&RetentionContext::new(indices, &no_fragments))
-            .unwrap()
-            .iter()
-            .take_while(|kept| !**kept)
-            .count()
+        let versions: Vec<&FragReuseVersion> = versions.iter().collect();
+        FragReuseHistory::legacy_retention(
+            HistoryFormat::LegacyStableRowIds,
+            &versions,
+            &RetentionContext::new(indices, &no_fragments),
+        )
+        .unwrap()
+        .iter()
+        .take_while(|kept| !**kept)
+        .count()
     }
 
     #[test]

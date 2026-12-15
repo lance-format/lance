@@ -241,6 +241,31 @@ impl FragReuseHistory {
         Ok(Self::new(format, records))
     }
 
+    /// Which of `versions` some index of `context` still needs under a legacy
+    /// `format`: what [`Self::retention`] decides for the history
+    /// [`Self::from_legacy_versions`] builds. The legacy rules read only
+    /// lineage, so this borrows the versions instead of copying their row
+    /// mappings.
+    pub fn legacy_retention(
+        format: HistoryFormat,
+        versions: &[&FragReuseVersion],
+        context: &RetentionContext,
+    ) -> Result<Vec<bool>> {
+        match format {
+            HistoryFormat::Legacy => Ok(impls::legacy::compute_v0_retention(
+                versions,
+                context.indices,
+            )),
+            HistoryFormat::LegacyStableRowIds => Ok(impls::legacy_srid::stable_row_id_retention(
+                versions,
+                context.indices,
+            )),
+            HistoryFormat::Tagged => Err(Error::invalid_input(
+                "a tagged fragment reuse history holds no compaction versions to judge",
+            )),
+        }
+    }
+
     fn new(format: HistoryFormat, records: Vec<StoredRecord>) -> Self {
         Self(match format {
             HistoryFormat::Legacy => Arc::new(impls::legacy::LegacyHistory::new(records)),

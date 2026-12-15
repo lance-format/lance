@@ -105,11 +105,20 @@ fn segment(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata
     }
 }
 
+/// The history's retention, checked against the borrowed legacy path, which
+/// must decide the same for a legacy format.
 fn retention(history: &FragReuseHistory, indices: &[IndexMetadata]) -> Vec<bool> {
     let live = live();
-    history
-        .retention(&RetentionContext::new(indices, &live))
-        .unwrap()
+    let context = RetentionContext::new(indices, &live);
+    let retained = history.retention(&context).unwrap();
+    if history.format() != HistoryFormat::Tagged {
+        let versions: Vec<_> = history.legacy_versions().collect();
+        assert_eq!(
+            FragReuseHistory::legacy_retention(history.format(), &versions, &context).unwrap(),
+            retained
+        );
+    }
+    retained
 }
 
 /// Field 9, length-delimited, holding `"later"`. No released writer stores it.
@@ -182,6 +191,12 @@ fn legacy_formats_refuse_transitions(#[case] format: HistoryFormat) {
 #[test]
 fn tagged_history_is_not_built_from_legacy_versions() {
     let error = FragReuseHistory::from_legacy_versions(HistoryFormat::Tagged, []).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+
+    let live = live();
+    let context = RetentionContext::new(&[], &live);
+    let error =
+        FragReuseHistory::legacy_retention(HistoryFormat::Tagged, &[], &context).unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
 }
 
