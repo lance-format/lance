@@ -400,6 +400,21 @@ def test_sharded_batch_sampler_filter_small_batches(tmp_path: Path, world_size):
     assert seen == [list(range(rank, 10, world_size)) for rank in range(world_size)]
 
 
+def test_filtered_shard_varying_match_counts(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(24)}), tmp_path, max_rows_per_file=8)
+    # The three fragments have 3, 8 and 3 matches, so the index prefix grows
+    # and then shrinks while the rank offset carries across fragments.
+    sampler = ShardedBatchSampler(rank=1, world_size=2)
+    batches = sampler(
+        ds, columns=["id"], filter="id < 3 OR id BETWEEN 8 AND 18", batch_size=3
+    )
+    assert [batch["id"].to_pylist() for batch in batches] == [
+        [1, 8, 10],
+        [12, 14, 16],
+        [18],
+    ]
+
+
 def test_filtered_shard_yields_full_batch_on_demand(tmp_path, monkeypatch):
     lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
     ds = lance.dataset(tmp_path, default_scan_options={"batch_size": 1})
