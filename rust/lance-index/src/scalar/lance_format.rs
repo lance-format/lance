@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::num::{NonZero, NonZeroU32};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Cache key for the decoded metadata (footer, schema, column metadata) of an
@@ -137,9 +137,51 @@ pub struct LanceIndexStore {
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
     /// Bounds speculative metadata prefetches to at most one in-flight physical
-    /// request across this store (and `clone()` / `for_index_dir()` views) so
-    /// speculative I/O cannot exhaust shared lower-layer concurrency limits.
+    /// request per shared physical `object_store::ObjectStore` (`ObjectStore::inner`)
+    /// so independent cold opens (including `open_index_store(..., None)`) cannot
+    /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
     prefetch_permits: Arc<Semaphore>,
+}
+
+type PrefetchPermitEntry = (Weak<dyn object_store::ObjectStore>, Weak<Semaphore>);
+
+fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semaphore> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, Vec<PrefetchPermitEntry>>>> = OnceLock::new();
+    let addr = Arc::as_ptr(inner) as *const () as usize;
+    let mut map = REGISTRY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if map.len() > 64 {
+        map.retain(|_, entries| {
+            entries.retain(|(os, sem)| os.strong_count() > 0 && sem.strong_count() > 0);
+            !entries.is_empty()
+        });
+    }
+
+    let entries = map.entry(addr).or_default();
+    let mut found = None;
+    entries.retain(|(weak_os, weak_sem)| {
+        let Some(live_os) = weak_os.upgrade() else {
+            return false;
+        };
+        let Some(live_sem) = weak_sem.upgrade() else {
+            return false;
+        };
+        if (Arc::as_ptr(&live_os) as *const () as usize) == addr {
+            found = Some(live_sem);
+        }
+        true
+    });
+
+    if let Some(sem) = found {
+        return sem;
+    }
+
+    let sem = Arc::new(Semaphore::new(1));
+    entries.push((Arc::downgrade(inner), Arc::downgrade(&sem)));
+    sem
 }
 
 impl DeepSizeOf for LanceIndexStore {
@@ -215,6 +257,7 @@ impl LanceIndexStore {
             object_store.clone(),
             SchedulerConfig::max_bandwidth(&object_store),
         );
+        let prefetch_permits = prefetch_permits_for(&object_store.inner);
         Self {
             object_store,
             index_dir,
@@ -229,7 +272,7 @@ impl LanceIndexStore {
             write_buffer_size: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
-            prefetch_permits: Arc::new(Semaphore::new(1)),
+            prefetch_permits,
         }
     }
 

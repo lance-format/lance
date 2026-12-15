@@ -1681,8 +1681,10 @@ mod tests {
             .unwrap();
         assert_eq!(miss.row_addrs().len(), Some(0));
 
-        // 4 concurrent opens sharing `store2` while the 1st speculative GET is still stalled must
-        // skip speculation (PermitGuardedReader still holds the single permit) and all finish!
+        // 4 concurrent opens sharing `store2` AND 3 completely independent freshly constructed
+        // `LanceIndexStore::new(os2.clone(), ...)` instances (modeling `open_index_store(..., None)`
+        // after cancelling/dropping an earlier store while its stalled GET is still in flight)
+        // must all share the same per-backend permit, skip speculation, and finish without deadlocking!
         let conc_futs = (0..4).map(|_| {
             let s = store2.clone();
             let c = index_cache.clone();
@@ -1695,31 +1697,87 @@ mod tests {
         .await
         .expect("4 concurrent loads sharing store2 must complete while 1st prefetch is stalled");
         assert_eq!(conc_res.len(), 4);
+
+        // Drop all references to `store2` and `idx`? Keep `idx` for later lazy search, and drop
+        // a fresh store + construct brand-new independent `LanceIndexStore` instances on `os2`.
+        let indep_futs = (0..3).map(|_| {
+            let os = os2.clone();
+            let dir = valid_dir.clone();
+            async move {
+                let fresh_store = Arc::new(LanceIndexStore::new(
+                    os,
+                    dir,
+                    Arc::new(LanceCache::no_cache()),
+                ));
+                let fresh_cache = LanceCache::with_capacity(64 << 20);
+                BTreeIndex::load(fresh_store, None, &fresh_cache, true)
+                    .await
+                    .unwrap()
+            }
+        });
+        let indep_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures::future::join_all(indep_futs),
+        )
+        .await
+        .expect("independent LanceIndexStore opens on shared os2 must not exhaust LimitStore(2)");
+        assert_eq!(indep_res.len(), 3);
         assert_eq!(
             started2.load(Ordering::SeqCst),
             1,
-            "PermitGuardedReader must prevent additional speculative GETs while 1st GET is stalled"
+            "per-backend prefetch_permits must prevent additional speculative GETs across independent LanceIndexStore instances while 1st GET is stalled"
         );
 
-        // While the 1st speculative GET is still stalled, a direct `prefetch_index_file` on
-        // `store2` must return `Ok(None)` immediately (permit held by `PermitGuardedReader`).
+        // Even after dropping EVERY `LanceIndexStore` and `BTreeIndex` on `os2` (leaving ONLY the
+        // stalled `PermitGuardedReader`'s `OwnedSemaphorePermit` keeping the semaphore alive), a
+        // brand-new `LanceIndexStore::new` on `os2` must still see the held permit and avoid
+        // issuing a 2nd speculative GET!
+        drop(idx);
+        drop(conc_res);
+        drop(indep_res);
+        drop(store2);
+        let post_drop_store = Arc::new(LanceIndexStore::new(
+            os2.clone(),
+            valid_dir.clone(),
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        ));
         assert!(
-            store2
+            post_drop_store
                 .prefetch_index_file(BTREE_PAGES_NAME)
                 .await
                 .unwrap()
                 .is_none(),
-            "prefetch_permits semaphore must stay held while stalled GET is in flight"
+            "per-backend semaphore must remain held after all LanceIndexStores are dropped while stalled GET is in flight"
         );
+        let post_drop_idx = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BTreeIndex::load(
+                post_drop_store.clone(),
+                None,
+                &LanceCache::with_capacity(64 << 20),
+                true,
+            ),
+        )
+        .await
+        .expect(
+            "fresh LanceIndexStore after dropping original store must not deadlock LimitStore(2)",
+        )
+        .unwrap();
+        assert!(post_drop_idx.statistics().is_ok());
+        assert_eq!(started2.load(Ordering::SeqCst), 1);
 
-        // Unblock the stalled GET -> verify the single `prefetch_permits` semaphore permit
-        // recovers cleanly and allows a subsequent speculative prefetch on the same `store2`
-        // (issuing a new `page_data.lance` GET), then verify lazy search and cache seeding succeed!
+        // Unblock the stalled GET -> verify the shared per-backend `prefetch_permits` semaphore
+        // recovers cleanly for a brand-new independent `LanceIndexStore` on `os2`
+        // (issuing a new `page_data.lance` GET), then verify cache seeding and lazy search succeed!
         stall2.store(false, Ordering::SeqCst);
         release2.notify_waiters();
         let mut recovered_reader = None;
         for _ in 0..200 {
-            if let Some(reader) = store2.prefetch_index_file(BTREE_PAGES_NAME).await.unwrap() {
+            if let Some(reader) = post_drop_store
+                .prefetch_index_file(BTREE_PAGES_NAME)
+                .await
+                .unwrap()
+            {
                 recovered_reader = Some(reader);
                 break;
             }
@@ -1735,7 +1793,7 @@ mod tests {
             started2.load(Ordering::SeqCst)
         );
         let recovery_cache = LanceCache::with_capacity(64 << 20);
-        let _ = BTreeIndex::load(store2.clone(), None, &recovery_cache, true)
+        let _ = BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true)
             .await
             .unwrap();
         assert!(
@@ -1745,7 +1803,7 @@ mod tests {
             "post-recovery BTreeIndex::load must seed the prefetched page reader into index_cache"
         );
 
-        let hit = idx
+        let hit = post_drop_idx
             .search(
                 &SargableQuery::Equals(ScalarValue::Utf8(Some(format!(
                     "key-00000042-{}",
