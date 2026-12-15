@@ -12,6 +12,68 @@ use arrow_schema::DataType;
 use super::budgeted::PreparedRowBatch;
 use super::*;
 
+impl FilteredReadExec {
+    pub(super) fn row_stream_fixed_limit(&self, source: &RowStreamSource) -> Option<usize> {
+        let bytes = source
+            .read_options
+            .file_reader_options
+            .as_ref()?
+            .batch_size_bytes?;
+        let width = self.bytes_per_row?;
+        if !versions::supports_byte_bounded_decode(
+            self.dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format(),
+        ) || !self
+            .schema()
+            .fields()
+            .iter()
+            .all(|field| schema_fixes_width(field.data_type()))
+        {
+            return None;
+        }
+        Some(((bytes as f64 / width) as usize).max(1))
+    }
+
+    /// One complete input for the ordinary ordered reader's strict batcher.
+    /// This is only available when providing those rows can start a gather
+    /// without polling a later input group.
+    pub(crate) fn row_stream_lookahead_rows(
+        &self,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Option<usize> {
+        let RowSelector::RowStream(source) = &self.input else {
+            return None;
+        };
+        let rows = self.row_stream_fixed_limit(source)?;
+        let options = &source.read_options;
+        if self.dataset.session.read_budget().is_some()
+            || source.materialization_output_schema.is_some()
+            || options.unordered_row_stream
+            || options
+                .selected_page_rows
+                .is_some_and(|window| window > rows)
+            || rows >= source.batch_target_rows()
+            || rows > max_rows
+        {
+            return None;
+        }
+        let bytes_per_row = self.bytes_per_row?.ceil() as usize;
+        (rows.checked_mul(bytes_per_row)? <= max_bytes).then_some(rows)
+    }
+}
+
+impl RowStreamSource {
+    pub(super) fn batch_target_rows(&self) -> usize {
+        self.read_options
+            .batch_size
+            .map(|batch_size| batch_size as usize)
+            .unwrap_or_else(|| get_default_batch_size().unwrap_or(BATCH_SIZE_FALLBACK))
+    }
+}
+
 /// Round a byte size up to Arrow's 64-byte `MutableBuffer` alignment boundary.
 fn round_up_64(bytes: u64) -> u64 {
     bytes.saturating_add(63) & !63
@@ -1182,12 +1244,7 @@ impl RowStreamRead {
         input: SendableRecordBatchStream,
         fixed_row_limit: Option<usize>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
-        let batch_target_rows = self
-            .source
-            .read_options
-            .batch_size
-            .map(|batch_size| batch_size as usize)
-            .unwrap_or_else(|| get_default_batch_size().unwrap_or(BATCH_SIZE_FALLBACK));
+        let batch_target_rows = self.source.batch_target_rows();
         let on_result = self.clone();
         let on_done = self.clone();
         // Bound the number of input keys before fetching and concatenating their

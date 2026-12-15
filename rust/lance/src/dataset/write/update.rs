@@ -2375,7 +2375,9 @@ mod tests {
     async fn narrow_patch_retries_after_a_competing_delete() {
         let mut latest = crate::dataset::write::column_patch::tests::dataset(false, false).await;
         let original = Arc::new(latest.clone());
+        let properties = HashMap::from([("note".into(), "checked replay".into())]);
         let job = UpdateBuilder::new(original.clone())
+            .with_transaction_properties(properties.clone())
             .update_where("id < 1500")
             .unwrap()
             .set("flag", "id * 5")
@@ -2415,6 +2417,16 @@ mod tests {
         assert!(matches!(replayed, column_patch::PreparedUpdate::Rows(_)));
         let result = executor.commit(latest, replayed).await.unwrap();
         assert_eq!(result.rows_updated, 1500 - 7 - 1);
+        let transaction = result
+            .new_dataset
+            .read_transaction()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            transaction.transaction_properties.as_deref(),
+            Some(&properties)
+        );
         assert_eq!(
             result
                 .new_dataset
@@ -2444,7 +2456,7 @@ mod tests {
         assert_eq!(staged.rows_updated, 768);
         assert!(!staged.new_fragments.is_empty());
         assert_eq!(staged.deletions.updated.len(), 1);
-        let transaction = build_update_transaction(staged, dataset.table_view())
+        let transaction = build_update_transaction(staged, dataset.table_view(), None)
             .unwrap()
             .expect("matching rows must produce a transaction");
         assert!(matches!(

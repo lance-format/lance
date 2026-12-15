@@ -7,6 +7,7 @@ use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::Expr;
 use futures::StreamExt;
 use lance_core::datatypes::Projection;
@@ -31,6 +32,9 @@ use crate::Dataset;
 use crate::dataset::blob::field_contains_blob_v2;
 use crate::dataset::transaction::UpdateMode::RewriteColumns;
 use crate::dataset::transaction::{Operation, TransactionBuilder, UpdatedFragmentOffsets};
+
+mod lookahead;
+use lookahead::SparseLookahead;
 
 const PATCH_READ_WRITE_FACTOR: u128 = 2;
 const MIN_ROWS_FOR_FILTER_SAMPLE: usize = 1_000_000;
@@ -193,6 +197,7 @@ async fn select(job: &UpdateJob, row_plan: &UpdatePlan) -> Result<Strategy> {
 
     let mut counts = Vec::new();
     let mut retained = None;
+    let mut lookahead = None;
     let selection = if let Some(condition) = &job.condition {
         if condition.is_volatile() {
             return Ok(Strategy::Rows(RowInput::Filter));
@@ -218,10 +223,12 @@ async fn select(job: &UpdateJob, row_plan: &UpdatePlan) -> Result<Strategy> {
             .try_into_dfstream(scanner.execution_options())
             .await?;
         if projection.is_some() {
-            retained = Some(RetainedMatches::new(stream.schema()));
+            let schema = stream.schema();
+            lookahead = SparseLookahead::try_new(job, row_plan, schema.clone());
+            retained = Some(RetainedMatches::new(schema));
         }
         let mut selected = RowAddrTreeMap::new();
-        while let Some(batch) = stream.next().await {
+        while let Some(batch) = lookahead::next_match(&mut lookahead, &mut stream).await {
             let batch = batch?;
             let addresses = batch
                 .column_by_name(ROW_ADDR)
@@ -233,10 +240,16 @@ async fn select(job: &UpdateJob, row_plan: &UpdatePlan) -> Result<Strategy> {
                 ));
             }
             selected.extend(addresses.values().iter().copied());
-            if let Some(matches) = &mut retained
-                && !matches.retain(&batch, addresses)
+            if retained
+                .as_mut()
+                .is_some_and(|matches| !matches.retain(&batch, addresses))
             {
                 retained = None;
+                lookahead = None;
+            } else if let (Some(matches), Some(gather)) = (&retained, &mut lookahead)
+                && !gather.accept_matches(dataset, &selected, matches)
+            {
+                lookahead = None;
             }
         }
         for (&fragment, selection) in selected.iter() {
@@ -269,7 +282,7 @@ async fn select(job: &UpdateJob, row_plan: &UpdatePlan) -> Result<Strategy> {
     if file_size_cost_bounds(dataset, &counts, width)
         .is_some_and(|(patch, moved)| moved < PATCH_READ_WRITE_FACTOR * patch)
     {
-        return row_strategy(job, row_plan, selection, retained);
+        return row_strategy(job, row_plan, selection, retained, lookahead);
     }
     let prices = estimate_write_bytes(dataset, &counts, &[field.id].into(), width).await?;
     if prices.is_some_and(|(patch, moved)| patch > 0 && moved >= PATCH_READ_WRITE_FACTOR * patch) {
@@ -277,7 +290,7 @@ async fn select(job: &UpdateJob, row_plan: &UpdatePlan) -> Result<Strategy> {
         // SET is compiled against the logical Blob V2 layout. The row writer
         // converts descriptors before evaluating expressions that read blobs.
         if plan.scan_schema.fields.iter().any(field_contains_blob_v2) {
-            return row_strategy(job, row_plan, selection, retained);
+            return row_strategy(job, row_plan, selection, retained, lookahead);
         }
         Ok(Strategy::Columns {
             plan,
@@ -286,7 +299,7 @@ async fn select(job: &UpdateJob, row_plan: &UpdatePlan) -> Result<Strategy> {
             execution_options,
         })
     } else {
-        row_strategy(job, row_plan, selection, retained)
+        row_strategy(job, row_plan, selection, retained, lookahead)
     }
 }
 
@@ -363,43 +376,73 @@ fn row_strategy(
     row_plan: &UpdatePlan,
     selection: Option<RowAddrTreeMap>,
     retained: Option<RetainedMatches>,
+    lookahead: Option<SparseLookahead>,
 ) -> Result<Strategy> {
     let Some(retained) = retained else {
         return Ok(Strategy::Rows(
             selection.map_or(RowInput::Filter, RowInput::Selection),
         ));
     };
+    if let Some(stream) = lookahead.and_then(|lookahead| lookahead.finish(&retained)) {
+        return Ok(Strategy::Rows(RowInput::Prepared(stream)));
+    }
     let input = MemorySourceConfig::try_new_exec(&[retained.batches], retained.schema, None)?;
-    let projection =
-        Projection::from_schema(job.dataset.clone(), &row_plan.scan_schema)?.with_row_id();
-    let scanner = job.scan();
-    let gather = scanner.take_current(input, projection)?;
-    let gathered_schema = gather.schema();
-    // Restore the row writer's schema and keep only the identity it captures.
-    let data_schema = ArrowSchema::from(&row_plan.scan_schema);
-    let mut fields = data_schema.fields().to_vec();
-    fields.push(gathered_schema.field_with_name(ROW_ID)?.clone().into());
-    let schema = Arc::new(ArrowSchema::new_with_metadata(
-        fields,
-        data_schema.metadata().clone(),
-    ));
-    let indices = schema
-        .fields()
-        .iter()
-        .map(|field| gathered_schema.index_of(field.name()))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let output_schema = schema.clone();
-    let stream = execute_plan(gather, scanner.execution_options())?.map(move |batch| {
-        let batch = batch?;
-        let columns = indices
+    let stream = RowGather::try_new(job, row_plan, input)?.execute()?;
+    Ok(Strategy::Rows(RowInput::Prepared(stream)))
+}
+
+struct RowGather {
+    plan: Arc<dyn ExecutionPlan>,
+    schema: SchemaRef,
+    indices: Vec<usize>,
+    options: LanceExecutionOptions,
+}
+
+impl RowGather {
+    fn try_new(
+        job: &UpdateJob,
+        row_plan: &UpdatePlan,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Result<Self> {
+        let projection =
+            Projection::from_schema(job.dataset.clone(), &row_plan.scan_schema)?.with_row_id();
+        let scanner = job.scan();
+        let gather = scanner.take_current(input, projection)?;
+        let gathered_schema = gather.schema();
+        // Restore the row writer's schema and keep only the identity it captures.
+        let data_schema = ArrowSchema::from(&row_plan.scan_schema);
+        let mut fields = data_schema.fields().to_vec();
+        fields.push(gathered_schema.field_with_name(ROW_ID)?.clone().into());
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            data_schema.metadata().clone(),
+        ));
+        let indices = schema
+            .fields()
             .iter()
-            .map(|&idx| batch.column(idx).clone())
-            .collect();
-        Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
-    });
-    Ok(Strategy::Rows(RowInput::Prepared(Box::pin(
-        RecordBatchStreamAdapter::new(schema, stream),
-    ))))
+            .map(|field| gathered_schema.index_of(field.name()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Self {
+            plan: gather,
+            schema,
+            indices,
+            options: scanner.execution_options(),
+        })
+    }
+
+    fn execute(self) -> Result<SendableRecordBatchStream> {
+        let schema = self.schema.clone();
+        let stream = execute_plan(self.plan, self.options)?.map(move |batch| {
+            let batch = batch?;
+            let columns = self
+                .indices
+                .iter()
+                .map(|&idx| batch.column(idx).clone())
+                .collect();
+            Ok(RecordBatch::try_new(schema.clone(), columns)?)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema, stream)))
+    }
 }
 
 fn can_sample_filter(dataset: &Dataset, condition: &Expr) -> bool {

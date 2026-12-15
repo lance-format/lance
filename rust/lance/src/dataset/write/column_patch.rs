@@ -494,7 +494,9 @@ pub(super) mod tests {
         if let Some(filter) = predicate {
             builder = builder.update_where(filter).unwrap();
         }
+        let properties = std::collections::HashMap::from([("note".into(), "column patch".into())]);
         let result = builder
+            .with_transaction_properties(properties.clone())
             .set("flag", "id * 5")
             .unwrap()
             .build()
@@ -504,6 +506,11 @@ pub(super) mod tests {
             .unwrap();
         let updated = result.new_dataset;
         assert_eq!(mode(&updated).await, RewriteColumns);
+        let transaction = updated.read_transaction().await.unwrap().unwrap();
+        assert_eq!(
+            transaction.transaction_properties.as_deref(),
+            Some(&properties)
+        );
         let limit = if predicate.is_some() { 1500 } else { ROWS };
         assert_eq!(result.rows_updated, (limit - 7) as u64);
         let before = flags(&old, None).await;
