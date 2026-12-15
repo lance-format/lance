@@ -45,8 +45,11 @@ pub(super) const DIRECT_TAKE_ROWS_METRIC: &str = "direct_take_rows";
 /// Hard upper bound on surviving rows eligible for direct take (bounds take memory and CPU).
 pub(super) const MAX_DIRECT_TAKE_ROWS: usize = 4_096;
 
-/// Hard upper bound on total vector payload bytes read by direct take (`16 MiB`).
-pub(super) const MAX_DIRECT_TAKE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound on total vector payload bytes read by direct take (`4 MiB`).
+/// Keeps direct-take memory and S3 transfer tightly bounded (up to 1,024 1024-dim f32
+/// vectors) so partially warm mid-sized filters (`M = 2000`, `8 MiB`) never regress
+/// against parallel IVF partition reads.
+pub(super) const MAX_DIRECT_TAKE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Matches `lance-io`'s `CLOUD_BURST_COALESCE_MAX_SPAN` (`1 MiB`) so the cost model
 /// never over-estimates range coalescing on cloud object storage.
