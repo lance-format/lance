@@ -27,30 +27,52 @@ import java.util.Optional;
 public class OptimizeOptions {
 
   private final Optional<Integer> numIndicesToMerge;
+  private final boolean enablePartitionRebalancing;
   private final Optional<List<String>> indexNames;
   private final boolean retrain;
   private final Optional<Long> maxRowsPerTask;
   private final Optional<Long> maxRowsPerSegment;
   private final Optional<Long> maxRowsToConsolidate;
+  private final Optional<Long> maxRowsToUpgrade;
 
   private OptimizeOptions(
       Optional<Integer> numIndicesToMerge,
+      boolean enablePartitionRebalancing,
       Optional<List<String>> indexNames,
       boolean retrain,
       Optional<Long> maxRowsPerTask,
       Optional<Long> maxRowsPerSegment,
-      Optional<Long> maxRowsToConsolidate) {
+      Optional<Long> maxRowsToConsolidate,
+      Optional<Long> maxRowsToUpgrade) {
     this.numIndicesToMerge = numIndicesToMerge;
+    this.enablePartitionRebalancing = enablePartitionRebalancing;
     this.indexNames = indexNames;
     this.retrain = retrain;
     this.maxRowsPerTask = maxRowsPerTask;
     this.maxRowsPerSegment = maxRowsPerSegment;
     this.maxRowsToConsolidate = maxRowsToConsolidate;
+    this.maxRowsToUpgrade = maxRowsToUpgrade;
   }
 
   /** Number of indices to merge per index name. */
   public Optional<Integer> getNumIndicesToMerge() {
     return numIndicesToMerge;
+  }
+
+  /**
+   * Whether IVF partitions may split and join when {@link #getNumIndicesToMerge()} is set. Default:
+   * false.
+   *
+   * <p>With a positive merge count, rebalancing is restricted to the latest {@code
+   * numIndicesToMerge} segments, which are merged with new data even when no partition needs
+   * adjustment. With a merge count of zero, new data is still appended as a delta segment unless a
+   * partition of the newest segments that share a model outgrows (or shrinks well below) the
+   * index's target partition size; only then are those segments merged with the new data and
+   * rebalanced. With no merge count set, partitions are always rebalanced. {@link
+   * #getMaxRowsPerTask()} and {@link #getMaxRowsPerSegment()} cannot be combined with this option.
+   */
+  public boolean isEnablePartitionRebalancing() {
+    return enablePartitionRebalancing;
   }
 
   /**
@@ -61,7 +83,11 @@ public class OptimizeOptions {
     return indexNames;
   }
 
-  /** Whether to retrain the index instead of performing an incremental merge. */
+  /**
+   * Whether to retrain the index instead of performing an incremental merge.
+   *
+   * <p>Only vector indices are retrained; scalar and full-text search indices are not.
+   */
   public boolean isRetrain() {
     return retrain;
   }
@@ -103,6 +129,15 @@ public class OptimizeOptions {
     return maxRowsToConsolidate;
   }
 
+  /**
+   * Physical row budget per index for rebuilding segments behind their type's current minor
+   * version, oldest first; a segment over the remaining budget waits. Only a dataset that tracks
+   * minor versions has segments behind. Empty disables upgrades.
+   */
+  public Optional<Long> getMaxRowsToUpgrade() {
+    return maxRowsToUpgrade;
+  }
+
   /** Create a new builder for {@link OptimizeOptions}. */
   public static Builder builder() {
     return new Builder();
@@ -111,11 +146,13 @@ public class OptimizeOptions {
   /** Builder for {@link OptimizeOptions}. */
   public static class Builder {
     private Optional<Integer> numIndicesToMerge = Optional.empty();
+    private boolean enablePartitionRebalancing = false;
     private Optional<List<String>> indexNames = Optional.empty();
     private boolean retrain = false;
     private Optional<Long> maxRowsPerTask = Optional.empty();
     private Optional<Long> maxRowsPerSegment = Optional.empty();
     private Optional<Long> maxRowsToConsolidate = Optional.empty();
+    private Optional<Long> maxRowsToUpgrade = Optional.empty();
 
     private Builder() {}
 
@@ -130,6 +167,22 @@ public class OptimizeOptions {
     }
 
     /**
+     * Allow IVF partitions to split and join within an explicit merge count; see {@link
+     * OptimizeOptions#isEnablePartitionRebalancing()}.
+     *
+     * <pre>{@code
+     * dataset.optimizeIndices(
+     *     OptimizeOptions.builder().numIndicesToMerge(1).enablePartitionRebalancing(true).build());
+     * }</pre>
+     *
+     * @param enablePartitionRebalancing if true, rebalance the merged segments' partitions
+     */
+    public Builder enablePartitionRebalancing(boolean enablePartitionRebalancing) {
+      this.enablePartitionRebalancing = enablePartitionRebalancing;
+      return this;
+    }
+
+    /**
      * Restrict optimization to a subset of index names.
      *
      * @param indexNames index names to optimize
@@ -140,7 +193,8 @@ public class OptimizeOptions {
     }
 
     /**
-     * Whether to retrain the index.
+     * Whether to retrain the index. Only vector indices are retrained; see {@link
+     * OptimizeOptions#isRetrain()}.
      *
      * @param retrain if true, retrain instead of incremental merge
      */
@@ -190,14 +244,26 @@ public class OptimizeOptions {
       return this;
     }
 
+    /**
+     * Enable {@linkplain OptimizeOptions#getMaxRowsToUpgrade() upgrades of behind segments}.
+     *
+     * @param maxRowsToUpgrade positive physical row budget per index
+     */
+    public Builder maxRowsToUpgrade(long maxRowsToUpgrade) {
+      this.maxRowsToUpgrade = Optional.of(maxRowsToUpgrade);
+      return this;
+    }
+
     public OptimizeOptions build() {
       return new OptimizeOptions(
           numIndicesToMerge,
+          enablePartitionRebalancing,
           indexNames,
           retrain,
           maxRowsPerTask,
           maxRowsPerSegment,
-          maxRowsToConsolidate);
+          maxRowsToConsolidate,
+          maxRowsToUpgrade);
     }
   }
 }

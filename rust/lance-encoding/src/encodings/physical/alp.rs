@@ -26,7 +26,7 @@
 //! # Buffer layout
 //!
 //! Each mini-block chunk uses four value buffers (see
-//! [`MiniBlockChunk::buffer_sizes`]).
+//! [`MiniBlockChunk::buffer_sizes`](crate::encodings::logical::primitive::miniblock::MiniBlockChunk::buffer_sizes)).
 //!
 //! - **Buffer 0 (payload):** bitpacked offsets, `enc - min` for FOR mode or
 //!   `delta - min_delta` for Delta mode, using the same layout as
@@ -53,9 +53,10 @@ use crate::buffer::LanceBuffer;
 use crate::compression::MiniBlockDecompressor;
 use crate::compression_config::AlpMode;
 use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::logical::primitive::miniblock::{MAX_MINIBLOCK_BYTES, MiniBlockChunk};
 use crate::encodings::logical::primitive::miniblock::{
-    MAX_MINIBLOCK_BYTES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
-    MiniBlockCompressor,
+    MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor,
 };
 #[cfg(all(test, feature = "bitpacking"))]
 use crate::encodings::physical::bitpacking::bitpack_out_of_line_vec;
@@ -63,6 +64,7 @@ use crate::encodings::physical::bitpacking::bitpack_out_of_line_vec;
 use crate::encodings::physical::bitpacking::{
     bitpack_out_of_line_slice_into, out_of_line_payload_byte_lengths, unpack_out_of_line,
 };
+use crate::encodings::physical::try_vec_with_capacity;
 use crate::encodings::physical::value::ValueEncoder;
 use crate::format::EncodingUtils;
 use crate::format::metadata;
@@ -211,6 +213,33 @@ fn fill_sample<T: Copy>(words: &[T], out: &mut [T; SAMPLE_SIZE]) -> usize {
     }
 }
 
+/// Copy a sample across both rows and intra-row components of a flattened
+/// fixed-size list so periodic per-component anomalies (such as NaNs in column
+/// 0) do not alias with a fixed stride.
+#[inline]
+fn fill_fsl_sample<T: Copy>(words: &[T], dimension: usize, out: &mut [T; SAMPLE_SIZE]) -> usize {
+    let n = words.len();
+    if n <= SAMPLE_SIZE {
+        out[..n].copy_from_slice(words);
+        return n;
+    }
+    if dimension <= 1 || !n.is_multiple_of(dimension) {
+        return fill_sample(words, out);
+    }
+    let rows = n / dimension;
+    let col_step = (dimension / SAMPLE_SIZE) | 1;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let row = ((i as u128 * rows as u128) / SAMPLE_SIZE as u128) as usize;
+        let col = if dimension >= SAMPLE_SIZE {
+            (i * col_step) % dimension
+        } else {
+            i % dimension
+        };
+        *slot = words[row * dimension + col];
+    }
+    SAMPLE_SIZE
+}
+
 #[inline]
 fn try_encode_f32(v: f32, params: AlpParams) -> Option<i32> {
     let bits = v.to_bits();
@@ -272,9 +301,17 @@ fn try_encode_f64(v: f64, params: AlpParams) -> Option<i64> {
 /// exception cost alone reaches the current best: the full-page estimate is a
 /// superset of the partial one, so the pruned candidate cannot win.
 fn select_params_f32(words: &[u32]) -> Option<AlpParams> {
+    select_params_with_cost_f32(words).map(|(params, _)| params)
+}
+
+/// [`select_params_f32`] plus the estimated sample cost of the selected candidate.
+fn select_params_with_cost_f32(words: &[u32]) -> Option<(AlpParams, usize)> {
     let mut sample_buf = [0u32; SAMPLE_SIZE];
     let sample_len = fill_sample(words, &mut sample_buf);
-    let sample = &sample_buf[..sample_len];
+    select_params_with_cost_f32_sample(&sample_buf[..sample_len])
+}
+
+fn select_params_with_cost_f32_sample(sample: &[u32]) -> Option<(AlpParams, usize)> {
     let mut best = None;
     let mut best_cost = usize::MAX;
     for params in candidate_params(MAX_EXP_F32) {
@@ -286,7 +323,7 @@ fn select_params_f32(words: &[u32]) -> Option<AlpParams> {
             best = Some(params);
         }
     }
-    best
+    best.map(|params| (params, best_cost))
 }
 
 fn select_params_f64(words: &[u64]) -> Option<AlpParams> {
@@ -398,16 +435,95 @@ pub struct AlpMiniBlockEncoder {
 }
 
 impl AlpMiniBlockEncoder {
+    // The out-of-line bitpack layout pads chunks to 1024-value blocks.
+    pub(crate) const VALUES_PER_CHUNK: u64 = 1024;
+    // A larger list chunk may span multiple packing blocks. Exception positions
+    // in a packet use u16 indices regardless of the number of packing blocks.
+    pub(super) const MAX_LIST_CHUNK_ITEMS: u64 = u16::MAX as u64;
+
     pub fn new(bits_per_value: u64) -> Self {
         assert!(bits_per_value == 32 || bits_per_value == 64);
         Self { bits_per_value }
     }
 
-    fn max_chunk_size(&self) -> usize {
-        // The out-of-line bitpack layout pads chunks to 1024-value blocks, so
-        // smaller chunks would waste half of every block. 64-bit ALP offsets
-        // up to the 63-bit fallback threshold still fit the 8 KiB chunk budget.
-        1024
+    /// Try a uniform row partition. Returning `None` rejects ALP for the whole page.
+    #[cfg(feature = "bitpacking")]
+    pub(crate) fn try_compress_rows(
+        &self,
+        data: &FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let chunking = AlpChunking {
+            items_per_chunk: rows_per_chunk * items_per_row,
+            items_per_row,
+            full_chunk_log: MiniBlockChunk::log_for_fixed_width_chunk(rows_per_chunk as u64),
+        };
+        debug_assert!(
+            (1..=Self::MAX_LIST_CHUNK_ITEMS as usize).contains(&chunking.items_per_chunk)
+        );
+        debug_assert_eq!(data.bits_per_value, self.bits_per_value);
+        match self.bits_per_value {
+            32 => encode_page_f32(data, chunking),
+            64 => encode_page_f64(data, chunking),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(not(feature = "bitpacking"))]
+    pub(crate) fn try_compress_rows(
+        &self,
+        _data: &FixedWidthDataBlock,
+        _rows_per_chunk: usize,
+        _items_per_row: usize,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+#[derive(Clone, Copy)]
+struct AlpChunking {
+    items_per_chunk: usize,
+    items_per_row: usize,
+    full_chunk_log: u8,
+}
+
+#[cfg(feature = "bitpacking")]
+impl AlpChunking {
+    fn chunk(self, items: usize, sizes: [u32; 4]) -> MiniBlockChunk {
+        MiniBlockChunk {
+            buffer_sizes: sizes.to_vec(),
+            log_num_values: if items == self.items_per_chunk {
+                self.full_chunk_log
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Whether the ALP transform is expected to save at least 1/8 of raw storage,
+/// judged on a 32-value sample drawn across rows and intra-row components of a
+/// fixed-size list of flattened `dimension`.
+///
+/// The entropy gate in [`should_use_alp`] also admits low-precision floats such
+/// as `f16`/`bf16` values widened to `f32`. Their best sample candidate costs
+/// about as much as the raw sample, sometimes slightly less, and the page
+/// encoder then rejects ALP. `f64` pages always pass because ALP-RD, the `f64`
+/// fallback, has no sample estimate.
+pub(crate) fn alp_sample_applicable(data: &FixedWidthDataBlock, dimension: usize) -> bool {
+    match data.bits_per_value {
+        32 => {
+            let words = data.data.borrow_to_typed_view::<u32>();
+            let mut sample_buf = [0u32; SAMPLE_SIZE];
+            let sample_len = fill_fsl_sample(&words, dimension, &mut sample_buf);
+            let sample_bytes = sample_len * size_of::<u32>();
+            select_params_with_cost_f32_sample(&sample_buf[..sample_len])
+                .is_some_and(|(_, cost)| cost * 8 <= sample_bytes * 7)
+        }
+        64 => true,
+        _ => false,
     }
 }
 
@@ -480,14 +596,8 @@ impl MiniBlockCompressor for AlpMiniBlockEncoder {
             ));
         }
 
-        let raw_size = data.num_values as usize * (self.bits_per_value as usize / 8);
-        let encoded = match self.bits_per_value {
-            32 => encode_page_f32(&data, self.max_chunk_size(), raw_size)?,
-            64 => encode_page_f64(&data, self.max_chunk_size(), raw_size)?,
-            _ => unreachable!(),
-        };
-
-        let Some(encoded) = encoded else {
+        let Some(encoded) = self.try_compress_rows(&data, Self::VALUES_PER_CHUNK as usize, 1)?
+        else {
             return ValueEncoder::default().compress(context, DataBlock::FixedWidth(data));
         };
         Ok(encoded)
@@ -528,9 +638,9 @@ impl<T: Copy + Default, U: Copy + Default> EncodeScratch<T, U> {
 #[cfg(feature = "bitpacking")]
 fn encode_page_f32(
     data: &FixedWidthDataBlock,
-    max_chunk: usize,
-    raw_size: usize,
+    chunking: AlpChunking,
 ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+    let max_chunk = chunking.items_per_chunk;
     let words = data.data.borrow_to_typed_view::<u32>();
     let Some(params) = select_params_f32(&words) else {
         return Ok(None);
@@ -561,17 +671,10 @@ fn encode_page_f32(
         compressed_size +=
             sizes[0] as usize + sizes[1] as usize + sizes[2] as usize + sizes[3] as usize;
 
-        chunks.push(MiniBlockChunk {
-            buffer_sizes: sizes.to_vec(),
-            log_num_values: if chunk.len() < max_chunk {
-                0
-            } else {
-                chunk.len().ilog2() as u8
-            },
-        });
+        chunks.push(chunking.chunk(chunk.len(), sizes));
     }
 
-    if compressed_size >= raw_size {
+    if compressed_size >= data.data.len() {
         return Ok(None);
     }
     Ok(Some((
@@ -583,30 +686,21 @@ fn encode_page_f32(
                 LanceBuffer::from(buf3),
             ],
             chunks,
-            num_values: data.num_values,
+            num_values: data.num_values / chunking.items_per_row as u64,
         },
         EncodingUtils::alp(32),
     )))
 }
 
-#[cfg(not(feature = "bitpacking"))]
-fn encode_page_f32(
-    _data: &FixedWidthDataBlock,
-    _max_chunk: usize,
-    _raw_size: usize,
-) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
-    Ok(None)
-}
-
 #[cfg(feature = "bitpacking")]
 fn encode_page_f64(
     data: &FixedWidthDataBlock,
-    max_chunk: usize,
-    raw_size: usize,
+    chunking: AlpChunking,
 ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+    let max_chunk = chunking.items_per_chunk;
     let words = data.data.borrow_to_typed_view::<u64>();
     let Some(params) = select_params_f64(&words) else {
-        return encode_page_f64_rd(&words, max_chunk, raw_size);
+        return encode_page_f64_rd(&words, chunking);
     };
 
     let num_chunks = words.len().div_ceil(max_chunk);
@@ -629,23 +723,16 @@ fn encode_page_f64(
             &mut buf3,
         )?
         else {
-            return encode_page_f64_rd(&words, max_chunk, raw_size);
+            return encode_page_f64_rd(&words, chunking);
         };
         compressed_size +=
             sizes[0] as usize + sizes[1] as usize + sizes[2] as usize + sizes[3] as usize;
 
-        chunks.push(MiniBlockChunk {
-            buffer_sizes: sizes.to_vec(),
-            log_num_values: if chunk.len() < max_chunk {
-                0
-            } else {
-                chunk.len().ilog2() as u8
-            },
-        });
+        chunks.push(chunking.chunk(chunk.len(), sizes));
     }
 
-    if compressed_size >= raw_size {
-        return encode_page_f64_rd(&words, max_chunk, raw_size);
+    if compressed_size >= data.data.len() {
+        return encode_page_f64_rd(&words, chunking);
     }
     Ok(Some((
         MiniBlockCompressed {
@@ -656,19 +743,10 @@ fn encode_page_f64(
                 LanceBuffer::from(buf3),
             ],
             chunks,
-            num_values: data.num_values,
+            num_values: data.num_values / chunking.items_per_row as u64,
         },
         EncodingUtils::alp(64),
     )))
-}
-
-#[cfg(not(feature = "bitpacking"))]
-fn encode_page_f64(
-    _data: &FixedWidthDataBlock,
-    _max_chunk: usize,
-    _raw_size: usize,
-) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
-    Ok(None)
 }
 
 #[cfg(feature = "bitpacking")]
@@ -1584,9 +1662,9 @@ fn pack_chunk_f64_into(
 #[cfg(feature = "bitpacking")]
 fn encode_page_f64_rd(
     words: &[u64],
-    max_chunk: usize,
-    raw_size: usize,
+    chunking: AlpChunking,
 ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+    let max_chunk = chunking.items_per_chunk;
     let num_chunks = words.len().div_ceil(max_chunk);
     let mut buf0: Vec<u64> = Vec::with_capacity(words.len() / 2);
     let mut buf1: Vec<u8> = Vec::with_capacity(num_chunks * 8);
@@ -1610,17 +1688,10 @@ fn encode_page_f64_rd(
         compressed_size +=
             sizes[0] as usize + sizes[1] as usize + sizes[2] as usize + sizes[3] as usize;
 
-        chunks.push(MiniBlockChunk {
-            buffer_sizes: sizes.to_vec(),
-            log_num_values: if chunk.len() < max_chunk {
-                0
-            } else {
-                chunk.len().ilog2() as u8
-            },
-        });
+        chunks.push(chunking.chunk(chunk.len(), sizes));
     }
 
-    if compressed_size >= raw_size {
+    if compressed_size >= std::mem::size_of_val(words) {
         return Ok(None);
     }
     Ok(Some((
@@ -1632,7 +1703,7 @@ fn encode_page_f64_rd(
                 LanceBuffer::reinterpret_vec(buf3),
             ],
             chunks,
-            num_values: words.len() as u64,
+            num_values: (words.len() / chunking.items_per_row) as u64,
         },
         EncodingUtils::alp(64),
     )))
@@ -1797,15 +1868,6 @@ fn encode_chunk_f64_rd(
     Some([right_len as u32, 8, dict_bytes_len as u32, index_len as u32])
 }
 
-#[cfg(not(feature = "bitpacking"))]
-fn encode_page_f64_rd(
-    _words: &[u64],
-    _max_chunk: usize,
-    _raw_size: usize,
-) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
-    Ok(None)
-}
-
 /// Number of payload bytes `bitpack_out_of_line_slice_into` produces for `num_items`
 /// values at `bit_width`. Mirrors its tail padding decisions exactly.
 #[cfg(feature = "bitpacking")]
@@ -1952,6 +2014,10 @@ impl MiniBlockDecompressor for AlpMiniBlockDecompressor {
         4
     }
 
+    fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
+        num_values.checked_mul(self.bits_per_value / 8)
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         if num_values == 0 {
             return Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
@@ -2024,7 +2090,12 @@ impl MiniBlockDecompressor for AlpMiniBlockDecompressor {
             )?;
         }
 
-        let mut out = vec![0u8; n * (self.bits_per_value as usize / 8)];
+        // A zero-width payload does not bound `n`, so the output size may come only from the file.
+        let output_bytes = num_values
+            .checked_mul(self.bits_per_value / 8)
+            .ok_or_else(|| Error::invalid_input("ALP output byte length overflows u64"))?;
+        let mut out: Vec<u8> = try_vec_with_capacity(output_bytes, "ALP output")?;
+        out.resize(output_bytes as usize, 0);
         #[cfg(feature = "bitpacking")]
         match self.bits_per_value {
             32 => self.decode_chunk32(&header, packed, n, &mut out)?,
@@ -2111,7 +2182,7 @@ impl AlpMiniBlockDecompressor {
                 block,
                 offset_count,
                 header.bit_width as usize,
-            ))
+            )?)
         };
         let offsets_buf = offsets_block
             .as_ref()
@@ -2163,7 +2234,7 @@ impl AlpMiniBlockDecompressor {
                 block,
                 offset_count,
                 header.bit_width as usize,
-            ))
+            )?)
         };
         let offsets_buf = offsets_block
             .as_ref()
@@ -2221,7 +2292,7 @@ impl AlpMiniBlockDecompressor {
                 },
                 n,
                 header.d as usize,
-            );
+            )?;
             rights_block
                 .data
                 .into_buffer()
@@ -2253,7 +2324,7 @@ impl AlpMiniBlockDecompressor {
                 },
                 n,
                 header.index_bits as usize,
-            );
+            )?;
             let indices = indices_block.data.borrow_to_typed_view::<u64>();
             for (right, &idx) in out.iter_mut().zip(indices.iter()) {
                 let Some(&raw_dict) = dict_words.get(idx as usize) else {
@@ -2320,6 +2391,22 @@ mod tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::float32(32)]
+    #[case::float64(64)]
+    fn decoded_size_handles_empty_and_overflow(#[case] bits_per_value: u32) {
+        let decoder =
+            AlpMiniBlockDecompressor::from_description(&metadata::Alp { bits_per_value }).unwrap();
+        let width = u64::from(bits_per_value / 8);
+        let max_values = u64::MAX / width;
+        assert_eq!(decoder.decoded_size_bytes(0), Some(0));
+        assert_eq!(
+            decoder.decoded_size_bytes(max_values),
+            Some(max_values * width)
+        );
+        assert_eq!(decoder.decoded_size_bytes(max_values + 1), None);
+    }
 
     #[cfg_attr(coverage, coverage(off))]
     fn packed_zeros(count: usize, bits: u64, width: usize, is_padded: bool) -> LanceBuffer {
@@ -2407,6 +2494,37 @@ mod tests {
         }
     }
 
+    /// Zero-width offsets need no payload, so a chunk count too large to allocate must be an
+    /// error rather than a panic or an abort.
+    #[rstest]
+    fn test_zero_width_offsets_reject_unallocatable_count(#[values(32, 64)] bits: u64) {
+        let word_bytes = bits / 8;
+        let mut header = vec![MODE_DIV, 1, 0, 0];
+        header.extend_from_slice(&10i64.to_le_bytes()[..word_bytes as usize]);
+        let buffers = vec![
+            LanceBuffer::empty(),
+            LanceBuffer::from(header),
+            LanceBuffer::empty(),
+            LanceBuffer::empty(),
+        ];
+        let decompressor = AlpMiniBlockDecompressor {
+            bits_per_value: bits,
+        };
+        // Overflows u64 bytes, exceeds isize::MAX bytes, and fits isize but not any address
+        // space (1 EiB).
+        for num_values in [
+            u64::MAX - 2048,
+            isize::MAX as u64 / word_bytes + 1,
+            (1_u64 << 60) / word_bytes,
+        ] {
+            let error = decompressor
+                .decompress(buffers.clone(), num_values)
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains("ALP output"), "{error}");
+        }
+    }
+
     #[rstest]
     fn test_rd_packed_buffer_validation(
         #[values(19, 1024, 1025)] n: usize,
@@ -2458,6 +2576,65 @@ mod tests {
         };
         block.compute_stat();
         block
+    }
+
+    /// Widened f16 values pass the entropy gate, but their sample estimate shows
+    /// that ALP cannot shrink them, unlike two-decimal values.
+    #[test]
+    fn test_alp_sample_applicable_rejects_widened_f16() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let block = |values: Vec<f32>| {
+            let mut block = FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(values),
+                bits_per_value: 32,
+                num_values: 4096,
+                block_info: BlockInfo::new(),
+            };
+            block.compute_stat();
+            block
+        };
+        let widened_f16 = block(
+            (0..4096)
+                .map(|_| {
+                    <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native::from_f32(
+                        rng.random::<f32>() - 0.5,
+                    )
+                    .to_f32()
+                })
+                .collect(),
+        );
+        let decimals = block(
+            (0..4096)
+                .map(|_| rng.random_range(0..100_000) as f32 / 100.0)
+                .collect(),
+        );
+        assert!(should_use_alp(&widened_f16, AlpMode::Auto));
+        assert!(!alp_sample_applicable(&widened_f16, 64));
+        assert!(alp_sample_applicable(&decimals, 64));
+
+        // Periodic NaNs in component 0 of a 64-wide FSL must not alias with the
+        // 32-value sample and evict ALP.
+        let mut x = 57u64;
+        let aliased_values: Vec<f32> = (0..1024 * 64)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if i % 64 == 0 && (i / 2048) % 4 != 0 {
+                    f32::NAN
+                } else {
+                    (x % 256) as f32 / 10.0
+                }
+            })
+            .collect();
+        let mut aliased_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(aliased_values),
+            bits_per_value: 32,
+            num_values: 1024 * 64,
+            block_info: BlockInfo::new(),
+        };
+        aliased_block.compute_stat();
+        assert!(alp_sample_applicable(&aliased_block, 64));
     }
 
     #[test]

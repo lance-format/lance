@@ -4,43 +4,63 @@
 mod compound;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
+use arrow_array::types::{Float32Type, Int32Type, UInt32Type, UInt64Type};
 use arrow_array::{
-    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+    ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+    StringArray, StructArray, record_batch,
 };
+use arrow_schema::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use futures::TryStreamExt;
-use lance_core::ROW_ID;
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::tempfile::TempStrDir;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::exec::execute_plan;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::scalar::FullTextSearchQuery;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{
-    FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery, Tokens,
+    BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery,
+    MultiMatchQuery, Occur, Operator, PhraseQuery, Tokens,
 };
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DocumentGranularity, InvertedIndex, InvertedIndexParams, MemBM25Scorer,
     PreparedBm25Query, prepare_bm25_query,
 };
+use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
+use lance_linalg::distance::MetricType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use prost::Message;
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
 use super::dataset_overlay_index_masking::commit_overlay;
 use crate::Dataset;
-use crate::dataset::{WriteMode, WriteParams};
-use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
+use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_budgeted_failing_reads;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::scanner::{HitRelation, MetadataRequest, TotalHits, TrackTotalHits};
+use crate::dataset::transaction::Operation;
+use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
+use crate::index::frag_reuse_reader::tests::persist_fixture;
+use crate::index::loading::load_all_indices;
+use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
+use crate::index::vector::VectorIndexParams;
+use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::fts::{
-    FlatMatchQueryExec, MatchQueryExec, PhraseQueryExec, SharedFtsScorerExec,
+    CombinedFieldsQueryExec, CompoundQueryExec, FlatCombinedFieldsExec, FlatMatchQueryExec,
+    MatchQueryExec, PhraseQueryExec, SharedFtsScorerExec,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +132,9 @@ macro_rules! restore_leaf {
             )
         }
         .with_external_mask(exec.external_mask().cloned());
+        if let Some(index_name) = exec.index_name() {
+            rebuilt = rebuilt.with_index_name(index_name).unwrap();
+        }
         if let Some(mask) = exec.overlay_block() {
             rebuilt = rebuilt.with_overlay_block(mask.clone());
         }
@@ -160,6 +183,11 @@ fn restore_plan(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
                     Arc::new(restore_leaf!(exec, PhraseQueryExec)) as Arc<dyn ExecutionPlan>,
                 ));
             }
+            if let Some(exec) = plan.downcast_ref::<CompoundQueryExec>() {
+                return Ok(Transformed::yes(
+                    Arc::new(compound::restore(exec)) as Arc<dyn ExecutionPlan>
+                ));
+            }
             Ok(Transformed::no(plan))
         },
     )
@@ -176,7 +204,12 @@ async fn results(plan: Arc<dyn ExecutionPlan>) -> Vec<(u64, Vec<u32>, f32)> {
     let mut documents: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
-            let ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            // An FTS node identifies its hits by `_rowaddr`; a whole scanner
+            // plan above one projects the `_rowid` the caller asked for.
+            let ids = batch
+                .column_by_name(ROW_ADDR)
+                .unwrap_or_else(|| &batch[ROW_ID])
+                .as_primitive::<UInt64Type>();
             let scores = batch["_score"].as_primitive::<Float32Type>();
             (0..batch.num_rows())
                 .map(|row| {
@@ -206,8 +239,14 @@ fn row_id(row: u32, is_stable: bool) -> u64 {
     if is_stable {
         u64::from(row)
     } else {
-        RowAddress::new_from_parts(row / 2, row % 2).into()
+        row_addr(row)
     }
+}
+
+/// The fixture's physical address for `row`, which is what an FTS node emits
+/// (two rows per fragment).
+fn row_addr(row: u32) -> u64 {
+    RowAddress::new_from_parts(row / 2, row % 2).into()
 }
 
 async fn write(batch: RecordBatch, is_stable: bool) -> Dataset {
@@ -255,6 +294,519 @@ async fn build_segments(
         .await
         .unwrap();
     segments
+}
+
+async fn named_fts_dataset(indexed_rows: usize) -> Dataset {
+    let batch = record_batch!(
+        ("id", Int32, vec![0, 1, 2, 3, 4, 5]),
+        (
+            "text",
+            Utf8,
+            vec![
+                Some("hello world"),
+                Some("hello"),
+                None,
+                Some("hello world"),
+                Some("hello"),
+                Some("other")
+            ]
+        ),
+        ("other", Utf8, vec!["hello"; 6])
+    )
+    .unwrap();
+    let mut dataset = write(batch.slice(0, indexed_rows), true).await;
+    for (name, tokenizer) in [("simple_idx", "simple"), ("raw_idx", "raw")] {
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .remove_stop_words(false)
+            .base_tokenizer(tokenizer.into());
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some(name.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    if indexed_rows < batch.num_rows() {
+        let residual = batch.slice(indexed_rows, batch.num_rows() - indexed_rows);
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(residual.clone())], residual.schema()),
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    dataset
+}
+
+#[rstest]
+#[case::match_query(MatchQuery::new("hello".into()).into())]
+#[case::fuzzy(MatchQuery::new("helo".into()).with_fuzziness(Some(1)).into())] // spellchecker:disable-line
+#[case::phrase(PhraseQuery::new("hello".into()).into())]
+#[case::boolean(BooleanQuery::new([(Occur::Must, MatchQuery::new("hello".into()).into())]).into())]
+#[case::boost(BoostQuery::new(MatchQuery::new("hello".into()).into(), MatchQuery::new("other".into()).into(), Some(0.5)).into())]
+#[case::multi_match(MultiMatchQuery::try_new("hello".into(), vec!["text".into()]).unwrap().into())]
+#[case::combined_fields(CombinedFieldsQuery::try_new("hello".into(), vec!["text".into()]).unwrap().into())]
+#[case::combined_fields_boost(CombinedFieldsQuery::try_new("hello".into(), vec!["text".into()]).unwrap().try_with_boost(2.5).unwrap().into())]
+#[tokio::test]
+async fn named_fts_scanner_query_and_reconstruction(
+    #[case] query: FtsQuery,
+    #[values(0, 2, 6)] indexed_rows: usize,
+) {
+    let dataset = named_fts_dataset(indexed_rows).await;
+    assert_eq!(dataset.fragments().len(), 3);
+    let mut scanner = dataset.scan();
+    scanner.project(&["id"]).unwrap().with_row_id();
+    scanner.with_fts_index_name("raw_idx").unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let expected = results(plan).await;
+    assert_eq!(expected.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 4]);
+    // Removing the competing index gives an unnamed oracle with identical
+    // indexed and residual coverage, including the existing scoring behavior.
+    let mut control = dataset.clone();
+    control.drop_index("simple_idx").await.unwrap();
+    let mut unnamed = control.scan();
+    unnamed.project(&["id"]).unwrap().with_row_id();
+    unnamed
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    assert_eq!(
+        results(unnamed.create_plan().await.unwrap()).await,
+        expected
+    );
+    // Residual scanner inputs are consumable; reconstruct a fresh plan before
+    // executing it instead of replaying the already-drained input streams.
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
+    // Recursive query shapes retain local/approximate scoring when coverage is
+    // partial, so their exact score oracle is the same-layout control above.
+    if indexed_rows < 6
+        && matches!(
+            &query,
+            FtsQuery::Match(_) | FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_)
+        )
+    {
+        let reference = named_fts_dataset(6).await;
+        let mut fully_indexed = reference.scan();
+        fully_indexed.project(&["id"]).unwrap().with_row_id();
+        fully_indexed.with_fts_index_name("raw_idx").unwrap();
+        fully_indexed
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap();
+        assert_eq!(
+            results(fully_indexed.create_plan().await.unwrap()).await,
+            expected
+        );
+    }
+    let rebuilt = scanner
+        .create_plan()
+        .await
+        .unwrap()
+        .transform_up(|plan| {
+            let children = plan.children().into_iter().cloned().collect();
+            Ok(Transformed::yes(plan.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?))
+        })
+        .unwrap()
+        .data;
+    assert_eq!(results(rebuilt).await, expected);
+
+    // Replacing a core query preserves its selected logical index.
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    assert_eq!(
+        results(scanner.create_plan().await.unwrap()).await,
+        expected
+    );
+    scanner.fast_search();
+    assert_eq!(
+        results(scanner.create_plan().await.unwrap())
+            .await
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        [1, 4]
+            .into_iter()
+            .filter(|row| *row < indexed_rows as u64)
+            .collect::<Vec<_>>()
+    );
+
+    // Omission keeps the first compatible index in metadata order.
+    let mut default_scanner = dataset.scan();
+    default_scanner.project(&["id"]).unwrap().with_row_id();
+    let query = match query {
+        FtsQuery::Match(query) => query.with_column(Some("text".into())).into(),
+        FtsQuery::Phrase(query) => query.with_column(Some("text".into())).into(),
+        query => lance_index::scalar::inverted::query::fill_fts_query_column(
+            &query,
+            &["text".into()],
+            false,
+        )
+        .unwrap(),
+    };
+    default_scanner
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap();
+    assert_eq!(
+        results(default_scanner.create_plan().await.unwrap())
+            .await
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        [0, 1, 3, 4]
+    );
+}
+
+#[rstest]
+#[case::simple("simple_idx", 4)]
+#[case::raw("raw_idx", 2)]
+#[tokio::test]
+async fn named_fts_scanner_metadata(#[case] index_name: &str, #[case] count: u64) {
+    let dataset = named_fts_dataset(6).await;
+    let mut scanner = dataset.scan();
+    scanner.with_fts_index_name(index_name).unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new("hello".into()))
+        .unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    let mut stream = scanner
+        .try_into_stream_with_metadata(
+            MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+        )
+        .await
+        .unwrap();
+    while stream.try_next().await.unwrap().is_some() {}
+    assert_eq!(
+        stream.metadata().unwrap().total_hits,
+        Some(TotalHits {
+            value: count,
+            relation: HitRelation::Exact
+        })
+    );
+
+    let encoded = scanner.fts_global_statistics().await.unwrap();
+    let statistics = crate::pb::FtsGlobalStatisticsProto::decode(encoded.as_slice()).unwrap();
+    assert_eq!(statistics.corpora.len(), 1);
+    let corpus = &statistics.corpora[0];
+    assert_eq!(corpus.index_name, index_name);
+    assert_eq!(corpus.column, "text");
+    let segments = dataset.load_indices_by_name(index_name).await.unwrap();
+    assert_eq!(
+        corpus.segment_uuids,
+        segments
+            .iter()
+            .map(|segment| segment.uuid.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(corpus.terms.len(), 1);
+    assert_eq!(corpus.terms[0].document_frequency, Some(count));
+    assert_eq!(statistics.terms, ["hello"]);
+    assert_eq!(scanner.fts_global_statistics().await.unwrap(), encoded);
+}
+
+#[rstest]
+#[tokio::test]
+async fn named_fts_scanner_overlay_and_deletion(#[values(Kind::Match, Kind::Phrase)] kind: Kind) {
+    let dataset = named_fts_dataset(6).await;
+    let mut dataset = commit_overlay(
+        dataset,
+        "named_fts",
+        0,
+        &[1],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
+        vec![Arc::new(StringArray::from(vec!["hello"]))],
+    )
+    .await;
+    dataset.delete("id = 1").await.unwrap();
+    let query = match kind {
+        Kind::Match => MatchQuery::new("hello".into()).into(),
+        Kind::Phrase => PhraseQuery::new("hello".into()).into(),
+    };
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id"])
+        .unwrap()
+        .with_row_id()
+        .with_fts_index_name("raw_idx")
+        .unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let expected = results(plan).await;
+    assert_eq!(expected.iter().map(|row| row.0).collect::<Vec<_>>(), [0, 4]);
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
+}
+
+#[rstest]
+#[case::empty_name("", "empty", None)]
+#[case::missing("missing_idx", "missing_idx", None)]
+#[case::wrong_field("raw_idx", "raw_idx", Some(MatchQuery::new("hello".into()).with_column(Some("other".into())).into()))]
+#[case::wrong_granularity("raw_idx", "raw_idx", Some(MatchQuery::new("hello".into()).with_document_granularity(DocumentGranularity::ListElement).into()))]
+#[case::multiple_fields("raw_idx", "raw_idx", Some(MultiMatchQuery::try_new("hello".into(), vec!["text".into(), "other".into()]).unwrap().into()))]
+#[tokio::test]
+async fn named_fts_scanner_rejects_invalid_selection(
+    #[case] index_name: &str,
+    #[case] message: &str,
+    #[case] query: Option<FtsQuery>,
+    #[values(false, true)] empty_fragments: bool,
+) {
+    let dataset = named_fts_dataset(6).await;
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(
+            query.unwrap_or_else(|| MatchQuery::new("hello".into()).into()),
+        ))
+        .unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    if empty_fragments {
+        scanner.with_fragments(vec![]);
+    }
+    let error = match scanner.with_fts_index_name(index_name) {
+        Err(error) => error,
+        Ok(_) => scanner.create_plan().await.unwrap_err(),
+    };
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains(message), "{error}");
+}
+
+#[tokio::test]
+async fn named_fts_scanner_rejects_name_without_fts() {
+    let dataset = named_fts_dataset(6).await;
+    let mut scanner = dataset.scan();
+    scanner.with_fts_index_name("raw_idx").unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    let error = scanner.create_plan().await.unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("index_name"), "{error}");
+}
+
+#[rstest]
+#[case::non_fts(false, "not an FTS index")]
+#[case::no_positions(true, "positions")]
+#[tokio::test]
+async fn named_fts_scanner_rejects_incompatible_index(#[case] is_fts: bool, #[case] message: &str) {
+    let mut dataset = named_fts_dataset(6).await;
+    if is_fts {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("incompatible_idx".into()),
+                &InvertedIndexParams::default().with_position(false),
+                false,
+            )
+            .await
+            .unwrap();
+    } else {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::NGram,
+                Some("incompatible_idx".into()),
+                &lance_index::scalar::ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut scanner = dataset.scan();
+    scanner.with_fts_index_name("incompatible_idx").unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(
+            PhraseQuery::new("hello".into()).into(),
+        ))
+        .unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    scanner.with_fragments(vec![]);
+    let error = scanner.create_plan().await.unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("incompatible_idx"), "{error}");
+    assert!(error.to_string().contains(message), "{error}");
+}
+
+#[tokio::test]
+async fn named_fts_scanner_infers_list_document_granularity() {
+    let mut text = ListBuilder::new(StringBuilder::new());
+    for row in [
+        Some(vec![Some("hello world"), Some("hello")]),
+        None,
+        Some(vec![]),
+        Some(vec![None]),
+        Some(vec![None, Some("hello")]),
+    ] {
+        if let Some(items) = row {
+            for item in items {
+                text.values().append_option(item);
+            }
+            text.append(true);
+        } else {
+            text.append(false);
+        }
+    }
+    let mut dataset = write(
+        RecordBatch::try_from_iter([("text", Arc::new(text.finish()) as ArrayRef)]).unwrap(),
+        true,
+    )
+    .await;
+    for (name, granularity) in [
+        ("row_idx", DocumentGranularity::Row),
+        ("element_idx", DocumentGranularity::ListElement),
+    ] {
+        let params = InvertedIndexParams::default()
+            .base_tokenizer("raw".into())
+            .document_granularity(granularity);
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some(name.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut scanner = dataset.scan();
+    scanner
+        .with_row_id()
+        .with_fts_index_name("element_idx")
+        .unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new("hello".into()))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let expected = results(plan).await;
+    assert_eq!(
+        expected
+            .iter()
+            .map(|(id, coordinates, _)| (*id, coordinates.clone()))
+            .collect::<Vec<_>>(),
+        [(0, vec![1]), (4, vec![1])]
+    );
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
+}
+
+#[rstest]
+#[case::canonical("Document.Text")]
+#[case::case_alias("document.text")]
+#[case::quoted("`Document`.`Text`")]
+#[tokio::test]
+async fn named_fts_combined_fields_canonicalizes_nested_column(#[case] column: &str) {
+    let document = StructArray::from(vec![(
+        Arc::new(Field::new("Text", DataType::Utf8, true)),
+        Arc::new(StringArray::from(vec![
+            Some("hello world"),
+            Some("hello"),
+            None,
+            Some("hello"),
+        ])) as ArrayRef,
+    )]);
+    let batch = RecordBatch::try_from_iter([("Document", Arc::new(document) as ArrayRef)]).unwrap();
+    let mut dataset = write(batch.slice(0, 2), true).await;
+    for (name, tokenizer) in [("simple_idx", "simple"), ("raw_idx", "raw")] {
+        let params = InvertedIndexParams::default()
+            .base_tokenizer(tokenizer.into())
+            .stem(false)
+            .remove_stop_words(false);
+        dataset
+            .create_index(
+                &["Document.Text"],
+                IndexType::Inverted,
+                Some(name.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.slice(2, 2))], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let query = CombinedFieldsQuery::try_new("hello".into(), vec![column.into()])
+        .unwrap()
+        .try_with_boosts(vec![3.0])
+        .unwrap()
+        .try_with_boost(2.5)
+        .unwrap()
+        .with_operator(Operator::And);
+    let mut scanner = dataset.scan();
+    scanner
+        .with_row_id()
+        .with_fts_index_name("raw_idx")
+        .unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query.into()))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let mut leaves = 0;
+    plan.apply(|node| {
+        let query = if let Some(exec) = node.downcast_ref::<CombinedFieldsQueryExec>() {
+            assert_eq!(exec.index_name(), Some("raw_idx"));
+            Some(exec.query())
+        } else if let Some(exec) = node.downcast_ref::<FlatCombinedFieldsExec>() {
+            assert_eq!(exec.index_name(), Some("raw_idx"));
+            Some(exec.query())
+        } else {
+            None
+        };
+        if let Some(query) = query {
+            leaves += 1;
+            assert_eq!(query.terms(), "hello");
+            assert_eq!(query.operator(), Operator::And);
+            assert_eq!(query.boost(), 2.5);
+            assert_eq!(
+                query.weighted_columns().collect::<Vec<_>>(),
+                [("Document.Text", 3.0)]
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    assert!(leaves > 0);
+    let expected = results(plan).await;
+    assert_eq!(expected.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
 }
 
 #[rstest]
@@ -490,7 +1042,7 @@ async fn indexed_fts_state_list_granularity(
         keys,
         expected_rows
             .into_iter()
-            .map(|(row, doc)| (row_id(row, is_stable), vec![doc]))
+            .map(|(row, doc)| (row_addr(row), vec![doc]))
             .collect::<Vec<_>>()
     );
 }
@@ -756,6 +1308,663 @@ async fn indexed_fts_state_preserves_match_groups() {
         .len(),
         3
     );
+}
+
+#[rstest]
+#[case::publication_retry(false, None, false)]
+#[case::expired_publication(false, None, true)]
+#[cfg_attr(debug_assertions, case::v0_reuse(true, None, false))]
+#[case::eager_mixed_coverage(false, Some(2), false)]
+#[case::eager_no_coverage(false, Some(16), false)]
+#[tokio::test]
+async fn fts_recovers_coverage_after_legacy_row_update(
+    #[case] defer_before_update: bool,
+    #[case] eager_target_rows: Option<usize>,
+    #[case] clean_up_history: bool,
+) {
+    let dir = TempStrDir::default();
+    let batch = record_batch!(
+        (
+            "text",
+            Utf8,
+            [Some("retained"), Some("needle"), None, Some("retained")]
+        ),
+        ("business_id", Int32, [0, 1, 2, 3]),
+        ("other", Int32, [0, 1, 2, 3])
+    )
+    .unwrap();
+    let check_retry = !defer_before_update && eager_target_rows.is_none() && !clean_up_history;
+    let batch = if check_retry {
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..4).map(|id| Some([Some(id as f32), Some(1.0)])),
+            2,
+        );
+        RecordBatch::try_from_iter([
+            ("text", batch["text"].clone()),
+            ("business_id", batch["business_id"].clone()),
+            ("other", batch["other"].clone()),
+            ("vector", Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap()
+    } else {
+        batch
+    };
+    let appended = batch.slice(1, 1);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = if check_retry {
+        InvertedIndexParams::default()
+            .max_token_length(None)
+            .stem(false)
+    } else {
+        InvertedIndexParams::default()
+    };
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let publication_version = dataset.version_id();
+    let publication_path = dataset.manifest_location().path.to_string();
+    if defer_before_update {
+        let metrics = compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 16,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(metrics.fragments_removed, 4);
+    }
+    let before = dataset.clone();
+    let before_search = before
+        .scan()
+        .with_row_id()
+        .full_text_search(FullTextSearchQuery::new("needle".into()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(before_search.num_rows(), 1);
+    assert_eq!(
+        before_search[ROW_ID].as_primitive::<UInt64Type>().values(),
+        &[1]
+    );
+    assert_eq!(
+        before_search["other"].as_primitive::<Int32Type>().values(),
+        &[1]
+    );
+
+    let mut updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("business_id = 1")
+        .unwrap()
+        .set("other", "8")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    let oracle = updated
+        .scan()
+        .filter("text = 'needle'")
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(oracle.num_rows(), 1);
+    assert_eq!(oracle[ROW_ID].as_primitive::<UInt64Type>().values(), &[1]);
+    assert_eq!(oracle["other"].as_primitive::<Int32Type>().values(), &[8]);
+    let moved_to =
+        RowAddress::from(oracle[ROW_ADDR].as_primitive::<UInt64Type>().value(0)).fragment_id();
+    assert!(!before.fragment_bitmap().contains(moved_to));
+
+    // Reproduce the metadata left by 15.0.0 after the same Update. The
+    // transaction neither rewrote the FTS files nor replaced the segment UUID.
+    let mut stored = updated
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    assert_eq!(
+        stored
+            .iter()
+            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+            .map(|idx| idx.index_version),
+        defer_before_update.then_some(0)
+    );
+    let segment = stored
+        .iter_mut()
+        .find(|idx| idx.name == "text_idx")
+        .unwrap();
+    assert!(segment.results_are_row_addrs());
+    let build_version = segment.dataset_version;
+    let segment_uuid = segment.uuid;
+    assert!(segment.fragment_bitmap.as_mut().unwrap().insert(moved_to));
+    persist_fixture(&mut updated, stored).await;
+    if let Some(target_rows_per_fragment) = eager_target_rows {
+        let metrics = compact_files(
+            &mut updated,
+            CompactionOptions {
+                target_rows_per_fragment,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(metrics.fragments_removed, 4);
+    }
+    if clean_up_history {
+        assert_eq!(publication_version, build_version + 1);
+        let publication = updated
+            .read_transaction_by_version(publication_version)
+            .await
+            .unwrap()
+            .expect("index publication must exist before cleanup");
+        assert_eq!(publication.read_version, build_version);
+        let Operation::CreateIndex { new_indices, .. } = publication.operation else {
+            panic!("expected CreateIndex at version {publication_version}");
+        };
+        assert!(
+            new_indices.iter().any(|index| {
+                index.uuid == segment_uuid && index.dataset_version == build_version
+            })
+        );
+
+        let policy = CleanupPolicyBuilder::default()
+            .versions(vec![publication_version])
+            .unwrap()
+            .build();
+        let removed = updated.cleanup_with_policy(policy).await.unwrap();
+        assert_eq!(removed.old_versions, 1);
+    }
+
+    let query = FullTextSearchQuery::new_query(
+        MatchQuery::new("retained needle".into())
+            .with_column(Some("text".into()))
+            .with_operator(Operator::Or)
+            .with_fuzziness(Some(0))
+            .into(),
+    );
+    let (reopened, failing) = if check_retry {
+        updated
+            .create_index(
+                &["business_id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+        updated
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                None,
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+                false,
+            )
+            .await
+            .unwrap();
+        let (dataset, failing) =
+            open_with_budgeted_failing_reads(dir.as_str(), publication_path, usize::MAX).await;
+        let mut btree = dataset.scan();
+        btree.filter("business_id = 1").unwrap().with_row_id();
+        let plan = btree.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let filtered = btree.try_into_batch().await.unwrap();
+        assert_eq!(filtered[ROW_ID].as_primitive::<UInt64Type>().values(), &[1]);
+        assert_eq!(filtered["other"].as_primitive::<Int32Type>().values(), &[8]);
+        let nearest = dataset
+            .scan()
+            .nearest("vector", &Float32Array::from(vec![3.0, 1.0]), 1)
+            .unwrap()
+            .fast_search()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(nearest[ROW_ID].as_primitive::<UInt64Type>().values(), &[3]);
+        assert_eq!(failing.load(Ordering::SeqCst), usize::MAX);
+        let error = dataset
+            .scan()
+            .full_text_search(query.clone())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.find_root(), lance_core::Error::IO { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("injected transient read failure"),
+            "{error}"
+        );
+        assert!(failing.load(Ordering::SeqCst) < usize::MAX);
+        failing.store(0, Ordering::SeqCst);
+        (dataset, Some(failing))
+    } else {
+        (
+            DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap(),
+            None,
+        )
+    };
+    if clean_up_history {
+        let error = reopened
+            .read_transaction_by_version(publication_version)
+            .await
+            .expect_err("expired index publication should be missing");
+        assert!(
+            matches!(
+                error.find_root(),
+                lance_core::Error::DatasetNotFound { .. }
+                    | lance_core::Error::NotFound { .. }
+                    | lance_core::Error::VersionNotFound { .. }
+            ),
+            "reading expired index publication at version {publication_version}: {error:?}"
+        );
+    }
+    let full_scan = reopened
+        .scan()
+        .filter("text IN ('retained', 'needle')")
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let matches = |batch: &RecordBatch| {
+        let mut rows: Vec<_> = batch[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                batch[ROW_ADDR]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .zip(
+                batch["other"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .map(|((id, address), value)| (id, RowAddress::from(address), value))
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let expected = matches(&full_scan);
+    assert_eq!(
+        expected
+            .iter()
+            .map(|row| (row.0, row.2))
+            .collect::<Vec<_>>(),
+        [(0, 0), (1, 8), (3, 3)]
+    );
+    if check_retry {
+        // Start cold so a committed query cannot seed the transaction's proof.
+        let base = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+        let mut tx = base.begin_experimental_transaction().await.unwrap();
+        for mut scanner in [tx.scan().unwrap(), base.scan()] {
+            let hits = scanner
+                .with_row_id()
+                .with_row_address()
+                .full_text_search(query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(matches(&hits), expected);
+        }
+        let tokens = base
+            .scan()
+            .with_row_id()
+            .filter("contains_tokens(text, 'needle')")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(tokens[ROW_ID].as_primitive::<UInt64Type>().values(), &[1]);
+        tx.append(vec![appended]).await.unwrap();
+        let hits = tx
+            .scan()
+            .unwrap()
+            .with_row_id()
+            .with_row_address()
+            .full_text_search(query.clone())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let rows = matches(&hits);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(&rows[..3], expected.as_slice());
+        assert_eq!((rows[3].0, rows[3].2), (base.manifest().next_row_id, 1));
+    }
+    let dirty = expected[1].1.fragment_id();
+    if eager_target_rows.is_some() {
+        assert_eq!(expected[2].1.fragment_id(), dirty);
+    }
+    if eager_target_rows == Some(2) {
+        assert_ne!(expected[0].1.fragment_id(), dirty);
+    }
+    for dataset in [&reopened, &updated] {
+        let mut scanner = dataset.scan();
+        scanner.with_fts_index_name("text_idx").unwrap();
+        scanner
+            .with_row_id()
+            .with_row_address()
+            .full_text_search(query.clone())
+            .unwrap();
+        let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(matches(&actual), expected);
+
+        scanner.fast_search();
+        let fast = scanner.try_into_batch().await.unwrap();
+        let indexed: Vec<_> = expected
+            .iter()
+            .copied()
+            .filter(|row| row.1.fragment_id() != dirty)
+            .collect();
+        assert_eq!(matches(&fast), indexed);
+    }
+    if let Some(failing) = failing {
+        // The successful proof remains pinned, even when a later query
+        // cannot fetch the same historical transaction again.
+        failing.store(usize::MAX, Ordering::SeqCst);
+    }
+    let stats = reopened
+        .index_scan_statistics(
+            "text_idx",
+            IndexScanStatisticsOptions::default().with_segment_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stats.coverage.unwrap().uncovered_fragment_ids,
+        [dirty].into_iter().collect()
+    );
+
+    if eager_target_rows == Some(2) {
+        let mut reopened = reopened;
+        let read_version = reopened.version_id();
+        // Append must replace the segment's false claim before supplying the
+        // missing postings. The same fragment already has an indexed donor.
+        reopened
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let optimized = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+        let segments = optimized.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].dataset_version, read_version);
+        assert_eq!(
+            segments[0].fragment_bitmap.as_ref(),
+            Some(optimized.fragment_bitmap().as_ref())
+        );
+        let mut scanner = optimized.scan();
+        scanner
+            .with_row_id()
+            .with_row_address()
+            .full_text_search(query)
+            .unwrap();
+        assert_eq!(matches(&scanner.try_into_batch().await.unwrap()), expected);
+        scanner.fast_search();
+        assert_eq!(matches(&scanner.try_into_batch().await.unwrap()), expected);
+    }
+}
+
+async fn fts_after_unrelated_update(
+    path: &str,
+    texts: &[Option<&str>],
+    predicate: &str,
+) -> (Dataset, u64) {
+    let values: Vec<_> = (0..texts.len() as i32).collect();
+    let batch = record_batch!(("text", Utf8, texts.to_vec()), ("other", Int32, values)).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        path,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let build_version = dataset.version_id();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where(predicate)
+        .unwrap()
+        .set("other", "8")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    (updated, build_version)
+}
+
+async fn needle_matches(dataset: &Dataset, fast_search: bool) -> Vec<(u64, i32)> {
+    let mut scanner = dataset.scan();
+    scanner
+        .with_row_id()
+        .full_text_search(FullTextSearchQuery::new("needle".into()))
+        .unwrap();
+    if fast_search {
+        scanner.fast_search();
+    }
+    let batch = scanner.try_into_batch().await.unwrap();
+    let ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+    let values = batch["other"].as_primitive::<Int32Type>().values();
+    let mut matches: Vec<_> = ids.iter().copied().zip(values.iter().copied()).collect();
+    matches.sort_unstable();
+    matches
+}
+
+#[rstest]
+#[case::default_optimize("other = 1", false, [(0, 0), (1, 8)])]
+#[case::append_then_merge("other = 1", true, [(0, 0), (1, 8)])]
+#[case::bulk_update("true", false, [(0, 8), (1, 8)])]
+#[tokio::test]
+async fn fts_optimize_keeps_verified_current_writer_rows(
+    #[case] predicate: &str,
+    #[case] append_first: bool,
+    #[case] expected: [(u64, i32); 2],
+) {
+    let dir = TempStrDir::default();
+    let (mut dataset, _) =
+        fts_after_unrelated_update(dir.as_str(), &[Some("needle"); 2], predicate).await;
+    let options = if append_first {
+        let before = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(before.len(), 1);
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let after = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|segment| segment.uuid == before[0].uuid));
+        assert_eq!(needle_matches(&dataset, true).await, expected);
+        OptimizeOptions::merge(2)
+    } else {
+        OptimizeOptions::default()
+    };
+    let read_version = dataset.version_id();
+    dataset.optimize_indices(&options).await.unwrap();
+    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    let segments = reopened.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, read_version);
+    assert_eq!(needle_matches(&reopened, false).await, expected);
+    assert_eq!(needle_matches(&reopened, true).await, expected);
+}
+
+#[rstest]
+#[case::complete(Some("needle"), vec![(0, 0), (1, 8), (2, 8)], vec![(0, 0), (1, 8), (2, 8)])]
+#[case::missing_document(None, vec![(0, 0), (1, 8)], vec![(0, 0)])]
+#[tokio::test]
+async fn fts_reopens_merge_with_an_old_watermark(
+    #[case] last_text: Option<&str>,
+    #[case] expected: Vec<(u64, i32)>,
+    #[case] indexed: Vec<(u64, i32)>,
+) {
+    let dir = TempStrDir::default();
+    let (mut dataset, build_version) = fts_after_unrelated_update(
+        dir.as_str(),
+        &[Some("needle"), Some("needle"), last_text],
+        "other > 0",
+    )
+    .await;
+    let updated_fragment = dataset
+        .fragments()
+        .iter()
+        .find(|fragment| fragment.physical_rows == Some(2))
+        .expect("the two updated rows should share one fragment")
+        .clone();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let sources = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(needle_matches(&dataset, true).await, expected);
+    let source_uuids: Vec<_> = sources.iter().map(|source| source.uuid).collect();
+    let merged = dataset
+        .merge_existing_index_segments(sources)
+        .await
+        .unwrap();
+    assert!(!source_uuids.contains(&merged.uuid));
+    assert_eq!(merged.dataset_version, build_version);
+    dataset
+        .commit_existing_index_segments("text_idx", "text", vec![merged])
+        .await
+        .unwrap();
+
+    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    let stored = load_all_indices(&reopened).await.unwrap();
+    let segments: Vec<_> = stored
+        .iter()
+        .filter(|segment| segment.name == "text_idx")
+        .collect();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, build_version);
+    assert_eq!(
+        reopened.find_fragment(updated_fragment.id),
+        Some(&updated_fragment)
+    );
+    assert!(
+        segments[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .contains(updated_fragment.id as u32)
+    );
+    assert_eq!(needle_matches(&reopened, false).await, expected);
+    assert_eq!(needle_matches(&reopened, true).await, indexed);
+}
+
+#[tokio::test]
+async fn fts_optimize_rebase_leaves_later_row_move_uncovered() {
+    let dir = TempStrDir::default();
+    let (dataset, _) =
+        fts_after_unrelated_update(dir.as_str(), &[Some("needle"); 2], "other = 1").await;
+    let options = OptimizeOptions::default();
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let [task] = plan.tasks.as_slice() else {
+        panic!("expected one stable-row-ID FTS task");
+    };
+    let [merge] = plan.merges.as_slice() else {
+        panic!("expected one FTS merge");
+    };
+    let planned_fragments = dataset.fragment_bitmap().clone();
+    let mut newer = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("other = 0")
+        .unwrap()
+        .set("other", "9")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    let task_result = task.execute(&newer).await.unwrap().unwrap();
+    assert_eq!(task_result.read_version, plan.read_version);
+    assert_eq!(task_result.segment.dataset_version, plan.read_version);
+    assert_eq!(
+        task_result.segment.fragment_bitmap.as_ref(),
+        Some(planned_fragments.as_ref())
+    );
+    let task_uuid = task_result.segment.uuid;
+    let result = merge
+        .execute(&newer, &[task_result])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.segment.uuid, task_uuid);
+    assert_eq!(result.read_version, plan.read_version);
+    commit_optimize_indices(&mut newer, vec![result], &options)
+        .await
+        .unwrap();
+
+    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    assert_eq!(needle_matches(&reopened, false).await, [(0, 9), (1, 8)]);
+    assert_eq!(needle_matches(&reopened, true).await, [(1, 8)]);
 }
 
 #[rstest]

@@ -2,13 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::VecDeque;
+use std::mem;
 
 use crate::{Token, TokenFilter, TokenStream, Tokenizer};
 
 /// Splits code identifiers into subword tokens.
 ///
-/// The original identifier can be preserved at the first subword position. If
-/// a token is not a compound identifier then it is passed through unchanged.
+/// Leading and trailing underscores are removed from subwords. The original
+/// identifier can be preserved at the first subword position. Tokens containing
+/// only underscores pass through unchanged. Plural acronyms such as `URLs`
+/// emit `URLs` and `URL` at the same position.
 ///
 /// # Examples
 ///
@@ -70,6 +73,8 @@ impl<T: Tokenizer> Tokenizer for WordDelimiterFilterWrapper<T> {
             preserve_original: self.preserve_original,
             split_on_numerics: self.split_on_numerics,
             position_offset: 0,
+            parts: Vec::new(),
+            spare_texts: Vec::new(),
         }
     }
 }
@@ -82,34 +87,29 @@ pub struct WordDelimiterTokenStream<T> {
     preserve_original: bool,
     split_on_numerics: bool,
     position_offset: usize,
-}
-
-#[derive(Clone, Copy)]
-struct CharInfo {
-    offset: usize,
-    ch: char,
+    parts: Vec<(usize, usize)>,
+    spare_texts: Vec<String>,
 }
 
 fn is_identifier_text(text: &str) -> bool {
     text.chars().any(|ch| ch == '_' || ch.is_alphanumeric())
 }
 
-fn split_identifier(text: &str, split_on_numerics: bool) -> Vec<(usize, usize)> {
-    let mut pieces = Vec::new();
+fn split_identifier(text: &str, split_on_numerics: bool, pieces: &mut Vec<(usize, usize)>) {
+    pieces.clear();
     let mut segment_start = None;
     for (offset, ch) in text.char_indices() {
         if ch == '_' {
             if let Some(start) = segment_start.take() {
-                split_segment(text, start, offset, split_on_numerics, &mut pieces);
+                split_segment(text, start, offset, split_on_numerics, pieces);
             }
         } else if segment_start.is_none() {
             segment_start = Some(offset);
         }
     }
     if let Some(start) = segment_start {
-        split_segment(text, start, text.len(), split_on_numerics, &mut pieces);
+        split_segment(text, start, text.len(), split_on_numerics, pieces);
     }
-    pieces
 }
 
 fn split_segment(
@@ -119,106 +119,140 @@ fn split_segment(
     split_on_numerics: bool,
     pieces: &mut Vec<(usize, usize)>,
 ) {
-    if start == end {
+    let mut chars = text[start..end].char_indices();
+    let Some((_, mut prev)) = chars.next() else {
         return;
-    }
-    let chars = text[start..end]
-        .char_indices()
-        .map(|(offset, ch)| CharInfo {
-            offset: start + offset,
-            ch,
-        })
-        .collect::<Vec<_>>();
+    };
     let mut piece_start = start;
-    for idx in 1..chars.len() {
-        if is_boundary(&chars, idx, split_on_numerics) {
-            pieces.push((piece_start, chars[idx].offset));
-            piece_start = chars[idx].offset;
+    while let Some((offset, cur)) = chars.next() {
+        if is_boundary(prev, cur, chars.as_str(), split_on_numerics) {
+            pieces.push((piece_start, start + offset));
+            piece_start = start + offset;
         }
+        prev = cur;
     }
     pieces.push((piece_start, end));
 }
 
-fn is_boundary(chars: &[CharInfo], idx: usize, split_on_numerics: bool) -> bool {
-    let prev = chars[idx - 1].ch;
-    let cur = chars[idx].ch;
+fn is_boundary(prev: char, cur: char, rest: &str, split_on_numerics: bool) -> bool {
     if split_on_numerics && prev.is_ascii_digit() != cur.is_ascii_digit() {
         return true;
     }
     if prev.is_lowercase() && cur.is_uppercase() {
         return true;
     }
-    if prev.is_uppercase()
-        && cur.is_uppercase()
-        && chars
-            .get(idx + 1)
-            .is_some_and(|next| next.ch.is_lowercase())
-    {
-        return true;
+    if !prev.is_uppercase() || !cur.is_uppercase() {
+        return false;
     }
-    false
+    let mut following = rest.chars();
+    let next = following.next();
+    if prev.is_ascii_uppercase() && cur.is_ascii_uppercase() {
+        // The last capital starts a word in XMLAssert and belongs to the acronym in URLs or IPv6.
+        let is_suffix = match next {
+            Some('s') => following
+                .next()
+                .is_none_or(|ch| ch.is_uppercase() || ch.is_ascii_digit()),
+            Some('v') => following.next().is_some_and(|ch| ch.is_ascii_digit()),
+            _ => false,
+        };
+        if is_suffix {
+            return false;
+        }
+    }
+    next.is_some_and(char::is_lowercase)
+}
+
+fn load_token(target: &mut Token, source: &Token, position: usize, position_length: usize) {
+    target.offset_from = source.offset_from;
+    target.offset_to = source.offset_to;
+    target.position = position;
+    target.text.clone_from(&source.text);
+    target.position_length = position_length;
 }
 
 impl<T: TokenStream> WordDelimiterTokenStream<T> {
-    fn refill(&mut self) -> bool {
-        while self.pending.is_empty() {
-            if !self.tail.advance() {
-                return false;
-            }
-            self.enqueue_current_tail_token();
-        }
-        true
-    }
-
-    fn enqueue_current_tail_token(&mut self) {
+    fn load_current_tail_token(&mut self) {
         let token = self.tail.token();
         let adjusted_position = token.position.saturating_add(self.position_offset);
         if !is_identifier_text(&token.text) {
-            let mut token = token.clone();
-            token.position = adjusted_position;
-            self.pending.push_back(token);
+            load_token(
+                &mut self.current,
+                token,
+                adjusted_position,
+                token.position_length,
+            );
             return;
         }
 
-        let parts = split_identifier(&token.text, self.split_on_numerics);
-        if parts.len() <= 1 {
-            let mut token = token.clone();
-            token.position = adjusted_position;
-            self.pending.push_back(token);
+        split_identifier(&token.text, self.split_on_numerics, &mut self.parts);
+        let parts = &self.parts;
+        // A single subword can still be shorter than the identifier (e.g. `__init__`).
+        if parts.is_empty() || (parts.len() == 1 && parts[0] == (0, token.text.len())) {
+            load_token(
+                &mut self.current,
+                token,
+                adjusted_position,
+                token.position_length,
+            );
             return;
         }
 
         if self.preserve_original {
-            let mut original = token.clone();
-            original.position = adjusted_position;
-            original.position_length = parts.len();
-            self.pending.push_back(original);
+            load_token(&mut self.current, token, adjusted_position, parts.len());
         }
 
         for (part_idx, (start, end)) in parts.iter().copied().enumerate() {
-            let mut part = token.clone();
-            part.offset_from = token.offset_from + start;
-            part.offset_to = token.offset_from + end;
-            part.position = adjusted_position + part_idx;
-            part.position_length = 1;
-            part.text.clear();
-            part.text.push_str(&token.text[start..end]);
-            self.pending.push_back(part);
+            let mut text = self.spare_texts.pop().unwrap_or_default();
+            text.clear();
+            text.push_str(&token.text[start..end]);
+            self.pending.push_back(Token {
+                offset_from: token.offset_from + start,
+                offset_to: token.offset_from + end,
+                position: adjusted_position + part_idx,
+                text,
+                position_length: 1,
+            });
         }
         self.position_offset += parts.len() - 1;
+        if !self.preserve_original
+            && let Some(first) = self.pending.pop_front()
+        {
+            self.set_current(first);
+        }
+    }
+
+    fn set_current(&mut self, token: Token) {
+        let previous = mem::replace(&mut self.current, token);
+        self.spare_texts.push(previous.text);
     }
 }
 
 impl<T: TokenStream> TokenStream for WordDelimiterTokenStream<T> {
     fn advance(&mut self) -> bool {
-        if !self.refill() {
+        if let Some(token) = self.pending.pop_front() {
+            self.set_current(token);
+        } else if self.tail.advance() {
+            self.load_current_tail_token();
+        } else {
             return false;
         }
-        let Some(token) = self.pending.pop_front() else {
-            debug_assert!(false, "pending token should be available after refill");
-            return false;
-        };
-        self.current = token;
+
+        let token = &self.current;
+        if let Some(singular) = token.text.strip_suffix('s')
+            && singular.len() >= 2
+            && singular.bytes().all(|byte| byte.is_ascii_uppercase())
+        {
+            let mut text = self.spare_texts.pop().unwrap_or_default();
+            text.clear();
+            text.push_str(singular);
+            self.pending.push_front(Token {
+                offset_from: token.offset_from,
+                offset_to: token.offset_from + singular.len(),
+                position: token.position,
+                position_length: token.position_length,
+                text,
+            });
+        }
         true
     }
 
@@ -234,10 +268,11 @@ impl<T: TokenStream> TokenStream for WordDelimiterTokenStream<T> {
 #[cfg(test)]
 mod tests {
     use crate::{CodeLexTokenizer, TextAnalyzer, Token, WordDelimiterFilter};
+    use rstest::rstest;
 
-    fn collect_tokens(text: &str) -> Vec<Token> {
+    fn collect_tokens(text: &str, preserve_original: bool) -> Vec<Token> {
         let mut analyzer = TextAnalyzer::builder(CodeLexTokenizer::new(false))
-            .filter(WordDelimiterFilter::new(true, true))
+            .filter(WordDelimiterFilter::new(preserve_original, true))
             .build();
         let mut stream = analyzer.token_stream(text);
         let mut tokens = Vec::new();
@@ -247,7 +282,10 @@ mod tests {
 
     #[test]
     fn test_word_delimiter_code_identifiers() {
-        let tokens = collect_tokens("getUserName XMLHttpRequest parseHTML2JSON utf8_reader");
+        let tokens = collect_tokens(
+            "getUserName XMLHttpRequest parseHTML2JSON utf8_reader",
+            true,
+        );
         let texts = tokens
             .iter()
             .map(|token| token.text.as_str())
@@ -278,7 +316,7 @@ mod tests {
 
     #[test]
     fn test_word_delimiter_positions_span_compounds() {
-        let tokens = collect_tokens("getUserName next");
+        let tokens = collect_tokens("getUserName next", true);
         let positions = tokens
             .iter()
             .map(|token| (token.text.as_str(), token.position, token.position_length))
@@ -293,5 +331,114 @@ mod tests {
                 ("next", 3, 1),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::standalone("URLs", &["URLs", "URL"])]
+    #[case::camel("userIDs", &["user", "IDs", "ID"])]
+    #[case::before_word("getAPIsList", &["get", "APIs", "API", "List"])]
+    #[case::underscore_and_digit("PDFs_UUIDs2", &["PDFs", "PDF", "UUIDs", "UUID", "2"])]
+    #[case::adjacent_acronyms("IDsAPIs", &["IDs", "ID", "APIs", "API"])]
+    #[case::version("IPv6Address", &["IPv", "6", "Address"])]
+    #[case::capitalized_word("XMLAssert", &["XML", "Assert"])]
+    #[case::ordinary_plural("Users", &["Users"])]
+    fn test_acronym_subwords(#[case] input: &str, #[case] expected: &[&str]) {
+        let tokens = collect_tokens(input, false);
+        let texts: Vec<_> = tokens.iter().map(|token| token.text.as_str()).collect();
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn test_acronym_suffix_with_numeric_splitting_disabled() {
+        let mut analyzer = TextAnalyzer::builder(CodeLexTokenizer::new(false))
+            .filter(WordDelimiterFilter::new(false, false))
+            .build();
+        let mut stream = analyzer.token_stream("IDs2 IPv6");
+        let mut texts = Vec::new();
+        stream.process(&mut |token| texts.push(token.text.clone()));
+        assert_eq!(texts, ["IDs2", "IPv6"]);
+    }
+
+    #[rstest]
+    fn test_acronym_plural_positions_and_offsets(#[values(true, false)] preserve_original: bool) {
+        let tokens = collect_tokens("getAPIsList next", preserve_original);
+        let actual: Vec<_> = tokens
+            .iter()
+            .map(|token| {
+                (
+                    token.text.as_str(),
+                    token.position,
+                    token.position_length,
+                    token.offset_from,
+                    token.offset_to,
+                )
+            })
+            .collect();
+        let mut expected = Vec::new();
+        if preserve_original {
+            expected.push(("getAPIsList", 0, 3, 0, 11));
+        }
+        expected.extend([
+            ("get", 0, 1, 0, 3),
+            ("APIs", 1, 1, 3, 7),
+            ("API", 1, 1, 3, 6),
+            ("List", 2, 1, 7, 11),
+            ("next", 3, 1, 12, 16),
+        ]);
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::dunder("__init__ next", "__init__", "init", 2, 6, 0)]
+    #[case::leading("_id next", "_id", "id", 1, 3, 0)]
+    #[case::trailing("foo_ next", "foo_", "foo", 0, 3, 0)]
+    #[case::attribute("self._cache next", "_cache", "cache", 6, 11, 1)]
+    #[case::unicode("_naïve_ next", "_naïve_", "naïve", 1, 7, 0)]
+    #[case::cjk("_名_ next", "_名_", "名", 1, 4, 0)]
+    #[case::number("_123_ next", "_123_", "123", 1, 4, 0)]
+    fn test_word_delimiter_single_subword(
+        #[case] text: &str,
+        #[case] original: &str,
+        #[case] subword: &str,
+        #[case] offset_from: usize,
+        #[case] offset_to: usize,
+        #[case] position: usize,
+        #[values(true, false)] preserve_original: bool,
+    ) {
+        let tokens = collect_tokens(text, preserve_original);
+        let token = tokens
+            .iter()
+            .find(|token| token.text == subword)
+            .expect("a single subword with surrounding underscores must be emitted");
+        assert_eq!(token.offset_from, offset_from);
+        assert_eq!(token.offset_to, offset_to);
+        assert_eq!(token.position, position);
+        assert_eq!(token.position_length, 1);
+        assert_eq!(
+            tokens.iter().any(|token| token.text == original),
+            preserve_original
+        );
+        let next = tokens.last().unwrap();
+        assert_eq!(next.text, "next");
+        assert_eq!(next.position, position + 1);
+        assert_eq!(tokens.len(), position + 2 + usize::from(preserve_original));
+    }
+
+    #[rstest]
+    #[case::plain("init", "init")]
+    #[case::placeholder("_", "_")]
+    #[case::underscores("___", "___")]
+    fn test_word_delimiter_unsplit_identifier(
+        #[case] text: &str,
+        #[case] expected: &str,
+        #[values(true, false)] preserve_original: bool,
+    ) {
+        let tokens = collect_tokens(text, preserve_original);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].text, expected);
+        assert_eq!(tokens[0].offset_from, 0);
+        assert_eq!(tokens[0].offset_to, text.len());
+        assert_eq!(tokens[0].position, 0);
+        assert_eq!(tokens[0].position_length, 1);
     }
 }

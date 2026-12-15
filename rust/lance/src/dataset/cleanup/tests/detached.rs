@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::super::managed_blobs::BlobDescriptorFiles;
 use super::*;
 use crate::dataset::{InsertBuilder, NewColumnTransform};
 use lance_table::format::{DataFile, DeletionFile, DeletionFileType};
@@ -44,6 +45,45 @@ async fn scanned_rows(dataset: &Dataset, version: u64) -> usize {
         .await
         .unwrap()
         .num_rows()
+}
+
+#[tokio::test]
+async fn test_version_as_of_skips_detached_external_versions() {
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: Arc::new(IdentifiedStore::default()),
+    });
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let dataset = Arc::new(
+        InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                commit_handler: Some(handler.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap(),
+    );
+    let detached_version = commit_detached_delete(&dataset, "id = 1").await;
+    assert!(is_detached_version(detached_version));
+
+    let listed_versions: Vec<_> = handler
+        .list_manifest_locations(
+            &dataset.table_state.base,
+            &dataset.table_state.object_store,
+            true,
+        )
+        .map_ok(|location| location.version)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(listed_versions, [detached_version, dataset.version_id()]);
+    assert_eq!(
+        dataset
+            .version_as_of(DateTime::<Utc>::MAX_UTC)
+            .await
+            .unwrap(),
+        Some(dataset.version_id())
+    );
 }
 
 #[rstest]
@@ -126,7 +166,12 @@ async fn cleanup_with_a_detached_version_only_keeps_more(
         dataset.deletions_dir().join("0-9-99.arrow"),
         dataset.transactions_dir().join("9-orphan.txn"),
     ] {
-        dataset.object_store.put(&path, b"orphan").await.unwrap();
+        dataset
+            .table_state
+            .object_store
+            .put(&path, b"orphan")
+            .await
+            .unwrap();
     }
 
     MockClock::set_system_time(day(10.0));
@@ -150,8 +195,9 @@ async fn cleanup_with_a_detached_version_only_keeps_more(
     };
     let with_detached = candidates().await;
     dataset
+        .table_state
         .object_store
-        .delete(&ManifestNamingScheme::V2.manifest_path(&dataset.base, detached))
+        .delete(&ManifestNamingScheme::V2.manifest_path(&dataset.table_state.base, detached))
         .await
         .unwrap();
     let without_detached = candidates().await;
@@ -208,6 +254,7 @@ async fn managed_cleanup_with_missing_files(#[case] detached: bool, #[case] shar
     }
     .unwrap();
     dataset
+        .table_state
         .object_store
         .delete(&dataset.data_dir().join(fragment.files[0].path.as_str()))
         .await
@@ -282,11 +329,12 @@ async fn managed_cleanup_with_split_blob_files(
     let detached_dataset = Arc::new(dataset.checkout_version(detached).await.unwrap());
     let fragment = &detached_dataset.manifest.fragments[0];
     let deletion_file = deletion_file_path(
-        &dataset.base,
+        &dataset.table_state.base,
         fragment.id,
         fragment.deletion_file.as_ref().unwrap(),
     );
     let deletion = dataset
+        .table_state
         .object_store
         .read_one_all(&deletion_file)
         .await
@@ -296,13 +344,19 @@ async fn managed_cleanup_with_split_blob_files(
     assert!(dataset.manifest.fragments.is_empty());
     for index in removed {
         dataset
+            .table_state
             .object_store
             .delete(&dataset.data_dir().join(files[*index].path.as_str()))
             .await
             .unwrap();
     }
     if removes_deletion_file {
-        dataset.object_store.delete(&deletion_file).await.unwrap();
+        dataset
+            .table_state
+            .object_store
+            .delete(&deletion_file)
+            .await
+            .unwrap();
     }
 
     // Every attached version but the latest expires.
@@ -319,6 +373,7 @@ async fn managed_cleanup_with_split_blob_files(
     if removes_deletion_file {
         // The blobs are kept, so restoring the deletion file restores the version.
         dataset
+            .table_state
             .object_store
             .put(&deletion_file, &deletion)
             .await
@@ -346,6 +401,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
             .files
             .push(DataFile::new_legacy_from_fields(path, vec![field], None));
         dataset
+            .table_state
             .object_store
             .put(&dataset.data_dir().join(path), b"data")
             .await
@@ -353,7 +409,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
     }
     async fn removed(dataset: &Dataset, fragment: &Fragment) -> bool {
         BlobDescriptorFiles::new(dataset, fragment, &[1, 2])
-            .removed(&dataset.object_store)
+            .removed(&dataset.table_state.object_store)
             .await
             .unwrap()
     }
@@ -361,6 +417,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
 
     // One blob column's file is gone and the other's is not.
     dataset
+        .table_state
         .object_store
         .delete(&data_path("first.lance"))
         .await
@@ -370,6 +427,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
     let mut external = fragment.clone();
     external.files[1].base_id = Some(1);
     dataset
+        .table_state
         .object_store
         .delete(&data_path("second.lance"))
         .await
@@ -390,10 +448,12 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
         file_type: DeletionFileType::Array,
         num_deleted_rows: Some(1),
         base_id: None,
+        path: None,
         inline: None,
     });
     assert!(!removed(&dataset, &deleted).await);
     dataset
+        .table_state
         .object_store
         .delete(&data_path("other.lance"))
         .await
@@ -407,18 +467,26 @@ async fn cleanup_skips_staging_detached_manifests() {
     fixture.create_some_data().await.unwrap();
     let dataset = fixture.open().await.unwrap();
     let committed = ManifestNamingScheme::V2.manifest_path(
-        &dataset.base,
+        &dataset.table_state.base,
         lance_table::format::DETACHED_VERSION_MASK | 7,
     );
     let partial = Path::from(format!("{committed}-0b6e3c2a-1d8f-4f0e-9a51-3c7d2e8b4f10"));
     dataset
+        .table_state
         .object_store
         .put(&partial, b"partial")
         .await
         .unwrap();
 
     fixture.run_cleanup(utc_now()).await.unwrap();
-    assert!(dataset.object_store.exists(&partial).await.unwrap());
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .exists(&partial)
+            .await
+            .unwrap()
+    );
 }
 
 /// A detached version whose external store record names its staging copy, as
@@ -466,15 +534,26 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
         .unwrap()
         .version_id();
 
-    let canonical = ManifestNamingScheme::V2.manifest_path(&dataset.base, detached);
+    let canonical = ManifestNamingScheme::V2.manifest_path(&dataset.table_state.base, detached);
     let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4())).unwrap();
     dataset
+        .table_state
         .object_store
         .copy(&canonical, &staging)
         .await
         .unwrap();
-    dataset.object_store.delete(&canonical).await.unwrap();
-    let size = dataset.object_store.size(&staging).await.unwrap();
+    dataset
+        .table_state
+        .object_store
+        .delete(&canonical)
+        .await
+        .unwrap();
+    let size = dataset
+        .table_state
+        .object_store
+        .size(&staging)
+        .await
+        .unwrap();
     store
         .put_if_exists("", detached, staging.as_ref(), size, None)
         .await
@@ -488,8 +567,11 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
         .await
         .unwrap();
     if finalized_after_lookup.is_some() {
-        *store.finalize_on_lookup.lock().unwrap() =
-            Some((detached, dataset.object_store.clone(), canonical.clone()));
+        *store.finalize_on_lookup.lock().unwrap() = Some((
+            detached,
+            dataset.table_state.object_store.clone(),
+            canonical.clone(),
+        ));
     }
     cleanup_old_versions(
         &latest,
@@ -507,7 +589,7 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
     } else {
         &staging
     };
-    assert!(dataset.object_store.exists(kept).await.unwrap());
+    assert!(dataset.table_state.object_store.exists(kept).await.unwrap());
     assert_eq!(scanned_rows(&latest, detached).await, 200);
 }
 
@@ -575,12 +657,13 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
         .unwrap();
     fixture.overwrite_some_data().await.unwrap();
     let base = if on_branch {
-        &branch.base
+        &branch.table_state.base
     } else {
-        &dataset.base
+        &dataset.table_state.base
     };
     let placeholder = base.clone().join("_versions").join("removed");
     dataset
+        .table_state
         .object_store
         .put(&placeholder, b"removed")
         .await
@@ -604,8 +687,9 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
             }),
         );
     let listed = dataset
+        .table_state
         .commit_handler
-        .list_detached_manifest_locations(base, &dataset.object_store)
+        .list_detached_manifest_locations(base, &dataset.table_state.object_store)
         .map_ok(|location| location.version)
         .try_collect::<Vec<_>>()
         .await
@@ -615,4 +699,93 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
     // The branch's source version expires, so cleanup also walks the branch.
     MockClock::set_system_time(TimeDelta::days(10).to_std().unwrap());
     fixture.run_cleanup(utc_now()).await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_collects_detached_staging_manifest() {
+    MockClock::set_system_time(std::time::Duration::from_secs(0));
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let dataset = fixture.open().await.unwrap();
+    let detached_version = lance_table::format::DETACHED_VERSION_MASK | 7;
+    let staging_manifest = dataset
+        .versions_dir()
+        .join(format!("d{detached_version}.manifest-{}", Uuid::new_v4()));
+    dataset
+        .table_state
+        .object_store
+        .put(&staging_manifest, b"orphan")
+        .await
+        .unwrap();
+    assert_eq!(
+        staging_manifest_version(&remove_prefix(&staging_manifest, &dataset.table_state.base)),
+        Some(detached_version)
+    );
+
+    cleanup_old_versions(
+        &dataset,
+        CleanupPolicyBuilder::default()
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .exists(&staging_manifest)
+            .await
+            .unwrap(),
+        "cleanup retained a detached staging manifest"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_rejects_a_detached_checkout() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.append_some_data().await.unwrap();
+    let dataset = Arc::new(*fixture.open().await.unwrap());
+    let delete = DeleteBuilder::new(dataset.clone(), "true")
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let detached = CommitBuilder::new(dataset.clone())
+        .with_detached(true)
+        .execute(delete.transaction)
+        .await
+        .unwrap();
+    assert!(is_detached_version(detached.version_id()));
+    let before = fixture.count_files().await.unwrap();
+
+    // Every attached version is older than the policy's cutoff.
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(utc_now() + TimeDelta::days(1))
+        .build();
+    let operation = detached.cleanup(policy.clone());
+    for error in [
+        operation.explain().await.unwrap_err(),
+        operation.execute().await.unwrap_err(),
+        detached
+            .cleanup_with_policy(policy.clone())
+            .await
+            .unwrap_err(),
+        detached
+            .cleanup_old_versions(TimeDelta::zero(), None, None)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert_contains!(error.to_string(), "detached version");
+    }
+
+    let after = fixture.count_files().await.unwrap();
+    assert_eq!(after.num_manifest_files, before.num_manifest_files);
+    assert_eq!(after.num_bytes, before.num_bytes);
+    assert_eq!(
+        fixture.open().await.unwrap().version_id(),
+        dataset.version_id()
+    );
 }

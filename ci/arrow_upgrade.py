@@ -48,13 +48,14 @@ def ordering_crates(lock_text):
     disagree, so the value is a set rather than a single entry. The source is
     part of the identity because a git or patched dependency can change code
     without changing its version: `arrow-ord 58.4.0` at one commit and at
-    another are different code. A crates.io source is recorded as `None`.
+    another are different code. A crates.io source is recorded as `None`. Cargo
+    omits the source field for a path dependency.
     """
     versions = {}
     for package in tomllib.loads(lock_text).get("package", []):
         name = package["name"]
         if is_ordering_crate(name):
-            source = package.get("source")
+            source = package.get("source", "local path")
             if source == CRATES_IO:
                 source = None
             versions.setdefault(name, set()).add((package["version"], source))

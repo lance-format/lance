@@ -25,7 +25,7 @@ pub struct TracedMultipartUpload {
     write_size: usize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MultipartUpload for TracedMultipartUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         let write_span = self.write_span.clone();
@@ -58,7 +58,7 @@ impl std::fmt::Display for TracedObjectStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl object_store::ObjectStore for TracedObjectStore {
     #[instrument(level = "debug", skip(self, bytes, location, opts), fields(path = location.as_ref(), size = bytes.content_length()))]

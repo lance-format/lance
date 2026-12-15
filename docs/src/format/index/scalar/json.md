@@ -67,34 +67,17 @@ Reader navigation therefore has two steps. Decode `JsonIndexDetails` to recover
 standalone index of that type, using `target_details` as its details and
 `target_index_version` as its version.
 
-## Accelerated Queries
+## Query semantics
 
-Only the typed accessor functions are routed to a JSON index, and only when
-their path argument is a literal equal to the indexed `path`:
+A target lookup compares native Arrow values extracted at the indexed path.
+A reader using the index for a predicate on serialized JSON text must account
+for JSON quoting, escaping, and numeric formatting. Native key order can differ
+from serialized text order. A null key can represent either a missing path or
+an explicit JSON null, which serializes as the text `null`.
 
-| Function          | Value type evaluated as |
-|-------------------|-------------------------|
-| `json_get_bool`   | `BOOLEAN`               |
-| `json_get_int`    | `INT64`                 |
-| `json_get_float`  | `FLOAT64`               |
-| `json_get_string` | `UTF8`                  |
+Older UTF8 targets can also contain the serialized text of a non-string value.
+A row-level check of the original predicate distinguishes these keys from strings
+with the same contents.
 
-Once a predicate is routed, the query types the index can accelerate, and
-whether the answer is exact, are those of the target index.
-
-`json_extract` is deliberately not routed. It evaluates to serialized JSON text
-while the target index holds decoded native values, so an indexed
-`json_extract` predicate would answer a different question than an unindexed
-one; quoting is also not order-preserving, so even a `UTF8` target cannot serve
-its ranges.
-
-For example, given the documents `{"val": "ab"}` and `{"val": "ab!"}`, a JSON
-index on `val` stores the `UTF8` keys `ab` and `ab!`, while
-`json_extract(doc, 'val')` evaluates to the text `"ab"` and `"ab!"`, quotes
-included:
-
-- `json_extract(doc, 'val') = '"ab"'` matches the first document, but the target
-  index holds no key `"ab"`, so an indexed lookup would match nothing.
-- `json_extract(doc, 'val') > '"ab"'` does not match the second document, because
-  `!` sorts before `"`. In the target index `ab!` sorts after `ab`, so an indexed
-  range would match it.
+See [JSON indexing](../../../guide/json.md#json-indexing) for the predicates
+supported by the query engine.

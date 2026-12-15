@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import re
 from pathlib import Path
 
 import lance
@@ -257,3 +258,98 @@ def test_set_cache_capacity_rejects_unsupported_backend():
         session.set_index_cache_capacity(1024)
     # The default metadata backend still supports resizing.
     session.set_metadata_cache_capacity(1024)
+
+
+def test_fts_covering_cache_projects_encoded_columns(tmp_path: Path):
+    # Incompressible sibling data makes reading or retaining the entire docs file
+    # observable even on this small fixture.
+    import random
+
+    count = 128
+    wide = random.Random(17).randbytes(4 * 1024 * 1024)
+    source = pa.table(
+        {
+            "text": ["unique"] + ["rest"] * (count - 1),
+            "id": list(range(count)),
+            "wide": [b"hit", wide] + [b"small"] * (count - 2),
+        }
+    )
+    ds = lance.write_dataset(source, tmp_path)
+    ds.create_scalar_index("text", "FTS", covering_columns=["id", "wide"])
+
+    session = lance.Session(index_cache_size_bytes=128 * 1024 * 1024)
+    ds = lance.dataset(tmp_path, session=session)
+
+    def resident():
+        cache = session.cache_diagnostics(refresh=True, by_type=True)["index"]
+        return cache["by_type"]["occupancy"]["types"].get("FtsCoveringEncodedColumn")
+
+    query = {"query": "unique", "columns": ["text"]}
+    ds.io_stats_incremental()
+    ds.prewarm_index("text_idx")
+    ds.to_table(columns=["_score"], full_text_query=query)
+    assert resident() is None
+    # A tiny projection may fetch storage metadata along with the scored column.
+    # Both paths must stay well below the size of the unrelated sibling.
+    assert ds.io_stats_incremental().read_bytes < len(wide) // 2
+    assert ds.to_table(columns=["id"], full_text_query=query)["id"].to_pylist() == [0]
+    assert ds.io_stats_incremental().read_bytes < len(wide) // 2
+    entry = resident()
+    assert entry["num_entries"] == 1
+    assert 0 < entry["size_bytes"] < len(wide) // 2
+    assert ds.to_table(columns=["wide"], full_text_query=query)["wide"].to_pylist() == [
+        b"hit"
+    ]
+    entry = resident()
+    assert entry["num_entries"] == 2
+    assert entry["size_bytes"] >= len(wide)
+
+    session.set_index_cache_capacity(0)
+    assert resident() is None
+    assert ds.to_table(columns=["id"], full_text_query=query)["id"].to_pylist() == [0]
+    assert resident() is None
+
+
+def test_fts_covering_analyze_plan_metrics(tmp_path: Path):
+    source = pa.table({"text": ["shared"], "id": ["indexed"]})
+    ds = lance.write_dataset(source, tmp_path)
+    ds.create_scalar_index("text", "FTS", covering_columns=["id"])
+    lance.write_dataset(
+        pa.table({"text": ["shared"], "id": ["tail"]}), tmp_path, mode="append"
+    )
+    session = lance.Session(index_cache_size_bytes=16 * 1024 * 1024)
+    ds = lance.dataset(tmp_path, session=session)
+
+    def analyze():
+        plan = ds.scanner(
+            columns=["id"],
+            full_text_query={"query": "shared", "columns": ["text"]},
+            limit=2,
+        ).analyze_plan()
+        node = next(line for line in plan.splitlines() if "FtsCoveringExec" in line)
+        return dict(re.findall(r"(covering_\w+)=([^,\]]+)", node))
+
+    cold = analyze()
+    assert cold["covering_column_fills"] == "1"
+    assert cold["covering_column_fill_bytes"] != "0"
+    assert cold["covering_session_fill_peak_bytes"] != "0"
+    assert cold["covering_output_peak_bytes"] != "0"
+    assert cold["covering_demand_rows"] == "0"
+    assert cold["covering_take_rows"] == "1"
+
+    warm = analyze()
+    assert warm["covering_column_fills"] == "0"
+    assert warm["covering_column_fill_bytes"] == "0"
+    assert warm["covering_session_fill_peak_bytes"] == "0"
+    assert warm["covering_output_peak_bytes"] != "0"
+    assert warm["covering_demand_rows"] == "0"
+    assert warm["covering_take_rows"] == "1"
+
+    session.set_index_cache_capacity(0)
+    demand = analyze()
+    assert demand["covering_column_fills"] == "0"
+    assert demand["covering_column_fill_bytes"] == "0"
+    assert demand["covering_session_fill_peak_bytes"] == "0"
+    assert demand["covering_output_peak_bytes"] != "0"
+    assert demand["covering_demand_rows"] == "1"
+    assert demand["covering_take_rows"] == "1"

@@ -21,6 +21,7 @@ import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.util.List;
@@ -47,6 +48,7 @@ public class WriteFragmentBuilder {
   private String datasetUri;
   private BufferAllocator allocator;
   private VectorSchemaRoot vectorSchemaRoot;
+  private DictionaryProvider dictionaryProvider;
   private ArrowArrayStream arrowArrayStream;
   private LanceSchema schema;
   private WriteParams writeParams;
@@ -80,15 +82,51 @@ public class WriteFragmentBuilder {
   }
 
   /**
-   * Set the data to write using a VectorSchemaRoot.
+   * Set a batch without dictionary-encoded columns. For encoded columns, use {@link
+   * #data(VectorSchemaRoot, DictionaryProvider)}.
    *
    * @param root the vector schema root containing the data
    * @return this builder
    */
   public WriteFragmentBuilder data(VectorSchemaRoot root) {
+    return data(root, null);
+  }
+
+  /**
+   * Set a batch and the dictionaries referenced by its index vectors. The caller retains ownership
+   * of both and must keep them valid until {@link #execute()} returns.
+   *
+   * <p>Use Arrow's in-memory format for the batch. For example, a string dictionary with 16-bit
+   * indices uses a {@code SmallIntVector} in the root and a {@code VarCharVector} in the provider.
+   * The standalone schema returned by {@link Dataset#getSchema()} uses message format and describes
+   * the values. Passing it directly to {@link VectorSchemaRoot#create} would create a string vector
+   * for that column instead of an index vector.
+   *
+   * <p>Supply the dictionaries for the current batch, including any referenced by nested fields.
+   * Fields can share a dictionary ID within a batch. The same ID may refer to different values in
+   * the next batch, so finish {@link #execute()} before advancing the reader.
+   *
+   * <p>An Arrow reader provides the dictionaries for its current batch:
+   *
+   * <pre>{@code
+   * if (reader.loadNextBatch()) {
+   *   List<FragmentMetadata> fragments = Fragment.write()
+   *       .datasetUri(uri)
+   *       .allocator(allocator)
+   *       .data(reader.getVectorSchemaRoot(), reader)
+   *       .execute();
+   * }
+   * }</pre>
+   *
+   * @param root the vector schema root containing the data
+   * @param dictionaryProvider dictionaries for the batch, or null if it has no encoded columns
+   * @return this builder
+   */
+  public WriteFragmentBuilder data(VectorSchemaRoot root, DictionaryProvider dictionaryProvider) {
     Preconditions.checkState(
         this.arrowArrayStream == null, "Cannot set both VectorSchemaRoot and ArrowArrayStream");
     this.vectorSchemaRoot = root;
+    this.dictionaryProvider = dictionaryProvider;
     return this;
   }
 
@@ -112,6 +150,11 @@ public class WriteFragmentBuilder {
    * coordinator commits them later. When this schema is supplied, lance-core does not need to open
    * the existing dataset to infer the schema in APPEND mode. The schema should come from the target
    * dataset so Lance field IDs are preserved.
+   *
+   * <p>Decimal128 input for a top-level Decimal32 or Decimal64 column with the same scale is
+   * converted to the target type. Use {@link #dataStorageVersion(String)} to select version 2.3 or
+   * later. {@link #execute()} throws {@link IllegalArgumentException} if a value exceeds the target
+   * precision.
    *
    * @param schema the target Lance dataset schema
    * @return this builder
@@ -338,6 +381,7 @@ public class WriteFragmentBuilder {
    * Execute the fragment write operation.
    *
    * @return the list of fragment metadata for the created fragments
+   * @throws IllegalArgumentException if a batch references a missing dictionary
    */
   public List<FragmentMetadata> execute() {
     validate();
@@ -352,6 +396,7 @@ public class WriteFragmentBuilder {
           datasetUri,
           allocator,
           vectorSchemaRoot,
+          dictionaryProvider,
           finalWriteParams,
           namespaceClient,
           tableId,

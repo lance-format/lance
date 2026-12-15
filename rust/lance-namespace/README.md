@@ -28,9 +28,9 @@ The namespace API supports:
 use lance_namespace::LanceNamespace;
 
 // For implementations, use lance-namespace-impls:
-// use lance_namespace_impls::connect;
-// let namespace = connect("rest", properties).await?;
-// let namespace = connect("dir", properties).await?;
+// use lance_namespace_impls::ConnectBuilder;
+// let namespace = ConnectBuilder::new("rest").properties(properties).connect().await?;
+// let namespace = ConnectBuilder::new("dir").properties(properties).connect().await?;
 
 // Then use the trait methods:
 async fn example(namespace: &dyn LanceNamespace) {

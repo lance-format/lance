@@ -10,6 +10,18 @@ from .pq import PqModel
 
 IndexSegmentDescription = _lance.indices.IndexSegmentDescription
 IndexSegment = _lance.indices.IndexSegment
+IndexScanCoverage = _lance.indices.IndexScanCoverage
+IndexScanHnswPartitionStatistics = _lance.indices.IndexScanHnswPartitionStatistics
+IndexScanHnswStatistics = _lance.indices.IndexScanHnswStatistics
+IndexScanIvfStatistics = _lance.indices.IndexScanIvfStatistics
+IndexScanSegmentStatistics = _lance.indices.IndexScanSegmentStatistics
+IndexScanEntryCount = _lance.indices.IndexScanEntryCount
+IndexScanFtsStatistics = _lance.indices.IndexScanFtsStatistics
+IndexScanScalarStatistics = _lance.indices.IndexScanScalarStatistics
+IndexTermStatistics = _lance.indices.IndexTermStatistics
+IndexLabelStatistics = _lance.indices.IndexLabelStatistics
+IndexNGramStatistics = _lance.indices.IndexNGramStatistics
+IndexScanStatistics = _lance.indices.IndexScanStatistics
 
 __all__ = [
     "IndicesBuilder",
@@ -19,6 +31,18 @@ __all__ = [
     "IndexFileVersion",
     "IndexSegment",
     "IndexSegmentDescription",
+    "IndexScanCoverage",
+    "IndexScanHnswPartitionStatistics",
+    "IndexScanHnswStatistics",
+    "IndexScanIvfStatistics",
+    "IndexScanSegmentStatistics",
+    "IndexScanEntryCount",
+    "IndexScanFtsStatistics",
+    "IndexScanScalarStatistics",
+    "IndexTermStatistics",
+    "IndexLabelStatistics",
+    "IndexNGramStatistics",
+    "IndexScanStatistics",
 ]
 
 

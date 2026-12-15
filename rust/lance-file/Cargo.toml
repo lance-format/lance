@@ -25,9 +25,9 @@ arrow-schema.workspace = true
 arrow-select.workspace = true
 async-recursion.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 byteorder.workspace = true
 bytes.workspace = true
-datafusion-common.workspace = true
 futures.workspace = true
 log.workspace = true
 num-traits.workspace = true
@@ -59,7 +59,15 @@ name = "reader"
 harness = false
 
 [[bench]]
+name = "per_value_zstd"
+harness = false
+
+[[bench]]
 name = "schema"
+harness = false
+
+[[bench]]
+name = "writer"
 harness = false
 
 [lints]

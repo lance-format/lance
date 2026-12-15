@@ -2,16 +2,20 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{InvertedIndexParams, index::*};
+
+mod memory;
+#[cfg(test)]
+mod memory_tests;
+mod pipeline;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::json::JsonTextStream;
 use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
-#[cfg(test)]
-use crate::scalar::lance_format::LanceIndexStore;
-use crate::scalar::{IndexFile, IndexStore, OldIndexDataFilter};
+use crate::scalar::lance_format::{FtsDocumentColumns, LanceIndexStore};
+use crate::scalar::{CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
-use crate::{progress::IndexBuildProgress, progress::noop_progress};
+use crate::{pbold, progress::IndexBuildProgress, progress::noop_progress};
 use arrow::array::AsArray;
 use arrow::datatypes;
 use arrow_array::{Array, BinaryArray, RecordBatch};
@@ -26,16 +30,23 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_core::utils::tokio::{IO_CORE_RESERVATION, get_num_compute_intensive_cpus, spawn_cpu};
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::utils::tokio::{
+    capture_compute_concurrency, get_global_num_compute_intensive_cpus,
+    get_num_compute_intensive_cpus, spawn, spawn_cpu,
+};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_io::object_store::ObjectStore;
 use lance_select::RowSetOps;
+pub(super) use memory::constrained_posting_read_chunk_target_bytes;
+use memory::{
+    FtsBuildMemoryPolicy, PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
+    resolve_finalize_budget_bytes, resolve_num_workers_with_cgroup,
+};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
-use std::collections::HashMap;
-use std::str::FromStr;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -66,13 +77,13 @@ pub static LANCE_FTS_PARTITION_SIZE: LazyLock<u64> = LazyLock::new(|| {
 });
 static LANCE_FTS_WRITE_QUEUE_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_WRITE_QUEUE_SIZE")
-        .unwrap_or_else(|_| "1".to_string())
+        .unwrap_or_else(|_| "4".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_WRITE_QUEUE_SIZE")
 });
 static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_POSTING_BATCH_ROWS")
-        .unwrap_or_else(|_| "256".to_string())
+        .unwrap_or_else(|_| "4096".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
 });
@@ -82,8 +93,7 @@ const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 const POSTING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_num_workers() -> usize {
-    let total_cpus = get_num_compute_intensive_cpus() + *IO_CORE_RESERVATION;
-    std::cmp::max(1, total_cpus / 2)
+    std::cmp::max(1, get_global_num_compute_intensive_cpus())
 }
 
 /// Resolve the indexing worker count, including environment defaults and the
@@ -98,18 +108,11 @@ fn default_num_workers() -> usize {
 /// ```
 pub fn resolve_num_workers(params: &InvertedIndexParams) -> usize {
     let max_workers = get_num_compute_intensive_cpus().max(1);
-    params
-        .num_workers
-        .unwrap_or(*LANCE_FTS_NUM_SHARDS)
-        .clamp(1, max_workers)
+    resolve_num_workers_with_cgroup(params, max_workers)
 }
 
 fn resolve_worker_memory_limit_bytes(params: &InvertedIndexParams, num_workers: usize) -> u64 {
-    let default_worker_memory_limit_bytes = *LANCE_FTS_PARTITION_SIZE << 20;
-    params
-        .memory_limit_mb
-        .map(|memory_limit_mb| (memory_limit_mb << 20) / num_workers as u64)
-        .unwrap_or(default_worker_memory_limit_bytes)
+    resolve_build_memory_policy(params, num_workers).worker_memory_limit_bytes
 }
 
 /// Merge the workers' leftover tail builders into as few partitions as the
@@ -126,10 +129,25 @@ fn resolve_worker_memory_limit_bytes(params: &InvertedIndexParams, num_workers: 
 /// together. Every two adjacent partitions then reach the budget, so the
 /// partition count stays below 2 * merged_memory / memory_limit_bytes + 1
 /// however many workers produced tails.
+#[cfg(test)]
 async fn merge_tail_partitions(
     tails: Vec<TailPartition>,
     memory_limit_bytes: u64,
 ) -> Result<Vec<InnerBuilder>> {
+    merge_tail_partitions_with_parallelism(
+        tails,
+        memory_limit_bytes,
+        get_num_compute_intensive_cpus().max(1),
+    )
+    .await
+}
+
+async fn merge_tail_partitions_with_parallelism(
+    tails: Vec<TailPartition>,
+    memory_limit_bytes: u64,
+    max_parallelism: usize,
+) -> Result<Vec<InnerBuilder>> {
+    let max_parallelism = max_parallelism.max(1);
     let mut builders = tails
         .into_iter()
         .map(|tail| tail.builder)
@@ -144,7 +162,7 @@ async fn merge_tail_partitions(
                 .into_iter()
                 .map(|group| spawn_cpu(move || merge_tail_group(group))),
         )
-        .buffered(get_num_compute_intensive_cpus().max(1))
+        .buffered(max_parallelism)
         .try_collect()
         .await?;
         if !merges_any {
@@ -212,6 +230,7 @@ pub struct InvertedIndexBuilder {
     params: InvertedIndexParams,
     pub(crate) partitions: Vec<u64>,
     new_partitions: Vec<u64>,
+    partition_ids: Arc<AtomicU64>,
     fragment_mask: Option<u64>,
     token_set_format: TokenSetFormat,
     format_version: InvertedListFormatVersion,
@@ -219,13 +238,29 @@ pub struct InvertedIndexBuilder {
     src_store: Option<Arc<dyn IndexStore>>,
     progress: Arc<dyn IndexBuildProgress>,
     deleted_fragments: RoaringBitmap,
+    /// The column documents' identities are written under, derived from the
+    /// `index_version` the build will be committed at (see
+    /// [`Self::at_index_version`]). Defaults to the row-address domain every
+    /// fresh build is committed in, so only a build that will be labelled a
+    /// pre-migration version has to say so.
+    identity_column: &'static str,
 }
 
 impl InvertedIndexBuilder {
     pub fn new(params: InvertedIndexParams) -> Self {
-        Self::new_with_fragment_mask(params, None)
+        Self::from_existing_index(
+            params,
+            None,
+            Vec::new(),
+            TokenSetFormat::default(),
+            None,
+            RoaringBitmap::new(),
+        )
     }
 
+    /// Build a complete segment with no fragment mask. Passing a mask causes
+    /// build operations to fail because shared UUID builds have been retired.
+    #[deprecated(note = "Use InvertedIndexBuilder::new for independent FTS segments")]
     pub fn new_with_fragment_mask(params: InvertedIndexParams, fragment_mask: Option<u64>) -> Self {
         Self::from_existing_index(
             params,
@@ -237,12 +272,10 @@ impl InvertedIndexBuilder {
         )
     }
 
-    /// Creates an InvertedIndexBuilder from existing index with fragment filtering.
-    /// This method is used to create a builder from an existing index while applying
-    /// fragment-based filtering for distributed indexing scenarios.
-    /// fragment_mask Optional mask with fragment_id in high 32 bits for filtering.
-    /// Constructed as `(fragment_id as u64) << 32`.
-    /// When provided, ensures that generated IDs belong to the specified fragment.
+    /// Create a builder from existing complete segment partitions.
+    ///
+    /// Pass `None` for `fragment_mask`; shared UUID build masks are rejected
+    /// before any build or remap writes are performed.
     pub fn from_existing_index(
         params: InvertedIndexParams,
         store: Option<Arc<dyn IndexStore>>,
@@ -256,6 +289,7 @@ impl InvertedIndexBuilder {
             params,
             partitions,
             new_partitions: Vec::new(),
+            partition_ids: Arc::new(AtomicU64::new(0)),
             src_store: store,
             token_set_format,
             fragment_mask,
@@ -263,7 +297,35 @@ impl InvertedIndexBuilder {
             posting_tail_codec: format_version.posting_tail_codec(),
             progress: noop_progress(),
             deleted_fragments,
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Build a segment that will be committed at `index_version`, which decides
+    /// the column documents' identities are written under.
+    ///
+    /// Taking the version rather than the column is what keeps the two from
+    /// being chosen in different places and disagreeing -- see
+    /// [`InvertedIndexPlugin::identity_column_for_version`](crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version).
+    pub fn at_index_version(mut self, index_version: u32) -> Self {
+        self.identity_column =
+            crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                index_version,
+            );
+        self
+    }
+
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
+    }
+
+    fn validate_build(&self) -> Result<()> {
+        if let Some(mask) = self.fragment_mask {
+            return Err(Error::invalid_input(format!(
+                "FTS fragment_mask {mask} is no longer supported. Build independent segments."
+            )));
+        }
+        validate_format_version_block_size(self.format_version, self.params.block_size)
     }
 
     pub fn with_posting_tail_codec(mut self, posting_tail_codec: PostingTailCodec) -> Self {
@@ -292,13 +354,29 @@ impl InvertedIndexBuilder {
         self
     }
 
+    pub(super) fn into_created_index(
+        self,
+        files: Vec<IndexFile>,
+        index_version: u32,
+    ) -> Result<CreatedIndex> {
+        // The stored tokenizer parameters omit the posting format. Report the version
+        // this builder wrote, including when it preserved a non-default source format.
+        let params = self.params.format_version(self.format_version);
+        let details = pbold::InvertedIndexDetails::try_from(&params)?;
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&details)?,
+            index_version,
+            files,
+        })
+    }
+
     pub async fn update(
         &mut self,
         new_data: SendableRecordBatchStream,
         dest_store: &dyn IndexStore,
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<Vec<IndexFile>> {
-        validate_format_version_block_size(self.format_version, self.params.block_size)?;
+        self.validate_build()?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
 
@@ -315,7 +393,7 @@ impl InvertedIndexBuilder {
         self.progress
             .stage_start("tokenize_docs", None, "rows")
             .await?;
-        let mut files = self.update_index(new_data, dest_store).await?;
+        let files = self.update_index(new_data, dest_store).await?;
 
         if let Some(
             OldIndexDataFilter::Fragments { to_remove, .. }
@@ -326,45 +404,17 @@ impl InvertedIndexBuilder {
         }
 
         self.progress.stage_complete("tokenize_docs").await?;
-        files.extend(self.write(dest_store).await?);
-        Ok(files)
+        let options = if self.partitions.is_empty() {
+            FinalizeOptions::copy_only()
+        } else {
+            FinalizeOptions::default()
+        };
+        self.write(dest_store, files, options).await
     }
 
     pub async fn update_from_segments(
         &mut self,
         new_data: SendableRecordBatchStream,
-        dest_store: &dyn IndexStore,
-        old_segments: &[Arc<InvertedIndex>],
-        old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
-    ) -> Result<Vec<IndexFile>> {
-        validate_format_version_block_size(self.format_version, self.params.block_size)?;
-        let schema = new_data.schema();
-        let doc_col = schema.field(0).name();
-
-        if self.params.lance_tokenizer.is_none() {
-            let field = schema.column_with_name(doc_col).expect_ok()?.1;
-            let doc_type = DocType::try_from(field)?;
-            self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
-        }
-
-        let mut files = self
-            .merge_existing_segments(dest_store, old_segments, old_data_filters)
-            .await?;
-
-        let new_data = document_input(new_data, doc_col)?;
-
-        self.progress
-            .stage_start("tokenize_docs", None, "rows")
-            .await?;
-        files.extend(self.update_index(new_data, dest_store).await?);
-        self.progress.stage_complete("tokenize_docs").await?;
-
-        files.extend(self.write(dest_store).await?);
-        Ok(files)
-    }
-
-    async fn merge_existing_segments(
-        &mut self,
         dest_store: &dyn IndexStore,
         old_segments: &[Arc<InvertedIndex>],
         old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
@@ -377,86 +427,397 @@ impl InvertedIndexBuilder {
                 old_data_filters.len()
             )));
         }
+        let total = old_segments
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        let sources = futures::stream::iter(
+            old_segments
+                .iter()
+                .cloned()
+                .zip(old_data_filters.iter().cloned())
+                .map(Ok),
+        );
+        self.update_from_source_stream(new_data, dest_store, sources.boxed(), Some(total))
+            .await
+    }
+
+    pub(super) async fn update_from_source_stream(
+        &mut self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+    ) -> Result<Vec<IndexFile>> {
+        self.validate_build()?;
+        let schema = new_data.schema();
+        let doc_col = schema.field(0).name();
+
+        if self.params.lance_tokenizer.is_none() {
+            let field = schema.column_with_name(doc_col).expect_ok()?.1;
+            let doc_type = DocType::try_from(field)?;
+            self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
+        }
+
+        let (mut files, packed_partitions) = self
+            .merge_existing_segments(dest_store, sources, total_partitions)
+            .await?;
+        let post_merge_partitions = self.new_partitions.len();
+
+        let new_data = document_input(new_data, doc_col)?;
+
+        self.progress
+            .stage_start("tokenize_docs", None, "rows")
+            .await?;
+        files.extend(self.update_index(new_data, dest_store).await?);
+        self.progress.stage_complete("tokenize_docs").await?;
+
+        // `merge_existing_segments` already packs source partitions up to the
+        // decoded memory budget. When `new_data` adds no partitions, skip the
+        // redundant second consolidation pass completely; when `new_data` does
+        // add partitions, only consolidate new partitions plus any under-filled
+        // merge tail instead of re-decoding already-packed merged partitions.
+        let finalize_options = if self.new_partitions.len() == post_merge_partitions {
+            FinalizeOptions::copy_only()
+        } else {
+            FinalizeOptions::default()
+        };
+        self.write_with_packed_partitions(dest_store, files, finalize_options, &packed_partitions)
+            .await
+    }
+
+    async fn merge_existing_segments(
+        &mut self,
+        dest_store: &dyn IndexStore,
+        mut sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+    ) -> Result<(Vec<IndexFile>, BTreeSet<u64>)> {
         let num_workers = resolve_num_workers(&self.params);
-        let memory_limit_bytes = resolve_worker_memory_limit_bytes(&self.params, num_workers);
+        let policy = resolve_build_memory_policy(&self.params, num_workers);
+        let total_budget_bytes =
+            finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes);
+        let (_, group_max_decoded_bytes) =
+            consolidation_limits(policy.worker_memory_limit_bytes, total_budget_bytes);
+        let memory_limit_bytes = if let Some(cgroup_limit) = policy.constrained_cgroup_limit {
+            if self.params.memory_limit_mb.is_none() {
+                group_max_decoded_bytes
+            } else {
+                policy
+                    .worker_memory_limit_bytes
+                    .min((cgroup_limit / 16).max(1))
+            }
+        } else {
+            policy.worker_memory_limit_bytes
+        };
+        let dest_store = bounded_write_store(dest_store, &policy)?;
+        let read_chunk_target_bytes =
+            constrained_posting_read_chunk_target_bytes(policy.constrained_cgroup_limit);
         let mut merged: Option<InnerBuilder> = None;
         let mut files = Vec::new();
-        for (index, old_data_filter) in old_segments.iter().zip(old_data_filters) {
+        let mut packed_partitions = BTreeSet::new();
+        self.progress
+            .stage_start("merge_fts_partitions", total_partitions, "partitions")
+            .await?;
+        let mut processed = 0;
+        while let Some((index, old_data_filter)) = sources.try_next().await? {
             if old_data_filter.is_none() {
                 self.deleted_fragments
                     .extend(index.deleted_fragments().iter());
             }
-            for partition in &index.partitions {
-                let mut partition_builder = partition.as_ref().clone().into_builder().await?;
-                if let Some(filter) = old_data_filter {
+            let partitions = match Arc::try_unwrap(index) {
+                Ok(owned) => owned.partitions,
+                Err(shared) => shared.partitions.clone(),
+            };
+            for partition in partitions {
+                let partition = Arc::unwrap_or_clone(partition);
+                let estimated_incoming = estimate_partition_decoded_bytes(&partition);
+
+                if estimated_incoming >= memory_limit_bytes && !partition.is_legacy() {
+                    let mut reserved_output_id: Option<u64> = None;
+                    let format_matches = partition.format_version().ok()
+                        == Some(self.format_version)
+                        && partition.inverted_list.block_size() == self.params.block_size
+                        && partition.token_set_format() == self.token_set_format
+                        && partition.docs.identity_column() == self.identity_column;
+                    if format_matches
+                        && partition
+                            .can_copy_unchanged(old_data_filter.as_ref())
+                            .await?
+                    {
+                        if policy.write_options.sequential_writes
+                            && let Some(accumulated) = merged.take()
+                        {
+                            let flushed_id = self
+                                .write_new_partition_with_options(
+                                    dest_store.as_ref(),
+                                    accumulated,
+                                    policy.write_options,
+                                    &mut files,
+                                )
+                                .await?;
+                            packed_partitions.insert(flushed_id);
+                        }
+                        let new_id = self
+                            .partition_id_allocator()
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let old_id = partition.id();
+                        let source_store = partition.store_arc();
+                        let mut copied_files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
+                        let mut copy_not_supported = false;
+                        for suffix in PARTITION_FILE_SUFFIXES {
+                            // Unchanged postings can be copied. Covering values are
+                            // gathered against the pinned merge snapshot.
+                            if suffix == DOCS_FILE
+                                && let Some(columns) = document_columns(dest_store.as_ref())
+                            {
+                                let reader =
+                                    source_store.open_index_file(&doc_file_path(old_id)).await?;
+                                copied_files.push(
+                                    refresh_covering_documents(
+                                        reader.as_ref(),
+                                        partition.docs.identity_column(),
+                                        columns,
+                                        dest_store.as_ref(),
+                                        &doc_file_path(new_id),
+                                    )
+                                    .await?,
+                                );
+                                continue;
+                            }
+                            match source_store
+                                .copy_index_file_to_with_observer(
+                                    &partition_file_path(old_id, suffix),
+                                    &partition_file_path(new_id, suffix),
+                                    dest_store.as_ref(),
+                                    self.progress.copy_observer(),
+                                )
+                                .await
+                            {
+                                Ok(file) => copied_files.push(file),
+                                Err(Error::NotSupported { .. }) => {
+                                    copy_not_supported = true;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        if !copy_not_supported {
+                            drop(partition);
+                            files.extend(copied_files);
+                            self.new_partitions.push(new_id);
+                            packed_partitions.insert(new_id);
+                            processed += 1;
+                            self.progress
+                                .stage_progress("merge_fts_partitions", processed)
+                                .await?;
+                            continue;
+                        }
+                        // Custom stores that only implement same-name `copy_index_file`
+                        // return `NotSupported` for renamed copies; clean up any
+                        // partial files and fall back to the bounded streaming rewrite.
+                        if !copied_files.is_empty() {
+                            let partial_paths = copied_files.into_iter().map(|f| f.path).collect();
+                            delete_index_files_best_effort(&dest_store, partial_paths).await;
+                        }
+                        reserved_output_id = Some(new_id);
+                    }
+
+                    let can_stream_rewrite = partition.inverted_list.posting_tail_codec()
+                        == self.format_version.posting_tail_codec()
+                        && partition.inverted_list.block_size() == self.params.block_size
+                        && partition.token_set_format() == self.token_set_format
+                        && partition.docs.identity_column() == self.identity_column
+                        && validate_format_version_block_size(
+                            self.format_version,
+                            self.params.block_size,
+                        )
+                        .is_ok();
+                    if can_stream_rewrite {
+                        if let Some(accumulated) = merged.take() {
+                            let flushed_id = self
+                                .write_new_partition_with_options(
+                                    dest_store.as_ref(),
+                                    accumulated,
+                                    policy.write_options,
+                                    &mut files,
+                                )
+                                .await?;
+                            packed_partitions.insert(flushed_id);
+                        }
+                        let new_id = reserved_output_id.unwrap_or_else(|| {
+                            self.partition_id_allocator()
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        });
+                        if let Some(rewritten_files) = partition
+                            .stream_filter_rewrite_to(
+                                dest_store.as_ref(),
+                                new_id,
+                                &posting_file_path(new_id),
+                                &token_file_path(new_id),
+                                &doc_file_path(new_id),
+                                self.format_version,
+                                old_data_filter.as_ref(),
+                                policy.write_options.posting_batch_bytes,
+                                *LANCE_FTS_POSTING_BATCH_ROWS,
+                                read_chunk_target_bytes,
+                            )
+                            .await?
+                        {
+                            self.new_partitions.push(new_id);
+                            packed_partitions.insert(new_id);
+                            files.extend(rewritten_files);
+                        }
+                        processed += 1;
+                        self.progress
+                            .stage_progress("merge_fts_partitions", processed)
+                            .await?;
+                        continue;
+                    }
+                }
+
+                // Flush accumulated state before decoding the incoming partition
+                // whenever the estimated combined size or doc count would exceed
+                // the budget, avoiding holding two full builders at once.
+                if let Some(accumulated) = merged.as_ref() {
+                    let would_exceed_estimated =
+                        accumulated.memory_size().saturating_add(estimated_incoming)
+                            >= memory_limit_bytes;
+                    let would_exceed_docs =
+                        accumulated.docs.len().saturating_add(partition.docs.len())
+                            > u32::MAX as usize;
+                    if would_exceed_estimated || would_exceed_docs {
+                        let accumulated = merged.take().expect("checked Some above");
+                        let flushed_id = self
+                            .write_new_partition_with_options(
+                                dest_store.as_ref(),
+                                accumulated,
+                                policy.write_options,
+                                &mut files,
+                            )
+                            .await?;
+                        packed_partitions.insert(flushed_id);
+                    }
+                }
+
+                let mut partition_builder = partition
+                    .into_builder_for_format(self.format_version)
+                    .await?;
+                if let Some(filter) = &old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
-                if partition_builder.is_empty() {
-                    continue;
-                }
-                match merged.take() {
-                    Some(mut accumulated) => {
-                        let would_exceed_memory = accumulated
-                            .memory_size()
-                            .saturating_add(partition_builder.memory_size())
-                            >= memory_limit_bytes;
-                        let would_exceed_doc_ids = accumulated
-                            .docs
-                            .len()
-                            .saturating_add(partition_builder.docs.len())
-                            > u32::MAX as usize;
-                        if would_exceed_memory || would_exceed_doc_ids {
-                            merged = Some(partition_builder);
-                            files.extend(self.write_new_partition(dest_store, accumulated).await?);
-                        } else {
-                            // `merge_from` remaps token ids into a unified
-                            // dictionary and concatenates posting lists across
-                            // builders holding up to LANCE_FTS_PARTITION_SIZE of
-                            // state, so it runs for seconds at a time. Inline it
-                            // would occupy a runtime worker for that whole span,
-                            // starving the tasks driving in-flight uploads; the
-                            // upload's whole-request timeout keeps running while
-                            // its task waits to be polled. The builder is moved
-                            // in and handed back so ownership survives the hop.
-                            accumulated = spawn_cpu(move || {
+                if !partition_builder.is_empty() {
+                    match merged.take() {
+                        Some(mut accumulated) => {
+                            let would_exceed_memory = accumulated
+                                .memory_size()
+                                .saturating_add(partition_builder.memory_size())
+                                >= memory_limit_bytes;
+                            let would_exceed_doc_ids = accumulated
+                                .docs
+                                .len()
+                                .saturating_add(partition_builder.docs.len())
+                                > u32::MAX as usize;
+                            if would_exceed_memory || would_exceed_doc_ids {
+                                merged = Some(partition_builder);
+                                let flushed_id = self
+                                    .write_new_partition_with_options(
+                                        dest_store.as_ref(),
+                                        accumulated,
+                                        policy.write_options,
+                                        &mut files,
+                                    )
+                                    .await?;
+                                packed_partitions.insert(flushed_id);
+                            } else if policy.write_options.sequential_writes {
+                                // Under constrained cgroups, writes are serialized and
+                                // builders are small (<= 16 MiB), so merging inline
+                                // avoids bouncing builder allocations across extra
+                                // rayon thread arenas.
                                 accumulated.merge_from(partition_builder)?;
-                                Result::Ok(accumulated)
-                            })
-                            .await?;
-                            merged = Some(accumulated);
+                                merged = Some(accumulated);
+                            } else {
+                                // `merge_from` remaps token ids into a unified
+                                // dictionary and concatenates posting lists across
+                                // builders holding up to LANCE_FTS_PARTITION_SIZE of
+                                // state, so it runs for seconds at a time. Inline it
+                                // would occupy a runtime worker for that whole span,
+                                // starving the tasks driving in-flight uploads; the
+                                // upload's whole-request timeout keeps running while
+                                // its task waits to be polled. The builder is moved
+                                // in and handed back so ownership survives the hop.
+                                accumulated = spawn_cpu(move || {
+                                    accumulated.merge_from(partition_builder)?;
+                                    Result::Ok(accumulated)
+                                })
+                                .await?;
+                                merged = Some(accumulated);
+                            }
                         }
+                        None => merged = Some(partition_builder),
                     }
-                    None => merged = Some(partition_builder),
+                    if let Some(accumulated) = merged.as_ref()
+                        && accumulated.memory_size() >= memory_limit_bytes
+                    {
+                        let accumulated = merged.take().expect("checked Some above");
+                        let flushed_id = self
+                            .write_new_partition_with_options(
+                                dest_store.as_ref(),
+                                accumulated,
+                                policy.write_options,
+                                &mut files,
+                            )
+                            .await?;
+                        packed_partitions.insert(flushed_id);
+                    }
                 }
+                processed += 1;
+                self.progress
+                    .stage_progress("merge_fts_partitions", processed)
+                    .await?;
             }
         }
 
         if let Some(builder) = merged {
-            files.extend(self.write_new_partition(dest_store, builder).await?);
+            let tail_is_packed = builder.memory_size() >= memory_limit_bytes;
+            let tail_id = self
+                .write_new_partition_with_options(
+                    dest_store.as_ref(),
+                    builder,
+                    policy.write_options,
+                    &mut files,
+                )
+                .await?;
+            if tail_is_packed {
+                packed_partitions.insert(tail_id);
+            }
         }
-        Ok(files)
+        self.progress.stage_complete("merge_fts_partitions").await?;
+        Ok((files, packed_partitions))
     }
 
-    async fn write_new_partition(
+    async fn write_new_partition_with_options(
         &mut self,
         dest_store: &dyn IndexStore,
         mut builder: InnerBuilder,
-    ) -> Result<Vec<IndexFile>> {
-        let partition_id = self.next_partition_id() | self.fragment_mask.unwrap_or(0);
+        write_options: PartitionWriteOptions,
+        files: &mut Vec<IndexFile>,
+    ) -> Result<u64> {
+        let partition_id = self
+            .partition_id_allocator()
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         builder.set_id(partition_id);
-        let files = builder
-            .write_to(dest_store, self.partition_write_target())
+        let partition_files = builder
+            .write_with_options(dest_store, write_options)
             .await?;
         self.new_partitions.push(partition_id);
-        Ok(files)
-    }
-
-    fn partition_write_target(&self) -> PartitionWriteTarget {
-        if self.fragment_mask.is_some() {
-            PartitionWriteTarget::Staged
-        } else {
-            PartitionWriteTarget::Final
-        }
+        files.extend(partition_files);
+        Ok(partition_id)
     }
 
     fn next_partition_id(&self) -> u64 {
@@ -468,6 +829,17 @@ impl InvertedIndexBuilder {
             .unwrap_or(0)
     }
 
+    fn partition_id_allocator(&self) -> Arc<AtomicU64> {
+        // A cancelled pipeline can still be draining an accepted write. Retain
+        // its reservations across retries, including retries on the ordinary
+        // path, so those writes cannot overwrite a new build's partition files.
+        self.partition_ids.fetch_max(
+            self.next_partition_id(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.partition_ids.clone()
+    }
+
     #[instrument(level = "debug", skip_all)]
     async fn update_index(
         &mut self,
@@ -475,25 +847,64 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
         let num_workers = resolve_num_workers(&self.params);
+        let worker_limit = resolve_worker_memory_limit_bytes(&self.params, num_workers);
+        let total_budget = self
+            .params
+            .memory_limit_mb
+            .map(|mib| mib.checked_mul(1 << 20))
+            .unwrap_or_else(|| worker_limit.checked_mul(num_workers as u64))
+            .ok_or_else(|| {
+                Error::invalid_input("FTS total worker memory budget overflow".to_string())
+            })?;
+        let config = pipeline::Config::from_env(total_budget, num_workers)?;
+        self.update_index_with_pipeline(stream, dest_store, config)
+            .await
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn update_index_with_pipeline(
+        &mut self,
+        stream: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        pipeline_config: Option<pipeline::Config>,
+    ) -> Result<Vec<IndexFile>> {
+        let num_workers = resolve_num_workers(&self.params);
+        let policy = resolve_build_memory_policy(&self.params, num_workers);
+        if let Some(config) = pipeline_config {
+            let budget = (config.run_memory_limit_bytes / 4).max(1).min(
+                policy
+                    .covering_read_bytes
+                    .unwrap_or(POSTING_BATCH_BYTES as u64),
+            );
+            let store = memory::with_covering_read_budget(dest_store.clone_arc(), Some(budget));
+            let output = pipeline::build(self, stream, store.as_ref(), config).await?;
+            self.new_partitions.extend(output.partitions);
+            return Ok(output.files);
+        }
         let tokenizer = self.params.build()?;
         let with_position = self.params.with_position;
-        let worker_memory_limit_bytes =
-            resolve_worker_memory_limit_bytes(&self.params, num_workers);
+        let worker_memory_limit_bytes = policy.worker_memory_limit_bytes;
+        let flush_semaphore = policy
+            .write_options
+            .sequential_writes
+            .then(|| Arc::new(tokio::sync::Semaphore::new(1)));
         let worker_config = IndexWorkerConfig {
             with_position,
             format_version: self.format_version,
-            fragment_mask: self.fragment_mask,
             token_set_format: self.token_set_format,
             worker_memory_limit_bytes,
+            single_doc_memory_limit_bytes: policy.single_doc_memory_limit_bytes,
+            write_options: policy.write_options,
             block_size: self.params.block_size,
             coordinate_rank: document_coordinate_rank(&stream.schema()),
+            identity_column: self.identity_column,
         };
-        let next_id = self.next_partition_id();
-        let id_alloc = Arc::new(AtomicU64::new(next_id));
+        let id_alloc = self.partition_id_allocator();
         let tokenized_count = Arc::new(AtomicU64::new(0));
         let (sender, receiver) = async_channel::bounded(num_workers);
-        let dest_store = dest_store.clone_arc();
+        let dest_store = bounded_write_store(dest_store, &policy)?;
         let mut index_tasks = JoinSet::new();
+        let stop = pipeline::Stop::default();
         for _ in 0..num_workers {
             let tokenizer = tokenizer.clone();
             let receiver: async_channel::Receiver<RecordBatch> = receiver.clone();
@@ -501,23 +912,43 @@ impl InvertedIndexBuilder {
             let id_alloc = id_alloc.clone();
             let progress = self.progress.clone();
             let tokenized_count = tokenized_count.clone();
-            index_tasks.spawn(async move {
-                let mut worker =
-                    IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
-                while let Ok(batch) = receiver.recv().await {
-                    let num_rows = batch.num_rows();
-                    worker.process_batch(batch).await?;
-                    let tokenized_count = tokenized_count
-                        .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
-                        + num_rows as u64;
-                    progress
-                        .stage_progress("tokenize_docs", tokenized_count)
-                        .await?;
-                    // A ready async-channel receiver does not consume Tokio's cooperative budget.
-                    tokio::task::yield_now().await;
+            let stop = stop.clone();
+            let flush_semaphore = flush_semaphore.clone();
+            index_tasks.spawn(capture_compute_concurrency(async move {
+                let result = async {
+                    let mut worker =
+                        IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
+                    worker.flush_semaphore = flush_semaphore;
+                    loop {
+                        let batch = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            batch = receiver.recv() => match batch {
+                                Ok(batch) => batch,
+                                Err(_) => break,
+                            },
+                        };
+                        let num_rows = batch.num_rows();
+                        worker.process_batch(batch).await?;
+                        let tokenized_count = tokenized_count
+                            .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
+                            + num_rows as u64;
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            result = progress.stage_progress("tokenize_docs", tokenized_count) => result?,
+                        }
+                        // A ready async-channel receiver does not consume Tokio's cooperative budget.
+                        tokio::task::yield_now().await;
+                    }
+                    worker.finish().await
                 }
-                worker.finish().await
-            });
+                .await;
+                if result.is_err() {
+                    stop.cancel();
+                }
+                result
+            }));
         }
 
         let index_build = async {
@@ -532,19 +963,46 @@ impl InvertedIndexBuilder {
             let mut total_num_rows = 0;
             let start = std::time::Instant::now();
             loop {
-                let batch = match stream.try_next().await {
+                let next_batch = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    batch = stream.try_next() => batch,
+                };
+                let batch = match next_batch {
                     Ok(Some(batch)) => batch,
                     Ok(None) => break,
                     Err(err) => {
                         drop(stream);
                         drop(sender);
-                        index_tasks.shutdown().await;
+                        stop.cancel();
+                        // A failed build can reclaim its output once we return. Let
+                        // pending writes finish instead of detaching their publication.
+                        while index_tasks.join_next().await.is_some() {}
                         return Err(err.into());
                     }
                 };
                 let num_rows = batch.num_rows();
 
-                if sender.send(batch).await.is_err() {
+                // Split oversized input batches with zero-copy Arrow slicing so
+                // single-batch streams fan out across all indexing workers
+                // instead of starving `num_workers - 1` cores.
+                const MAX_WORKER_BATCH_ROWS: usize = 4096;
+                let mut channel_closed = false;
+                if num_workers > 1 && num_rows > MAX_WORKER_BATCH_ROWS {
+                    let mut offset = 0usize;
+                    while offset < num_rows {
+                        let len = (num_rows - offset).min(MAX_WORKER_BATCH_ROWS);
+                        let slice = batch.slice(offset, len);
+                        if sender.send(slice).await.is_err() {
+                            channel_closed = true;
+                            break;
+                        }
+                        offset += len;
+                    }
+                } else if sender.send(batch).await.is_err() {
+                    channel_closed = true;
+                }
+                if channel_closed {
                     // this only happens if all workers have exited,
                     // so we don't return the send error here,
                     // avoiding hiding the real error from workers.
@@ -571,16 +1029,19 @@ impl InvertedIndexBuilder {
             let start = std::time::Instant::now();
             let mut tail_partitions = Vec::new();
             let mut files = Vec::new();
+            let mut first_error = None;
             while let Some(index_task) = index_tasks.join_next().await {
                 let output = match index_task {
                     Ok(Ok(output)) => output,
                     Ok(Err(err)) => {
-                        index_tasks.shutdown().await;
-                        return Err(err);
+                        stop.cancel();
+                        first_error.get_or_insert(err);
+                        continue;
                     }
                     Err(err) => {
-                        index_tasks.shutdown().await;
-                        return Err(err.into());
+                        stop.cancel();
+                        first_error.get_or_insert(err.into());
+                        continue;
                     }
                 };
                 self.new_partitions.extend(output.partitions);
@@ -589,26 +1050,56 @@ impl InvertedIndexBuilder {
                     tail_partitions.push(tail_partition);
                 }
             }
-            let merged_tail_partitions =
-                merge_tail_partitions(tail_partitions, worker_memory_limit_bytes).await?;
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            let tail_merge_parallelism = if policy.write_options.sequential_writes {
+                1
+            } else {
+                get_num_compute_intensive_cpus().max(1)
+            };
+            let merged_tail_partitions = merge_tail_partitions_with_parallelism(
+                tail_partitions,
+                worker_memory_limit_bytes,
+                tail_merge_parallelism,
+            )
+            .await?;
             // Tail partitions hold most of the data when workers rarely hit the
             // flush threshold; writing them one at a time serializes the
             // posting-list compression of nearly the whole index behind a
-            // single producer thread. Compress and write them concurrently.
-            let write_target = self.partition_write_target();
+            // single producer thread. Compress and write them concurrently
+            // unless constrained-cgroup policy serializes partition writes.
+            let write_options = policy.write_options;
+            let tail_write_parallelism = if write_options.sequential_writes {
+                1
+            } else {
+                get_num_compute_intensive_cpus().clamp(1, 16)
+            };
             let mut tail_writes =
                 futures::stream::iter(merged_tail_partitions.into_iter().map(|mut builder| {
                     let dest_store = dest_store.clone();
                     async move {
                         let partition_id = builder.id();
-                        let files = builder.write_to(dest_store.as_ref(), write_target).await?;
+                        let files = builder
+                            .write_with_options(dest_store.as_ref(), write_options)
+                            .await?;
                         Result::Ok((partition_id, files))
                     }
                 }))
-                .buffer_unordered(get_num_compute_intensive_cpus().clamp(1, 16));
-            while let Some((partition_id, partition_files)) = tail_writes.try_next().await? {
-                self.new_partitions.push(partition_id);
-                files.extend(partition_files);
+                .buffer_unordered(tail_write_parallelism);
+            while let Some(result) = tail_writes.next().await {
+                match result {
+                    Ok((partition_id, partition_files)) => {
+                        self.new_partitions.push(partition_id);
+                        files.extend(partition_files);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             log::info!("wait workers indexing elapsed: {:?}", start.elapsed());
             Result::Ok(files)
@@ -624,7 +1115,8 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with(mapping.into(), src_store, dest_store).await
+        self.remap_with(mapping.into(), src_store, dest_store, &[])
+            .await
     }
 
     /// Remap through a translator whose payload may need reads, one
@@ -635,7 +1127,7 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with(mapping.as_ref(), src_store, dest_store)
+        self.remap_with(mapping.as_ref(), src_store, dest_store, &[])
             .await
     }
 
@@ -644,34 +1136,176 @@ impl InvertedIndexBuilder {
         mapping: RowAddrTranslatorRef<'_>,
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
+        covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
-        let mut files = Vec::new();
-        for part in self.partitions.iter() {
-            let part = InvertedPartition::load(
-                src_store.clone(),
-                *part,
-                None,
-                &LanceCache::no_cache(),
-                self.token_set_format,
-            )
-            .await?;
-            let mut builder = part.into_builder().await?;
-            builder.remap_with(mapping).await?;
-            files.extend(
-                builder
-                    .write_to(dest_store, self.partition_write_target())
-                    .await?,
-            );
-        }
-        if self.fragment_mask.is_none() {
-            files.push(self.write_metadata(dest_store, &self.partitions).await?);
+        self.validate_build()?;
+        let posting_schema = inverted_list_schema_for_version_with_block_size(
+            self.params.with_position,
+            self.format_version,
+            self.params.block_size,
+        );
+        let can_copy = !src_store.is_same_storage_binding(dest_store);
+        let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
+        let covering_read_bytes = if covered.is_empty() {
+            None
         } else {
-            // in distributed mode, the staged partition metadata is written by the worker
-            for &partition_id in &self.partitions {
-                files.push(self.write_part_metadata(dest_store, partition_id).await?);
+            policy.covering_read_bytes
+        };
+        let concurrency = self.remap_concurrency(&src_store, &policy).await;
+        let write_store = bounded_write_store(dest_store, &policy)?;
+        let write_store = write_store.as_ref();
+        let posting_schema = &posting_schema;
+        let (token_set_format, segment_format, segment_block_size) = (
+            self.token_set_format,
+            self.format_version,
+            self.params.block_size,
+        );
+        // Ordered, so files come out in partition order as in a sequential remap.
+        let mut partition_files = futures::stream::iter(self.partitions.iter().copied())
+            .map(|part_id| {
+                let src_store = src_store.clone();
+                async move {
+                    let mut files = Vec::new();
+                    let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
+                    let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                        reader: reader.clone(),
+                        fields: covered,
+                        removed: &[],
+                        batch_bytes: covering_read_bytes,
+                    });
+                    let mut docs = DocSet::load(reader, false, None).await?;
+                    let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
+                    if can_copy && docs.remap(&resolved).is_empty() {
+                        let posting_src = posting_file_path(part_id);
+                        let source_schema =
+                            Schema::from(src_store.open_index_file(&posting_src).await?.schema());
+                        // Keep the copy path for partitions already in the segment's
+                        // write format. Older distributed partitions can need a rewrite
+                        // even when every document keeps its slot.
+                        if source_schema == **posting_schema {
+                            drop(resolved);
+                            let token_src = token_file_path(part_id);
+                            let doc_dst = doc_file_path(part_id);
+                            let (posting_file, token_file, doc_file) = tokio::try_join!(
+                                src_store.copy_index_file_to(
+                                    &posting_src,
+                                    &posting_src,
+                                    dest_store
+                                ),
+                                src_store.copy_index_file_to(&token_src, &token_src, dest_store),
+                                InnerBuilder::write_docs_inner(
+                                    part_id,
+                                    docs.identity_column(),
+                                    dest_store,
+                                    &docs,
+                                    &doc_dst,
+                                    carried,
+                                    None,
+                                ),
+                            )?;
+                            files.extend([posting_file, token_file, doc_file]);
+                            return Result::Ok(files);
+                        }
+                    }
+                    drop(docs);
+
+                    // Decoding is CPU-bound; its own task lets partitions decode in parallel.
+                    let mut builder = spawn(async move {
+                        let part = InvertedPartition::load(
+                            src_store,
+                            part_id,
+                            None,
+                            &LanceCache::no_cache(),
+                            token_set_format,
+                        )
+                        .await?;
+                        let format_version =
+                            part.remap_format(segment_format, segment_block_size)?;
+                        part.into_builder_for_format(format_version).await
+                    })
+                    .await??;
+                    // The doc set is remapped here because `resolved` may borrow the
+                    // caller's mapping; the posting-list rewrite needs only `removed`.
+                    let removed = builder.docs.remap(&resolved);
+                    drop(resolved);
+                    let (mut builder, removed) = spawn_cpu(move || {
+                        builder.remove_docs_from_posting_lists(&removed);
+                        Result::Ok((builder, removed))
+                    })
+                    .await?;
+                    let schema = inverted_list_schema_for_version_with_block_size(
+                        builder.with_position,
+                        builder.format_version,
+                        builder.block_size,
+                    );
+                    let carried = carried.map(|columns| RemappedColumns {
+                        removed: &removed,
+                        ..columns
+                    });
+                    files.extend(
+                        builder
+                            .write_with_schema_and_options(
+                                write_store,
+                                schema,
+                                policy.write_options,
+                                carried,
+                                None,
+                            )
+                            .await?,
+                    );
+                    Result::Ok(files)
+                }
+            })
+            .buffered(concurrency);
+        let mut files = Vec::new();
+        while let Some(part_files) = partition_files.try_next().await? {
+            files.extend(part_files);
+        }
+        files.push(self.write_metadata(dest_store, &self.partitions).await?);
+        Ok(files)
+    }
+
+    /// Partitions to rewrite at once, within the compute limit (including a
+    /// caller's `with_compute_concurrency`). Each in-flight rewrite holds a
+    /// decoded partition with its translation map and write buffers, so the
+    /// finalize memory budget limits how many run; a policy that writes
+    /// sequentially keeps remap sequential. Sizing is best-effort: a layout it
+    /// cannot measure remaps one at a time.
+    async fn remap_concurrency(
+        &self,
+        src_store: &Arc<dyn IndexStore>,
+        policy: &FtsBuildMemoryPolicy,
+    ) -> usize {
+        if policy.write_options.sequential_writes {
+            return 1;
+        }
+        let max_partitions = get_num_compute_intensive_cpus().min(self.partitions.len());
+        if max_partitions <= 1 {
+            return 1;
+        }
+        let sizes = src_store
+            .list_files_with_sizes()
+            .await
+            .and_then(|files| partition_file_sizes(&self.partitions, &files));
+        match sizes {
+            Ok(sizes) => remap_concurrency(
+                max_partitions,
+                finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes),
+                // Merging holds two inputs where a rewrite holds one, so its
+                // measured working set bounds a rewrite conservatively.
+                estimated_merge_working_set_bytes(
+                    sizes
+                        .iter()
+                        .map(|partition| partition.stored_bytes)
+                        .max()
+                        .unwrap_or(0),
+                ),
+            ),
+            Err(error) => {
+                log::debug!("remapping one partition at a time: {error}");
+                1
             }
         }
-        Ok(files)
     }
 
     async fn write_metadata(
@@ -739,186 +1373,266 @@ impl InvertedIndexBuilder {
         writer.finish_with_metadata(metadata).await
     }
 
-    /// Write partition metadata file for a single partition
-    ///
-    /// In a distributed environment, each worker node can write partition metadata files for the partitions it processes,
-    /// which are then merged into a final metadata file using the `merge_metadata_files` function.
-    pub(crate) async fn write_part_metadata(
-        &self,
-        dest_store: &dyn IndexStore,
-        partition: u64,
-    ) -> Result<IndexFile> {
-        self.write_staged_metadata(dest_store, part_metadata_file_path(partition), &[partition])
-            .await
-    }
-
-    async fn write_staged_metadata(
-        &self,
-        dest_store: &dyn IndexStore,
-        file_name: String,
-        partitions: &[u64],
-    ) -> Result<IndexFile> {
-        validate_format_version_block_size(self.format_version, self.params.block_size)?;
-        let mut metadata = HashMap::from_iter(vec![
-            ("partitions".to_owned(), serde_json::to_string(&partitions)?),
-            ("params".to_owned(), serde_json::to_string(&self.params)?),
-            (
-                TOKEN_SET_FORMAT_KEY.to_owned(),
-                self.token_set_format.to_string(),
-            ),
-            (
-                POSTING_TAIL_CODEC_KEY.to_owned(),
-                self.posting_tail_codec.as_str().to_owned(),
-            ),
-            (
-                FTS_FORMAT_VERSION_KEY.to_owned(),
-                self.format_version.index_version().to_string(),
-            ),
-            (
-                POSTING_BLOCK_SIZE_KEY.to_owned(),
-                self.params.block_size.to_string(),
-            ),
-        ]);
-        // The build-time memory configuration is not part of the persisted
-        // params, but the finalize that consolidates these partitions sizes
-        // its work from it, so the staged metadata carries it along.
-        if let Some(memory_limit_mb) = self.params.memory_limit_mb {
-            metadata.insert(
-                STAGED_MEMORY_LIMIT_MB_KEY.to_owned(),
-                memory_limit_mb.to_string(),
-            );
-        }
-        if let Some(num_workers) = self.params.num_workers {
-            metadata.insert(STAGED_NUM_WORKERS_KEY.to_owned(), num_workers.to_string());
-        }
-        if self.params.with_position && self.format_version.uses_shared_position_stream() {
-            metadata.insert(
-                POSITIONS_LAYOUT_KEY.to_owned(),
-                POSITIONS_LAYOUT_SHARED_STREAM_V2.to_owned(),
-            );
-            metadata.insert(
-                POSITIONS_CODEC_KEY.to_owned(),
-                self.format_version
-                    .position_codec()
-                    .expect("shared positions require a codec")
-                    .as_str()
-                    .to_owned(),
-            );
-        }
-        let mut writer = dest_store
-            .new_index_file(&file_name, Arc::new(Schema::empty()))
-            .await?;
-        writer.finish_with_metadata(metadata).await
-    }
-
     async fn write_metadata_with_progress(
         &self,
         dest_store: &dyn IndexStore,
         partitions: &[u64],
     ) -> Result<Vec<IndexFile>> {
-        let total = Some(partitions.len().max(1) as u64);
-        let mut files = Vec::new();
         self.progress
-            .stage_start("write_metadata", total, "files")
+            .stage_start("write_metadata", Some(1), "files")
             .await?;
-        match self.fragment_mask {
-            None => {
-                files.push(self.write_metadata(dest_store, partitions).await?);
-                self.progress.stage_progress("write_metadata", 1).await?;
-            }
-            Some(fragment_mask) if partitions.is_empty() => {
-                // Root metadata is the finalization marker for the shared index directory. An
-                // empty shard must publish only staged metadata so sibling partitions are still
-                // finalized.
-                files.push(
-                    self.write_staged_metadata(
-                        dest_store,
-                        empty_part_metadata_file_path(fragment_mask),
-                        partitions,
-                    )
-                    .await?,
-                );
-                self.progress.stage_progress("write_metadata", 1).await?;
-            }
-            Some(_) => {
-                let mut completed = 0;
-                for &partition_id in partitions {
-                    files.push(self.write_part_metadata(dest_store, partition_id).await?);
-                    completed += 1;
-                    self.progress
-                        .stage_progress("write_metadata", completed)
-                        .await?;
-                }
-            }
-        }
+        let file = self.write_metadata(dest_store, partitions).await?;
+        self.progress.stage_progress("write_metadata", 1).await?;
         self.progress.stage_complete("write_metadata").await?;
-        Ok(files)
+        Ok(vec![file])
     }
 
-    async fn write(&self, dest_store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
+    async fn write(
+        &self,
+        dest_store: &dyn IndexStore,
+        files: Vec<IndexFile>,
+        options: FinalizeOptions,
+    ) -> Result<Vec<IndexFile>> {
+        let empty = BTreeSet::new();
+        self.write_with_packed_partitions(dest_store, files, options, &empty)
+            .await
+    }
+
+    async fn write_with_packed_partitions(
+        &self,
+        dest_store: &dyn IndexStore,
+        mut files: Vec<IndexFile>,
+        options: FinalizeOptions,
+        packed_partitions: &BTreeSet<u64>,
+    ) -> Result<Vec<IndexFile>> {
         let mut partitions = Vec::with_capacity(self.partitions.len() + self.new_partitions.len());
         partitions.extend_from_slice(&self.partitions);
         partitions.extend_from_slice(&self.new_partitions);
         partitions.sort_unstable();
 
-        self.progress
-            .stage_start(
-                "copy_partitions",
-                Some(partitions.len() as u64),
-                "partitions",
+        let obsolete = if options.consolidate_small_partitions {
+            self.consolidate_updated_partitions(
+                dest_store,
+                &mut partitions,
+                &mut files,
+                packed_partitions,
             )
-            .await?;
-        let mut copied = 0;
-        let mut files = Vec::new();
-        let target = self.partition_write_target();
-        for part in self.partitions.iter() {
-            files.push(
-                self.src_store
-                    .as_ref()
-                    .expect("existing partitions require a source store")
-                    .copy_index_file_to(
-                        &token_file_path(*part),
-                        &target.token_path(*part),
-                        dest_store,
-                    )
-                    .await?,
-            );
-            files.push(
-                self.src_store
-                    .as_ref()
-                    .expect("existing partitions require a source store")
-                    .copy_index_file_to(
-                        &posting_file_path(*part),
-                        &target.posting_path(*part),
-                        dest_store,
-                    )
-                    .await?,
-            );
-            files.push(
-                self.src_store
-                    .as_ref()
-                    .expect("existing partitions require a source store")
-                    .copy_index_file_to(&doc_file_path(*part), &target.doc_path(*part), dest_store)
-                    .await?,
-            );
-            copied += 1;
+            .await?
+        } else {
             self.progress
-                .stage_progress("copy_partitions", copied)
+                .stage_start(
+                    "copy_partitions",
+                    Some(partitions.len() as u64),
+                    "partitions",
+                )
                 .await?;
-        }
-        for _part in self.new_partitions.iter() {
-            copied += 1;
-            self.progress
-                .stage_progress("copy_partitions", copied)
-                .await?;
-        }
-        self.progress.stage_complete("copy_partitions").await?;
-
+            let mut copied = 0;
+            for part in &self.partitions {
+                let source = self
+                    .src_store
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("existing partitions require a source store"))?;
+                for suffix in PARTITION_FILE_SUFFIXES {
+                    files.push(
+                        source
+                            .copy_index_file_to_with_observer(
+                                &partition_file_path(*part, suffix),
+                                &partition_file_path(*part, suffix),
+                                dest_store,
+                                self.progress.copy_observer(),
+                            )
+                            .await?,
+                    );
+                }
+                copied += 1;
+                self.progress
+                    .stage_progress("copy_partitions", copied)
+                    .await?;
+            }
+            for _ in &self.new_partitions {
+                copied += 1;
+                self.progress
+                    .stage_progress("copy_partitions", copied)
+                    .await?;
+            }
+            self.progress.stage_complete("copy_partitions").await?;
+            Vec::new()
+        };
         files.extend(
             self.write_metadata_with_progress(dest_store, &partitions)
                 .await?,
         );
+        delete_index_files_best_effort(&dest_store.clone_arc(), obsolete).await;
         Ok(files)
+    }
+
+    async fn consolidate_updated_partitions(
+        &self,
+        dest_store: &dyn IndexStore,
+        partitions: &mut Vec<u64>,
+        files: &mut Vec<IndexFile>,
+        packed_partitions: &BTreeSet<u64>,
+    ) -> Result<Vec<String>> {
+        self.progress
+            .stage_start("copy_partitions", None, "partitions")
+            .await?;
+        let mut copied = 0;
+        let mut input_files = files.clone();
+        let mut source_partitions = BTreeSet::new();
+        for &id in &self.partitions {
+            let source = self
+                .src_store
+                .as_ref()
+                .ok_or_else(|| Error::internal("existing partitions require a source store"))?;
+            let mut source_files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
+            for suffix in PARTITION_FILE_SUFFIXES {
+                let path = partition_file_path(id, suffix);
+                let reader = source.open_index_file(&path).await?;
+                let Some(size_bytes) = reader.file_size_bytes() else {
+                    break;
+                };
+                source_files.push(IndexFile { path, size_bytes });
+            }
+            if source_files.len() == PARTITION_FILE_SUFFIXES.len() {
+                // Read merge inputs in their original store. Copying them to
+                // the destination first adds a full read/write pass on S3.
+                source_partitions.insert(id);
+                input_files.extend(source_files);
+            } else {
+                // Custom readers may not expose stored sizes. Preserve the
+                // previous copy path to obtain exact sizes for planning.
+                for suffix in PARTITION_FILE_SUFFIXES {
+                    let path = partition_file_path(id, suffix);
+                    let file = source
+                        .copy_index_file_to_with_observer(
+                            &path,
+                            &path,
+                            dest_store,
+                            self.progress.copy_observer(),
+                        )
+                        .await?;
+                    input_files.push(file.clone());
+                    files.push(file);
+                }
+                copied += 1;
+                self.progress
+                    .stage_progress("copy_partitions", copied)
+                    .await?;
+            }
+        }
+        let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
+        let memory_limit_bytes = policy.worker_memory_limit_bytes;
+        let total_budget_bytes = finalize_budget_bytes(&self.params, memory_limit_bytes);
+        let (candidate_max_stored_bytes, group_max_decoded_bytes) =
+            consolidation_limits(memory_limit_bytes, total_budget_bytes);
+        let candidate_ids: Vec<u64> = partitions
+            .iter()
+            .copied()
+            .filter(|id| !packed_partitions.contains(id))
+            .collect();
+        let plan = plan_finalize(
+            partition_file_sizes(&candidate_ids, &input_files)?,
+            candidate_max_stored_bytes,
+            group_max_decoded_bytes,
+            partitions.iter().copied().max().unwrap_or(0),
+        )?;
+        for &id in &plan.retained {
+            if source_partitions.contains(&id) {
+                let source = self
+                    .src_store
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("existing partitions require a source store"))?;
+                for suffix in PARTITION_FILE_SUFFIXES {
+                    let path = partition_file_path(id, suffix);
+                    files.push(
+                        source
+                            .copy_index_file_to_with_observer(
+                                &path,
+                                &path,
+                                dest_store,
+                                self.progress.copy_observer(),
+                            )
+                            .await?,
+                    );
+                }
+                copied += 1;
+                self.progress
+                    .stage_progress("copy_partitions", copied)
+                    .await?;
+            }
+        }
+        self.progress.stage_complete("copy_partitions").await?;
+        if plan.groups.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        *partitions = partitions
+            .iter()
+            .copied()
+            .filter(|id| packed_partitions.contains(id))
+            .chain(plan.retained)
+            .collect();
+        let total_files = plan
+            .groups
+            .iter()
+            .map(|group| group.members.len())
+            .sum::<usize>()
+            * PARTITION_FILE_SUFFIXES.len();
+        self.progress
+            .stage_start("remap_partition_files", Some(total_files as u64), "files")
+            .await?;
+        let mut progress = FileProgress {
+            completed: 0,
+            progress: self.progress.clone(),
+        };
+        let budget = FinalizeBudget::new(total_budget_bytes);
+        let mut obsolete = Vec::with_capacity(total_files);
+        for group in plan.groups {
+            for member in &group.members {
+                // Never delete files in the immutable source index. Only
+                // newly written or fallback-copied destination inputs expire.
+                if !source_partitions.contains(&member.old_id) {
+                    for suffix in PARTITION_FILE_SUFFIXES {
+                        obsolete.push(partition_file_path(member.old_id, suffix));
+                    }
+                }
+            }
+            let destination = bounded_write_store(dest_store, &policy)?;
+            let consolidate_memory_limit_bytes = if policy.constrained_cgroup_limit.is_some()
+                && self.params.memory_limit_mb.is_none()
+            {
+                group_max_decoded_bytes
+            } else {
+                memory_limit_bytes
+            };
+            let (ids, merged_files) = consolidate_group(
+                destination.clone(),
+                group,
+                &budget,
+                consolidate_memory_limit_bytes,
+                self.token_set_format,
+                self.format_version,
+                policy.write_options,
+                &mut progress,
+                match &self.src_store {
+                    Some(store) => ConsolidationSource::Incremental {
+                        store,
+                        partitions: &source_partitions,
+                    },
+                    None => ConsolidationSource::Stored(&destination),
+                },
+            )
+            .await?;
+            partitions.extend(ids);
+            files.extend(merged_files);
+        }
+        partitions.sort_unstable();
+        obsolete.sort_unstable();
+        files.retain(|file| obsolete.binary_search(&file.path).is_err());
+        self.progress
+            .stage_complete("remap_partition_files")
+            .await?;
+        Ok(obsolete)
     }
 }
 
@@ -941,6 +1655,12 @@ pub struct InnerBuilder {
     pub(super) tokens: TokenDictionary,
     pub(crate) posting_lists: Vec<PostingListBuilder>,
     pub(crate) docs: DocSet,
+    /// The column the documents' identities are written under, which follows
+    /// the `index_version` the build will be committed at. Defaults to
+    /// [`ROW_ADDR`] like [`InvertedIndexBuilder`]; the build sets it through
+    /// [`Self::with_identity_column`], and a partition reloaded for a rewrite
+    /// keeps the name its own file carries.
+    identity_column: &'static str,
 }
 
 impl InnerBuilder {
@@ -1004,7 +1724,16 @@ impl InnerBuilder {
             tokens: TokenDictionary::default(),
             posting_lists: Vec::new(),
             docs: DocSet::default(),
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Write the documents' identities under `identity_column` (see
+    /// [`DocSet::to_batch`]). Must agree with the `index_version` the finished
+    /// segment is committed with.
+    pub fn with_identity_column(mut self, identity_column: &'static str) -> Self {
+        self.identity_column = identity_column;
+        self
     }
 
     pub fn new_with_posting_tail_codec(
@@ -1080,28 +1809,37 @@ impl InnerBuilder {
 
     /// Remap through an in-memory mapping (the legacy entry point).
     pub async fn remap(&mut self, mapping: &RowAddrRemap) -> Result<()> {
-        self.remap_with(mapping.into()).await
+        self.remap_with(mapping.into()).await.map(|_| ())
     }
 
     /// Remap through a translator whose payload may need reads.
     pub async fn remap_streaming(&mut self, mapping: &RowAddrTranslator) -> Result<()> {
-        self.remap_with(mapping.as_ref()).await
+        self.remap_with(mapping.as_ref()).await.map(|_| ())
     }
 
-    pub(crate) async fn remap_with(&mut self, mapping: RowAddrTranslatorRef<'_>) -> Result<()> {
+    pub(crate) async fn remap_with(
+        &mut self,
+        mapping: RowAddrTranslatorRef<'_>,
+    ) -> Result<Vec<u32>> {
         // One partition's documents are the unit of translation.
         let mapping = mapping.resolve(self.docs.row_ids().iter().copied()).await?;
         // for the docs, we need to remove the rows that are removed from the doc set,
         // and update the row ids of the rows that are updated
         let removed = self.docs.remap(&mapping);
+        self.remove_docs_from_posting_lists(&removed);
+        Ok(removed)
+    }
 
+    /// Drop the `removed` doc ids (already removed from the doc set) from the
+    /// posting lists and tokens.
+    fn remove_docs_from_posting_lists(&mut self, removed: &[u32]) {
         // for the posting lists, we need to remap the doc ids:
         // - if the a row is removed, we need to shift the doc ids of the following rows
         // - if a row is updated (assigned a new row id), we don't need to do anything with the posting lists
         let mut token_id = 0;
         let mut removed_token_ids = Vec::new();
         self.posting_lists.retain_mut(|posting_list| {
-            posting_list.remap(&removed);
+            posting_list.remap(removed);
             let keep = !posting_list.is_empty();
             if !keep {
                 removed_token_ids.push(token_id as u32);
@@ -1112,8 +1850,6 @@ impl InnerBuilder {
 
         // for the tokens, remap the token ids if any posting list is empty
         self.tokens.remap(&removed_token_ids);
-
-        Ok(())
     }
 
     async fn filter_old_data(&mut self, filter: &OldIndexDataFilter) -> Result<()> {
@@ -1155,7 +1891,20 @@ impl InnerBuilder {
             tokens,
             posting_lists,
             docs,
+            identity_column,
         } = other;
+
+        // A merged partition writes one schema, and every partition in one
+        // operation is built at a single `index_version`, so the two names
+        // always agree. Checking rather than adopting one side is what stops a
+        // mismatch from being silently resolved into a segment whose column
+        // contradicts its version.
+        if self.identity_column != identity_column {
+            return Err(Error::index(format!(
+                "cannot merge partitions with mismatched document identity columns: {} vs {}",
+                self.identity_column, identity_column
+            )));
+        }
 
         if self.with_position != with_position {
             return Err(Error::index(format!(
@@ -1213,6 +1962,7 @@ impl InnerBuilder {
             )
         });
 
+        let mut scratch = super::index::PostingMergeScratch::default();
         for (token_id, posting_list) in posting_lists.into_iter().enumerate() {
             if posting_list.is_empty() {
                 continue;
@@ -1220,14 +1970,7 @@ impl InnerBuilder {
             let new_token_id = token_id_map[token_id];
             debug_assert_ne!(new_token_id, u32::MAX);
             let merged_posting = &mut self.posting_lists[new_token_id as usize];
-            posting_list.for_each_entry(|doc_id, freq, positions| {
-                let positions = match positions {
-                    Some(positions) => PositionRecorder::Position(positions.into()),
-                    None => PositionRecorder::Count(freq),
-                };
-                merged_posting.add(doc_id_offset + doc_id, positions);
-                Ok::<(), Error>(())
-            })?;
+            merged_posting.append_from(posting_list, doc_id_offset, &mut scratch)?;
         }
 
         Ok(())
@@ -1246,63 +1989,122 @@ impl InnerBuilder {
     }
 
     pub async fn write(&mut self, store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
-        self.write_to(store, PartitionWriteTarget::Final).await
+        self.write_with_options(store, PartitionWriteOptions::default())
+            .await
     }
 
-    async fn write_to(
+    async fn write_with_options(
         &mut self,
         store: &dyn IndexStore,
-        target: PartitionWriteTarget,
+        write_options: PartitionWriteOptions,
     ) -> Result<Vec<IndexFile>> {
-        let docs = Arc::new(std::mem::take(&mut self.docs));
-        let files = vec![
-            self.write_posting_lists(store, docs.clone(), &target.posting_path(self.id))
-                .await?,
-            self.write_tokens(store, &target.token_path(self.id))
-                .await?,
-            self.write_docs(store, docs, &target.doc_path(self.id))
-                .await?,
-        ];
-        Ok(files)
-    }
-
-    #[instrument(level = "debug", skip_all)]
-    async fn write_posting_lists(
-        &mut self,
-        store: &dyn IndexStore,
-        docs: Arc<DocSet>,
-        path: &str,
-    ) -> Result<IndexFile> {
-        let id = self.id;
-        let mut writer = store
-            .new_index_file(
-                path,
-                inverted_list_schema_for_version_with_block_size(
-                    self.with_position,
-                    self.format_version,
-                    self.block_size,
-                ),
-            )
-            .await?;
-        let posting_lists = std::mem::take(&mut self.posting_lists);
-
-        log::info!(
-            "writing {} posting lists of partition {}, with position {}",
-            posting_lists.len(),
-            id,
-            self.with_position
-        );
-        let with_position = self.with_position;
-        let format_version = self.format_version;
         let schema = inverted_list_schema_for_version_with_block_size(
             self.with_position,
             self.format_version,
             self.block_size,
         );
+        self.write_with_schema_and_options(store, schema, write_options, None, None)
+            .await
+    }
+
+    async fn write_with_schema_and_options(
+        &mut self,
+        store: &dyn IndexStore,
+        schema: SchemaRef,
+        write_options: PartitionWriteOptions,
+        carried: Option<RemappedColumns<'_>>,
+        max_covering_row_bytes: Option<&mut u64>,
+    ) -> Result<Vec<IndexFile>> {
+        let id = self.id;
+        let with_position = self.with_position;
+        let format_version = self.format_version;
+        let token_set_format = self.token_set_format;
+        let identity_column = self.identity_column;
+        let docs = Arc::new(std::mem::take(&mut self.docs));
+        let posting_lists = std::mem::take(&mut self.posting_lists);
+        let tokens = std::mem::take(&mut self.tokens);
+        let posting_path = posting_file_path(id);
+        let token_path = token_file_path(id);
+        let doc_path = doc_file_path(id);
+        let postings = Self::write_posting_lists_inner(
+            id,
+            with_position,
+            format_version,
+            posting_lists,
+            store,
+            docs.clone(),
+            &posting_path,
+            schema,
+            write_options,
+        );
+        let tokens = Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path);
+        let documents = Self::write_docs_inner(
+            id,
+            identity_column,
+            store,
+            &docs,
+            &doc_path,
+            carried,
+            max_covering_row_bytes,
+        );
+        if write_options.sequential_writes {
+            return Ok(vec![postings.await?, tokens.await?, documents.await?]);
+        }
+        // Keep sibling writes alive through a failure so the caller can safely
+        // reclaim the directory after the build returns.
+        let (postings, tokens, documents) = tokio::join!(postings, tokens, documents);
+        Ok(vec![postings?, tokens?, documents?])
+    }
+
+    #[cfg(test)]
+    async fn write_posting_lists(
+        &mut self,
+        store: &dyn IndexStore,
+        docs: Arc<DocSet>,
+        path: &str,
+        schema: SchemaRef,
+    ) -> Result<IndexFile> {
+        let posting_lists = std::mem::take(&mut self.posting_lists);
+        Self::write_posting_lists_inner(
+            self.id,
+            self.with_position,
+            self.format_version,
+            posting_lists,
+            store,
+            docs,
+            path,
+            schema,
+            PartitionWriteOptions::default(),
+        )
+        .await
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
+    async fn write_posting_lists_inner(
+        id: u64,
+        with_position: bool,
+        format_version: InvertedListFormatVersion,
+        posting_lists: Vec<PostingListBuilder>,
+        store: &dyn IndexStore,
+        docs: Arc<DocSet>,
+        path: &str,
+        schema: SchemaRef,
+        write_options: PartitionWriteOptions,
+    ) -> Result<IndexFile> {
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
+
+        log::info!(
+            "writing {} posting lists of partition {}, with position {}",
+            posting_lists.len(),
+            id,
+            with_position
+        );
         let docs_for_batches = docs.clone();
         let schema_for_batches = schema.clone();
         let batch_rows = *LANCE_FTS_POSTING_BATCH_ROWS;
-        let (tx, rx) = async_channel::bounded(*LANCE_FTS_WRITE_QUEUE_SIZE);
+        let posting_batch_bytes = write_options.posting_batch_bytes.max(1);
+        let (tx, rx) = async_channel::bounded(write_options.write_queue_size.max(1));
         // The producer builds posting-list batches on the CPU pool and hands them
         // to the writer through a bounded channel. Each batch is built inside its
         // own `spawn_cpu` call and dispatched with an async `send().await` instead
@@ -1338,8 +2140,8 @@ impl InnerBuilder {
                             format_version,
                         )?;
                         if batch_builder.len() >= batch_rows
-                            || (format_version == InvertedListFormatVersion::V3
-                                && batch_builder.payload_bytes() >= POSTING_BATCH_BYTES)
+                            || (format_version.uses_shared_position_stream()
+                                && batch_builder.payload_bytes() >= posting_batch_bytes)
                         {
                             batch = Some(batch_builder.finish()?);
                             break;
@@ -1400,10 +2202,14 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_tokens(&mut self, store: &dyn IndexStore, path: &str) -> Result<IndexFile> {
-        log::info!("writing tokens of partition {}", self.id);
-        let tokens = std::mem::take(&mut self.tokens);
-        let token_set_format = self.token_set_format;
+    async fn write_tokens_inner(
+        id: u64,
+        token_set_format: TokenSetFormat,
+        tokens: TokenDictionary,
+        store: &dyn IndexStore,
+        path: &str,
+    ) -> Result<IndexFile> {
+        log::info!("writing tokens of partition {}", id);
         // Sorting the tokens and building the FST takes seconds for a partition
         // with millions of tokens. Tail partitions are written concurrently from
         // one task, so doing it inline would serialize all of them.
@@ -1414,16 +2220,40 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_docs(
-        &mut self,
+    pub(super) async fn write_docs_inner(
+        id: u64,
+        identity_column: &'static str,
         store: &dyn IndexStore,
-        docs: Arc<DocSet>,
+        docs: &DocSet,
         path: &str,
+        carried: Option<RemappedColumns<'_>>,
+        mut max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<IndexFile> {
-        log::info!("writing docs of partition {}", self.id);
-        let batch = docs.to_batch()?;
-        let mut writer = store.new_index_file(path, batch.schema()).await?;
-        writer.write_record_batch(batch).await?;
+        log::info!("writing docs of partition {}", id);
+        let batch = docs.to_batch(identity_column)?;
+        if let Some(carried) = carried {
+            return write_remapped_docs(store, path, batch, docs.total_tokens_num(), carried).await;
+        }
+        let columns = document_columns(store);
+        let schema = columns
+            .map(|(columns, _)| columns.schema(&batch.schema()))
+            .unwrap_or_else(|| batch.schema());
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
+        if let Some((columns, budget)) = columns {
+            let batch_rows = memory::covering_batch_rows(&schema, budget);
+            for offset in (0..batch.num_rows()).step_by(batch_rows) {
+                let rows = (batch.num_rows() - offset).min(batch_rows);
+                let enriched = columns
+                    .append(batch.slice(offset, rows), schema.clone())
+                    .await?;
+                if let Some(bound) = max_covering_row_bytes.as_deref_mut() {
+                    *bound = (*bound).max(memory::max_covering_row_bytes(&enriched));
+                }
+                writer.write_record_batch(enriched).await?;
+            }
+        } else {
+            writer.write_record_batch(batch).await?;
+        }
         writer
             .finish_with_metadata(HashMap::from([(
                 super::documents::TOTAL_TOKENS_KEY.to_owned(),
@@ -1433,34 +2263,153 @@ impl InnerBuilder {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PartitionWriteTarget {
-    Final,
-    Staged,
+fn document_columns(store: &dyn IndexStore) -> Option<(&dyn FtsDocumentColumns, Option<u64>)> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .and_then(|store| store.fts_document_columns())
 }
 
-impl PartitionWriteTarget {
-    fn file_path(self, partition_id: u64, suffix: &str) -> String {
-        match self {
-            Self::Final => partition_file_path(partition_id, suffix),
-            Self::Staged => staged_partition_file_path(partition_id, suffix),
+/// The caller verified that every document keeps its original identity and ordinal.
+async fn refresh_covering_documents(
+    reader: &dyn crate::scalar::IndexReader,
+    identity: &'static str,
+    (columns, budget): (&dyn FtsDocumentColumns, Option<u64>),
+    store: &dyn IndexStore,
+    path: &str,
+) -> Result<IndexFile> {
+    let mut projection = vec![identity, NUM_TOKEN_COL];
+    projection.extend(
+        super::stored_document_coordinates(reader.schema())
+            .iter()
+            .map(|field| field.name.as_str()),
+    );
+    let scoring = Schema::from(&reader.schema().project(&projection)?);
+    // Start with fresh metadata so a previous snapshot cannot be attributed to new values.
+    let schema = columns.schema(&Schema::new(scoring.fields));
+    let mut writer = store.new_index_file(path, schema.clone()).await?;
+    let batch_rows = memory::covering_batch_rows(&schema, budget);
+    for offset in (0..reader.num_rows()).step_by(batch_rows) {
+        let end = (offset + batch_rows).min(reader.num_rows());
+        let batch = reader.read_range(offset..end, Some(&projection)).await?;
+        writer
+            .write_record_batch(columns.append(batch, schema.clone()).await?)
+            .await?;
+    }
+    // Token counts are unchanged. A source without the optional total still supports lazy stats.
+    let total_key = super::documents::TOTAL_TOKENS_KEY;
+    let metadata = reader
+        .schema()
+        .metadata
+        .get(total_key)
+        .map(|total| (total_key.to_owned(), total.clone()))
+        .into_iter()
+        .collect();
+    writer.finish_with_metadata(metadata).await
+}
+
+/// Partitions a remap may rewrite at once: up to `max_partitions`, while the
+/// largest one's estimated working set fits the budget. At least one, so a
+/// partition larger than the budget still makes progress.
+fn remap_concurrency(
+    max_partitions: usize,
+    budget_bytes: u64,
+    largest_working_set_bytes: u64,
+) -> usize {
+    let by_memory = budget_bytes / largest_working_set_bytes.max(1);
+    max_partitions
+        .min(usize::try_from(by_memory).unwrap_or(usize::MAX))
+        .max(1)
+}
+
+pub(super) struct RemappedColumns<'a> {
+    reader: Arc<dyn crate::scalar::IndexReader>,
+    removed: &'a [u32],
+    fields: &'a [i32],
+    batch_bytes: Option<u64>,
+}
+
+/// The same removed ordinals that compact the postings compact their values.
+/// Read in bounded source ranges, so gaps never cause a whole payload to load.
+async fn write_remapped_docs(
+    store: &dyn IndexStore,
+    path: &str,
+    docs: RecordBatch,
+    total_tokens: u64,
+    carried: RemappedColumns<'_>,
+) -> Result<IndexFile> {
+    let RemappedColumns {
+        reader,
+        removed,
+        fields,
+        batch_bytes,
+    } = carried;
+    if reader.num_rows() != docs.num_rows() + removed.len() {
+        return Err(Error::index(
+            "FTS remap document and posting populations differ",
+        ));
+    }
+    let declared = super::covering_document_fields(reader.schema(), fields).unwrap_or_default();
+    let mut out_fields = docs.schema().fields.to_vec();
+    let mut present = Vec::new();
+    let mut names = Vec::new();
+    for id in fields {
+        if let Some(&field) = declared.get(id) {
+            out_fields.push(Arc::new(arrow_schema::Field::from(field)));
+            present.push(id.to_string());
+            names.push(field.name.as_str());
         }
     }
-
-    fn token_path(self, partition_id: u64) -> String {
-        self.file_path(partition_id, TOKENS_FILE)
+    let mut metadata = docs.schema().metadata.clone();
+    if !present.is_empty() {
+        metadata.insert("covering_field_ids".to_string(), present.join(","));
+        if let Some(source) = reader.schema().metadata.get(super::COVERING_SOURCE) {
+            metadata.insert(super::COVERING_SOURCE.into(), source.clone());
+        }
     }
-
-    fn posting_path(self, partition_id: u64) -> String {
-        self.file_path(partition_id, INVERT_LIST_FILE)
+    let schema = Arc::new(Schema::new_with_metadata(out_fields, metadata));
+    let mut writer = store.new_index_file(path, schema.clone()).await?;
+    let mut output_offset = 0;
+    let mut discarded = removed.iter().copied().peekable();
+    let batch_rows = memory::covering_batch_rows(&schema, batch_bytes);
+    for start in (0..reader.num_rows()).step_by(batch_rows) {
+        let end = (start + batch_rows).min(reader.num_rows());
+        let keep = arrow_array::BooleanArray::from_iter(
+            (start..end).map(|ordinal| Some(discarded.next_if_eq(&(ordinal as u32)).is_none())),
+        );
+        let count = keep.true_count();
+        if count == 0 {
+            continue;
+        }
+        let mut columns = docs.slice(output_offset, count).columns().to_vec();
+        if !names.is_empty() {
+            let values = reader.read_range(start..end, Some(&names)).await?;
+            for name in &names {
+                let value = values
+                    .column_by_name(name)
+                    .ok_or_else(|| Error::index("FTS remap lost a declared payload field"))?;
+                columns.push(if count == keep.len() {
+                    value.clone()
+                } else {
+                    arrow_select::filter::filter(value.as_ref(), &keep)?
+                });
+            }
+        }
+        writer
+            .write_record_batch(RecordBatch::try_new(schema.clone(), columns)?)
+            .await?;
+        output_offset += count;
     }
-
-    fn doc_path(self, partition_id: u64) -> String {
-        self.file_path(partition_id, DOCS_FILE)
-    }
+    writer
+        .finish_with_metadata(HashMap::from([(
+            super::documents::TOTAL_TOKENS_KEY.to_owned(),
+            total_tokens.to_string(),
+        )]))
+        .await
 }
 
 struct IndexWorker {
+    identity_column: &'static str,
     tokenizer: Box<dyn LanceTokenizer>,
     dest_store: Arc<dyn IndexStore>,
     id_alloc: Arc<AtomicU64>,
@@ -1470,18 +2419,22 @@ struct IndexWorker {
     schema: SchemaRef,
     memory_size: u64,
     worker_memory_limit_bytes: u64,
+    single_doc_memory_limit_bytes: Option<u64>,
+    write_options: PartitionWriteOptions,
+    flush_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     total_doc_length: usize,
-    fragment_mask: Option<u64>,
     token_set_format: TokenSetFormat,
     token_ids: Vec<u32>,
     last_token_count: usize,
     coordinate_rank: usize,
+    run_sender: Option<pipeline::RunSender>,
 }
 
 struct TailPartition {
     builder: InnerBuilder,
 }
 
+#[derive(Default)]
 struct WorkerOutput {
     partitions: Vec<u64>,
     files: Vec<IndexFile>,
@@ -1497,11 +2450,13 @@ enum DocumentSource<'a> {
 struct IndexWorkerConfig {
     with_position: bool,
     format_version: InvertedListFormatVersion,
-    fragment_mask: Option<u64>,
     token_set_format: TokenSetFormat,
     worker_memory_limit_bytes: u64,
+    single_doc_memory_limit_bytes: Option<u64>,
+    write_options: PartitionWriteOptions,
     block_size: usize,
     coordinate_rank: usize,
+    identity_column: &'static str,
 }
 
 impl IndexWorker {
@@ -1552,16 +2507,17 @@ impl IndexWorker {
         );
 
         let mut builder = InnerBuilder::new_with_format_version_and_block_size(
-            id_alloc.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                | config.fragment_mask.unwrap_or(0),
+            id_alloc.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config.with_position,
             config.token_set_format,
             config.format_version,
             config.block_size,
-        );
+        )
+        .with_identity_column(config.identity_column);
         builder.docs = DocSet::with_coordinate_rank(config.coordinate_rank);
 
         Ok(Self {
+            identity_column: config.identity_column,
             tokenizer,
             dest_store,
             builder,
@@ -1571,12 +2527,15 @@ impl IndexWorker {
             schema,
             memory_size: 0,
             worker_memory_limit_bytes: config.worker_memory_limit_bytes,
+            single_doc_memory_limit_bytes: config.single_doc_memory_limit_bytes,
+            write_options: config.write_options,
+            flush_semaphore: None,
             total_doc_length: 0,
-            fragment_mask: config.fragment_mask,
             token_set_format: config.token_set_format,
             token_ids: Vec::new(),
             last_token_count: 0,
             coordinate_rank: config.coordinate_rank,
+            run_sender: None,
         })
     }
 
@@ -1589,7 +2548,7 @@ impl IndexWorker {
 
     async fn process_batch(&mut self, batch: RecordBatch) -> Result<()> {
         let doc_col = batch.column(0);
-        let row_id_col = batch[ROW_ID].as_primitive::<datatypes::UInt64Type>();
+        let row_id_col = batch[ROW_ADDR].as_primitive::<datatypes::UInt64Type>();
         let doc_index_columns = (0..self.coordinate_rank)
             .map(|rank| {
                 let column_name = doc_index_storage_column(rank);
@@ -1644,8 +2603,7 @@ impl IndexWorker {
             }
             data_type => {
                 return Err(Error::index(format!(
-                    "expect data type String, LargeString, List(String), or LargeList(String) but got {}",
-                    data_type
+                    "expected Utf8, LargeUtf8, Utf8View, or a List or LargeList of these types, got {data_type}"
                 )));
             }
         }
@@ -1660,11 +2618,10 @@ impl IndexWorker {
     ) -> Result<()> {
         let docs = doc_col.as_list::<Offset>();
         match docs.value_type() {
-            datatypes::DataType::Utf8 | datatypes::DataType::LargeUtf8 => {}
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
             data_type => {
                 return Err(Error::index(format!(
-                    "expect list item data type String or LargeString but got {}",
-                    data_type
+                    "expected list items of type Utf8, LargeUtf8, or Utf8View, got {data_type}"
                 )));
             }
         }
@@ -1731,11 +2688,16 @@ impl IndexWorker {
                 let block_size = builder.block_size;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
-                        let position = Self::checked_token_position(row_id, token.position)?;
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
+                        let position = match Self::checked_token_position(row_id, token.position) {
+                            Ok(position) => position,
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
+                        };
                         let token_id = builder.tokens.get_or_add(&token.text);
                         if token_id as usize == builder.posting_lists.len() {
                             let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
@@ -1758,21 +2720,34 @@ impl IndexWorker {
                             );
                         }
                         let posting_list = &mut builder.posting_lists[token_id as usize];
-                        let old_posting_memory_size = posting_list.size();
-                        if posting_list.add_occurrence(doc_id, position)? {
-                            token_ids.push(token_id);
+                        match posting_list.add_occurrence_with_size_delta(doc_id, position) {
+                            Ok((is_new_doc, delta)) => {
+                                if is_new_doc {
+                                    token_ids.push(token_id);
+                                }
+                                posting_memory_delta += delta;
+                            }
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
                         }
-                        let new_posting_memory_size = posting_list.size();
-                        posting_memory_delta +=
-                            new_posting_memory_size as i64 - old_posting_memory_size as i64;
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -1800,20 +2775,27 @@ impl IndexWorker {
                 let token_ids = &mut self.token_ids;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
                         let token_id = builder.tokens.get_or_add(&token.text);
                         token_ids.push(token_id);
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -1930,15 +2912,19 @@ impl IndexWorker {
         self.trim_temporary_buffers();
         self.adjust_tracked_memory_size(old_temporary_memory_size, self.temporary_memory_size());
 
-        if self.builder.docs.len() == 1 && self.memory_size > self.worker_memory_limit_bytes {
+        if let Some(single_doc_limit) = self.single_doc_memory_limit_bytes
+            && self.builder.docs.len() == 1
+            && self.memory_size > single_doc_limit
+        {
             return Err(Error::invalid_input(format!(
                 "single document row_id={} exceeds worker memory limit: {} > {} bytes",
-                row_id, self.memory_size, self.worker_memory_limit_bytes
+                row_id, self.memory_size, single_doc_limit
             )));
         }
 
         if self.builder.docs.len() as u32 == u32::MAX
-            || (!builder_was_empty && self.memory_size >= self.worker_memory_limit_bytes)
+            || (self.memory_size >= self.worker_memory_limit_bytes
+                && (!builder_was_empty || self.single_doc_memory_limit_bytes.is_none()))
         {
             self.flush().await?;
         }
@@ -1962,24 +2948,33 @@ impl IndexWorker {
         let block_size = self.builder.block_size;
         let mut replacement = InnerBuilder::new_with_format_version_and_block_size(
             self.id_alloc
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                | self.fragment_mask.unwrap_or(0),
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             with_position,
             self.token_set_format,
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(self.identity_column);
         replacement.docs = DocSet::with_coordinate_rank(self.coordinate_rank);
         let builder = std::mem::replace(&mut self.builder, replacement);
+        if let Some(sender) = &self.run_sender {
+            return sender.send(builder).await;
+        }
         let written_partition_id = builder.id();
         let mut builder = builder;
-        let target = if self.fragment_mask.is_some() {
-            PartitionWriteTarget::Staged
+        let _flush_permit = if let Some(semaphore) = &self.flush_semaphore {
+            Some(
+                semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::internal("FTS flush semaphore closed".to_owned()))?,
+            )
         } else {
-            PartitionWriteTarget::Final
+            None
         };
         let files = builder
-            .write_to(self.dest_store.as_ref(), target)
+            .write_with_options(self.dest_store.as_ref(), self.write_options)
             .await
             .map_err(|err| {
                 Error::execution(format!(
@@ -1993,6 +2988,16 @@ impl IndexWorker {
     }
 
     async fn finish(self) -> Result<WorkerOutput> {
+        if let Some(sender) = self.run_sender {
+            if !self.builder.docs.is_empty() || self.coordinate_rank > 0 {
+                sender.send(self.builder).await?;
+            }
+            return Ok(WorkerOutput {
+                partitions: self.partitions,
+                files: self.files,
+                tail_partition: None,
+            });
+        }
         let tail_partition = if self.builder.docs.is_empty() && self.coordinate_rank == 0 {
             None
         } else {
@@ -2298,43 +3303,20 @@ pub(crate) fn posting_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, INVERT_LIST_FILE)
 }
 
-pub(crate) fn doc_file_path(partition_id: u64) -> String {
+pub fn doc_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, DOCS_FILE)
 }
 
-pub(crate) fn part_metadata_file_path(partition_id: u64) -> String {
-    staged_partition_file_path(partition_id, METADATA_FILE)
-}
-
-fn empty_part_metadata_file_path(fragment_mask: u64) -> String {
-    format!("{STAGED_PARTITION_DIR}/part_empty_{fragment_mask}_{METADATA_FILE}")
-}
-
 const PARTITION_FILE_SUFFIXES: [&str; 3] = [TOKENS_FILE, INVERT_LIST_FILE, DOCS_FILE];
-const STAGED_PARTITION_DIR: &str = "staging";
-/// Staged partition metadata keys for the build-time memory configuration,
-/// which the persisted params leave out.
-const STAGED_MEMORY_LIMIT_MB_KEY: &str = "build_memory_limit_mb";
-const STAGED_NUM_WORKERS_KEY: &str = "build_num_workers";
 
 fn partition_file_path(partition_id: u64, suffix: &str) -> String {
     format!("part_{}_{}", partition_id, suffix)
 }
 
-fn staged_partition_file_path(partition_id: u64, suffix: &str) -> String {
-    format!(
-        "{}/{}",
-        STAGED_PARTITION_DIR,
-        partition_file_path(partition_id, suffix)
-    )
-}
-
-/// How [`merge_index_files_with_options`] turns a staged build into a
-/// readable index.
+/// Controls partition consolidation while completing an FTS segment.
 #[derive(Debug, Clone)]
 pub struct FinalizeOptions {
-    /// Merge small staged partitions while finalizing. Off keeps every staged
-    /// partition as its own final partition, a pure copy.
+    /// Merge small partitions when extending or merging an existing segment.
     pub consolidate_small_partitions: bool,
 }
 
@@ -2356,15 +3338,13 @@ impl FinalizeOptions {
 
 /// Planning estimate of decoded builder bytes per stored byte, as a ratio of
 /// `DECODED_PER_STORED_NUM / DECODED_PER_STORED_DEN`. Measured at 1.47-1.51
-/// on two corpora (positions on, v3 format). It sizes merge groups: a
-/// partition is a consolidation candidate while two of them are estimated to
-/// fit the worker limit together, so the candidate ceiling is
-/// `limit / (2 * ratio)`, and a group's members are estimated to fit the limit
-/// as one decoded builder. Partitions the build cut at the limit sit well
-/// above the ceiling and are copied. The stored size only plans; the decoded
-/// size is checked against the limit again while merging, as the build does
-/// when it splits partitions, and decoding itself cannot be interrupted, so
-/// the ceiling is what bounds one decode.
+/// on two corpora (positions on, v3 format). Partitions estimated below the
+/// effective target are candidates, including a larger partial partition
+/// that can still take a small tail. Candidates are packed into groups under
+/// that target; inputs at or above it are copied. Stored size only plans:
+/// decoded size is checked against the worker limit again while merging,
+/// and a group may produce multiple partitions. Decoding one input cannot be
+/// interrupted, so this estimate does not establish a hard memory cap.
 const DECODED_PER_STORED_NUM: u64 = 3;
 const DECODED_PER_STORED_DEN: u64 = 2;
 /// A merge group's working set is more than its decoded members: both inputs
@@ -2380,55 +3360,48 @@ fn estimated_decoded_bytes(stored_bytes: u64) -> u64 {
     stored_bytes.saturating_mul(DECODED_PER_STORED_NUM) / DECODED_PER_STORED_DEN
 }
 
+fn estimate_partition_decoded_bytes(partition: &InvertedPartition) -> u64 {
+    let posting_bytes = estimated_decoded_bytes(partition.inverted_list.posting_data_size_bytes());
+    let token_bytes = (partition.tokens.len() as u64).saturating_mul(64);
+    let doc_bytes = (partition.docs.len() as u64).saturating_mul(16);
+    posting_bytes
+        .saturating_add(token_bytes)
+        .saturating_add(doc_bytes)
+}
+
 fn estimated_merge_working_set_bytes(stored_bytes: u64) -> u64 {
     estimated_decoded_bytes(stored_bytes).saturating_mul(MERGE_WORKING_SET_NUM)
         / MERGE_WORKING_SET_DEN
 }
 
-/// Memory one finalize may hold across its copies and merge groups. The
-/// build's `memory_limit_mb`, carried in the staged metadata, is its own
-/// budget and bounds the finalize the same way. Without it the budget is one
-/// merge group's working set plus the copies, derived from the per-worker
-/// limit alone: the finalize host's core count says nothing about what the
-/// index needs.
 /// Bounds for planning merge groups: the largest stored size a consolidation
 /// candidate may have, and the largest estimated decoded size of one group.
 /// A group is planned to the worker limit, but its working set must also fit
-/// the whole finalize budget, which a build with fewer workers than the
-/// working-set factor makes the tighter bound; the candidate ceiling follows
-/// the same cap so two candidates always fit one group.
+/// the whole build budget, which a build with fewer workers than the
+/// working-set factor makes the tighter bound. The candidate ceiling follows
+/// this effective target; candidates that cannot share a group are copied.
 fn consolidation_limits(memory_limit_bytes: u64, total_budget_bytes: u64) -> (u64, u64) {
     let group_max_decoded_bytes =
         memory_limit_bytes.min(total_budget_bytes * MERGE_WORKING_SET_DEN / MERGE_WORKING_SET_NUM);
     let candidate_max_stored_bytes =
-        group_max_decoded_bytes * DECODED_PER_STORED_DEN / (2 * DECODED_PER_STORED_NUM);
+        group_max_decoded_bytes * DECODED_PER_STORED_DEN / DECODED_PER_STORED_NUM;
     (candidate_max_stored_bytes, group_max_decoded_bytes)
 }
 
 fn finalize_budget_bytes(params: &InvertedIndexParams, memory_limit_bytes: u64) -> u64 {
-    params
-        .memory_limit_mb
-        .map(|mb| mb << 20)
-        .unwrap_or_else(|| {
-            memory_limit_bytes.saturating_mul(MERGE_WORKING_SET_NUM / MERGE_WORKING_SET_DEN + 1)
-        })
+    resolve_finalize_budget_bytes(params, memory_limit_bytes)
 }
-/// Share of the memory budget copies may hold at once, leaving the rest for
-/// merge groups so neither starves the other.
-const COPY_MEMORY_BUDGET_PERCENT: u64 = 50;
-const MAX_CONCURRENT_PARTITION_COPIES: usize = 32;
 /// The memory budget is accounted in this granularity.
 const BUDGET_UNIT_SHIFT: u32 = 20;
 
-/// A staged partition as listed in the index directory.
+/// A partition as listed in the index directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StagedPartition {
     old_id: u64,
     stored_bytes: u64,
-    max_file_bytes: u64,
 }
 
-/// Staged partitions to decode and merge together, and the final ids reserved
+/// Partitions to decode and merge together, and the final ids reserved
 /// for whatever they produce: one per member, since the decoded memory guard
 /// may split the group back apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2439,22 +3412,19 @@ struct ConsolidationGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FinalizePlan {
-    /// `(old_id, new_id)` of the partitions copied as they are.
-    copies: Vec<(u64, u64)>,
+    retained: Vec<u64>,
     groups: Vec<ConsolidationGroup>,
 }
 
-/// Decide which staged partitions are copied and which are merged. Copied
-/// partitions take the lowest final ids in staged-id order, the same layout
-/// the pure copy produced; groups reserve the ids after them.
 fn plan_finalize(
     mut partitions: Vec<StagedPartition>,
     candidate_max_stored_bytes: u64,
     group_max_estimated_bytes: u64,
-) -> FinalizePlan {
+    max_partition_id: u64,
+) -> Result<FinalizePlan> {
     partitions.sort_by_key(|partition| partition.old_id);
     partitions.dedup_by_key(|partition| partition.old_id);
-    let (candidates, mut copies): (Vec<_>, Vec<_>) = partitions
+    let (candidates, mut retained): (Vec<_>, Vec<_>) = partitions
         .into_iter()
         .partition(|partition| partition.stored_bytes < candidate_max_stored_bytes);
 
@@ -2480,70 +3450,61 @@ fn plan_finalize(
     }
     // A lone candidate gains nothing from decoding.
     let (groups, singles): (Vec<_>, Vec<_>) = groups.into_iter().partition(|group| group.len() > 1);
-    copies.extend(singles.into_iter().flatten());
-    copies.sort_by_key(|partition| partition.old_id);
+    retained.extend(singles.into_iter().flatten());
+    retained.sort_by_key(|partition| partition.old_id);
 
-    let copies: Vec<(u64, u64)> = copies
-        .iter()
-        .enumerate()
-        .map(|(new_id, partition)| (partition.old_id, new_id as u64))
-        .collect();
-    let mut next_id = copies.len() as u64;
-    let groups = groups
+    let retained = retained
         .into_iter()
-        .map(|members| {
-            let reserved_ids = next_id..next_id + members.len() as u64;
-            next_id = reserved_ids.end;
-            ConsolidationGroup {
-                members,
-                reserved_ids,
-            }
-        })
+        .map(|partition| partition.old_id)
         .collect();
-    FinalizePlan { copies, groups }
+    // Inputs already occupy their final paths. Reserve new ids beyond all of
+    // them, including packed partitions excluded from the merge candidates.
+    let mut next_id = max_partition_id.checked_add(1);
+    let mut planned = Vec::with_capacity(groups.len());
+    for members in groups {
+        let overflow = || Error::index("FTS partition id overflow".to_owned());
+        let start = next_id.ok_or_else(overflow)?;
+        let end = start
+            .checked_add(members.len() as u64)
+            .ok_or_else(overflow)?;
+        planned.push(ConsolidationGroup {
+            members,
+            reserved_ids: start..end,
+        });
+        next_id = Some(end);
+    }
+    Ok(FinalizePlan {
+        retained,
+        groups: planned,
+    })
 }
 
-/// Progress of the single finalize stage, shared by every copy and merge
-/// task: counts are incremented and reported under one lock so the callback
-/// sees them in order.
 struct FileProgress {
-    completed: tokio::sync::Mutex<u64>,
+    completed: u64,
     progress: Arc<dyn IndexBuildProgress>,
 }
 
 impl FileProgress {
-    async fn advance(&self, files: u64) -> Result<()> {
-        let mut completed = self.completed.lock().await;
-        *completed += files;
+    async fn advance(&mut self, files: u64) -> Result<()> {
+        self.completed += files;
         self.progress
-            .stage_progress("remap_partition_files", *completed)
+            .stage_progress("remap_partition_files", self.completed)
             .await
     }
 }
 
-/// Memory and I/O the concurrent copies and merges of one finalize share.
-///
-/// The byte semaphore is FIFO: a merge group's reservation queued behind the
-/// copies holds every later copy reservation until it is admitted, so under a
-/// budget close to one group the finalize alternates between copy and merge
-/// phases rather than starving either.
+/// Memory reservations shared by partition consolidation groups.
 struct FinalizeBudget {
     bytes: Arc<tokio::sync::Semaphore>,
     total_units: u32,
-    copy_slots: Arc<tokio::sync::Semaphore>,
-    per_copy_bytes: u64,
 }
 
 impl FinalizeBudget {
-    fn new(total_bytes: u64, per_copy_bytes: u64) -> Self {
+    fn new(total_bytes: u64) -> Self {
         let total_units = Self::units_of(total_bytes, u32::MAX);
-        let copy_slots = ((total_bytes * COPY_MEMORY_BUDGET_PERCENT / 100) / per_copy_bytes.max(1))
-            .clamp(1, MAX_CONCURRENT_PARTITION_COPIES as u64) as usize;
         Self {
             bytes: Arc::new(tokio::sync::Semaphore::new(total_units as usize)),
             total_units,
-            copy_slots: Arc::new(tokio::sync::Semaphore::new(copy_slots)),
-            per_copy_bytes,
         }
     }
 
@@ -2576,14 +3537,6 @@ impl FinalizeBudget {
             permits: vec![permit],
             held_units: units,
         })
-    }
-
-    async fn copy_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        self.copy_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::internal("finalize copy pool closed".to_owned()))
     }
 }
 
@@ -2622,230 +3575,44 @@ impl BudgetLease {
     }
 }
 
-/// Finalize a staged build in place with the default options: copy or merge
-/// every staged partition into the index directory, publish the root
-/// metadata, then clear staging. See [`merge_index_files_with_options`] for
-/// the final file list.
+/// The shared UUID FTS finalizer has been retired. This method returns an error
+/// directing callers to the independent segment workflow.
+#[deprecated(note = "Build and commit independent FTS segments")]
 pub async fn merge_index_files(
-    object_store: &ObjectStore,
-    index_dir: &Path,
-    store: Arc<dyn IndexStore>,
-    progress: Arc<dyn IndexBuildProgress>,
+    _object_store: &ObjectStore,
+    _index_dir: &Path,
+    _store: Arc<dyn IndexStore>,
+    _progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<()> {
-    merge_index_files_with_options(
-        object_store,
-        index_dir,
-        store,
-        FinalizeOptions::default(),
-        progress,
-    )
-    .await?;
-    Ok(())
+    Err(Error::invalid_input(
+        "FTS shared UUID builds are no longer supported. Build and commit independent segments."
+            .to_string(),
+    ))
 }
 
-/// Finalize a staged build in place: copy or merge every staged partition
-/// into the index directory, publish the root metadata, then clear staging.
-///
-/// Returns the final index files. When the root metadata already exists the
-/// staged files are left alone except for a best-effort cleanup, and the
-/// listed final files are returned, so a retry after a lost reply still gets
-/// the real file list.
+/// The shared UUID FTS finalizer has been retired. This method returns an error
+/// directing callers to the independent segment workflow.
+#[deprecated(note = "Build and commit independent FTS segments")]
 pub async fn merge_index_files_with_options(
-    object_store: &ObjectStore,
-    index_dir: &Path,
-    store: Arc<dyn IndexStore>,
-    options: FinalizeOptions,
-    progress: Arc<dyn IndexBuildProgress>,
+    _object_store: &ObjectStore,
+    _index_dir: &Path,
+    _store: Arc<dyn IndexStore>,
+    _options: FinalizeOptions,
+    _progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
-    let index_files = list_index_files(object_store, index_dir).await?;
-    let metadata_path = index_dir.clone().join(METADATA_FILE);
-    if object_store.exists(&metadata_path).await? {
-        let (staged, finalized): (Vec<_>, Vec<_>) = index_files
-            .into_iter()
-            .partition(|file| is_staged_path(&file.path));
-        let staged: Vec<String> = staged.into_iter().map(|file| file.path).collect();
-        delete_index_files_best_effort(&store, staged).await;
-        return Ok(finalized);
-    }
-
-    let part_metadata_files = metadata_files(&index_files);
-    if part_metadata_files.is_empty() {
-        return Err(Error::invalid_input_source(
-            format!(
-                "No partition metadata files found in index directory: {}",
-                index_dir
-            )
-            .into(),
-        ));
-    }
-
-    finalize_staged_partitions(
-        object_store,
-        store,
-        &index_files,
-        &part_metadata_files,
-        options,
-        progress,
-    )
-    .await
+    Err(Error::invalid_input(
+        "FTS shared UUID builds are no longer supported. Build and commit independent segments."
+            .to_string(),
+    ))
 }
 
-/// Whether an index file path is under the staging directory of a build.
+/// Identify leftover intermediate files under an older index directory.
 pub fn is_staged_path(path: &str) -> bool {
-    path.starts_with(&format!("{STAGED_PARTITION_DIR}/"))
+    path.starts_with("staging/")
 }
 
-async fn list_index_files(object_store: &ObjectStore, index_dir: &Path) -> Result<Vec<IndexFile>> {
-    let mut index_files = Vec::new();
-    let mut list_stream = object_store.read_dir_all(index_dir, None);
-
-    while let Some(item) = list_stream.next().await {
-        match item {
-            Ok(meta) => {
-                let location = meta.location.as_ref().trim_start_matches('/');
-                let index_dir = index_dir.as_ref().trim_start_matches('/');
-                let relative_path = location
-                    .strip_prefix(index_dir)
-                    .map(|s| s.trim_start_matches('/').to_string())
-                    .unwrap_or_else(|| meta.location.filename().unwrap_or("").to_string());
-                index_files.push(IndexFile {
-                    path: relative_path,
-                    size_bytes: meta.size,
-                });
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    Ok(index_files)
-}
-
-fn metadata_files(index_files: &[IndexFile]) -> Vec<String> {
-    index_files
-        .iter()
-        .filter(|file| {
-            file.path
-                .starts_with(&format!("{}/part_", STAGED_PARTITION_DIR))
-                && file.path.ends_with("_metadata.lance")
-        })
-        .map(|file| file.path.clone())
-        .collect()
-}
-
-#[cfg(test)]
-async fn list_metadata_files(object_store: &ObjectStore, index_dir: &Path) -> Result<Vec<String>> {
-    let index_files = list_index_files(object_store, index_dir).await?;
-    let part_metadata_files = metadata_files(&index_files);
-    if part_metadata_files.is_empty() {
-        return Err(Error::invalid_input_source(
-            format!(
-                "No partition metadata files found in index directory: {}",
-                index_dir
-            )
-            .into(),
-        ));
-    }
-
-    Ok(part_metadata_files)
-}
-
-/// What the staged partition metadata files agree on.
-struct StagedMetadata {
-    partition_ids: Vec<u64>,
-    params: InvertedIndexParams,
-    token_set_format: TokenSetFormat,
-    format_version: InvertedListFormatVersion,
-    deleted_fragments: RoaringBitmap,
-}
-
-async fn read_staged_metadata(
-    store: &Arc<dyn IndexStore>,
-    part_metadata_files: &[String],
-    progress: &Arc<dyn IndexBuildProgress>,
-) -> Result<StagedMetadata> {
-    let mut partition_ids = Vec::new();
-    let mut params = None;
-    let mut token_set_format = None;
-    let mut format_version = None;
-    let mut deleted_fragments = RoaringBitmap::new();
-    progress
-        .stage_start(
-            "read_partition_metadata",
-            Some(part_metadata_files.len() as u64),
-            "files",
-        )
-        .await?;
-
-    for (idx, file_name) in part_metadata_files.iter().enumerate() {
-        let reader = store.open_index_file(file_name).await?;
-        let metadata = &reader.schema().metadata;
-
-        let partitions_str = metadata.get("partitions").ok_or(Error::index(format!(
-            "partitions not found in {}",
-            file_name
-        )))?;
-        let ids: Vec<u64> = serde_json::from_str(partitions_str)
-            .map_err(|e| Error::index(format!("Failed to parse partitions: {}", e)))?;
-        partition_ids.extend(ids);
-
-        if params.is_none() {
-            let params_str = metadata
-                .get("params")
-                .ok_or(Error::index(format!("params not found in {}", file_name)))?;
-            let mut parsed = serde_json::from_str::<InvertedIndexParams>(params_str)
-                .map_err(|e| Error::index(format!("Failed to parse params: {}", e)))?;
-            parsed.memory_limit_mb = metadata
-                .get(STAGED_MEMORY_LIMIT_MB_KEY)
-                .map(|value| value.parse::<u64>())
-                .transpose()
-                .map_err(|e| Error::index(format!("Failed to parse build memory limit: {e}")))?;
-            parsed.num_workers = metadata
-                .get(STAGED_NUM_WORKERS_KEY)
-                .map(|value| value.parse::<usize>())
-                .transpose()
-                .map_err(|e| Error::index(format!("Failed to parse build worker count: {e}")))?;
-            params = Some(parsed);
-        }
-
-        if token_set_format.is_none()
-            && let Some(name) = metadata.get(TOKEN_SET_FORMAT_KEY)
-        {
-            token_set_format = Some(TokenSetFormat::from_str(name)?);
-        }
-        if format_version.is_none() {
-            format_version = Some(parse_format_version_from_metadata(metadata)?);
-        }
-
-        if reader.num_rows() > 0 {
-            let metadata_batch = reader.read_range(0..1, None).await?;
-            let deleted_fragments_col = metadata_batch
-                .column_by_name(DELETED_FRAGMENTS_COL)
-                .expect_ok()?;
-            let deleted_fragments_arr = deleted_fragments_col
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .expect_ok()?;
-            let part_deleted_fragments =
-                RoaringBitmap::deserialize_from(deleted_fragments_arr.value(0))?;
-            deleted_fragments.extend(part_deleted_fragments);
-        }
-        progress
-            .stage_progress("read_partition_metadata", idx as u64 + 1)
-            .await?;
-    }
-    progress.stage_complete("read_partition_metadata").await?;
-
-    Ok(StagedMetadata {
-        partition_ids,
-        params: params.unwrap_or_default(),
-        token_set_format: token_set_format.unwrap_or(TokenSetFormat::Arrow),
-        format_version: format_version.unwrap_or(InvertedListFormatVersion::V1),
-        deleted_fragments,
-    })
-}
-
-/// Pair every staged partition id with the sizes of its three files.
-fn staged_partitions(
+/// Pair every partition id with the sizes of its three files.
+fn partition_file_sizes(
     partition_ids: &[u64],
     index_files: &[IndexFile],
 ) -> Result<Vec<StagedPartition>> {
@@ -2859,181 +3626,46 @@ fn staged_partitions(
     ids.into_iter()
         .map(|old_id| {
             let mut stored_bytes = 0u64;
-            let mut max_file_bytes = 0u64;
             for suffix in PARTITION_FILE_SUFFIXES {
-                let path = staged_partition_file_path(old_id, suffix);
+                let path = partition_file_path(old_id, suffix);
                 let size = *sizes.get(path.as_str()).ok_or_else(|| {
                     Error::invalid_input_source(
-                        format!("staged partition file {path} is missing from the index directory")
-                            .into(),
+                        format!("partition file {path} is missing from the index directory").into(),
                     )
                 })?;
                 stored_bytes += size;
-                max_file_bytes = max_file_bytes.max(size);
             }
             Ok(StagedPartition {
                 old_id,
                 stored_bytes,
-                max_file_bytes,
             })
         })
         .collect()
 }
 
-async fn finalize_staged_partitions(
-    object_store: &ObjectStore,
-    store: Arc<dyn IndexStore>,
-    index_files: &[IndexFile],
-    part_metadata_files: &[String],
-    options: FinalizeOptions,
-    progress: Arc<dyn IndexBuildProgress>,
-) -> Result<Vec<IndexFile>> {
-    let staged = read_staged_metadata(&store, part_metadata_files, &progress).await?;
-    let partitions = staged_partitions(&staged.partition_ids, index_files)?;
-
-    let num_workers = resolve_num_workers(&staged.params);
-    let memory_limit_bytes = resolve_worker_memory_limit_bytes(&staged.params, num_workers);
-    let total_budget_bytes = finalize_budget_bytes(&staged.params, memory_limit_bytes);
-    let (candidate_max_stored_bytes, group_max_decoded_bytes) =
-        consolidation_limits(memory_limit_bytes, total_budget_bytes);
-    let plan = plan_finalize(
-        partitions.clone(),
-        if options.consolidate_small_partitions {
-            candidate_max_stored_bytes
-        } else {
-            0
-        },
-        group_max_decoded_bytes,
-    );
-    let max_copied_file_bytes = partitions
-        .iter()
-        .map(|partition| partition.max_file_bytes)
-        .max()
-        .unwrap_or(0);
-    // A streaming copy double-buffers its reads and keeps the multipart
-    // upload's in-flight parts: that is the whole per-copy footprint.
-    let per_copy_bytes = object_store.max_iop_size().saturating_mul(2)
-        + object_store.upload_memory_bound_bytes(max_copied_file_bytes);
-    let budget = Arc::new(FinalizeBudget::new(total_budget_bytes, per_copy_bytes));
-    tracing::info!(
-        staged_partitions = partitions.len(),
-        copies = plan.copies.len(),
-        merge_groups = plan.groups.len(),
-        memory_limit_bytes,
-        total_budget_bytes,
-        per_copy_bytes,
-        copy_slots = budget.copy_slots.available_permits(),
-        "FTS finalize plan"
-    );
-
-    // One progress stage covers the whole staged payload: every staged
-    // partition's files count once, whether the partition is copied or
-    // decoded into a merge group, so the callback sees a single stream of
-    // `remap_partition_files` work and never two open stages.
-    let total_files = partitions.len() as u64 * PARTITION_FILE_SUFFIXES.len() as u64;
-    progress
-        .stage_start("remap_partition_files", Some(total_files), "files")
-        .await?;
-
-    // Every copy and merge group is its own task: decoding a partition is
-    // CPU work inline in the task, so polling them all from one future would
-    // run the groups one after another and stall the copies meanwhile.
-    let file_progress = Arc::new(FileProgress {
-        completed: tokio::sync::Mutex::new(0),
-        progress: progress.clone(),
-    });
-    let mut tasks = JoinSet::new();
-    for &(old_id, new_id) in &plan.copies {
-        let store = store.clone();
-        let budget = budget.clone();
-        let file_progress = file_progress.clone();
-        tasks.spawn(async move {
-            let _slot = budget.copy_slot().await?;
-            let _lease = budget.reserve(budget.per_copy_bytes).await?;
-            let mut files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
-            for suffix in PARTITION_FILE_SUFFIXES {
-                let staged_path = staged_partition_file_path(old_id, suffix);
-                let final_path = partition_file_path(new_id, suffix);
-                files.push(
-                    store
-                        .copy_index_file_to(&staged_path, &final_path, store.as_ref())
-                        .await?,
-                );
-                file_progress.advance(1).await?;
-            }
-            Result::Ok((vec![new_id], files))
-        });
-    }
-    for group in plan.groups {
-        let store = store.clone();
-        let budget = budget.clone();
-        let file_progress = file_progress.clone();
-        let token_set_format = staged.token_set_format;
-        tasks.spawn(async move {
-            consolidate_group(
-                store,
-                group,
-                &budget,
-                memory_limit_bytes,
-                token_set_format,
-                &file_progress,
-            )
-            .await
-        });
-    }
-
-    let mut final_ids = Vec::new();
-    let mut files = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        let (ids, partition_files) = joined.map_err(|error| {
-            Error::internal(format!("FTS finalize task failed to complete: {error}"))
-        })??;
-        final_ids.extend(ids);
-        files.extend(partition_files);
-    }
-    final_ids.sort_unstable();
-    progress.stage_complete("remap_partition_files").await?;
-
-    // The root metadata is the finalization marker: every final file must
-    // exist before it does.
-    let builder = InvertedIndexBuilder::from_existing_index(
-        staged.params,
-        None,
-        final_ids.clone(),
-        staged.token_set_format,
-        None,
-        staged.deleted_fragments,
-    )
-    .with_format_version(staged.format_version);
-    progress
-        .stage_start("write_merged_metadata", Some(1), "files")
-        .await?;
-    files.push(builder.write_metadata(&*store, &final_ids).await?);
-    progress.stage_progress("write_merged_metadata", 1).await?;
-    progress.stage_complete("write_merged_metadata").await?;
-
-    let mut staged_paths = part_metadata_files.to_vec();
-    for partition in &partitions {
-        for suffix in PARTITION_FILE_SUFFIXES {
-            staged_paths.push(staged_partition_file_path(partition.old_id, suffix));
-        }
-    }
-    delete_index_files_best_effort(&store, staged_paths).await;
-
-    Ok(files)
+enum ConsolidationSource<'a> {
+    Stored(&'a Arc<dyn IndexStore>),
+    Incremental {
+        store: &'a Arc<dyn IndexStore>,
+        partitions: &'a BTreeSet<u64>,
+    },
 }
 
-/// Decode the group's staged partitions, merge them, and write the result to
+/// Decode the group's partitions, merge them, and write the result to
 /// the final layout under the group's reserved ids. The decoded memory guard
 /// is the build's own: a merge that would reach the worker limit is written
 /// out first, so a group may produce more than one partition.
+#[allow(clippy::too_many_arguments)]
 async fn consolidate_group(
     store: Arc<dyn IndexStore>,
     group: ConsolidationGroup,
     budget: &FinalizeBudget,
     memory_limit_bytes: u64,
     token_set_format: TokenSetFormat,
-    file_progress: &FileProgress,
+    format_version: InvertedListFormatVersion,
+    write_options: PartitionWriteOptions,
+    file_progress: &mut FileProgress,
+    source: ConsolidationSource<'_>,
 ) -> Result<(Vec<u64>, Vec<IndexFile>)> {
     let estimated_bytes = group
         .members
@@ -3046,25 +3678,68 @@ async fn consolidate_group(
     let mut written_ids = Vec::new();
     let mut files = Vec::new();
     let mut accumulated: Option<InnerBuilder> = None;
+    let mut observed_decoded_per_stored_num = DECODED_PER_STORED_NUM;
+    let max_observed_decoded_per_stored_num = 64 * DECODED_PER_STORED_DEN;
     for member in &group.members {
-        let partition = InvertedPartition::load_with_paths(
-            store.clone(),
+        let projected_decoded_bytes = member
+            .stored_bytes
+            .saturating_mul(observed_decoded_per_stored_num)
+            / DECODED_PER_STORED_DEN;
+        if let Some(previous) = accumulated.as_ref()
+            && previous
+                .memory_size()
+                .saturating_add(projected_decoded_bytes)
+                >= memory_limit_bytes
+        {
+            let mut previous = accumulated.take().expect("checked Some above");
+            let id = reserved_ids.next().ok_or_else(|| {
+                Error::internal("consolidation group ran out of reserved ids".to_owned())
+            })?;
+            previous.set_id(id);
+            files.extend(
+                previous
+                    .write_with_options(store.as_ref(), write_options)
+                    .await?,
+            );
+            written_ids.push(id);
+        }
+        let source_store = match &source {
+            ConsolidationSource::Stored(source) => *source,
+            ConsolidationSource::Incremental {
+                store: source_store,
+                partitions,
+            } => {
+                if partitions.contains(&member.old_id) {
+                    *source_store
+                } else {
+                    &store
+                }
+            }
+        };
+        let partition = InvertedPartition::load(
+            source_store.clone(),
             member.old_id,
-            &staged_partition_file_path(member.old_id, TOKENS_FILE),
-            &staged_partition_file_path(member.old_id, INVERT_LIST_FILE),
-            &staged_partition_file_path(member.old_id, DOCS_FILE),
             None,
             &LanceCache::no_cache(),
             token_set_format,
         )
         .await?;
-        let builder = partition.into_builder().await?;
+        let builder = partition.into_builder_for_format(format_version).await?;
+        let decoded_bytes = builder.memory_size();
+        if member.stored_bytes > 0 && !builder.is_empty() {
+            let actual_ratio_num = decoded_bytes
+                .saturating_mul(DECODED_PER_STORED_DEN)
+                .div_ceil(member.stored_bytes);
+            observed_decoded_per_stored_num = observed_decoded_per_stored_num
+                .max(actual_ratio_num)
+                .min(max_observed_decoded_per_stored_num);
+        }
         tracing::info!(
-            staged_partition = member.old_id,
+            partition = member.old_id,
             stored_bytes = member.stored_bytes,
-            decoded_bytes = builder.memory_size(),
+            decoded_bytes,
             num_docs = builder.docs.len(),
-            "FTS finalize decoded a staged partition for consolidation"
+            "FTS finalize decoded a partition for consolidation"
         );
         // A decoded member's files are consumed as surely as a copied one's.
         file_progress
@@ -3077,7 +3752,7 @@ async fn consolidate_group(
             .as_ref()
             .map(|accumulated| accumulated.memory_size())
             .unwrap_or(0)
-            .saturating_add(builder.memory_size());
+            .saturating_add(decoded_bytes);
         lease.grow_to(held.saturating_mul(MERGE_WORKING_SET_NUM) / MERGE_WORKING_SET_DEN);
         accumulated = Some(match accumulated.take() {
             Some(mut previous) => {
@@ -3091,11 +3766,14 @@ async fn consolidate_group(
                     previous.set_id(id);
                     files.extend(
                         previous
-                            .write_to(store.as_ref(), PartitionWriteTarget::Final)
+                            .write_with_options(store.as_ref(), write_options)
                             .await?,
                     );
                     written_ids.push(id);
                     builder
+                } else if write_options.sequential_writes {
+                    previous.merge_from(builder)?;
+                    previous
                 } else {
                     spawn_cpu(move || {
                         previous.merge_from(builder)?;
@@ -3106,6 +3784,21 @@ async fn consolidate_group(
             }
             None => builder,
         });
+        if let Some(current) = accumulated.as_ref()
+            && current.memory_size() >= memory_limit_bytes
+        {
+            let mut current = accumulated.take().expect("checked Some above");
+            let id = reserved_ids.next().ok_or_else(|| {
+                Error::internal("consolidation group ran out of reserved ids".to_owned())
+            })?;
+            current.set_id(id);
+            files.extend(
+                current
+                    .write_with_options(store.as_ref(), write_options)
+                    .await?,
+            );
+            written_ids.push(id);
+        }
     }
     if let Some(mut builder) = accumulated {
         let id = reserved_ids.next().ok_or_else(|| {
@@ -3114,7 +3807,7 @@ async fn consolidate_group(
         builder.set_id(id);
         files.extend(
             builder
-                .write_to(store.as_ref(), PartitionWriteTarget::Final)
+                .write_with_options(store.as_ref(), write_options)
                 .await?,
         );
         written_ids.push(id);
@@ -3140,9 +3833,9 @@ async fn delete_index_files_best_effort(store: &Arc<dyn IndexStore>, paths: Vec<
 /// Convert input stream into a stream of documents.
 ///
 /// The input stream must be one of:
-/// 1. Document in Utf8 or LargeUtf8 format.
-/// 2. Document in List(Utf8) or List(LargeUtf8) format.
-/// 3. Json document, as Lance JSONB or Arrow JSON text.
+/// 1. Document in Utf8, LargeUtf8, or Utf8View format.
+/// 2. Document in a List or LargeList of those string types.
+/// 3. JSON document, as Lance JSONB or Arrow JSON text.
 pub fn document_input(
     input: SendableRecordBatchStream,
     column: &str,
@@ -3158,14 +3851,16 @@ pub fn document_input(
     match field.data_type() {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(input),
         DataType::List(field) | DataType::LargeList(field)
-            if matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) =>
+            if matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
         {
             Ok(input)
         }
         _ => Err(Error::invalid_input_source(
             format!(
-                "column {} has type {}, is not utf8, large utf8 type/list, or large binary",
-                column,
+                "column {column} has type {}, expected Utf8, LargeUtf8, Utf8View, a list of these string types, or JSON",
                 field.data_type()
             )
             .into(),
@@ -3179,26 +3874,20 @@ mod tests {
     use crate::Index;
     use crate::metrics::NoOpMetricsCollector;
     use crate::progress::IndexBuildProgress;
+    use crate::scalar::inverted::query::Operator;
     use crate::scalar::inverted::{MemBM25Scorer, Scorer};
     use crate::scalar::{IndexFile, IndexReader, IndexWriter, ScalarIndex};
     use arrow_array::{RecordBatch, StringArray, UInt32Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream::{self, BoxStream};
-    use lance_core::ROW_ID;
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempDir;
-    use object_store::memory::InMemory;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as OSResult,
-    };
+    use lance_core::utils::tokio::{limit_compute_concurrency, with_compute_concurrency};
+    use lance_derive::async_trait;
     use std::any::Any;
-    use std::fmt::{Display, Formatter};
-    use std::ops::Range;
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -3206,7 +3895,7 @@ mod tests {
     fn make_doc_batch(doc: &str, row_id: u64) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some(doc)]));
         let row_ids = Arc::new(UInt64Array::from(vec![row_id]));
@@ -3216,7 +3905,7 @@ mod tests {
     fn make_doc_batch_from_docs(docs: Vec<Option<&str>>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let num_rows = docs.len();
         let docs = Arc::new(StringArray::from(docs));
@@ -3224,201 +3913,17 @@ mod tests {
         RecordBatch::try_new(schema, vec![docs, row_ids]).unwrap()
     }
 
-    struct FailingListObjectStore {
-        inner: InMemory,
-    }
-
-    impl Default for FailingListObjectStore {
-        fn default() -> Self {
-            Self {
-                inner: InMemory::new(),
-            }
-        }
-    }
-
-    impl Display for FailingListObjectStore {
-        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            write!(f, "FailingListObjectStore")
-        }
-    }
-
-    impl Debug for FailingListObjectStore {
-        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("FailingListObjectStore").finish()
-        }
-    }
-
-    #[async_trait]
-    impl OSObjectStore for FailingListObjectStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            bytes: PutPayload,
-            opts: PutOptions,
-        ) -> OSResult<PutResult> {
-            self.inner.put_opts(location, bytes, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-
-        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            stream::iter(vec![Err(object_store::Error::Generic {
-                store: "failing-list",
-                source: "boom listing metadata".into(),
-            })])
-            .boxed()
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-            self.inner.copy_opts(from, to, opts).await
-        }
-    }
-
-    #[derive(Debug)]
-    struct CopyFailingObjectStore {
-        inner: InMemory,
-        copy_count: Arc<AtomicUsize>,
-    }
-
-    impl Display for CopyFailingObjectStore {
-        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            write!(f, "CopyFailingObjectStore")
-        }
-    }
-
-    #[async_trait]
-    impl OSObjectStore for CopyFailingObjectStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            bytes: PutPayload,
-            opts: PutOptions,
-        ) -> OSResult<PutResult> {
-            self.inner.put_opts(location, bytes, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-
-        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, _from: &Path, _to: &Path, _opts: CopyOptions) -> OSResult<()> {
-            self.copy_count.fetch_add(1, Ordering::SeqCst);
-            Err(object_store::Error::Generic {
-                store: "CopyFailingObjectStore",
-                source: "native copy disabled in test".into(),
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn test_list_metadata_files_propagates_list_error() -> Result<()> {
-        let mut object_store = ObjectStore::memory();
-        object_store.inner = Arc::new(FailingListObjectStore::default());
-
-        let err = list_metadata_files(&object_store, &Path::from("index"))
-            .await
-            .unwrap_err();
-
-        assert!(
-            err.to_string().contains("boom listing metadata"),
-            "expected original list error, got: {err}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_list_metadata_files_empty_directory_returns_no_files_error() -> Result<()> {
-        let object_store = ObjectStore::memory();
-
-        let err = list_metadata_files(&object_store, &Path::from("empty-index"))
-            .await
-            .unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("No partition metadata files found"),
-            "expected empty-directory error, got: {err}"
-        );
-        Ok(())
-    }
-
     #[derive(Debug, Default, Clone)]
     struct CountingStore {
         write_count: Arc<AtomicUsize>,
+        fault: Option<Arc<PipelineWriteFault>>,
     }
 
     impl CountingStore {
         fn new() -> Self {
             Self {
                 write_count: Arc::new(AtomicUsize::new(0)),
+                fault: None,
             }
         }
 
@@ -3436,29 +3941,15 @@ mod tests {
     #[derive(Debug, Clone)]
     struct NoRenameStore {
         inner: Arc<dyn IndexStore>,
-        final_delete_count: Option<Arc<AtomicUsize>>,
+        copy_count: Arc<AtomicUsize>,
     }
 
     impl NoRenameStore {
         fn new(inner: Arc<dyn IndexStore>) -> Self {
             Self {
                 inner,
-                final_delete_count: None,
+                copy_count: Arc::new(AtomicUsize::new(0)),
             }
-        }
-
-        fn with_final_delete_tracking(inner: Arc<dyn IndexStore>) -> Self {
-            Self {
-                inner,
-                final_delete_count: Some(Arc::new(AtomicUsize::new(0))),
-            }
-        }
-
-        fn final_delete_count(&self) -> usize {
-            self.final_delete_count
-                .as_ref()
-                .map(|count| count.load(Ordering::SeqCst))
-                .unwrap_or_default()
         }
 
         fn unwrap_dest_store(dest_store: &dyn IndexStore) -> &dyn IndexStore {
@@ -3515,6 +4006,7 @@ mod tests {
             name: &str,
             dest_store: &dyn IndexStore,
         ) -> Result<IndexFile> {
+            self.copy_count.fetch_add(1, Ordering::SeqCst);
             self.inner
                 .copy_index_file(name, Self::unwrap_dest_store(dest_store))
                 .await
@@ -3526,6 +4018,7 @@ mod tests {
             new_name: &str,
             dest_store: &dyn IndexStore,
         ) -> Result<IndexFile> {
+            self.copy_count.fetch_add(1, Ordering::SeqCst);
             self.inner
                 .copy_index_file_to(name, new_name, Self::unwrap_dest_store(dest_store))
                 .await
@@ -3538,11 +4031,6 @@ mod tests {
         }
 
         async fn delete_index_file(&self, name: &str) -> Result<()> {
-            if name.starts_with("part_")
-                && let Some(count) = &self.final_delete_count
-            {
-                count.fetch_add(1, Ordering::SeqCst);
-            }
             self.inner.delete_index_file(name).await
         }
 
@@ -3681,11 +4169,75 @@ mod tests {
     struct CountingWriter {
         path: String,
         write_count: Arc<AtomicUsize>,
+        fault: Option<Arc<PipelineWriteFault>>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PipelineWriteFailure {
+        Open,
+        Batch,
+        Finish,
+        Pause,
+        PauseAndFailSibling,
+    }
+
+    #[derive(Debug)]
+    struct PipelineWriteFault {
+        suffix: &'static str,
+        failure: PipelineWriteFailure,
+        started: Notify,
+        sibling_failed: Notify,
+        release: Notify,
+        writers: AtomicUsize,
+        metadata_opens: AtomicUsize,
+        is_paused: AtomicBool,
+        paused_path: std::sync::Mutex<Option<String>>,
+    }
+
+    impl PipelineWriteFault {
+        fn new(suffix: &'static str, failure: PipelineWriteFailure) -> Self {
+            Self {
+                suffix,
+                failure,
+                started: Notify::new(),
+                sibling_failed: Notify::new(),
+                release: Notify::new(),
+                writers: AtomicUsize::new(0),
+                metadata_opens: AtomicUsize::new(0),
+                is_paused: AtomicBool::new(false),
+                paused_path: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl Drop for CountingWriter {
+        fn drop(&mut self) {
+            if let Some(fault) = &self.fault {
+                fault.writers.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
     }
 
     #[async_trait]
     impl IndexWriter for CountingWriter {
         async fn write_record_batch(&mut self, _batch: RecordBatch) -> Result<u64> {
+            if let Some(fault) = &self.fault
+                && self.path.ends_with(fault.suffix)
+            {
+                fault.started.notify_one();
+                match fault.failure {
+                    PipelineWriteFailure::Batch => {
+                        return Err(Error::io("injected pipeline batch failure"));
+                    }
+                    PipelineWriteFailure::Pause | PipelineWriteFailure::PauseAndFailSibling
+                        if !fault.is_paused.swap(true, Ordering::SeqCst) =>
+                    {
+                        *fault.paused_path.lock().unwrap() = Some(self.path.clone());
+                        fault.release.notified().await;
+                    }
+                    _ => {}
+                }
+            }
             Ok(self.write_count.fetch_add(1, Ordering::SeqCst) as u64)
         }
 
@@ -3695,6 +4247,11 @@ mod tests {
         }
 
         async fn finish(&mut self) -> Result<IndexFile> {
+            if self.fault.as_ref().is_some_and(|fault| {
+                self.path.ends_with(fault.suffix) && fault.failure == PipelineWriteFailure::Finish
+            }) {
+                return Err(Error::io("injected pipeline finish failure"));
+            }
             Ok(IndexFile {
                 path: self.path.clone(),
                 size_bytes: 0,
@@ -3705,10 +4262,7 @@ mod tests {
             &mut self,
             _metadata: HashMap<String, String>,
         ) -> Result<IndexFile> {
-            Ok(IndexFile {
-                path: self.path.clone(),
-                size_bytes: 0,
-            })
+            self.finish().await
         }
     }
 
@@ -3741,9 +4295,26 @@ mod tests {
             name: &str,
             _schema: Arc<Schema>,
         ) -> Result<Box<dyn IndexWriter>> {
+            if let Some(fault) = &self.fault {
+                if name.ends_with(TOKENS_FILE)
+                    && fault.failure == PipelineWriteFailure::PauseAndFailSibling
+                {
+                    fault.started.notified().await;
+                    fault.sibling_failed.notify_one();
+                    return Err(Error::io("injected sibling write failure"));
+                }
+                if name == METADATA_FILE {
+                    fault.metadata_opens.fetch_add(1, Ordering::SeqCst);
+                }
+                if name.ends_with(fault.suffix) && fault.failure == PipelineWriteFailure::Open {
+                    return Err(Error::io("injected pipeline open failure"));
+                }
+                fault.writers.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(Box::new(CountingWriter {
                 path: name.to_string(),
                 write_count: self.write_count.clone(),
+                fault: self.fault.clone(),
             }))
         }
 
@@ -3795,626 +4366,36 @@ mod tests {
 
         let store = CountingStore::new();
         let docs = Arc::new(std::mem::take(&mut builder.docs));
+        let schema = inverted_list_schema_for_version_with_block_size(
+            builder.with_position,
+            builder.format_version,
+            builder.block_size,
+        );
         builder
-            .write_posting_lists(&store, docs, &posting_file_path(0))
+            .write_posting_lists(&store, docs, &posting_file_path(0), schema)
             .await?;
 
         assert_eq!(store.write_count(), 1);
         Ok(())
     }
 
-    async fn write_partition_file_marker(
-        store: &dyn IndexStore,
-        path: &str,
-        partition_id: u64,
-    ) -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "partition_id",
-            DataType::UInt64,
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(UInt64Array::from(vec![partition_id]))],
-        )?;
-        let mut writer = store.new_index_file(path, schema).await?;
-        writer.write_record_batch(batch).await?;
-        writer.finish().await?;
-        Ok(())
-    }
-
-    async fn write_partition_files(
-        store: &dyn IndexStore,
-        partition_id: u64,
-        target: PartitionWriteTarget,
-    ) -> Result<()> {
-        write_partition_file_marker(store, &target.token_path(partition_id), partition_id).await?;
-        write_partition_file_marker(store, &target.posting_path(partition_id), partition_id)
-            .await?;
-        write_partition_file_marker(store, &target.doc_path(partition_id), partition_id).await?;
-        Ok(())
-    }
-
-    async fn read_partition_file_marker(store: &dyn IndexStore, path: &str) -> Result<u64> {
-        let reader = store.open_index_file(path).await?;
-        let batch = reader.read_range(0..1, None).await?;
-        let partition_ids = batch.column(0).as_primitive::<datatypes::UInt64Type>();
-        Ok(partition_ids.value(0))
-    }
-
-    async fn assert_partition_file_markers(
-        store: &dyn IndexStore,
-        partition_id: u64,
-        expected_marker: u64,
-    ) -> Result<()> {
-        assert_eq!(
-            read_partition_file_marker(store, &token_file_path(partition_id)).await?,
-            expected_marker
-        );
-        assert_eq!(
-            read_partition_file_marker(store, &posting_file_path(partition_id)).await?,
-            expected_marker
-        );
-        assert_eq!(
-            read_partition_file_marker(store, &doc_file_path(partition_id)).await?,
-            expected_marker
-        );
-        Ok(())
-    }
-
     #[tokio::test]
-    async fn test_merge_index_files_remaps_staged_partitions_without_rename() -> Result<()> {
-        let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
-        let base_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let store = Arc::new(NoRenameStore::new(base_store.clone()));
-        let partitions = vec![5_u64, 1_u64, (17_u64 << 32) | 2];
-        let metadata_builder = InvertedIndexBuilder::from_existing_index(
-            InvertedIndexParams::default(),
-            None,
-            Vec::new(),
-            TokenSetFormat::default(),
-            None,
-            RoaringBitmap::new(),
-        );
-
-        for partition_id in &partitions {
-            write_partition_files(
-                base_store.as_ref(),
-                *partition_id,
-                PartitionWriteTarget::Staged,
-            )
-            .await?;
-            metadata_builder
-                .write_part_metadata(base_store.as_ref(), *partition_id)
-                .await?;
-        }
-
-        merge_index_files_with_options(
-            object_store.as_ref(),
-            &index_dir.obj_path(),
-            store,
-            FinalizeOptions::copy_only(),
-            noop_progress(),
-        )
-        .await?;
-
-        let metadata_reader = base_store.open_index_file(METADATA_FILE).await?;
-        let metadata = &metadata_reader.schema().metadata;
-        let written_partitions: Vec<u64> = serde_json::from_str(
-            metadata
-                .get("partitions")
-                .expect("partitions missing from metadata"),
-        )?;
-        let mut expected_partitions = partitions.clone();
-        expected_partitions.sort_unstable();
-        expected_partitions.dedup();
-        let remapped_partitions = (0..expected_partitions.len() as u64).collect::<Vec<_>>();
-        assert_eq!(written_partitions, remapped_partitions);
-        assert_eq!(
-            parse_format_version_from_metadata(metadata)?,
-            InvertedListFormatVersion::V2
-        );
-
-        for (new_id, old_id) in expected_partitions.iter().enumerate() {
-            assert_partition_file_markers(base_store.as_ref(), new_id as u64, *old_id).await?;
-            assert!(
-                base_store
-                    .open_index_file(&part_metadata_file_path(*old_id))
-                    .await
-                    .is_err(),
-                "partition metadata should be cleaned up after final metadata is written"
-            );
-            for suffix in PARTITION_FILE_SUFFIXES {
-                assert!(
-                    base_store
-                        .open_index_file(&staged_partition_file_path(*old_id, suffix))
-                        .await
-                        .is_err(),
-                    "staged partition files should be cleaned up after final metadata is written"
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_fts_remap_streams_files_when_native_copy_fails() -> Result<()> {
-        let copy_count = Arc::new(AtomicUsize::new(0));
-        let mut object_store = ObjectStore::memory();
-        object_store.inner = Arc::new(CopyFailingObjectStore {
-            inner: InMemory::new(),
-            copy_count: copy_count.clone(),
-        });
-        let object_store = Arc::new(object_store);
-        let index_path = Path::from("index");
-        let base_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_path.clone(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let store = Arc::new(NoRenameStore::new(base_store.clone()));
-        let partitions = vec![5_u64, 1_u64];
-        let metadata_builder = InvertedIndexBuilder::from_existing_index(
-            InvertedIndexParams::default(),
-            None,
-            Vec::new(),
-            TokenSetFormat::default(),
-            None,
-            RoaringBitmap::new(),
-        );
-
-        for partition_id in &partitions {
-            write_partition_files(
-                base_store.as_ref(),
-                *partition_id,
-                PartitionWriteTarget::Staged,
-            )
-            .await?;
-            metadata_builder
-                .write_part_metadata(base_store.as_ref(), *partition_id)
-                .await?;
-        }
-
-        let probe_source = staged_partition_file_path(partitions[0], TOKENS_FILE);
-        let probe_source_size = base_store
-            .open_index_file(&probe_source)
-            .await?
-            .file_size_bytes()
-            .expect("written index file should report its size");
-        let copied = base_store
-            .copy_index_file_to(&probe_source, "probe.lance", base_store.as_ref())
-            .await?;
-        assert_eq!(copied.path, "probe.lance");
-        assert_eq!(copied.size_bytes, probe_source_size);
-        assert_eq!(
-            read_partition_file_marker(base_store.as_ref(), "probe.lance").await?,
-            partitions[0]
-        );
-
-        let renamed = base_store
-            .rename_index_file("probe.lance", "renamed-probe.lance")
-            .await?;
-        assert_eq!(renamed.path, "renamed-probe.lance");
-        assert_eq!(renamed.size_bytes, probe_source_size);
-        assert!(base_store.open_index_file("probe.lance").await.is_err());
-        assert_eq!(
-            read_partition_file_marker(base_store.as_ref(), "renamed-probe.lance").await?,
-            partitions[0]
-        );
-
-        let progress = Arc::new(RecordingProgress::default());
-        merge_index_files_with_options(
-            object_store.as_ref(),
-            &index_path,
-            store,
-            FinalizeOptions::copy_only(),
-            progress.clone(),
-        )
-        .await?;
-
-        let mut expected_partitions = partitions;
-        expected_partitions.sort_unstable();
-        for (new_id, old_id) in expected_partitions.iter().enumerate() {
-            assert_partition_file_markers(base_store.as_ref(), new_id as u64, *old_id).await?;
-        }
-        let remap_progress = progress
-            .recorded_events()
-            .into_iter()
-            .filter_map(|(kind, stage, completed)| {
-                (kind == "progress" && stage == "remap_partition_files").then_some(completed)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            remap_progress.last().copied(),
-            Some((expected_partitions.len() * PARTITION_FILE_SUFFIXES.len()) as u64)
-        );
-        assert_eq!(
-            copy_count.load(Ordering::SeqCst),
-            0,
-            "bulk index movement must not invoke native object-store copy"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_merge_index_files_rewrites_partial_final_files_from_staging() -> Result<()> {
-        let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
-        let base_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let store = Arc::new(NoRenameStore::with_final_delete_tracking(
-            base_store.clone(),
-        ));
-        let partitions = vec![1_u64, 5_u64];
-        let metadata_builder = InvertedIndexBuilder::from_existing_index(
-            InvertedIndexParams::default(),
-            None,
-            Vec::new(),
-            TokenSetFormat::default(),
-            None,
-            RoaringBitmap::new(),
-        );
-
-        for partition_id in &partitions {
-            write_partition_files(
-                base_store.as_ref(),
-                *partition_id,
-                PartitionWriteTarget::Staged,
-            )
-            .await?;
-            metadata_builder
-                .write_part_metadata(base_store.as_ref(), *partition_id)
-                .await?;
-        }
-
-        for suffix in PARTITION_FILE_SUFFIXES {
-            write_partition_file_marker(base_store.as_ref(), &partition_file_path(1, suffix), 999)
-                .await?;
-        }
-
-        merge_index_files_with_options(
-            object_store.as_ref(),
-            &index_dir.obj_path(),
-            store.clone(),
-            FinalizeOptions::copy_only(),
-            noop_progress(),
-        )
-        .await?;
-
-        assert_partition_file_markers(base_store.as_ref(), 0, 1).await?;
-        assert_partition_file_markers(base_store.as_ref(), 1, 5).await?;
-        assert_eq!(
-            store.final_delete_count(),
-            0,
-            "merge should overwrite final partition files without deleting them first"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_distributed_from_existing_copies_existing_partitions_to_staging_and_finalizes()
-    -> Result<()> {
-        let object_store = Arc::new(ObjectStore::local());
-        let source_dir = TempDir::default();
-        let dest_dir = TempDir::default();
-        let source_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            source_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let dest_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            dest_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let merge_store = Arc::new(NoRenameStore::new(dest_store.clone()));
-        let fragment_mask = 7_u64 << 32;
-        let partitions = vec![fragment_mask | 5, fragment_mask | 1];
-
-        for partition_id in &partitions {
-            write_partition_files(
-                source_store.as_ref(),
-                *partition_id,
-                PartitionWriteTarget::Final,
-            )
-            .await?;
-        }
-
-        let builder = InvertedIndexBuilder::from_existing_index(
-            InvertedIndexParams::default(),
-            Some(source_store.clone()),
-            partitions.clone(),
-            TokenSetFormat::default(),
-            Some(fragment_mask),
-            RoaringBitmap::new(),
-        );
-        builder.write(dest_store.as_ref()).await?;
-
-        for partition_id in &partitions {
-            assert_partition_file_markers(source_store.as_ref(), *partition_id, *partition_id)
-                .await?;
-            for suffix in PARTITION_FILE_SUFFIXES {
-                let staged_path = staged_partition_file_path(*partition_id, suffix);
-                assert_eq!(
-                    read_partition_file_marker(dest_store.as_ref(), &staged_path).await?,
-                    *partition_id
-                );
-                assert!(
-                    dest_store
-                        .open_index_file(&partition_file_path(*partition_id, suffix))
-                        .await
-                        .is_err(),
-                    "distributed existing partition should be staged instead of copied to root"
-                );
-            }
-            dest_store
-                .open_index_file(&part_metadata_file_path(*partition_id))
-                .await?;
-        }
-
-        merge_index_files_with_options(
-            object_store.as_ref(),
-            &dest_dir.obj_path(),
-            merge_store,
-            FinalizeOptions::copy_only(),
-            noop_progress(),
-        )
-        .await?;
-
-        let mut expected_partitions = partitions.clone();
-        expected_partitions.sort_unstable();
-        for (new_id, old_id) in expected_partitions.iter().enumerate() {
-            assert_partition_file_markers(dest_store.as_ref(), new_id as u64, *old_id).await?;
-            for suffix in PARTITION_FILE_SUFFIXES {
-                assert!(
-                    dest_store
-                        .open_index_file(&staged_partition_file_path(*old_id, suffix))
-                        .await
-                        .is_err(),
-                    "staged partition files should be cleaned after final metadata is written"
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_merge_index_files_keeps_staging_when_final_metadata_write_fails() -> Result<()> {
-        let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
-        let base_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let failing_store = Arc::new(FailMetadataStore::new(base_store.clone()));
-        let partitions = vec![1_u64, 5_u64];
-        let metadata_builder = InvertedIndexBuilder::from_existing_index(
-            InvertedIndexParams::default(),
-            None,
-            Vec::new(),
-            TokenSetFormat::default(),
-            None,
-            RoaringBitmap::new(),
-        );
-
-        for partition_id in &partitions {
-            write_partition_files(
-                base_store.as_ref(),
-                *partition_id,
-                PartitionWriteTarget::Staged,
-            )
-            .await?;
-            metadata_builder
-                .write_part_metadata(base_store.as_ref(), *partition_id)
-                .await?;
-        }
-
-        let err = merge_index_files_with_options(
-            object_store.as_ref(),
-            &index_dir.obj_path(),
-            failing_store,
-            FinalizeOptions::copy_only(),
-            noop_progress(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("metadata write failure"),
-            "expected injected metadata failure, got: {err}"
-        );
-
-        for partition_id in &partitions {
-            base_store
-                .open_index_file(&part_metadata_file_path(*partition_id))
-                .await?;
-            for suffix in PARTITION_FILE_SUFFIXES {
-                let staged_path = staged_partition_file_path(*partition_id, suffix);
-                assert_eq!(
-                    read_partition_file_marker(base_store.as_ref(), &staged_path).await?,
-                    *partition_id
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_distributed_build_writes_partition_data_to_staging() -> Result<()> {
-        let index_dir = TempDir::default();
-        let object_store = ObjectStore::local();
-        let store = Arc::new(LanceIndexStore::new(
-            object_store.into(),
-            index_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-
-        let fragment_mask = 7_u64 << 32;
-        let batch = make_doc_batch("hello world", fragment_mask);
+    #[allow(deprecated)]
+    async fn test_shared_uuid_build_is_rejected_before_writing() {
+        let store = CountingStore::new();
+        let batch = make_doc_batch("searchable text", 0);
         let stream = RecordBatchStreamAdapter::new(batch.schema(), stream::iter(vec![Ok(batch)]));
-        let stream = Box::pin(stream);
         let mut builder = InvertedIndexBuilder::new_with_fragment_mask(
             InvertedIndexParams::default(),
-            Some(fragment_mask),
+            Some(7 << 32),
         );
-        builder.update(stream, store.as_ref(), None).await?;
-
-        let part_metadata_files =
-            list_metadata_files(&ObjectStore::local(), &index_dir.obj_path()).await?;
-        assert_eq!(part_metadata_files.len(), 1);
-        assert!(
-            part_metadata_files[0].starts_with("staging/part_"),
-            "partition metadata should be written to staging"
-        );
-        let reader = store.open_index_file(&part_metadata_files[0]).await?;
-        let partition_ids: Vec<u64> = serde_json::from_str(
-            reader
-                .schema()
-                .metadata
-                .get("partitions")
-                .expect("partitions missing from metadata"),
-        )?;
-        assert_eq!(partition_ids.len(), 1);
-        let partition_id = partition_ids[0];
-
-        store
-            .open_index_file(&staged_partition_file_path(partition_id, TOKENS_FILE))
-            .await?;
-        assert!(
-            store
-                .open_index_file(&partition_file_path(partition_id, METADATA_FILE))
-                .await
-                .is_err(),
-            "distributed build-only metadata should not be written to root partition metadata paths"
-        );
-        assert!(
-            store
-                .open_index_file(&token_file_path(partition_id))
-                .await
-                .is_err(),
-            "distributed build-only data should not be written to final partition paths"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_distributed_empty_build_does_not_finalize_shared_directory() -> Result<()> {
-        let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
-        let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-
-        let empty_fragment_mask = 7_u64 << 32;
-        let batch = make_doc_batch_from_docs(vec![None, None]);
-        let stream = RecordBatchStreamAdapter::new(batch.schema(), stream::iter(vec![Ok(batch)]));
-        let params = InvertedIndexParams {
-            lance_tokenizer: Some("text".to_string()),
-            with_position: true,
-            ..Default::default()
-        };
-        let mut builder =
-            InvertedIndexBuilder::new_with_fragment_mask(params.clone(), Some(empty_fragment_mask));
-
-        let files = builder
-            .update(Box::pin(stream), store.as_ref(), None)
-            .await?;
-
-        assert_eq!(files.len(), 1);
-        let empty_metadata_path = empty_part_metadata_file_path(empty_fragment_mask);
-        assert_eq!(files[0].path, empty_metadata_path);
-        assert!(
-            store.open_index_file(METADATA_FILE).await.is_err(),
-            "an empty shard must not finalize the shared directory"
-        );
-        let reader = store.open_index_file(&empty_metadata_path).await?;
-        let metadata = &reader.schema().metadata;
-        let partitions: Vec<u64> = serde_json::from_str(
-            metadata
-                .get("partitions")
-                .expect("partitions missing from metadata"),
-        )?;
-        assert!(partitions.is_empty());
-        let written_params: InvertedIndexParams = serde_json::from_str(
-            metadata
-                .get("params")
-                .expect("params missing from metadata"),
-        )?;
-        assert_eq!(written_params, params);
-
-        let non_empty_fragment_mask = 8_u64 << 32;
-        let batch = make_doc_batch("searchable text", non_empty_fragment_mask);
-        let stream = RecordBatchStreamAdapter::new(batch.schema(), stream::iter(vec![Ok(batch)]));
-        let mut builder =
-            InvertedIndexBuilder::new_with_fragment_mask(params, Some(non_empty_fragment_mask));
-        builder
-            .update(Box::pin(stream), store.as_ref(), None)
-            .await?;
-
-        let staged_metadata =
-            list_metadata_files(object_store.as_ref(), &index_dir.obj_path()).await?;
-        assert_eq!(staged_metadata.len(), 2);
-
-        merge_index_files(
-            object_store.as_ref(),
-            &index_dir.obj_path(),
-            store.clone(),
-            noop_progress(),
-        )
-        .await?;
-
-        let index = InvertedIndex::load(store, None, &LanceCache::no_cache()).await?;
-        assert_eq!(index.partition_count(), 1);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_merge_index_files_is_noop_when_metadata_exists() -> Result<()> {
-        let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
-        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let metadata_builder = InvertedIndexBuilder::from_existing_index(
-            InvertedIndexParams::default(),
-            None,
-            vec![42],
-            TokenSetFormat::default(),
-            None,
-            RoaringBitmap::new(),
-        );
-        metadata_builder
-            .write_metadata(store.as_ref(), &[42])
-            .await?;
-
-        merge_index_files(
-            object_store.as_ref(),
-            &index_dir.obj_path(),
-            store,
-            noop_progress(),
-        )
-        .await?;
-
-        Ok(())
+        let error = builder
+            .update(Box::pin(stream), &store, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("fragment_mask"), "{error}");
+        assert_eq!(store.write_count(), 0);
     }
 
     #[tokio::test]
@@ -4444,11 +4425,13 @@ mod tests {
             IndexWorkerConfig {
                 with_position: params.with_position,
                 format_version: InvertedListFormatVersion::V1,
-                fragment_mask: None,
                 token_set_format,
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -4469,11 +4452,13 @@ mod tests {
             IndexWorkerConfig {
                 with_position: params.with_position,
                 format_version: InvertedListFormatVersion::V1,
-                fragment_mask: None,
                 token_set_format,
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -4499,7 +4484,13 @@ mod tests {
             RoaringBitmap::new(),
         )
         .with_format_version(InvertedListFormatVersion::V1);
-        builder.write(dest_store.as_ref()).await?;
+        builder
+            .write(
+                dest_store.as_ref(),
+                Vec::new(),
+                FinalizeOptions::copy_only(),
+            )
+            .await?;
 
         let metadata_reader = dest_store.open_index_file(METADATA_FILE).await?;
         let metadata = &metadata_reader.schema().metadata;
@@ -4572,7 +4563,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello again")]));
         let row_ids = Arc::new(UInt64Array::from(vec![101u64]));
@@ -4584,7 +4575,7 @@ mod tests {
 
         let updated =
             InvertedIndex::load(dest_store.clone(), None, &LanceCache::no_cache()).await?;
-        assert_eq!(updated.partitions.len(), 2);
+        assert_eq!(updated.partitions.len(), 1);
         for partition in &updated.partitions {
             assert_eq!(
                 partition.inverted_list.posting_tail_codec(),
@@ -4665,7 +4656,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello hello world")]));
         let row_ids = Arc::new(UInt64Array::from(vec![0u64]));
@@ -4814,7 +4805,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
             Field::new(doc_index_storage_column(0), DataType::UInt32, false),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
@@ -4864,11 +4855,13 @@ mod tests {
             IndexWorkerConfig {
                 with_position: false,
                 format_version: InvertedListFormatVersion::V1,
-                fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -4885,6 +4878,59 @@ mod tests {
     }
 
     lance_testing::define_stage_event_progress!(RecordingProgress, IndexBuildProgress, Result<()>);
+
+    #[derive(Debug, Default)]
+    struct ComputeConcurrencyProgress {
+        tokenized_batches: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl IndexBuildProgress for ComputeConcurrencyProgress {
+        async fn stage_start(&self, _stage: &str, _total: Option<u64>, _unit: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, stage: &str, _completed: u64) -> Result<()> {
+            if stage == "tokenize_docs" {
+                // This callback runs inside a JoinSet worker, not the caller's task.
+                assert_eq!(limit_compute_concurrency(usize::MAX), 1);
+                self.tokenized_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        async fn stage_complete(&self, _stage: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_builder_workers_inherit_compute_concurrency() -> Result<()> {
+        let index_dir = TempDir::default();
+        let store = LanceIndexStore::new(
+            ObjectStore::local().into(),
+            index_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let batch = make_doc_batch_from_docs(vec![Some("hello world"), None]);
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(vec![Ok(batch)]),
+        ));
+        let params = InvertedIndexParams::default().num_workers(8);
+        let progress = Arc::new(ComputeConcurrencyProgress::default());
+        let mut builder = InvertedIndexBuilder::new(params.clone()).with_progress(progress.clone());
+        let default_workers = default_num_workers();
+        with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+            assert_eq!(resolve_num_workers(&params), 1);
+            assert_eq!(default_num_workers(), default_workers);
+            builder.update(stream, &store, None).await
+        })
+        .await?;
+        assert_eq!(progress.tokenized_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(limit_compute_concurrency(usize::MAX), usize::MAX);
+        Ok(())
+    }
 
     #[derive(Debug, Default)]
     struct FailingProgress;
@@ -4911,6 +4957,35 @@ mod tests {
         release_first_callback: Arc<Notify>,
         update_returned: Arc<AtomicBool>,
         callback_after_return: Arc<Notify>,
+    }
+
+    #[derive(Debug)]
+    struct PanickingProgress {
+        calls: AtomicUsize,
+        wait_for_sibling: bool,
+        sibling_started: Notify,
+    }
+
+    #[async_trait]
+    impl IndexBuildProgress for PanickingProgress {
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.wait_for_sibling {
+                    self.sibling_started.notified().await;
+                }
+                panic!("injected worker panic");
+            }
+            self.sibling_started.notify_one();
+            futures::future::pending().await
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -5071,107 +5146,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_merge_index_files_reports_progress_stages() -> Result<()> {
-        let index_dir = TempDir::default();
-        let index_path = index_dir.obj_path();
-        let object_store = ObjectStore::local();
-        let store = Arc::new(LanceIndexStore::new(
-            object_store.clone().into(),
-            index_path.clone(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-
-        for (fragment_id, row_id, doc) in [
-            (1_u64 << 32, 0_u64, "hello world"),
-            (2_u64 << 32, 1_u64, "goodbye world"),
-        ] {
-            let batch = make_doc_batch(doc, row_id);
-            let stream =
-                RecordBatchStreamAdapter::new(batch.schema(), stream::iter(vec![Ok(batch)]));
-            let stream = Box::pin(stream);
-            let mut builder = InvertedIndexBuilder::new_with_fragment_mask(
-                InvertedIndexParams::default(),
-                Some(fragment_id),
-            )
-            .with_progress(noop_progress());
-            builder.update(stream, store.as_ref(), None).await?;
-        }
-
-        let progress = Arc::new(RecordingProgress::default());
-        merge_index_files_with_options(
-            &object_store,
-            &index_path,
-            store.clone(),
-            FinalizeOptions::copy_only(),
-            progress.clone(),
-        )
-        .await?;
-
-        let events = progress.recorded_events();
-        assert_stages_do_not_overlap(&events);
-        let tags = events
-            .iter()
-            .map(|(kind, stage, _)| format!("{kind}:{stage}"))
-            .collect::<Vec<_>>();
-        let remap_progress = events
-            .iter()
-            .filter_map(|(kind, stage, completed)| {
-                if kind == "progress" && stage == "remap_partition_files" {
-                    Some(*completed)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        let read_start = tags
-            .iter()
-            .position(|e| e == "start:read_partition_metadata")
-            .expect("missing read_partition_metadata start");
-        let read_complete = tags
-            .iter()
-            .position(|e| e == "complete:read_partition_metadata")
-            .expect("missing read_partition_metadata complete");
-        let remap_start = tags
-            .iter()
-            .position(|e| e == "start:remap_partition_files")
-            .expect("missing remap_partition_files start");
-        let remap_complete = tags
-            .iter()
-            .position(|e| e == "complete:remap_partition_files")
-            .expect("missing remap_partition_files complete");
-        let metadata_start = tags
-            .iter()
-            .position(|e| e == "start:write_merged_metadata")
-            .expect("missing write_merged_metadata start");
-        let metadata_complete = tags
-            .iter()
-            .position(|e| e == "complete:write_merged_metadata")
-            .expect("missing write_merged_metadata complete");
-
-        assert!(read_start < read_complete);
-        assert!(read_complete < remap_start);
-        assert!(remap_start < remap_complete);
-        assert!(remap_complete < metadata_start);
-        assert!(metadata_start < metadata_complete);
-
-        assert!(
-            tags.iter().any(|e| e == "progress:read_partition_metadata"),
-            "expected progress callback for read_partition_metadata"
-        );
-        assert_eq!(
-            remap_progress.last().copied().unwrap_or_default(),
-            6,
-            "expected remap_partition_files progress to cover staged-to-final copies"
-        );
-        assert!(
-            tags.iter().any(|e| e == "progress:write_merged_metadata"),
-            "expected progress callback for write_merged_metadata"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_worker_memory_limit_rejects_single_large_doc() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
@@ -5208,11 +5182,13 @@ mod tests {
             IndexWorkerConfig {
                 with_position: true,
                 format_version: InvertedListFormatVersion::V1,
-                fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5241,11 +5217,13 @@ mod tests {
             IndexWorkerConfig {
                 with_position: true,
                 format_version: InvertedListFormatVersion::V1,
-                fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5281,11 +5259,13 @@ mod tests {
             IndexWorkerConfig {
                 with_position: true,
                 format_version: InvertedListFormatVersion::V1,
-                fragment_mask: None,
                 token_set_format: TokenSetFormat::default(),
                 worker_memory_limit_bytes: u64::MAX,
+                single_doc_memory_limit_bytes: Some(u64::MAX),
+                write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5345,6 +5325,634 @@ mod tests {
             builder.posting_lists[token as usize].add(doc, PositionRecorder::Count(1));
         }
         TailPartition { builder }
+    }
+
+    #[rstest::rstest]
+    #[case::posting_open(INVERT_LIST_FILE, PipelineWriteFailure::Open, false)]
+    #[case::posting_batch(INVERT_LIST_FILE, PipelineWriteFailure::Batch, false)]
+    #[case::posting_finish(INVERT_LIST_FILE, PipelineWriteFailure::Finish, false)]
+    #[case::token_open(TOKENS_FILE, PipelineWriteFailure::Open, false)]
+    #[case::token_batch(TOKENS_FILE, PipelineWriteFailure::Batch, false)]
+    #[case::document_open(DOCS_FILE, PipelineWriteFailure::Open, false)]
+    #[case::document_finish(DOCS_FILE, PipelineWriteFailure::Finish, false)]
+    #[case::tail_posting_finish(INVERT_LIST_FILE, PipelineWriteFailure::Finish, true)]
+    #[case::tail_document_finish(DOCS_FILE, PipelineWriteFailure::Finish, true)]
+    #[tokio::test]
+    async fn test_pipeline_write_failure_drains_workers(
+        #[case] suffix: &'static str,
+        #[case] failure: PipelineWriteFailure,
+        #[case] tail_only: bool,
+    ) -> Result<()> {
+        let fault = Arc::new(PipelineWriteFault::new(suffix, failure));
+        let store = CountingStore {
+            fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        let batch = make_doc_batch_from_docs(vec![
+            Some("alpha beta alpha");
+            if tail_only { 4 } else { 128 }
+        ]);
+        let schema = batch.schema();
+        // Full outputs fail while input never finishes; tail failures occur
+        // only after every producer and merger has successfully joined.
+        let batches: BoxStream<'static, datafusion_common::Result<RecordBatch>> = if tail_only {
+            stream::iter([Ok(batch)]).boxed()
+        } else {
+            stream::repeat_with(move || Ok(batch.clone())).boxed()
+        };
+        let input = RecordBatchStreamAdapter::new(schema, batches);
+        let params = consolidation_params().num_workers(2);
+        let config = pipeline::Config::new(
+            256 << 10,
+            resolve_num_workers(&params),
+            2,
+            Some(16 << 10),
+            Some(1 << 10),
+            Some(1),
+        )?;
+        let mut builder =
+            InvertedIndexBuilder::new(params).with_format_version(InvertedListFormatVersion::V3);
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                &store,
+                Some(config),
+            ),
+        )
+        .await
+        .expect("a failed merger must stop producers and dispatch")
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains("injected pipeline"), "{error}");
+        assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
+        assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
+        assert!(builder.new_partitions.is_empty());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::input_error(false, false)]
+    #[case::caller_cancellation(true, false)]
+    #[case::tail_cancellation(true, true)]
+    #[tokio::test]
+    async fn test_pipeline_shutdown_retains_inflight_write(
+        #[case] cancel: bool,
+        #[case] tail_only: bool,
+    ) -> Result<()> {
+        let fault = Arc::new(PipelineWriteFault::new(
+            INVERT_LIST_FILE,
+            PipelineWriteFailure::Pause,
+        ));
+        let store = CountingStore {
+            fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        let batch = make_doc_batch_from_docs(vec![
+            Some("alpha beta alpha");
+            if tail_only { 4 } else { 1025 }
+        ]);
+        let schema = batch.schema();
+        let input_fault = fault.clone();
+        let input_failed = Arc::new(Notify::new());
+        let input_failed_signal = input_failed.clone();
+        let batches: BoxStream<'static, datafusion_common::Result<RecordBatch>> = if tail_only {
+            stream::iter([Ok(batch)]).boxed()
+        } else {
+            stream::iter([Ok(batch)])
+                .chain(stream::once(async move {
+                    input_fault.started.notified().await;
+                    if cancel {
+                        futures::future::pending().await
+                    } else {
+                        input_failed_signal.notify_one();
+                        Err(datafusion_common::DataFusionError::Execution(
+                            "injected pipeline input failure".to_string(),
+                        ))
+                    }
+                }))
+                .boxed()
+        };
+        let input = RecordBatchStreamAdapter::new(schema, batches);
+        let params = consolidation_params().num_workers(1);
+        let config = pipeline::Config::new(128 << 10, 1, 1, None, Some(1 << 10), Some(1))?;
+        let progress = Arc::new(RecordingProgress::default());
+        let weak_progress = Arc::downgrade(&progress);
+        let mut builder = InvertedIndexBuilder::new(params)
+            .with_format_version(InvertedListFormatVersion::V3)
+            .with_progress(progress.clone());
+        let mut build = Box::pin(builder.update_index_with_pipeline(
+            document_input(Box::pin(input), "doc")?,
+            &store,
+            Some(config),
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !fault.is_paused.load(Ordering::SeqCst) {
+                tokio::select! {
+                    result = &mut build => panic!("build returned before a write started: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        })
+        .await
+        .expect("a flushed run must start a write");
+        if !cancel {
+            tokio::time::timeout(Duration::from_millis(500), input_failed.notified())
+                .await
+                .expect("source error must occur while the writer is paused");
+            tokio::task::yield_now().await;
+        }
+        assert!(futures::poll!(&mut build).is_pending());
+        if cancel {
+            drop(build);
+        } else {
+            fault.release.notify_one();
+            let error = tokio::time::timeout(Duration::from_millis(500), build)
+                .await
+                .expect("input error must drain the in-flight write")
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected pipeline input failure")
+            );
+            assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
+        }
+        drop(builder);
+        drop(progress);
+        fault.release.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while weak_progress.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled supervisor must release all worker/progress owners");
+        assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
+        assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_build_drains_sibling_write() -> Result<()> {
+        let fault = Arc::new(PipelineWriteFault::new(
+            INVERT_LIST_FILE,
+            PipelineWriteFailure::PauseAndFailSibling,
+        ));
+        let store = CountingStore {
+            fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        let batch = make_doc_batch_from_docs(vec![Some("alpha beta"), None]);
+        let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+        let mut builder = InvertedIndexBuilder::new(consolidation_params().num_workers(1))
+            .with_format_version(InvertedListFormatVersion::V3);
+        let mut build = Box::pin(builder.update_index_with_pipeline(
+            document_input(Box::pin(input), "doc")?,
+            &store,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::select! {
+                result = &mut build => panic!("build returned before the sibling write drained: {result:?}"),
+                _ = fault.sibling_failed.notified() => {}
+            }
+        }).await.expect("a sibling write should fail while the posting write is paused");
+        assert!(fault.is_paused.load(Ordering::SeqCst));
+        assert!(futures::poll!(&mut build).is_pending());
+        fault.release.notify_one();
+        let error = tokio::time::timeout(Duration::from_millis(500), build)
+            .await
+            .expect("build should finish after its last write")
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected sibling write failure"),
+            "{error}"
+        );
+        assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
+        assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_cancelled_build_does_not_reuse_partition_paths() -> Result<()> {
+        let fault = Arc::new(PipelineWriteFault::new(
+            INVERT_LIST_FILE,
+            PipelineWriteFailure::Pause,
+        ));
+        let store = CountingStore {
+            fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        let batch = make_doc_batch_from_docs(vec![Some("alpha beta alpha"); 1025]);
+        let input = RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch)]).chain(stream::pending()),
+        );
+        let progress = Arc::new(RecordingProgress::default());
+        let weak_progress = Arc::downgrade(&progress);
+        let mut builder = InvertedIndexBuilder::new(consolidation_params().num_workers(1))
+            .with_format_version(InvertedListFormatVersion::V3)
+            .with_progress(progress.clone());
+        let config = pipeline::Config::new(128 << 10, 1, 1, None, Some(1 << 10), Some(1))?;
+        let mut build = Box::pin(builder.update_index_with_pipeline(
+            document_input(Box::pin(input), "doc")?,
+            &store,
+            Some(config),
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while fault.paused_path.lock().unwrap().is_none() {
+                tokio::select! {
+                    result = &mut build => panic!("build returned before a write started: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        }).await.expect("first build must reach a write");
+        let paused_path = fault.paused_path.lock().unwrap().clone().unwrap();
+        drop(build);
+
+        // Retry immediately on the same builder and destination, including a
+        // switch back to the ordinary build path while cancellation drains.
+        let batch = make_doc_batch("gamma delta", 0);
+        let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+        let files = tokio::time::timeout(
+            Duration::from_millis(500),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                &store,
+                None,
+            ),
+        )
+        .await
+        .expect("retry must finish while the cancelled write is paused")?;
+        drop(builder);
+        drop(progress);
+        fault.release.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while weak_progress.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled build must finish cleanup");
+        assert!(
+            files.iter().all(|file| file.path != paused_path),
+            "retry reused an in-flight cancelled write: {paused_path}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_worker_failure_stops_pending_input() -> Result<()> {
+        let directory = TempDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            directory.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let batch = make_doc_batch("alpha beta", 0);
+        let input = RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch)]).chain(stream::pending()),
+        );
+        let params = consolidation_params().num_workers(2);
+        let config =
+            pipeline::Config::new(128 << 10, resolve_num_workers(&params), 1, None, None, None)?;
+        let mut builder = InvertedIndexBuilder::new(params)
+            .with_format_version(InvertedListFormatVersion::V3)
+            .with_progress(Arc::new(FailingProgress));
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                store.as_ref(),
+                Some(config),
+            ),
+        )
+        .await
+        .expect("a failed worker must stop a pending source")
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains("injected progress failure"));
+        assert!(store.list_files_with_sizes().await?.is_empty());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::single(1, 1)]
+    #[case::two(2, 2)]
+    #[case::many(16, 2)]
+    fn test_pipeline_target_survives_memory_admission(
+        #[case] requested: usize,
+        #[case] expected_admitted: usize,
+    ) -> Result<()> {
+        let config = pipeline::Config::new(2 << 30, 8, requested, None, Some(16 << 20), None)?;
+        // The ordinary eight-worker build uses a 256 MiB trigger. Asking for
+        // more mergers must not reduce that output target to smaller pieces.
+        assert_eq!(config.output_target_bytes, 256 << 20);
+        assert_eq!(config.requested_merge_workers, requested);
+        assert_eq!(config.merge_workers, expected_admitted);
+        assert_eq!(config.queue_runs, expected_admitted);
+        assert!(
+            (8 + config.merge_workers) as u64 * config.max_run_bytes
+                + config.queue_memory_bytes
+                + config.merge_workers as u64 * config.merge_memory_limit_bytes
+                <= 2 << 30
+        );
+        let error =
+            pipeline::Config::new(2 << 30, 8, requested, Some(1 << 30), None, None).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("exceed total budget"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_pipeline_parallel_budget_includes_both_outputs() -> Result<()> {
+        let config = pipeline::Config::new(16 << 30, 16, 2, None, Some(64 << 20), None)?;
+        assert_eq!(config.output_target_bytes, 1 << 30);
+        assert_eq!(config.merge_workers, 2);
+        assert_eq!(config.queue_runs, 2);
+        assert_eq!(config.merge_memory_limit_bytes, 3 << 30);
+        assert!(
+            18 * config.max_run_bytes
+                + config.queue_memory_bytes
+                + 2 * config.merge_memory_limit_bytes
+                <= 16 << 30
+        );
+
+        let large_target =
+            pipeline::Config::new(16 << 30, 16, 2, Some(2 << 30), Some(64 << 20), None)?;
+        assert_eq!(large_target.output_target_bytes, 2 << 30);
+        assert_eq!(large_target.merge_workers, 2);
+        assert_eq!(large_target.queue_runs, 2);
+        assert_eq!(large_target.merge_memory_limit_bytes, 6 << 30);
+        assert!(
+            18 * large_target.max_run_bytes
+                + large_target.queue_memory_bytes
+                + 2 * large_target.merge_memory_limit_bytes
+                <= 16 << 30
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_pipeline_queue_reservation_stays_in_total_budget() -> Result<()> {
+        let config =
+            pipeline::Config::new(4 << 30, 4, 1, Some(256 << 20), Some(16 << 20), Some(3))?;
+        assert_eq!(config.queue_runs, 3);
+        assert_eq!(config.max_run_bytes, 64 << 20);
+        assert_eq!(config.queue_memory_bytes, 192 << 20);
+        assert!(
+            5 * config.max_run_bytes + config.queue_memory_bytes + config.merge_memory_limit_bytes
+                <= 4 << 30
+        );
+        let error = pipeline::Config::new(4 << 30, 4, 1, None, None, Some(0)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("queue counts must be positive"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_queue_count_is_independent_of_consumers() -> Result<()> {
+        let first = tail_with_docs(0, 4).builder;
+        let maximum = 2 * first.memory_size().div_ceil(1024) * 1024;
+        let config = pipeline::Config {
+            requested_merge_workers: 1,
+            merge_workers: 1,
+            output_target_bytes: maximum,
+            total_memory_bytes: 16 * maximum,
+            final_target_bytes: None,
+            queue_runs: 3,
+            queue_memory_bytes: 3 * maximum,
+            run_memory_limit_bytes: maximum / 2,
+            max_run_bytes: maximum,
+            merge_memory_limit_bytes: 4 * maximum,
+        };
+        let (sender, receiver) = pipeline::RunSender::new(config);
+        sender.send(first).await?;
+        for id in 1..3 {
+            sender.send(tail_with_docs(id, 4).builder).await?;
+        }
+        let pending = sender.send(tail_with_docs(3, 4).builder);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(receiver.recv().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("receiving one run must release a queue slot")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_backpressure_unblocks_when_consumer_closes() -> Result<()> {
+        let first = tail_with_docs(0, 4).builder;
+        let maximum = first.memory_size().div_ceil(1024) * 1024;
+        let config = pipeline::Config {
+            requested_merge_workers: 1,
+            merge_workers: 1,
+            output_target_bytes: maximum,
+            total_memory_bytes: 16 * maximum,
+            final_target_bytes: None,
+            queue_runs: 1,
+            queue_memory_bytes: maximum,
+            run_memory_limit_bytes: maximum / 2,
+            max_run_bytes: maximum,
+            merge_memory_limit_bytes: 4 * maximum,
+        };
+        let (sender, receiver) = pipeline::RunSender::new(config);
+        sender.send(first).await?;
+        let pending = sender.send(tail_with_docs(1, 4).builder);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        receiver.close();
+        let error = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("closing the consumer must wake a producer waiting for byte credit")
+            .unwrap_err();
+        assert!(matches!(error, Error::PrerequisiteFailed { .. }));
+        assert!(error.to_string().contains("consumer closed"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_rejects_a_run_larger_than_queue_reservation() -> Result<()> {
+        let config = pipeline::Config::new(128 << 10, 2, 1, None, None, None)?;
+        let (sender, _receiver) = pipeline::RunSender::new(config);
+        let builder = tail_with_docs(0, 4096).builder;
+        assert!(builder.memory_size() > config.max_run_bytes);
+        let error = sender.send(builder).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("exceeds its"));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::mixed(false, 1, None, 1025)]
+    #[case::all_null(true, 1, None, 1025)]
+    #[case::parallel(false, 2, None, 1025)]
+    #[case::buffered(false, 1, Some(3), 1025)]
+    #[case::empty(false, 1, None, 0)]
+    #[case::short_wide(false, 4, None, 7)]
+    #[tokio::test]
+    async fn test_pipeline_matches_complete_build_with_nulls(
+        #[case] all_null: bool,
+        #[case] mergers: usize,
+        #[case] queue_runs: Option<usize>,
+        #[case] docs_per_fragment: u32,
+    ) -> Result<()> {
+        let mut batches = Vec::new();
+        let mut expected_rows = Vec::new();
+        for fragment in 0..3 {
+            let docs = (0..docs_per_fragment)
+                .map(|row| match (all_null, row % 4) {
+                    (true, _) | (_, 0) => None,
+                    (_, 1) => Some(""),
+                    (_, 2) => Some("alpha beta"),
+                    _ => Some("alpha beta alpha"),
+                })
+                .collect::<Vec<_>>();
+            let rows = (0..docs_per_fragment)
+                .map(|row| {
+                    u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                        fragment, row,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            expected_rows.extend(rows.iter().zip(&docs).filter_map(|(&row, doc)| {
+                doc.is_some_and(|doc| doc.contains("alpha")).then_some(row)
+            }));
+            batches.push(arrow_array::record_batch!(
+                ("doc", Utf8, docs),
+                (ROW_ADDR, UInt64, rows)
+            )?);
+        }
+        let reference_dir = TempDir::default();
+        let pipeline_dir = TempDir::default();
+        let object_store = Arc::new(ObjectStore::local());
+        let reference_store = Arc::new(LanceIndexStore::new(
+            object_store.clone(),
+            reference_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let pipeline_store = Arc::new(LanceIndexStore::new(
+            object_store,
+            pipeline_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let schema = batches[0].schema();
+        let reference_stream = RecordBatchStreamAdapter::new(
+            schema.clone(),
+            stream::iter(batches.iter().cloned().map(Ok).collect::<Vec<_>>()),
+        );
+        let mut reference = InvertedIndexBuilder::new(consolidation_params().num_workers(1))
+            .with_format_version(InvertedListFormatVersion::V3);
+        reference
+            .update(Box::pin(reference_stream), reference_store.as_ref(), None)
+            .await?;
+        let params = consolidation_params().num_workers(2);
+        let config = pipeline::Config::new(
+            2 << 20,
+            resolve_num_workers(&params),
+            mergers,
+            Some((256 << 10) / mergers as u64),
+            Some(8 << 10),
+            queue_runs,
+        )?;
+        assert_eq!(config.merge_workers, mergers);
+        let input =
+            RecordBatchStreamAdapter::new(schema, stream::iter(batches.into_iter().map(Ok)));
+        let mut builder =
+            InvertedIndexBuilder::new(params).with_format_version(InvertedListFormatVersion::V3);
+        let files = builder
+            .update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                pipeline_store.as_ref(),
+                Some(config),
+            )
+            .await?;
+        builder
+            .write(pipeline_store.as_ref(), files, FinalizeOptions::default())
+            .await?;
+        let reference = InvertedIndex::load(reference_store, None, &LanceCache::no_cache()).await?;
+        let actual = InvertedIndex::load(pipeline_store, None, &LanceCache::no_cache()).await?;
+        if all_null || docs_per_fragment == 0 {
+            assert_eq!(actual.partition_count(), 0);
+        } else {
+            assert_eq!(
+                actual.partition_count(),
+                1,
+                "all small merger tails fit together"
+            );
+        }
+        for phrase in [false, true] {
+            let tokens = if phrase {
+                vec!["alpha", "beta"]
+            } else {
+                vec!["alpha"]
+            };
+            let operator = crate::scalar::inverted::query::Operator::And;
+            let expected = consolidation_search(&reference, &tokens, operator, phrase).await;
+            let found = consolidation_search(&actual, &tokens, operator, phrase).await;
+            let mut found_rows = found.iter().map(|hit| hit.0).collect::<Vec<_>>();
+            found_rows.sort_unstable();
+            assert_eq!(found_rows, expected_rows);
+            assert_eq!(found.len(), expected.len());
+            for ((row, score), (expected_row, expected_score)) in found.iter().zip(&expected) {
+                assert_eq!(row, expected_row);
+                assert!((score - expected_score).abs() < 1e-5);
+            }
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::producer(InvertedListFormatVersion::V3, "injected progress failure")]
+    #[case::unsupported_format(InvertedListFormatVersion::V2, "requires v3")]
+    #[tokio::test]
+    async fn test_pipeline_failure_does_not_publish_metadata(
+        #[case] format: InvertedListFormatVersion,
+        #[case] expected_error: &str,
+    ) -> Result<()> {
+        let directory = TempDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            directory.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let batch = make_doc_batch("alpha beta", 0);
+        let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter(vec![Ok(batch)]));
+        let params = consolidation_params().num_workers(2);
+        let config =
+            pipeline::Config::new(128 << 10, resolve_num_workers(&params), 2, None, None, None)?;
+        let mut builder = InvertedIndexBuilder::new(params)
+            .with_format_version(format)
+            .with_progress(Arc::new(FailingProgress));
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                store.as_ref(),
+                Some(config),
+            ),
+        )
+        .await
+        .expect("pipeline failure must not leave background tasks waiting")
+        .unwrap_err();
+        if format == InvertedListFormatVersion::V3 {
+            assert!(matches!(error, Error::IO { .. }), "{error}");
+        } else {
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        }
+        assert!(error.to_string().contains(expected_error), "{error}");
+        assert!(
+            !store
+                .list_files_with_sizes()
+                .await?
+                .iter()
+                .any(|file| file.path == METADATA_FILE)
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -5491,7 +6099,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batches = (0..NUM_DOCS / DOCS_PER_BATCH)
             .map(|batch_idx| {
@@ -5833,6 +6441,41 @@ mod tests {
         );
     }
 
+    // Backtrace formatting during the injected panic must not consume the deadlock timeout.
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_build_stops_callbacks_after_worker_panic() -> Result<()> {
+        let store = CountingStore::new();
+        let batch = make_doc_batch("hello world", 0);
+        let input = RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch.clone()), Ok(batch)]),
+        );
+        let params = consolidation_params().num_workers(2);
+        let progress = Arc::new(PanickingProgress {
+            calls: AtomicUsize::new(0),
+            wait_for_sibling: resolve_num_workers(&params) > 1,
+            sibling_started: Notify::new(),
+        });
+        let mut builder = InvertedIndexBuilder::new(params).with_progress(progress);
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                &store,
+                None,
+            ),
+        )
+        .await
+        .expect("a worker panic must stop pending progress callbacks")
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected worker panic"),
+            "{error}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_new_index_has_empty_deleted_fragments() {
         let index_dir = TempDir::default();
@@ -5916,6 +6559,228 @@ mod tests {
             &initial_deleted,
             "remap should preserve deleted fragments"
         );
+    }
+
+    #[tokio::test]
+    async fn test_remap_copies_only_partitions_without_deletions() -> Result<()> {
+        let objects = Arc::new(ObjectStore::memory());
+        let source = Arc::new(NoRenameStore::new(Arc::new(LanceIndexStore::new(
+            objects.clone(),
+            Path::from("source"),
+            Arc::new(LanceCache::no_cache()),
+        ))));
+        let destination = Arc::new(LanceIndexStore::new(
+            objects,
+            Path::from("destination"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let params = InvertedIndexParams::default().block_size(256)?;
+        let format = params.resolved_format_version();
+        let block_size = params.posting_block_size();
+        let partitions: &[(u64, &[(u64, &str)])] = &[
+            (0, &[(10, "first"), (11, "second"), (12, "unchanged")]),
+            (1, &[(20, "deleted"), (21, "survivor")]),
+            (2, &[(30, "emptied")]),
+        ];
+        for &(id, rows) in partitions {
+            let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+                id,
+                false,
+                TokenSetFormat::Fst,
+                format,
+                block_size,
+            );
+            for &(row, token) in rows {
+                let doc_id = partition.docs.append(row, 1);
+                partition.tokens.get_or_add(token);
+                let mut posting = PostingListBuilder::new_with_block_size(false, block_size);
+                posting.add(doc_id, PositionRecorder::Count(1));
+                partition.posting_lists.push(posting);
+            }
+            partition.write(source.as_ref()).await?;
+        }
+        InvertedIndexBuilder::new(params)
+            .write_metadata(source.as_ref(), &[0, 1, 2])
+            .await?;
+        let index = InvertedIndex::load(source.clone(), None, &LanceCache::no_cache()).await?;
+        let mapping = RowAddrRemap::direct(
+            [
+                (10, Some(50)),
+                (11, Some(40)),
+                (20, None),
+                (21, Some(41)),
+                (30, None),
+            ]
+            .into(),
+        );
+        index.remap(&mapping, destination.as_ref()).await?;
+
+        assert_eq!(
+            source.copy_count.load(Ordering::SeqCst),
+            2,
+            "only the unchanged postings and tokens should be copied"
+        );
+        let remapped = InvertedIndex::load(destination, None, &LanceCache::no_cache()).await?;
+        for (token, expected_row) in [
+            ("first", Some(50)),
+            ("second", Some(40)),
+            ("unchanged", Some(12)),
+            ("deleted", None),
+            ("survivor", Some(41)),
+            ("emptied", None),
+        ] {
+            let rows = consolidation_search(&remapped, &[token], Operator::Or, false)
+                .await
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                expected_row.into_iter().collect::<Vec<_>>(),
+                "{token}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Four positional partitions of 50 docs each, for remap tests.
+    async fn write_remap_source() -> Result<(TempDir, Arc<LanceIndexStore>)> {
+        let source_dir = TempDir::default();
+        let source = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            source_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let params = InvertedIndexParams::default().with_position(true);
+        let format = params.resolved_format_version();
+        let block_size = params.posting_block_size();
+        let partition_ids = [0, 1, 2, 3];
+        for id in partition_ids {
+            let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+                id,
+                true,
+                TokenSetFormat::Fst,
+                format,
+                block_size,
+            );
+            for token in 0..10 {
+                partition.tokens.get_or_add(&format!("t{token}"));
+                partition
+                    .posting_lists
+                    .push(PostingListBuilder::new_with_block_size(true, block_size));
+            }
+            for doc in 0..50u32 {
+                let doc_id = partition.docs.append(id * 100 + doc as u64, 2);
+                for (position, token) in [doc % 10, (doc * 7 + 1) % 10].into_iter().enumerate() {
+                    partition.posting_lists[token as usize].add(
+                        doc_id,
+                        PositionRecorder::Position(SmallVec::from_slice(&[position as u32])),
+                    );
+                }
+            }
+            partition.write(source.as_ref()).await?;
+        }
+        InvertedIndexBuilder::new(params)
+            .write_metadata(source.as_ref(), &partition_ids)
+            .await?;
+        Ok((source_dir, source))
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_remap_matches_sequential_remap() -> Result<()> {
+        let (_source_dir, source) = write_remap_source().await?;
+        let index = InvertedIndex::load(source, None, &LanceCache::no_cache()).await?;
+        let mapping = RowAddrRemap::direct(
+            (0..400u64)
+                .map(|row| (row, (!row.is_multiple_of(5)).then_some(row + 1000)))
+                .collect(),
+        );
+
+        let remap = |limit: Option<usize>| {
+            let index = index.clone();
+            let mapping = mapping.clone();
+            async move {
+                let dir = TempDir::default();
+                let dest = LanceIndexStore::new(
+                    ObjectStore::local().into(),
+                    dir.obj_path(),
+                    Arc::new(LanceCache::no_cache()),
+                );
+                let remap = index.remap(&mapping, &dest);
+                let created = match limit {
+                    Some(limit) => {
+                        with_compute_concurrency(NonZeroUsize::new(limit).unwrap(), remap).await
+                    }
+                    None => remap.await,
+                }?;
+                assert_eq!(
+                    created.files.len(),
+                    std::fs::read_dir(dir.std_path())?.count()
+                );
+                // Bytes differ even between two sequential remaps (schema metadata
+                // is a hash map), so compare each file's schema and rows, in the
+                // order the remap returned them.
+                let mut files = Vec::new();
+                for file in created.files {
+                    let reader = dest.open_index_file(&file.path).await?;
+                    let rows = reader.read_range(0..reader.num_rows(), None).await?;
+                    files.push((file.path, reader.schema().clone(), rows));
+                }
+                let remapped =
+                    InvertedIndex::load(Arc::new(dest), None, &LanceCache::no_cache()).await?;
+                let mut hits = Vec::new();
+                for (tokens, phrase) in [(&["t3"][..], false), (&["t1", "t8"][..], true)] {
+                    hits.push(consolidation_search(&remapped, tokens, Operator::Or, phrase).await);
+                }
+                Result::Ok((files, hits))
+            }
+        };
+        let (sequential_files, sequential_hits) = remap(Some(1)).await?;
+        assert!(!sequential_hits[0].is_empty() && !sequential_hits[1].is_empty());
+        for limit in [None, Some(4)] {
+            let (files, hits) = remap(limit).await?;
+            assert_eq!(files, sequential_files, "limit {limit:?}");
+            assert_eq!(hits, sequential_hits, "limit {limit:?}");
+        }
+        Ok(())
+    }
+
+    /// A caller's compute limit caps the partitions rewritten at once without
+    /// replacing the memory rules: a layout it cannot measure still remaps one
+    /// at a time.
+    #[tokio::test]
+    async fn test_remap_concurrency_stays_within_the_callers_limit() -> Result<()> {
+        let concurrency = |store: Arc<dyn IndexStore>, limit: usize| async move {
+            let params = InvertedIndexParams::default();
+            let policy = resolve_build_memory_policy(&params, resolve_num_workers(&params));
+            let mut builder = InvertedIndexBuilder::new(params);
+            builder.partitions = vec![0, 1, 2, 3];
+            with_compute_concurrency(
+                NonZeroUsize::new(limit).unwrap(),
+                builder.remap_concurrency(&store, &policy),
+            )
+            .await
+        };
+        let (_dir, source) = write_remap_source().await?;
+        let expected = get_num_compute_intensive_cpus().min(2);
+        assert_eq!(concurrency(source, 2).await, expected);
+        let empty_dir = TempDir::default();
+        let empty = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            empty_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        assert_eq!(concurrency(empty, 8).await, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_remap_concurrency_fits_memory_budget() {
+        assert_eq!(remap_concurrency(8, 1000, 100), 8);
+        assert_eq!(remap_concurrency(8, 300, 100), 3);
+        // A partition larger than the whole budget still runs, one at a time.
+        assert_eq!(remap_concurrency(8, 50, 100), 1);
+        assert_eq!(remap_concurrency(8, 1000, 0), 8);
     }
 
     #[tokio::test]
@@ -6119,77 +6984,15 @@ mod tests {
         );
     }
 
-    /// Progress stages are sequential: no stage starts while another is open.
-    fn assert_stages_do_not_overlap(events: &[(String, String, u64)]) {
-        let mut open: Option<&str> = None;
-        for (kind, stage, _) in events {
-            match kind.as_str() {
-                "start" => {
-                    assert!(
-                        open.is_none(),
-                        "stage {stage} started while {open:?} was still open: {events:?}"
-                    );
-                    open = Some(stage);
-                }
-                "complete" => {
-                    assert_eq!(open, Some(stage.as_str()), "{events:?}");
-                    open = None;
-                }
-                _ => {}
-            }
-        }
-        assert!(open.is_none(), "stage {open:?} never completed");
-    }
-
-    /// The staged metadata carries the build's memory configuration, and the
-    /// finalize derives its budget and worker limit from it.
-    #[tokio::test]
-    async fn test_staged_metadata_carries_build_memory_config() -> Result<()> {
-        let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
-        let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let (fragment_mask, batch) = consolidation_corpus(1, 5).remove(0);
-        let stream = RecordBatchStreamAdapter::new(batch.schema(), stream::iter(vec![Ok(batch)]));
-        let mut builder = InvertedIndexBuilder::new_with_fragment_mask(
-            consolidation_params().memory_limit_mb(64).num_workers(2),
-            Some(fragment_mask),
-        );
-        builder
-            .update(Box::pin(stream), store.as_ref(), None)
-            .await?;
-
-        let index_files = list_index_files(object_store.as_ref(), &index_dir.obj_path()).await?;
-        let store_dyn: Arc<dyn IndexStore> = store.clone();
-        let staged =
-            read_staged_metadata(&store_dyn, &metadata_files(&index_files), &noop_progress())
-                .await?;
-        assert_eq!(staged.params.memory_limit_mb, Some(64));
-        assert_eq!(staged.params.num_workers, Some(2));
-        let num_workers = resolve_num_workers(&staged.params);
-        assert_eq!(num_workers, 2);
-        let worker_limit = resolve_worker_memory_limit_bytes(&staged.params, num_workers);
-        assert_eq!(worker_limit, 32 << 20);
-        assert_eq!(
-            finalize_budget_bytes(&staged.params, worker_limit),
-            64 << 20
-        );
-        Ok(())
-    }
-
     fn staged_for_plan(old_id: u64, stored_bytes: u64) -> StagedPartition {
         StagedPartition {
             old_id,
             stored_bytes,
-            max_file_bytes: stored_bytes,
         }
     }
 
     #[test]
-    fn test_plan_finalize_copies_large_and_groups_small() {
+    fn test_plan_finalize_retains_large_and_groups_small() {
         let partitions = vec![
             staged_for_plan(9, 1000),
             staged_for_plan(2, 10),
@@ -6197,8 +7000,8 @@ mod tests {
             staged_for_plan(7, 30),
             staged_for_plan(3, 400),
         ];
-        let plan = plan_finalize(partitions, 100, 200);
-        assert_eq!(plan.copies, vec![(3, 0), (9, 1)]);
+        let plan = plan_finalize(partitions, 100, 200, 9).unwrap();
+        assert_eq!(plan.retained, vec![3, 9]);
         assert_eq!(plan.groups.len(), 1);
         assert_eq!(
             plan.groups[0]
@@ -6208,11 +7011,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 5, 7]
         );
-        assert_eq!(plan.groups[0].reserved_ids, 2..5);
+        assert_eq!(plan.groups[0].reserved_ids, 10..13);
     }
 
     #[test]
-    fn test_plan_finalize_lone_candidate_is_copied() {
+    fn test_plan_finalize_retains_lone_candidate() {
         // Both are candidates (estimated decoded 90 and 15), but together they
         // are estimated past the group limit, so each stays alone and is
         // copied instead of decoded.
@@ -6224,13 +7027,15 @@ mod tests {
             ],
             100,
             100,
-        );
+            9,
+        )
+        .unwrap();
         assert!(plan.groups.is_empty());
-        assert_eq!(plan.copies, vec![(2, 0), (5, 1), (9, 2)]);
+        assert_eq!(plan.retained, vec![2, 5, 9]);
     }
 
     #[test]
-    fn test_plan_finalize_without_candidates_keeps_staged_id_order() {
+    fn test_plan_finalize_without_candidates_preserves_ids() {
         let plan = plan_finalize(
             vec![
                 staged_for_plan(5, 1),
@@ -6239,8 +7044,10 @@ mod tests {
             ],
             0,
             200,
-        );
-        assert_eq!(plan.copies, vec![(1, 0), (5, 1), ((17 << 32) | 2, 2)]);
+            (17 << 32) | 2,
+        )
+        .unwrap();
+        assert_eq!(plan.retained, vec![1, 5, (17 << 32) | 2]);
         assert!(plan.groups.is_empty());
     }
 
@@ -6257,8 +7064,10 @@ mod tests {
             ],
             100,
             130,
-        );
-        assert_eq!(plan.copies, vec![(9, 0)]);
+            12, // Packed partitions may already occupy ids above the candidates.
+        )
+        .unwrap();
+        assert_eq!(plan.retained, vec![9]);
         let ids = plan
             .groups
             .iter()
@@ -6273,7 +7082,35 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(ids, vec![(vec![1, 2], 1..3), (vec![3, 4], 3..5)]);
+        assert_eq!(ids, vec![(vec![1, 2], 13..15), (vec![3, 4], 15..17)]);
+    }
+
+    #[rstest::rstest]
+    #[case::fill_below_target(900, vec![100, 400], vec![vec![0, 1]])]
+    #[case::five_into_two(600, vec![120; 5], vec![vec![0, 1, 2], vec![3, 4]])]
+    fn test_consolidation_groups_to_target(
+        #[case] target: u64,
+        #[case] sizes: Vec<u64>,
+        #[case] expected_groups: Vec<Vec<u64>>,
+    ) {
+        let (ceiling, group_max) = consolidation_limits(target, 4 * target);
+        let mut partitions = sizes
+            .into_iter()
+            .enumerate()
+            .map(|(id, size)| staged_for_plan(id as u64, size))
+            .collect::<Vec<_>>();
+        // An input at the target and one above it must remain unchanged.
+        let at_target = target * 2 / 3;
+        partitions.push(staged_for_plan(100, at_target));
+        partitions.push(staged_for_plan(101, at_target + 1));
+        let plan = plan_finalize(partitions, ceiling, group_max, 101).unwrap();
+        assert_eq!(plan.retained, vec![100, 101]);
+        let groups = plan
+            .groups
+            .iter()
+            .map(|group| group.members.iter().map(|member| member.old_id).collect())
+            .collect::<Vec<Vec<u64>>>();
+        assert_eq!(groups, expected_groups);
     }
 
     /// A build with fewer workers than the working-set factor makes the
@@ -6288,16 +7125,16 @@ mod tests {
         let (ceiling, group_max) = consolidation_limits(limit, limit);
         assert_eq!(group_max, limit / 4);
         assert!((340u64 << 20) >= ceiling);
-        let plan = plan_finalize(two.clone(), ceiling, group_max);
+        let plan = plan_finalize(two.clone(), ceiling, group_max, 2).unwrap();
         assert!(plan.groups.is_empty());
-        assert_eq!(plan.copies, vec![(1, 0), (2, 1)]);
+        assert_eq!(plan.retained, vec![1, 2]);
 
         // An 8 GiB budget leaves the worker limit as the bound: one group.
         let (ceiling, group_max) = consolidation_limits(limit, 8 * limit);
         assert_eq!(group_max, limit);
-        let plan = plan_finalize(two, ceiling, group_max);
+        let plan = plan_finalize(two, ceiling, group_max, 2).unwrap();
         assert_eq!(plan.groups.len(), 1);
-        assert!(plan.copies.is_empty());
+        assert!(plan.retained.is_empty());
         let reserved = plan.groups[0]
             .members
             .iter()
@@ -6326,22 +7163,9 @@ mod tests {
         assert_eq!(finalize_budget_bytes(&explicit, limit), 3 << 20);
     }
 
-    #[test]
-    fn test_finalize_budget_copy_slots_follow_memory_share() {
-        let budget = FinalizeBudget::new(64 << 20, 4 << 20);
-        assert_eq!(budget.copy_slots.available_permits(), 8);
-        let budget = FinalizeBudget::new(1 << 20, 64 << 20);
-        assert_eq!(budget.copy_slots.available_permits(), 1);
-        let budget = FinalizeBudget::new(1 << 40, 1 << 20);
-        assert_eq!(
-            budget.copy_slots.available_permits(),
-            MAX_CONCURRENT_PARTITION_COPIES
-        );
-    }
-
     #[tokio::test]
     async fn test_finalize_budget_reservation_is_capped_and_grows() -> Result<()> {
-        let budget = FinalizeBudget::new(4 << 20, 1 << 20);
+        let budget = FinalizeBudget::new(4 << 20);
         let lease = budget.reserve(1 << 30).await?;
         assert_eq!(lease.held_units, 4);
         assert_eq!(budget.bytes.available_permits(), 0);
@@ -6372,12 +7196,11 @@ mod tests {
             .max_token_length(None)
     }
 
-    /// `fragments` documents per fragment, each fragment built by its own
-    /// staged worker so staging holds one small partition per fragment.
+    /// Corpus with independent row-address ranges for each fragment.
     fn consolidation_corpus(fragments: u32, docs_per_fragment: usize) -> Vec<(u64, RecordBatch)> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         (0..fragments)
             .map(|fragment| {
@@ -6407,7 +7230,7 @@ mod tests {
             .collect()
     }
 
-    async fn stage_consolidation_corpus(
+    async fn write_consolidation_corpus(
         store: &Arc<LanceIndexStore>,
         corpus: &[(u64, RecordBatch)],
     ) -> Result<()> {
@@ -6416,12 +7239,12 @@ mod tests {
                 batch.schema(),
                 stream::iter(vec![Ok(batch.clone())]),
             );
-            let mut builder = InvertedIndexBuilder::new_with_fragment_mask(
-                consolidation_params(),
-                Some(*fragment_mask),
-            );
+            let mut builder = InvertedIndexBuilder::new(consolidation_params());
             builder
-                .update(Box::pin(stream), store.as_ref(), None)
+                .partition_ids
+                .store(*fragment_mask, Ordering::Relaxed);
+            builder
+                .update_index(Box::pin(stream), store.as_ref())
                 .await?;
         }
         Ok(())
@@ -6465,183 +7288,244 @@ mod tests {
         hits
     }
 
+    #[rstest::rstest]
+    #[case::v2_update(InvertedListFormatVersion::V2, false)]
+    #[case::v3_update(InvertedListFormatVersion::V3, false)]
+    #[case::v2_merge(InvertedListFormatVersion::V2, true)]
+    #[case::v3_merge(InvertedListFormatVersion::V3, true)]
     #[tokio::test]
-    async fn test_merge_index_files_consolidates_small_staged_partitions() -> Result<()> {
-        use crate::scalar::inverted::query::Operator;
-
-        let corpus = consolidation_corpus(6, 40);
-        let staged_dir = TempDir::default();
+    async fn test_incremental_single_rows_consolidate_small_partitions(
+        #[case] format_version: InvertedListFormatVersion,
+        #[case] merge_segment: bool,
+    ) -> Result<()> {
+        let params = consolidation_params()
+            .num_workers(1)
+            .format_version(format_version);
+        let root = TempDir::default();
         let object_store = Arc::new(ObjectStore::local());
-        let staged_store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            staged_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        stage_consolidation_corpus(&staged_store, &corpus).await?;
-        let staged_metadata =
-            list_metadata_files(object_store.as_ref(), &staged_dir.obj_path()).await?;
-        assert_eq!(staged_metadata.len(), 6);
-
-        let progress = Arc::new(RecordingProgress::default());
-        let files = merge_index_files_with_options(
-            object_store.as_ref(),
-            &staged_dir.obj_path(),
-            staged_store.clone(),
-            FinalizeOptions::default(),
-            progress.clone(),
-        )
-        .await?;
-
-        let index =
-            InvertedIndex::load(staged_store.clone(), None, &LanceCache::no_cache()).await?;
-        assert_eq!(
-            index.partition_count(),
-            1,
-            "six tiny staged partitions should consolidate into one"
-        );
-        let events = progress.recorded_events();
-        assert_stages_do_not_overlap(&events);
-        let tags = events
-            .iter()
-            .map(|(kind, stage, _)| format!("{kind}:{stage}"))
-            .collect::<Vec<_>>();
-        assert!(
-            tags.iter()
-                .position(|tag| tag == "complete:remap_partition_files")
-                < tags
-                    .iter()
-                    .position(|tag| tag == "start:write_merged_metadata"),
-            "root metadata must be published after every partition is consumed"
-        );
-        let remap_progress = events
-            .iter()
-            .filter_map(|(kind, stage, completed)| {
-                (kind == "progress" && stage == "remap_partition_files").then_some(*completed)
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            remap_progress.windows(2).all(|pair| pair[0] < pair[1]),
-            "progress must be reported in increasing order: {remap_progress:?}"
-        );
-        assert_eq!(
-            remap_progress.last().copied(),
-            Some(6 * PARTITION_FILE_SUFFIXES.len() as u64),
-            "every staged partition's files are counted once, copied or merged"
-        );
-
-        // The returned files are exactly what the directory holds, with no
-        // staging left behind, and the metadata lists exactly those partitions.
-        let mut listed = staged_store
-            .list_files_with_sizes()
-            .await?
-            .into_iter()
-            .map(|file| file.path)
-            .collect::<Vec<_>>();
-        listed.sort();
-        let mut returned = files
-            .iter()
-            .map(|file| file.path.clone())
-            .collect::<Vec<_>>();
-        returned.sort();
-        assert_eq!(listed, returned);
-        assert!(listed.iter().all(|path| !is_staged_path(path)));
-        assert_eq!(listed.len(), 1 + PARTITION_FILE_SUFFIXES.len());
-
-        // Reference: the same documents built in one shot.
-        let reference_dir = TempDir::default();
-        let reference_store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            reference_dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let schema = corpus[0].1.schema();
-        let reference_batches = corpus
-            .iter()
-            .map(|(_, batch)| Ok(batch.clone()))
-            .collect::<Vec<_>>();
-        let stream = RecordBatchStreamAdapter::new(schema, stream::iter(reference_batches));
-        let mut reference_builder = InvertedIndexBuilder::new(consolidation_params());
-        reference_builder
-            .update(Box::pin(stream), reference_store.as_ref(), None)
-            .await?;
-        let reference = InvertedIndex::load(reference_store, None, &LanceCache::no_cache()).await?;
-
-        for (tokens, operator, phrase) in [
-            (vec!["common"], Operator::Or, false),
-            (vec!["shared1", "unique7"], Operator::Or, false),
-            (vec!["shared2", "common"], Operator::And, false),
-            (vec!["common", "text"], Operator::And, true),
-            (vec!["f3r5", "unique125"], Operator::And, true),
-        ] {
-            let expected = consolidation_search(&reference, &tokens, operator, phrase).await;
-            let actual = consolidation_search(&index, &tokens, operator, phrase).await;
-            assert!(!expected.is_empty(), "{tokens:?} should match");
-            assert_eq!(
-                expected.len(),
-                actual.len(),
-                "{tokens:?} {operator:?} phrase={phrase} hit count"
-            );
-            for (expected, actual) in expected.iter().zip(&actual) {
-                assert_eq!(expected.0, actual.0, "{tokens:?} row order");
+        let mut previous: Option<Arc<InvertedIndex>> = None;
+        let mut previous_store: Option<Arc<NoRenameStore>> = None;
+        let mut batches = Vec::new();
+        for step in 0..8u32 {
+            let text = match step {
+                2 => None,
+                4 => Some(""),
+                _ => Some("common text"),
+            };
+            let batch = arrow_array::record_batch!(
+                ("doc", Utf8, [text]),
+                (
+                    "_rowaddr",
+                    UInt64,
+                    [u64::from(RowAddress::new_from_parts(step, 0))]
+                )
+            )?;
+            batches.push(batch.clone());
+            let store = Arc::new(NoRenameStore::new(Arc::new(LanceIndexStore::new(
+                object_store.clone(),
+                root.obj_path().join(step.to_string()),
+                Arc::new(LanceCache::no_cache()),
+            ))));
+            if step == 1 && !merge_segment {
+                // Retry after partition outputs exist but metadata publication
+                // fails. The source must remain usable, and the retry below
+                // must return exactly the final live files.
+                let failed_input = Box::pin(RecordBatchStreamAdapter::new(
+                    batch.schema(),
+                    stream::iter(vec![Ok(batch.clone())]),
+                ));
+                let source = previous.as_ref().unwrap();
+                let error = source
+                    .update(failed_input, &FailMetadataStore::new(store.clone()), None)
+                    .await
+                    .err()
+                    .expect("metadata publication should fail");
+                assert!(matches!(error, Error::Internal { .. }));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("injected metadata write failure")
+                );
                 assert_eq!(
-                    expected.1.to_bits(),
-                    actual.1.to_bits(),
-                    "{tokens:?} score for row {}",
-                    expected.0
+                    consolidation_search(source, &["common"], Operator::Or, false)
+                        .await
+                        .len(),
+                    1,
                 );
             }
+            let input = Box::pin(RecordBatchStreamAdapter::new(
+                batch.schema(),
+                stream::iter(vec![Ok(batch)]),
+            ));
+            let files = if let Some(index) = &previous {
+                if merge_segment {
+                    InvertedIndex::merge_segments(
+                        std::slice::from_ref(index),
+                        input,
+                        store.as_ref(),
+                        &[None],
+                        noop_progress(),
+                    )
+                    .await?
+                    .files
+                } else {
+                    index.update(input, store.as_ref(), None).await?.files
+                }
+            } else {
+                InvertedIndexBuilder::new(params.clone())
+                    .update(input, store.as_ref(), None)
+                    .await?
+            };
+            let index = InvertedIndex::load(store.clone(), None, &LanceCache::no_cache()).await?;
+            if let Some(source) = &previous_store {
+                assert_eq!(
+                    source.copy_count.load(Ordering::SeqCst),
+                    if text.is_none_or(str::is_empty) { 3 } else { 0 },
+                    "copy the lone retained partition for an empty append; read merge inputs directly at step {step}",
+                );
+            }
+            assert_eq!(index.partition_count(), 1, "after append {step}");
+            let posting = store
+                .open_index_file(&posting_file_path(index.partitions[0].id()))
+                .await?;
+            assert_eq!(
+                posting.schema().metadata.get(FTS_FORMAT_VERSION_KEY),
+                Some(&format_version.index_version().to_string())
+            );
+
+            let expected_ids = (0..=step)
+                .filter(|row| ![2, 4].contains(row))
+                .map(|row| u64::from(RowAddress::new_from_parts(row, 0)))
+                .collect::<Vec<_>>();
+            let actual =
+                consolidation_search(&index, &["common", "text"], Operator::And, true).await;
+            assert_eq!(
+                actual.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                expected_ids
+            );
+            let mut listed = store.list_files_with_sizes().await?;
+            let mut returned = files;
+            listed.sort_by(|a, b| a.path.cmp(&b.path));
+            returned.sort_by(|a, b| a.path.cmp(&b.path));
+            assert_eq!(
+                listed, returned,
+                "return only live files after append {step}"
+            );
+            previous = Some(index);
+            previous_store = Some(store);
         }
+        let reference_store = Arc::new(LanceIndexStore::new(
+            object_store,
+            root.obj_path().join("reference"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batches[0].schema(),
+            stream::iter(batches.into_iter().map(Ok)),
+        ));
+        InvertedIndexBuilder::new(params)
+            .update(input, reference_store.as_ref(), None)
+            .await?;
+        let reference = InvertedIndex::load(reference_store, None, &LanceCache::no_cache()).await?;
+        assert_eq!(
+            consolidation_search(previous.as_ref().unwrap(), &["common"], Operator::Or, false)
+                .await,
+            consolidation_search(&reference, &["common"], Operator::Or, false).await,
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_merge_index_files_after_publish_returns_final_files_and_clears_staging()
-    -> Result<()> {
-        let corpus = consolidation_corpus(2, 5);
-        let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
-        let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
-            index_dir.obj_path(),
+    async fn test_incremental_consolidation_preserves_large_partition_files() -> Result<()> {
+        let params = consolidation_params().num_workers(1).memory_limit_mb(1);
+        let source_dir = TempDir::default();
+        let dest_dir = TempDir::default();
+        let source = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            source_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
-        stage_consolidation_corpus(&store, &corpus).await?;
-        let first = merge_index_files_with_options(
-            object_store.as_ref(),
-            &index_dir.obj_path(),
-            store.clone(),
-            FinalizeOptions::default(),
-            noop_progress(),
-        )
-        .await?;
+        let dest = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            dest_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        // Distinct, poorly compressible terms make the first partition exceed
+        // the candidate byte ceiling without a large row-count fixture.
+        let text = (0..16384u64)
+            .map(|i| format!("{:016x}", i.wrapping_mul(0x9e3779b97f4a7c15)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut builder = InvertedIndexBuilder::new(params.clone().memory_limit_mb(4));
+        let mut original_files = Vec::new();
+        for batch in [
+            make_doc_batch(&text, 0),
+            make_doc_batch("common text", RowAddress::new_from_parts(1, 0).into()),
+        ] {
+            let input = Box::pin(RecordBatchStreamAdapter::new(
+                batch.schema(),
+                stream::iter(vec![Ok(batch)]),
+            ));
+            original_files.extend(builder.update_index(input, source.as_ref()).await?);
+        }
+        assert_eq!(builder.new_partitions, vec![0, 1]);
+        builder.write_metadata(source.as_ref(), &[0, 1]).await?;
+        let sizes = partition_file_sizes(&[0, 1], &original_files)?;
+        let (ceiling, _) = consolidation_limits(1 << 20, 1 << 20);
+        assert!(sizes[0].stored_bytes >= ceiling);
+        assert!(sizes[1].stored_bytes < ceiling);
 
-        // A retry after the reply was lost finds the root metadata published
-        // and a staging leftover from an interrupted cleanup.
-        let leftover = staged_partition_file_path(99, TOKENS_FILE);
-        write_partition_file_marker(store.as_ref(), &leftover, 99).await?;
-        let retry = merge_index_files_with_options(
-            object_store.as_ref(),
-            &index_dir.obj_path(),
-            store.clone(),
-            FinalizeOptions::default(),
-            noop_progress(),
+        let index = InvertedIndex::load(source.clone(), None, &LanceCache::no_cache()).await?;
+        let batch = make_doc_batch("common text", RowAddress::new_from_parts(2, 0).into());
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(vec![Ok(batch)]),
+        ));
+        // Build limits are runtime inputs, not persisted index parameters. An
+        // existing large partition can predate this smaller maintenance budget.
+        InvertedIndexBuilder::from_existing_index(
+            params,
+            Some(source.clone()),
+            vec![0, 1],
+            TokenSetFormat::default(),
+            None,
+            RoaringBitmap::new(),
         )
+        .with_format_version(builder.format_version)
+        .update(input, dest.as_ref(), None)
         .await?;
-
-        let paths = |files: &[IndexFile]| {
-            let mut paths = files
-                .iter()
-                .map(|file| file.path.clone())
-                .collect::<Vec<_>>();
-            paths.sort();
-            paths
-        };
-        assert_eq!(paths(&first), paths(&retry));
-        assert!(retry.iter().all(|file| !is_staged_path(&file.path)));
-        assert!(retry.iter().any(|file| file.path == METADATA_FILE));
-        assert!(
-            store.open_index_file(&leftover).await.is_err(),
-            "the retry should clear staging leftovers"
+        let updated = InvertedIndex::load(dest.clone(), None, &LanceCache::no_cache()).await?;
+        assert_eq!(
+            updated.partition_count(),
+            2,
+            "merge the two small partitions only"
+        );
+        assert_eq!(
+            consolidation_search(&updated, &["common", "text"], Operator::And, true)
+                .await
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![
+                u64::from(RowAddress::new_from_parts(1, 0)),
+                u64::from(RowAddress::new_from_parts(2, 0)),
+            ],
+        );
+        for suffix in PARTITION_FILE_SUFFIXES {
+            let path = partition_file_path(0, suffix);
+            assert_eq!(
+                std::fs::read(source_dir.std_path().join(&path))?,
+                std::fs::read(dest_dir.std_path().join(&path))?,
+                "large partition must be copied byte for byte: {path}",
+            );
+        }
+        assert_eq!(index.partition_count(), 2);
+        assert_eq!(
+            consolidation_search(&index, &["common"], Operator::Or, false)
+                .await
+                .len(),
+            1,
+            "the old index remains readable and unchanged",
         );
         Ok(())
     }
@@ -6656,33 +7540,34 @@ mod tests {
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
-        stage_consolidation_corpus(&store, &corpus).await?;
-        let index_files = list_index_files(object_store.as_ref(), &index_dir.obj_path()).await?;
+        write_consolidation_corpus(&store, &corpus).await?;
+        let index_files = store.list_files_with_sizes().await?;
         let store_dyn: Arc<dyn IndexStore> = store.clone();
-        let staged =
-            read_staged_metadata(&store_dyn, &metadata_files(&index_files), &noop_progress())
-                .await?;
-        let members = staged_partitions(&staged.partition_ids, &index_files)?;
+        let partition_ids = corpus.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let members = partition_file_sizes(&partition_ids, &index_files)?;
         assert_eq!(members.len(), 3);
         let group = ConsolidationGroup {
             members,
             reserved_ids: 10..13,
         };
-        let budget = FinalizeBudget::new(1 << 30, 1 << 20);
+        let budget = FinalizeBudget::new(1 << 30);
 
         // A one-byte limit makes every accumulated builder exceed the guard,
         // so each member is written on its own inside the reserved range.
-        let file_progress = FileProgress {
-            completed: tokio::sync::Mutex::new(0),
+        let mut file_progress = FileProgress {
+            completed: 0,
             progress: noop_progress(),
         };
         let (ids, files) = consolidate_group(
-            store_dyn,
+            store_dyn.clone(),
             group,
             &budget,
             1,
-            staged.token_set_format,
-            &file_progress,
+            TokenSetFormat::default(),
+            consolidation_params().resolved_format_version(),
+            PartitionWriteOptions::default(),
+            &mut file_progress,
+            ConsolidationSource::Stored(&store_dyn),
         )
         .await?;
         assert_eq!(ids, vec![10, 11, 12]);

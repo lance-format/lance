@@ -23,7 +23,7 @@ use lance_core::datatypes::Schema;
 use lance_core::traits::DatasetTakeRows;
 use lance_core::utils::tempfile::TempStdDir;
 use lance_core::utils::tokio::JoinHandle;
-use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
+use lance_core::utils::tokio::{get_global_num_compute_intensive_cpus, spawn_cpu};
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::v1::writer::FileWriter as V1FileWriter;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -50,7 +50,7 @@ use crate::Result;
 
 // TODO: make it configurable, limit by the number of CPU cores & memory
 static HNSW_PARTITIONS_BUILD_PARALLEL: LazyLock<usize> =
-    LazyLock::new(get_num_compute_intensive_cpus);
+    LazyLock::new(get_global_num_compute_intensive_cpus);
 
 async fn write_primitive_values<T: ArrowPrimitiveType>(
     writer: &mut dyn Writer,
@@ -712,7 +712,7 @@ mod tests {
         Writer::shutdown(&mut writer).await.unwrap();
 
         let reader = object_store.open(&path).await.unwrap();
-        let bytes = reader.get_range(0..30).await.unwrap();
+        let bytes = reader.get_range_u64(0..30).await.unwrap();
         let mut expected = vec![2, 3, 4, 5, 7, 8];
         expected.extend_from_slice(&11_u64.to_le_bytes());
         expected.extend_from_slice(&12_u64.to_le_bytes());

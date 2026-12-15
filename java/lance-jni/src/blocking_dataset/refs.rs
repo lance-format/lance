@@ -3,7 +3,7 @@
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
 use crate::block_on;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{FromJString, IntoJava};
 use crate::utils::{to_java_map, to_rust_map};
@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JString, JValue};
 use jni::sys::jlong;
-use lance::dataset::refs::{Ref, TagContents};
+use lance::dataset::refs::{Ref, TagContents, TagSnapshot};
 use lance::io::ObjectStoreParams;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -182,6 +182,34 @@ fn inner_restore(env: &mut JNIEnv, java_dataset: JObject) -> Result<()> {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeRestoreFrom(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    expected_latest_version: jlong,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_restore_from(&mut env, java_dataset, expected_latest_version)
+    )
+}
+
+fn inner_restore_from(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    expected_latest_version: jlong,
+) -> Result<()> {
+    let expected_latest_version = u64::try_from(expected_latest_version).map_err(|_| {
+        Error::input_error(format!(
+            "expected_latest_version must be non-negative, got {expected_latest_version}"
+        ))
+    })?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.restore_from(expected_latest_version))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeShallowClone<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -220,6 +248,46 @@ fn inner_shallow_clone<'local>(
             storage_opts,
         ))?
     };
+
+    BlockingDataset { inner: new_ds }.into_java(env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeDeepClone<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    target_path: JString,
+    reference: JObject,
+    storage_options: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_deep_clone(
+            &mut env,
+            java_dataset,
+            target_path,
+            reference,
+            storage_options
+        )
+    )
+}
+
+fn inner_deep_clone<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    target_path: JString,
+    jref: JObject,
+    storage_options: JObject,
+) -> Result<JObject<'local>> {
+    let target_path_str = target_path.extract(env)?;
+    let reference = transform_jref_to_ref(jref, env)?;
+    let storage_opts = transform_jstorage_options(storage_options, env)?;
+    let mut dataset = clone_dataset(env, &java_dataset)?;
+    let new_ds = block_on(
+        dataset
+            .inner
+            .deep_clone(&target_path_str, reference, storage_opts),
+    )?;
 
     BlockingDataset { inner: new_ds }.into_java(env)
 }
@@ -265,15 +333,31 @@ fn inner_list_tags<'local>(
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
 
     for (tag_name, tag_contents) in tags {
-        let branch_name: JObject = if let Some(branch_name) = tag_contents.branch.as_ref() {
-            env.new_string(branch_name)?.into()
-        } else {
-            JObject::null()
-        };
-        let created_at = optional_datetime_to_java_instant(env, tag_contents.created_at.as_ref())?;
-        let updated_at = optional_datetime_to_java_instant(env, tag_contents.updated_at.as_ref())?;
-        let java_metadata = to_java_map(env, &tag_contents.metadata)?;
-        let java_tag = env.new_object(
+        let java_tag = tag_to_java(env, &tag_name, &tag_contents)?;
+        env.call_method(
+            &array_list,
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(&java_tag)],
+        )?;
+    }
+    Ok(array_list)
+}
+
+fn tag_to_java<'local>(
+    env: &mut JNIEnv<'local>,
+    tag_name: &str,
+    tag_contents: &TagContents,
+) -> Result<JObject<'local>> {
+    let branch_name: JObject = if let Some(branch_name) = tag_contents.branch.as_ref() {
+        env.new_string(branch_name)?.into()
+    } else {
+        JObject::null()
+    };
+    let created_at = optional_datetime_to_java_instant(env, tag_contents.created_at.as_ref())?;
+    let updated_at = optional_datetime_to_java_instant(env, tag_contents.updated_at.as_ref())?;
+    let java_metadata = to_java_map(env, &tag_contents.metadata)?;
+    Ok(env.new_object(
             "org/lance/Tag",
             "(Ljava/lang/String;Ljava/lang/String;JILjava/time/Instant;Ljava/time/Instant;Ljava/util/Map;)V",
             &[
@@ -285,15 +369,61 @@ fn inner_list_tags<'local>(
                 JValue::Object(&updated_at),
                 JValue::Object(&java_metadata),
             ],
-        )?;
-        env.call_method(
-            &array_list,
-            "add",
-            "(Ljava/lang/Object;)Z",
-            &[JValue::Object(&java_tag)],
-        )?;
-    }
-    Ok(array_list)
+        )?)
+}
+
+const NATIVE_TAG_SNAPSHOT: &str = "nativeSnapshotHandle";
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeObserveTag<'local>(
+    mut env: JNIEnv<'local>,
+    dataset: JObject,
+    name: JString,
+) -> JObject<'local> {
+    ok_or_throw!(env, observe_tag(&mut env, dataset, name))
+}
+
+fn observe_tag<'local>(
+    env: &mut JNIEnv<'local>,
+    dataset: JObject,
+    name: JString,
+) -> Result<JObject<'local>> {
+    let name = name.extract(env)?;
+    let dataset = clone_dataset(env, &dataset)?;
+    let snapshot = block_on(dataset.inner.tags().observe(&name))?;
+    let tag = tag_to_java(env, &name, snapshot.contents())?;
+    let obj = env.new_object(
+        "org/lance/TagSnapshot",
+        "(Lorg/lance/Tag;)V",
+        &[JValue::Object(&tag)],
+    )?;
+    // The new object's handle starts at zero. update and close synchronize on it.
+    unsafe { env.set_rust_field(&obj, NATIVE_TAG_SNAPSHOT, snapshot) }?;
+    Ok(obj)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_TagSnapshot_nativeUpdate(
+    mut env: JNIEnv,
+    snapshot: JObject,
+    target: JObject,
+) {
+    ok_or_throw_without_return!(env, update_observation(&mut env, snapshot, target))
+}
+
+fn update_observation(env: &mut JNIEnv, snapshot: JObject, target: JObject) -> Result<()> {
+    let target = transform_jref_to_ref(target, env)?;
+    let snapshot: TagSnapshot = unsafe { env.take_rust_field(snapshot, NATIVE_TAG_SNAPSHOT) }?;
+    Ok(block_on(snapshot.update(target))?)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_TagSnapshot_nativeClose(mut env: JNIEnv, snapshot: JObject) {
+    let result: Result<()> =
+        unsafe { env.take_rust_field::<_, _, TagSnapshot>(snapshot, NATIVE_TAG_SNAPSHOT) }
+            .map(drop)
+            .map_err(Error::from);
+    ok_or_throw_without_return!(env, result)
 }
 
 #[unsafe(no_mangle)]
@@ -639,7 +769,7 @@ fn inner_checkout_ref<'local>(
         .l()?;
 
     let branch_opt = env.get_string_opt(&branch_opt_obj)?;
-    let version_opt = env.get_u64_opt(&version_opt_obj)?;
+    let version_opt = env.get_u64_bits_opt(&version_opt_obj)?;
     let tag_opt = env.get_string_opt(&tag_opt_obj)?;
 
     let new_dataset = {

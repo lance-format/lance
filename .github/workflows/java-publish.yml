@@ -27,11 +27,15 @@ on:
 permissions:
   contents: read
 
+env:
+  CHECKOUT_REF: ${{ inputs.ref || github.ref }}
+
 jobs:
   build-linux:
     name: Build on Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # The final lance-jni crate alone takes 30-40+ minutes on these runners.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +55,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ env.CHECKOUT_REF }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Check glibc version outside docker
@@ -129,7 +133,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ env.CHECKOUT_REF }}
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - uses: Homebrew/actions/setup-homebrew@50b8c2ab4a835c38897ed2c56c293b07167c0b59 # master 2026-03-07
       - name: Install dependencies
@@ -147,6 +151,9 @@ jobs:
     name: Publish Java packages
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      destination: ${{ steps.route.outputs.destination }}
+      bundle-checksums: ${{ steps.bundle.outputs.checksums }}
     needs:
       - build-linux
       - build-macos
@@ -154,18 +161,83 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ env.CHECKOUT_REF }}
+      - name: Select Java release destination
+        id: route
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          destination = "dry-run"
+          event = os.environ["EVENT_NAME"]
+          if event == "release" or (
+              event == "workflow_dispatch" and os.environ["RELEASE_MODE"] == "release"
+          ):
+              # The release scripts write a literal project version in this POM.
+              version = ET.parse("java/pom.xml").findtext("{*}version", default="").strip()
+              version_pattern = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?"
+              if not re.fullmatch(version_pattern, version) or version.upper().endswith("-SNAPSHOT"):
+                  raise SystemExit(f"Unsupported Java release version: {version!r}")
+
+              # A release tag must agree with the artifact version, including on manual runs.
+              ref = os.environ["CHECKOUT_REF"]
+              tag_version = ref.removeprefix("refs/tags/").removeprefix("v")
+              if tag_version != version and (
+                  ref.startswith("refs/tags/") or re.fullmatch(version_pattern, tag_version)
+              ):
+                  raise SystemExit(f"Release ref {ref!r} does not match Java version {version!r}")
+
+              prerelease = "-" in version or os.environ["RELEASE_PRERELEASE"] == "true"
+              destination = "r2" if prerelease else "central"
+              print(f"Java {version} release destination: {destination}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"destination={destination}", file=output)
+          PY
       - name: Set up Java 11
+        if: steps.route.outputs.destination != 'central'
         uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
         with:
           distribution: corretto
           java-version: 11
-          cache: "maven"
+          gpg-private-key: ${{ steps.route.outputs.destination == 'r2' && secrets.GPG_PRIVATE_KEY || '' }}
+      - name: Set up Java 11 for Maven Central
+        if: steps.route.outputs.destination == 'central'
+        uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
+        with:
+          distribution: corretto
+          java-version: 11
           server-id: ossrh
           server-username: SONATYPE_USER
           server-password: SONATYPE_TOKEN
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+      # Reuse the warm test cache from main rather than saving one-shot tag caches
+      # that future release tags cannot read due to GitHub Actions cache scoping.
+      - name: Restore Maven dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          MAVEN_CACHE_PREFIX: maven-java-tests-${{ runner.os }}-${{ runner.arch }}-with-spotless-
+        with:
+          path: ~/.m2/repository
+          key: ${{ env.MAVEN_CACHE_PREFIX }}${{ hashFiles('java/**/pom.xml', 'java/.mvn/**') }}
+          restore-keys: ${{ env.MAVEN_CACHE_PREFIX }}
+      - name: Set up Maven
+        working-directory: java
+        run: |
+          for attempt in 1 2 3; do
+            ./mvnw --version && exit 0
+            if [ "$attempt" -lt 3 ]; then
+              echo "Maven setup failed on attempt $attempt. Retrying in 5 seconds."
+              sleep 5
+            fi
+          done
+          exit 1
       - name: Download artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       - name: Copy native libs
@@ -181,29 +253,89 @@ jobs:
           git config --global user.email "Lance Github Runner"
           git config --global user.name "dev+gha@lance.org"
       - name: Dry run
-        if: |
-          github.event_name == 'pull_request' ||
-          inputs.mode == 'dry_run'
+        if: steps.route.outputs.destination == 'dry-run'
         working-directory: java
         run: |
-          ./mvnw --batch-mode -DskipTests -Dskip.build.jni=true package
-      - name: Publish with Java 11
-        if: |
-          github.event_name == 'release' ||
-          inputs.mode == 'release'
-        working-directory: java
+          # Use Maven Resolver's simple local repository manager so the wrapper's
+          # Maven 3.9.9 reuses ~/.m2/repository populated by java.yml without
+          # re-verifying _remote.repositories entries against Maven Central.
+          ./mvnw --batch-mode -Daether.priority.SimpleLocalRepositoryManagerFactory=100 -Daether.connector.http.retryHandler.count=6 -DskipTests -Dskip.build.jni=true package
+      - name: Configure GPG for signing
+        if: steps.route.outputs.destination == 'central' || steps.route.outputs.destination == 'r2'
         run: |
           echo "use-agent" >> ~/.gnupg/gpg.conf
           echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
-          export GPG_TTY=$(tty)
-          ./mvnw --batch-mode -DskipTests -Dskip.build.jni=true -DpushChanges=false -Dgpg.passphrase=${{ secrets.GPG_PASSPHRASE }} deploy -P deploy-to-ossrh
+      - name: Publish to Maven Central
+        if: steps.route.outputs.destination == 'central'
+        working-directory: java
+        run: |
+          ./mvnw --batch-mode -Daether.priority.SimpleLocalRepositoryManagerFactory=100 -Daether.connector.http.retryHandler.count=6 -DskipTests -Dskip.build.jni=true -DpushChanges=false "-Dgpg.passphrase=$GPG_PASSPHRASE" deploy -P deploy-to-ossrh
         env:
           SONATYPE_USER: ${{ secrets.SONATYPE_USER }}
           SONATYPE_TOKEN: ${{ secrets.SONATYPE_TOKEN }}
-      - name: Upload Java packages to R2
-        if: github.event_name == 'release' || inputs.mode == 'release'
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      - name: Stage signed Java prerelease
+        if: steps.route.outputs.destination == 'r2'
+        working-directory: java
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # Deploy the signed artifacts to a local file repository for R2 upload.
+          ./mvnw --batch-mode -Daether.priority.SimpleLocalRepositoryManagerFactory=100 -Daether.connector.http.retryHandler.count=6 -DskipTests -Dskip.build.jni=true "-Dgpg.passphrase=$GPG_PASSPHRASE" \
+            verify org.apache.maven.plugins:maven-gpg-plugin:1.5:sign \
+            org.apache.maven.plugins:maven-deploy-plugin:3.1.2:deploy \
+            -Daether.checksums.algorithms.r2-staging=SHA-512,SHA-256,SHA-1,MD5 \
+            "-DaltDeploymentRepository=r2-staging::file://$RUNNER_TEMP/maven"
+          # The R2 repository serves explicit versions without version discovery metadata.
+          find "$RUNNER_TEMP/maven" -type f -name 'maven-metadata.xml*' -delete
+      - name: Save signed prerelease for R2 upload
+        if: steps.route.outputs.destination == 'r2'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-java-prerelease
+          path: ${{ runner.temp }}/maven/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Record signed bundle checksums for the R2 mirror
+        id: bundle
+        if: steps.route.outputs.destination == 'central'
         run: |
           unzip -q java/target/central-publishing/central-bundle.zip -d "$RUNNER_TEMP/maven"
+          cd "$RUNNER_TEMP/maven"
+          {
+            echo 'checksums<<EOF'
+            find . -type f -exec sha256sum {} +
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+  mirror-r2:
+    name: Publish Java packages to R2
+    needs: publish
+    if: needs.publish.outputs.destination == 'central' || needs.publish.outputs.destination == 'r2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download signed Java prerelease
+        if: needs.publish.outputs.destination == 'r2'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signed-java-prerelease
+          path: ${{ runner.temp }}/maven/
+      - name: Download published files from Maven Central
+        if: needs.publish.outputs.destination == 'central'
+        env:
+          BUNDLE_CHECKSUMS: ${{ needs.publish.outputs.bundle-checksums }}
+          MAVEN_CENTRAL: https://repo.maven.apache.org/maven2
+        run: |
+          mkdir -p "$RUNNER_TEMP/maven"
+          cd "$RUNNER_TEMP/maven"
+          # Central can take several minutes to serve a newly accepted release.
+          while read -r _ file; do
+            curl --fail --location --silent --show-error --retry 30 --retry-delay 20 --retry-all-errors \
+              --create-dirs --output "$file" "$MAVEN_CENTRAL/$file"
+          done <<< "${BUNDLE_CHECKSUMS:?Missing Maven bundle checksums}"
+          sha256sum --check --strict <<< "$BUNDLE_CHECKSUMS"
+      - name: Upload Java packages to R2
+        run: |
           aws s3 cp "$RUNNER_TEMP/maven/" "s3://$R2_BUCKET/" \
             --recursive --endpoint-url "$R2_ENDPOINT" --only-show-errors
         env:
@@ -215,7 +347,7 @@ jobs:
   report-failure:
     name: Report Workflow Failure
     runs-on: ubuntu-latest
-    needs: [build-linux, build-macos, publish]
+    needs: [build-linux, build-macos, publish, mirror-r2]
     if: always() && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read

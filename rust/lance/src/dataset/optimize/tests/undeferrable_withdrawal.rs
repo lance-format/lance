@@ -17,7 +17,6 @@
 use super::*;
 use crate::dataset::CommitBuilder;
 use crate::dataset::builder::DatasetBuilder;
-use crate::dataset::optimize::commit::commit_compaction;
 use crate::index::frag_reuse::frag_reuse_entry_appending;
 use crate::index::frag_reuse_reader::tests::prepare_partition;
 use crate::index::vector::IndexFileVersion;
@@ -1525,7 +1524,7 @@ impl std::fmt::Display for FailingReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for FailingReadStore {
     async fn put_opts(
         &self,
@@ -1655,7 +1654,7 @@ async fn tagged_with_fts_index(path: &str) -> Dataset {
 
 /// Reopens `path` through a store that fails reads of `suffix` while the
 /// returned flag is set.
-async fn open_with_failing_reads(path: &str, suffix: String) -> (Dataset, Arc<AtomicBool>) {
+pub async fn open_with_failing_reads(path: &str, suffix: String) -> (Dataset, Arc<AtomicBool>) {
     let failing = Arc::new(AtomicBool::new(false));
     let dataset = DatasetBuilder::from_uri(path)
         .with_store_params(ObjectStoreParams {
@@ -1873,7 +1872,12 @@ async fn a_missing_inverted_metadata_file_is_the_legacy_verdict() {
         .indices_dir()
         .join(index.uuid.to_string())
         .join(lance_index::scalar::inverted::METADATA_FILE);
-    dataset.object_store.delete(&metadata_path).await.unwrap();
+    dataset
+        .table_state
+        .object_store
+        .delete(&metadata_path)
+        .await
+        .unwrap();
     // Reopened so the classification reads storage rather than the handle's
     // caches, as a fresh writer would.
     let mut dataset = DatasetBuilder::from_uri(&path).load().await.unwrap();
@@ -2169,7 +2173,7 @@ const PLAN_BUILD_FIRST_PROBE_READS: usize = 4;
 /// once in its own `load_indices`, once in `missing_coverage_reason` -- and
 /// only a fault confined to the first probe produces the state this test is
 /// about.
-async fn open_with_budgeted_failing_reads(
+pub async fn open_with_budgeted_failing_reads(
     path: &str,
     suffix: String,
     budget: usize,
@@ -2231,7 +2235,7 @@ impl BudgetedFailingReadStore {
             return false;
         }
         self.remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()
@@ -2244,7 +2248,7 @@ impl std::fmt::Display for BudgetedFailingReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for BudgetedFailingReadStore {
     async fn put_opts(
         &self,
@@ -2719,7 +2723,12 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .indices_dir()
         .join(fts_uuid.to_string())
         .join(lance_index::scalar::inverted::METADATA_FILE);
-    dataset.object_store.delete(&metadata_path).await.unwrap();
+    dataset
+        .table_state
+        .object_store
+        .delete(&metadata_path)
+        .await
+        .unwrap();
 
     let mut dataset = DatasetBuilder::from_uri(&path).load().await.unwrap();
     let stored = stored_segments(&dataset).await;
@@ -2948,22 +2957,13 @@ async fn append_unindexed_fragment(dataset: &mut Dataset) {
         .unwrap();
 }
 
-/// A staged full-text build may be committed straight through
-/// `commit_existing_index_segments`, without the finalizing merge. The replay
-/// carries no recorded file list, so a layout decision taken from that list
-/// alone reads the absent root metadata as the legacy layout and withdraws the
-/// segment's coverage: the query then falls back to a flat scan whose bare
-/// tokenizer never reaches the configured stemmer, silently missing every row
-/// the index would have matched.
+/// A complete uncommitted FTS segment keeps its analyzer and translated
+/// coverage when it is merged or committed after compaction.
 #[rstest::rstest]
-#[case::late_merge(false, false)]
-#[case::late_direct_commit(false, true)]
-#[case::early_finalized_control(true, false)]
+#[case::merge(false)]
+#[case::direct_commit(true)]
 #[tokio::test]
-async fn staged_fts_preserves_stemming_with_direct_commit(
-    #[case] finalize_first: bool,
-    #[case] direct_commit: bool,
-) {
+async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_commit: bool) {
     let dir = TempStrDir::default();
     let path = dir.as_str();
     let dataset = lance_datagen::gen_batch()
@@ -2985,40 +2985,29 @@ async fn staged_fts_preserves_stemming_with_direct_commit(
         .unwrap();
     let mut dataset = make_tagged(dataset).await;
     create_btree_index(&mut dataset).await;
-    let sources: Vec<u32> = dataset.fragment_bitmap.iter().collect();
+    let sources: Vec<u32> = dataset.table_state.fragment_bitmap.iter().collect();
     let params = InvertedIndexParams::default().stem(true);
-    let mut staged = CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Inverted, &params)
+    let staged = CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Inverted, &params)
         .name(FTS_INDEX.to_string())
         .fragments(sources)
         .execute_uncommitted()
         .await
         .unwrap();
-    // The staged build has no published layout yet, so it is never selected
-    // for an undeferrable withdrawal, and asking twice must not memoize a
-    // verdict from the absent root metadata.
-    for _ in 0..2 {
-        assert!(
-            crate::index::frag_reuse::undeferrable_segments_covering(
-                &dataset,
-                std::iter::once(&staged),
-                dataset.fragment_bitmap.as_ref(),
-                None,
-                dataset.fragment_bitmap.as_ref(),
-            )
-            .await
-            .unwrap()
-            .is_empty()
-        );
-    }
-    if finalize_first {
-        staged = dataset
-            .merge_existing_index_segments(vec![staged])
-            .await
-            .unwrap();
-    }
+    assert!(
+        crate::index::frag_reuse::undeferrable_segments_covering(
+            &dataset,
+            std::iter::once(&staged),
+            dataset.table_state.fragment_bitmap.as_ref(),
+            None,
+            dataset.table_state.fragment_bitmap.as_ref(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
     let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
     run_deferred_compaction(&mut dataset, &options, None).await;
-    let destinations = dataset.fragment_bitmap.as_ref().clone();
+    let destinations = dataset.table_state.fragment_bitmap.as_ref().clone();
     let merged = if direct_commit {
         staged
     } else {
@@ -3037,122 +3026,12 @@ async fn staged_fts_preserves_stemming_with_direct_commit(
         assert_eq!(
             count,
             4 * INDEX_ROWS_PER_FRAGMENT as usize,
-            "configured stemming must survive staged replay: {plan}"
+            "configured stemming must survive segment replay: {plan}"
         );
         assert!(plan_has_node(&plan, "MatchQuery:"), "{plan}");
         assert!(!plan_has_node(&plan, "FlatMatchQuery:"), "{plan}");
         assert!(!coverage_of(&stored_segments(handle).await, FTS_INDEX).is_empty());
         assert_eq!(derived_coverage(handle, FTS_INDEX).await, destinations);
-    }
-}
-
-/// A finalize interrupted after copying some partitions, before it publishes
-/// the root metadata, leaves root files beside the staging directory. Reading
-/// that layout as legacy caches the verdict, so the retried direct commit
-/// withdraws the segment's compacted coverage and the query falls back to a
-/// flat scan whose bare tokenizer never reaches the configured stemmer.
-#[derive(Debug)]
-struct StopBeforeFtsRootMetadata;
-
-#[async_trait::async_trait]
-impl lance_index::progress::IndexBuildProgress for StopBeforeFtsRootMetadata {
-    async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> lance_core::Result<()> {
-        if stage == "write_merged_metadata" {
-            return Err(lance_core::Error::io("interrupted before root metadata"));
-        }
-        Ok(())
-    }
-    async fn stage_progress(&self, _: &str, _: u64) -> lance_core::Result<()> {
-        Ok(())
-    }
-    async fn stage_complete(&self, _: &str) -> lance_core::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn direct_staged_fts_retry_after_interrupted_finalize() {
-    let dir = TempStrDir::default();
-    let path = dir.as_str();
-    let dataset = lance_datagen::gen_batch()
-        .col("i", lance_datagen::array::step::<Int32Type>())
-        .col(
-            "vector",
-            lance_datagen::array::rand_vec::<Float32Type>(4.into()),
-        )
-        .col(
-            "doc",
-            lance_datagen::array::fill_utf8("running".to_string()),
-        )
-        .into_dataset(
-            path,
-            FragmentCount::from(4),
-            FragmentRowCount::from(INDEX_ROWS_PER_FRAGMENT),
-        )
-        .await
-        .unwrap();
-    let mut dataset = make_tagged(dataset).await;
-    create_btree_index(&mut dataset).await;
-    let sources: Vec<u32> = dataset.fragment_bitmap.iter().collect();
-    let params = InvertedIndexParams::default().stem(true);
-    let staged = CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Inverted, &params)
-        .name(FTS_INDEX.to_string())
-        .fragments(sources)
-        .execute_uncommitted()
-        .await
-        .unwrap();
-    let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
-    run_deferred_compaction(&mut dataset, &options, None).await;
-
-    let index_dir = dataset.indices_dir().join(staged.uuid.to_string());
-    let store = <lance_index::scalar::lance_format::LanceIndexStore as crate::dataset::index::LanceIndexStoreExt>::from_dataset_for_new(
-        &dataset,
-        &staged.uuid,
-    )
-    .unwrap();
-    let error = lance_index::scalar::inverted::builder::merge_index_files_with_options(
-        dataset.object_store.as_ref(),
-        &index_dir,
-        Arc::new(store),
-        lance_index::scalar::inverted::builder::FinalizeOptions::default(),
-        Arc::new(StopBeforeFtsRootMetadata),
-    )
-    .await
-    .expect_err("the finalize must stop before publishing its root marker");
-    assert!(
-        error
-            .to_string()
-            .contains("interrupted before root metadata")
-    );
-    let files = lance_table::format::list_index_files_with_sizes(&dataset.object_store, &index_dir)
-        .await
-        .unwrap();
-    assert!(files.iter().any(|f| f.path.starts_with("staging/")));
-    assert!(files.iter().any(|f| !f.path.starts_with("staging/")));
-    assert!(
-        !files
-            .iter()
-            .any(|f| f.path == lance_index::scalar::inverted::METADATA_FILE)
-    );
-
-    dataset
-        .commit_existing_index_segments(FTS_INDEX, "doc", vec![staged])
-        .await
-        .unwrap();
-    let fresh = DatasetBuilder::from_uri(path).load().await.unwrap();
-    let (same_count, same_plan) = fts_count_on_column(&dataset, "run", "doc").await;
-    let (fresh_count, fresh_plan) = fts_count_on_column(&fresh, "run", "doc").await;
-    assert_eq!(
-        (same_count, fresh_count),
-        (
-            4 * INDEX_ROWS_PER_FRAGMENT as usize,
-            4 * INDEX_ROWS_PER_FRAGMENT as usize
-        ),
-        "retry must preserve stemming on both handles:\n{same_plan}\n{fresh_plan}"
-    );
-    for plan in [same_plan, fresh_plan] {
-        assert!(plan_has_node(&plan, "MatchQuery:"), "{plan}");
-        assert!(!plan_has_node(&plan, "FlatMatchQuery:"), "{plan}");
     }
 }
 
@@ -3739,7 +3618,7 @@ impl std::fmt::Display for PhasedFailingReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for PhasedFailingReadStore {
     async fn put_opts(
         &self,

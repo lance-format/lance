@@ -4,9 +4,12 @@
 //! Utilities for working with datafusion execution plans
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZero,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use arrow_array::RecordBatch;
@@ -18,7 +21,7 @@ use datafusion_execution::{
     TaskContext,
     config::SessionConfig,
     disk_manager::DiskManagerBuilder,
-    memory_pool::{FairSpillPool, MemoryPool, TrackConsumersPool},
+    memory_pool::{FairSpillPool, MemoryPool, PeakRecordingPool, TrackConsumersPool},
     runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
 };
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
@@ -28,11 +31,12 @@ use datafusion_physical_plan::{
     coalesce_partitions::CoalescePartitionsExec,
     display::DisplayableExecutionPlan,
     execution_plan::{Boundedness, CardinalityEffect, EmissionType},
+    metrics::MetricValue,
     sorts::sort_preserving_merge::SortPreservingMergeExec,
     stream::RecordBatchStreamAdapter,
 };
 
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use lance_arrow::SchemaExt;
 use lance_core::{
     Error, Result,
@@ -49,7 +53,7 @@ use crate::{
     utils::{
         BYTES_READ_METRIC, INDEX_CACHE_HITS_METRIC, INDEX_CACHE_MISSES_METRIC,
         INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC, MetricsExt,
-        PARTS_LOADED_METRIC, REQUESTS_METRIC,
+        PARTS_LOADED_METRIC, PEAK_RESERVED_BYTES_METRIC, REQUESTS_METRIC,
     },
 };
 
@@ -199,6 +203,215 @@ impl ExecutionPlan for OneShotExec {
 /// Callback for reporting statistics after a scan
 pub type ExecutionStatsCallback = Arc<dyn Fn(&ExecutionSummaryCounts) + Send + Sync>;
 
+/// Terminal state at the diagnostics finalization boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionOutcome {
+    /// The output stream was exhausted successfully.
+    Complete,
+    /// Execution returned an error; measurements describe partial work.
+    Failed,
+    /// The consumer dropped the stream before exhaustion; work may still be stopping.
+    Cancelled,
+}
+
+/// Measurements captured once when a diagnostic stream ends, fails, or is dropped.
+#[derive(Clone, Debug)]
+pub struct ExecutionDiagnostics {
+    /// First execution error, absent on successful exhaustion or early drop without error.
+    pub error: Option<String>,
+    /// Whether output was completely consumed.
+    pub outcome: ExecutionOutcome,
+    /// Independently measured wall time since starting execution.
+    pub elapsed: Duration,
+    /// Compatible count/time aggregation, possibly partial.
+    pub summary: ExecutionSummaryCounts,
+    /// Individual operator measurements, including unaggregated memory peaks.
+    pub operators: Vec<OperatorMetrics>,
+}
+
+/// Receives exactly one terminal report per successfully created diagnostic stream.
+pub type ExecutionDiagnosticsCallback = Arc<dyn Fn(&ExecutionDiagnostics) + Send + Sync>;
+
+struct DiagnosticStream {
+    error: Option<String>,
+    stream: SendableRecordBatchStream,
+    plan: Arc<dyn ExecutionPlan>,
+    started: Instant,
+    callback: Option<ExecutionDiagnosticsCallback>,
+}
+
+impl DiagnosticStream {
+    fn finish(&mut self, outcome: ExecutionOutcome) {
+        if let Some(callback) = self.callback.take() {
+            let mut summary = ExecutionSummaryCounts::default();
+            collect_execution_metrics(self.plan.as_ref(), &mut summary);
+            callback(&ExecutionDiagnostics {
+                error: self.error.clone(),
+                outcome,
+                elapsed: self.started.elapsed(),
+                summary,
+                operators: collect_operator_metrics(self.plan.as_ref()),
+            });
+        }
+    }
+}
+
+impl Stream for DiagnosticStream {
+    type Item = datafusion_common::Result<RecordBatch>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let result = this.stream.as_mut().poll_next(cx);
+        match &result {
+            Poll::Ready(None) => this.finish(ExecutionOutcome::Complete),
+            Poll::Ready(Some(Err(error))) => {
+                this.error = Some(error.to_string());
+                this.finish(ExecutionOutcome::Failed);
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+impl Drop for DiagnosticStream {
+    fn drop(&mut self) {
+        self.finish(ExecutionOutcome::Cancelled);
+    }
+}
+
+/// Execute with terminal diagnostics without changing the existing scan callback contract.
+///
+/// The callback runs once on exhaustion, the first stream error, or early drop.
+/// Failure/cancellation snapshots may precede background task shutdown and are
+/// explicitly partial. No callback is made when starting execution fails.
+/// The callback must not panic. This API adds no sampler or process metric labels.
+pub fn execute_plan_with_diagnostics(
+    plan: Arc<dyn ExecutionPlan>,
+    options: LanceExecutionOptions,
+    context: Arc<TaskContext>,
+    callback: ExecutionDiagnosticsCallback,
+) -> Result<SendableRecordBatchStream> {
+    let started = Instant::now();
+    let plan = prepare_plan_for_execution(plan, &options)?;
+    let stream = execute_prepared_plan_with_context(plan.clone(), options, context)?;
+    let schema = stream.schema();
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        DiagnosticStream {
+            error: None,
+            stream,
+            plan,
+            started,
+            callback: Some(callback),
+        },
+    )))
+}
+
+/// A numeric operator measurement, without aggregation across partitions or nodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionMetricValue {
+    /// Cumulative events, rows, or bytes, as identified by the metric name.
+    Count(usize),
+    /// A current value or high-water mark. Peaks must not be summed into a query peak.
+    Gauge(usize),
+    /// Operator peak accounted memory, in bytes. This is not a query-wide peak.
+    PeakMemoryBytes(usize),
+    /// Accumulated stage time; concurrent stages can overlap.
+    Time(Duration),
+}
+
+/// One measurement at its original operator and partition boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionMetric {
+    /// Producer-defined name, including the unit for byte measurements.
+    pub name: String,
+    /// Partition number, or `None` for an operator-wide measurement.
+    pub partition: Option<usize>,
+    /// Producer labels, retained independently of process metric export.
+    pub labels: Vec<(String, String)>,
+    /// Typed value. Missing measurements are omitted rather than filled with zero.
+    pub value: ExecutionMetricValue,
+}
+
+/// Metrics for a single node in a physical execution plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorMetrics {
+    /// Child indices from the root; distinguishes repeated instances of the same operator.
+    pub path: Vec<usize>,
+    /// [`ExecutionPlan::name`] of the producer.
+    pub name: String,
+    /// Numeric measurements. Unsupported custom metrics and timestamps are omitted.
+    pub metrics: Vec<ExecutionMetric>,
+}
+
+/// Snapshot numeric metrics while preserving operator identity, kind, and partition.
+///
+/// An empty metric list means the operator exposes no supported measurements.
+/// Gauge values are never aggregated. Use [`collect_execution_metrics`] for the
+/// compatible count/time summary.
+pub fn collect_operator_metrics(plan: &dyn ExecutionPlan) -> Vec<OperatorMetrics> {
+    fn visit(plan: &dyn ExecutionPlan, path: Vec<usize>, output: &mut Vec<OperatorMetrics>) {
+        let metrics = plan
+            .metrics()
+            .map(|metrics| {
+                metrics
+                    .iter()
+                    .filter_map(|metric| {
+                        let value = match metric.value() {
+                            MetricValue::OutputRows(count)
+                            | MetricValue::OutputBytes(count)
+                            | MetricValue::OutputBatches(count)
+                            | MetricValue::SpillCount(count)
+                            | MetricValue::SpilledBytes(count)
+                            | MetricValue::SpilledRows(count)
+                            | MetricValue::Count { count, .. } => {
+                                ExecutionMetricValue::Count(count.value())
+                            }
+                            MetricValue::PeakMemoryUsage { gauge, .. } => {
+                                ExecutionMetricValue::PeakMemoryBytes(gauge.value())
+                            }
+                            MetricValue::CurrentMemoryUsage(gauge)
+                            | MetricValue::Gauge { gauge, .. } => {
+                                ExecutionMetricValue::Gauge(gauge.value())
+                            }
+                            MetricValue::ElapsedCompute(time) | MetricValue::Time { time, .. } => {
+                                ExecutionMetricValue::Time(
+                                    Duration::from_nanos(time.value() as u64),
+                                )
+                            }
+                            _ => return None,
+                        };
+                        Some(ExecutionMetric {
+                            name: metric.value().name().to_owned(),
+                            partition: metric.partition(),
+                            labels: metric
+                                .labels()
+                                .iter()
+                                .map(|label| (label.name().to_owned(), label.value().to_owned()))
+                                .collect(),
+                            value,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        output.push(OperatorMetrics {
+            path: path.clone(),
+            name: plan.name().to_owned(),
+            metrics,
+        });
+        for (index, child) in plan.children().into_iter().enumerate() {
+            let mut child_path = path.clone();
+            child_path.push(index);
+            visit(child.as_ref(), child_path, output);
+        }
+    }
+    let mut output = Vec::new();
+    visit(plan, Vec::new(), &mut output);
+    output
+}
+
 #[derive(Default, Clone)]
 pub struct LanceExecutionOptions {
     pub use_spilling: bool,
@@ -241,8 +454,12 @@ impl LanceExecutionOptions {
     /// must be sized for that effective partition count, not for a single
     /// partition, or sort-heavy plans exhaust the pool.
     fn effective_target_partition(&self) -> u64 {
-        self.target_partition
-            .unwrap_or_else(get_available_parallelism) as u64
+        // DataFusion treats zero as "use the default", so the pool must use the
+        // same effective partition count instead of sizing itself to zero bytes.
+        match self.target_partition {
+            Some(partitions) if partitions > 0 => partitions as u64,
+            _ => get_available_parallelism() as u64,
+        }
     }
 
     pub fn mem_pool_size(&self) -> u64 {
@@ -281,6 +498,17 @@ impl LanceExecutionOptions {
                 })
                 .unwrap_or(default_per_partition * num_partitions)
         })
+    }
+
+    /// Headroom for merging one external sort's runs within the execution pool.
+    ///
+    /// ```
+    /// use lance_datafusion_exec::exec::LanceExecutionOptions;
+    /// let options = LanceExecutionOptions { mem_pool_size: Some(9000), ..Default::default() };
+    /// assert_eq!(options.sort_spill_reservation_bytes(), 3000);
+    /// ```
+    pub fn sort_spill_reservation_bytes(&self) -> usize {
+        (self.mem_pool_size() / 3).min(MAX_SORT_SPILL_RESERVATION_BYTES) as usize
     }
 
     pub fn max_temp_directory_size(&self) -> u64 {
@@ -328,24 +556,35 @@ impl LanceExecutionOptions {
     }
 }
 
+/// Session-config extension holding the `target_partitions` a session was left
+/// with because [`LanceExecutionOptions::target_partition`] was not set.
+///
+/// The default equals the core count, so the value alone cannot tell an
+/// implicit default from an explicit limit of that size. A config whose
+/// `target_partitions` differs from the held value was changed afterwards.
+#[derive(Debug)]
+pub struct DefaultTargetPartitions(pub usize);
+
 /// Builds the session config for executing plans with `options`.
 ///
 /// This ignores [`LanceExecutionOptions::batch_size`], which applies to one
 /// execution rather than to a session.
 pub fn new_session_config(options: &LanceExecutionOptions) -> SessionConfig {
     let mut session_config = SessionConfig::new();
-    if let Some(target_partition) = options.target_partition {
-        session_config = session_config.with_target_partitions(target_partition);
-    }
+    session_config = match options.target_partition {
+        Some(target_partition) => session_config.with_target_partitions(target_partition),
+        None => {
+            let default = DefaultTargetPartitions(session_config.target_partitions());
+            session_config.with_extension(Arc::new(default))
+        }
+    };
     if options.use_spilling() {
         // Reserve sort/merge headroom for each spillable sort, using up to 40 MiB
         // instead of DataFusion's 10 MiB default. Limit it to one third of the pool
         // to leave room for input batches in small pools. This reservation comes
         // out of the same pool; it does not guarantee that every batch will fit.
-        let sort_spill_reservation_bytes =
-            (options.mem_pool_size() / 3).min(MAX_SORT_SPILL_RESERVATION_BYTES) as usize;
-        session_config =
-            session_config.with_sort_spill_reservation_bytes(sort_spill_reservation_bytes);
+        session_config = session_config
+            .with_sort_spill_reservation_bytes(options.sort_spill_reservation_bytes());
     }
     session_config
 }
@@ -381,6 +620,30 @@ fn pool_reserved_bytes(pool: &(dyn MemoryPool + 'static)) -> u64 {
     pool.reserved() as u64
 }
 
+/// Gives the execution that `task_context` runs a memory pool of its own, a
+/// [`PeakRecordingPool`] over the pool that the context has, when `options`
+/// asks for the summary of the execution: as a `lance::execution` event or
+/// through `options.execution_stats_callback`. A pool tells only how much is
+/// reserved now, and the pool of a session serves every plan that the session
+/// runs, so the summary takes the peak of the execution from the wrapper, see
+/// [`ExecutionSummaryCounts::peak_reserved_bytes`].
+///
+/// The wrapper only records: it passes every reservation on to the pool it
+/// wraps, which still enforces the limit and decides when operators spill.
+pub fn track_execution_memory(
+    task_context: TaskContext,
+    options: &LanceExecutionOptions,
+) -> TaskContext {
+    if options.skip_logging && options.execution_stats_callback.is_none() {
+        return task_context;
+    }
+    // A clone keeps the session's caches untouched, while
+    // `RuntimeEnvBuilder::build` would reset their limits on every execution.
+    let mut runtime = RuntimeEnv::clone(&task_context.runtime_env());
+    runtime.memory_pool = Arc::new(PeakRecordingPool::new(Arc::clone(&runtime.memory_pool)));
+    task_context.with_runtime(Arc::new(runtime))
+}
+
 /// Returns a new task context to execute one plan with `options`.
 ///
 /// The context has no registered functions, so it can only execute plans
@@ -396,11 +659,10 @@ pub fn new_task_context(options: &LanceExecutionOptions) -> Result<Arc<TaskConte
                 ))
             })?;
     }
-    Ok(Arc::new(
-        TaskContext::default()
-            .with_session_config(session_config)
-            .with_runtime(new_runtime_env(options)),
-    ))
+    let task_context = TaskContext::default()
+        .with_session_config(session_config)
+        .with_runtime(new_runtime_env(options));
+    Ok(Arc::new(track_execution_memory(task_context, options)))
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -434,6 +696,21 @@ pub struct ExecutionSummaryCounts {
 }
 
 impl ExecutionSummaryCounts {
+    /// Operator spill files produced, or `None` when no producer registered the metric.
+    pub fn spill_count(&self) -> Option<usize> {
+        self.all_counts.get("spill_count").copied()
+    }
+
+    /// Bytes written by DataFusion spill operators, excluding replay and scratch files.
+    /// `None` means unmeasured; `Some(0)` means a producer measured no spilling.
+    pub fn spilled_bytes(&self) -> Option<usize> {
+        self.all_counts.get("spilled_bytes").copied()
+    }
+
+    /// Rows written by DataFusion spill operators, or `None` when unmeasured.
+    pub fn spilled_rows(&self) -> Option<usize> {
+        self.all_counts.get("spilled_rows").copied()
+    }
     /// Number of index cache page lookups where the loader was not executed
     /// (per-page granularity).
     ///
@@ -483,6 +760,20 @@ impl ExecutionSummaryCounts {
             .unwrap_or(0)
     }
 
+    /// The most bytes that the operators of the plan held reserved at once in
+    /// DataFusion's memory pool, or `None` when the plan ran in a task context
+    /// that [`track_execution_memory`] did not prepare.
+    ///
+    /// This is what the execution claimed against the limit of the pool, not
+    /// the memory it allocated. Operators reserve the buffers of sorts,
+    /// aggregations and joins and the batches that repartitioning queues, and a
+    /// sort that may spill also sets aside `sort_spill_reservation_bytes` for its
+    /// merge. A plan whose operators reserve nothing reports 0. Lance's own read
+    /// buffers are not reserved in the pool.
+    pub fn peak_reserved_bytes(&self) -> Option<usize> {
+        self.all_counts.get(PEAK_RESERVED_BYTES_METRIC).copied()
+    }
+
     /// Ratio of index cache hits to total lookups. Returns `0.0` when no lookups
     /// were recorded in this scan.
     ///
@@ -505,8 +796,33 @@ impl ExecutionSummaryCounts {
     }
 }
 
+/// Add the metrics of every node of a plan to `counts`. A node under several
+/// parents, such as a prefilter that full-text fields share, is added once.
 pub fn collect_execution_metrics(node: &dyn ExecutionPlan, counts: &mut ExecutionSummaryCounts) {
+    collect_unvisited_metrics(node, &mut HashSet::new(), counts);
+}
+
+fn collect_unvisited_metrics(
+    node: &dyn ExecutionPlan,
+    visited: &mut HashSet<*const ()>,
+    counts: &mut ExecutionSummaryCounts,
+) {
+    if !visited.insert(std::ptr::from_ref(node).cast()) {
+        return;
+    }
     if let Some(metrics) = node.metrics() {
+        // These are specialized DataFusion variants, excluded by iter_counts().
+        for metric in metrics.iter() {
+            if let MetricValue::SpillCount(count)
+            | MetricValue::SpilledBytes(count)
+            | MetricValue::SpilledRows(count) = metric.value()
+            {
+                *counts
+                    .all_counts
+                    .entry(metric.value().name().to_owned())
+                    .or_default() += count.value();
+            }
+        }
         for (metric_name, count) in metrics.iter_counts() {
             match metric_name.as_ref() {
                 IOPS_METRIC => counts.iops += count.value(),
@@ -550,17 +866,26 @@ pub fn collect_execution_metrics(node: &dyn ExecutionPlan, counts: &mut Executio
         }
     }
     for child in node.children() {
-        collect_execution_metrics(child.as_ref(), counts);
+        collect_unvisited_metrics(child.as_ref(), visited, counts);
     }
 }
 
-fn report_plan_summary_metrics(plan: &dyn ExecutionPlan, options: &LanceExecutionOptions) {
+fn report_plan_summary_metrics(
+    plan: &dyn ExecutionPlan,
+    options: &LanceExecutionOptions,
+    peak_reserved_bytes: Option<usize>,
+) {
     let output_rows = plan
         .metrics()
         .map(|m| m.output_rows().unwrap_or(0))
         .unwrap_or(0);
     let mut counts = ExecutionSummaryCounts::default();
     collect_execution_metrics(plan, &mut counts);
+    if let Some(peak_reserved_bytes) = peak_reserved_bytes {
+        counts
+            .all_counts
+            .insert(PEAK_RESERVED_BYTES_METRIC.to_string(), peak_reserved_bytes);
+    }
     if !options.skip_logging {
         tracing::info!(
             target: TRACE_EXECUTION,
@@ -575,6 +900,7 @@ fn report_plan_summary_metrics(plan: &dyn ExecutionPlan, options: &LanceExecutio
             index_comparisons = counts.index_comparisons,
             index_cache_hits = counts.index_cache_hits(),
             index_cache_misses = counts.index_cache_misses(),
+            peak_reserved_bytes,
         );
     }
     if let Some(callback) = options.execution_stats_callback.as_ref() {
@@ -626,11 +952,51 @@ pub fn execute_plan(
     execute_plan_with_context(plan, options, task_context)
 }
 
-/// Executes a plan under `task_context`, reporting its metrics through `options`
-/// once the stream finishes.
+/// Merge the output partitions of an optimized plan, preserving its declared ordering.
 ///
-/// A plan with more than one partition is merged into one.
-pub fn execute_plan_with_context(
+/// An ordered scan can still have several partitions after optimization. A plain
+/// coalesce would interleave their rows in scheduling order.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion_physical_plan::ExecutionPlan;
+/// # use lance_datafusion_exec::exec::into_single_partition;
+/// # fn example(plan: Arc<dyn ExecutionPlan>) {
+/// let output = into_single_partition(plan);
+/// assert_eq!(output.properties().partitioning.partition_count(), 1);
+/// # }
+/// ```
+pub fn into_single_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.properties().partitioning.partition_count() == 1 {
+        plan
+    } else if let Some(ordering) = plan.output_ordering() {
+        Arc::new(SortPreservingMergeExec::new(ordering.clone(), plan))
+    } else {
+        Arc::new(CoalescePartitionsExec::new(plan))
+    }
+}
+
+fn prepare_plan_for_execution(
+    plan: Arc<dyn ExecutionPlan>,
+    options: &LanceExecutionOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let plan = into_single_partition(plan);
+    let pool_bytes = options.mem_pool_size();
+    if options.use_spilling()
+        && (crate::byte_bounded_sort::MIN_CONSTRAINED_SORT_POOL_BYTES
+            ..crate::byte_bounded_sort::CONSTRAINED_SORT_POOL_THRESHOLD_BYTES)
+            .contains(&pool_bytes)
+    {
+        Ok(crate::byte_bounded_sort::rewrite_constrained_sorts(
+            plan,
+            pool_bytes as usize,
+        )?)
+    } else {
+        Ok(plan)
+    }
+}
+
+fn execute_prepared_plan_with_context(
     plan: Arc<dyn ExecutionPlan>,
     options: LanceExecutionOptions,
     task_context: Arc<TaskContext>,
@@ -642,33 +1008,32 @@ pub fn execute_plan_with_context(
         );
     }
 
-    // Coalesce to a single partition if the optimizer left more than one.
-    // EnforceDistribution may remove RepartitionExec(1) nodes when the parent
-    // declares UnspecifiedDistribution, leaving multi-partition plans here.
-    //
-    // If the plan carries an output ordering (e.g. a top-k `SortExec` whose
-    // result was later repartitioned to parallelize downstream operators),
-    // a plain `CoalescePartitionsExec` would scramble that order because it
-    // merges partitions in scheduling-dependent order. Use an order-preserving
-    // merge in that case instead, mirroring what `EnforceDistribution` itself
-    // does when it needs to merge an ordered, multi-partition plan.
-    let plan: Arc<dyn ExecutionPlan> = if plan.properties().partitioning.partition_count() == 1 {
-        plan
-    } else if let Some(ordering) = plan.output_ordering() {
-        Arc::new(SortPreservingMergeExec::new(ordering.clone(), plan))
-    } else {
-        Arc::new(CoalescePartitionsExec::new(plan))
-    };
-
+    let memory_pool = Arc::clone(task_context.memory_pool());
     let stream = plan.execute(0, task_context)?;
 
     let schema = stream.schema();
     let stream = stream.finally(move || {
         if !options.skip_logging || options.execution_stats_callback.is_some() {
-            report_plan_summary_metrics(plan.as_ref(), &options);
+            let peak_reserved_bytes = PeakRecordingPool::from_pool(memory_pool.as_ref())
+                .map(PeakRecordingPool::peak_reserved);
+            report_plan_summary_metrics(plan.as_ref(), &options, peak_reserved_bytes);
         }
     });
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+}
+
+/// Executes a plan under `task_context`, reporting its metrics through `options`
+/// once the stream finishes. The report has the peak memory reservation of the
+/// execution when [`track_execution_memory`] prepared `task_context`.
+///
+/// A plan with more than one partition is merged into one.
+pub fn execute_plan_with_context(
+    plan: Arc<dyn ExecutionPlan>,
+    options: LanceExecutionOptions,
+    task_context: Arc<TaskContext>,
+) -> Result<SendableRecordBatchStream> {
+    let plan = prepare_plan_for_execution(plan, &options)?;
+    execute_prepared_plan_with_context(plan, options, task_context)
 }
 
 #[derive(Clone, Debug)]
@@ -795,12 +1160,175 @@ impl HardCapBatchSizeExec {
     pub fn new(input: Arc<dyn ExecutionPlan>, max_bytes: usize) -> Self {
         Self { input, max_bytes }
     }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
 }
 
 impl DisplayAs for HardCapBatchSizeExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "HardCapBatchSizeExec(max_bytes={})", self.max_bytes)
     }
+}
+
+fn data_type_shares_take_buffers(dt: &arrow_schema::DataType) -> bool {
+    match dt {
+        arrow_schema::DataType::Utf8View
+        | arrow_schema::DataType::BinaryView
+        | arrow_schema::DataType::Dictionary(_, _) => true,
+        arrow_schema::DataType::List(f)
+        | arrow_schema::DataType::LargeList(f)
+        | arrow_schema::DataType::ListView(f)
+        | arrow_schema::DataType::LargeListView(f)
+        | arrow_schema::DataType::FixedSizeList(f, _)
+        | arrow_schema::DataType::Map(f, _) => data_type_shares_take_buffers(f.data_type()),
+        arrow_schema::DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_shares_take_buffers(f.data_type())),
+        arrow_schema::DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_shares_take_buffers(f.data_type())),
+        arrow_schema::DataType::RunEndEncoded(_, v) => data_type_shares_take_buffers(v.data_type()),
+        _ => false,
+    }
+}
+
+fn schema_shares_take_buffers(schema: &ArrowSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|f| data_type_shares_take_buffers(f.data_type()))
+}
+
+/// Estimate how many rows starting at `offset` (up to `max_rows`) fit in
+/// `max_bytes` after `deep_copy_batch_sliced` materializes aliased byte-view
+/// payloads.
+fn estimate_row_slice_len(
+    batch: &RecordBatch,
+    offset: usize,
+    max_rows: usize,
+    max_bytes: usize,
+) -> usize {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+
+    let end = (offset + max_rows).min(batch.num_rows());
+    let mut acc = 0usize;
+    let mut rows = 0usize;
+    for row in offset..end {
+        let mut row_bytes = 0usize;
+        for col in batch.columns() {
+            row_bytes = row_bytes.saturating_add(match col.data_type() {
+                DataType::Utf8View => {
+                    let view = col.as_string_view();
+                    let payload = if view.is_valid(row) {
+                        let len = view.value(row).len();
+                        if len > 12 { len } else { 0 }
+                    } else {
+                        0
+                    };
+                    std::mem::size_of::<u128>() + payload + 1
+                }
+                DataType::BinaryView => {
+                    let view = col.as_binary_view();
+                    let payload = if view.is_valid(row) {
+                        let len = view.value(row).len();
+                        if len > 12 { len } else { 0 }
+                    } else {
+                        0
+                    };
+                    std::mem::size_of::<u128>() + payload + 1
+                }
+                dt => dt
+                    .primitive_width()
+                    .map(|w| w + 1)
+                    .unwrap_or_else(|| col.get_array_memory_size().div_ceil(col.len().max(1))),
+            });
+        }
+        if rows > 0 && acc.saturating_add(row_bytes) > max_bytes {
+            break;
+        }
+        acc = acc.saturating_add(row_bytes);
+        rows += 1;
+    }
+    rows.max(1)
+}
+
+fn take_bounded_row_slice(
+    batch: &RecordBatch,
+    offset: usize,
+    max_rows: usize,
+    max_bytes: usize,
+) -> datafusion_common::Result<(RecordBatch, usize)> {
+    let mut len = estimate_row_slice_len(batch, offset, max_rows, max_bytes);
+    loop {
+        let slice = lance_arrow::deepcopy::deep_copy_batch_sliced(&batch.slice(offset, len))
+            .map_err(DataFusionError::from)?;
+        if len == 1 || slice.get_array_memory_size() <= max_bytes {
+            return Ok((slice, offset + len));
+        }
+        len = (len / 2).max(1);
+    }
+}
+
+/// Incrementally split any batch with `num_rows() > max_rows` into compacted
+/// slices of at most `max_rows` rows and at most `max_bytes` bytes (except
+/// single oversized rows).
+///
+/// DataFusion's `SortExec` splits each input batch into `ceil(num_rows / batch_size)`
+/// chunks via `take_record_batch` and sums `get_record_batch_memory_size` across all
+/// chunks. For `Utf8View`, `BinaryView`, and `Dictionary`, Arrow `take` shares the
+/// input backing buffer across every chunk, which multiplies the accounted memory by
+/// the chunk count unless each input batch already has `num_rows <= batch_size`.
+fn cap_batch_rows_deep_copy<S>(
+    stream: S,
+    max_rows: usize,
+    max_bytes: usize,
+) -> impl Stream<Item = datafusion_common::Result<RecordBatch>> + Send
+where
+    S: Stream<Item = datafusion_common::Result<RecordBatch>> + Send + Unpin,
+{
+    struct State<S> {
+        stream: S,
+        pending: Option<(RecordBatch, usize)>,
+        max_rows: usize,
+        max_bytes: usize,
+    }
+
+    stream::try_unfold(
+        State {
+            stream,
+            pending: None,
+            max_rows: max_rows.max(1),
+            max_bytes,
+        },
+        |mut state| async move {
+            if let Some((batch, offset)) = state.pending.take() {
+                let (slice, next_offset) =
+                    take_bounded_row_slice(&batch, offset, state.max_rows, state.max_bytes)?;
+                if next_offset < batch.num_rows() {
+                    state.pending = Some((batch, next_offset));
+                }
+                return Ok(Some((slice, state)));
+            }
+
+            let Some(batch) = state.stream.next().await.transpose()? else {
+                return Ok(None);
+            };
+            if batch.num_rows() <= state.max_rows {
+                return Ok(Some((batch, state)));
+            }
+
+            let (slice, next_offset) =
+                take_bounded_row_slice(&batch, 0, state.max_rows, state.max_bytes)?;
+            if next_offset < batch.num_rows() {
+                state.pending = Some((batch, next_offset));
+            }
+            Ok(Some((slice, state)))
+        },
+    )
 }
 
 impl ExecutionPlan for HardCapBatchSizeExec {
@@ -838,6 +1366,7 @@ impl ExecutionPlan for HardCapBatchSizeExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        let session_batch_size = context.session_config().batch_size();
         let stream = self.input.execute(partition, context)?;
         let schema = stream.schema();
         let max_bytes = self.max_bytes;
@@ -847,7 +1376,7 @@ impl ExecutionPlan for HardCapBatchSizeExec {
             0,
             max_bytes,
         );
-        let rechunked = rechunked.map(move |result| {
+        let warn_oversized = move |result: datafusion_common::Result<RecordBatch>| {
             if let Ok(batch) = &result {
                 let batch_bytes = batch.get_array_memory_size();
                 if batch.num_rows() == 1 && batch_bytes > max_bytes {
@@ -857,8 +1386,16 @@ impl ExecutionPlan for HardCapBatchSizeExec {
                 }
             }
             result
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rechunked)))
+        };
+        if schema_shares_take_buffers(schema.as_ref()) {
+            let capped =
+                cap_batch_rows_deep_copy(Box::pin(rechunked), session_batch_size, max_bytes)
+                    .map(warn_oversized);
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, capped)))
+        } else {
+            let rechunked = rechunked.map(warn_oversized);
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rechunked)))
+        }
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -898,9 +1435,241 @@ mod tests {
     use arrow_select::concat::concat_batches;
     use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit};
     use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::col};
+    use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
     use datafusion_physical_plan::sorts::sort::SortExec;
+    use datafusion_physical_plan::union::UnionExec;
     use futures::TryStreamExt;
     use rstest::rstest;
+
+    use crate::utils::SCALAR_INDEX_EVALUATIONS_METRIC;
+
+    #[rstest]
+    #[case::complete(ExecutionOutcome::Complete, true, true)]
+    #[case::error_then_drop(ExecutionOutcome::Failed, true, false)]
+    #[case::error_then_eof(ExecutionOutcome::Failed, true, true)]
+    #[case::cancelled(ExecutionOutcome::Cancelled, true, false)]
+    #[case::unpolled_drop(ExecutionOutcome::Cancelled, false, false)]
+    #[tokio::test]
+    async fn test_terminal_diagnostics(
+        #[case] expected: ExecutionOutcome,
+        #[case] poll: bool,
+        #[case] exhaust: bool,
+    ) {
+        let batch = record_batch!(("x", Int32, [1])).unwrap();
+        let schema = batch.schema();
+        let batches = if expected == ExecutionOutcome::Failed {
+            vec![
+                Ok(batch),
+                Err(DataFusionError::Execution("source failure".to_owned())),
+            ]
+        } else {
+            vec![Ok(batch)]
+        };
+        let plan = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(batches),
+        ))));
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let output = reports.clone();
+        let exhausted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let original = exhausted.clone();
+        let options = LanceExecutionOptions {
+            execution_stats_callback: Some(Arc::new(move |_| {
+                original.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..Default::default()
+        };
+        let context = new_task_context(&options).unwrap();
+        let mut stream = execute_plan_with_diagnostics(
+            plan,
+            options,
+            context,
+            Arc::new(move |report| {
+                output.lock().unwrap().push(report.clone());
+            }),
+        )
+        .unwrap();
+        if poll {
+            assert!(stream.next().await.unwrap().is_ok());
+        }
+        if expected == ExecutionOutcome::Failed {
+            assert!(stream.next().await.unwrap().is_err());
+        }
+        if exhaust {
+            assert!(stream.next().await.is_none());
+            assert!(stream.next().await.is_none());
+        }
+        drop(stream);
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, expected);
+        assert_eq!(
+            exhausted.load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(exhaust)
+        );
+        assert_eq!(
+            reports[0].error.is_some(),
+            expected == ExecutionOutcome::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_terminal_diagnostics_start_failure() {
+        let plan = Arc::new(OneShotExec::from_batch(
+            record_batch!(("x", Int32, [1])).unwrap(),
+        ));
+        drop(plan.execute(0, Arc::new(TaskContext::default())).unwrap());
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let output = reports.clone();
+        let result = execute_plan_with_diagnostics(
+            plan,
+            LanceExecutionOptions::default(),
+            Arc::new(TaskContext::default()),
+            Arc::new(move |report| output.lock().unwrap().push(report.clone())),
+        );
+        let error = result.err().unwrap();
+        assert!(matches!(error, Error::Execution { .. }));
+        assert!(error.to_string().contains("already been executed"));
+        assert!(reports.lock().unwrap().is_empty());
+    }
+
+    #[derive(Debug)]
+    struct MetricTestExec {
+        input: Arc<dyn ExecutionPlan>,
+        metrics: ExecutionPlanMetricsSet,
+    }
+
+    impl DisplayAs for MetricTestExec {
+        fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "MetricTestExec")
+        }
+    }
+
+    impl ExecutionPlan for MetricTestExec {
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn PhysicalExpr>,
+            ) -> datafusion_common::Result<TreeNodeRecursion>,
+        ) -> datafusion_common::Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+        fn name(&self) -> &str {
+            "MetricTestExec"
+        }
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.input.properties()
+        }
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self {
+                input: children[0].clone(),
+                metrics: self.metrics.clone(),
+            }))
+        }
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> datafusion_common::Result<SendableRecordBatchStream> {
+            self.input.execute(partition, context)
+        }
+        fn metrics(&self) -> Option<datafusion_physical_plan::metrics::MetricsSet> {
+            Some(self.metrics.clone_inner())
+        }
+    }
+
+    #[rstest]
+    #[case::no_spill(0, 0)]
+    #[case::spilled(2, 128)]
+    fn test_spill_metrics_preserve_availability_and_operator_peaks(
+        #[case] spill_count: usize,
+        #[case] spilled_bytes: usize,
+    ) {
+        let batch = record_batch!(("x", Int32, [2, 1])).unwrap();
+        let input = Arc::new(OneShotExec::from_batch(batch));
+        let metrics = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&metrics).spill_count(0).add(spill_count);
+        MetricBuilder::new(&metrics)
+            .spilled_bytes(0)
+            .add(spilled_bytes);
+        MetricBuilder::new(&metrics).spilled_rows(0).add(4);
+        MetricBuilder::new(&metrics)
+            .spilled_bytes(1)
+            .add(spilled_bytes / 2);
+        MetricBuilder::new(&metrics)
+            .peak_memory_usage("peak_mem_used", 0)
+            .set(1024);
+        MetricBuilder::new(&metrics)
+            .peak_memory_usage("peak_mem_used", 1)
+            .set(512);
+        let plan = MetricTestExec { input, metrics };
+        let mut counts = ExecutionSummaryCounts::default();
+        assert_eq!(counts.spill_count(), None);
+        collect_execution_metrics(&plan, &mut counts);
+        assert_eq!(counts.spill_count(), Some(spill_count));
+        assert_eq!(
+            counts.spilled_bytes(),
+            Some(spilled_bytes + spilled_bytes / 2)
+        );
+        assert_eq!(counts.spilled_rows(), Some(4));
+        assert!(!counts.all_counts.contains_key("peak_mem_used"));
+        let operators = collect_operator_metrics(&plan);
+        assert_eq!(operators[0].path, Vec::<usize>::new());
+        assert_eq!(operators[1].path, vec![0]);
+        let peaks: Vec<_> = operators[0]
+            .metrics
+            .iter()
+            .filter_map(|metric| {
+                if let ExecutionMetricValue::PeakMemoryBytes(bytes) = metric.value {
+                    Some((metric.partition, bytes))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(peaks, vec![(Some(0), 1024), (Some(1), 512)]);
+    }
+
+    /// A shared node is added once; two nodes with equal metrics each add theirs.
+    #[rstest]
+    #[case::one_source_under_both_parents(true, 1)]
+    #[case::a_source_for_each_parent(false, 2)]
+    fn test_summary_adds_a_shared_node_once(#[case] is_shared: bool, #[case] expected: usize) {
+        let source = || -> Arc<dyn ExecutionPlan> {
+            let metrics = ExecutionPlanMetricsSet::new();
+            MetricBuilder::new(&metrics)
+                .counter(INDICES_LOADED_METRIC, 0)
+                .add(1);
+            MetricBuilder::new(&metrics)
+                .counter(SCALAR_INDEX_EVALUATIONS_METRIC, 0)
+                .add(1);
+            let batch = record_batch!(("x", Int32, [1])).unwrap();
+            Arc::new(MetricTestExec {
+                input: Arc::new(OneShotExec::from_batch(batch)),
+                metrics,
+            })
+        };
+        let parent = |input| -> Arc<dyn ExecutionPlan> {
+            Arc::new(MetricTestExec {
+                input,
+                metrics: ExecutionPlanMetricsSet::new(),
+            })
+        };
+        let first = source();
+        let second = if is_shared { first.clone() } else { source() };
+        let plan = UnionExec::try_new(vec![parent(first), parent(second)]).unwrap();
+
+        let mut counts = ExecutionSummaryCounts::default();
+        collect_execution_metrics(plan.as_ref(), &mut counts);
+        assert_eq!(counts.indices_loaded, expected);
+        assert_eq!(counts.all_counts[SCALAR_INDEX_EVALUATIONS_METRIC], expected);
+    }
 
     #[test]
     fn test_new_task_context() {
@@ -920,6 +1689,34 @@ mod tests {
         ));
         // The batch size applies to one execution, not to the session config.
         assert_ne!(new_session_config(&options).batch_size(), 17);
+        // Only a session whose target_partitions nobody set is marked as default.
+        assert!(
+            new_session_config(&options)
+                .get_extension::<DefaultTargetPartitions>()
+                .is_none()
+        );
+        let default_config = new_session_config(&LanceExecutionOptions::default());
+        assert_eq!(
+            default_config
+                .get_extension::<DefaultTargetPartitions>()
+                .map(|default| default.0),
+            Some(default_config.target_partitions())
+        );
+
+        let zero_target_partition = LanceExecutionOptions {
+            use_spilling: true,
+            target_partition: Some(0),
+            ..Default::default()
+        };
+        let task_ctx = new_task_context(&zero_target_partition).unwrap();
+        assert_eq!(
+            task_ctx.session_config().target_partitions(),
+            get_available_parallelism()
+        );
+        assert!(matches!(
+            task_ctx.memory_pool().memory_limit(),
+            MemoryLimit::Finite(limit) if limit > 0
+        ));
 
         let zero_batch_size = LanceExecutionOptions {
             batch_size: Some(0),
@@ -943,6 +1740,66 @@ mod tests {
             })
             .collect();
         assert_eq!(reservations.len(), 3);
+
+        // Only an execution whose summary is reported, as an event or to a
+        // callback, tracks the peak of its reservations.
+        let tracked = |options: &LanceExecutionOptions| {
+            let task_ctx = new_task_context(options).unwrap();
+            PeakRecordingPool::from_pool(task_ctx.memory_pool().as_ref()).is_some()
+        };
+        assert!(tracked(&options));
+        let unreported = LanceExecutionOptions {
+            skip_logging: true,
+            ..options
+        };
+        assert!(!tracked(&unreported));
+        let callback: ExecutionStatsCallback = Arc::new(|_: &ExecutionSummaryCounts| {});
+        assert!(tracked(&LanceExecutionOptions {
+            execution_stats_callback: Some(callback),
+            ..unreported
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_forced_sort_spill_is_collected() {
+        // Each batch owns its buffer: the sorter reserves a shared buffer only
+        // once, which would understate what sorting the clones needs.
+        let new_batch =
+            || record_batch!(("x", Int32, (0..128).rev().collect::<Vec<i32>>())).unwrap();
+        let batch = new_batch();
+        let batches: Vec<_> = (0..128).map(|_| Ok(new_batch())).collect();
+        let input = OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(batches),
+        )));
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(
+            col("x", &batch.schema()).unwrap(),
+        )])
+        .unwrap();
+        let plan = Arc::new(SortExec::new(ordering, Arc::new(input)));
+        let options = LanceExecutionOptions {
+            use_spilling: true,
+            mem_pool_size: Some(64 * 1024),
+            target_partition: Some(1),
+            batch_size: Some(128),
+            ..Default::default()
+        };
+        let mut output = execute_plan(plan.clone(), options).unwrap();
+        let mut rows = 0;
+        let mut previous = 0;
+        while let Some(batch) = output.try_next().await.unwrap() {
+            for value in batch["x"].as_primitive::<Int32Type>().values() {
+                assert!(*value >= previous);
+                previous = *value;
+            }
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 128 * 128);
+        let mut counts = ExecutionSummaryCounts::default();
+        collect_execution_metrics(plan.as_ref(), &mut counts);
+        assert!(counts.spill_count().unwrap() > 0);
+        assert!(counts.spilled_bytes().unwrap() > 0);
+        assert!(counts.spilled_rows().unwrap() > 0);
     }
 
     #[rstest]
@@ -975,6 +1832,42 @@ mod tests {
             sorted["x"].as_primitive::<Int32Type>(),
             &Int32Array::from(vec![0, 1, 2, 3, 4, 5])
         );
+    }
+
+    /// The summary carries the peak of the reservations made through the task
+    /// context of the execution: 0 when there were none, unlike the `None` of
+    /// an execution that is not tracked.
+    #[rstest]
+    #[case::reserved(1000)]
+    #[case::nothing(0)]
+    #[tokio::test]
+    async fn test_execution_reports_its_peak_reservation(#[case] peak: usize) {
+        let summary = Arc::new(Mutex::new(None));
+        let options = LanceExecutionOptions {
+            execution_stats_callback: Some(Arc::new({
+                let summary = Arc::clone(&summary);
+                move |counts: &ExecutionSummaryCounts| {
+                    *summary.lock().unwrap() = Some(counts.clone());
+                }
+            })),
+            skip_logging: true,
+            ..Default::default()
+        };
+        let task_ctx = new_task_context(&options).unwrap();
+        // What an operator of the plan reserves at its peak and frees again.
+        let reservation = MemoryConsumer::new("operator").register(task_ctx.memory_pool());
+        reservation.grow(peak);
+        reservation.shrink(peak / 2);
+        drop(reservation);
+        let batch = record_batch!(("x", Int32, [1, 2, 3])).unwrap();
+        let plan = Arc::new(OneShotExec::from_batch(batch));
+        let _: Vec<RecordBatch> = execute_plan_with_context(plan, options, task_ctx)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let summary = summary.lock().unwrap().take().unwrap();
+        assert_eq!(summary.peak_reserved_bytes(), Some(peak));
     }
 
     #[tokio::test]
@@ -1060,6 +1953,148 @@ mod tests {
         assert_eq!(
             pool.reserved(),
             num_reservations * MAX_SORT_SPILL_RESERVATION_BYTES as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hard_cap_batch_size_aliased_utf8_view_row_split_respects_max_bytes() {
+        use arrow::buffer::{Buffer, ScalarBuffer};
+        use arrow_array::StringViewArray;
+        use arrow_schema::{DataType, Field};
+        use futures::TryStreamExt;
+
+        // 128 rows all aliasing the same 4 KiB backing buffer -> raw batch is ~6 KiB
+        // (<= max_bytes = 32 KiB), but num_rows (128) > session batch_size (64), so the
+        // row-split path deep-copies via `.gc()`. Every emitted slice must STILL obey
+        // both `num_rows <= 64` and `get_array_memory_size() <= 32 KiB`.
+        let payload = "a".repeat(4096);
+        let buf = Buffer::from(payload.as_bytes());
+        let view = arrow_array::builder::make_view(payload.as_bytes(), 0, 0);
+        let views = ScalarBuffer::from(vec![view; 128]);
+        let arr = StringViewArray::try_new(views, vec![buf], None).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap();
+        let max_bytes = 32 * 1024;
+        assert!(batch.get_array_memory_size() <= max_bytes);
+
+        let plan = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::from_batch(batch)),
+            max_bytes,
+        ));
+        let out: Vec<RecordBatch> = execute_plan(
+            plan,
+            LanceExecutionOptions {
+                batch_size: Some(64),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 128);
+        for b in &out {
+            assert!(b.num_rows() <= 64, "rows {} > 64", b.num_rows());
+            assert!(
+                b.get_array_memory_size() <= max_bytes,
+                "aliased Utf8View split exceeded max_bytes: {} > {max_bytes}",
+                b.get_array_memory_size()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_with_diagnostics_reports_rewritten_byte_bounded_sort_metrics() {
+        use arrow_array::{StringArray, UInt64Array};
+        use arrow_schema::{DataType, Field, SortOptions};
+        use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
+        use datafusion_physical_plan::sorts::sort::SortExec;
+        use futures::TryStreamExt;
+        use std::sync::Mutex;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("value", DataType::Utf8, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let mut batches = Vec::new();
+        for i in (0..6u64).rev() {
+            let mut s = format!("diag_{i:02}_");
+            s.push_str(&"z".repeat(4 * 1024 * 1024 - s.len()));
+            batches.push(Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![s.as_str()])),
+                    Arc::new(UInt64Array::from(vec![i])),
+                ],
+            )
+            .unwrap()));
+        }
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches),
+        ));
+        let capped = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::new(stream)),
+            4 * 1024 * 1024,
+        ));
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("value", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+
+        let options = LanceExecutionOptions {
+            mem_pool_size: Some(20 * 1024 * 1024),
+            use_spilling: true,
+            ..Default::default()
+        };
+        let ctx = new_task_context(&options).unwrap();
+        let captured: Arc<Mutex<Option<ExecutionDiagnostics>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured);
+        let out_stream = execute_plan_with_diagnostics(
+            plan,
+            options,
+            ctx,
+            Arc::new(move |diag| {
+                *captured_clone.lock().unwrap() = Some(diag.clone());
+            }),
+        )
+        .unwrap();
+        let out: Vec<RecordBatch> = out_stream.try_collect().await.unwrap();
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+
+        let diag = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("diagnostics callback must fire");
+        assert_eq!(diag.outcome, ExecutionOutcome::Complete);
+        assert!(
+            diag.summary.spill_count().unwrap_or(0) > 0,
+            "diagnostics summary must report spills from rewritten ByteBoundedSortExec"
+        );
+        let sort_op = diag
+            .operators
+            .iter()
+            .find(|op| op.name == "ByteBoundedSortExec")
+            .expect("diagnostics operators must include rewritten ByteBoundedSortExec");
+        let has_intermediate = sort_op.metrics.iter().any(|m| {
+            m.name == "intermediate_merge_runs_written"
+                && matches!(m.value, ExecutionMetricValue::Count(n) if n > 0)
+        });
+        assert!(
+            has_intermediate,
+            "ByteBoundedSortExec diagnostics must report positive intermediate_merge_runs_written: {:?}",
+            sort_op.metrics
         );
     }
 }

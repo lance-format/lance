@@ -154,6 +154,11 @@ For approximately sorted data, a zone map can provide cheap range pruning:
             .build());
     ```
 
+A table can set `lance.zone_write_seeds.enabled` (see [Table Configuration](../format/table/table_config.md)) so that writers store zone statistics with each new data file. A zone map created or updated later is built from those statistics instead of rescanning the new data.
+
+!!! warning
+    If a table has a nested column with the same name as a top-level column (for example `st.val` and `val`), and the nested column has a zone map index, every client that runs `optimize_indices` on the table must be version 14.0.0 or later before this setting is enabled. Older clients can store wrong zone bounds for the nested column, and queries can then miss rows.
+
 For tag arrays, use a label-list index:
 
 === "Python"
@@ -426,6 +431,16 @@ Appends do not automatically add rows to existing scalar indexes. Queries still 
 Omit `index_names` to optimize every index. Use `fast_search=True` only when it is acceptable to skip recently appended unindexed data in exchange for lower latency.
 
 For more on updates, compaction, and replacement, see [Indexing and Search](indexing.md#index-lifecycle).
+
+### Maintenance Across Lance Versions
+
+On datasets with stable row IDs, newer Lance versions can rebuild legacy scalar index segments using physical row addresses during `optimize_indices()`. The data file version (for example, `2.2`) does not pin the index format. B-tree format version 1 requires Lance 14 or later, and label-list format version 2 requires Lance 15 or later. Older readers skip these segments and scan the data instead.
+
+In Python, `create_scalar_index(..., format_version=...)` controls only the `INVERTED` / `FTS` format. `BTREE` and `LABEL_LIST` ignore this parameter; it does not select their persisted `index_version`. Lance 15 has no creation or maintenance option to force these indexes into formats usable by Lance 11 on a dataset with stable row IDs. Upgrade clients that need to use the maintained indexes. If the indexes are still in the legacy format, keep index maintenance on the older version until those clients are upgraded.
+
+!!! warning
+
+    Upgrade compaction jobs and other writers before maintaining indexes with a newer Lance version. Lance 11 compaction does not enforce the writer feature flags that protect row-address indexes and can silently drop their metadata, even though reads still work. A newer library cannot change the behavior of an already deployed Lance 11 writer. Rebuild indexes that have already been lost with a version that supports their formats.
 
 ## Nulls and Empty Collections
 

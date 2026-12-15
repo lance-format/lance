@@ -12,8 +12,11 @@ use futures::TryStreamExt;
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type, UInt64Type};
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{
+    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use chrono::DateTime;
 use lance_core::utils::address::RowAddress;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -44,9 +47,13 @@ use lance_file::writer::FileWriterOptions;
 use crate::Dataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
 use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
-use crate::dataset::transaction::{DataOverlayGroup, Operation};
-use crate::dataset::{UpdateBuilder, WriteDestination, WriteParams};
-use crate::index::frag_reuse_reader::tests::persist_fixture;
+use crate::dataset::transaction::{DataOverlayGroup, Operation, RewriteGroup, Transaction};
+use crate::dataset::{
+    ColumnAlteration, CommitBuilder, MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform,
+    UpdateBuilder, WhenMatched, WhenNotMatched, WriteDestination, WriteParams,
+};
+use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
+use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
 use crate::index::vector::VectorIndexParams;
 use crate::index::{CreateIndexBuilder, DatasetIndexExt, loading::DatasetIndexInternalExt};
 use crate::io::exec::filtered_read::FilteredReadExec;
@@ -131,8 +138,18 @@ pub(super) async fn commit_overlay(
     // "data/foo.lance" would resolve to /data/foo.lance (root fs). With
     // base we get e.g. tmp/lance-bench/data/foo.lance → /tmp/lance-bench/data/foo.lance.
     // For memory:// stores base is empty so the result is the same as before.
-    let path = dataset.base.clone().join("data").join(filename.as_str());
-    let obj_writer = dataset.object_store.create(&path).await.unwrap();
+    let path = dataset
+        .table_state
+        .base
+        .clone()
+        .join("data")
+        .join(filename.as_str());
+    let obj_writer = dataset
+        .table_state
+        .object_store
+        .create(&path)
+        .await
+        .unwrap();
     let file_version = dataset.manifest.data_storage_format.lance_file_format();
     let mut writer = lance_file::versions::create_writer(
         file_version,
@@ -190,6 +207,7 @@ fn scalar_params(index_type: IndexType) -> ScalarIndexParams {
         IndexType::Bitmap => ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
         IndexType::ZoneMap => ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
         IndexType::NGram => ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+        IndexType::Fm => ScalarIndexParams::for_builtin(BuiltinIndexType::Fm),
         _ => ScalarIndexParams::default(),
     }
 }
@@ -400,6 +418,12 @@ fn string_lists(rows: &[&[&str]]) -> ArrayRef {
     Arc::new(builder.finish())
 }
 
+fn null_string_list() -> ArrayRef {
+    let mut builder = ListBuilder::new(StringBuilder::new());
+    builder.append_null();
+    Arc::new(builder.finish())
+}
+
 fn fsl(rows: Vec<Vec<f32>>, dim: i32) -> ArrayRef {
     let flat: Vec<f32> = rows.into_iter().flatten().collect();
     let item = Arc::new(ArrowField::new("item", DataType::Float32, true));
@@ -412,6 +436,64 @@ fn fsl(rows: Vec<Vec<f32>>, dim: i32) -> ArrayRef {
         )
         .unwrap(),
     )
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fragment_pruning_retains_overlay_matches(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let mut dataset = create_base_dataset_with(stable_row_ids).await;
+    let batch = record_batch!(("id", Int32, [12]), ("age", Int32, [120])).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    commit_single_fragment_segments(&mut dataset, "age", IndexType::ZoneMap, "age_idx").await;
+
+    let snapshot = dataset.clone();
+    let dataset = overlay_age(dataset, "pruning_age_overlay", 0, &[(1, Some(999))]).await;
+    let filter = crate::dataset::scanner::ExprFilter::Sql("age = 999".into());
+    let candidates = dataset
+        .candidate_fragment_ids(filter.clone())
+        .await
+        .unwrap();
+    assert_eq!(candidates, RoaringBitmap::from_iter([0]));
+    assert!(
+        snapshot
+            .candidate_fragment_ids(filter)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let filter = crate::dataset::scanner::ExprFilter::Sql("age IN (60, 999)".into());
+    assert_eq!(
+        snapshot
+            .candidate_fragment_ids(filter.clone())
+            .await
+            .unwrap(),
+        RoaringBitmap::from_iter([1])
+    );
+    assert_eq!(
+        dataset.candidate_fragment_ids(filter).await.unwrap(),
+        RoaringBitmap::from_iter([0, 1])
+    );
+
+    let mut scan = dataset.scan();
+    let matching = scan
+        .with_fragments(vec![dataset.fragments()[0].clone()])
+        .use_scalar_index(false)
+        .filter("age = 999")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(matching.num_rows(), 1);
+    assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
 }
 
 /// A newer overlay on the indexed field drops stale index hits (the old value no longer
@@ -752,6 +834,58 @@ async fn test_overlay_matches_respect_physical_row_selection(
         ids_from_batches(&[scanner.try_into_batch().await.unwrap()]),
         vec![1]
     );
+}
+
+/// A column repack moves base values without changing them, so an overlay on
+/// the fragment keeps shadowing the base it was written over.
+#[tokio::test]
+async fn repack_columns_preserves_data_overlay() {
+    let mut dataset = create_base_dataset().await;
+    // A backfill gives each fragment a second file, so a limit of 1 repacks.
+    dataset
+        .add_columns(
+            crate::dataset::NewColumnTransform::SqlExpressions(vec![(
+                "ext".into(),
+                "id + 1".into(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // Fragment 0, offset 1 is id=1, age=10; the overlay changes its age to 999.
+    let mut dataset = commit_overlay(
+        dataset,
+        "age_overlay",
+        0,
+        &[1],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+        vec![i32_array([Some(999)])],
+    )
+    .await;
+    assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
+
+    // Merge both files, `age`, the overlaid column, included. Its values only
+    // moved, so the overlay on `age` must survive and keep shadowing the base.
+    let options = crate::dataset::optimize::CompactionOptions {
+        max_data_files_per_fragment: Some(1),
+        scope: crate::dataset::optimize::CompactionScope::RepackColumns,
+        ..Default::default()
+    };
+    crate::dataset::optimize::compact_files(&mut dataset, options, None)
+        .await
+        .unwrap();
+    assert_eq!(dataset.get_fragment(0).unwrap().metadata().files.len(), 1);
+
+    assert_eq!(
+        dataset.get_fragment(0).unwrap().metadata().overlays.len(),
+        1,
+        "the data overlay must survive the rewrite"
+    );
+    // The overlaid value still shadows the base: age=999 for id=1, old 10 gone.
+    assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
+    assert_eq!(ids_matching(&dataset, "age = 10").await, Vec::<i32>::new());
+    dataset.validate().await.unwrap();
 }
 
 /// Row-level BTree precision: when one row in a covered fragment is stale, only that row is
@@ -1806,7 +1940,7 @@ async fn test_overlay_stale_with_compound_index_expression(
 #[rstest]
 #[tokio::test]
 async fn test_nested_dependency_row_rewrite(
-    #[values(false, true)] replaces_parent: bool,
+    #[values("id", "s", "s.b")] assigned: &str,
     #[values(false, true)] has_carried_field: bool,
 ) {
     let nested = arrow_array::StructArray::from(vec![
@@ -1850,26 +1984,26 @@ async fn test_nested_dependency_row_rewrite(
         // fixture to exercise invalidation while projection reads current data.
         crate::utils::test::covering::declare_covering(&mut dataset, "s.a", "id").await;
     }
-    let Err(error) = UpdateBuilder::new(Arc::new(dataset.clone())).set("s.b", "99") else {
-        panic!("nested child updates must report their unsupported boundary");
+    // Each update moves row 2 to a new fragment: one assigns an unindexed
+    // column, one replaces the indexed field's parent and one assigns the
+    // indexed field's sibling.
+    let (value, filter, expected): (_, _, &[i32]) = match assigned {
+        "id" => ("100", "s.a LIKE '%thirty%'", &[100]),
+        "s" => ("named_struct('a', 'new', 'b', 3)", "s.a LIKE '%new%'", &[2]),
+        "s.b" => ("99", "s.a LIKE '%thirty%'", &[2]),
+        _ => unreachable!("no case assigns {assigned}"),
     };
-    assert!(matches!(error, crate::Error::NotSupported { .. }));
-    assert!(error.to_string().contains("Nested column references"));
-    let builder = UpdateBuilder::new(Arc::new(dataset))
+    let updated = UpdateBuilder::new(Arc::new(dataset))
         .update_where("id = 2")
-        .unwrap();
-    let updated = if replaces_parent {
-        builder.set("s", "named_struct('a', 'new', 'b', 3)")
-    } else {
-        builder.set("id", "100")
-    }
-    .unwrap()
-    .build()
-    .unwrap()
-    .execute()
-    .await
-    .unwrap()
-    .new_dataset;
+        .unwrap()
+        .set(assigned, value)
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
     let mut dataset = updated.as_ref().clone();
     let newest = dataset.fragments().last().unwrap().id as u32;
     let indices = dataset.load_indices_by_name("nested_idx").await.unwrap();
@@ -1884,16 +2018,10 @@ async fn test_nested_dependency_row_rewrite(
             .unwrap()
             .contains(newest)
     );
-    assert_ids_match_oracle(
-        &dataset,
-        if replaces_parent {
-            "s.a LIKE '%new%'"
-        } else {
-            "s.a LIKE '%thirty%'"
-        },
-        if replaces_parent { &[2] } else { &[100] },
-    )
-    .await;
+    assert_ids_match_oracle(&dataset, filter, expected).await;
+    if assigned == "s.b" {
+        assert_ids_match_oracle(&dataset, "s.b = 99", &[2]).await;
+    }
     if has_carried_field {
         return;
     }
@@ -1907,16 +2035,7 @@ async fn test_nested_dependency_row_rewrite(
     )
     .await
     .unwrap();
-    assert_ids_match_oracle(
-        &dataset,
-        if replaces_parent {
-            "s.a LIKE '%new%'"
-        } else {
-            "s.a LIKE '%thirty%'"
-        },
-        if replaces_parent { &[2] } else { &[100] },
-    )
-    .await;
+    assert_ids_match_oracle(&dataset, filter, expected).await;
 }
 
 /// A `RewriteRows` update (under stable row ids) that touches only a *non-indexed* column moves
@@ -2073,6 +2192,237 @@ async fn build_text_fts_index(dataset: &mut Dataset) {
         .unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum FtsPublication {
+    Staged,
+    Restamped,
+    DirectCommit { stable: bool, deferred: bool },
+}
+
+#[derive(Clone, Copy)]
+enum RestoredFtsChange {
+    ReusedField,
+    Overlay,
+    RewriteColumns,
+}
+
+#[rstest]
+#[case::staged(FtsPublication::Staged)]
+#[case::restamped(FtsPublication::Restamped)]
+#[case::direct_addresses(FtsPublication::DirectCommit { stable: false, deferred: false })]
+#[case::direct_stable(FtsPublication::DirectCommit { stable: true, deferred: false })]
+#[case::deferred_addresses(FtsPublication::DirectCommit { stable: false, deferred: true })]
+#[case::deferred_stable(FtsPublication::DirectCommit { stable: true, deferred: true })]
+#[tokio::test]
+async fn fts_covering_staged_values_after_restore(
+    #[case] publication: FtsPublication,
+    #[values(
+        RestoredFtsChange::ReusedField,
+        RestoredFtsChange::Overlay,
+        RestoredFtsChange::RewriteColumns
+    )]
+    change: RestoredFtsChange,
+) -> lance_core::Result<()> {
+    let reuses_field_id = matches!(change, RestoredFtsChange::ReusedField);
+    let stable = matches!(
+        publication,
+        FtsPublication::DirectCommit { stable: true, .. }
+    );
+    let mut dataset = create_text_dataset(stable).await;
+    if !reuses_field_id {
+        dataset.migrate_to_non_reusable_field_ids().await?;
+    }
+    let mut before = dataset.clone();
+    let column = || {
+        NewColumnTransform::AllNulls(Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "payload",
+            DataType::Int32,
+            true,
+        )])))
+    };
+    dataset.add_columns(column(), None, None).await?;
+    let id = dataset.schema().field("payload").unwrap().id;
+    if !reuses_field_id {
+        before = dataset.clone();
+    }
+    if matches!(change, RestoredFtsChange::RewriteColumns) {
+        let update = arrow_array::record_batch!(("id", Int32, [0]), ("payload", Int32, [42]))?;
+        let schema = update.schema();
+        let mut merge = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])?;
+        merge
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns);
+        let (updated, _) = merge
+            .try_build()?
+            .execute_reader(RecordBatchIterator::new([Ok(update)], schema))
+            .await?;
+        dataset = Arc::unwrap_or_clone(updated);
+    } else {
+        dataset = commit_overlay(
+            dataset,
+            "original_value",
+            0,
+            &[id],
+            OverlayCoverage::dense([0].into_iter().collect()),
+            vec![Arc::new(Int32Array::from(vec![42]))],
+        )
+        .await;
+    }
+    let mut params = InvertedIndexParams::default();
+    params.covering_columns.push("payload".into());
+    let staged = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
+        .name("fts".into())
+        .fragments(vec![0, 1])
+        .execute_uncommitted()
+        .await?;
+    let mut restamped = staged.clone();
+    dataset
+        .commit_existing_index_segments("fts", "text", vec![restamped.clone()])
+        .await?;
+    dataset
+        .alter_columns(&[ColumnAlteration::new("payload".into()).rename("renamed".into())])
+        .await?;
+    fn scan(ds: &Dataset, name: &str) -> lance_core::Result<crate::dataset::scanner::Scanner> {
+        let mut scan = ds.scan();
+        let query = MatchQuery::new("pie".into()).with_column(Some("text".into()));
+        scan.full_text_search(FullTextSearchQuery::new_query(query.into()))?
+            .project(&[name])?
+            .limit(Some(1), None)?;
+        Ok(scan)
+    }
+    let renamed = scan(&dataset, "renamed")?;
+    let hits = renamed.try_into_batch().await?;
+    assert_eq!(
+        hits["renamed"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(42)]
+    );
+    let metrics = renamed.analyze_plan().await?;
+    assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
+    assert!(metrics.contains("covering_demand_rows=0"), "{metrics}");
+
+    let compact = async |ds: &mut Dataset, deferred: bool| -> lance_core::Result<()> {
+        let result = compact_files(
+            ds,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: deferred,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!((result.fragments_removed, result.fragments_added), (2, 1));
+        Ok(())
+    };
+    if let FtsPublication::DirectCommit { deferred, .. } = publication {
+        compact(&mut dataset, deferred).await?;
+        let renamed = scan(&dataset, "renamed")?;
+        let hits = renamed.try_into_batch().await?;
+        assert_eq!(
+            hits["renamed"]
+                .as_primitive::<Int32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(42)]
+        );
+        if !deferred {
+            let metrics = renamed.analyze_plan().await?;
+            assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
+        }
+    }
+
+    let mut before = dataset.checkout_version(before.version().version).await?;
+    before.restore().await?;
+    if reuses_field_id {
+        before.add_columns(column(), None, None).await?;
+    }
+    assert_eq!(before.schema().field("payload").unwrap().id, id);
+
+    // A publisher can re-stamp the descriptor while retaining the same documents.
+    restamped.dataset_version = before.version().version;
+    restamped.metadata.clear();
+    let FtsPublication::DirectCommit { deferred, .. } = publication else {
+        let incoming = match publication {
+            FtsPublication::Staged => staged,
+            _ => restamped,
+        };
+        let result = before
+            .commit_existing_index_segments("fts", "text", vec![incoming])
+            .await;
+        if reuses_field_id {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, lance_core::Error::InvalidInput { .. }),
+                "{error}"
+            );
+            assert!(error.to_string().contains("field identity"), "{error}");
+        } else {
+            result?;
+            let hits = scan(&before, "payload")?.try_into_batch().await?;
+            assert_eq!(
+                hits["payload"]
+                    .as_primitive::<Int32Type>()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [None]
+            );
+            let indices = before.load_indices_by_name("fts").await?;
+            assert_eq!(
+                indices[0].fragment_bitmap.as_ref().unwrap(),
+                &RoaringBitmap::from_iter([1])
+            );
+        }
+        return Ok(());
+    };
+
+    let mut stale = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(before.clone())),
+        Operation::CreateIndex {
+            new_indices: vec![restamped],
+            removed_indices: vec![],
+        },
+        Some(before.version().version),
+        None,
+        None,
+        dataset.session(),
+        false,
+    )
+    .await?;
+    assert!(Arc::ptr_eq(&stale.session, &dataset.session));
+    for after_compact in [false, true] {
+        if after_compact {
+            compact(&mut stale, deferred).await?;
+        }
+        let expected = stale
+            .scan()
+            .filter("id = 0")?
+            .project(&["payload"])?
+            .try_into_batch()
+            .await?;
+        assert_eq!(
+            expected["payload"]
+                .as_primitive::<Int32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [None]
+        );
+        for capacity in [16 << 20, 0] {
+            stale.session.set_index_cache_capacity(capacity)?;
+            let hits = scan(&stale, "payload")?.try_into_batch().await?;
+            assert_eq!(
+                hits["payload"].as_primitive::<Int32Type>(),
+                expected["payload"].as_primitive::<Int32Type>(),
+                "after_compact={after_compact}, capacity={capacity}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// FTS index with token positions stored, required for phrase queries.
 async fn build_text_fts_index_with_positions(dataset: &mut Dataset) {
     dataset
@@ -2110,27 +2460,29 @@ async fn fts_ids_matching(dataset: &Dataset, term: &str) -> Vec<i32> {
     fts_ids(dataset, FullTextSearchQuery::new(term.to_owned())).await
 }
 
-/// [`scalar_index_hits`] for `contains(text, pattern)` on the `text_ngram` index.
-async fn ngram_index_hits(dataset: &Dataset, pattern: &str) -> u64 {
+/// [`scalar_index_hits`] for `contains(text, pattern)` on the `text_idx` index.
+async fn substring_index_hits(dataset: &Dataset, pattern: &str) -> u64 {
     let query = TextQuery::StringContains(pattern.to_string());
-    scalar_index_hits(dataset, "text", "text_ngram", &query).await
+    scalar_index_hits(dataset, "text", "text_idx", &query).await
 }
 
-/// The NGram merge primitive gets the stale rows too: the merged file holds the post-overlay
-/// text only and covers both fragments.
+/// Incremental substring merges replace stale row matches with post-overlay matches.
 #[rstest]
+#[case::ngram(IndexType::NGram)]
+#[case::fmindex(IndexType::Fm)]
 #[tokio::test]
-async fn test_ngram_merge_rescans_overlay_stale_fragment(
+async fn test_substring_merge_rescans_overlay_stale_fragment(
+    #[case] index_type: IndexType,
     #[values(false, true)] stable_row_ids: bool,
 ) {
     let mut dataset = create_text_dataset(stable_row_ids).await;
     let source_version =
-        commit_single_fragment_segments(&mut dataset, "text", IndexType::NGram, "text_ngram").await;
+        commit_single_fragment_segments(&mut dataset, "text", index_type, "text_idx").await;
 
     // Fragment 0, row 1: "apple banana" -> "cherry mango", committed after the segments.
     let mut dataset = commit_overlay(
         dataset,
-        "ngram_text_overlay",
+        "substring_text_overlay",
         0,
         &[1],
         OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
@@ -2139,15 +2491,15 @@ async fn test_ngram_merge_rescans_overlay_stale_fragment(
     .await;
 
     let merge = OptimizeOptions::merge(2);
-    let merged = optimize_into_one_segment(&mut dataset, "text_ngram", &merge, &[0, 1]).await;
+    let merged = optimize_into_one_segment(&mut dataset, "text_idx", &merge, &[0, 1]).await;
     assert!(merged.dataset_version > source_version);
     // Row 1 was re-read with the overlay applied: its "apple" and "banana" are gone, its
     // "cherry" and "mango" join the base rows that hold them; fragment 1 was carried over.
-    assert_eq!(ngram_index_hits(&dataset, "apple").await, 1);
-    assert_eq!(ngram_index_hits(&dataset, "banana").await, 1);
-    assert_eq!(ngram_index_hits(&dataset, "cherry").await, 2);
-    assert_eq!(ngram_index_hits(&dataset, "mango").await, 2);
-    assert_eq!(ngram_index_hits(&dataset, "pear").await, 1);
+    assert_eq!(substring_index_hits(&dataset, "apple").await, 1);
+    assert_eq!(substring_index_hits(&dataset, "banana").await, 1);
+    assert_eq!(substring_index_hits(&dataset, "cherry").await, 2);
+    assert_eq!(substring_index_hits(&dataset, "mango").await, 2);
+    assert_eq!(substring_index_hits(&dataset, "pear").await, 1);
     assert_ids_match_oracle(&dataset, "contains(text, 'apple')", &[0]).await;
     assert_ids_match_oracle(&dataset, "contains(text, 'banana')", &[3]).await;
     assert_ids_match_oracle(&dataset, "contains(text, 'mango')", &[1, 6]).await;
@@ -2410,7 +2762,7 @@ async fn test_remapping_merge_rescans_overlay_stale_rows_off_fragment_zero(
     assert_optimize_is_noop(&mut dataset, &merge, &merged).await;
 }
 
-/// `id` 0..6 with a `List<Utf8>` `tags` column, three rows per fragment (fragments 0 and 1).
+/// `id` 0..6 with a nullable `List<Utf8>` `tags` column, three rows per fragment (fragments 0 and 1).
 async fn create_tags_dataset() -> Dataset {
     let ids = Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef;
     let tags = string_lists(&[
@@ -2421,8 +2773,15 @@ async fn create_tags_dataset() -> Dataset {
         &["blue", "small"],
         &["red"],
     ]);
-    let batch = RecordBatch::try_from_iter(vec![("id", ids), ("tags", tags)]).unwrap();
-    let schema = batch.schema();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, true),
+        ArrowField::new(
+            "tags",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Utf8, true))),
+            true,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, tags]).unwrap();
     Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         "memory://",
@@ -2499,6 +2858,118 @@ async fn test_label_list_update_rescans_overlay_stale_fragment() {
     assert_ids_match_oracle(&dataset, "array_has_any(tags, ['tiny'])", &[1, 7]).await;
     assert_ids_match_oracle(&dataset, "array_has_any(tags, ['green'])", &[1, 3]).await;
     assert_ids_match_oracle(&dataset, "array_has_all(tags, ['red', 'big'])", &[0]).await;
+    assert_answered_by_index(&dataset, "array_has_any(tags, ['tiny'])").await;
+}
+
+#[rstest::rstest]
+#[case::single_task(6, true)]
+#[case::multiple_tasks(3, false)]
+#[tokio::test]
+async fn test_label_list_bounded_merge_with_overlays(
+    #[case] max_rows_per_task: u64,
+    #[case] single_task: bool,
+) {
+    let mut dataset = commit_overlay(
+        create_tags_dataset().await,
+        "tags_initial_null",
+        0,
+        &[1],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+        vec![null_string_list()],
+    )
+    .await;
+    let source_version =
+        commit_single_fragment_segments(&mut dataset, "tags", IndexType::LabelList, "tags_idx")
+            .await;
+    assert_ids_match_oracle(&dataset, "tags IS NULL", &[1]).await;
+
+    // These rows exercise NULL-to-empty and label replacement in the same source.
+    let dataset = commit_overlay(
+        dataset,
+        "tags_overlay_replaced",
+        0,
+        &[1, 2],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1, 2])),
+        vec![string_lists(&[&[], &["green", "tiny"]])],
+    )
+    .await;
+    let mut dataset = commit_overlay(
+        dataset,
+        "tags_overlay_null",
+        1,
+        &[1],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+        vec![null_string_list()],
+    )
+    .await;
+
+    let ids = Arc::new(Int32Array::from_iter_values(6..12)) as ArrayRef;
+    let tags = string_lists(&[&["blue"], &["tiny"], &["red"], &[], &[], &[]]);
+    let batch = RecordBatch::try_from_iter(vec![("id", ids), ("tags", tags)]).unwrap();
+    let schema = batch.schema();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let options = OptimizeOptions::merge(2).max_rows_per_task(Some(max_rows_per_task));
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert_eq!(plan.merges.len(), 1);
+    if single_task {
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].fragments, vec![2, 3]);
+        assert_eq!(plan.tasks[0].old_segments.len(), 2);
+        assert!(plan.merges[0].old_segments.is_empty());
+    } else {
+        assert_eq!(plan.tasks.len(), 2);
+        assert!(plan.tasks.iter().all(|task| task.old_segments.is_empty()));
+        assert_eq!(plan.merges[0].old_segments.len(), 2);
+    }
+
+    let mut built = Vec::with_capacity(plan.tasks.len());
+    for task in &plan.tasks {
+        built.push(task.execute(&dataset).await.unwrap().unwrap());
+    }
+    let result = plan.merges[0]
+        .execute(&dataset, &built)
+        .await
+        .unwrap()
+        .unwrap();
+    if single_task {
+        assert_eq!(result.segment.uuid, built[0].segment.uuid);
+        assert_eq!(result.segment.dataset_version, dataset.manifest.version);
+    } else {
+        assert_eq!(result.segment.dataset_version, source_version);
+    }
+    assert_eq!(
+        result.segment.fragment_bitmap,
+        Some(RoaringBitmap::from_iter(0..4))
+    );
+    commit_optimize_indices(&mut dataset, vec![result], &options)
+        .await
+        .unwrap();
+
+    let committed = dataset.load_indices_by_name("tags_idx").await.unwrap();
+    assert_eq!(committed.len(), 1);
+    for (filter, expected) in [
+        ("array_has_any(tags, ['blue'])", vec![6]),
+        ("array_has_any(tags, ['tiny'])", vec![2, 7]),
+        ("array_has_any(tags, ['green'])", vec![2, 3]),
+        ("array_has_any(tags, ['small'])", vec![]),
+        ("array_has_all(tags, ['red', 'big'])", vec![0]),
+        ("tags IS NULL", vec![4]),
+    ] {
+        assert_ids_match_oracle(&dataset, filter, &expected).await;
+    }
+    let not_blue = "NOT array_has_any(tags, ['blue'])";
+    assert_ids_match_oracle(&dataset, not_blue, &[0, 1, 2, 3, 5, 7, 8, 9, 10, 11]).await;
+    assert_answered_by_index(&dataset, not_blue).await;
     assert_answered_by_index(&dataset, "array_has_any(tags, ['tiny'])").await;
 }
 
@@ -2608,9 +3079,14 @@ async fn test_remapping_merge_reads_only_overlaid_rows() {
         .expect("the writer records the data file size")
         .get();
     let appended_file = dataset.get_fragment(1).unwrap().metadata().files[0].clone();
-    dataset.object_store.as_ref().io_stats_incremental(); // Reset
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental(); // Reset
     optimize_into_one_segment(&mut dataset, "age_idx", &OptimizeOptions::merge(2), &[0, 1]).await;
     let requests = dataset
+        .table_state
         .object_store
         .as_ref()
         .io_stats_incremental()
@@ -2691,6 +3167,102 @@ async fn test_btree_physical_merge_preserves_overlay_staleness() {
 
     assert_eq!(ids_matching(&dataset, "age = 10").await, Vec::<i32>::new());
     assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fmindex_physical_merge_preserves_overlay_staleness(
+    #[values(false, true)] tagged: bool,
+) {
+    // FMIndex is admitted on a tagged table without stable row IDs.
+    let mut dataset = create_text_dataset(!tagged).await;
+    let source_version =
+        commit_single_fragment_segments(&mut dataset, "text", IndexType::Fm, "text_idx").await;
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    let mut dataset = commit_overlay(
+        dataset,
+        "fmindex_overlay",
+        0,
+        &[1],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+        vec![Arc::new(StringArray::from(vec![Some("cherry mango")]))],
+    )
+    .await;
+    dataset.delete("id = 3").await.unwrap();
+    if tagged {
+        // Publish the overlay before tagging. Rewrite only an unindexed
+        // fragment, so the two FMIndex sources have an identity plan.
+        let appended =
+            arrow_array::record_batch!(("id", Int32, [12, 13]), ("text", Utf8, ["lime", "melon"]))
+                .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        let old = dataset.fragments().last().unwrap().clone();
+        let reserved = Transaction::new(
+            dataset.manifest.version,
+            Operation::ReserveFragments { num_fragments: 2 },
+            None,
+        );
+        dataset
+            .apply_commit(reserved, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+        let (transition, new_fragments) = prepare_partition(&dataset, &[old.id], old.id + 1).await;
+        let fri = crate::index::frag_reuse::frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap();
+        let rewrite = Transaction::new(
+            dataset.manifest.version,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![old],
+                    new_fragments,
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: Some(fri),
+            },
+            None,
+        );
+        dataset = CommitBuilder::new(Arc::new(dataset))
+            .execute(rewrite)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        crate::index::loading::load_all_indices(&dataset)
+            .await
+            .unwrap()
+            .iter()
+            .any(lance_table::system_index::frag_reuse::metadata::is_tagged),
+        tagged
+    );
+    let merged = dataset
+        .merge_existing_index_segments(segments)
+        .await
+        .unwrap();
+    assert_eq!(merged.dataset_version, source_version);
+    dataset
+        .commit_existing_index_segments("text_idx", "text", vec![merged.clone()])
+        .await
+        .unwrap();
+    assert_ids_match_oracle(&dataset, "contains(text, 'apple')", &[0]).await;
+    assert_ids_match_oracle(&dataset, "contains(text, 'mango')", &[1, 6]).await;
+    if !tagged {
+        // A staged segment may be published after restoring its build
+        // snapshot on a table without tagged replay.
+        let mut restored = dataset.checkout_version(source_version).await.unwrap();
+        restored.restore().await.unwrap();
+        restored
+            .commit_existing_index_segments("text_idx", "text", vec![merged])
+            .await
+            .unwrap();
+        assert_ids_match_oracle(&restored, "contains(text, 'banana')", &[1, 3]).await;
+    }
 }
 
 #[tokio::test]
@@ -4721,6 +5293,90 @@ async fn test_optimize_preserves_scalar_overlay_masking(
     }
 }
 
+#[rstest]
+#[case::indexed_field(0, 1, Some(999), true)]
+#[case::null_value(0, 1, None, true)]
+#[case::unrelated_field(0, 0, Some(999), false)]
+#[case::unindexed_fragment(2, 1, Some(999), true)]
+#[tokio::test]
+async fn test_optimize_racing_overlay(
+    #[case] fragment_id: u64,
+    #[case] field_id: i32,
+    #[case] value: Option<i32>,
+    #[case] expects_conflict: bool,
+    #[values(false, true)] has_stable_row_ids: bool,
+) {
+    let mut dataset = create_base_dataset_with(has_stable_row_ids).await;
+    dataset
+        .create_index(
+            &["age"],
+            IndexType::Bitmap,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    append_age_fragment(&mut dataset, 12..14).await;
+    let mut stale = dataset.clone();
+    let mut current = commit_overlay(
+        dataset,
+        "concurrent_optimize",
+        fragment_id,
+        &[field_id],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+        vec![i32_array([value])],
+    )
+    .await;
+    let overlay_version = current.version().version;
+
+    let result = stale.optimize_indices(&OptimizeOptions::default()).await;
+    let optimized = if expects_conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, crate::Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("unverified coverage"), "{error}");
+        current.checkout_latest().await.unwrap();
+        assert_eq!(current.version().version, overlay_version);
+        current
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        current
+    } else {
+        result.unwrap();
+        stale
+    };
+
+    assert_eq!(optimized.count_rows(None).await.unwrap(), 14);
+    for filter in [
+        "age = 10",
+        "age = 20",
+        "age = 999",
+        "age IS NULL",
+        "age = 130",
+    ] {
+        let indexed = optimized
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scanned = optimized
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(indexed, scanned, "{filter}");
+    }
+}
+
 /// ZoneMap seed path: an *unindexed* fragment carrying an overlay gets folded into the merged
 /// segment from its data file's seed buffer. A seed is a zone summary captured while the base
 /// data file was written, so it describes pre-overlay values -- the merged segment ends up
@@ -4883,12 +5539,16 @@ async fn test_column_value_range_none_under_overlay() {
 
 /// FTS: after an overlay replaces a row's text and the index is optimized, searching for the old
 /// terms must not return the stale row, and the new terms must find it.
+#[rstest]
+#[case::merge_without_stable_ids(false, false)]
+#[case::merge_with_stable_ids(true, false)]
+#[case::append_with_stable_ids(true, true)]
 #[tokio::test]
-async fn test_optimize_preserves_fts_overlay_masking() {
-    use crate::index::DatasetIndexExt;
-    use lance_index::optimize::OptimizeOptions;
-
-    let mut dataset = create_text_dataset(false).await;
+async fn test_optimize_preserves_fts_overlay_masking(
+    #[case] stable_row_ids: bool,
+    #[case] append_only: bool,
+) {
+    let mut dataset = create_text_dataset(stable_row_ids).await;
     build_text_fts_index(&mut dataset).await;
 
     // fragment 0, offset 1 (id=1): "apple banana" -> "cherry mango".
@@ -4906,34 +5566,34 @@ async fn test_optimize_preserves_fts_overlay_masking() {
     assert_eq!(fts_ids_matching(&dataset, "banana").await, vec![3]);
     assert_eq!(fts_ids_matching(&dataset, "apple").await, vec![0]);
 
-    // Append an unindexed fragment of new text, then merge all deltas.
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, true),
-        ArrowField::new("text", DataType::Utf8, true),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from_iter_values(12..18)),
-            Arc::new(StringArray::from(vec![
-                "kiwi", "melon", "date", "guava", "papaya", "lychee",
-            ])),
-        ],
-    )
-    .unwrap();
-    dataset
-        .append(
-            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
-            None,
+    let options = if append_only {
+        // The overlay alone must schedule a replacement when no fragments
+        // were appended.
+        OptimizeOptions::append()
+    } else {
+        let batch = record_batch!(
+            ("id", Int32, [12, 13, 14, 15, 16, 17]),
+            (
+                "text",
+                Utf8,
+                ["kiwi", "melon", "date", "guava", "papaya", "lychee"]
+            )
         )
-        .await
         .unwrap();
-    dataset
-        .optimize_indices(&OptimizeOptions::merge(10))
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        OptimizeOptions::merge(10)
+    };
+    let read_snapshot = dataset.clone();
+    dataset.optimize_indices(&options).await.unwrap();
+    let dataset = read_snapshot
+        .checkout_version(dataset.version_id())
         .await
         .unwrap();
 
-    // Still masked: id=1's stale "apple"/"banana" postings stay dropped.
     assert_eq!(
         fts_ids_matching(&dataset, "banana").await,
         vec![3],
@@ -4944,9 +5604,180 @@ async fn test_optimize_preserves_fts_overlay_masking() {
         vec![0],
         "stale FTS posting for id=1 (apple) resurfaced after optimize"
     );
-    // The overlaid terms are found via the flat path.
-    assert!(fts_ids_matching(&dataset, "cherry").await.contains(&1));
-    assert!(fts_ids_matching(&dataset, "mango").await.contains(&1));
+    assert_eq!(fts_ids_matching(&dataset, "cherry").await, vec![1, 2]);
+    assert_eq!(fts_ids_matching(&dataset, "mango").await, vec![1, 6]);
+    if stable_row_ids {
+        let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].dataset_version, read_snapshot.version_id());
+        let mut scan = dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new("mango".to_owned()))
+            .unwrap()
+            .project(&["id"])
+            .unwrap()
+            .fast_search();
+        let mut ids = ids_from_batches(&[scan.try_into_batch().await.unwrap()]);
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 6]);
+    }
+
+    if append_only {
+        let mut dataset = commit_overlay(
+            dataset,
+            "text_opt_unrelated",
+            1,
+            &[0],
+            OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
+            vec![i32_array([Some(6)])],
+        )
+        .await;
+        let version = dataset.version_id();
+        dataset.optimize_indices(&options).await.unwrap();
+        assert_eq!(dataset.version_id(), version);
+
+        let dataset = commit_overlay(
+            dataset,
+            "text_opt_later",
+            1,
+            &[1],
+            OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+            vec![Arc::new(StringArray::from(vec![Some("watermelon")]))],
+        )
+        .await;
+        assert!(fts_ids_matching(&dataset, "pear").await.is_empty());
+        assert_eq!(fts_ids_matching(&dataset, "watermelon").await, vec![7]);
+    }
+}
+
+#[tokio::test]
+async fn test_fts_overlay_append_round_trips_optimize_task() {
+    const URI: &str = "shared-memory://fts-overlay-append-task/";
+    let batch = record_batch!(
+        ("id", Int32, [0, 1]),
+        ("text", Utf8, ["apple banana", "banana mango"])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        URI,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut source = CreateIndexBuilder::new(
+        &mut dataset,
+        &["text"],
+        IndexType::Inverted,
+        &InvertedIndexParams::default(),
+    )
+    .name("text_idx".to_string())
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let source_uuid = source.uuid;
+    // The writer caches this exact timestamp. The task's protobuf rounds it
+    // to milliseconds even when a worker uses the same session.
+    let created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+    source.created_at = Some(created_at);
+    let transaction = Transaction::new(
+        dataset.version_id(),
+        Operation::CreateIndex {
+            new_indices: vec![source],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let mut overlay = dataset
+        .get_fragment(0)
+        .unwrap()
+        .write_overlay(&dataset.schema().project_by_ids(&[1], true))
+        .await
+        .unwrap();
+    let batch = record_batch!(
+        (
+            "_rowaddr",
+            UInt64,
+            [u64::from(RowAddress::new_from_parts(0, 0))]
+        ),
+        ("text", Utf8, ["cherry mango"])
+    )
+    .unwrap();
+    overlay.write_batch(&batch).await.unwrap();
+    let transaction = Transaction::new(
+        dataset.version_id(),
+        Operation::DataOverlay {
+            groups: vec![overlay.finish().await.unwrap().unwrap()],
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let options = OptimizeOptions::append();
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let [task] = plan.tasks.as_slice() else {
+        panic!("expected one overlay-only append task");
+    };
+    assert_eq!(task.fragments, vec![0]);
+    assert_eq!(task.old_segments.len(), 1);
+    let cached_source = &task.old_segments[0];
+    assert_eq!(cached_source.uuid, source_uuid);
+    assert_eq!(cached_source.created_at, Some(created_at));
+    assert_eq!(
+        cached_source.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    let task: OptimizeIndexTask =
+        serde_json::from_str(&serde_json::to_string(task).unwrap()).unwrap();
+    let serialized_source = &task.old_segments[0];
+    assert_ne!(serialized_source.created_at, cached_source.created_at);
+    let mut expected = cached_source.clone();
+    expected.created_at = DateTime::from_timestamp_millis(created_at.timestamp_millis());
+    assert_eq!(serialized_source, &expected);
+
+    let built = task.execute(&dataset).await.unwrap().unwrap();
+    assert_eq!(built.read_version, plan.read_version);
+    assert_eq!(built.replaces, vec![source_uuid]);
+    assert_eq!(built.segment.dataset_version, plan.read_version);
+    assert_eq!(
+        built.segment.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    let output_uuid = built.segment.uuid;
+    let [merge] = plan.merges.as_slice() else {
+        panic!("expected one append merge");
+    };
+    let merged = merge.execute(&dataset, &[built]).await.unwrap().unwrap();
+    commit_optimize_indices(&mut dataset, vec![merged], &options)
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(URI).await.unwrap();
+    let indices = reopened.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(indices[0].uuid, output_uuid);
+    assert_eq!(fts_ids_matching(&reopened, "banana").await, vec![1]);
+    let mut scan = reopened.scan();
+    scan.full_text_search(FullTextSearchQuery::new("mango".to_owned()))
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .fast_search();
+    let mut ids = ids_from_batches(&[scan.try_into_batch().await.unwrap()]);
+    ids.sort_unstable();
+    assert_eq!(ids, vec![0, 1]);
 }
 
 /// Vector (IVF): after an overlay moves a row's vector and the index is optimized, the ANN must
@@ -5035,11 +5866,16 @@ async fn minhash_ids(dataset: &Dataset, text: &str, fast_search: bool) -> crate:
 }
 
 #[rstest]
+#[case::single_task(2, 1)]
+#[case::multiple_tasks(1, 2)]
 #[tokio::test]
 async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
     #[values(false, true)] stable_row_ids: bool,
+    #[case] task_limit: u64,
+    #[case] task_count: usize,
 ) {
     let mut dataset = create_text_dataset(stable_row_ids).await;
+    let index_name = "text_idx";
     let params = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
         .with_params(&serde_json::json!({"num_hashes": 32, "num_bands": 8, "shingle_size": 1}));
     dataset
@@ -5051,6 +5887,7 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
         1
     );
 
+    let source_version = dataset.load_indices_by_name(index_name).await.unwrap()[0].dataset_version;
     let dataset = commit_overlay(
         dataset,
         "minhash_row_level",
@@ -5112,4 +5949,63 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
         ids_from_batches(&[scan.try_into_batch().await.unwrap()]),
         vec![8]
     );
+
+    // The single task refreshes old signatures as it absorbs the source.
+    // Multiple tasks pass the source to a physical merge that preserves its version.
+    let schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let added = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![12, 13])),
+            Arc::new(StringArray::from(vec!["olive brine", "papaya lime"])),
+        ],
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(added)], schema),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let options = OptimizeOptions::merge(1).max_rows_per_task(Some(task_limit));
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), task_count);
+    let single_task = task_count == 1;
+    dataset.table_state.object_store.io_stats_incremental();
+    dataset.optimize_indices(&options).await.unwrap();
+    let merged = dataset.load_indices_by_name(index_name).await.unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        merged[0].dataset_version,
+        if single_task {
+            plan.read_version
+        } else {
+            source_version
+        }
+    );
+    if !single_task {
+        let requests = dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .requests;
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.path.as_ref().ends_with("minhash_row_level.lance"))
+        );
+    }
+
+    let ids = minhash_ids(&dataset, "apple banana", false).await.unwrap();
+    assert!(!ids.contains(&1), "{ids:?}");
+    let hits = minhash_ids(&dataset, "cherry mango", single_task)
+        .await
+        .unwrap();
+    assert_eq!(hits.first(), Some(&1), "{hits:?}");
 }

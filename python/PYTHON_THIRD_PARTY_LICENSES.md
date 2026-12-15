@@ -36,7 +36,6 @@
 | multidict                      | 6.6.4       | Apache License 2.0                                | https://github.com/aio-libs/multidict                                |
 | multiprocess                   | 0.70.16     | BSD License                                       | https://github.com/uqfoundation/multiprocess                         |
 | networkx                       | 3.5         | BSD License                                       | https://networkx.org/                                                |
-| nodeenv                        | 1.9.1       | BSD License                                       | https://github.com/ekalinin/nodeenv                                  |
 | numpy                          | 2.3.3       | BSD License                                       | https://numpy.org                                                    |
 | packaging                      | 25.0        | Apache Software License; BSD License              | https://github.com/pypa/packaging                                    |
 | pandas                         | 2.3.3       | BSD License                                       | https://pandas.pydata.org                                            |
@@ -52,7 +51,6 @@
 | pydantic_core                  | 2.41.5      | MIT                                               | https://github.com/pydantic/pydantic-core                            |
 | pylance                        | 7.0.0b14    | Apache Software License                           | UNKNOWN                                                              |
 | pyproj                         | 3.7.2       | MIT                                               | https://pyproj4.github.io/pyproj/                                    |
-| pyright                        | 1.1.406     | MIT                                               | https://github.com/RobertCraigie/pyright-python                      |
 | pytest                         | 8.4.2       | MIT License                                       | https://docs.pytest.org/en/latest/                                   |
 | pytest-benchmark               | 5.1.0       | BSD License                                       | https://github.com/ionelmc/pytest-benchmark                          |
 | python-dateutil                | 2.9.0.post0 | Apache Software License; BSD License              | https://github.com/dateutil/dateutil                                 |
@@ -64,6 +62,7 @@
 | sympy                          | 1.14.0      | BSD License                                       | https://sympy.org                                                    |
 | torch                          | 2.8.0       | BSD License                                       | https://pytorch.org/                                                 |
 | tqdm                           | 4.67.1      | MIT License; Mozilla Public License 2.0 (MPL 2.0) | https://tqdm.github.io                                               |
+| ty                             | 1.4.0       | MIT                                               | https://github.com/astral-sh/ty                                      |
 | typing-inspection              | 0.4.2       | MIT                                               | https://github.com/pydantic/typing-inspection                        |
 | typing_extensions              | 4.15.0      | PSF-2.0                                           | https://github.com/python/typing_extensions                          |
 | tzdata                         | 2025.2      | Apache Software License                           | https://github.com/python/tzdata                                     |

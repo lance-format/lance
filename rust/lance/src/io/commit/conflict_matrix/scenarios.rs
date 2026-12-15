@@ -16,16 +16,22 @@ use std::sync::Arc;
 use arrow_array::{Int32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::ROW_ADDR;
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::utils::address::RowAddress;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{DataFile, Fragment};
+use lance_table::transaction::action::{
+    Action, AddDataFile, AddField, AddFragment, AddFragmentParts, AlterField, CompositeOperation,
+    ConfigUpdate, FieldRef, Ref, RefreshRowVersionMetadata, RowSelection, SelectedRows,
+    TombstoneFieldData, UserStep,
+};
 use lance_table::transaction::{UpdateMap, UpdateMapEntry};
 
 use crate::Result;
 use crate::dataset::transaction::{
-    DataReplacementGroup, Operation, RewriteGroup, Transaction, UpdateMode,
+    DataReplacementGroup, Operation, RewriteGroup, Transaction, UpdateMode, UpdatedFragmentOffsets,
 };
 use crate::dataset::{
     CommitBuilder, Dataset, DeleteBuilder, InsertBuilder, MergeInsertBuilder, NewColumnTransform,
@@ -39,6 +45,7 @@ pub(super) struct Staged {
     /// Carried separately because `CommitBuilder` takes it separately; the
     /// second phase of delete/update conflict detection needs it.
     pub affected_rows: Option<RowAddrTreeMap>,
+    inserted_row_count: Option<u64>,
 }
 
 impl Staged {
@@ -46,6 +53,7 @@ impl Staged {
         Self {
             transaction,
             affected_rows: None,
+            inserted_row_count: None,
         }
     }
 
@@ -53,13 +61,21 @@ impl Staged {
         Self {
             transaction,
             affected_rows,
+            inserted_row_count: None,
         }
     }
 
     /// Commit against `base`, which pins the read version. `base` being behind
     /// the latest version is what forces the rebase under test.
     pub async fn commit(self, base: &Arc<Dataset>) -> Result<Dataset> {
-        let mut builder = CommitBuilder::new(base.clone()).with_max_retries(1);
+        // The opt-in only gates committing an action set, so turning it on for
+        // every scenario changes nothing for the legacy ones.
+        let mut builder = CommitBuilder::new(base.clone())
+            .with_max_retries(1)
+            .with_experimental_composite_operations(true);
+        if let Some(count) = self.inserted_row_count {
+            builder = builder.with_inserted_row_count(count);
+        }
         if let Some(rows) = self.affected_rows {
             builder = builder.with_affected_rows(rows);
         }
@@ -70,6 +86,10 @@ impl Staged {
 /// The operations this suite stages, one variant per column and row of the
 /// matrix. `Update` appears twice because its two modes take different arms of
 /// `check_update_txn` and build different manifests.
+///
+/// The `Action*` variants are Transaction V2 action sets. Each one names the
+/// legacy scenarios it stands in for in [`Scenario::analogues`], which is what
+/// the parity check in `cases` holds it to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Scenario {
     Append,
@@ -96,6 +116,21 @@ pub(super) enum Scenario {
     /// A schema-metadata update. `updates_schema_or_field_metadata` keys on
     /// schema or field metadata specifically, not on config entries.
     UpdateConfig,
+    /// [`Scenario::Append`]'s data files as `AddFragment` + `AddDataFile`.
+    ActionAppend,
+    /// [`Scenario::UpdateConfig`]'s schema-metadata key as a `ConfigUpdate`.
+    ActionUpdateConfig,
+    /// Both of the above in one commit, which no single legacy operation can
+    /// express.
+    ActionAppendAndConfig,
+    /// A new nullable column `e`, backed in every committed fragment: what a
+    /// legacy add-column commits as a `Merge`.
+    ActionAddColumn,
+    /// [`Scenario::DataReplacement`]'s file as `TombstoneFieldData` +
+    /// `AddDataFile`.
+    ActionReplaceColumn,
+    /// A rename of `c`, which legacy commits as a `Project`.
+    ActionRenameColumn,
 }
 
 /// What a staged `theirs` touches, relative to what every `ours` in the matrix
@@ -105,14 +140,17 @@ pub(super) enum Scenario {
 /// is the only way to ask "do these two conflict *because* of what they touch,
 /// or merely because of what they are?". Without the axis the matrix scores a
 /// conflict detector that rejects everything just as well as one that reasons
-/// about footprints.
+/// about what each side touches.
 ///
 /// Two operations can be disjoint in two different ways, and legacy need not
 /// treat them alike: a different fragment is visible in the fragment ids a
 /// transaction carries, while a different column of the *same* fragment is only
 /// visible to something that reasons about fields.
+///
+/// Not to be confused with lance-table's `Footprint`, the parts a transaction
+/// touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Footprint {
+pub(super) enum Placement {
     /// Fragment 0, field `c` — exactly what `ours` touches.
     Same,
     /// Fragment 0, field `d`. Same fragment, no column in common.
@@ -124,10 +162,10 @@ pub(super) enum Footprint {
     OtherFragment,
 }
 
-impl Footprint {
+impl Placement {
     pub const ALL: [Self; 3] = [Self::Same, Self::OtherField, Self::OtherFragment];
 
-    /// The fixture fragment this footprint names.
+    /// The fixture fragment this placement names.
     fn fragment(self) -> usize {
         match self {
             Self::Same | Self::OtherField => 0,
@@ -135,7 +173,7 @@ impl Footprint {
         }
     }
 
-    /// The field this footprint names. Both `c` and `d` hold a data file to
+    /// The field this placement names. Both `c` and `d` hold a data file to
     /// themselves, which is what lets a scenario swap one without orphaning
     /// another field.
     fn field(self) -> &'static str {
@@ -155,7 +193,7 @@ impl Footprint {
 }
 
 impl Scenario {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 22] = [
         Self::Append,
         Self::Delete,
         Self::DeleteWholeFragment,
@@ -172,6 +210,12 @@ impl Scenario {
         Self::Overwrite,
         Self::Restore,
         Self::UpdateConfig,
+        Self::ActionAppend,
+        Self::ActionUpdateConfig,
+        Self::ActionAppendAndConfig,
+        Self::ActionAddColumn,
+        Self::ActionReplaceColumn,
+        Self::ActionRenameColumn,
     ];
 
     /// Two-letter column heading for the matrix grid in `cases`.
@@ -193,6 +237,12 @@ impl Scenario {
             Self::Overwrite => "ow",
             Self::Restore => "rs",
             Self::UpdateConfig => "cf",
+            Self::ActionAppend => "va",
+            Self::ActionUpdateConfig => "vc",
+            Self::ActionAppendAndConfig => "v+",
+            Self::ActionAddColumn => "vn",
+            Self::ActionReplaceColumn => "vr",
+            Self::ActionRenameColumn => "vm",
         }
     }
 
@@ -214,6 +264,30 @@ impl Scenario {
             Self::Overwrite => "overwrite",
             Self::Restore => "restore",
             Self::UpdateConfig => "update_config",
+            Self::ActionAppend => "action_append",
+            Self::ActionUpdateConfig => "action_update_config",
+            Self::ActionAppendAndConfig => "action_append_and_config",
+            Self::ActionAddColumn => "action_add_column",
+            Self::ActionReplaceColumn => "action_replace_column",
+            Self::ActionRenameColumn => "action_rename_column",
+        }
+    }
+
+    /// The legacy scenarios this one stands in for: itself, for a legacy
+    /// scenario.
+    ///
+    /// An action set with several analogues is held to the strictest of them,
+    /// since a legacy writer would have needed one commit per analogue and
+    /// could land only where every one of those commits does.
+    pub fn analogues(self) -> Vec<Self> {
+        match self {
+            Self::ActionAppend => vec![Self::Append],
+            Self::ActionUpdateConfig => vec![Self::UpdateConfig],
+            Self::ActionAppendAndConfig => vec![Self::Append, Self::UpdateConfig],
+            Self::ActionAddColumn => vec![Self::Merge],
+            Self::ActionReplaceColumn => vec![Self::DataReplacement],
+            Self::ActionRenameColumn => vec![Self::Project],
+            legacy => vec![legacy],
         }
     }
 
@@ -232,7 +306,7 @@ impl Scenario {
     /// none, a projection and a merge act on the schema, and overwrite, restore
     /// and a config update replace or annotate whole-dataset state. Staging
     /// them at a different fragment would produce the same transaction, so the
-    /// footprint axis would cost runtime and prove nothing.
+    /// placement axis would cost runtime and prove nothing.
     pub fn is_fragment_scoped(self) -> bool {
         matches!(
             self,
@@ -262,24 +336,24 @@ impl Scenario {
 
     /// Stage against the fragment every `ours` in the matrix uses.
     pub async fn stage(self, dataset: &Arc<Dataset>) -> Result<Staged> {
-        self.stage_with(dataset, Footprint::Same).await
+        self.stage_with(dataset, Placement::Same).await
     }
 
-    pub async fn stage_with(self, dataset: &Arc<Dataset>, footprint: Footprint) -> Result<Staged> {
+    pub async fn stage_with(self, dataset: &Arc<Dataset>, placement: Placement) -> Result<Staged> {
         debug_assert!(
-            footprint == Footprint::Same || self.is_fragment_scoped(),
+            placement == Placement::Same || self.is_fragment_scoped(),
             "{} is dataset-scoped; staging it at {} would produce the same transaction",
             self.name(),
-            footprint.name(),
+            placement.name(),
         );
         debug_assert!(
-            footprint != Footprint::OtherField || self.is_field_scoped(),
+            placement != Placement::OtherField || self.is_field_scoped(),
             "{} is not field-scoped; staging it at {} would produce the same transaction",
             self.name(),
-            footprint.name(),
+            placement.name(),
         );
-        let fragment = footprint.fragment();
-        let field = footprint.field();
+        let fragment = placement.fragment();
+        let field = placement.field();
         match self {
             Self::Append => stage_append(dataset).await,
             Self::Delete => stage_delete(dataset, fragment).await,
@@ -299,6 +373,12 @@ impl Scenario {
             Self::Overwrite => stage_overwrite(dataset).await,
             Self::Restore => stage_restore(dataset).await,
             Self::UpdateConfig => stage_update_config(dataset).await,
+            Self::ActionAppend => stage_action_append(dataset, false).await,
+            Self::ActionUpdateConfig => stage_action_update_config(dataset).await,
+            Self::ActionAppendAndConfig => stage_action_append(dataset, true).await,
+            Self::ActionAddColumn => stage_action_add_column(dataset).await,
+            Self::ActionReplaceColumn => stage_action_replace_column(dataset).await,
+            Self::ActionRenameColumn => stage_action_rename_column(dataset),
         }
     }
 }
@@ -407,16 +487,202 @@ async fn stage_update_config(dataset: &Arc<Dataset>) -> Result<Staged> {
         Operation::UpdateConfig {
             config_updates: None,
             table_metadata_updates: None,
-            schema_metadata_updates: Some(UpdateMap {
-                update_entries: vec![UpdateMapEntry {
-                    key: "conflict_matrix".into(),
-                    value: Some("update_config".into()),
-                }],
-                replace: false,
-            }),
+            schema_metadata_updates: Some(schema_metadata_update(Scenario::UpdateConfig)),
             field_metadata_updates: HashMap::new(),
         },
     )))
+}
+
+/// The one schema-metadata key every config scenario writes, so that the legacy
+/// and action forms contend for it.
+fn schema_metadata_update(writer: Scenario) -> UpdateMap {
+    UpdateMap {
+        update_entries: vec![UpdateMapEntry {
+            key: "conflict_matrix".into(),
+            value: Some(writer.name().into()),
+        }],
+        replace: false,
+    }
+}
+
+fn stage_action_set(dataset: &Dataset, actions: Vec<Action>) -> Staged {
+    Staged::new(Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "conflict_matrix",
+            actions,
+        )])),
+    ))
+}
+
+/// [`stage_append`]'s data files, re-expressed as actions. The files are the
+/// ones the legacy append wrote, so the two forms add identical data.
+///
+/// Row ids and per-row versions are left for apply to assign, as they are for
+/// a legacy append.
+async fn stage_action_append(dataset: &Arc<Dataset>, with_config: bool) -> Result<Staged> {
+    let Operation::Append { fragments } = stage_append(dataset).await?.transaction.operation else {
+        unreachable!("an uncommitted append stages Operation::Append");
+    };
+    let mut actions = Vec::new();
+    for (token, fragment) in (0u32..).zip(fragments) {
+        actions.push(Action::AddFragment(AddFragment::new_unchecked(
+            AddFragmentParts {
+                id: Ref::Local(token),
+                physical_rows: fragment
+                    .physical_rows
+                    .expect("a freshly written fragment knows its row count")
+                    as u64,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                data_change: true,
+            },
+        )));
+        for mut file in fragment.files {
+            let field_ids = file
+                .fields
+                .iter()
+                .copied()
+                .map(FieldRef::Committed)
+                .collect();
+            file.fields = Default::default();
+            actions.push(Action::AddDataFile(AddDataFile::try_new_unchecked(
+                Ref::Local(token),
+                file,
+                field_ids,
+                None,
+                true,
+            )?));
+        }
+    }
+    if with_config {
+        actions.push(Action::ConfigUpdate(
+            ConfigUpdate::default()
+                .with_schema_metadata(schema_metadata_update(Scenario::ActionAppendAndConfig)),
+        ));
+    }
+    Ok(stage_action_set(dataset, actions))
+}
+
+async fn stage_action_update_config(dataset: &Arc<Dataset>) -> Result<Staged> {
+    Ok(stage_action_set(
+        dataset,
+        vec![Action::ConfigUpdate(
+            ConfigUpdate::default()
+                .with_schema_metadata(schema_metadata_update(Scenario::ActionUpdateConfig)),
+        )],
+    ))
+}
+
+/// A nullable column `e` added and backed in every committed fragment, the
+/// shape a legacy add-column commits as a `Merge`.
+async fn stage_action_add_column(dataset: &Arc<Dataset>) -> Result<Staged> {
+    let mut schema = LanceSchema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+        "e",
+        DataType::Int32,
+        true,
+    )]))?;
+    // The id the field is minted with, so the file's own metadata agrees with
+    // the manifest it lands in.
+    schema.set_field_id(Some(dataset.manifest.max_field_id()));
+    let mut actions = vec![Action::AddField(AddField::new(0, schema.fields[0].clone()))];
+    for fragment in dataset.fragments().iter() {
+        let rows = fragment
+            .physical_rows
+            .expect("the fixture's fragments know their row counts");
+        let values = (0..rows as i32).collect::<Vec<_>>();
+        let mut file = write_file(dataset, "add_column", schema.clone(), &values).await?;
+        file.fields = Default::default();
+        actions.push(Action::AddDataFile(
+            AddDataFile::try_new_unchecked(
+                Ref::Committed(fragment.id),
+                file,
+                vec![FieldRef::Local(0)],
+                None,
+                true,
+            )
+            .unwrap(),
+        ));
+    }
+    refresh_row_versions(dataset, &mut actions);
+    Ok(stage_action_set(dataset, actions))
+}
+
+/// Restamp every fragment `actions` writes changed data into, as legacy
+/// `Merge` does, which a dataset with stable row ids requires.
+fn refresh_row_versions(dataset: &Dataset, actions: &mut Vec<Action>) {
+    if !dataset.manifest.uses_stable_row_ids() {
+        return;
+    }
+    let mut fragment_ids: Vec<u32> = actions
+        .iter()
+        .filter_map(|action| match action {
+            action @ Action::AddDataFile(file) if action.is_data_change() => file
+                .fragment()
+                .committed()
+                .map(|id| u32::try_from(id).expect("fixture fragment ids fit in u32")),
+            _ => None,
+        })
+        .collect();
+    fragment_ids.dedup();
+    let rows = fragment_ids
+        .into_iter()
+        .map(|fragment_id| RowSelection {
+            fragment_id,
+            rows: SelectedRows::Full,
+        })
+        .collect();
+    actions.push(Action::RefreshRowVersionMetadata(
+        RefreshRowVersionMetadata::try_new(rows).unwrap(),
+    ));
+}
+
+/// [`stage_data_replacement`]'s new file for `c` in fragment 0, installed by
+/// tombstoning the file it replaces.
+async fn stage_action_replace_column(dataset: &Arc<Dataset>) -> Result<Staged> {
+    let Operation::DataReplacement { replacements, .. } = stage_data_replacement(dataset, 0, "c")
+        .await?
+        .transaction
+        .operation
+    else {
+        unreachable!("a data replacement stages Operation::DataReplacement");
+    };
+    let field = FieldRef::Committed(field_id(dataset, "c")?);
+    let mut actions = Vec::new();
+    for DataReplacementGroup(fragment, mut file) in replacements {
+        file.fields = Default::default();
+        actions.push(Action::TombstoneFieldData(TombstoneFieldData::new(
+            Ref::Committed(fragment),
+            vec![field],
+        )));
+        actions.push(Action::AddDataFile(
+            AddDataFile::try_new_unchecked(Ref::Committed(fragment), file, vec![field], None, true)
+                .unwrap(),
+        ));
+    }
+    refresh_row_versions(dataset, &mut actions);
+    Ok(stage_action_set(dataset, actions))
+}
+
+fn stage_action_rename_column(dataset: &Dataset) -> Result<Staged> {
+    Ok(stage_action_set(
+        dataset,
+        vec![Action::AlterField(
+            AlterField::new(FieldRef::Committed(field_id(dataset, "c")?)).with_name("c_renamed"),
+        )],
+    ))
+}
+
+/// The id of the field called `name`. An error rather than a panic, so a
+/// scenario staged after a concurrent rename or drop reports that it cannot be
+/// staged, which the oracle's serial run takes as nothing to compare.
+fn field_id(dataset: &Dataset, name: &str) -> Result<i32> {
+    dataset
+        .schema()
+        .field(name)
+        .map(|field| field.id)
+        .ok_or_else(|| crate::Error::invalid_input(format!("the schema has no field {name:?}")))
 }
 
 /// A merge insert that matches the whole schema, which is the production
@@ -433,15 +699,15 @@ async fn stage_update_rewrite_rows(dataset: &Arc<Dataset>, fragment: usize) -> R
         .try_build()?
         .execute_uncommitted(reader)
         .await?;
-    Ok(Staged::with_affected_rows(
-        staged.transaction,
-        staged.affected_rows,
-    ))
+    Ok(Staged {
+        transaction: staged.transaction,
+        affected_rows: staged.affected_rows,
+        inserted_row_count: Some(staged.stats.num_inserted_rows),
+    })
 }
 
-/// `RewriteColumns` has no uncommitted builder, so it is assembled from the
-/// fixture's own fragments: field `c`'s data is restated for fragment 0 while
-/// every other field keeps its existing file.
+/// Assemble `RewriteColumns` from the fixture's own fragments. The
+/// replacement file supplies a new value for every row of the chosen field.
 ///
 /// `field` is `c` or `d`, the only two with a data file to themselves. Swapping
 /// the file that `a` and `b` share for one holding just `b` would leave `a` with
@@ -452,8 +718,13 @@ async fn stage_update_rewrite_columns(
     field: &str,
 ) -> Result<Staged> {
     let mut fragment = dataset.fragments()[fragment_index].clone();
-    let field_id = dataset.schema().field(field).unwrap().id;
-    let replacement = write_value_file(dataset, "update_columns", &[field], &[7, 7, 7]).await?;
+    let field_id = field_id(dataset, field)?;
+    let values = [7, 7, 7];
+    let replacement = write_value_file(dataset, "update_columns", &[field], &values).await?;
+    let offsets = UpdatedFragmentOffsets(HashMap::from([(
+        fragment.id,
+        (0..values.len() as u32).collect(),
+    )]));
     // Replace the file carrying the field rather than appending one, so the
     // fragment keeps exactly one file per field.
     let target = fragment
@@ -474,7 +745,7 @@ async fn stage_update_rewrite_columns(
             fields_for_preserving_frag_bitmap: vec![],
             update_mode: Some(UpdateMode::RewriteColumns),
             inserted_rows_filter: None,
-            updated_fragment_offsets: None,
+            updated_fragment_offsets: Some(offsets),
         },
     )))
 }
@@ -532,7 +803,7 @@ async fn stage_data_replacement(
     fragment: usize,
     field: &str,
 ) -> Result<Staged> {
-    let field_id = dataset.schema().field(field).unwrap().id;
+    let field_id = field_id(dataset, field)?;
     let existing = dataset.fragments()[fragment]
         .files
         .iter()
@@ -548,6 +819,7 @@ async fn stage_data_replacement(
         dataset.manifest.version,
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(fragment as u64, replacement)],
+            data_change: true,
         },
     )))
 }
@@ -577,7 +849,7 @@ async fn stage_merge(dataset: &Arc<Dataset>, preserves_nullability: bool) -> Res
     // data the way a merge that omits a column does. See `stage_project` for
     // why `d` stays.
     let schema = dataset.schema().project(&["a", "b", "d"])?;
-    let field_c = dataset.schema().field("c").unwrap().id;
+    let field_c = field_id(dataset, "c")?;
     let fragments = dataset
         .fragments()
         .iter()
@@ -601,7 +873,7 @@ async fn stage_merge(dataset: &Arc<Dataset>, preserves_nullability: bool) -> Res
 
 /// A BTree over `a`, covering only `fragment`.
 ///
-/// Scoped rather than whole-dataset so the index has a footprint at all: the
+/// Scoped rather than whole-dataset so the index covers specific fragments: the
 /// `fragment_bitmap` it carries is what the rewrite arms of
 /// `check_create_index_txn` compare against.
 async fn stage_create_index(dataset: &Arc<Dataset>, fragment: usize) -> Result<Staged> {
@@ -645,8 +917,8 @@ async fn stage_rewrite(dataset: &Arc<Dataset>, fragment: usize) -> Result<Staged
         // A rewrite carries the old rows' identities onto the new fragment.
         // Reuse compaction's own transfer rather than reimplementing it, or the
         // new fragment arrives with no row ids and the commit is rejected.
-        crate::dataset::optimize::execution::rechunk_row_lineage(
-            dataset.as_ref(),
+        lance_table_runtime::optimize::execution::rechunk_row_lineage(
+            &dataset.table_view().to_table(),
             &mut fragments,
             std::slice::from_ref(&old),
         )
@@ -681,13 +953,28 @@ async fn write_value_file(
     fields: &[&str],
     values: &[i32],
 ) -> Result<DataFile> {
-    let schema = dataset.schema().project(fields)?;
+    write_file(dataset, name, dataset.schema().project(fields)?, values).await
+}
+
+/// Write a standalone data file holding `values` in every column of `schema`.
+async fn write_file(
+    dataset: &Arc<Dataset>,
+    name: &str,
+    schema: LanceSchema,
+    values: &[i32],
+) -> Result<DataFile> {
+    let columns = schema.fields.len();
     // A fresh uuid per call, the way real writers name data files. `name` is
     // only a human-readable hint: two stagings of the same scenario must not
     // collide, or the second silently overwrites the first's contents.
     let filename = format!("{name}-{}.lance", uuid::Uuid::new_v4());
-    let path = dataset.base.clone().join("data").join(filename.as_str());
-    let writer = dataset.object_store.create(&path).await?;
+    let path = dataset
+        .table_state
+        .base
+        .clone()
+        .join("data")
+        .join(filename.as_str());
+    let writer = dataset.table_state.object_store.create(&path).await?;
     let file_version = dataset.manifest.data_storage_format.lance_file_format();
     let mut writer = lance_file::versions::create_writer(
         file_version,
@@ -695,7 +982,7 @@ async fn write_value_file(
         schema,
         lance_file::writer::FileWriterOptions::default(),
     )?;
-    for column in 0..fields.len() {
+    for column in 0..columns {
         writer
             .write_column(column, Arc::new(Int32Array::from(values.to_vec())))
             .await?;
@@ -725,10 +1012,10 @@ async fn write_value_file(
 /// a case costs a few milliseconds. The shape is still the smallest one that
 /// lets every axis of the suite ask its question:
 ///
-/// - **Two fragments**, so [`Footprint::OtherFragment`] can point an operation
+/// - **Two fragments**, so [`Placement::OtherFragment`] can point an operation
 ///   somewhere `ours` never touches.
-/// - **`c` and `d`, each alone in its own data file**, so [`Footprint::Same`]
-///   and [`Footprint::OtherField`] differ at file granularity, and so `project`
+/// - **`c` and `d`, each alone in its own data file**, so [`Placement::Same`]
+///   and [`Placement::OtherField`] differ at file granularity, and so `project`
 ///   and `merge` have a file they can prune whole.
 /// - **`a` and `b` sharing the file written first**, which is why no scenario
 ///   targets them: replacing that file to reach one orphans the other.

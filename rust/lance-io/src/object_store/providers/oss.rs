@@ -16,7 +16,7 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct OssStoreProvider;
@@ -100,13 +100,11 @@ impl OssStoreProvider {
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Oss>(storage_options.0)
             .map_err(|e| Error::invalid_input(format!("Failed to create OSS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, max_retries);
-
-        Ok(OpendalStore::new(operator))
+        Ok(finish_opendal_store(operator, max_retries))
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for OssStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
@@ -116,22 +114,23 @@ impl ObjectStoreProvider for OssStoreProvider {
         let base_options = Self::base_oss_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let inner: Arc<dyn OSObjectStore> =
+        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                Arc::new(
-                    DynamicOpenDalStore::new(
-                        format!("oss:{}", base_path),
-                        base_options,
-                        accessor,
-                        Self::normalize_oss_config,
-                        Self::build_oss_store,
-                    )
-                    .with_protected_keys(["bucket", "root"]),
+                let dynamic = DynamicOpenDalStore::new(
+                    format!("oss:{}", base_path),
+                    base_options,
+                    accessor,
+                    Self::normalize_oss_config,
+                    Self::build_oss_store,
+                )
+                .with_protected_keys(["bucket", "root"]);
+                (
+                    Arc::new(dynamic.clone()),
+                    Arc::new(dynamic.with_directory_view()),
                 )
             } else {
-                Arc::new(Self::build_oss_store(Self::normalize_oss_config(
-                    &base_options,
-                )?)?)
+                let store = Self::build_oss_store(Self::normalize_oss_config(&base_options)?)?;
+                (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
         let mut url = base_path;
@@ -141,22 +140,28 @@ impl ObjectStoreProvider for OssStoreProvider {
 
         Ok(ObjectStore {
             scheme: "oss".to_string(),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
+            directory_store: Some((directory_store, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
+            mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count: storage_options.download_retry_count(),
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
             store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            native_s3_lister_backend: None,
+            commit_handler_type: None,
         })
     }
 }

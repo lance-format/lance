@@ -12,17 +12,170 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-
-use lance_table::io::commit::read_version_hint;
+use futures::{StreamExt, TryStreamExt, stream};
+use lance_io::object_store::ObjectStore;
+use lance_table::io::commit::{ManifestLocation, VersionTags, read_version_hint};
+use object_store::path::Path;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use super::Dataset;
+use super::refs::MAIN_BRANCH;
 use crate::Result;
+
+#[cfg(unix)]
+type LocalManifestId = (u64, u64);
+#[cfg(not(unix))]
+type LocalManifestId = std::path::PathBuf;
+
+async fn local_manifest_id(store: &ObjectStore, path: &Path) -> Result<Option<LocalManifestId>> {
+    let Some(physical) = store.canonicalize_local_path(path).await? else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        let metadata = tokio::fs::metadata(physical).await?;
+        Ok(Some((metadata.dev(), metadata.ino())))
+    }
+    #[cfg(not(unix))]
+    Ok(Some(physical))
+}
+
+/// A table-wide inventory, shared by every branch in one maintenance operation.
+#[derive(Debug, Default)]
+pub(super) struct RetentionTags {
+    by_branch: VersionTags,
+    manifests: HashMap<String, HashMap<Path, ManifestLocation>>,
+    manifest_keys: HashSet<String>,
+    local_manifests: HashSet<LocalManifestId>,
+    local_manifest_sizes: HashSet<Option<u64>>,
+}
+
+impl RetentionTags {
+    pub(super) async fn resolve(dataset: &Dataset) -> Result<Self> {
+        let mut tags = Self::default();
+        for (name, tag) in dataset.tags().fetch_tags().await? {
+            let branch = tag.branch.unwrap_or_else(|| MAIN_BRANCH.into());
+            let versions = tags.by_branch.entry(branch).or_default();
+            versions.entry(tag.version).or_default().insert(name);
+        }
+        let state = &dataset.table_state;
+        if let Some(catalog) = state.commit_handler.version_tag_resolver() {
+            let manifests = catalog
+                .resolve_version_tags(
+                    &dataset.branch_location().find_main()?.uri,
+                    &state.object_store,
+                    &dataset.session().store_registry(),
+                    state.store_params.as_deref(),
+                    &mut tags.by_branch,
+                )
+                .await?;
+            tags.protect_manifests(&state.object_store, manifests)
+                .await?;
+        }
+        Ok(tags)
+    }
+
+    async fn protect_manifests(
+        &mut self,
+        store: &ObjectStore,
+        manifests: Vec<(String, ManifestLocation)>,
+    ) -> Result<()> {
+        let is_local = store.is_local() || store.scheme() == "file-object-store";
+        let mut local_roots = Vec::new();
+        for (branch, location) in manifests {
+            if self
+                .manifest_keys
+                .insert(store.object_key(&location.path).into_owned())
+                && is_local
+            {
+                local_roots.push((location.path.clone(), location.size));
+            }
+            self.manifests
+                .entry(branch)
+                .or_default()
+                .insert(location.path.clone(), location);
+        }
+        let mut identities = stream::iter(local_roots)
+            .map(|(path, size)| async move {
+                let id = local_manifest_id(store, &path).await?.ok_or_else(|| {
+                    lance_core::Error::invalid_input(format!(
+                        "Cannot resolve the local file for tagged manifest {path}"
+                    ))
+                })?;
+                Ok::<_, lance_core::Error>((id, size))
+            })
+            .buffer_unordered(store.io_parallelism());
+        while let Some((id, size)) = identities.try_next().await? {
+            self.local_manifests.insert(id);
+            self.local_manifest_sizes.insert(size);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn protects_file(
+        &self,
+        store: &ObjectStore,
+        path: &Path,
+        size: Option<u64>,
+    ) -> Result<bool> {
+        if self.manifest_keys.is_empty() {
+            return Ok(false);
+        }
+        if self.manifest_keys.contains(store.object_key(path).as_ref()) {
+            return Ok(true);
+        }
+        // A local listing can return a different spelling for a registered file.
+        // Immutable manifest sizes rule out other candidates without filesystem I/O.
+        if self.local_manifests.is_empty()
+            || (size.is_some()
+                && !self.local_manifest_sizes.contains(&size)
+                && !self.local_manifest_sizes.contains(&None))
+        {
+            return Ok(false);
+        }
+        Ok(local_manifest_id(store, path)
+            .await?
+            .is_none_or(|id| self.local_manifests.contains(&id)))
+    }
+
+    /// Keep physical roots too: the catalog and storage can select different
+    /// manifest objects for the same (branch, version).
+    pub(super) fn include_manifests<'a>(
+        &'a self,
+        branch: Option<&str>,
+        listed: stream::BoxStream<'a, Result<ManifestLocation>>,
+    ) -> stream::BoxStream<'a, Result<ManifestLocation>> {
+        let Some(roots) = self.manifests.get(branch.unwrap_or(MAIN_BRANCH)) else {
+            return listed;
+        };
+        listed
+            .try_filter(move |loc| std::future::ready(!roots.contains_key(&loc.path)))
+            .chain(stream::iter(roots.values().cloned().map(Ok)))
+            .boxed()
+    }
+
+    pub(super) fn is_tagged(&self, branch: Option<&str>, version: u64) -> bool {
+        self.by_branch
+            .get(branch.unwrap_or(MAIN_BRANCH))
+            .is_some_and(|versions| versions.contains_key(&version))
+    }
+
+    pub(super) fn on_branch(
+        &self,
+        branch: Option<&str>,
+    ) -> impl Iterator<Item = (&u64, &HashSet<String>)> {
+        self.by_branch
+            .get(branch.unwrap_or(MAIN_BRANCH))
+            .into_iter()
+            .flatten()
+    }
+}
 
 /// Versions that must survive regardless of age or policy.
 ///
-/// Resolved by reading the dataset's refs, never by reading manifests. Listing failures
-/// propagate rather than yielding an empty set: a tag that cannot be read must never
-/// license a deletion.
+/// Resolved from the dataset's refs and any external catalog tags. Listing errors
+/// propagate because an incomplete inventory could allow a protected snapshot to expire.
 #[derive(Clone, Debug, Default)]
 pub struct ProtectedVersions {
     /// The newest version. Deleting it would destroy the dataset.
@@ -48,9 +201,15 @@ impl ProtectedVersions {
     /// Only tags on the current branch are collected, matching cleanup: a tag on another
     /// branch protects manifests in that branch's own path, not in this one.
     pub async fn resolve(dataset: &Dataset) -> Result<Self> {
-        let tags = dataset.tags().list().await?;
-        let current_branch = &dataset.manifest.branch;
-        let tagged = Self::tagged_versions(&tags, current_branch.as_ref());
+        let tags = RetentionTags::resolve(dataset).await?;
+        Self::from_tags(dataset, &tags).await
+    }
+
+    pub(super) async fn from_tags(dataset: &Dataset, tags: &RetentionTags) -> Result<Self> {
+        let tagged = tags
+            .on_branch(dataset.manifest.branch.as_deref())
+            .map(|(&version, _)| version)
+            .collect();
 
         let branch_identifier = dataset.branch_identifier().await?;
         let branches = dataset.branches().list().await?;
@@ -60,7 +219,8 @@ impl ProtectedVersions {
             .map(|(_name, version)| version)
             .collect();
 
-        let hint_floor = read_version_hint(&dataset.object_store, &dataset.base).await?;
+        let hint_floor =
+            read_version_hint(&dataset.table_state.object_store, &dataset.table_state.base).await?;
 
         Ok(Self {
             latest: dataset.manifest.version,
@@ -68,21 +228,6 @@ impl ProtectedVersions {
             branch_referenced,
             hint_floor,
         })
-    }
-
-    /// Tags on `current_branch`, as cleanup selects them.
-    fn tagged_versions(
-        tags: &HashMap<String, crate::dataset::refs::TagContents>,
-        current_branch: Option<&String>,
-    ) -> HashSet<u64> {
-        tags.values()
-            .filter(|tag| match (tag.branch.as_ref(), current_branch) {
-                (Some(branch_of_tag), Some(current_branch)) => branch_of_tag == current_branch,
-                (None, None) => true,
-                _ => false,
-            })
-            .map(|tag| tag.version)
-            .collect()
     }
 
     /// True when `version` must survive whatever the policy says.
@@ -149,6 +294,71 @@ pub fn thin_to_one_per(candidates: &[(u64, DateTime<Utc>)], width: Duration) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_manifest_protection_uses_filesystem_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Path::from_filesystem_path(directory.path()).unwrap();
+        let store = ObjectStore::local();
+        let stored = root.clone().join("Snapshot.manifest");
+        let alternate = root.clone().join("SNAPSHOT.manifest");
+        let other = root.join("other.manifest");
+        store.put(&stored, b"snapshot").await.unwrap();
+        store.put(&other, b"snapshot").await.unwrap();
+        let same_file = store.exists(&alternate).await.unwrap();
+        if !same_file {
+            store.put(&alternate, b"snapshot").await.unwrap();
+        }
+        let mut manifest = ManifestLocation::from_external_path(1, stored.as_ref()).unwrap();
+        manifest.size = Some(8);
+        let mut tags = RetentionTags::default();
+        tags.protect_manifests(&store, vec![(MAIN_BRANCH.into(), manifest)])
+            .await
+            .unwrap();
+        assert!(tags.protects_file(&store, &stored, Some(8)).await.unwrap());
+        assert_eq!(
+            tags.protects_file(&store, &alternate, Some(8))
+                .await
+                .unwrap(),
+            same_file
+        );
+        assert!(!tags.protects_file(&store, &other, Some(8)).await.unwrap());
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn opendal_manifest_protection_matches_listed_object_keys() {
+        let store = ObjectStore::opendal_memory_for_test();
+        let manifest = ManifestLocation::from_external_path(1, "archive~1/1.manifest").unwrap();
+        let pinned = manifest.path.clone();
+        let other = Path::parse("archive%257E1/1.manifest").unwrap();
+        store.put(&pinned, b"pinned").await.unwrap();
+        store.put(&other, b"second").await.unwrap();
+        let mut tags = RetentionTags::default();
+        tags.protect_manifests(&store, vec![(MAIN_BRANCH.into(), manifest)])
+            .await
+            .unwrap();
+        let listed = store
+            .list_objects(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        for meta in listed {
+            let bytes = store.read_one_all(&meta.location).await.unwrap();
+            let protected = tags
+                .protects_file(&store, &meta.location, Some(meta.size))
+                .await
+                .unwrap();
+            if bytes.as_ref() == b"pinned" {
+                assert_ne!(meta.location, pinned);
+                assert!(protected);
+            } else {
+                assert_eq!(bytes.as_ref(), b"second");
+                assert!(!protected);
+            }
+        }
+    }
 
     fn ts(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).unwrap()

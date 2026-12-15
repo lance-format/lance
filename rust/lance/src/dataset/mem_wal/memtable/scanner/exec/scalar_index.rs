@@ -670,7 +670,7 @@ mod tests {
     #[rstest::rstest]
     #[case::equality(SargableQuery::Equals(ScalarValue::Int32(Some(5))), 2, vec![5])]
     #[case::list(
-        SargableQuery::IsIn([2, 5, 8].map(|id| ScalarValue::Int32(Some(id))).to_vec()),
+        SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![2, 5, 8]))),
         2,
         vec![2, 5, 8]
     )]

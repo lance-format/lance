@@ -10,6 +10,7 @@
 //! example Arrow JSON text to Lance JSONB); this check only rejects arrays that
 //! skipped it, before any page is encoded.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -67,9 +68,11 @@ impl fmt::Display for FieldType<'_> {
 /// The Arrow fields a file schema expects, built once per writer.
 pub struct ExpectedTypes {
     fields: Vec<FieldRef>,
-    /// The last batch schema that passed. Batches of one stream normally share
-    /// a schema, so later batches are accepted without walking it again.
-    accepted: Option<SchemaRef>,
+    /// The last batch schema that passed together with each expected field's
+    /// first-occurrence column index in that batch schema. Batches of one
+    /// stream normally share a schema, so later batches are accepted in O(1)
+    /// via `Arc::ptr_eq` and resolve column arrays without name scanning.
+    accepted: Option<(SchemaRef, Vec<Option<usize>>)>,
 }
 
 impl ExpectedTypes {
@@ -84,32 +87,44 @@ impl ExpectedTypes {
         }
     }
 
+    /// Check every column of `batch` that the file schema writes, returning
+    /// each expected field's resolved column index in `batch` (`None` if missing).
+    ///
+    /// Columns are matched by name, the same way the encoders select them. A
+    /// missing column is left for the encoder to report.
+    pub fn check_and_resolve_batch(&mut self, batch: &RecordBatch) -> Result<&[Option<usize>]> {
+        let batch_schema = batch.schema();
+        if let Some((accepted_schema, _)) = &self.accepted
+            && (Arc::ptr_eq(accepted_schema, &batch_schema) || *accepted_schema == batch_schema)
+        {
+            return Ok(&self.accepted.as_ref().unwrap().1);
+        }
+        // Match column_by_name's first occurrence even when a later duplicate
+        // happens to occupy the expected position. Build once per schema so
+        // reordered wide batches do not need a name scan for every field.
+        let mut fields_by_name = HashMap::with_capacity(batch_schema.fields().len());
+        for (idx, field) in batch_schema.fields().iter().enumerate() {
+            fields_by_name.entry(field.name()).or_insert((idx, field));
+        }
+        let mut resolved = Vec::with_capacity(self.fields.len());
+        for expected in &self.fields {
+            if let Some(&(idx, actual)) = fields_by_name.get(expected.name()) {
+                check_field(expected, actual, true).map_err(into_error)?;
+                resolved.push(Some(idx));
+            } else {
+                resolved.push(None);
+            }
+        }
+        self.accepted = Some((batch_schema, resolved));
+        Ok(&self.accepted.as_ref().unwrap().1)
+    }
+
     /// Check every column of `batch` that the file schema writes.
     ///
     /// Columns are matched by name, the same way the encoders select them. A
     /// missing column is left for the encoder to report.
     pub fn check_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        let batch_schema = batch.schema();
-        if self.accepted.as_ref() == Some(&batch_schema) {
-            return Ok(());
-        }
-        for (index, expected) in self.fields.iter().enumerate() {
-            // Batches usually list columns in schema order; only fall back to
-            // a name search when they do not, so wide schemas stay linear.
-            let actual = batch_schema
-                .fields()
-                .get(index)
-                .filter(|actual| actual.name() == expected.name())
-                .or_else(|| {
-                    let (index, _) = batch_schema.column_with_name(expected.name())?;
-                    batch_schema.fields().get(index)
-                });
-            if let Some(actual) = actual {
-                check_field(expected, actual, true).map_err(into_error)?;
-            }
-        }
-        self.accepted = Some(batch_schema);
-        Ok(())
+        self.check_and_resolve_batch(batch).map(|_| ())
     }
 
     /// Check an array written to the top-level column at `index`.

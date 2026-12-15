@@ -18,7 +18,10 @@ use lance_core::error::Error;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{ROW_ADDR, Result};
+use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_addrs_tree_map_async};
+use lance_index_core::scalar::RowIdRemapper;
 use lance_select::RowAddrTreeMap;
+use roaring::RoaringBitmap;
 
 /// Minimum number of scanned rows to dispatch to the CPU pool at once.
 ///
@@ -52,6 +55,65 @@ pub struct ZoneBound {
     // calculated as (last_row_offset - first_row_offset + 1). It is not the count
     // of physical rows, since deletions may create gaps within the span.
     pub length: usize,
+}
+
+/// Compute committed fragment coverage from zone bounds, applying the active
+/// sync or async remapper when present.
+pub(crate) async fn zone_bounds_included_frags<'a>(
+    bounds: impl IntoIterator<Item = &'a ZoneBound>,
+    fri: Option<&dyn RowIdRemapper>,
+    batch_remapper: Option<&dyn BatchRowIdRemapper>,
+) -> Result<RoaringBitmap> {
+    let mut frag_ids = RoaringBitmap::new();
+    let validate_frag = |fragment_id: u64| -> Result<u32> {
+        let frag_id = u32::try_from(fragment_id).map_err(|_| {
+            Error::index(format!("zone fragment id {fragment_id} exceeds u32::MAX"))
+        })?;
+        if frag_id == RowAddress::TOMBSTONE_FRAG {
+            return Err(Error::index(format!(
+                "zone fragment id {frag_id} is reserved"
+            )));
+        }
+        Ok(frag_id)
+    };
+
+    if fri.is_some() || batch_remapper.is_some() {
+        let mut raw = RowAddrTreeMap::new();
+        for bound in bounds {
+            let frag_id = validate_frag(bound.fragment_id)?;
+            let start = u32::try_from(bound.start).map_err(|_| {
+                Error::index(format!("zone start {} exceeds u32::MAX", bound.start))
+            })?;
+            let length = u64::try_from(bound.length).map_err(|_| {
+                Error::index(format!("zone length {} exceeds u64::MAX", bound.length))
+            })?;
+            let end = u64::from(start)
+                .checked_add(length)
+                .filter(|&end| end <= (u32::MAX as u64) + 1)
+                .ok_or_else(|| {
+                    Error::index(format!(
+                        "zone range [{}, +{}) overflows fragment row offset bounds",
+                        bound.start, bound.length
+                    ))
+                })?;
+            let base = u64::from(frag_id) << 32;
+            raw.insert_range((base + u64::from(start))..(base + end));
+        }
+        let translated = if let Some(remapper) = fri {
+            remapper.remap_row_addrs_tree_map(&raw)
+        } else if let Some(remapper) = batch_remapper {
+            remap_row_addrs_tree_map_async(remapper, &raw).await?
+        } else {
+            raw
+        };
+        frag_ids.extend(translated.iter().map(|(&frag_id, _)| frag_id));
+        return Ok(frag_ids);
+    }
+
+    for bound in bounds {
+        frag_ids.insert(validate_frag(bound.fragment_id)?);
+    }
+    Ok(frag_ids)
 }
 
 /// Index-specific logic used while building zones.
@@ -578,9 +640,11 @@ fn process_zone<P: ZoneProcessor>(
         let values = batch.column(0);
         processor.process_chunk(values)?;
 
+        // Logical nulls: a `NullArray` has no validity buffer, so `nulls()` is
+        // `None` although every value is NULL.
         if track_null_rows
-            && values.null_count() > 0
-            && let Some(nulls) = values.nulls()
+            && let Some(nulls) = values.logical_nulls()
+            && nulls.null_count() > 0
         {
             let row_addrs = row_addr_column(batch)?;
             null_rows.extend(
@@ -644,6 +708,30 @@ where
     }
 
     Ok(crate::scalar::SearchResult::at_most(row_addr_tree_map))
+}
+
+/// Collect matching fragments without constructing row ranges.
+pub(super) fn matching_zone_fragments<T: AsRef<ZoneBound>>(
+    zones: &[T],
+    metrics: &dyn crate::metrics::MetricsCollector,
+    mut zone_matches: impl FnMut(&T) -> Result<bool>,
+) -> Result<RoaringBitmap> {
+    let mut fragments = RoaringBitmap::new();
+    let mut comparisons = 0;
+    for zone in zones {
+        let bound = zone.as_ref();
+        let fragment_id = u32::try_from(bound.fragment_id).map_err(|_| {
+            Error::invalid_input(format!("Invalid zone fragment ID {}", bound.fragment_id))
+        })?;
+        if bound.length != 0 && !fragments.contains(fragment_id) {
+            comparisons += 1;
+            if zone_matches(zone)? {
+                fragments.insert(fragment_id);
+            }
+        }
+    }
+    metrics.record_comparisons(comparisons);
+    Ok(fragments)
 }
 
 /// Helper that retrains zones from `stream` and appends them to the existing
@@ -1546,6 +1634,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(null_rows, RowAddrTreeMap::new());
+    }
+
+    /// A `NullArray` has no validity buffer; every one of its rows is still a
+    /// NULL row.
+    #[tokio::test]
+    async fn parallel_trainer_tracks_logical_null_rows() {
+        #[derive(Debug)]
+        struct RowCounter(usize);
+
+        impl ZoneProcessor for RowCounter {
+            type ZoneStatistics = (usize, ZoneBound);
+
+            fn process_chunk(&mut self, values: &ArrayRef) -> Result<()> {
+                self.0 += values.len();
+                Ok(())
+            }
+
+            fn finish_zone(&mut self, bound: ZoneBound) -> Result<Self::ZoneStatistics> {
+                Ok((self.0, bound))
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                self.0 = 0;
+                Ok(())
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Null, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let input = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::NullArray::new(4)),
+                Arc::new(UInt64Array::from(vec![7, 9, 11, (1 << 32) | 2])),
+            ],
+        )
+        .unwrap();
+        let trainer = ParallelZoneTrainer::new(|| Ok(RowCounter(0)), 2).unwrap();
+        let (zones, null_rows) = trainer
+            .train(stream_from_batches(vec![input]))
+            .await
+            .unwrap();
+        assert_eq!(zones.iter().map(|(rows, _)| *rows).sum::<usize>(), 4);
+        assert_eq!(
+            null_rows,
+            RowAddrTreeMap::from_iter([7, 9, 11, (1 << 32) | 2])
+        );
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use super::super::*;
 use super::support::*;
 use crate::Dataset;
 use crate::dataset::mem_wal::memtable::CacheConfig;
+use crate::dataset::mem_wal::scanner::{FreshTierWatermark, LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
 use crate::dataset::mem_wal::wal::apply_index_range;
 use crate::dataset::mem_wal::write::backpressure::{
@@ -20,17 +21,114 @@ use lance_core::FenceReason;
 use lance_io::object_store::ObjectStoreRegistry;
 use rstest::rstest;
 
+#[tokio::test]
+async fn count_and_membership_follow_the_published_prefix_after_flush() {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    let schema = create_pk_test_schema();
+    let shard = Uuid::new_v4();
+    let config = freeze_fence_test_config(shard);
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri.clone(),
+        config,
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let make_batch = |ids: Vec<i32>, names: Vec<Option<&str>>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(names)),
+            ],
+        )
+        .unwrap()
+    };
+    writer
+        .put(vec![make_batch(vec![1, 2, 3], vec![Some("match"); 3])])
+        .await
+        .unwrap();
+    writer
+        .put(vec![make_batch(
+            vec![1, 3, 4],
+            vec![Some("other"), None, Some("match")],
+        )])
+        .await
+        .unwrap();
+    writer.delete(vec![id_only_keys(&[2])]).await.unwrap();
+    let refs = writer.in_memory_memtable_refs().await.unwrap();
+    let watermark = FreshTierWatermark {
+        active_generation: refs.active.generation,
+        active_batch_count: refs.active.index_store.visible_count() as u64,
+    };
+
+    for flush in [false, true] {
+        if flush {
+            writer
+                .put(vec![make_batch(vec![1, 7], vec![Some("match"); 2])])
+                .await
+                .unwrap();
+            writer.delete(vec![id_only_keys(&[4])]).await.unwrap();
+            writer
+                .force_freeze_active()
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            writer.wait_for_flush_drain().await.unwrap();
+        }
+        let manifest = writer.manifest().await.unwrap().unwrap();
+        let mut snapshot =
+            ShardSnapshot::new(shard).with_current_generation(manifest.current_generation);
+        for sstable in manifest.sstables {
+            snapshot = snapshot.with_sstable(sstable.generation, sstable.path);
+        }
+        let scanner = LsmScanner::without_base_table(
+            schema.clone(),
+            base_uri.clone(),
+            vec![snapshot],
+            vec!["id".into()],
+        )
+        .with_in_memory_memtables(shard, refs.clone())
+        .with_fresh_tier_watermark(shard, watermark)
+        .filter("name = 'match'")
+        .unwrap();
+        let count = scanner.count_rows().await.unwrap();
+        let mask = scanner
+            .contains_pks(&id_only_keys(&[1, 2, 3, 7]))
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(mask, [true, true, true, false]);
+        assert_eq!(
+            count + mask.iter().filter(|&&shadowed| !shadowed).count() as u64,
+            2
+        );
+    }
+    writer.close().await.unwrap();
+}
+
 /// A PK-only flush must wait for the asynchronous index apply before it
 /// publishes the SSTable. Otherwise the manifest can name a generation
 /// whose mandatory PK sidecar has not been written yet.
 #[tokio::test]
 async fn test_pk_only_flush_waits_for_index_apply() {
-    let (writer, mut handler, message, temp) = pending_pk_flush().await;
+    let (writer, mut handler, message, temp, controls) = pending_pk_flush_observable().await;
     let TriggerMemTableFlush::Flush { memtable, .. } = &message;
     let memtable = memtable.clone();
     let schema = create_pk_test_schema();
     let indexes = memtable.indexes_arc().unwrap();
     assert_eq!(indexes.indexed_count(), 0);
+
+    let attempts_before = controls.sstable_attempts();
+    assert_eq!(
+        attempts_before, 0,
+        "the fixture must not write a generation before the flush"
+    );
     let mut flush = Box::pin(handler.handle(message));
     assert_waiting_for_cursor(flush.as_mut(), writer.wal_flusher.cursors());
     assert!(
@@ -42,7 +140,13 @@ async fn test_pk_only_flush_waits_for_index_apply() {
             .sstables
             .is_empty()
     );
+    assert_eq!(
+        controls.sstable_attempts(),
+        attempts_before,
+        "the flush must not write a generation before its PK index is applied"
+    );
 
+    controls.hold_sstable_puts();
     apply_index_range(
         writer.wal_flusher.cursors(),
         TriggerIndexApply {
@@ -53,10 +157,43 @@ async fn test_pk_only_flush_waits_for_index_apply() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), flush)
+
+    // Apply must release the cursor wait, but the generation write is held at
+    // the store boundary, so completion here would mean the flush skipped it.
+    tokio::select! {
+        result = &mut flush => {
+            panic!("flush finished before its gated generation write: {result:?}")
+        }
+        gate = tokio::time::timeout(Duration::from_secs(30), async {
+            while controls.sstable_attempts() == attempts_before {
+                tokio::task::yield_now().await;
+            }
+        }) => {
+            gate.expect("flush did not reach its generation write after applying its PK index")
+        }
+    }
+    assert!(
+        writer
+            .manifest()
+            .await
+            .unwrap()
+            .unwrap()
+            .sstables
+            .is_empty(),
+        "the flush must not publish before its generation write completes"
+    );
+
+    controls.release_sstable_puts();
+    tokio::time::timeout(Duration::from_secs(60), &mut flush)
         .await
-        .expect("flush did not finish after applying its PK index")
+        .expect("flush did not complete after releasing its generation write")
         .unwrap();
+    assert_eq!(
+        writer.manifest().await.unwrap().unwrap().sstables.len(),
+        1,
+        "the completed flush must publish its SSTable"
+    );
+
     let base_uri = format!("file://{}", temp.path().display());
     assert_eq!(
         read_sstable_ids_via_lsm(&writer, schema, &base_uri, writer.config.shard_id, None,).await,
@@ -74,7 +211,7 @@ async fn test_abort_wakes_flush_waiting_for_index_apply() {
         started: Arc<tokio::sync::Notify>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl MessageHandler<TriggerMemTableFlush> for NotifyWhenEntered {
         async fn handle(&mut self, message: TriggerMemTableFlush) -> Result<()> {
             let pending = self.handler.handle(message);

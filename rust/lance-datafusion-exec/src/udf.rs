@@ -50,7 +50,15 @@ fn contains_tokens() -> ScalarUDF {
             // A literal query arrives as one row (see the hint below) and is
             // tokenized once; a column query is read row by row. A NULL text
             // or query is NULL, not a match: an empty token list would
-            // otherwise match every row.
+            // otherwise match every row. Reject mismatched lengths instead of
+            // indexing past the end of the query array.
+            if queries.len() != 1 && queries.len() != column.len() {
+                return Err(DataFusionError::Execution(format!(
+                    "Second argument of contains_tokens must be a single value or match the first argument length, got {} and {}",
+                    column.len(),
+                    queries.len()
+                )));
+            }
             let literal_tokens = (queries.len() == 1 && queries.is_valid(0))
                 .then(|| collect_tokens(queries.value(0)));
             let result = column.iter().enumerate().map(|(i, text)| {
@@ -144,6 +152,35 @@ mod tests {
         } else {
             panic!("Expected an Array but got {:?}", values);
         }
+    }
+
+    #[tokio::test]
+    async fn test_contains_tokens_rejects_mismatched_lengths() {
+        let text_col = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let queries = Arc::new(StringArray::from(vec!["a", "b"]));
+        let args = ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(text_col),
+                ColumnarValue::Array(queries),
+            ],
+            arg_fields: vec![
+                Arc::new(Field::new("text_col", DataType::Utf8, false)),
+                Arc::new(Field::new("token", DataType::Utf8, false)),
+            ],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("res", DataType::Boolean, false)),
+            config_options: Arc::new(Default::default()),
+        };
+
+        let error = CONTAINS_TOKENS_UDF
+            .clone()
+            .invoke_with_args(args)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("match the first argument length")
+        );
     }
 
     fn invoke_contains_tokens(query: ColumnarValue) -> BooleanArray {

@@ -14,7 +14,7 @@ Lance supports the full Apache Arrow type system. When writing data through Pyth
 | `Int8`, `Int16`, `Int32`, `Int64` | Signed integers | IDs, counts |
 | `UInt8`, `UInt16`, `UInt32`, `UInt64` | Unsigned integers | IDs, indices |
 | `Float16`, `Float32`, `Float64` | Floating point numbers | Measurements, scores |
-| `Decimal128`, `Decimal256` | Fixed-precision decimals | Financial data |
+| `Decimal32`, `Decimal64`, `Decimal128`, `Decimal256` | Fixed-precision decimals (`Decimal32` and `Decimal64` require data storage version 2.3 or later) | Financial data |
 | `Date32`, `Date64` | Date values | Birth dates, event dates |
 | `Time32`, `Time64` | Time values | Time of day |
 | `Timestamp` | Date and time with timezone | Event timestamps |
@@ -32,8 +32,10 @@ Lance supports the full Apache Arrow type system. When writing data through Pyth
 
 String and binary columns can opt in to general compression with the field metadata
 `lance-encoding:compression` (`zstd`, `lz4`, `fsst` or `none`) and `lance-encoding:compression-level`.
-Values of 32 KiB or more are compressed one value at a time (the full-zip layout) so that a random read
-decodes only the values it needs. In the stable 2.1 and 2.2 formats that per-value path honors only
+Pages containing a value larger than 32 KiB are compressed one value at a time (the full-zip layout) so that a random read
+decodes only the values it needs. Without an explicit `lance-encoding:compression`, the writer first
+compresses a small sample of a page's values and stores the page uncompressed when that saves less than
+15%, so already-compressed payloads such as JPEG, PNG or video chunks may skip compression. In the stable 2.1 and 2.2 formats that per-value path honors only
 `zstd`: an `lz4` request on such a column falls back to the default `zstd`, because released readers
 cannot decode nullable `lz4` full-zip pages, and the writer logs a warning. Lance 2.3 honors the
 requested scheme. `compression-level` applies on the per-value path only together with an explicit

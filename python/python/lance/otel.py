@@ -4,8 +4,8 @@
 """Bridge Lance's internal metrics into OpenTelemetry.
 
 Lance core publishes metrics (currently object store request counts, bytes,
-latency, errors, and throttles, plus memory when ``LANCE_MEMORY_OBSERVE``
-is set) through the Rust ``metrics`` facade. This module
+latency, errors, and throttles, plus memory while memory observation is on, see
+:func:`set_memory_observation`) through the Rust ``metrics`` facade. This module
 installs a process-global recorder that aggregates them and registers
 OpenTelemetry observable instruments that report the aggregated values into the
 user's ``MeterProvider``.
@@ -25,6 +25,9 @@ from .lance import (
     lance_metrics_catalog,
     register_lance_metrics_recorder,
     snapshot_lance_metrics,
+)
+from .lance import (
+    set_memory_observation as _set_memory_observation,
 )
 
 if TYPE_CHECKING:
@@ -91,10 +94,15 @@ def instrument_lance_metrics(meter_provider: Optional["MeterProvider"] = None) -
     meter = provider.get_meter("lance")
 
     def scalar_callback(metric_name: str):
+        refresh_heap = metric_name in {
+            "lance_memory_heap_in_use_bytes",
+            "lance_memory_heap_free_bytes",
+        }
+
         def callback(_options):
             return [
                 Observation(point.value, point.attributes)
-                for point in snapshot_lance_metrics()
+                for point in snapshot_lance_metrics(refresh_heap=refresh_heap)
                 if point.name == metric_name and point.value is not None
             ]
 
@@ -103,7 +111,7 @@ def instrument_lance_metrics(meter_provider: Optional["MeterProvider"] = None) -
     def bucket_callback(metric_name: str):
         def callback(_options):
             observations = []
-            for point in snapshot_lance_metrics():
+            for point in snapshot_lance_metrics(refresh_heap=False):
                 if point.name != metric_name or point.buckets is None:
                     continue
                 for le, cumulative in point.buckets:
@@ -117,7 +125,7 @@ def instrument_lance_metrics(meter_provider: Optional["MeterProvider"] = None) -
     def field_callback(metric_name: str, field: str):
         def callback(_options):
             observations = []
-            for point in snapshot_lance_metrics():
+            for point in snapshot_lance_metrics(refresh_heap=False):
                 if point.name != metric_name:
                     continue
                 value = getattr(point, field)
@@ -165,3 +173,42 @@ def instrument_lance_metrics(meter_provider: Optional["MeterProvider"] = None) -
 
     _INSTRUMENTED = True
     return True
+
+
+def set_memory_observation(enabled: bool) -> None:
+    """Switch memory observation on or off for this process.
+
+    This takes over from the ``LANCE_MEMORY_OBSERVE`` environment variable:
+    until the first call the variable decides, including failing index builds
+    when its value is not a boolean, and from then on, for the rest of the
+    process, the latest call decides, whatever the variable holds. An
+    operation, such as an index build, checks the switch once, before its first
+    stage, so switching observation off does not cut short the report of one
+    already running. While observation is off, the memory gauges keep their
+    last values.
+
+    The setting belongs to this process: a child created with ``fork`` starts
+    with it, and a worker started with ``spawn`` or ``forkserver`` follows its
+    own environment. On Linux, observation reads the process and cgroup memory,
+    keeps the peak of every operation and stage, and emits the memory events.
+    On GNU/Linux with glibc 2.33 or newer it also reads heap memory.
+    Events need no recorder; the gauges and histograms need the ``metrics``
+    feature and a recorder, so call :func:`instrument_lance_metrics` before the
+    operations to observe. The component gauge is independent of the platform,
+    and in a build with the ``metrics`` feature it counts the I/O schedulers,
+    DataFusion pools and MemWAL writers created while observation is on, never
+    one created before.
+
+    Parameters
+    ----------
+    enabled : bool
+        Whether to observe the memory of the operations that start from now on.
+
+    Examples
+    --------
+    >>> from lance.otel import set_memory_observation
+    >>> set_memory_observation(True)
+    >>> # ... the operations to observe ...
+    >>> set_memory_observation(False)
+    """
+    _set_memory_observation(enabled)

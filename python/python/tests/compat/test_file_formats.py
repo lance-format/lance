@@ -23,6 +23,45 @@ from .compat_decorator import (
 from .util import build_basic_types, build_large, safe_data_storage_version
 
 
+class BoundedDictionaryCompatibility:
+    def __init__(self, path):
+        self.path = path
+
+    @staticmethod
+    def bits():
+        values = [0, 1 << 63, 0x7FF8000000000001, 0x7FF8000000000017]
+        values.extend(range(1, 994))
+        return pa.array((values[i % len(values)] for i in range(65536)), pa.uint64())
+
+    def read_released(self):
+        result = lance.dataset(self.path).to_table()["value"].combine_chunks()
+        assert result.view(pa.uint64()).equals(self.bits())
+
+
+@pytest.mark.compat
+@pytest.mark.parametrize("enabled", [True, False])
+def test_bounded_dictionary_released_reader(
+    venv_factory, tmp_path, monkeypatch, enabled
+):
+    case = BoundedDictionaryCompatibility(tmp_path / "dictionary.lance")
+    if enabled:
+        monkeypatch.delenv("LANCE_ENCODING_BOUNDED_DICT", raising=False)
+    else:
+        monkeypatch.setenv("LANCE_ENCODING_BOUNDED_DICT", "0")
+    field = pa.field(
+        "value", pa.float64(), metadata={"lance-encoding:dict-divisor": "32"}
+    )
+    table = pa.Table.from_arrays(
+        [case.bits().view(pa.float64())], schema=pa.schema([field])
+    )
+    lance.write_dataset(table, case.path, data_storage_version="2.2")
+    (data_file,) = (case.path / "data").glob("*.lance")
+    (page,) = LanceFileReader(str(data_file)).metadata().columns[0].pages
+    expected_items = 997 if enabled else 0
+    assert f"num_dictionary_items: {expected_items}," in str(page.encoding)
+    venv_factory.get_venv("14.0.3").execute_method(case, "read_released")
+
+
 class RetentionCleanupCompatibility:
     def __init__(self, path: Path):
         self.path = path

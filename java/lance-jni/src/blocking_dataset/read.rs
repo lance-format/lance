@@ -2,21 +2,29 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
+use crate::arrow_compat::widen_batch_for_java;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::handle_from_session;
 use crate::traits::{IntoJava, export_vec};
-use arrow::datatypes::Schema;
+use arrow::array::Float32Array;
+use arrow::datatypes::{DataType, Schema};
 use arrow::ffi::FFI_ArrowSchema;
 use arrow::ipc::writer::StreamWriter;
 use jni::JNIEnv;
-use jni::objects::{JLongArray, JObject, JString, JValue};
-use jni::sys::{jboolean, jbyteArray, jint, jlong};
+use jni::objects::{JFloatArray, JLongArray, JObject, JObjectArray, JString, JValue};
+use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong};
+use lance::dataset::retrieval::{
+    MaskDomain, ScoreDomain, VectorCandidates, refine_vector_candidates,
+};
 use lance::dataset::rowids::row_ids_to_row_addrs;
+use lance::dataset::scanner::ExprFilter;
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
-use lance::dataset::{ProjectionRequest, Version};
+use lance::dataset::{ProjectionRequest, Version, fragment_slice_planning_metadata};
+use lance::index::vector::utils::get_vector_type;
 use lance::table::format::Fragment;
+use lance_linalg::distance::DistanceType;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -28,6 +36,16 @@ impl BlockingDataset {
 
     pub fn list_versions(&self) -> Result<Vec<Version>> {
         let versions = block_on(self.inner.versions())?;
+        Ok(versions)
+    }
+
+    pub fn list_versions_with_options(
+        &self,
+        offset: usize,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<Version>> {
+        let versions = block_on(self.inner.versions_with_options(offset, limit, descending))?;
         Ok(versions)
     }
 
@@ -110,23 +128,34 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetFragmentStatistics<'a>(
     mut env: JNIEnv<'a>,
     jdataset: JObject,
 ) -> JObject<'a> {
-    ok_or_throw!(env, inner_get_fragment_statistics(&mut env, jdataset))
+    ok_or_throw!(
+        env,
+        inner_get_fragment_statistics(&mut env, jdataset, false)
+    )
 }
 
-/// Returns per-fragment statistics in their final Java primitive arrays.
-///
-/// Row count semantics match Java `FragmentMetadata.getNumRows()`:
-/// physical rows minus deleted rows, with absent values treated as 0.
-/// Data file count is the number of data files in the fragment.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetFragmentPlanningStatistics<'a>(
+    mut env: JNIEnv<'a>,
+    jdataset: JObject,
+) -> JObject<'a> {
+    ok_or_throw!(env, inner_get_fragment_statistics(&mut env, jdataset, true))
+}
+
+// Bound the native scratch space without paying one JNI call per fragment.
+const FRAGMENT_STATISTICS_CHUNK_SIZE: usize = 4096;
+
 fn inner_get_fragment_statistics<'local>(
     env: &mut JNIEnv<'local>,
     jdataset: JObject,
+    include_planning: bool,
 ) -> Result<JObject<'local>> {
-    let fragments = {
+    let manifest = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.fragments().clone()
+        Arc::clone(&dataset.inner.manifest)
     };
+    let fragments = manifest.fragments.as_slice();
     let fragment_count = i32::try_from(fragments.len()).map_err(|_| {
         Error::runtime_error(format!(
             "Fragment statistics contain {} fragments, exceeding the Java array limit of {}",
@@ -134,29 +163,89 @@ fn inner_get_fragment_statistics<'local>(
             i32::MAX
         ))
     })?;
+    let statistics = build_fragment_statistics(env, fragments, fragment_count)?;
+    if !include_planning {
+        return Ok(statistics);
+    }
+
+    let physical_row_counts = env.new_long_array(fragment_count)?;
+    let data_file_sizes = env.new_long_array(fragment_count)?;
+    let row_split_supported = env.new_boolean_array(fragment_count)?;
+    let capacity = FRAGMENT_STATISTICS_CHUNK_SIZE.min(fragments.len());
+    let mut physical_row_count_values = Vec::with_capacity(capacity);
+    let mut data_file_size_values = Vec::with_capacity(capacity);
+    let mut row_split_supported_values = Vec::with_capacity(capacity);
+
+    for (chunk_index, chunk) in fragments.chunks(FRAGMENT_STATISTICS_CHUNK_SIZE).enumerate() {
+        physical_row_count_values.clear();
+        data_file_size_values.clear();
+        row_split_supported_values.clear();
+        for fragment in chunk {
+            let (physical_rows, can_split) = fragment_slice_planning_metadata(&manifest, fragment);
+            physical_row_count_values.push(physical_rows.map_or(-1, |rows| rows as i64));
+            row_split_supported_values.push(jboolean::from(can_split));
+            let data_file_size = fragment.files.iter().try_fold(0_u64, |total, file| {
+                total.checked_add(file.file_size_bytes.get()?.get())
+            });
+            data_file_size_values.push(
+                data_file_size
+                    .and_then(|size| i64::try_from(size).ok())
+                    .unwrap_or(-1),
+            );
+        }
+        // The fragment count was checked against the Java array limit above.
+        let start = (chunk_index * FRAGMENT_STATISTICS_CHUNK_SIZE) as i32;
+        env.set_long_array_region(&physical_row_counts, start, &physical_row_count_values)?;
+        env.set_long_array_region(&data_file_sizes, start, &data_file_size_values)?;
+        env.set_boolean_array_region(&row_split_supported, start, &row_split_supported_values)?;
+    }
+
+    Ok(env.new_object(
+        "org/lance/FragmentPlanningStatistics",
+        "(Lorg/lance/FragmentStatistics;[J[J[Z)V",
+        &[
+            JValue::Object(&statistics),
+            JValue::Object(&physical_row_counts),
+            JValue::Object(&data_file_sizes),
+            JValue::Object(&row_split_supported),
+        ],
+    )?)
+}
+
+fn build_fragment_statistics<'local>(
+    env: &mut JNIEnv<'local>,
+    fragments: &[Fragment],
+    fragment_count: i32,
+) -> Result<JObject<'local>> {
     let ids = env.new_int_array(fragment_count)?;
     let row_counts = env.new_long_array(fragment_count)?;
     let data_file_nums = env.new_int_array(fragment_count)?;
+    let capacity = FRAGMENT_STATISTICS_CHUNK_SIZE.min(fragments.len());
+    let mut id_values = Vec::with_capacity(capacity);
+    let mut row_count_values = Vec::with_capacity(capacity);
+    let mut data_file_num_values = Vec::with_capacity(capacity);
 
-    let mut id_values = Vec::with_capacity(fragments.len());
-    let mut row_count_values = Vec::with_capacity(fragments.len());
-    let mut data_file_num_values = Vec::with_capacity(fragments.len());
-
-    for fragment in fragments.iter() {
-        let physical_rows = fragment.physical_rows.unwrap_or(0) as i64;
-        let deleted_rows = fragment
-            .deletion_file
-            .as_ref()
-            .and_then(|deletion_file| deletion_file.num_deleted_rows)
-            .unwrap_or(0) as i64;
-        id_values.push(fragment.id as i32);
-        row_count_values.push(physical_rows - deleted_rows);
-        data_file_num_values.push(fragment.files.len() as i32);
+    for (chunk_index, chunk) in fragments.chunks(FRAGMENT_STATISTICS_CHUNK_SIZE).enumerate() {
+        id_values.clear();
+        row_count_values.clear();
+        data_file_num_values.clear();
+        for fragment in chunk {
+            // Match FragmentMetadata.getNumRows(), including the legacy defaults.
+            let physical_rows = fragment.physical_rows.unwrap_or(0) as i64;
+            let deleted_rows = fragment
+                .deletion_file
+                .as_ref()
+                .and_then(|deletion_file| deletion_file.num_deleted_rows)
+                .unwrap_or(0) as i64;
+            id_values.push(fragment.id as i32);
+            row_count_values.push(physical_rows - deleted_rows);
+            data_file_num_values.push(fragment.files.len() as i32);
+        }
+        let start = (chunk_index * FRAGMENT_STATISTICS_CHUNK_SIZE) as i32;
+        env.set_int_array_region(&ids, start, &id_values)?;
+        env.set_long_array_region(&row_counts, start, &row_count_values)?;
+        env.set_int_array_region(&data_file_nums, start, &data_file_num_values)?;
     }
-
-    env.set_int_array_region(&ids, 0, &id_values)?;
-    env.set_long_array_region(&row_counts, 0, &row_count_values)?;
-    env.set_int_array_region(&data_file_nums, 0, &data_file_num_values)?;
 
     Ok(env.new_object(
         "org/lance/FragmentStatistics",
@@ -375,6 +464,44 @@ fn inner_list_versions<'local>(
         let dataset = clone_dataset(env, &java_dataset)?;
         dataset.list_versions()?
     };
+    versions_to_java_list(env, versions)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeListVersionsWithOptions<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    offset: jlong,
+    limit: jlong,
+    descending: jboolean,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_list_versions_with_options(&mut env, java_dataset, offset, limit, descending)
+    )
+}
+
+fn inner_list_versions_with_options<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    offset: jlong,
+    limit: jlong,
+    descending: jboolean,
+) -> Result<JObject<'local>> {
+    let offset = usize::try_from(offset)
+        .map_err(|_| Error::input_error(format!("offset must be non-negative, got {offset}")))?;
+    let limit = usize::try_from(limit).ok();
+    let versions = {
+        let dataset = clone_dataset(env, &java_dataset)?;
+        dataset.list_versions_with_options(offset, limit, descending != 0)?
+    };
+    versions_to_java_list(env, versions)
+}
+
+fn versions_to_java_list<'local>(
+    env: &mut JNIEnv<'local>,
+    versions: Vec<Version>,
+) -> Result<JObject<'local>> {
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
 
     versions
@@ -502,6 +629,47 @@ fn inner_count_rows(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeCandidateFragmentIds(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    filter: JString,
+) -> jintArray {
+    let result: Result<jintArray> = (|| {
+        let filter = ExprFilter::Sql(env.get_string(&filter)?.into());
+        let dataset = clone_dataset(&mut env, &java_dataset)?;
+        let candidates = block_on(dataset.inner.candidate_fragment_ids(filter))?;
+        let len = i32::try_from(candidates.len()).map_err(|_| {
+            Error::runtime_error(format!(
+                "Candidate fragment count {} exceeds Java's array limit {}",
+                candidates.len(),
+                i32::MAX
+            ))
+        })?;
+        let ids = env.new_int_array(len)?;
+        let values: Vec<jint> = candidates.iter().map(|id| id as jint).collect();
+        env.set_int_array_region(&ids, 0, &values)?;
+        Ok(ids.into_raw())
+    })();
+    ok_or_throw_with_return!(env, result, std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeReferencedBlobObjectBytes(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) -> jlong {
+    let result = clone_dataset(&mut env, &java_dataset).and_then(|dataset| {
+        let bytes = block_on(dataset.inner.referenced_blob_object_bytes())?;
+        jlong::try_from(bytes).map_err(|_| {
+            Error::runtime_error(format!(
+                "Referenced Blob object bytes {bytes} exceed Long.MAX_VALUE"
+            ))
+        })
+    });
+    ok_or_throw_with_return!(env, result, -1)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetDataStatistics<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -623,6 +791,138 @@ fn inner_get_row_addresses<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeRefineVectorCandidates<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    metric: JString,
+    query_vectors: JObjectArray,
+    row_ids: JObjectArray,
+    k: jint,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_refine_vector_candidates(
+            &mut env,
+            java_dataset,
+            column,
+            metric,
+            query_vectors,
+            row_ids,
+            k,
+        )
+    )
+}
+
+fn inner_refine_vector_candidates<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    metric: JString,
+    query_vectors: JObjectArray,
+    row_ids: JObjectArray,
+    k: jint,
+) -> Result<JObject<'local>> {
+    let column: String = env.get_string(&column)?.into();
+    let metric: String = env.get_string(&metric)?.into();
+    let metric = DistanceType::try_from(metric.as_str())?;
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let (vector_type, element_type) = get_vector_type(dataset.inner.schema(), &column)?;
+    let dimension = match (vector_type, element_type) {
+        (DataType::FixedSizeList(_, dimension), DataType::Float32) if dimension > 0 => dimension,
+        _ => {
+            return Err(Error::input_error(format!(
+                "Column '{column}' must be a fixed-size Float32 vector with positive dimension"
+            )));
+        }
+    };
+    let query_count = env.get_array_length(&query_vectors)?;
+    let mut vectors = Vec::new();
+    let mut candidate_ids = Vec::new();
+    let mut query_indices = Vec::new();
+    let mut ids = Vec::new();
+    for query_index in 0..query_count {
+        env.with_local_frame(2, |env| {
+            let vector = JFloatArray::from(env.get_object_array_element(&query_vectors, query_index)?);
+            if vector.is_null() || env.get_array_length(&vector)? != dimension {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain {dimension} values for column '{column}'"
+                )));
+            }
+            let start = vectors.len();
+            vectors.resize(start + dimension as usize, 0.0);
+            env.get_float_array_region(&vector, 0, &mut vectors[start..])?;
+
+            let row_ids = JLongArray::from(env.get_object_array_element(&row_ids, query_index)?);
+            if row_ids.is_null() {
+                return Err(Error::input_error(format!("rowIds[{query_index}] cannot be null")));
+            }
+            ids.resize(env.get_array_length(&row_ids)? as usize, 0);
+            env.get_long_array_region(&row_ids, 0, &mut ids)?;
+            candidate_ids.extend(ids.iter().map(|&row_id| row_id as u64));
+            query_indices.extend(std::iter::repeat_n(query_index, ids.len()));
+            Ok(())
+        })?;
+    }
+
+    let candidates = VectorCandidates {
+        distances: vec![0.0; candidate_ids.len()],
+        row_ids: candidate_ids,
+        query_indices: Some(query_indices),
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: ScoreDomain::ExactDistance { metric },
+    };
+    let refined = block_on(refine_vector_candidates(
+        &dataset.inner,
+        &column,
+        metric,
+        &Float32Array::from(vectors),
+        true,
+        candidates,
+        k as usize,
+        None,
+        None,
+        None,
+    ))?;
+
+    let mut per_query = vec![Vec::new(); query_count as usize];
+    if let Some(indices) = refined.query_indices {
+        for ((row_id, distance), query_index) in refined
+            .row_ids
+            .into_iter()
+            .zip(refined.distances)
+            .zip(indices)
+        {
+            per_query[query_index as usize].push((row_id, distance));
+        }
+    }
+    let candidate_class = env.find_class("org/lance/index/vector/RefinedVectorCandidate")?;
+    let result = env.new_object_array(
+        query_count,
+        "[Lorg/lance/index/vector/RefinedVectorCandidate;",
+        JObject::null(),
+    )?;
+    for (query_index, candidates) in (0..query_count).zip(per_query) {
+        env.with_local_frame(2, |env| {
+            let array =
+                env.new_object_array(candidates.len() as jint, &candidate_class, JObject::null())?;
+            for (offset, (row_id, distance)) in candidates.into_iter().enumerate() {
+                let candidate = env.new_object(
+                    &candidate_class,
+                    "(JF)V",
+                    &[JValue::Long(row_id as jlong), JValue::Float(distance)],
+                )?;
+                let candidate = env.auto_local(candidate);
+                env.set_object_array_element(&array, offset as jint, &*candidate)?;
+            }
+            env.set_object_array_element(&result, query_index, array)?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    Ok(result.into())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetWriterVersion<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -714,7 +1014,7 @@ fn inner_take(
     let result = {
         let dataset = clone_dataset(env, &java_dataset)?.inner;
 
-        let projection = ProjectionRequest::from_columns(columns, dataset.schema());
+        let projection = ProjectionRequest::try_from_columns(columns, dataset.schema())?;
 
         match block_on(dataset.take(indices_slice, projection)) {
             Ok(res) => res,
@@ -724,6 +1024,7 @@ fn inner_take(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;
@@ -764,7 +1065,7 @@ fn inner_take_rows(
     let result = {
         let dataset = clone_dataset(env, &java_dataset)?.inner;
 
-        let projection = ProjectionRequest::from_columns(columns, dataset.schema());
+        let projection = ProjectionRequest::try_from_columns(columns, dataset.schema())?;
 
         match block_on(dataset.take_rows(&row_ids_u64, projection)) {
             Ok(res) => res,
@@ -774,6 +1075,7 @@ fn inner_take_rows(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;
@@ -830,6 +1132,7 @@ fn inner_sample(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;
@@ -839,6 +1142,45 @@ fn inner_sample(
 
     let byte_array = env.byte_array_from_slice(&buffer)?;
     Ok(**byte_array)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetClusteringDefinitions<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_get_clustering_definitions(&mut env, java_dataset)
+    )
+}
+
+fn inner_get_clustering_definitions<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+) -> Result<JObject<'local>> {
+    let definitions = {
+        let dataset_guard =
+            unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+        dataset_guard.inner.manifest().clustering.clone()
+    };
+    export_vec(env, &definitions)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetMaxClusteringId(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) -> jlong {
+    ok_or_throw_with_return!(env, inner_get_max_clustering_id(&mut env, java_dataset), -1)
+}
+
+fn inner_get_max_clustering_id(env: &mut JNIEnv, java_dataset: JObject) -> Result<jlong> {
+    let dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    Ok(jlong::from(
+        dataset_guard.inner.manifest().max_clustering_id,
+    ))
 }
 
 #[unsafe(no_mangle)]

@@ -6,12 +6,15 @@
 //! prewarming, and the rebuilds that update, remap or merge segments.
 
 use super::*;
+use crate::metrics::{get_cached, get_reserved, is_resident, reserve_index_load, reserve_with};
+use crate::progress::{IndexBuildProgress, noop_progress};
 use crate::scalar::RowAddrTranslatorRef;
 use lance_arrow::deepcopy::deep_copy_batch_sliced;
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheLoadOrigin,
 };
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_io::read_budget::{BudgetReader, Reservation};
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -266,6 +269,104 @@ fn check_index_file(
     Ok(index_version)
 }
 
+struct ValidatedFiles {
+    bands: Arc<dyn IndexReader>,
+    signatures: Arc<dyn IndexReader>,
+    signatures_version: u32,
+    page_rows: usize,
+    page_table_buffer: u32,
+    num_docs: usize,
+    params: MinHashLshIndexParams,
+}
+
+async fn open_validated_files(
+    store: &dyn IndexStore,
+    details: &prost_types::Any,
+) -> Result<ValidatedFiles> {
+    let params = MinHashLshIndexParams::from_details_any(details)?;
+    let (bands, signatures) = futures::try_join!(
+        store.open_index_file(BANDS_FILENAME),
+        store.open_index_file(SIGNATURES_FILENAME)
+    )?;
+
+    let bands_version = check_index_file(
+        bands.as_ref(),
+        BANDS_FILENAME,
+        |_| BANDS_SCHEMA.clone(),
+        &params,
+    )?;
+    let signatures_version = check_index_file(
+        signatures.as_ref(),
+        SIGNATURES_FILENAME,
+        |row_addr_domain| signatures_schema(params.num_hashes as i32, row_addr_domain),
+        &params,
+    )?;
+    if bands_version != signatures_version {
+        return Err(Error::corrupt_file_named(
+            SIGNATURES_FILENAME,
+            format!(
+                "format version {signatures_version} does not match {BANDS_FILENAME}'s version {bands_version}"
+            ),
+        ));
+    }
+
+    let metadata = &bands.schema().metadata;
+    let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
+    let page_rows: usize = metadata_value(metadata, BANDS_FILENAME, PAGE_ROWS_META_KEY)?
+        .parse()
+        .map_err(|err| corrupt(format!("invalid {PAGE_ROWS_META_KEY}: {err}")))?;
+    if page_rows == 0 {
+        return Err(corrupt(format!("{PAGE_ROWS_META_KEY} must be positive")));
+    }
+    let num_docs: usize = metadata_value(metadata, BANDS_FILENAME, NUM_DOCS_META_KEY)?
+        .parse()
+        .map_err(|err| corrupt(format!("invalid {NUM_DOCS_META_KEY}: {err}")))?;
+    if num_docs != signatures.num_rows() {
+        return Err(corrupt(format!(
+            "bands file records {num_docs} documents but {SIGNATURES_FILENAME} has {} rows",
+            signatures.num_rows()
+        )));
+    }
+    let page_table_buffer: u32 =
+        metadata_value(metadata, BANDS_FILENAME, PAGE_TABLE_BUFFER_META_KEY)?
+            .parse()
+            .map_err(|err| corrupt(format!("invalid {PAGE_TABLE_BUFFER_META_KEY}: {err}")))?;
+    Ok(ValidatedFiles {
+        bands,
+        signatures,
+        signatures_version,
+        page_rows,
+        page_table_buffer,
+        num_docs,
+        params,
+    })
+}
+
+/// Stored settings and signature count of a native MinHash LSH segment.
+pub struct MinHashScanSummary {
+    pub num_hashes: u64,
+    pub num_bands: u64,
+    pub shingle_size: u64,
+    pub num_signatures: u64,
+}
+
+/// Inspect validated file metadata without opening the band page table.
+pub async fn read_minhash_scan_summary(
+    store: &dyn IndexStore,
+    details: &prost_types::Any,
+) -> Result<Option<MinHashScanSummary>> {
+    let files = match open_validated_files(store, details).await {
+        Err(Error::NotSupported { .. }) => return Ok(None),
+        result => result?,
+    };
+    Ok(Some(MinHashScanSummary {
+        num_hashes: u64::from(files.params.num_hashes),
+        num_bands: u64::from(files.params.num_bands),
+        shingle_size: u64::from(files.params.shingle_size),
+        num_signatures: files.num_docs as u64,
+    }))
+}
+
 impl MinHashLshIndex {
     pub async fn load(
         store: Arc<dyn IndexStore>,
@@ -273,55 +374,17 @@ impl MinHashLshIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<Self>> {
-        let params = MinHashLshIndexParams::from_details_any(details)?;
-        let (bands, signatures) = futures::try_join!(
-            store.open_index_file(BANDS_FILENAME),
-            store.open_index_file(SIGNATURES_FILENAME)
-        )?;
-
-        let bands_version = check_index_file(
-            bands.as_ref(),
-            BANDS_FILENAME,
-            |_| BANDS_SCHEMA.clone(),
-            &params,
-        )?;
-        let signatures_version = check_index_file(
-            signatures.as_ref(),
-            SIGNATURES_FILENAME,
-            |row_addr_domain| signatures_schema(params.num_hashes as i32, row_addr_domain),
-            &params,
-        )?;
-        if bands_version != signatures_version {
-            return Err(Error::corrupt_file_named(
-                SIGNATURES_FILENAME,
-                format!(
-                    "format version {signatures_version} does not match {BANDS_FILENAME}'s version {bands_version}"
-                ),
-            ));
-        }
+        let ValidatedFiles {
+            bands,
+            signatures,
+            signatures_version,
+            page_rows,
+            page_table_buffer,
+            num_docs,
+            params,
+        } = open_validated_files(store.as_ref(), details).await?;
         let results_are_row_addresses = signatures_version >= MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION;
-
-        let metadata = &bands.schema().metadata;
         let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
-        let page_rows: usize = metadata_value(metadata, BANDS_FILENAME, PAGE_ROWS_META_KEY)?
-            .parse()
-            .map_err(|err| corrupt(format!("invalid {PAGE_ROWS_META_KEY}: {err}")))?;
-        if page_rows == 0 {
-            return Err(corrupt(format!("{PAGE_ROWS_META_KEY} must be positive")));
-        }
-        let num_docs: usize = metadata_value(metadata, BANDS_FILENAME, NUM_DOCS_META_KEY)?
-            .parse()
-            .map_err(|err| corrupt(format!("invalid {NUM_DOCS_META_KEY}: {err}")))?;
-        if num_docs != signatures.num_rows() {
-            return Err(corrupt(format!(
-                "bands file records {num_docs} documents but {SIGNATURES_FILENAME} has {} rows",
-                signatures.num_rows()
-            )));
-        }
-        let page_table_buffer: u32 =
-            metadata_value(metadata, BANDS_FILENAME, PAGE_TABLE_BUFFER_META_KEY)?
-                .parse()
-                .map_err(|err| corrupt(format!("invalid {PAGE_TABLE_BUFFER_META_KEY}: {err}")))?;
         let page_table = bands.read_global_buffer(page_table_buffer).await?;
         if page_table.len() % 8 != 0 {
             return Err(corrupt(format!(
@@ -408,9 +471,10 @@ impl MinHashLshIndex {
             0,
             self.num_docs,
             rows_per_batch(signature_row_bytes(num_hashes)),
+            None,
         )
         .map(move |batch| {
-            let batch = batch?;
+            let (batch, _) = batch?;
             let id_col = signature_id_col(&batch)?;
             let (stored_ids, _) = signature_columns(&batch, num_hashes)?;
             let mut row_ids = Vec::with_capacity(batch.num_rows());
@@ -431,6 +495,84 @@ impl MinHashLshIndex {
             Ok(RecordBatch::try_new(filtered.schema(), columns)?)
         })
         .boxed()
+    }
+
+    /// Merge segments into one new segment in `dest_store`, keeping only the rows
+    /// each segment's filter selects. Every segment must have been built with the
+    /// same parameters. If `new_data` is provided, its text and physical row
+    /// addresses are indexed in the same segment.
+    ///
+    /// Like [`ScalarIndex::update`] and [`ScalarIndex::remap`], this always writes
+    /// the current (row-address-domain) format and copies each source's stored
+    /// identifiers as-is. A source persisted before
+    /// [`MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION`] stores row ids, which equal row
+    /// addresses only on a dataset without stable row ids; on a dataset with
+    /// stable row ids the caller must rebuild such a segment instead of passing it
+    /// here, or its matches are silently lost.
+    ///
+    /// `progress` reports when the merge starts and when the output is ready.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use lance_core::Result;
+    /// use lance_index::progress::noop_progress;
+    /// use lance_index::scalar::{IndexStore, OldIndexDataFilter};
+    /// use lance_index::scalar::minhash_lsh::MinHashLshIndex;
+    ///
+    /// async fn consolidate(
+    ///     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
+    ///     destination: &dyn IndexStore,
+    /// ) -> Result<()> {
+    ///     MinHashLshIndex::merge_segments(sources, None, destination, noop_progress()).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn merge_segments(
+        sources: &[(&Self, Option<&OldIndexDataFilter>)],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        let Some((first, _)) = sources.first() else {
+            return Err(Error::invalid_input(
+                "merging MinHash LSH segments requires at least one segment".to_string(),
+            ));
+        };
+        for (index, _) in sources {
+            if index.params != first.params {
+                return Err(Error::invalid_input(format!(
+                    "MinHash LSH segments were built with different parameters and cannot be merged: {:?} vs {:?}; rebuild the index with replace=true instead",
+                    first.params, index.params
+                )));
+            }
+        }
+        let total_docs: u64 = sources.iter().map(|(index, _)| index.num_docs as u64).sum();
+        if total_docs > u32::MAX as u64 + 1 {
+            return Err(Error::invalid_input(format!(
+                "merging these MinHash LSH segments would produce {total_docs} documents but a segment holds at most {}; keep the segments separate",
+                u32::MAX as u64 + 1
+            )));
+        }
+        let signature_sources = sources
+            .iter()
+            .map(|(index, filter)| {
+                index.signature_source(match filter {
+                    Some(filter) => RowIdTransform::Filter(filter),
+                    None => RowIdTransform::Keep,
+                })
+            })
+            .collect();
+        let builder = MinHashLshIndexBuilder::try_new(first.params.clone())?;
+        progress
+            .stage_start("merge_minhash_segments", None, "documents")
+            .await?;
+        let files = builder
+            .rebuild_from(signature_sources, new_data, dest_store)
+            .await?;
+        let created = first.created_index(files)?;
+        progress.stage_complete("merge_minhash_segments").await?;
+        Ok(created)
     }
 
     fn signature_source<'a>(&self, transform: RowIdTransform<'a>) -> SignatureSource<'a> {
@@ -589,7 +731,7 @@ impl MinHashLshIndex {
             .collect();
         boundary_pages.sort_unstable();
         boundary_pages.dedup();
-        let pages = self.load_pages(&boundary_pages, metrics).await?;
+        let (pages, _charges) = self.load_pages(&boundary_pages, metrics).await?;
         let page = |page: usize| {
             pages.get(&(page as u32)).cloned().ok_or_else(|| {
                 Error::internal(format!("band page {page} was requested but not loaded"))
@@ -625,16 +767,19 @@ impl MinHashLshIndex {
     }
 
     /// Fetch pages through the cache; the pages missing from the cache are
-    /// read with scattered reads of at most [`IO_BATCH_BYTES`] each.
-    async fn load_pages(
+    /// read with scattered reads of at most [`IO_BATCH_BYTES`] each. The
+    /// reads' charges come back with the pages, for the caller to keep while
+    /// it uses them: a cache may keep them below RAM or not at all.
+    pub(super) async fn load_pages(
         &self,
         pages: &[u32],
         metrics: &dyn MetricsCollector,
-    ) -> Result<HashMap<u32, Arc<BandPage>>> {
+    ) -> Result<(HashMap<u32, Arc<BandPage>>, Vec<Reservation>)> {
         let mut loaded = HashMap::with_capacity(pages.len());
+        let mut charges = Vec::new();
         let mut missing = Vec::new();
         for &page in pages {
-            match self.cache.get_with_key(&BandPageKey { page }).await {
+            match get_cached(&self.cache, &BandPageKey { page }, metrics).await {
                 Some(cached) => {
                     metrics.record_index_cache_hit();
                     loaded.insert(page, cached);
@@ -642,31 +787,56 @@ impl MinHashLshIndex {
                 None => missing.push(page),
             }
         }
-        metrics.record_index_cache_misses(missing.len());
         let pages_per_read = (rows_per_batch(BAND_ROW_BYTES) / self.page_rows).max(1);
-        for missing in missing.chunks(pages_per_read) {
-            metrics.record_parts_loaded(missing.len());
-            tracing::info!(
-                target: TRACE_IO_EVENTS,
-                r#type = IO_TYPE_LOAD_SCALAR_PART,
-                index_type = "minhashlsh",
-                num_parts = missing.len(),
-            );
-            let ranges: Vec<Range<usize>> =
-                missing.iter().map(|&page| self.page_range(page)).collect();
-            let batch = self.bands.read_ranges(&ranges, None).await?;
-            let mut offset = 0;
-            for (&page, range) in missing.iter().zip(&ranges) {
-                let band_page =
-                    Arc::new(BandPage::try_from_batch(&batch.slice(offset, range.len()))?);
-                offset += range.len();
-                self.cache
-                    .insert_with_key(&BandPageKey { page }, band_page.clone())
-                    .await;
-                loaded.insert(page, band_page);
+        for chunk in missing.chunks(pages_per_read) {
+            let reserved: Vec<Range<usize>> =
+                chunk.iter().map(|&page| self.page_range(page)).collect();
+            let charge =
+                reserve_index_load(metrics, || self.bands.estimate_read(&reserved, None)).await;
+            let mut missing = Vec::with_capacity(chunk.len());
+            for &page in chunk {
+                match get_reserved(&self.cache, &BandPageKey { page }, metrics).await {
+                    Some(cached) => {
+                        metrics.record_index_cache_hit();
+                        loaded.insert(page, cached);
+                    }
+                    None => missing.push(page),
+                }
+            }
+            if !missing.is_empty() {
+                metrics.record_index_cache_misses(missing.len());
+                metrics.record_parts_loaded(missing.len());
+                tracing::info!(
+                    target: TRACE_IO_EVENTS,
+                    r#type = IO_TYPE_LOAD_SCALAR_PART,
+                    index_type = "minhashlsh",
+                    num_parts = missing.len(),
+                );
+                let ranges: Vec<Range<usize>> =
+                    missing.iter().map(|&page| self.page_range(page)).collect();
+                let batch = self.bands.read_ranges(&ranges, None).await?;
+                let mut offset = 0;
+                for (&page, range) in missing.iter().zip(&ranges) {
+                    let band_page =
+                        Arc::new(BandPage::try_from_batch(&batch.slice(offset, range.len()))?);
+                    offset += range.len();
+                    self.cache
+                        .insert_with_key(&BandPageKey { page }, band_page.clone())
+                        .await;
+                    loaded.insert(page, band_page);
+                }
+            }
+            // The caller holds the only RAM copy of a page the cache keeps
+            // below RAM or not at all.
+            let mut kept_in_ram = true;
+            for &page in chunk {
+                kept_in_ram &= is_resident(&self.cache, &BandPageKey { page }).await;
+            }
+            if !kept_in_ram {
+                charges.extend(charge);
             }
         }
-        Ok(loaded)
+        Ok((loaded, charges))
     }
 
     async fn load_signature_chunk(&self, chunk: usize) -> Result<SignatureChunk> {
@@ -702,7 +872,7 @@ impl MinHashLshIndex {
         let first_page = row / self.page_rows;
         let last_page = ((cursor.end - 1) / self.page_rows).min(first_page + pages - 1);
         let pages: Vec<u32> = (first_page..=last_page).map(|page| page as u32).collect();
-        let loaded = self.load_pages(&pages, metrics).await?;
+        let (loaded, _charges) = self.load_pages(&pages, metrics).await?;
         let to = cursor.end.min((last_page + 1) * self.page_rows);
         let mut window = Vec::with_capacity(to - row);
         for page in pages {
@@ -1037,12 +1207,14 @@ impl MinHashLshIndex {
             start = end;
             // A chunk that is not resident is read, not loaded, so only a
             // hit is a cache event.
-            let Some(resident) = self
-                .cache
-                .get_with_key(&SignatureChunkKey {
+            let Some(resident) = get_cached(
+                &self.cache,
+                &SignatureChunkKey {
                     chunk: chunk as u32,
-                })
-                .await
+                },
+                metrics,
+            )
+            .await
             else {
                 pending.extend_from_slice(group);
                 continue;
@@ -1075,6 +1247,8 @@ impl MinHashLshIndex {
             part_id = "signatures",
         );
         let ranges = doc_id_ranges(pending.iter().copied());
+        let _reservation =
+            reserve_index_load(metrics, || self.signatures.estimate_read(&ranges, None)).await;
         let batch = self.signatures.read_ranges(&ranges, None).await?;
         if batch.num_rows() != pending.len() {
             return Err(Error::corrupt_file_named(
@@ -1125,8 +1299,9 @@ impl MinHashLshIndex {
             first_row,
             self.num_docs,
             rows_per_batch(signature_row_bytes(num_hashes)),
+            metrics.read_budget(),
         ));
-        while let Some(batch) = stream.try_next().await? {
+        while let Some((batch, _reservation)) = stream.try_next().await? {
             let end_row = first_row + batch.num_rows();
             let (row_ids, signatures) = signature_columns(&batch, num_hashes)?;
             let mut scored = 0;
@@ -1569,19 +1744,27 @@ pub(super) fn signature_columns(
 
 /// Stream rows `first_row..num_rows` of `reader` as `rows_per_read` batches
 /// with a few reads in flight.
+/// Each read reserves from `budget` before it starts; its reservation comes
+/// with its batch, to hold until the batch is consumed.
 pub(super) fn scan_rows(
     reader: Arc<dyn IndexReader>,
     first_row: usize,
     num_rows: usize,
     rows_per_read: usize,
-) -> impl Stream<Item = Result<RecordBatch>> + Send {
+    budget: Option<BudgetReader>,
+) -> impl Stream<Item = Result<(RecordBatch, Option<Reservation>)>> + Send {
     let ranges = (first_row..num_rows)
         .step_by(rows_per_read.max(1))
         .map(move |start| start..(start + rows_per_read).min(num_rows));
     futures::stream::iter(ranges)
         .map(move |range| {
             let reader = reader.clone();
-            async move { reader.read_range(range, None).await }
+            let budget = budget.as_ref().map(BudgetReader::sibling);
+            async move {
+                let rows = [range.clone()];
+                let reservation = reserve_with(budget, || reader.estimate_read(&rows, None)).await;
+                Ok((reader.read_range(range, None).await?, reservation))
+            }
         })
         .buffered(READ_CONCURRENCY)
 }
@@ -1767,54 +1950,15 @@ impl ScalarIndex for MinHashLshIndex {
     }
 }
 
-/// Merge segments into one new segment in `dest_store`, keeping only the rows
-/// each segment's filter selects. Every segment must have been built with the
-/// same parameters.
+/// Merge existing MinHash LSH segments into one segment in `dest_store`.
 ///
-/// Like [`ScalarIndex::update`] and [`ScalarIndex::remap`], this always writes
-/// the current (row-address-domain) format and copies each source's stored
-/// identifiers as-is. A source persisted before
-/// [`MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION`] stores row ids, which equal row
-/// addresses only on a dataset without stable row ids; on a dataset with
-/// stable row ids the caller must rebuild such a segment instead of passing it
-/// here, or its matches are silently lost.
+/// See [`MinHashLshIndex::merge_segments`] for the source requirements.
+#[deprecated(note = "use MinHashLshIndex::merge_segments with new_data = None")]
 pub async fn merge_minhash_indices(
     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
-    let Some((first, _)) = sources.first() else {
-        return Err(Error::invalid_input(
-            "merging MinHash LSH segments requires at least one segment".to_string(),
-        ));
-    };
-    for (index, _) in sources {
-        if index.params != first.params {
-            return Err(Error::invalid_input(format!(
-                "MinHash LSH segments were built with different parameters and cannot be merged: {:?} vs {:?}; rebuild the index with replace=true instead",
-                first.params, index.params
-            )));
-        }
-    }
-    let total_docs: u64 = sources.iter().map(|(index, _)| index.num_docs as u64).sum();
-    if total_docs > u32::MAX as u64 + 1 {
-        return Err(Error::invalid_input(format!(
-            "merging these MinHash LSH segments would produce {total_docs} documents but a segment holds at most {}; keep the segments separate",
-            u32::MAX as u64 + 1
-        )));
-    }
-    let signature_sources = sources
-        .iter()
-        .map(|(index, filter)| {
-            index.signature_source(match filter {
-                Some(filter) => RowIdTransform::Filter(filter),
-                None => RowIdTransform::Keep,
-            })
-        })
-        .collect();
-    let files = MinHashLshIndexBuilder::try_new(first.params.clone())?
-        .rebuild_from(signature_sources, None, dest_store)
-        .await?;
-    first.created_index(files)
+    MinHashLshIndex::merge_segments(sources, None, dest_store, noop_progress()).await
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use super::index::{scan_rows, signature_columns};
 use super::*;
+use crate::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 
 /// Signatures and band keys of one input batch, for rows that have tokens.
 struct SignedBatch {
@@ -145,6 +146,7 @@ impl SignatureSource<'_> {
             0,
             self.num_docs,
             rows_per_batch(signature_row_bytes(num_hashes)),
+            None,
         );
         let transform = &self.transform;
         let frag_reuse_index = self.frag_reuse_index.as_deref();
@@ -152,7 +154,7 @@ impl SignatureSource<'_> {
             .map(move |batch| {
                 let generator = generator.clone();
                 async move {
-                    let batch = batch?;
+                    let (batch, _) = batch?;
                     // Row id filtering needs the transform, which cannot move
                     // into the CPU task, so it runs here, one batch at a time;
                     // band keys are computed there.
@@ -842,8 +844,19 @@ impl MinHashLshIndexBuilder {
         data: SendableRecordBatchStream,
         store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
+        self.train_with_progress(data, store, &NoopIndexBuildProgress)
+            .await
+    }
+
+    /// [`Self::train`], reporting its stages to `progress`.
+    pub(super) async fn train_with_progress(
+        &self,
+        data: SendableRecordBatchStream,
+        store: &dyn IndexStore,
+        progress: &dyn IndexBuildProgress,
+    ) -> Result<Vec<IndexFile>> {
         let generator = SignatureGenerator::try_new(&self.params)?;
-        self.train_signed(text_signed_batches(data, generator), store)
+        self.train_signed(text_signed_batches(data, generator), store, progress)
             .await
     }
 
@@ -864,8 +877,12 @@ impl MinHashLshIndexBuilder {
         if let Some(new_data) = new_data {
             streams.push(Box::pin(text_signed_batches(new_data, generator)));
         }
-        self.train_signed(futures::stream::iter(streams).flatten(), store)
-            .await
+        self.train_signed(
+            futures::stream::iter(streams).flatten(),
+            store,
+            &NoopIndexBuildProgress,
+        )
+        .await
     }
 
     /// Write `signatures.lance` and `bands.lance` from signed batches,
@@ -874,7 +891,11 @@ impl MinHashLshIndexBuilder {
         &self,
         signed_batches: impl Stream<Item = Result<SignedBatch>> + Send,
         store: &dyn IndexStore,
+        progress: &dyn IndexBuildProgress,
     ) -> Result<Vec<IndexFile>> {
+        progress
+            .stage_start("compute_signatures", None, "rows")
+            .await?;
         let num_hashes = self.params.num_hashes as usize;
         let num_bands = self.params.num_bands as usize;
         let schema = signatures_schema(self.params.num_hashes as i32, true);
@@ -973,11 +994,19 @@ impl MinHashLshIndexBuilder {
                 MINHASH_LSH_INDEX_VERSION.to_string(),
             ),
         ]);
-        let (signatures_file, runs) = futures::try_join!(
+        // A spill failure must not cancel publication of the signatures file:
+        // the caller can reclaim the output directory once this build returns.
+        let (signatures_file, runs) = futures::join!(
             signatures_writer.finish_with_metadata(metadata),
             sorter.finish()
-        )?;
+        );
+        let signatures_file = signatures_file?;
+        let runs = runs?;
+        progress.stage_complete("compute_signatures").await?;
+
+        progress.stage_start("write_bands", None, "files").await?;
         let bands_file = self.write_bands(store, &runs, num_docs).await?;
+        progress.stage_complete("write_bands").await?;
         Ok(vec![signatures_file, bands_file])
     }
 

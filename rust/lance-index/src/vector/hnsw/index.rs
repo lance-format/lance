@@ -10,13 +10,13 @@ use std::{
 };
 
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_arrow::RecordBatchExt;
 use lance_core::ROW_ID;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, datatypes::Schema};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;
@@ -95,6 +95,11 @@ impl<Q: Quantization> HNSWIndex<Q> {
         self.partition_storage.quantizer()
     }
 
+    /// Counts from the auxiliary vector storage, independent of graph levels.
+    pub fn vector_partition_lengths(&self) -> &[u32] {
+        self.partition_storage.partition_lengths()
+    }
+
     pub fn metadata(&self) -> HnswMetadata {
         self.partition_metadata.as_ref().unwrap()[0].clone()
     }
@@ -171,7 +176,7 @@ impl<Q: Quantization + Send + Sync + 'static> VectorIndex for HNSWIndex<Q> {
         hnsw.search(
             query.key.clone(),
             k,
-            query.into(),
+            hnsw.partition_query_params(query, &query.key, query.dist_q_c),
             storage.as_ref(),
             pre_filter,
             metrics,

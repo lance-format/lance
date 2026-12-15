@@ -10,11 +10,11 @@ use super::manifest_feature_flags::{
     FLAG_ESCAPED_OBJECT_IDS, READER_FEATURE_FLAGS_KEY, WRITER_FEATURE_FLAGS_KEY, ensure_readable,
     ensure_writable, reader_flags, writer_flags,
 };
+use super::snapshot::SnapshotReader;
 use arrow::array::builder::{ListBuilder, StringBuilder};
 use arrow::array::{Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use arrow_ipc::reader::StreamReader;
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{
@@ -35,6 +35,7 @@ use lance::{Dataset, dataset::scanner::Scanner};
 use lance_core::Error as LanceError;
 use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
 use lance_core::{Error, ROW_ADDR, Result, box_error};
+use lance_derive::async_trait;
 use lance_index::progress::noop_progress;
 use lance_index::registry::IndexPluginRegistry;
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -57,12 +58,9 @@ use lance_namespace::models::{
     ListTablesResponse, NamespaceExistsRequest, RegisterTableRequest, RegisterTableResponse,
     RenameTableRequest, RenameTableResponse, TableExistsRequest,
 };
-use lance_namespace::schema::arrow_schema_to_json;
 use lance_table::feature_flags::{apply_feature_flags, ensure_can_write_manifest};
 use lance_table::format::{Fragment, IndexMetadata, Manifest};
-use lance_table::io::commit::{
-    CommitError, CommitHandler, commit_handler_from_url, write_manifest_file_to_path,
-};
+use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::transaction::validate_non_reusable_field_id_transition;
 use object_store::{Error as ObjectStoreError, path::Path};
 use roaring::RoaringBitmap;
@@ -1013,6 +1011,7 @@ impl std::fmt::Debug for ManifestNamespace {
 /// - `CommitConflict`: version collision retries exhausted -> Throttling (safe to retry)
 /// - `TooMuchWriteContention`: RetryableCommitConflict (semantic conflict) retries exhausted -> ConcurrentModification
 /// - `IncompatibleTransaction`: incompatible concurrent change -> ConcurrentModification
+/// - `InvalidInput`: the request itself is invalid (e.g. it adds an existing column) -> InvalidInput
 /// - Errors containing "matched/duplicate/already exists": ConcurrentModification (from WhenMatched::Fail)
 /// - Other errors: IO error with the operation description
 fn convert_lance_commit_error(e: &LanceError, operation: &str, object_id: Option<&str>) -> Error {
@@ -1039,6 +1038,15 @@ fn convert_lance_commit_error(e: &LanceError, operation: &str, object_id: Option
             };
             NamespaceError::ConcurrentModification { message }.into()
         }
+        // Checked before the message text below: "Column x already exists in the
+        // dataset" is a bad request, not a concurrent create.
+        LanceError::InvalidInput { .. } => NamespaceError::InvalidInput {
+            message: match object_id {
+                Some(id) => format!("{} on '{}': {}", operation, id, e),
+                None => format!("{}: {}", operation, e),
+            },
+        }
+        .into(),
         // Other errors: check message for semantic conflicts (matched/duplicate from WhenMatched::Fail)
         _ => {
             let error_msg = e.to_string();
@@ -1541,7 +1549,7 @@ impl ManifestNamespace {
         dataset_version: u64,
         trained_index: ManifestTrainedIndex,
     ) -> Result<IndexMetadata> {
-        Ok(IndexMetadata {
+        let mut metadata = IndexMetadata {
             uuid: trained_index.uuid,
             fields: vec![lance_schema.field_id(trained_index.column_name)?],
             covering_fields: vec![],
@@ -1555,7 +1563,12 @@ impl ManifestNamespace {
             files: Some(index_files_to_table(trained_index.created_index.files)),
             clustering_id: None,
             metadata: Default::default(),
-        })
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        // Trained from the table's rows: the current layout.
+        metadata.minor_version = lance::index::current_minor_version(&metadata).unwrap_or_default();
+        Ok(metadata)
     }
 
     fn manifest_fragment_bitmap(manifest: &Manifest) -> Result<RoaringBitmap> {
@@ -1699,14 +1712,10 @@ impl ManifestNamespace {
     fn manifest_schema() -> Arc<ArrowSchema> {
         Arc::new(ArrowSchema::new(vec![
             // Set unenforced primary key on object_id for bloom filter conflict detection
-            Field::new("object_id", DataType::Utf8, false).with_metadata(
-                [(
-                    LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-                    "0".to_string(),
-                )]
-                .into_iter()
-                .collect(),
-            ),
+            Field::new("object_id", DataType::Utf8, false).with_metadata(HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+                "0".to_string(),
+            )])),
             Field::new("object_type", DataType::Utf8, false),
             Field::new("location", DataType::Utf8, true),
             Field::new("metadata", DataType::Utf8, true),
@@ -2102,24 +2111,12 @@ impl ManifestNamespace {
         }
     }
 
-    /// Resolve the commit handler for the `__manifest` dataset's storage backend.
-    async fn manifest_commit_handler(&self) -> Result<Arc<dyn CommitHandler>> {
-        commit_handler_from_url(&self.root, &None)
-            .await
-            .map_err(|e| {
-                lance_core::Error::from(NamespaceError::Internal {
-                    message: format!("Failed to resolve manifest commit handler: {:?}", e),
-                })
-            })
-    }
-
-    /// Directly write the rewritten `__manifest` as a new version using the storage
-    /// backend's atomic put-if-not-exists. The overwrite transaction is embedded inline
-    /// (no separate transaction file) and the commit handler writes the version hint.
+    /// Publish the rewritten `__manifest` using the dataset's commit handler.
+    /// The overwrite transaction is embedded inline.
     async fn commit_manifest_overwrite(
         &self,
         dataset: &Dataset,
-        commit_handler: &dyn CommitHandler,
+        object_store: &ObjectStore,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         transaction: Transaction,
@@ -2133,26 +2130,22 @@ impl ManifestNamespace {
         manifest.set_timestamp(timestamp_nanos);
         manifest.update_max_fragment_id();
 
-        // Commit through the dataset's own object store, not `self.object_store`: for
-        // stores like `memory://` the namespace and the dataset can hold different
-        // instances, and a commit written to the wrong one is invisible to reads.
-        let object_store = dataset
-            .object_store(None)
-            .await
-            .map_err(CommitError::from)?;
         let base_path = self.base_path.clone().join(MANIFEST_TABLE_NAME);
         let naming_scheme = dataset.manifest_location().naming_scheme;
         let inline_transaction =
             lance_table::format::Transaction::try_from(&transaction).map_err(CommitError::from)?;
-        commit_handler
-            .commit(
+        dataset
+            .commit_handler()
+            .commit_with_transaction_id(
                 manifest,
                 indices,
                 &base_path,
-                &object_store,
+                object_store,
                 write_manifest_file_to_path,
                 naming_scheme,
                 Some(inline_transaction),
+                &transaction.uuid,
+                transaction.read_version,
             )
             .await
             .map(|_location| ())
@@ -2236,7 +2229,6 @@ impl ManifestNamespace {
         let max_retries = self.manifest_rewrite_commit_retries();
         let mut retries = 0;
         let build_indices = self.inline_optimization_enabled;
-        let commit_handler = self.manifest_commit_handler().await?;
 
         loop {
             let dataset_guard = self.manifest_dataset.get_refreshed().await?;
@@ -2368,7 +2360,7 @@ impl ManifestNamespace {
             let commit_result = self
                 .commit_manifest_overwrite(
                     &dataset,
-                    commit_handler.as_ref(),
+                    &object_store,
                     &mut manifest,
                     indices,
                     transaction,
@@ -3278,95 +3270,42 @@ impl LanceNamespace for ManifestNamespace {
         // For backwards compatibility, only skip vending credentials when explicitly set to false
         let vend_credentials = request.vend_credentials.unwrap_or(true);
 
-        match table_info {
-            Some(info) => {
-                // Construct full URI from relative location
-                let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
-
-                let storage_options = if vend_credentials {
-                    self.storage_options.clone()
-                } else {
-                    None
-                };
-                let is_only_declared = if should_check_declared {
-                    Some(!self.location_has_actual_manifests(&info.location).await?)
-                } else {
-                    None
-                };
-
-                if !load_detailed_metadata {
-                    return Ok(DescribeTableResponse {
-                        table: Some(table_name),
-                        namespace: Some(namespace_id),
-                        location: Some(table_uri.clone()),
-                        table_uri: Some(table_uri),
-                        storage_options,
-                        properties: info.metadata,
-                        is_only_declared,
-                        ..Default::default()
-                    });
-                }
-
-                if is_only_declared == Some(true) {
-                    return Ok(DescribeTableResponse {
-                        table: Some(table_name),
-                        namespace: Some(namespace_id),
-                        location: Some(table_uri.clone()),
-                        table_uri: Some(table_uri),
-                        storage_options,
-                        properties: info.metadata,
-                        is_only_declared,
-                        ..Default::default()
-                    });
-                }
-
-                let mut builder = DatasetBuilder::from_uri(&table_uri);
-                if let Some(opts) = &self.storage_options {
-                    builder = builder.with_storage_options(opts.clone());
-                }
-                if let Some(session) = &self.session {
-                    builder = builder.with_session(session.clone());
-                }
-
-                match builder.load().await {
-                    Ok(mut dataset) => {
-                        // If a specific version is requested, checkout that version
-                        if let Some(requested_version) = request.version {
-                            dataset = dataset.checkout_version(requested_version as u64).await?;
-                        }
-
-                        let version = dataset.version().version;
-                        let lance_schema = dataset.schema();
-                        let arrow_schema: arrow_schema::Schema = lance_schema.into();
-                        let json_schema = arrow_schema_to_json(&arrow_schema)?;
-
-                        Ok(DescribeTableResponse {
-                            table: Some(table_name.clone()),
-                            namespace: Some(namespace_id.clone()),
-                            version: Some(version as i64),
-                            location: Some(table_uri.clone()),
-                            table_uri: Some(table_uri),
-                            schema: Some(Box::new(json_schema)),
-                            storage_options,
-                            properties: info.metadata.clone(),
-                            is_only_declared,
-                            ..Default::default()
-                        })
-                    }
-                    Err(err) => Err(NamespaceError::Internal {
-                        message: format!(
-                            "Table exists in manifest but failed to load dataset '{}': {}",
-                            object_id, err
-                        ),
-                    }
-                    .into()),
-                }
-            }
-            None => Err(NamespaceError::TableNotFound {
-                message: Self::format_table_id(table_id),
-            }
-            .into()),
-        }
+        let info = table_info.ok_or_else(|| NamespaceError::TableNotFound {
+            message: Self::format_table_id(table_id),
+        })?;
+        let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
+        let registered_path;
+        let (table_path, is_only_declared) = if should_check_declared {
+            registered_path = Self::join_location(&self.base_path, &info.location)?;
+            let materialized =
+                Self::path_has_actual_manifests(&self.object_store, &registered_path).await?;
+            (&registered_path, Some(!materialized))
+        } else {
+            // Shallow descriptions only validate selectors and never inspect the table path.
+            (&self.base_path, None)
+        };
+        let reader = SnapshotReader {
+            table_path,
+            storage_options: self.storage_options.as_ref(),
+            session: self.session.as_ref(),
+        };
+        let snapshot = reader
+            .describe(&request, &table_name, &table_uri, is_only_declared)
+            .await?;
+        Ok(DescribeTableResponse {
+            table: Some(table_name),
+            namespace: Some(namespace_id),
+            location: Some(table_uri.clone()),
+            table_uri: Some(table_uri),
+            storage_options: if vend_credentials {
+                self.storage_options.clone()
+            } else {
+                None
+            },
+            properties: info.metadata,
+            is_only_declared,
+            ..snapshot
+        })
     }
 
     async fn table_exists(&self, request: TableExistsRequest) -> Result<()> {
@@ -3467,7 +3406,7 @@ impl LanceNamespace for ManifestNamespace {
         let dir_name = if let Some(existing_table) = &existing_table {
             existing_table.location.clone()
         } else if namespace.is_empty() && self.dir_listing_enabled {
-            format!("{}.lance", table_name)
+            root_table_dir_name(&table_name)?
         } else {
             Self::generate_dir_name(&object_id)
         };
@@ -3648,7 +3587,11 @@ impl LanceNamespace for ManifestNamespace {
                     .await?;
                 let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
 
-                // Delete from manifest first
+                // Keep the registration if the backend cannot address its directory.
+                self.object_store
+                    .preflight_remove_dir_all(&table_path)
+                    .boxed()
+                    .await?;
                 self.delete_from_manifest(&object_id).boxed().await?;
 
                 // Remove the table directory
@@ -4084,7 +4027,7 @@ impl LanceNamespace for ManifestNamespace {
         // Otherwise, use hash-based naming: {hash}_{object_id}
         let dir_name = if namespace.is_empty() && self.dir_listing_enabled {
             // Root table with directory listing enabled: use {table_name}.lance
-            format!("{}.lance", table_name)
+            root_table_dir_name(&table_name)?
         } else {
             // Child namespace table or dir listing disabled: use hash-based naming
             Self::generate_dir_name(&object_id)
@@ -4453,6 +4396,22 @@ impl LanceNamespace for ManifestNamespace {
     }
 }
 
+/// The directory of a root table in a listed namespace, `{table_name}.lance`.
+///
+/// The name must be one literal path segment, or the table would resolve to
+/// another table's directory or to one outside the namespace root.
+pub(crate) fn root_table_dir_name(table_name: &str) -> Result<String> {
+    if table_name.contains(['/', '\\']) || table_name.chars().any(char::is_control) {
+        return Err(NamespaceError::InvalidInput {
+            message: format!(
+                "Table name {table_name:?} must not contain '/', '\\' or control characters"
+            ),
+        }
+        .into());
+    }
+    Ok(format!("{table_name}.lance"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4473,7 +4432,9 @@ mod tests {
     use lance::dataset::cleanup::CleanupPolicyBuilder;
     use lance::dataset::{WriteMode, WriteParams};
     use lance::index::DatasetIndexExt;
+    use lance::session::Session;
     use lance_core::utils::tempfile::TempStdDir;
+    use lance_io::object_store::providers::memory::MemoryStoreProvider;
     use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
     use lance_namespace::LanceNamespace;
     use lance_namespace::error::NamespaceError;
@@ -4483,7 +4444,14 @@ mod tests {
         TableExistsRequest,
     };
     use lance_table::feature_flags::FLAG_UNKNOWN;
-    use lance_table::format::Fragment;
+    use lance_table::format::{
+        Fragment, IndexMetadata, Manifest, Transaction as ManifestTransaction,
+    };
+    use lance_table::io::commit::{
+        CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
+        RenameCommitHandler,
+    };
+    use object_store::path::Path;
     use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -4522,6 +4490,53 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_manifest_rewrite_uses_dataset_provider_commit_policy() {
+        let root = "cos://catalog";
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert("cos", Arc::new(MemoryStoreProvider));
+        let session = Arc::new(Session::new(0, 0, registry));
+        let (namespace_store, base_path) = ObjectStore::from_uri("memory://catalog").await.unwrap();
+        let namespace = ManifestNamespace::from_directory(
+            root.to_string(),
+            None,
+            Some(session.clone()),
+            namespace_store.clone(),
+            base_path,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let dataset = namespace.manifest_dataset.get().await.unwrap().clone();
+        assert!(!Arc::ptr_eq(
+            &namespace_store,
+            &dataset.object_store(None).await.unwrap()
+        ));
+
+        namespace
+            .insert_into_manifest_with_metadata(
+                vec![ManifestEntry {
+                    object_id: "table".to_string(),
+                    object_type: ObjectType::Table,
+                    location: Some("table.lance".to_string()),
+                    metadata: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        let reopened = DatasetBuilder::from_uri(format!("{root}/{MANIFEST_TABLE_NAME}"))
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(reopened.version().version, dataset.version().version + 1);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 1);
+        assert!(namespace.manifest_contains_object("table").await.unwrap());
     }
 
     struct CommitConflictAfterRewriteMutation {
@@ -5923,6 +5938,107 @@ mod tests {
         // separate _transactions/*.txn file.
         assert!(manifest.transaction_section.is_some());
         assert!(manifest.transaction_file.is_none());
+    }
+
+    /// The `__manifest` overwrite always inlines its transaction, so only the
+    /// inline case exists on this path.
+    #[tokio::test]
+    async fn test_manifest_commit_passes_transaction_id_to_commit_handler() {
+        /// Records `(transaction_uuid, read_version, inline)` for every attempt
+        /// that reaches it through `commit_with_transaction_id`.
+        #[derive(Debug, Default)]
+        struct RecordingCommitHandler {
+            attempts: std::sync::Mutex<Vec<(String, u64, bool)>>,
+        }
+
+        #[lance_derive::async_trait]
+        impl CommitHandler for RecordingCommitHandler {
+            async fn commit(
+                &self,
+                manifest: &mut Manifest,
+                indices: Option<Vec<IndexMetadata>>,
+                base_path: &Path,
+                object_store: &ObjectStore,
+                manifest_writer: ManifestWriter,
+                naming_scheme: ManifestNamingScheme,
+                transaction: Option<ManifestTransaction>,
+            ) -> std::result::Result<ManifestLocation, CommitError> {
+                RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+
+            async fn commit_with_transaction_id(
+                &self,
+                manifest: &mut Manifest,
+                indices: Option<Vec<IndexMetadata>>,
+                base_path: &Path,
+                object_store: &ObjectStore,
+                manifest_writer: ManifestWriter,
+                naming_scheme: ManifestNamingScheme,
+                transaction: Option<ManifestTransaction>,
+                transaction_uuid: &str,
+                read_version: u64,
+            ) -> std::result::Result<ManifestLocation, CommitError> {
+                self.attempts.lock().unwrap().push((
+                    transaction_uuid.to_string(),
+                    read_version,
+                    transaction.is_some(),
+                ));
+                RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+        }
+
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let mut manifest_ns = create_manifest_namespace(temp_path, false).await;
+        let recorder = Arc::new(RecordingCommitHandler::default());
+        let manifest_dataset =
+            DatasetBuilder::from_uri(format!("{temp_path}/{MANIFEST_TABLE_NAME}"))
+                .with_commit_handler(recorder.clone())
+                .load()
+                .await
+                .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+
+        manifest_ns
+            .insert_into_manifest_with_metadata(
+                vec![ManifestEntry {
+                    object_id: "table".to_string(),
+                    object_type: ObjectType::Table,
+                    location: Some("table.lance".to_string()),
+                    metadata: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let dataset_guard = manifest_ns.manifest_dataset.get().await.unwrap();
+        assert!(dataset_guard.manifest().transaction_section.is_some());
+        let persisted = dataset_guard.read_transaction().await.unwrap().unwrap();
+        assert_eq!(
+            *recorder.attempts.lock().unwrap(),
+            vec![(persisted.uuid, persisted.read_version, true)]
+        );
     }
 
     #[tokio::test]
@@ -7598,6 +7714,52 @@ mod tests {
             field_names.contains(&"doubled_id"),
             "Column 'doubled_id' should exist after add_columns, got: {:?}",
             field_names
+        );
+    }
+
+    /// Adding a column the table already has is a bad request, not a concurrent create.
+    #[rstest]
+    #[case::with_optimization(true, true)]
+    #[case::without_optimization(false, true)]
+    #[case::directory_only(false, false)]
+    #[tokio::test]
+    async fn test_alter_table_add_columns_existing_column(
+        #[case] inline_optimization: bool,
+        #[case] manifest_enabled: bool,
+    ) {
+        use lance_namespace::error::{ErrorCode, NamespaceError};
+        use lance_namespace::models::{AddColumnsEntry, AlterTableAddColumnsRequest};
+
+        let temp_dir = TempStdDir::default();
+        let dir_namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+            .inline_optimization_enabled(inline_optimization)
+            .manifest_enabled(manifest_enabled)
+            .build()
+            .await
+            .unwrap();
+        let mut create_request = CreateTableRequest::new();
+        create_request.id = Some(vec!["test_table".to_string()]);
+        dir_namespace
+            .create_table(create_request, Bytes::from(create_test_ipc_data()))
+            .await
+            .unwrap();
+
+        let mut new_col = AddColumnsEntry::new("id".to_string());
+        new_col.expression = Some(Some("CAST(1 AS INT)".to_string()));
+        let mut request = AlterTableAddColumnsRequest::new(vec![new_col]);
+        request.id = Some(vec!["test_table".to_string()]);
+        let err = dir_namespace
+            .alter_table_add_columns(request)
+            .await
+            .unwrap_err();
+        let lance_core::Error::Namespace { source, .. } = &err else {
+            panic!("expected a namespace error, got {err:?}");
+        };
+        let code = source.downcast_ref::<NamespaceError>().map(|e| e.code());
+        assert_eq!(code, Some(ErrorCode::InvalidInput), "{err}");
+        assert!(
+            err.to_string().contains("Column id already exists"),
+            "{err}"
         );
     }
 

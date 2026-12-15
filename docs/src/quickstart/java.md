@@ -26,6 +26,32 @@ Add `org.lance:lance-core` and the Apache Arrow vector/allocator dependencies to
 !!! note "JDK 17+ JVM Flag for Apache Arrow"
     On JDK 17 and newer, Apache Arrow requires reflective access to `java.nio` direct buffers. Pass `--add-opens=java.base/java.nio=ALL-UNNAMED` when launching the JVM.
 
+### Use a Beta or Release Candidate
+
+Add the Lance Maven repository alongside Maven Central and set the
+`org.lance:lance-core` dependency to the full published version, including
+`-beta.N` or `-rc.N`.
+
+=== "Maven"
+
+    ```xml
+    <repositories>
+        <repository>
+            <id>lance</id>
+            <url>https://maven.lance.org</url>
+        </repository>
+    </repositories>
+    ```
+
+=== "Gradle (Kotlin)"
+
+    ```kotlin
+    repositories {
+        mavenCentral()
+        maven { url = uri("https://maven.lance.org") }
+    }
+    ```
+
 ## Write, Scan, and Time Travel
 
 Create `Quickstart.java` to write an Arrow batch to a Lance dataset, scan rows with a SQL filter, perform random row access with `take`, and check out a specific dataset version:

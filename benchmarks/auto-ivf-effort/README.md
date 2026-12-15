@@ -74,7 +74,7 @@ These are strict-ID routing predictions on frozen IVF_FLAT indices, not native
 latency measurements or end-to-end RQ recall. The unchanged default misses the
 nominal target on DINO k=1/10 and FineWeb k=1. Keep these misses visible.
 The matrix does not establish recall for every integer k, other partition counts
-or other corpora. Hamming is not calibrated. k>100000 retains legacy probing;
+or other corpora. Hamming is not calibrated. These runs used legacy probing above k=100000;
 100000 is the calibrated range endpoint, not a maximum allowed result count.
 
 Three repeated LAION vectors are excluded before selection. FineWeb's 256

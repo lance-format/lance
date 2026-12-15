@@ -377,11 +377,11 @@ public class Query {
      * maximum. For L2, cosine and dot with k up to 100000, efforts 0.1, 0.25 and 0.5 target 80%,
      * 90% and 95% mean partition-routing recall, respectively. These are empirical targets, not
      * guaranteed end-to-end Recall@k. Intermediate budgets interpolate geometrically between these
-     * anchors. Hamming and larger k retain uncalibrated interpolation. Later expansion to find
-     * enough candidates is unchanged. This is independent of approximation mode, HNSW ef and
-     * refinement, and is not a recall guarantee. Any explicit effort, including 0.5, ignores fixed
-     * nprobes regardless of setter order. Explicit minimum and maximum bounds remain effective.
-     * Effort validation occurs in the Rust core when the query is executed.
+     * anchors. Larger k extrapolates the float-metric probe budgets. Later expansion to find enough
+     * candidates is unchanged. This is independent of approximation mode, HNSW ef and refinement,
+     * and is not a recall guarantee. Any explicit effort, including 0.5, ignores fixed nprobes
+     * regardless of setter order. Explicit minimum and maximum bounds remain effective. Effort
+     * validation occurs in the Rust core when the query is executed.
      *
      * <p>Example: {@code new
      * Query.Builder().setColumn("vector").setKey(vector).setSearchEffort(0.75).build()}.
@@ -396,7 +396,9 @@ public class Query {
 
     /**
      * Sets the number of candidates to reserve while searching. This is an optional parameter for
-     * HNSW related index types. Defaults to {@code 1.5 * k * refineFactor}, floored at 256.
+     * HNSW related index types. Defaults to {@code 1.5 * k * refineFactor} with a partition-size
+     * dependent floor, up to 256 for million-row graphs. IVF_HNSW_SQ quantized refinement includes
+     * the quantized factor before applying the floor.
      *
      * @param ef The number of candidates to reserve.
      * @return The Builder instance for method chaining.
@@ -418,7 +420,10 @@ public class Query {
     }
 
     /**
-     * Reranks overfetched IVF_RQ candidates with the index's most accurate stored RQ data.
+     * Scores IVF_RQ or SQ8 candidates using stored index data.
+     *
+     * <p>IVF_RQ overfetches one-bit candidates and reranks them with its most accurate stored
+     * multi-bit representation.
      *
      * <p>Indexed candidates are reranked without reading their original vectors. Unindexed
      * fragments and stale overlay rows still use flat fallback and may read original vectors. It
@@ -427,7 +432,18 @@ public class Query {
      * selected partitions use Accurate RQ search directly so the range applies before top-k
      * truncation.
      *
-     * @param quantizedRefineFactor One-bit candidate overfetch factor; must be greater than zero.
+     * <p>IVF_SQ uses its native eight-bit scan directly. IVF_HNSW_SQ expands the graph candidate
+     * pool and reuses graph search distances at the native eight-bit precision. Explicit ef must
+     * cover k * quantizedRefineFactor * refineFactor (missing factors are 1). The default grows
+     * with that budget. Legacy indices, other quantizers, and multivectors are unsupported.
+     *
+     * <pre>{@code
+     * Query query = new Query.Builder()
+     *     .setColumn("vector").setKey(new float[128]).setK(10)
+     *     .setQuantizedRefineFactor(4).build();
+     * }</pre>
+     *
+     * @param quantizedRefineFactor Candidate overfetch factor; must be greater than zero.
      * @return The Builder instance for method chaining.
      */
     public Builder setQuantizedRefineFactor(int quantizedRefineFactor) {

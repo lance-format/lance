@@ -3,6 +3,7 @@
 
 //! Phrase execution node.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
@@ -22,21 +23,28 @@ use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
-    FtsSearchParams, PhraseQuery, try_collect_query_tokens,
+    FtsSearchParams, Operator, PhraseQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, MemBM25Scorer, build_global_bm25_scorer, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, FtsSearchResults, MemBM25Scorer,
+    PreparedBm25Query, build_global_bm25_scorer, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
-use super::matches::scored_documents_batch;
+use super::matches::{PreparedMatch, native_scored_documents_batch, native_search_error};
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
-use super::segments::{open_fts_segments, search_segments, segments_the_prefilter_may_match};
+use super::segments::{
+    cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
+    fts_segments_are_address_domain, indexed_stable_row_id_resolver,
+    open_fts_segments_with_partitions, search_prepared_segments_with_stable_row_ids,
+    search_segments, segments_the_prefilter_may_match, translate_legacy_row_ids,
+    widen_limit_for_tie_rerank,
+};
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
 /// Indexed phrase search with an explicit document boundary and candidate scope.
@@ -68,6 +76,12 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 ///         exec.prefilter_source().clone(), exec.document_granularity(),
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// if let Some(scopes) = exec.segment_partition_scopes() {
+///     rebuilt = rebuilt.with_segment_partition_scopes(scopes.clone())?;
+/// }
 /// if let Some(mask) = exec.overlay_block() {
 ///     rebuilt = rebuilt.with_overlay_block(mask.clone());
 /// }
@@ -83,6 +97,7 @@ pub struct PhraseQueryExec {
     query: PhraseQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     /// Optional override for the BM25 scorer normally built locally inside
     /// `execute()`. See [`MatchQueryExec::with_base_scorer`].
@@ -127,6 +142,37 @@ impl DisplayAs for PhraseQueryExec {
 }
 
 impl PhraseQueryExec {
+    /// Pin the logical FTS index without changing the explicit segment scope.
+    ///
+    /// UUID selections are checked against this name when the stream is polled.
+    /// Pre-resolved metadata must agree with the name but remains caller-trusted.
+    /// See [`Self`] for a reconstruction example.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_index_name(index_name.into())?;
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for the existing selection rules.
+    /// Preserve it when reconstructing this node; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.segment_selection.index_name()
+    }
+
+    /// See [`super::MatchQueryExec::with_segment_partition_scopes`].
+    pub fn with_segment_partition_scopes(
+        mut self,
+        scopes: BTreeMap<Uuid, Vec<u64>>,
+    ) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_partition_scopes(scopes)?;
+        Ok(self)
+    }
+
+    /// See [`super::MatchQueryExec::segment_partition_scopes`].
+    pub fn segment_partition_scopes(&self) -> Option<&BTreeMap<Uuid, Vec<u64>>> {
+        self.segment_selection.partition_scopes()
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         query: PhraseQuery,
@@ -152,7 +198,7 @@ impl PhraseQueryExec {
         prefilter_source: PreFilterSource,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -168,8 +214,9 @@ impl PhraseQueryExec {
             params,
             prefilter_source,
             base_scorer: None,
+            stable_row_id_tiebreak: false,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::AllCommitted,
+            segment_selection: FtsSegmentSelection::all_committed(),
             overlay_block: None,
             document_granularity,
             schema,
@@ -208,7 +255,7 @@ impl PhraseQueryExec {
         segments: Vec<IndexMetadata>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -224,8 +271,9 @@ impl PhraseQueryExec {
             params,
             prefilter_source,
             base_scorer: None,
+            stable_row_id_tiebreak: false,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::ExactResolved(Arc::from(segments)),
+            segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
             overlay_block: None,
             external_mask: None,
             document_granularity,
@@ -240,8 +288,10 @@ impl PhraseQueryExec {
     ///
     /// The UUIDs are resolved from this exec's dataset snapshot when the output
     /// stream is polled. Duplicate UUIDs are removed while preserving their
-    /// first-occurrence order. Resolution fails if the list is empty or any UUID
-    /// is not committed for the query column.
+    /// first-occurrence order. Resolution searches all logical indices, not only
+    /// the unnamed query's default index. The selection must be nonempty and
+    /// belong to one committed FTS index with compatible query column, document
+    /// granularity, and index settings. It never falls back to another index.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: PhraseQuery,
@@ -276,7 +326,7 @@ impl PhraseQueryExec {
         segment_uuids: Vec<Uuid>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -292,6 +342,7 @@ impl PhraseQueryExec {
             params,
             prefilter_source,
             base_scorer: None,
+            stable_row_id_tiebreak: false,
             shared_scorer: None,
             segment_selection: FtsSegmentSelection::exact_uuids(segment_uuids),
             overlay_block: None,
@@ -330,6 +381,7 @@ impl PhraseQueryExec {
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             prefilter_source: self.prefilter_source.clone(),
             base_scorer: self.base_scorer.clone(),
             shared_scorer: Some(scorer),
@@ -412,6 +464,40 @@ impl PhraseQueryExec {
     pub fn explicit_segment_uuids(&self) -> Option<Vec<Uuid>> {
         self.segment_selection.explicit_segment_uuids()
     }
+
+    /// Use stable row IDs and document coordinates to break score ties.
+    /// See [`MatchQueryExec::with_stable_row_id_tiebreak`](super::MatchQueryExec::with_stable_row_id_tiebreak).
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
+    }
+
+    /// Re-cut this scorer at `limit`, keeping its segment selection, scorers
+    /// and masks. See [`super::CompoundQueryExec::with_limit`].
+    ///
+    /// A shared scorer is kept by identity, so the result still binds to the
+    /// enclosing corpus node and its flat producer.
+    pub fn with_limit(&self, limit: usize) -> Self {
+        let mut params = self.params.clone();
+        params.limit = Some(limit);
+        Self {
+            dataset: self.dataset.clone(),
+            query: self.query.clone(),
+            tokenized_query: self.tokenized_query.clone(),
+            params,
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
+            prefilter_source: self.prefilter_source.clone(),
+            base_scorer: self.base_scorer.clone(),
+            shared_scorer: self.shared_scorer.clone(),
+            segment_selection: self.segment_selection.clone(),
+            overlay_block: self.overlay_block.clone(),
+            document_granularity: self.document_granularity,
+            schema: self.schema.clone(),
+            external_mask: self.external_mask.clone(),
+            properties: self.properties.clone(),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
 }
 
 impl ExecutionPlan for PhraseQueryExec {
@@ -454,6 +540,7 @@ impl ExecutionPlan for PhraseQueryExec {
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
                     params: self.params.clone(),
+                    stable_row_id_tiebreak: self.stable_row_id_tiebreak,
                     prefilter_source: PreFilterSource::None,
                     base_scorer: self.base_scorer.clone(),
                     shared_scorer: self.shared_scorer.clone(),
@@ -474,6 +561,7 @@ impl ExecutionPlan for PhraseQueryExec {
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
                     params: self.params.clone(),
+                    stable_row_id_tiebreak: self.stable_row_id_tiebreak,
                     prefilter_source,
                     base_scorer: self.base_scorer.clone(),
                     shared_scorer: self.shared_scorer.clone(),
@@ -504,6 +592,7 @@ impl ExecutionPlan for PhraseQueryExec {
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         let ds = self.dataset.clone();
         let prefilter_source = self.prefilter_source.clone();
         let external_mask = self.external_mask.clone();
@@ -514,7 +603,10 @@ impl ExecutionPlan for PhraseQueryExec {
         let document_granularity = self.document_granularity;
         let schema = self.schema.clone();
         let metrics_set = self.metrics.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
             let column = query.column.ok_or(DataFusionError::Execution(format!(
@@ -529,12 +621,18 @@ impl ExecutionPlan for PhraseQueryExec {
                     &metrics.segment_bind_duration,
                 )
                 .await?;
-            let address_domain = !ds.manifest.uses_stable_row_ids();
+            let address_domain = fts_segments_are_address_domain(&ds, &segments)?;
             let ds_for_scope = ds.clone();
-            let indices =
-                open_fts_segments(&ds, &column, &segments, &metrics.index_metrics).await?;
+            let indices = open_fts_segments_with_partitions(
+                &ds,
+                &column,
+                &segments,
+                segment_selection.partition_scopes(),
+                &metrics.index_metrics,
+            )
+            .await?;
 
-            let mut pre_filter = build_prefilter(
+            let mut pre_filter = build_prefilter_in_domain(
                 context.clone(),
                 partition,
                 &prefilter_source,
@@ -545,7 +643,12 @@ impl ExecutionPlan for PhraseQueryExec {
                     external_mask,
                 },
                 &metrics_set,
-            )?;
+                // The whole FTS path is address domain
+                // (`fts_segments_are_address_domain`), so the masks pushed into the
+                // index's own search are read in that domain.
+                address_domain,
+            )
+            .await?;
             let deleted_fragments =
                 indices
                     .iter()
@@ -600,19 +703,115 @@ impl ExecutionPlan for PhraseQueryExec {
             .await;
             let tokens = Arc::new(tokens);
             let params = Arc::new(params);
-            let documents = search_segments(
-                &indices,
-                tokens,
-                params,
-                lance_index::scalar::inverted::query::Operator::And,
-                pre_filter,
-                metrics.clone(),
-                base_scorer,
-                None,
-            )
-            .await?;
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
+            // Selection cuts a tie on the posting doc id, which is not the
+            // `_rowaddr` the plan sorts on, so a tie at the cutoff has to
+            // survive the search intact to be re-ranked; see
+            // `fts_completes_cutoff_ties`.
+            let requested_limit = params.limit;
+            let stable_bounded = stable_row_id_tiebreak && requested_limit.is_some();
+            let params = match widen_limit_for_tie_rerank(
+                requested_limit,
+                completing_ties && !stable_bounded,
+            ) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.as_ref().clone();
+                    widened_params.limit = widened;
+                    Arc::new(widened_params)
+                }
+                _ => params,
+            };
+            let memory = (stable_bounded || indices.iter().any(|index| !index.is_legacy()))
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
+            let mut documents = if stable_bounded {
+                if uses_fuzzy_expansion(params.fuzziness) {
+                    return Err(Error::invalid_input("fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents").into());
+                }
+                let rank_key = indexed_stable_row_id_resolver(
+                    ds_for_scope.clone(),
+                    address_domain,
+                    memory.clone(),
+                );
+                let query =
+                    PreparedBm25Query::from_parts(tokens.clone(), base_scorer.clone(), true);
+                let prepared = Arc::new(PreparedMatch {
+                    query: Arc::new(query),
+                    params: params.clone(),
+                    operator: Operator::And,
+                });
+                search_prepared_segments_with_stable_row_ids(
+                    &indices,
+                    prepared,
+                    pre_filter.clone(),
+                    metrics.clone(),
+                    1.0,
+                    rank_key,
+                    context.memory_pool().clone(),
+                    memory.clone(),
+                )
+                .await
+                .map_err(native_search_error)?
+            } else {
+                search_segments(
+                    &indices,
+                    tokens.clone(),
+                    params.clone(),
+                    Operator::And,
+                    pre_filter.clone(),
+                    metrics.clone(),
+                    base_scorer.clone(),
+                    None,
+                    memory.clone(),
+                )
+                .await
+                .map_err(native_search_error)?
+            };
+            // A tie larger than the widened cap cannot be ordered from what came
+            // back, so complete it exactly. Gated on the count-only half of the
+            // test so an unbounded search, which has no cutoff to tie at and
+            // the largest match set, does not materialize scores for nothing.
+            if !stable_bounded && cutoff_may_be_tied(documents.len(), requested_limit, params.limit)
+            {
+                let scores = FtsSearchResults::collect(
+                    documents.iter().map(|document| document.score.0),
+                    memory.as_deref(),
+                )
+                .map_err(native_search_error)?;
+                let unresolved = cutoff_tie_unresolved(&scores, requested_limit, params.limit);
+                drop(scores);
+                if unresolved {
+                    let mut exact_params = params.as_ref().clone();
+                    exact_params.limit = None;
+                    documents = search_segments(
+                        &indices,
+                        tokens,
+                        Arc::new(exact_params),
+                        lance_index::scalar::inverted::query::Operator::And,
+                        pre_filter,
+                        metrics.clone(),
+                        base_scorer,
+                        None,
+                        memory.clone(),
+                    )
+                    .await
+                    .map_err(native_search_error)?;
+                }
+            }
+            if !address_domain {
+                translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
+            }
             metrics.baseline_metrics.record_output(documents.len());
-            let batch = scored_documents_batch(schema, documents)?;
+            let batch = native_scored_documents_batch(
+                schema,
+                documents,
+                completing_ties && !stable_bounded,
+                requested_limit,
+                memory.as_deref(),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(ds_for_scope.as_ref()),
+            )
+            .await
+            .map_err(native_search_error)?;
             Ok::<_, DataFusionError>(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -838,7 +1037,50 @@ mod tests {
         .unwrap();
         assert_execution_error(
             execute_row_ids(&wrong_column).await.unwrap_err(),
-            "no Inverted index found",
+            "does not index column other",
         );
+    }
+
+    /// Widening the limit must not widen the search past the planned segments,
+    /// or drop the scorer binding a corpus node checks at execution.
+    #[tokio::test]
+    async fn test_phrase_query_exec_with_limit_keeps_domain() {
+        let (dataset, segments, fragment_ids) = create_segment_selection_fixture().await;
+        let query = PhraseQuery::new("quick brown".to_string())
+            .with_column(Some("text".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let params = FtsSearchParams::default().with_limit(Some(1));
+        let selected_fragment = fragment_ids[1];
+        let selected_uuid = segment_uuid_for_fragment(&segments, selected_fragment);
+        let index_name = segments[0].name.clone();
+
+        let narrow = PhraseQueryExec::new_with_segment_uuids(
+            dataset.clone(),
+            query.clone(),
+            params.clone(),
+            PreFilterSource::None,
+            vec![selected_uuid],
+        )
+        .unwrap()
+        .with_index_name(index_name.clone())
+        .unwrap();
+        assert_eq!(execute_row_ids(&narrow).await.unwrap().len(), 1);
+
+        // Every fragment matches, so only the segment selection keeps the
+        // widened leaf to the selected fragment's two rows.
+        let widened = narrow.with_limit(20);
+        assert_eq!(widened.params().limit, Some(20));
+        assert_eq!(widened.explicit_segment_uuids(), Some(vec![selected_uuid]));
+        assert_eq!(widened.index_name(), Some(index_name.as_str()));
+        assert_eq!(
+            execute_row_ids(&widened).await.unwrap(),
+            expected_row_ids(&[selected_fragment])
+        );
+
+        let shared = Arc::new(SharedFtsScorer::new());
+        let bound = PhraseQueryExec::new(dataset, query, params, PreFilterSource::None)
+            .unwrap()
+            .with_shared_scorer(shared.clone());
+        assert!(bound.with_limit(20).uses_shared_scorer(&shared));
     }
 }

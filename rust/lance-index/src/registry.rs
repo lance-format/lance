@@ -1,26 +1,137 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 use lance_core::{Error, Result};
+use lance_table::format::{
+    IndexDetailsCapabilities, index_details_type_name, register_plugin_details_capabilities_lookup,
+};
+use prost::Name;
 
 use crate::{
     pb, pbold,
     scalar::{
-        BuiltinIndexType, bitmap::BitmapIndexPlugin, bloomfilter::BloomFilterIndexPlugin,
-        btree::BTreeIndexPlugin, fmindex::FMIndexPlugin, inverted::InvertedIndexPlugin,
-        json::JsonIndexPlugin, label_list::LabelListIndexPlugin,
-        list_element::ListElementIndexPlugin, minhash_lsh::MinHashLshIndexPlugin,
-        ngram::NGramIndexPlugin, registry::ScalarIndexPlugin, zonemap::ZoneMapIndexPlugin,
+        BuiltinIndexType,
+        bitmap::{BITMAP_ROW_ADDR_DOMAIN_VERSION, BitmapIndexPlugin},
+        bloomfilter::BloomFilterIndexPlugin,
+        btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndexPlugin},
+        fmindex::FMIndexPlugin,
+        inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin},
+        json::{JSON_ROW_ADDR_DOMAIN_VERSION, JsonIndexPlugin},
+        label_list::{LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LabelListIndexPlugin},
+        list_element::{LIST_ELEMENT_INDEX_VERSION, ListElementIndexPlugin},
+        minhash_lsh::{MINHASH_LSH_INDEX_VERSION, MinHashLshIndexPlugin},
+        ngram::{NGRAM_ROW_ADDR_DOMAIN_VERSION, NGramIndexPlugin},
+        registry::ScalarIndexPlugin,
+        zonemap::{ZoneMapIndexPlugin, ZoneMapIndexVersion},
     },
 };
 
 /// Scalar detail package emitted by Lance 0.36 before the messages moved back
 /// to `lance.table` for forward compatibility.
 const V036_SCALAR_DETAILS_PACKAGE: &str = "lance.index.pb";
+
+struct BuiltinScalarIndex {
+    plugin_name: &'static str,
+    details_package: &'static str,
+    details_name: &'static str,
+    max_version: u32,
+    capabilities: IndexDetailsCapabilities,
+    install: fn(&mut IndexPluginRegistry),
+}
+
+impl BuiltinScalarIndex {
+    const fn new<
+        Details: prost::Message + prost::Name,
+        Plugin: ScalarIndexPlugin + Default + 'static,
+    >(
+        plugin_name: &'static str,
+        max_version: u32,
+        row_address_version: Option<i32>,
+        supports_eager_remap: bool,
+    ) -> Self {
+        Self {
+            plugin_name,
+            details_package: Details::PACKAGE,
+            details_name: Details::NAME,
+            max_version,
+            capabilities: IndexDetailsCapabilities {
+                row_address_version,
+                supports_eager_remap,
+            },
+            install: |registry| registry.add_plugin::<Details, Plugin>(),
+        }
+    }
+}
+
+// Manifest inspection uses this metadata without constructing scalar plugins.
+// The registry tests check it against with_builtin_plugins, including aliases.
+const BUILTIN_SCALAR_INDICES: &[BuiltinScalarIndex] = &[
+    BuiltinScalarIndex::new::<pbold::BTreeIndexDetails, BTreeIndexPlugin>(
+        "btree",
+        BTREE_ROW_ADDR_DOMAIN_VERSION,
+        Some(BTREE_ROW_ADDR_DOMAIN_VERSION as i32),
+        true,
+    ),
+    BuiltinScalarIndex::new::<pbold::BitmapIndexDetails, BitmapIndexPlugin>(
+        "bitmap",
+        BITMAP_ROW_ADDR_DOMAIN_VERSION,
+        Some(BITMAP_ROW_ADDR_DOMAIN_VERSION as i32),
+        true,
+    ),
+    BuiltinScalarIndex::new::<pbold::LabelListIndexDetails, LabelListIndexPlugin>(
+        "labellist",
+        LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
+        Some(LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32),
+        true,
+    ),
+    BuiltinScalarIndex::new::<pbold::NGramIndexDetails, NGramIndexPlugin>(
+        "ngram",
+        NGRAM_ROW_ADDR_DOMAIN_VERSION,
+        Some(NGRAM_ROW_ADDR_DOMAIN_VERSION as i32),
+        true,
+    ),
+    BuiltinScalarIndex::new::<pbold::ZoneMapIndexDetails, ZoneMapIndexPlugin>(
+        "zonemap",
+        ZoneMapIndexVersion::CURRENT as u32,
+        Some(0),
+        false,
+    ),
+    BuiltinScalarIndex::new::<pb::BloomFilterIndexDetails, BloomFilterIndexPlugin>(
+        "bloomfilter",
+        0,
+        Some(0),
+        false,
+    ),
+    BuiltinScalarIndex::new::<pbold::InvertedIndexDetails, InvertedIndexPlugin>(
+        "inverted",
+        INVERTED_ROW_ADDR_DOMAIN_VERSION,
+        Some(INVERTED_ROW_ADDR_DOMAIN_VERSION as i32),
+        true,
+    ),
+    BuiltinScalarIndex::new::<pb::JsonIndexDetails, JsonIndexPlugin>(
+        "json",
+        JSON_ROW_ADDR_DOMAIN_VERSION,
+        Some(JSON_ROW_ADDR_DOMAIN_VERSION as i32),
+        false,
+    ),
+    BuiltinScalarIndex::new::<pb::ListElementIndexDetails, ListElementIndexPlugin>(
+        "listelement",
+        LIST_ELEMENT_INDEX_VERSION,
+        Some(0),
+        true,
+    ),
+    BuiltinScalarIndex::new::<pb::FmIndexDetails, FMIndexPlugin>("fm", 10, Some(0), true),
+    BuiltinScalarIndex::new::<pb::MinHashLshIndexDetails, MinHashLshIndexPlugin>(
+        "minhashlsh",
+        MINHASH_LSH_INDEX_VERSION,
+        Some(MINHASH_LSH_INDEX_VERSION as i32),
+        true,
+    ),
+];
 
 struct PluginRegistration {
     name: String,
@@ -32,6 +143,7 @@ struct PluginRegistration {
 struct PluginRegistrations {
     plugins: Vec<PluginRegistration>,
     is_frozen: bool,
+    registry: Option<fn() -> &'static IndexPluginRegistry>,
 }
 
 impl PluginRegistrations {
@@ -62,7 +174,7 @@ impl PluginRegistrations {
             )));
         }
         if builtins.plugins.contains_key(&name)
-            || builtins.details_type_names.contains(&details_type_name)
+            || builtins.details_type_names.contains_key(&details_type_name)
             || self
                 .plugins
                 .iter()
@@ -81,24 +193,142 @@ impl PluginRegistrations {
         Ok(())
     }
 
-    fn freeze(&mut self) -> Vec<fn(&mut IndexPluginRegistry)> {
+    fn freeze(&mut self) -> Self {
         self.is_frozen = true;
-        self.plugins.iter().map(|plugin| plugin.install).collect()
+        Self {
+            plugins: std::mem::take(&mut self.plugins),
+            is_frozen: true,
+            registry: self.registry,
+        }
     }
 }
 
 static PLUGIN_REGISTRATIONS: Mutex<PluginRegistrations> = Mutex::new(PluginRegistrations {
     plugins: Vec::new(),
     is_frozen: false,
+    registry: None,
 });
+
+fn frozen_registrations() -> &'static PluginRegistrations {
+    static FROZEN: OnceLock<PluginRegistrations> = OnceLock::new();
+    FROZEN.get_or_init(|| {
+        PLUGIN_REGISTRATIONS
+            .lock()
+            .expect("scalar index plugin registration lock poisoned")
+            .freeze()
+    })
+}
+
+fn builtin_scalar_details_are_known(details_type_name: &str) -> bool {
+    let Some((package, name)) = details_type_name.rsplit_once('.') else {
+        return false;
+    };
+    BUILTIN_SCALAR_INDICES.iter().any(|index| {
+        name.eq_ignore_ascii_case(index.details_name)
+            && (package.eq_ignore_ascii_case(index.details_package)
+                || (index.details_package == pbold::BTreeIndexDetails::PACKAGE
+                    && package.eq_ignore_ascii_case(V036_SCALAR_DETAILS_PACKAGE)))
+    })
+}
+
+/// Ensure `lance-table` can query capability metadata for built-in and
+/// startup-registered plugins without duplicating plugin lists in `IndexDetailsType`.
+#[doc(hidden)]
+pub fn ensure_table_details_capabilities_registered() {
+    register_plugin_details_capabilities_lookup(plugin_details_capabilities);
+}
+
+fn plugin_details_capabilities(type_url: &str) -> Option<IndexDetailsCapabilities> {
+    let type_name = index_details_type_name(type_url)?;
+    if let Some((package, name)) = type_name.rsplit_once('.')
+        && let Some(builtin) = BUILTIN_SCALAR_INDICES.iter().find(|index| {
+            name.eq_ignore_ascii_case(index.details_name)
+                && (package.eq_ignore_ascii_case(index.details_package)
+                    || (index.details_package == pbold::BTreeIndexDetails::PACKAGE
+                        && package.eq_ignore_ascii_case(V036_SCALAR_DETAILS_PACKAGE)))
+        })
+    {
+        return Some(builtin.capabilities);
+    }
+    let registrations = frozen_registrations();
+    let plugin_reg = registrations
+        .plugins
+        .iter()
+        .find(|plugin| type_name.eq_ignore_ascii_case(&plugin.details_type_name))?;
+    let registry = registrations.registry?;
+    let plugin = registry().get_plugin_by_name(&plugin_reg.name).ok()?;
+    Some(IndexDetailsCapabilities {
+        row_address_version: plugin
+            .row_address_version()
+            .and_then(|v| i32::try_from(v).ok()),
+        supports_eager_remap: plugin.supports_eager_remap(),
+    })
+}
+
+/// Check scalar reader availability without constructing a plugin registry.
+#[doc(hidden)]
+pub fn scalar_index_details_are_known(type_url: &str) -> bool {
+    ensure_table_details_capabilities_registered();
+    let Some(type_name) = index_details_type_name(type_url) else {
+        return false;
+    };
+    // Scalar index metadata used to construct the registry on first access.
+    // Keep registration frozen at that point without building any readers.
+    let registrations = frozen_registrations();
+    builtin_scalar_details_are_known(type_name)
+        || registrations
+            .plugins
+            .iter()
+            .any(|plugin| type_name.eq_ignore_ascii_case(&plugin.details_type_name))
+}
+
+fn builtin_scalar_index_version(plugin_name: &str) -> Option<u32> {
+    let normalized = normalize_plugin_name(plugin_name);
+    BUILTIN_SCALAR_INDICES
+        .iter()
+        .find(|index| index.plugin_name == normalized)
+        .map(|index| index.max_version)
+}
+
+/// Maximum manifest version for a built-in or startup-registered plugin name.
+#[doc(hidden)]
+pub fn scalar_index_version(plugin_name: &str) -> Option<u32> {
+    ensure_table_details_capabilities_registered();
+    let normalized = normalize_plugin_name(plugin_name);
+    let registrations = frozen_registrations();
+    if let Some(version) = builtin_scalar_index_version(&normalized) {
+        return Some(version);
+    }
+    registrations
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == normalized)?;
+    let registry = registrations.registry?;
+
+    // Only an application that registers a plugin installs this callback.
+    // Its version can depend on the completed registry, so call outside the
+    // registration lock and after the plugin has been attached to the registry.
+    registry()
+        .get_plugin_by_name(&normalized)
+        .ok()
+        .map(|plugin| plugin.version())
+}
+
+fn default_registry() -> &'static IndexPluginRegistry {
+    ensure_table_details_capabilities_registered();
+    static REGISTRY: LazyLock<Arc<IndexPluginRegistry>> =
+        LazyLock::new(IndexPluginRegistry::with_default_plugins);
+    &REGISTRY
+}
 
 /// Register a statically linked scalar index plugin before using any datasets.
 ///
 /// The details message determines the creation name, as in
 /// [`IndexPluginRegistry::add_plugin`]. Every subsequently constructed default
-/// registry includes the plugin. Registrations are frozen when the first such
-/// registry is built; late registrations and name or details-type collisions
-/// return an error. Register each plugin once at process startup. The name
+/// registry includes the plugin. Registrations are frozen at the first scalar
+/// index metadata lookup or when the first registry is built. Late registrations
+/// and name or details-type collisions return an error. Register each plugin
+/// once at process startup. The name
 /// `rtree` is reserved for Lance's R-tree index, whether or not the application
 /// links it.
 ///
@@ -129,11 +359,29 @@ pub fn register_scalar_index_plugin<
     DetailsType: prost::Message + prost::Name,
     PluginType: ScalarIndexPlugin + Default + 'static,
 >() -> Result<()> {
+    register_scalar_index_plugin_with_registry::<DetailsType, PluginType>(None)
+}
+
+/// Register a startup plugin for a caller that composes its own default registry.
+#[doc(hidden)]
+pub fn register_scalar_index_plugin_with_registry<
+    DetailsType: prost::Message + prost::Name,
+    PluginType: ScalarIndexPlugin + Default + 'static,
+>(
+    registry: Option<fn() -> &'static IndexPluginRegistry>,
+) -> Result<()> {
+    ensure_table_details_capabilities_registered();
     let builtins = IndexPluginRegistry::with_builtin_plugins();
-    PLUGIN_REGISTRATIONS
+    let mut registrations = PLUGIN_REGISTRATIONS
         .lock()
-        .map_err(|_| Error::internal("scalar index plugin registration lock poisoned"))?
-        .register::<DetailsType, PluginType>(&builtins)
+        .map_err(|_| Error::internal("scalar index plugin registration lock poisoned"))?;
+    registrations.register::<DetailsType, PluginType>(&builtins)?;
+    // Prefer the registry composed by the caller (for example, Lance with geo).
+    // Save the factory only here so metadata readers do not link the registry.
+    registrations.registry = registry
+        .or(registrations.registry)
+        .or(Some(default_registry));
+    Ok(())
 }
 
 /// Derive the scalar index plugin name from a details type URL.
@@ -166,15 +414,20 @@ pub fn display_type_from_url(type_url: &str) -> &str {
         .unwrap_or(segment)
 }
 
+/// Normalize a scalar index plugin name for case-insensitive lookup.
+pub fn normalize_plugin_name(name: &str) -> String {
+    name.to_lowercase()
+}
+
 /// A registry of index plugins
 pub struct IndexPluginRegistry {
     plugins: HashMap<String, Box<dyn ScalarIndexPlugin>>,
-    details_type_names: HashSet<String>,
+    details_type_names: HashMap<String, String>,
 }
 
 impl IndexPluginRegistry {
     fn normalize_plugin_name(name: &str) -> String {
-        name.to_lowercase()
+        normalize_plugin_name(name)
     }
 
     fn get_plugin_name_from_details_name(&self, details_name: &str) -> String {
@@ -196,15 +449,18 @@ impl IndexPluginRegistry {
         &mut self,
     ) {
         let plugin_name = self.get_plugin_name_from_details_name(DetailsType::NAME);
+        let canonical = DetailsType::full_name();
         self.details_type_names
-            .insert(DetailsType::full_name().to_ascii_lowercase());
+            .insert(canonical.to_ascii_lowercase(), canonical);
         self.plugins
             .insert(plugin_name, Box::new(PluginType::default()));
     }
 
     fn add_details_type_alias<DetailsType: prost::Name>(&mut self, package: &str) {
-        self.details_type_names
-            .insert(format!("{}.{}", package, DetailsType::NAME).to_ascii_lowercase());
+        self.details_type_names.insert(
+            format!("{}.{}", package, DetailsType::NAME).to_ascii_lowercase(),
+            DetailsType::full_name(),
+        );
     }
 
     /// Create a registry with builtin and startup-registered plugins.
@@ -252,12 +508,8 @@ impl IndexPluginRegistry {
         let mut registry = Self::with_builtin_plugins();
         // Freeze atomically with registration, but run plugin constructors
         // outside the lock so they cannot deadlock registration.
-        let installers = PLUGIN_REGISTRATIONS
-            .lock()
-            .expect("scalar index plugin registration lock poisoned")
-            .freeze();
-        for installer in installers {
-            installer(&mut registry);
+        for plugin in &frozen_registrations().plugins {
+            (plugin.install)(&mut registry);
         }
         install(&mut registry);
 
@@ -269,21 +521,14 @@ impl IndexPluginRegistry {
     }
 
     fn with_builtin_plugins() -> Self {
+        ensure_table_details_capabilities_registered();
         let mut registry = Self {
             plugins: HashMap::new(),
-            details_type_names: HashSet::new(),
+            details_type_names: HashMap::new(),
         };
-        registry.add_plugin::<pbold::BTreeIndexDetails, BTreeIndexPlugin>();
-        registry.add_plugin::<pbold::BitmapIndexDetails, BitmapIndexPlugin>();
-        registry.add_plugin::<pbold::LabelListIndexDetails, LabelListIndexPlugin>();
-        registry.add_plugin::<pbold::NGramIndexDetails, NGramIndexPlugin>();
-        registry.add_plugin::<pbold::ZoneMapIndexDetails, ZoneMapIndexPlugin>();
-        registry.add_plugin::<pb::BloomFilterIndexDetails, BloomFilterIndexPlugin>();
-        registry.add_plugin::<pbold::InvertedIndexDetails, InvertedIndexPlugin>();
-        registry.add_plugin::<pb::JsonIndexDetails, JsonIndexPlugin>();
-        registry.add_plugin::<pb::ListElementIndexDetails, ListElementIndexPlugin>();
-        registry.add_plugin::<pb::FmIndexDetails, FMIndexPlugin>();
-        registry.add_plugin::<pb::MinHashLshIndexDetails, MinHashLshIndexPlugin>();
+        for index in BUILTIN_SCALAR_INDICES {
+            (index.install)(&mut registry);
+        }
 
         // Lance 0.36 released these scalar detail messages in the index package.
         // Register only those historical identities, not arbitrary packages
@@ -306,14 +551,33 @@ impl IndexPluginRegistry {
     /// message name after the final slash. The table format requires index type
     /// URL comparisons to be case-insensitive.
     pub fn supports_details(&self, details: &prost_types::Any) -> bool {
-        let Some((_, details_type_name)) = details.type_url.rsplit_once('/') else {
-            return false;
-        };
-        if details_type_name.is_empty() || details_type_name.starts_with('.') {
-            return false;
-        }
+        self.canonical_details_type_name(&details.type_url)
+            .is_some()
+    }
+
+    /// Return the canonical protobuf message name for a registered type URL.
+    /// An authority or an explicitly registered alias does not change this identity.
+    pub fn canonical_details_type_name(&self, type_url: &str) -> Option<&str> {
+        let name = index_details_type_name(type_url)?;
         self.details_type_names
-            .contains(&details_type_name.to_ascii_lowercase())
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// The names of the registered plugins, sorted.
+    pub fn plugin_names(&self) -> Vec<&str> {
+        let mut names = self
+            .plugins
+            .values()
+            .map(|plugin| plugin.name())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    }
+
+    /// Iterate over all registered scalar index plugins.
+    pub fn plugins(&self) -> impl Iterator<Item = &dyn ScalarIndexPlugin> {
+        self.plugins.values().map(Box::as_ref)
     }
 
     /// Get an index plugin suitable for training an index with the given parameters
@@ -348,6 +612,7 @@ impl IndexPluginRegistry {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Barrier;
 
     use arrow_schema::{DataType, Field};
@@ -379,14 +644,61 @@ mod tests {
     }
 
     #[test]
+    fn test_builtin_scalar_manifest_metadata_matches_registry() {
+        let registry = IndexPluginRegistry::with_builtin_plugins();
+        assert_eq!(BUILTIN_SCALAR_INDICES.len(), registry.plugins.len());
+        for (name, plugin) in &registry.plugins {
+            assert_eq!(
+                builtin_scalar_index_version(name),
+                Some(plugin.version()),
+                "{name}"
+            );
+            let builtin = BUILTIN_SCALAR_INDICES
+                .iter()
+                .find(|entry| entry.plugin_name == name)
+                .expect(name);
+            assert_eq!(
+                builtin.capabilities.row_address_version,
+                plugin
+                    .row_address_version()
+                    .and_then(|v| i32::try_from(v).ok()),
+                "{name} row_address_version"
+            );
+            assert_eq!(
+                builtin.capabilities.supports_eager_remap,
+                plugin.supports_eager_remap(),
+                "{name} supports_eager_remap"
+            );
+        }
+
+        let mut details_names = HashSet::new();
+        for index in BUILTIN_SCALAR_INDICES {
+            for package in [index.details_package, V036_SCALAR_DETAILS_PACKAGE] {
+                let details_name = format!("{package}.{}", index.details_name);
+                if builtin_scalar_details_are_known(&details_name) {
+                    details_names.insert(details_name.to_ascii_lowercase());
+                }
+            }
+        }
+        assert_eq!(
+            details_names,
+            registry
+                .details_type_names
+                .keys()
+                .cloned()
+                .collect::<HashSet<_>>()
+        );
+    }
+
+    #[test]
     fn test_external_registration_installs_name_and_details() {
         let mut registrations = PluginRegistrations::default();
         let mut registry = IndexPluginRegistry::with_builtin_plugins();
         registrations
             .register::<ExampleIndexDetails, ZoneMapIndexPlugin>(&registry)
             .unwrap();
-        for install in registrations.freeze() {
-            install(&mut registry);
+        for plugin in registrations.freeze().plugins {
+            (plugin.install)(&mut registry);
         }
         assert!(registry.get_plugin_by_name("EXAMPLE").is_ok());
         let details = prost_types::Any::from_msg(&ExampleIndexDetails {}).unwrap();
@@ -510,9 +822,9 @@ mod tests {
             }
         });
         barrier.wait();
-        let installers = registrations.lock().unwrap().freeze();
+        let plugins = registrations.lock().unwrap().freeze().plugins;
         let result = register.join().unwrap();
-        assert_eq!(installers.len(), usize::from(result.is_ok()));
+        assert_eq!(plugins.len(), usize::from(result.is_ok()));
         if let Err(err) = result {
             assert!(matches!(err, Error::InvalidInput { .. }));
             assert!(err.to_string().contains("before the first plugin registry"));
@@ -523,7 +835,7 @@ mod tests {
     fn test_external_registration_rejects_late_registration() {
         let mut registrations = PluginRegistrations::default();
         let builtins = IndexPluginRegistry::with_builtin_plugins();
-        assert!(registrations.freeze().is_empty());
+        assert!(registrations.freeze().plugins.is_empty());
         let err = registrations
             .register::<ExampleIndexDetails, ZoneMapIndexPlugin>(&builtins)
             .unwrap_err();
@@ -600,5 +912,35 @@ mod tests {
                 value: Vec::new(),
             }));
         }
+    }
+
+    #[test]
+    fn test_plugin_details_capabilities_bridge_serves_builtins_from_lance_index() {
+        ensure_table_details_capabilities_registered();
+        let btree_caps = plugin_details_capabilities("/lance.table.BTreeIndexDetails").unwrap();
+        assert_eq!(
+            btree_caps.row_address_version,
+            Some(BTREE_ROW_ADDR_DOMAIN_VERSION as i32)
+        );
+        assert!(btree_caps.supports_eager_remap);
+        assert!(plugin_details_capabilities("/example.UnknownIndexDetails").is_none());
+    }
+
+    #[test]
+    fn test_custom_plugin_with_underscore_remains_reachable() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct CustomDetails {}
+        impl prost::Name for CustomDetails {
+            const NAME: &'static str = "Foo_BarIndexDetails";
+            const PACKAGE: &'static str = "example.index";
+        }
+
+        let registry = IndexPluginRegistry::with_default_plugins_and(|registry| {
+            registry.add_plugin::<CustomDetails, BTreeIndexPlugin>();
+        });
+        let details = prost_types::Any::from_msg(&CustomDetails {}).unwrap();
+        assert!(registry.supports_details(&details));
+        assert!(registry.get_plugin_by_name("foo_bar").is_ok());
+        assert!(registry.get_plugin_by_details(&details).is_ok());
     }
 }

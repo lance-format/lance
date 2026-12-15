@@ -22,8 +22,8 @@
 //! A pass-through node is one the rule can rebuild over the narrowed read
 //! without changing any value the take later fetches:
 //!
-//! - a [`ProjectionExec`] that only selects columns, narrowed to the columns
-//!   the read still has;
+//! - a [`ProjectionExec`] that selects or renames columns;
+//! - a deterministic [`FilterExec`], whose predicate columns stay in the read;
 //! - a [`RepartitionExec`] that does not hash (hash partitioning holds column
 //!   indices into the wide schema);
 //! - a [`CoalescePartitionsExec`] or [`CooperativeExec`];
@@ -36,8 +36,8 @@
 //! A [`TakeExec`] or row-stream [`FilteredReadExec`] in the chain (the
 //! scanner's own late materialization behind a filter) is dropped: the take
 //! above the sort fetches its columns instead.
-//! Row-stream reads with a physical row selection prevent the rewrite, since
-//! dropping them would remove a restriction that must apply before sorting.
+//! Row-stream reads with a physical row selection or fragment scope prevent the
+//! rewrite, since dropping them would remove a restriction that must apply before sorting.
 //!
 //! Rebuilding the read and fetching deferred columns can replace the planner's
 //! field metadata with the dataset's storage metadata. Projections under the new
@@ -52,10 +52,12 @@ use arrow_schema::{Fields, Schema as ArrowSchema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DFResult;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::replace_children_if_necessary;
@@ -64,13 +66,15 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
-use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
-use lance_core::ROW_ID;
+use datafusion_physical_expr::{
+    DynamicFilterTracking, LexOrdering, PhysicalExpr, PhysicalSortExpr,
+};
 use lance_core::datatypes::OnMissing;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::RowSetOps;
 
-use super::TakeExec;
 use super::filtered_read::FilteredReadExec;
+use super::{TakeExec, with_field_metadata};
 
 /// Decides whether a read may be narrowed. Returning `false` leaves the top-k
 /// over that read unchanged.
@@ -169,23 +173,45 @@ impl TopKLateMaterialization {
 
         let mut chain = Vec::new();
         let mut dropped_takes = Vec::new();
+        let mut augmented_fields = HashSet::new();
+        let mut output_blob_handling = None;
         let mut current = sort.input().clone();
         loop {
             if let Some(read) = current.downcast_ref::<FilteredReadExec>() {
                 if read.row_stream_input().is_none() {
                     break;
                 }
-                if read.options().physical_row_addr_prefilter.is_some() {
-                    return Err("row-stream read has a physical row selection".into());
+                if read.options().physical_row_addr_prefilter.is_some()
+                    || read.options().fragments.is_some()
+                {
+                    return Err("row-stream read has a row selection".into());
                 }
                 // Row-stream reads take every input row: their constructor
                 // rejects filters, scan ranges, and deleted rows, and the
-                // guard above excludes physical row selections.
+                // guard above excludes physical row selections and fragment scopes.
+                record_augmented_fields(&current, &mut augmented_fields);
+                // The scan can use descriptors for filtering while this take produces
+                // payload bytes. Keep the outermost take's requested representation.
+                output_blob_handling
+                    .get_or_insert_with(|| read.options().projection.blob_handling.clone());
                 dropped_takes.push(read.dataset().clone());
             } else if let Some(take) = current.downcast_ref::<TakeExec>() {
+                record_augmented_fields(&current, &mut augmented_fields);
                 dropped_takes.push(take.dataset().clone());
             } else {
                 self.check_pass_through(&current)?;
+                if let Some(projection) = current.downcast_ref::<ProjectionExec>() {
+                    for projected in projection.expr() {
+                        if augmented_fields.contains(&projected.alias)
+                            && projected
+                                .expr
+                                .downcast_ref::<Column>()
+                                .is_some_and(|column| column.name() != projected.alias)
+                        {
+                            return Err("a take adds fields to a renamed input column".into());
+                        }
+                    }
+                }
                 chain.push(current.clone());
             }
             let [child] = &current.children()[..] else {
@@ -221,15 +247,55 @@ impl TopKLateMaterialization {
         }
 
         let original = node.schema();
+        let mut output_sources = original
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        let mut read_columns = sort_column_names(sort.expr());
+        if let Some(merge) = merge {
+            read_columns.extend(sort_column_names(merge.expr()));
+        }
+        for node in &chain {
+            if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+                for name in read_columns.iter_mut().chain(&mut output_sources) {
+                    if let Some(projected) =
+                        projection.expr().iter().find(|expr| &expr.alias == name)
+                        && let Some(column) = projected.expr.downcast_ref::<Column>()
+                    {
+                        *name = column.name().to_string();
+                    }
+                }
+            } else if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                read_columns.extend(
+                    collect_columns(filter.predicate())
+                        .into_iter()
+                        .map(|column| column.name().to_string()),
+                );
+            }
+        }
+        let has_aliases = original
+            .fields()
+            .iter()
+            .zip(&output_sources)
+            .any(|(field, source)| field.name() != source);
         let full = &read.options().projection;
+        let source_schema = ArrowSchema::new(
+            original
+                .fields()
+                .iter()
+                .zip(&output_sources)
+                .map(|(field, source)| field.as_ref().clone().with_name(source.clone()))
+                .collect::<Vec<_>>(),
+        );
         let wanted = dataset
             .empty_projection()
-            .union_arrow_schema(&original, OnMissing::Ignore)
+            .union_arrow_schema(&source_schema, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
-            .with_blob_handling(full.blob_handling.clone());
+            .with_blob_handling(output_blob_handling.unwrap_or_else(|| full.blob_handling.clone()));
         let mut narrow = dataset
             .empty_projection()
-            .union_columns(sort_column_names(sort.expr()), OnMissing::Ignore)
+            .union_columns(read_columns, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
             .with_row_id();
         narrow.with_row_addr = full.with_row_addr;
@@ -241,7 +307,8 @@ impl TopKLateMaterialization {
         for node in chain.iter().rev() {
             input = rebuild(node, input)?;
         }
-        let input = with_field_metadata(input, &sort.input().schema())?;
+        let input =
+            with_field_metadata(input, &sort.input().schema()).map_err(|e| e.to_string())?;
 
         let schema = input.schema();
         let mut top: Arc<dyn ExecutionPlan> = Arc::new(
@@ -256,11 +323,25 @@ impl TopKLateMaterialization {
             );
         }
 
+        if has_aliases {
+            // The take fetches by dataset column name. Keep the surviving sort
+            // columns under their source names until the final projection.
+            let schema = top.schema();
+            let mut seen = HashSet::new();
+            let available = original
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .zip(output_sources.iter().map(String::as_str))
+                .chain([(ROW_ID, ROW_ID)])
+                .filter(|(name, source)| schema.index_of(name).is_ok() && seen.insert(*source));
+            top = project(top, available)?;
+        }
         let take = TakeExec::try_new(dataset, top, wanted)
             .map_err(|e| e.to_string())?
             .ok_or("the sort reads every output column")?;
         // Reapplied wrappers restore the schema's own metadata.
-        let mut output = select_columns(Arc::new(take), original.fields())?;
+        let mut output = select_columns_from(Arc::new(take), original.fields(), &output_sources)?;
         for node in chain.iter().rev().filter(|node| rewrites_metadata(node)) {
             output = replace_children_if_necessary(node.clone(), vec![output])
                 .map_err(|e| e.to_string())?;
@@ -287,16 +368,36 @@ impl TopKLateMaterialization {
             return decline("has a fetch");
         }
         if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+            let schema = projection.input().schema();
+            let mut names = HashSet::new();
             let selects_columns = projection.expr().iter().all(|projected| {
-                projected
-                    .expr
-                    .downcast_ref::<Column>()
-                    .is_some_and(|column| column.name() == projected.alias)
+                names.insert(&projected.alias)
+                    && projected
+                        .expr
+                        .downcast_ref::<Column>()
+                        .is_some_and(|column| {
+                            schema
+                                .index_of(column.name())
+                                .is_ok_and(|index| index == column.index())
+                                && (column.name() == projected.alias
+                                    || (!matches!(column.name(), ROW_ID | ROW_ADDR)
+                                        && !matches!(projected.alias.as_str(), ROW_ID | ROW_ADDR)))
+                        })
             });
             return if selects_columns {
                 Ok(())
             } else {
-                decline("computes or renames columns")
+                decline("computes columns or has ambiguous aliases")
+            };
+        }
+        if let Some(filter) = node.downcast_ref::<FilterExec>() {
+            return if filter.projection().is_none()
+                && !is_volatile(filter.predicate())
+                && !DynamicFilterTracking::classify(filter.predicate()).contains_dynamic_filter()
+            {
+                Ok(())
+            } else {
+                decline("has a projected, volatile, or dynamic filter")
             };
         }
         if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
@@ -331,6 +432,21 @@ impl TopKLateMaterialization {
             return decline("rewrites schema metadata and may reorder rows");
         }
         Ok(())
+    }
+}
+
+/// A materializer can extend a projected struct with children from storage.
+fn record_augmented_fields(node: &Arc<dyn ExecutionPlan>, names: &mut HashSet<String>) {
+    let [child] = &node.children()[..] else {
+        return;
+    };
+    let input = child.schema();
+    for field in node.schema().fields() {
+        if let Ok(before) = input.field_with_name(field.name())
+            && before.data_type() != field.data_type()
+        {
+            names.insert(field.name().clone());
+        }
     }
 }
 
@@ -380,33 +496,66 @@ fn rebuild(
     input: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>, String> {
     if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
-        // Keep the selected columns the narrowed read still has, plus the row id.
+        // Keep the original order where possible. Narrowing can move sort columns
+        // below a dropped take, so an earlier projection must also carry those
+        // newly available columns through to the sort.
         let schema = input.schema();
-        let kept = projection
+        let mut kept = projection
             .expr()
             .iter()
-            .map(|projected| projected.alias.as_str())
-            .filter(|name| *name != ROW_ID && schema.index_of(name).is_ok())
-            .chain([ROW_ID])
+            .filter_map(|projected| {
+                let column = projected.expr.downcast_ref::<Column>()?;
+                (column.name() != ROW_ID && schema.index_of(column.name()).is_ok())
+                    .then_some((column.name(), projected.alias.as_str()))
+            })
+            .chain([(ROW_ID, ROW_ID)])
             .collect::<Vec<_>>();
+        for field in schema.fields() {
+            if !kept.iter().any(|(_, alias)| *alias == field.name()) {
+                kept.push((field.name(), field.name()));
+            }
+        }
         return project(input, kept);
+    }
+    if let Some(filter) = node.downcast_ref::<FilterExec>() {
+        // Predicates such as arrow_metadata read field metadata from their input.
+        let original = filter.input().schema();
+        let input = with_field_metadata(input, &original).map_err(|e| e.to_string())?;
+        let narrowed = input.schema();
+        for column in collect_columns(filter.predicate()) {
+            let before = original.fields().get(column.index());
+            let after = narrowed.field_with_name(column.name()).ok();
+            // Reading a whole struct in place of a partial projection can
+            // change predicates that inspect the input type, even if the
+            // column is dropped before the sort.
+            if before.map(AsRef::as_ref) != after {
+                return Err(format!("narrowing changes filter column {}", column.name()));
+            }
+        }
+        let predicate = reassign_expr_columns(filter.predicate().clone(), &narrowed)
+            .map_err(|e| e.to_string())?;
+        let rebuilt = FilterExec::try_new(predicate, input)
+            .and_then(|rebuilt| rebuilt.with_default_selectivity(filter.default_selectivity()))
+            .and_then(|rebuilt| rebuilt.with_batch_size(filter.batch_size()))
+            .map_err(|e| e.to_string())?;
+        return Ok(Arc::new(rebuilt));
     }
     replace_children_if_necessary(node.clone(), vec![input]).map_err(|e| e.to_string())
 }
 
-/// Select `names` from `input`, in that order.
+/// Select and rename columns from the input.
 fn project<'a>(
     input: Arc<dyn ExecutionPlan>,
-    names: impl IntoIterator<Item = &'a str>,
+    columns: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<Arc<dyn ExecutionPlan>, String> {
     let schema = input.schema();
-    let columns = names
+    let columns = columns
         .into_iter()
-        .map(|name| {
+        .map(|(name, alias)| {
             let index = schema.index_of(name).map_err(|e| e.to_string())?;
             Ok((
                 Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>,
-                name.to_string(),
+                alias.to_string(),
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -415,45 +564,19 @@ fn project<'a>(
     ))
 }
 
-/// Copy field metadata by name from `original`, leaving unmatched input fields
-/// unchanged.
-fn with_field_metadata(
-    input: Arc<dyn ExecutionPlan>,
-    original: &ArrowSchema,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let schema = input.schema();
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| match original.field_with_name(field.name()) {
-            Ok(original_field) => Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_metadata(original_field.metadata().clone()),
-            ),
-            Err(_) => field.clone(),
-        })
-        .collect::<Fields>();
-    if &fields == schema.fields() {
-        return Ok(input);
-    }
-    select_columns(input, &fields)
-}
-
-/// Select `fields` from `input` by name. Each column keeps its type from
-/// `input` and takes its field metadata from `fields`.
-fn select_columns(
+fn select_columns_from(
     input: Arc<dyn ExecutionPlan>,
     fields: &Fields,
+    sources: &[String],
 ) -> Result<Arc<dyn ExecutionPlan>, String> {
     let schema = input.schema();
     let columns = fields
         .iter()
-        .map(|field| {
-            let index = schema.index_of(field.name()).map_err(|e| e.to_string())?;
+        .zip(sources)
+        .map(|(field, source)| {
+            let index = schema.index_of(source).map_err(|e| e.to_string())?;
             Ok((
-                Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new(source, index)) as Arc<dyn PhysicalExpr>,
                 field.name().clone(),
             ))
         })
@@ -507,6 +630,7 @@ fn max_rows(read: &FilteredReadExec) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::cast::AsArray;
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray,
     };
@@ -516,8 +640,9 @@ mod tests {
     use datafusion::execution::TaskContext;
     use datafusion::logical_expr::when;
     use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::execution_plan::reset_plan_states;
     use datafusion::prelude::{SessionContext, col as logical_col, lit};
-    use datafusion_functions::core::expr_fn::arrow_metadata;
+    use datafusion_functions::core::expr_fn::{arrow_metadata, arrow_typeof};
     use datafusion_physical_expr::expressions::{col, is_null};
     use rstest::rstest;
 
@@ -615,6 +740,18 @@ mod tests {
         }
     }
 
+    /// Select fields by name and use the supplied field metadata.
+    fn select_columns(
+        input: Arc<dyn ExecutionPlan>,
+        fields: &Fields,
+    ) -> Result<Arc<dyn ExecutionPlan>, String> {
+        let sources = fields
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        select_columns_from(input, fields, &sources)
+    }
+
     /// `SELECT names FROM input`.
     fn select(input: Arc<dyn ExecutionPlan>, names: &[&str]) -> Arc<dyn ExecutionPlan> {
         let schema = input.schema();
@@ -685,6 +822,255 @@ mod tests {
         assert_eq!(run(rewritten).await, expected);
     }
 
+    #[tokio::test]
+    async fn retains_caller_width_for_the_sort_key() {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_file::version::LanceFileVersion;
+
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::dataset::scanner::DecodedColumnWidths;
+        use crate::session::Session;
+
+        const WIDTH: u64 = 128 * 1024;
+        let dir = TempStrDir::default();
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("value", Utf8, ["d", "c", "b", "a"])
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(Session::default().with_read_memory_limit(16 * 1024 * 1024));
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+                .with_session(session.clone())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let mut widths = DecodedColumnWidths::default();
+        widths
+            .insert(dataset.schema().field("value").unwrap(), WIDTH as f64)
+            .unwrap();
+        let read = Arc::new(
+            FilteredReadExec::try_new(
+                dataset.clone(),
+                FilteredReadOptions::basic_full_read(&dataset),
+                None,
+            )
+            .unwrap()
+            .with_decoded_column_widths(widths),
+        );
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("value", &read.schema()).unwrap(),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ordering, read).with_fetch(Some(1)));
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+
+        assert_eq!(reads(&rewritten), [["value", "_rowid"]]);
+        let result = run(rewritten).await;
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(
+            result["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            3
+        );
+        assert_eq!(result["value"].as_string::<i32>().value(0), "a");
+        let budget = session.read_budget().unwrap().stats();
+        assert!(budget.peak_reserved_bytes >= WIDTH, "{budget:?}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preserves_aliases_and_filter_columns(#[values(false, true)] is_partitioned: bool) {
+        let dataset = dataset(true, true).await;
+        let input = read(&dataset, false, &["key", "wide", "other"]);
+        // Shadow a dataset column with an alias. The take must fetch the
+        // deferred string from `wide`, even though the sort output is `wide`.
+        let input = project(
+            input,
+            [("key", "wide"), ("wide", "payload"), ("other", "other")],
+        )
+        .unwrap();
+        let fields = Fields::from(
+            input
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    if field.name() == "other" {
+                        Arc::new(field.as_ref().clone().with_metadata(
+                            std::collections::HashMap::from([(
+                                "scope".to_string(),
+                                "query".to_string(),
+                            )]),
+                        ))
+                    } else {
+                        field.clone()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let input = select_columns(input, &fields).unwrap();
+        let schema: DFSchema = input.schema().as_ref().clone().try_into().unwrap();
+        let predicate = SessionContext::new()
+            .create_physical_expr(
+                logical_col("other")
+                    .lt(lit(80))
+                    .and(arrow_metadata(vec![logical_col("other"), lit("scope")]).eq(lit("query"))),
+                &schema,
+            )
+            .unwrap();
+        let input = Arc::new(FilterExec::try_new(predicate, input).unwrap());
+        let input = select(input, &["payload", "wide"]);
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("wide", &input.schema()).unwrap(),
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        )])
+        .unwrap();
+        let plan = top_k_by(input, ordering, is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+        assert_eq!(reads(&rewritten), [["key", "other", ROW_ID]]);
+        assert_eq!(rewritten.schema(), plan.schema());
+        let expected = run(plan).await;
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![6, 5, 4]));
+        assert_eq!(&expected["wide"], &keys);
+        assert_eq!(run(rewritten).await, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preserves_explicit_take_row_addresses(
+        #[values(false, true)] is_partitioned: bool,
+        #[values(false, true)] is_row_stream: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("key", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            ("target", UInt64, [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]),
+            (
+                "wide",
+                Utf8,
+                ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+            )
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let input = read(&dataset, false, &["key", "target"]);
+        let input = project(input, [("key", "key"), ("target", ROW_ADDR)]).unwrap();
+        let wanted = dataset
+            .empty_projection()
+            .union_columns(["wide"], OnMissing::Error)
+            .unwrap();
+        let materialized: Arc<dyn ExecutionPlan> = if is_row_stream {
+            Arc::new(
+                FilteredReadExec::try_new(
+                    dataset.clone(),
+                    FilteredReadOptions::new(wanted),
+                    Some(input),
+                )
+                .unwrap(),
+            )
+        } else {
+            Arc::new(
+                TakeExec::try_new(dataset.clone(), input, wanted)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let plan = top_k(materialized, is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+        assert!(Arc::ptr_eq(&rewritten, &plan));
+        let expected = run(plan).await;
+        let payload: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        assert_eq!(&expected["wide"], &payload);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preserves_struct_fields_added_by_take(#[values(false, true)] is_partitioned: bool) {
+        let fields = Fields::from(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Int32, true),
+        ]);
+        let make_struct = |offset| {
+            Arc::new(StructArray::new(
+                fields.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values((0..10).map(|i| i + offset))),
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..10).map(|i| i + offset + 10),
+                    )),
+                ],
+                None,
+            )) as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([
+            (
+                "key",
+                Arc::new(Int32Array::from_iter_values(0..10)) as ArrayRef,
+            ),
+            ("s", make_struct(100)),
+            ("t", make_struct(200)),
+        ])
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_projection(
+            dataset
+                .empty_projection()
+                .union_columns(["key", "s.y"], OnMissing::Error)
+                .unwrap()
+                .with_row_id(),
+        );
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(FilteredReadExec::try_new(dataset.clone(), options, None).unwrap());
+        let input = project(input, [("key", "key"), ("s", "t"), (ROW_ID, ROW_ID)]).unwrap();
+        let wanted = dataset
+            .empty_projection()
+            .union_columns(["t.x"], OnMissing::Error)
+            .unwrap();
+        let input = Arc::new(TakeExec::try_new(dataset, input, wanted).unwrap().unwrap());
+        let plan = top_k(input, is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+        assert!(Arc::ptr_eq(&rewritten, &plan));
+        let expected = run(plan).await;
+        let expected_x: ArrayRef = Arc::new(Int32Array::from(vec![209, 208, 207]));
+        assert_eq!(
+            expected["t"].as_struct().column_by_name("x").unwrap(),
+            &expected_x
+        );
+    }
+
     /// A take in the chain is the scanner's own late materialization of the
     /// filter; the rule drops it and takes those columns after the sort.
     #[tokio::test]
@@ -724,6 +1110,59 @@ mod tests {
             .unwrap();
         assert_eq!(takes, 1);
         assert_eq!(run(rewritten).await, run(plan).await);
+    }
+
+    #[rstest]
+    #[case::single(Some(vec![0]), &[8, 5, 3])]
+    #[case::multiple(Some(vec![0, 2]), &[8, 7, 6])]
+    #[case::empty(Some(vec![]), &[])]
+    #[case::unscoped(None, &[9, 8, 7])]
+    #[tokio::test]
+    async fn preserves_row_stream_fragment_scope(
+        #[case] fragment_indices: Option<Vec<usize>>,
+        #[case] expected_keys: &[i32],
+        #[values(false, true)] has_stable_row_ids: bool,
+        #[values(false, true)] is_partitioned: bool,
+    ) {
+        let dataset = dataset(has_stable_row_ids, false).await;
+        let projection = dataset
+            .empty_projection()
+            .union_columns(["key"], OnMissing::Error)
+            .unwrap()
+            .with_row_id();
+        let source: Arc<dyn ExecutionPlan> = Arc::new(
+            FilteredReadExec::try_new(dataset.clone(), FilteredReadOptions::new(projection), None)
+                .unwrap(),
+        );
+        let projection = dataset
+            .empty_projection()
+            .union_columns(["key", "wide", "other"], OnMissing::Error)
+            .unwrap();
+        let mut options = FilteredReadOptions::new(projection);
+        let has_scope = fragment_indices.is_some();
+        if let Some(indices) = fragment_indices {
+            options = options.with_fragments(Arc::new(
+                indices
+                    .into_iter()
+                    .map(|i| dataset.fragments()[i].clone())
+                    .collect(),
+            ));
+        }
+        let selected = FilteredReadExec::try_new(dataset, options, Some(source)).unwrap();
+        let plan = top_k(Arc::new(selected), is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+        if !has_scope {
+            assert!(!Arc::ptr_eq(&rewritten, &plan));
+        }
+        let expected = run(reset_plan_states(plan).unwrap()).await;
+        assert_eq!(
+            expected["key"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .as_ref(),
+            expected_keys,
+        );
+        assert_eq!(run(reset_plan_states(rewritten).unwrap()).await, expected);
     }
 
     #[cfg(feature = "substrait")]
@@ -834,7 +1273,10 @@ mod tests {
         let fields = ["key", "wide", ROW_ID].map(|name| {
             let field = schema.field_with_name(name).unwrap().clone();
             if name == ROW_ID {
-                field.with_metadata([("k".into(), "v".into())].into())
+                field.with_metadata(std::collections::HashMap::from([(
+                    "k".to_string(),
+                    "v".to_string(),
+                )]))
             } else {
                 field
             }
@@ -906,6 +1348,33 @@ mod tests {
         .await
         .unwrap();
         Arc::new(dataset)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn declines_a_filter_on_a_partial_struct(#[values(false, true)] is_partitioned: bool) {
+        let dataset = struct_dataset().await;
+        let scan = read(&dataset, false, &["s.y", "other", "t"]);
+        let schema: DFSchema = scan.schema().as_ref().clone().try_into().unwrap();
+        let predicate = SessionContext::new()
+            .create_physical_expr(arrow_typeof(logical_col("s")).not_like(lit("%x%")), &schema)
+            .unwrap();
+        let input = Arc::new(FilterExec::try_new(predicate, scan).unwrap());
+        let input = select(input, &["other", "t"]);
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("other", &input.schema()).unwrap(),
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        )])
+        .unwrap();
+        let plan = top_k_by(input, ordering, is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+
+        assert!(Arc::ptr_eq(&rewritten, &plan));
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![11, 10, 9]));
+        assert_eq!(&run(rewritten).await["other"], &keys);
     }
 
     /// The read holds only `s.y`, while a narrowed read holds whole columns.

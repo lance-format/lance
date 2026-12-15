@@ -272,13 +272,13 @@ impl GenerationWrite<'_> {
         index_details: prost_types::Any,
         index_version: i32,
     ) -> IndexMetadata {
-        IndexMetadata {
+        let mut metadata = IndexMetadata {
             uuid,
             name: self.name.to_string(),
             fields: field_ids,
             covering_fields: vec![],
             dataset_version: self.dataset.version().version,
-            fragment_bitmap: Some(self.dataset.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(self.dataset.table_state.fragment_bitmap.as_ref().clone()),
             index_details: Some(Arc::new(index_details)),
             index_version,
             created_at: Some(chrono::Utc::now()),
@@ -286,7 +286,11 @@ impl GenerationWrite<'_> {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
-        }
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        metadata.minor_version = crate::index::segment::written_minor_version(&metadata);
+        metadata
     }
 }
 
@@ -350,7 +354,7 @@ impl FlushOutcome {
 ///
 /// Inserts are serialized, but every other call may run alongside them, so an
 /// implementation synchronizes itself. A failed insert stops the writer.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait MemIndex: Send + Sync + std::fmt::Debug + Any {
     /// The columns this index covers, in the order the base-table index names
     /// them.
@@ -433,7 +437,7 @@ pub trait PrimaryKeyIndex: Send + Sync {
 /// A writer tells kinds apart by their Rust type and [`version`](Self::version),
 /// so whatever else decides how an index is built belongs in the params
 /// [`resolve`](Self::resolve) returns.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait MemIndexPlugin: Send + Sync + std::fmt::Debug + Any {
     /// A short name for plans and errors, for example `BTree`.
     fn name(&self) -> &str;
@@ -702,5 +706,41 @@ impl std::fmt::Debug for MemIndexSpec {
             .field("version", &self.plugin.version())
             .field("params", &self.params)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::segment::test_minor_version;
+    use arrow_array::{RecordBatchIterator, record_batch};
+    use lance_core::utils::tempfile::TempStrDir;
+
+    #[tokio::test]
+    async fn a_flushed_index_records_the_current_minor_version() {
+        let dir = TempStrDir::default();
+        let batch = record_batch!(("value", Int32, [1])).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &dir,
+            None,
+        )
+        .await
+        .unwrap();
+        let object_store = dataset.object_store(None).await.unwrap();
+        let path = Path::from("generation");
+        let generation = GenerationWrite {
+            path: &path,
+            object_store: &object_store,
+            dataset: &dataset,
+            total_rows: 1,
+            name: "idx",
+            storage_version: ConcreteFileVersion::V2_1,
+        };
+        test_minor_version::set(2);
+        let details =
+            prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap();
+        let metadata = generation.index_metadata(Uuid::new_v4(), vec![0], details, 1);
+        assert_eq!(metadata.minor_version, 2);
     }
 }
