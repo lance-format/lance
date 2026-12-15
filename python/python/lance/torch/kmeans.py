@@ -326,7 +326,10 @@ class KMeans:
         """Return a cluster ID per row, with -1 for null fixed-size lists."""
         assert self.centroids is not None
 
-        ids = self._transform(self._to_tensor(data))[0]
+        # Only integer IDs are returned. Autograd cannot save inference-mode
+        # centroids for backward when the input requires gradients.
+        with torch.no_grad():
+            ids = self._transform(self._to_tensor(data))[0]
         if isinstance(data, pa.FixedSizeListArray) and data.null_count:
             # The child values used for distance computation do not carry the
             # parent list's validity bitmap.

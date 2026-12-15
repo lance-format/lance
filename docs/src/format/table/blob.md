@@ -163,6 +163,34 @@ Both Managed kinds use a non-empty canonical relative `blob_uri`: no `://`,
 backslashes, leading or trailing slash, empty components, or `.` or `..`
 components.
 
+Every Managed reference must use one of these canonical payload paths
+relative to the resolved base.
+
+- `_blobs/<path>.blob`, including nested object names.
+- An adopted sidecar, `data/<stem>/<encoded_blob_id>.blob` at a dataset
+  root or `<stem>/<encoded_blob_id>.blob` at a non-dataset base. The encoded
+  ID is exactly 32 binary digits with at least one `1`, as specified in [Sidecar Resolution](#sidecar-resolution).
+- The transitional upload path `_blobs/<namespace>/<attempt>/<object>.payload`.
+
+Every top-level directory beginning with `_` except `_blobs/` is reserved,
+including `_versions/`, `_indices/`, `_deletions/`, `_transactions/` and `_fri/`.
+
+Registering a base inside the owning table root for Managed payloads is
+unsupported. Writers and committers must reject Managed references to such
+bases even when `blob_uri` is canonical relative to the base. For a table
+rooted at `T`, base `T/_blobs` is invalid both for `receipt.blob` and for
+`_blobs/<uuid>.blob` written via `target_bases`. Use base `T` with `blob_uri`
+`_blobs/receipt.blob` for the first object.
+
+Cleanup must validate Managed paths and base bindings in all participating
+snapshots, including every branch in a cleanup cascade. If any Managed path
+is noncanonical or any Managed reference uses a registered base nested inside
+the owning table root, cleanup must report an error and abort the entire
+operation before deleting anything, even if only an older snapshot contains
+the invalid reference.
+
+Resolve the base according to the descriptor kind.
+
 - **Kind 4:** locate the row's fragment and the `DataFile` supplying the blob
   field. Use that file's `base_id` binding, or the current dataset root if absent.
 - **Kind 5:** use the descriptor's `blob_id` binding in `manifest.base_paths`.
@@ -288,10 +316,21 @@ placement for Lance-owned payloads.
 ### Garbage Collection
 
 Protected snapshots include the latest version, retained history, tags, and
-branch references under the table's cleanup policy. Managed liveness is the
-union of references from their live rows. Cleanup follows each snapshot's
-schema, descriptor files, deletion state, and base bindings, including nested
-fields. It needs no payload reads or per-object manifest inventory.
+branch references, including untagged descendants using parent storage.
+Managed liveness is the
+union of references in active physical file-column pairs across those snapshots.
+For each Blob v2 leaf in the snapshot schema, including leaves under Struct,
+List and LargeList, follow its physical column mapping in every base data file
+and overlay that contains the field. Resolve descriptors with that snapshot's
+base bindings. A missing mapping for such a field in a 2.2 or 2.3 file is an
+error. Earlier files and legacy Inline columns contribute no Managed references.
+
+Read all slots without applying deletion vectors or merging overlay coverage.
+A deletion vector alone leaves the payload readable with `include_deleted_rows`
+while the fragment is unchanged. Both `drop_columns` and `replace_column`
+immediately release the old mapping in the new snapshot, even if sibling
+columns keep the same file. Cleanup can reclaim exclusive objects once no
+protected snapshot uses that mapping or otherwise references those objects.
 
 Inline lifetime follows its data file. Packed and Dedicated sidecars remain
 protected by their owning data files, and adopted sidecars also remain
@@ -299,8 +338,17 @@ protected by Managed references. Any live range retains the whole object;
 removing the producing data file or deleting other ranges does not free it.
 External objects are never deleted by Lance.
 
+For a compliance purge, compact affected columns to remove deleted Inline
+values and release dedicated objects and fully dead packs. Ordinary compaction
+preserves the live ranges of a shared pack in place. Force pack evacuation
+(rewrite all surviving ranges into new objects) to purge holes in such packs.
+Remove tags and branches that pin the old data, expire the old snapshots, and
+run cleanup to remove the released objects and files.
+
 Cleanup may delete unreferenced objects only within its own storage namespace
-and under the rules for expired versions and uncommitted objects. References
+and under the rules for expired versions and uncommitted objects. An ambiguous
+store match protects a retained object but cannot prove that an object was
+committed in an expired version. References
 must be established before deletion; failures reading required manifests or
 descriptors must stop cleanup. Referencing another dataset's base does not grant
 deletion authority, and a missing source manifest does not prove descendant
@@ -312,10 +360,14 @@ A shallow clone preserves source locations, including kind 4's implicit base
 through `DataFile.base_id`. It relies on continued source retention, such as a
 source tag, and does not independently extend object lifetime.
 
-A deep clone copies Lance-owned payloads into destination storage. Local Managed
-objects keep their relative paths, allowing their descriptor files to be copied
-unchanged. Registered-base objects are copied and their references rebound to
-the destination. The clone must survive removal of the source dataset. External
+A deep clone guarantees payload fidelity only for rows live after applying
+source deletion vectors. Deleted slots may be blank in the clone and must not
+retain references to uncopied Managed objects in base files or overlays.
+The clone must validate Managed payload paths and base bindings even when
+copying descriptor files unchanged. Local Managed objects keep their relative
+paths, allowing files without deletions to be copied unchanged.
+Registered-base objects are copied and their references rebound to the
+destination. The clone must survive removal of the source dataset. External
 references remain externally owned in both clone modes.
 
 ## Capability and Compatibility

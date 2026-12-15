@@ -510,8 +510,7 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     ) -> Generator[lance.LanceFragment, None, None]:
         fragments = dataset.get_fragments()
         if self._randomize:
-            random.seed(self._seed + self._epoch)
-            random.shuffle(fragments)
+            random.Random(self._seed + self._epoch).shuffle(fragments)
         for idx in range(self._rank, len(fragments), self._world_size):
             yield fragments[idx]
 
@@ -599,6 +598,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         accumulated_batches = []
         rows_accumulated = 0
         rows_to_skip = self._rank
+        indices = None
         for batch in dataset.scanner(
             columns=columns,
             batch_readahead=batch_readahead,
@@ -611,12 +611,14 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 rows_to_skip -= batch.num_rows
                 continue
             batch = batch.slice(rows_to_skip)
-            # Take every Nth row
-            indices = list(range(0, batch.num_rows, self._world_size))
+            # After slicing, each batch uses a prefix of the same strided indices.
+            positions = range(0, batch.num_rows, self._world_size)
+            if indices is None or len(indices) < len(positions):
+                indices = pa.array(list(positions), type=pa.int64())
             rows_to_skip = (
                 self._world_size - (batch.num_rows % self._world_size)
             ) % self._world_size
-            batch = batch.take(indices)
+            batch = batch.take(indices.slice(0, len(positions)))
 
             # Add to our collection
             rows_accumulated += batch.num_rows
@@ -729,8 +731,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         )
         if self._randomize:
             starts = list(starts)
-            random.seed(self._seed + self._epoch)
-            random.shuffle(starts)
+            random.Random(self._seed + self._epoch).shuffle(starts)
 
         if isinstance(columns, dict):
             # take_scan reads plain columns only; take evaluates the expressions.

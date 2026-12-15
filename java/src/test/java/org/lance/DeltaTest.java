@@ -16,6 +16,7 @@ package org.lance;
 import org.lance.delta.DatasetDelta;
 import org.lance.delta.DatasetDeltaBuilder;
 import org.lance.delta.DeltaScanOptions;
+import org.lance.update.UpdateParams;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -26,6 +27,7 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.ByteArrayReadableSeekableByteChannel;
@@ -38,6 +40,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /** Tests for Dataset.delta() Java interface bridging Rust semantics. */
@@ -221,6 +224,96 @@ public class DeltaTest {
   }
 
   @Test
+  public void testUpdatedRowsProjection(@TempDir Path tempDir) throws IOException {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      String uri = tempDir.resolve("delta_update_projection").toString();
+      Schema schema =
+          new Schema(
+              List.of(
+                  Field.notNullable("id", new ArrowType.Int(32, true)),
+                  Field.nullable("*", ArrowType.Utf8.INSTANCE)));
+      byte[] batch = writeBatch(allocator, schema, new int[] {1, 2}, new String[] {"a", "b"});
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayReadableSeekableByteChannel(batch), allocator);
+          ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+        Data.exportArrayStream(allocator, reader, stream);
+        Dataset.write().stream(stream).uri(uri).enableStableRowIds(true).execute().close();
+      }
+
+      try (Dataset base = Dataset.open(uri, allocator);
+          Dataset updated =
+              base.update(new UpdateParams(Map.of("id", "11")).withWhere("id = 1")).getDataset();
+          DatasetDelta delta = updated.delta(1L)) {
+        List<String> systemColumns =
+            List.of("_rowid", "_row_created_at_version", "_row_last_updated_at_version");
+        DeltaScanOptions projection =
+            DeltaScanOptions.builder().columns(List.of("*", "id")).build();
+        try (ArrowReader reader = delta.getUpdatedRows(projection)) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          Assertions.assertEquals(
+              List.of("*", "id", systemColumns.get(0), systemColumns.get(1), systemColumns.get(2)),
+              root.getSchema().getFields().stream()
+                  .map(Field::getName)
+                  .collect(Collectors.toList()));
+          Assertions.assertTrue(reader.loadNextBatch());
+          Assertions.assertEquals(1, root.getRowCount());
+          Assertions.assertEquals(11, ((IntVector) root.getVector("id")).get(0));
+          Assertions.assertEquals("a", root.getVector("*").getObject(0).toString());
+          Assertions.assertFalse(reader.loadNextBatch());
+        }
+        DeltaScanOptions star = DeltaScanOptions.builder().columns(List.of("*")).build();
+        try (ArrowReader reader = delta.getUpdatedRows(star)) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          Assertions.assertEquals(
+              List.of("*", systemColumns.get(0), systemColumns.get(1), systemColumns.get(2)),
+              root.getSchema().getFields().stream()
+                  .map(Field::getName)
+                  .collect(Collectors.toList()));
+          Assertions.assertTrue(reader.loadNextBatch());
+          Assertions.assertEquals(1, root.getRowCount());
+          Assertions.assertEquals("a", root.getVector("*").getObject(0).toString());
+          Assertions.assertFalse(reader.loadNextBatch());
+        }
+        try (ArrowReader reader = delta.getUpdatedRows()) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          Assertions.assertEquals(schema.getFields(), root.getSchema().getFields().subList(0, 2));
+          Assertions.assertEquals(5, root.getFieldVectors().size());
+          Assertions.assertTrue(reader.loadNextBatch());
+          Assertions.assertEquals(1, root.getRowCount());
+          Assertions.assertEquals(11, ((IntVector) root.getVector("id")).get(0));
+          Assertions.assertEquals("a", root.getVector("*").getObject(0).toString());
+          Assertions.assertFalse(reader.loadNextBatch());
+        }
+        DeltaScanOptions empty = DeltaScanOptions.builder().columns(List.of()).build();
+        try (ArrowReader reader = delta.getUpdatedRows(empty)) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          Assertions.assertEquals(
+              systemColumns,
+              root.getSchema().getFields().stream()
+                  .map(Field::getName)
+                  .collect(Collectors.toList()));
+          Assertions.assertTrue(reader.loadNextBatch());
+          Assertions.assertEquals(1, root.getRowCount());
+          Assertions.assertFalse(reader.loadNextBatch());
+        }
+        DeltaScanOptions unknown = DeltaScanOptions.builder().columns(List.of("missing")).build();
+        IllegalArgumentException error =
+            Assertions.assertThrows(
+                IllegalArgumentException.class, () -> delta.getUpdatedRows(unknown));
+        Assertions.assertTrue(
+            error.getMessage().contains("Column 'missing' not found in dataset version 2"));
+        Assertions.assertThrows(NullPointerException.class, () -> delta.getUpdatedRows(null));
+
+        delta.close();
+        IllegalArgumentException closed =
+            Assertions.assertThrows(
+                IllegalArgumentException.class, () -> delta.getUpdatedRows(projection));
+        Assertions.assertTrue(closed.getMessage().contains("DatasetDelta is closed"));
+      }
+    }
+  }
+
+  @Test
   public void testGetDeletedRowIds(@TempDir Path tempDir) throws IOException {
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       String uri = tempDir.resolve("delta_demo_delete").toString();
@@ -317,7 +410,7 @@ public class DeltaTest {
     }
   }
 
-  /** Helper: serialize a single Arrow batch with the given schema and (id, val) pairs. */
+  /** Serialize a single Arrow batch with the given schema and (id, string) pairs. */
   private static byte[] writeBatch(RootAllocator allocator, Schema schema, int[] ids, String[] vals)
       throws IOException {
     Assertions.assertEquals(ids.length, vals.length, "ids and vals must align");
@@ -325,7 +418,7 @@ public class DeltaTest {
     try {
       root.allocateNew();
       IntVector idVec = (IntVector) root.getVector("id");
-      VarCharVector valVec = (VarCharVector) root.getVector("val");
+      VarCharVector valVec = (VarCharVector) root.getVector(1);
       for (int i = 0; i < ids.length; i++) {
         idVec.setSafe(i, ids[i]);
         valVec.setSafe(i, vals[i].getBytes(java.nio.charset.StandardCharsets.UTF_8));

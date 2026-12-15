@@ -384,6 +384,7 @@ impl Writer {
         self.column_writers = encoder.field_encoders;
         self.column_metadata = vec![initial_column_metadata(); self.num_columns as usize];
         self.field_id_to_column_indices = encoder.field_id_to_column_index;
+        crate::blob_ref_summary::strip(&mut schema);
         self.schema_metadata
             .extend(std::mem::take(&mut schema.metadata));
         self.schema = Some(schema);
@@ -803,7 +804,10 @@ impl Writer {
     /// data has been written.  This method allows you to alter the schema metadata.  It
     /// must be called before `finish` is called.
     pub fn add_schema_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.schema_metadata.insert(key.into(), value.into());
+        let key = key.into();
+        if !key.starts_with(crate::blob_ref_summary::PREFIX) {
+            self.schema_metadata.insert(key, value.into());
+        }
     }
 
     /// Prepare the writer when column data and metadata were produced externally.
@@ -820,6 +824,7 @@ impl Writer {
         column_metadata: Vec<pbfile::ColumnMetadata>,
         rows_written: u64,
     ) {
+        crate::blob_ref_summary::strip(&mut schema);
         self.schema_metadata
             .extend(std::mem::take(&mut schema.metadata));
         self.schema = Some(schema);
@@ -1006,7 +1011,8 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
     // write global buffers (we write the schema here)
     let global_buffers = if write_schema {
         let schema_start = data.len() as u64;
-        let lance_schema = lance_core::datatypes::Schema::try_from(batch.schema.as_ref())?;
+        let mut lance_schema = lance_core::datatypes::Schema::try_from(batch.schema.as_ref())?;
+        crate::blob_ref_summary::strip(&mut lance_schema);
         let descriptor = Writer::make_file_descriptor(&lance_schema, batch.num_rows)?;
         let descriptor_bytes = descriptor.encode_to_vec();
         let descriptor_len = descriptor_bytes.len() as u64;

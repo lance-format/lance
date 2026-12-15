@@ -663,6 +663,23 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
             .checked_mul(8)
     }
 
+    fn decoded_bytes_from_range(
+        &self,
+        chunk_buffers: &[LanceBuffer],
+        num_values: u64,
+        range: std::ops::Range<u64>,
+    ) -> Option<u64> {
+        // FSST expands compressed bytes by at most 8x; scaling offset bytes too is conservative.
+        self.inner_decompressor
+            .decoded_bytes_from_range(chunk_buffers, num_values, range)?
+            .checked_mul(8)
+    }
+
+    fn stored_chunk_allocation_overhead(&self, num_values: u64) -> Option<u64> {
+        self.inner_decompressor
+            .stored_chunk_allocation_overhead(num_values)
+    }
+
     fn decoded_bytes_from_buffer_sizes(
         &self,
         buffer_sizes: &[u64],
@@ -841,6 +858,32 @@ mod tests {
             })),
         );
         assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[64], 0, 1), None);
+    }
+
+    #[test]
+    fn test_fsst_miniblock_range_estimate_generic_binary() {
+        let inner = BinaryMiniBlockDecompressor::from_variable(&metadata::Variable {
+            offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
+        })
+        .unwrap();
+        let decoder = FsstMiniBlockDecompressor::new(&metadata::Fsst::default(), Box::new(inner));
+        let buffers = [LanceBuffer::from(vec![0_u8; 6])];
+
+        // Generic binary layout cannot size chunks without knowing num_values.
+        assert_eq!(decoder.decoded_bytes_from_chunk(&buffers, 0, 2), None);
+        // Range sizing delegates to the generic binary inner decompressor and scales by 8x.
+        // 1 value of 3 compressed bytes + 2 u32 offsets (8 bytes) = 11 -> 88 bytes.
+        assert_eq!(
+            decoder.decoded_bytes_from_range(&buffers, 2, 1..2),
+            Some(88)
+        );
+        // 2 values of 6 compressed bytes + 3 u32 offsets (12 bytes) = 18 -> 144 bytes.
+        assert_eq!(
+            decoder.decoded_bytes_from_range(&buffers, 2, 0..2),
+            Some(144)
+        );
+        assert_eq!(decoder.decoded_bytes_from_range(&buffers, 2, 0..3), None);
+        assert_eq!(decoder.stored_chunk_allocation_overhead(2), Some(12));
     }
 
     #[rstest::rstest]

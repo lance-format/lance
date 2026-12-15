@@ -394,10 +394,20 @@ impl V2WriterAdapter {
 
     async fn finish_file_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         let result = async {
-            if let Some(pre) = self.preprocessor.as_mut() {
+            let summary = if let Some(pre) = self.preprocessor.as_mut() {
                 pre.finish().await?;
-            }
-            let write_result = self.writer.finish_with_metadata_size().await?;
+                pre.take_ref_summary()
+            } else {
+                None
+            };
+            let write_result = match summary {
+                Some(summary) => {
+                    self.writer
+                        .finish_with_managed_blob_ref_summary(&summary)
+                        .await?
+                }
+                None => self.writer.finish_with_metadata_size().await?,
+            };
             if let Some(promotion) = &self.promotion {
                 promotion.promote(write_result).await?;
             }

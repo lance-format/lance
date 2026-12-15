@@ -12,6 +12,7 @@ pub(crate) mod managed;
 mod materialize;
 mod prepared;
 mod read;
+mod ref_summary;
 mod rewrite;
 mod sidecar;
 mod types;
