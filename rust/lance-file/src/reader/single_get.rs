@@ -275,11 +275,20 @@ impl SingleGetIndex {
 pub(super) struct SliceEncodingsIo {
     base_offset: u64,
     data: Bytes,
+    stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 }
 
 impl SliceEncodingsIo {
-    pub(super) fn new(base_offset: u64, data: Bytes) -> Self {
-        Self { base_offset, data }
+    pub(super) fn new(
+        base_offset: u64,
+        data: Bytes,
+        stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Self {
+        Self {
+            base_offset,
+            data,
+            stats,
+        }
     }
 
     fn slice_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
@@ -318,6 +327,10 @@ impl SliceEncodingsIo {
 }
 
 impl EncodingsIo for SliceEncodingsIo {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.stats.clone()
+    }
+
     fn submit_request_or_sync(
         &self,
         ranges: Vec<Range<u64>>,
@@ -506,7 +519,7 @@ pub(super) mod tests {
             inner: Bytes::from_static(b"abcdefghij"),
             dropped: dropped.clone(),
         });
-        let io = SliceEncodingsIo::new(100, tracked);
+        let io = SliceEncodingsIo::new(100, tracked, None);
         let res = io.slice_ranges(&[102..105, 105..105, 108..110]).unwrap();
         assert_eq!(res[0], Bytes::from_static(b"cde"));
         assert_eq!(res[1], Bytes::new());
@@ -931,7 +944,7 @@ pub(super) mod tests {
                     2,
                     None,
                     FilterExpression::no_filter(),
-                    false,
+                    crate::reader::StreamMode::Default,
                 )
                 .await
                 .unwrap();
@@ -1424,7 +1437,7 @@ pub(super) mod tests {
                         );
                         assert_eq!(
                             g.compression.as_ref().unwrap().scheme(),
-                            lance_encoding::format::metadata::CompressionScheme::CompressionAlgorithmLz4
+                            lance_encoding::format::metadata::CompressionScheme::Lz4
                         );
                     }
                     Compression::ShiftedBitpacking(s) => {

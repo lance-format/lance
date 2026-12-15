@@ -655,6 +655,57 @@ impl<'a> CommitBuilder<'a> {
         cloned
     }
 
+    async fn bind_catalog(
+        table: &Arc<Table>,
+        handler: &Arc<dyn CommitHandler>,
+        read_version: u64,
+    ) -> Result<Arc<Table>> {
+        let mut table = table.clone();
+        // A one-commit decorator may delegate only publication and tag
+        // resolution. Keep the existing catalog responsible for reads.
+        if table.state.commit_handler.version_tag_resolver().is_none()
+            && handler.version_tag_resolver().is_some()
+        {
+            let table = Arc::make_mut(&mut table);
+            // A staged operation may have read another version through the
+            // original handler. Resolve that snapshot before switching catalogs
+            // so prepare_managed_history can compare it with the registered one.
+            if read_version != 0 && read_version != table.manifest.version {
+                table.view().ensure_branch_exists().await?;
+                let (manifest, location) =
+                    super::transactions::read_rebase_parent_manifest(table, read_version).await?;
+                table.set_manifest(Arc::new(manifest), location);
+            }
+            table.state.commit_handler = handler.clone();
+            table.state.clear_loaded_index_metadata();
+            table.refs = Refs::new(
+                table.state.object_store.clone(),
+                handler.clone(),
+                table.branch_location(),
+            );
+        }
+        Ok(table)
+    }
+
+    /// Bind the starting snapshot for both decision loops, including a callback
+    /// that returns without submitting a transaction.
+    #[doc(hidden)]
+    pub async fn decision_table(&self) -> Result<Table> {
+        let CommitDestination::Table(table) = &self.dest else {
+            return Err(Error::invalid_input(
+                "execute_with_decision requires a Table destination",
+            ));
+        };
+        let handler = table
+            .state
+            .resolve_commit_handler(self.commit_handler.as_ref())?;
+        let mut table = Arc::unwrap_or_clone(
+            Self::bind_catalog(table, &handler, table.manifest.version).await?,
+        );
+        super::transactions::prepare_managed_history(&mut table).await?;
+        Ok(table)
+    }
+
     /// Publish a transaction decided against the current table, re-running the
     /// callback on the advanced version when a pinned decision hits a
     /// concurrent commit within the attempt budget.
@@ -663,15 +714,11 @@ impl<'a> CommitBuilder<'a> {
         F: FnMut(Table) -> Fut,
         Fut: std::future::Future<Output = Result<CommitDecision>>,
     {
-        let Some(table) = self.dest.table() else {
-            return Err(Error::invalid_input(
-                "execute_with_decision requires a Table destination",
-            ));
-        };
+        let table = self.decision_table().await?;
         let manifest_config = self.manifest_config.clone();
         run_decision_loop(
             commit_attempt_budget(&self.commit_config),
-            table.clone(),
+            table,
             |table| table.manifest.version,
             decide,
             |table, prepared, max_retries, expected_latest_version| {
@@ -993,7 +1040,16 @@ impl<'a> CommitBuilder<'a> {
         *resolved_target = Some((object_store.clone(), base_path.clone()));
 
         let dest = match &self.dest {
-            CommitDestination::Table(dataset) => CommitDestination::Table(dataset.clone()),
+            CommitDestination::Table(dataset) => {
+                let version = if self.detached {
+                    dataset.manifest.version
+                } else {
+                    transaction.read_version
+                };
+                CommitDestination::Table(
+                    Self::bind_catalog(dataset, &commit_handler, version).await?,
+                )
+            }
             CommitDestination::Uri(uri) => {
                 // Check if it already exists.
                 let mut builder = TableBuilder::from_uri(uri)

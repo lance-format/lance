@@ -213,6 +213,9 @@ class _CleanupDataset(torch.utils.data.IterableDataset):
 
 def _async_lifecycle_scenario(scenario, start_method):
     multiprocessing.set_start_method(start_method, force=True)
+    # Initial worker readiness uses the supervisor's deadline: fresh interpreters
+    # must import PyTorch before entering the worker. Keep the operation-specific
+    # deadlines below once the worker is running.
     # Shorten only the grace period to exercise escalation. Keep production reap
     # waits: the OS may need more time to report process exit on a loaded runner.
     shutdown_timeout = (
@@ -341,7 +344,7 @@ def _async_lifecycle_scenario(scenario, start_method):
             with async_dataset(creator, queue_size=1, **options) as dataset:
                 dataset._start()
                 try:
-                    assert ready.wait(5), "Worker never began the read"
+                    assert ready.wait(), "Worker never began the read"
                     assert cache_path.is_dir()
                     native_join = dataset.worker.join
                     exit_codes = []
@@ -410,7 +413,9 @@ def _async_lifecycle_scenario(scenario, start_method):
             if scenario == "partial_transfer":
                 dataset._start()
                 # With no reader draining it, this frame cannot fit in the pipe.
-                assert dataset.queue._reader.poll(5), "Worker never began the transfer"
+                assert dataset.queue._reader.poll(None), (
+                    "Worker never began the transfer"
+                )
                 dataset.worker.kill()
                 dataset.worker.join(timeout=5)
                 assert not dataset.worker.is_alive()
@@ -438,7 +443,7 @@ def _async_lifecycle_scenario(scenario, start_method):
         dataset = AsyncDataset(creator, queue_size=1, shutdown_timeout=shutdown_timeout)
         try:
             dataset._start()
-            assert ready.wait(5), "Worker never reached the blocking operation"
+            assert ready.wait(), "Worker never reached the blocking operation"
             if scenario == "blocked_producer":
                 # Prove cancellation while cleanup is deliberately held open.
                 # Process teardown may exceed close()'s grace period under load.

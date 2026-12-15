@@ -2086,11 +2086,12 @@ mod tests {
     use super::*;
 
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Int32Type;
+    use arrow_array::types::{Int32Type, UInt32Type, UInt64Type};
     use arrow_array::{
         FixedSizeListArray, Int32Array, RecordBatch, RecordBatchIterator, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion::scalar::ScalarValue;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::ROW_ADDR;
     use lance_core::utils::tempfile::TempStrDir;
@@ -2113,7 +2114,7 @@ mod tests {
     };
     use crate::dataset::transaction::{Transaction, UpdateMode, UpdatedFragmentOffsets};
     use crate::dataset::write::CommitBuilder;
-    use crate::dataset::{UpdateBuilder, WriteParams};
+    use crate::dataset::{ColumnAlteration, NewColumnTransform, UpdateBuilder, WriteParams};
     use crate::index::CreateIndexBuilder;
     use crate::index::frag_reuse_reader::tests::{
         fixture_with_index, install, persist_fixture, prepare,
@@ -5592,6 +5593,515 @@ mod tests {
             results.push(ids);
         }
         assert_eq!(results[0], results[1], "{predicate}");
+    }
+
+    const VALUE_ZONES: &str = "value_zones";
+
+    /// Fragments 0 and 1 have separate segments. Fragment 2 predates seed
+    /// collection, while fragment 3 was appended with the index in place.
+    async fn zonemap_refresh_dataset(uri: &str, stable_ids: bool) -> Dataset {
+        let first = batch(0, 12);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(first.clone())], first.schema()),
+            uri,
+            Some(WriteParams {
+                enable_stable_row_ids: stable_ids,
+                ..params(4)
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&serde_json::json!({"rows_per_zone": 4, "use_seeds": true}));
+        let mut staged = Vec::new();
+        for id in [0, 1] {
+            staged.push(
+                CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::ZoneMap, &params)
+                    .name(VALUE_ZONES.to_string())
+                    .fragments(vec![id])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments(VALUE_ZONES, "value", staged)
+            .await
+            .unwrap();
+        append(&mut dataset, 4, 4).await;
+        dataset
+    }
+
+    #[rstest::rstest]
+    #[case::unsplit(false, None)]
+    #[case::split_stable_ids(true, Some(4))]
+    #[tokio::test]
+    async fn test_zonemap_refresh_excludes_concurrent_append(
+        #[case] stable_ids: bool,
+        #[case] task_rows: Option<u64>,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), stable_ids).await;
+        let options = OptimizeOptions::merge(2).max_rows_per_task(task_rows);
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let results = execute_plan(&dataset, &plan).await;
+        let mut writer = dataset.clone();
+        append(&mut writer, 4, 4).await;
+        commit_optimize_indices(&mut dataset, results, &options)
+            .await
+            .unwrap();
+
+        let mut latest = Dataset::open(dir.as_str()).await.unwrap();
+        let committed = segments(&latest, VALUE_ZONES).await;
+        assert_eq!(committed.len(), 1);
+        assert_eq!(coverage(&committed), RoaringBitmap::from_iter(0..4));
+        assert_eq!(
+            latest
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(ids_where(&latest, "value = 19").await, [19]);
+        assert_scalar_query_matches_scan(&latest, "value IS NULL").await;
+
+        let retry = OptimizeOptions::append().max_rows_per_task(Some(4));
+        let plan = plan_optimize_indices(&latest, &retry).await.unwrap();
+        assert_eq!(task_groups(&plan), [(0, vec![4])]);
+        latest.optimize_indices(&retry).await.unwrap();
+        let refreshed = segments(&latest, VALUE_ZONES).await;
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(coverage(&refreshed), RoaringBitmap::from_iter(0..5));
+        assert!(refreshed.iter().any(|s| s.uuid == committed[0].uuid));
+        assert!(
+            refreshed
+                .iter()
+                .any(|s| { s.fragment_bitmap.as_ref() == Some(&RoaringBitmap::from_iter([4])) })
+        );
+        assert_eq!(
+            latest
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            Some((ScalarValue::Int32(Some(0)), ScalarValue::Int32(Some(19))))
+        );
+        assert_scalar_query_matches_scan(&latest, "value >= 12").await;
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_refresh_after_concurrent_delete() {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), true).await;
+        let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let results = execute_plan(&dataset, &plan).await;
+        let mut writer = dataset.clone();
+        // Retire a whole fragment, a null in the scanned fragment and the
+        // maximum in the seeded one. Physical bounds can remain conservative.
+        writer
+            .delete("id BETWEEN 4 AND 7 OR id IN (10, 15)")
+            .await
+            .unwrap();
+        commit_optimize_indices(&mut dataset, results, &options)
+            .await
+            .unwrap();
+
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        let live = RoaringBitmap::from_iter([0, 2, 3]);
+        assert_eq!(*latest.table_state.fragment_bitmap, live);
+        assert_eq!(
+            coverage(&segments(&latest, VALUE_ZONES).await) & &live,
+            live
+        );
+        assert_eq!(ids_where(&latest, "value IS NULL").await, [3]);
+        assert_eq!(ids_where(&latest, "value >= 14").await, [14]);
+        let range = latest
+            .statistics()
+            .column_value_range("value")
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                range,
+                Some((ScalarValue::Int32(Some(min)), ScalarValue::Int32(Some(max))))
+                    if min <= 0 && max >= 14
+            ),
+            "{range:?}"
+        );
+        for predicate in ["value IS NULL", "value >= 4"] {
+            assert_scalar_query_matches_scan(&latest, predicate).await;
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::previously_indexed(0, 3)]
+    #[case::newly_scanned(2, 2)]
+    #[tokio::test]
+    async fn test_zonemap_refresh_with_concurrent_column_rewrite(
+        #[case] fragment: u64,
+        #[case] offset: u64,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), false).await;
+        // Both indices must publish coverage for the rewritten fragment in the
+        // same transaction, even though only one column changes.
+        CreateIndexBuilder::new(
+            &mut dataset,
+            &["id"],
+            IndexType::ZoneMap,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+        )
+        .name(SCALAR_INDEX.to_string())
+        .fragments(vec![0])
+        .await
+        .unwrap();
+        let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let results = execute_plan(&dataset, &plan).await;
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| r.segment.name.as_str())
+                .sorted()
+                .collect_vec(),
+            [SCALAR_INDEX, VALUE_ZONES]
+        );
+
+        // Replace a null with a value outside every old zone's range.
+        // Publish from the updated handle, keeping the plan's read version.
+        let mut dataset =
+            rewrite_values(dataset, dir.as_str(), fragment, &[offset], &[Some(1000)]).await;
+        commit_optimize_indices(&mut dataset, results, &options)
+            .await
+            .unwrap();
+
+        let mut latest = Dataset::open(dir.as_str()).await.unwrap();
+        let all = RoaringBitmap::from_iter(0..4);
+        let mut expected = all.clone();
+        expected.remove(fragment as u32);
+        assert_eq!(coverage(&segments(&latest, VALUE_ZONES).await), expected);
+        assert_eq!(coverage(&segments(&latest, SCALAR_INDEX).await), all);
+        assert_eq!(
+            latest
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            None
+        );
+        let id = (4 * fragment + offset) as i32;
+        assert_eq!(ids_where(&latest, "value = 1000").await, [id]);
+        assert_scalar_query_matches_scan(&latest, &format!("id = {id}")).await;
+        assert_scalar_query_matches_scan(&latest, "value IS NULL").await;
+
+        latest.optimize_indices(&options).await.unwrap();
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(coverage(&segments(&latest, VALUE_ZONES).await), all);
+        assert_eq!(
+            latest
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            Some((ScalarValue::Int32(Some(0)), ScalarValue::Int32(Some(1000))))
+        );
+        assert_scalar_query_matches_scan(&latest, "value = 1000").await;
+        assert_scalar_query_matches_scan(&latest, "value IS NULL").await;
+    }
+
+    #[rstest::rstest]
+    #[case::append_after_drop(0, false)]
+    #[case::merge_after_drop(2, false)]
+    #[case::append_after_recreate(0, true)]
+    #[case::merge_after_recreate(2, true)]
+    #[tokio::test]
+    async fn test_zonemap_refresh_conflicts_with_index_drop(
+        #[case] merge_count: usize,
+        #[case] recreate: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), false).await;
+        let options = OptimizeOptions::merge(merge_count);
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let results = execute_plan(&dataset, &plan).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].replaces.len(), merge_count);
+
+        let mut writer = dataset.clone();
+        writer.drop_index(VALUE_ZONES).await.unwrap();
+        if recreate {
+            // Same name, different field and zone boundaries.
+            writer
+                .create_index(
+                    &["id"],
+                    IndexType::ZoneMap,
+                    Some(VALUE_ZONES.into()),
+                    &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+                        .with_params(&serde_json::json!({"rows_per_zone": 2})),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        // Compare persisted metadata on both sides: the manifest stores
+        // creation timestamps at millisecond precision.
+        let before = Dataset::open(dir.as_str()).await.unwrap();
+        let expected = segments(&before, VALUE_ZONES).await;
+        assert_eq!(expected.len(), usize::from(recreate));
+        // A restarted driver may already see the new index. The results
+        // still belong to the version from which the workers built them.
+        if recreate {
+            dataset = before;
+        }
+        let error = commit_optimize_indices(&mut dataset, results, &options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("concurrent transaction CreateIndex"),
+            "{error}"
+        );
+
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.version_id(), writer.version_id());
+        assert_eq!(segments(&latest, VALUE_ZONES).await, expected);
+        assert_eq!(
+            latest
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            None
+        );
+        if recreate {
+            assert_scalar_query_matches_scan(&latest, "id = 10").await;
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::rename(true)]
+    #[case::drop(false)]
+    #[tokio::test]
+    async fn test_zonemap_refresh_follows_field_identity(#[case] rename: bool) {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), false).await;
+        let field_id = dataset.schema().field("value").unwrap().id;
+        let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let results = execute_plan(&dataset, &plan).await;
+        let mut writer = dataset.clone();
+        if rename {
+            writer
+                .alter_columns(&[ColumnAlteration::new("value".into()).rename("renamed".into())])
+                .await
+                .unwrap();
+        } else {
+            writer.drop_columns(&["value"]).await.unwrap();
+        }
+        // The old name now denotes a field whose range is disjoint from the old one.
+        writer
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("value".into(), "id + 100".into())]),
+                Some(vec!["id".into()]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(writer.schema().field("value").unwrap().id, field_id);
+
+        let committed = commit_optimize_indices(&mut dataset, results, &options).await;
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        let indices = segments(&latest, VALUE_ZONES).await;
+        if rename {
+            committed.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].keyed_field(), Some(field_id));
+            assert_eq!(coverage(&indices), RoaringBitmap::from_iter(0..4));
+            assert_scalar_query_matches_scan(&latest, "renamed IS NULL").await;
+        } else {
+            let error = committed.unwrap_err();
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { .. }),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("concurrent transaction Project"),
+                "{error}"
+            );
+            assert_eq!(latest.version_id(), writer.version_id());
+            assert!(indices.is_empty());
+        }
+        assert_eq!(
+            latest
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(ids_where(&latest, "value = 110").await, [10]);
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_refresh_replans_after_fragment_rewrite() {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), false).await;
+        let options = OptimizeOptions::append().max_rows_per_task(Some(4));
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let results = execute_plan(&dataset, &plan).await;
+        let mut writer = dataset.clone();
+        compact_files(
+            &mut writer,
+            CompactionOptions {
+                target_rows_per_fragment: 8,
+                defer_index_remap: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(writer.get_fragment(2).is_none());
+        assert!(writer.get_fragment(3).is_none());
+        let error = commit_optimize_indices(&mut dataset, results, &options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("concurrent transaction Rewrite"),
+            "{error}"
+        );
+
+        let mut latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.version_id(), writer.version_id());
+        latest.optimize_indices(&options).await.unwrap();
+        let indexed = coverage(&segments(&latest, VALUE_ZONES).await);
+        assert_eq!(indexed, *latest.table_state.fragment_bitmap);
+        assert_scalar_query_matches_scan(&latest, "value IS NULL").await;
+        assert_scalar_query_matches_scan(&latest, "value >= 8").await;
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_refresh_retries_only_unpublished_fragments() {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), false).await;
+        let options = OptimizeOptions::append().max_rows_per_segment(Some(4));
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        assert_eq!(task_groups(&plan), [(0, vec![2]), (1, vec![3])]);
+
+        // Lose a worker result, then retry the plan and stop before publication.
+        let abandoned = plan.tasks[0].execute(&dataset).await.unwrap().unwrap();
+        let results = SEED_REUSE_REPORTS
+            .scope(std::sync::Mutex::new(Vec::new()), async {
+                let results = execute_plan(&dataset, &plan).await;
+                SEED_REUSE_REPORTS.with(|reports| {
+                    let reports = reports.lock().unwrap();
+                    assert_eq!(reports.len(), 2);
+                    assert_eq!(reports[0].scanned_fragments, [2]);
+                    assert_eq!(reports[1].reused_fragments, [3]);
+                    assert_eq!(reports[1].scanned_rows, 0);
+                });
+                results
+            })
+            .await;
+        assert_eq!(results.len(), 2);
+        let before = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(before.version_id(), plan.read_version);
+        assert_eq!(
+            coverage(&segments(&before, VALUE_ZONES).await),
+            RoaringBitmap::from_iter([0, 1])
+        );
+
+        // Only the first group reaches the driver. Recover from a lost commit
+        // response by planning against the published manifest.
+        commit_optimize_indices(&mut dataset, vec![results[0].clone()], &options)
+            .await
+            .unwrap();
+        let mut latest = Dataset::open(dir.as_str()).await.unwrap();
+        let committed = segments(&latest, VALUE_ZONES).await;
+        assert_eq!(coverage(&committed), RoaringBitmap::from_iter(0..3));
+        assert!(committed.iter().all(|s| s.uuid != abandoned.segment.uuid));
+        assert_eq!(
+            latest
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_scalar_query_matches_scan(&latest, "value >= 8").await;
+        let retry = plan_optimize_indices(&latest, &options).await.unwrap();
+        assert_eq!(task_groups(&retry), [(0, vec![3])]);
+        let remaining = execute_plan(&latest, &retry).await;
+
+        let mixed = vec![results[0].clone(), remaining[0].clone()];
+        let error = commit_optimize_indices(&mut latest, mixed, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("different dataset versions"),
+            "{error}"
+        );
+        assert_eq!(
+            Dataset::open(dir.as_str()).await.unwrap().version_id(),
+            retry.read_version
+        );
+
+        commit_optimize_indices(&mut latest, remaining, &options)
+            .await
+            .unwrap();
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        let committed = segments(&latest, VALUE_ZONES).await;
+        assert_eq!(committed.len(), 4);
+        assert_eq!(coverage(&committed), RoaringBitmap::from_iter(0..4));
+        assert!(
+            committed
+                .iter()
+                .all(|s| s.fragment_bitmap.as_ref().unwrap().len() == 1)
+        );
+        let zones = latest
+            .statistics()
+            .zone_statistics(VALUE_ZONES)
+            .await
+            .unwrap();
+        // Each segment owns one four-row zone. Check its bounds and nulls
+        // together so swapped statistics cannot pass as matching totals.
+        let fragment = zones["fragment_id"].as_primitive::<UInt64Type>();
+        let start = zones["zone_start"].as_primitive::<UInt64Type>();
+        let length = zones["zone_length"].as_primitive::<UInt64Type>();
+        let nulls = zones["null_count"].as_primitive::<UInt32Type>();
+        let min = zones["min"].as_primitive::<Int32Type>();
+        let max = zones["max"].as_primitive::<Int32Type>();
+        let stats = itertools::izip!(0..zones.num_rows(), min, max)
+            .map(|(i, min, max)| {
+                assert_eq!((start.value(i), length.value(i)), (0, 4));
+                (fragment.value(i), min, max, nulls.value(i))
+            })
+            .sorted_unstable()
+            .collect_vec();
+        assert_eq!(
+            stats,
+            [
+                (0, Some(0), Some(2), 1),
+                (1, Some(4), Some(7), 0),
+                (2, Some(8), Some(11), 1),
+                (3, Some(12), Some(15), 0),
+            ]
+        );
+        assert_scalar_query_matches_scan(&latest, "value IS NULL").await;
+        let done = plan_optimize_indices(&latest, &options).await.unwrap();
+        assert!(done.tasks.is_empty() && done.merges.is_empty());
     }
 
     /// A column rewrite drops a fragment from index coverage but leaves its old
