@@ -1772,7 +1772,7 @@ impl OptimizeIndexMerge {
                         .map(|result| result.segment.clone())
                         .collect();
                     dataset
-                        .merge_existing_index_segments_with_built(inputs, &task_built, progress)
+                        .merge_existing_index_segments_with_built(inputs, &task_built)
                         .await?
                 }
             }

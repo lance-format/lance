@@ -296,11 +296,24 @@ impl Dataset {
         source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<IndexMetadata> {
-        self.merge_existing_index_segments_with_built(source_segments, &[], progress)
+        self.merge_existing_index_segments_inner(source_segments, &[], progress)
             .await
     }
 
     pub(super) async fn merge_existing_index_segments_with_built(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        local_built_indices: &[IndexMetadata],
+    ) -> Result<IndexMetadata> {
+        self.merge_existing_index_segments_inner(
+            source_segments,
+            local_built_indices,
+            lance_index::progress::noop_progress(),
+        )
+        .await
+    }
+
+    async fn merge_existing_index_segments_inner(
         &self,
         source_segments: Vec<IndexMetadata>,
         local_built_indices: &[IndexMetadata],
