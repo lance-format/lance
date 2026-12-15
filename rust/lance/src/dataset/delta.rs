@@ -655,8 +655,26 @@ impl DatasetDelta {
     /// # }
     /// ```
     pub async fn get_updated_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(RowChange::Updated, &DeltaScanOptions::default())
+        self.get_updated_rows_with_options(&DeltaScanOptions::default())
             .await
+    }
+
+    /// Like [`Self::get_updated_rows`], with [`DeltaScanOptions`] applied only to this read.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, previous_version: u64) -> Result<()> {
+    /// let delta = dataset.delta().compared_against_version(previous_version).build()?;
+    /// let options = lance::dataset::delta::DeltaScanOptions::default().with_columns(["id"]);
+    /// let rows = delta.get_updated_rows_with_options(&options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_updated_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(RowChange::Updated, options).await
     }
 
     /// Get upserted rows between the two versions.
@@ -701,8 +719,26 @@ impl DatasetDelta {
     /// # }
     /// ```
     pub async fn get_upserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(RowChange::Upserted, &DeltaScanOptions::default())
+        self.get_upserted_rows_with_options(&DeltaScanOptions::default())
             .await
+    }
+
+    /// Like [`Self::get_upserted_rows`], with [`DeltaScanOptions`] applied only to this read.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, previous_version: u64) -> Result<()> {
+    /// let delta = dataset.delta().compared_against_version(previous_version).build()?;
+    /// let options = lance::dataset::delta::DeltaScanOptions::default().with_columns(["id"]);
+    /// let rows = delta.get_upserted_rows_with_options(&options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_upserted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(RowChange::Upserted, options).await
     }
 
     async fn scan_rows(
@@ -1235,7 +1271,9 @@ mod tests {
     use tempfile::NamedTempFile;
     use tracing::Level;
 
-    use super::{DeltaScanOptions, RowChange, pruned_fragments, version_meta_may_match};
+    use super::{
+        DatasetDelta, DeltaScanOptions, RowChange, pruned_fragments, version_meta_may_match,
+    };
     use crate::dataset::optimize::{CompactionOptions, compact_files};
 
     async fn create_test_dataset(
@@ -1483,13 +1521,9 @@ mod tests {
             ROW_CREATED_AT_VERSION,
             ROW_LAST_UPDATED_AT_VERSION,
         ];
-        let collect_changes = async |dataset: &Dataset| {
-            let delta = dataset
-                .delta()
-                .with_begin_version(1)
-                .with_end_version(dataset.version().version)
-                .build()
-                .unwrap();
+        let build_delta =
+            |dataset: &Dataset| dataset.delta().compared_against_version(1).build().unwrap();
+        let collect_changes = async |delta: &DatasetDelta| {
             let stream = match change {
                 RowChange::Inserted => delta.get_inserted_rows().await,
                 RowChange::Updated => delta.get_updated_rows().await,
@@ -1517,7 +1551,8 @@ mod tests {
         assert_eq!(full_scan_files.len(), dataset.get_fragments().len());
         // Tiny files can cache inline pages with their metadata, hiding file reads.
         dataset.session().file_metadata_cache().clear().await;
-        let actual = collect_changes(&dataset).await;
+        let delta = build_delta(&dataset);
+        let actual = collect_changes(&delta).await;
         assert_eq!(actual, expected);
         let mut keys = actual["key"].as_primitive::<Int32Type>().values().to_vec();
         keys.sort_unstable();
@@ -1532,24 +1567,20 @@ mod tests {
         assert_eq!(read_files, expected_files);
         assert!(read_files.len() < full_scan_files.len());
 
-        if matches!(change, RowChange::Inserted) {
-            dataset.session().file_metadata_cache().clear().await;
-            let delta = dataset.delta().compared_against_version(1).build().unwrap();
-            let options = DeltaScanOptions::default().with_columns(["key"]);
-            let projected = delta
-                .get_inserted_rows_with_options(&options)
-                .await
-                .unwrap();
-            assert_eq!(
-                collect_stream(projected).await,
-                expected.project(&[0, 2, 3, 4]).unwrap()
-            );
-            assert_eq!(take_read_data_files(&dataset), expected_files);
-            assert_eq!(
-                collect_stream(delta.get_inserted_rows().await.unwrap()).await,
-                expected
-            );
+        dataset.session().file_metadata_cache().clear().await;
+        let options = DeltaScanOptions::default().with_columns(["key"]);
+        let projected = match change {
+            RowChange::Inserted => delta.get_inserted_rows_with_options(&options).await,
+            RowChange::Updated => delta.get_updated_rows_with_options(&options).await,
+            RowChange::Upserted => delta.get_upserted_rows_with_options(&options).await,
         }
+        .unwrap();
+        assert_eq!(
+            collect_stream(projected).await,
+            expected.project(&[0, 2, 3, 4]).unwrap()
+        );
+        assert_eq!(take_read_data_files(&dataset), expected_files);
+        assert_eq!(collect_changes(&delta).await, expected);
 
         for column in [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION] {
             let mut unknown_dataset = dataset.clone();
@@ -1563,7 +1594,7 @@ mod tests {
             }
             let expected = scan_project_filter(&unknown_dataset, columns, Some(filter)).await;
             assert_eq!(
-                collect_changes(&unknown_dataset).await,
+                collect_changes(&build_delta(&unknown_dataset)).await,
                 expected,
                 "Pruning changed results for {change:?} with missing {column} metadata"
             );
@@ -1589,7 +1620,7 @@ mod tests {
             .unwrap();
         assert!(sequence.runs.len() > 1);
         let expected = scan_project_filter(&dataset, columns, Some(filter)).await;
-        assert_eq!(collect_changes(&dataset).await, expected);
+        assert_eq!(collect_changes(&build_delta(&dataset)).await, expected);
     }
 
     #[rstest]
