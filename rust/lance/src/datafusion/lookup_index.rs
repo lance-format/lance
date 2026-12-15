@@ -5,7 +5,8 @@
 //!
 //! DataFusion optimizer rules are synchronous, but whether an index can serve
 //! a join depends on metadata loaded asynchronously, so [`load_lookup_index`]
-//! loads it before optimization.
+//! loads it before optimization and [`IndexJoinRule`](super::index_join::IndexJoinRule)
+//! holds the result.
 
 use std::collections::HashMap;
 use std::sync::Arc;
