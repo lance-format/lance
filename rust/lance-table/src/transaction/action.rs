@@ -357,6 +357,25 @@ impl CompositeOperation {
         self.steps.iter().flat_map(|step| step.actions.iter())
     }
 
+    /// Discard column writes to fragments whose rows a compatible commit
+    /// deleted (see [`Rebase`]). Keep local fragments and the order of steps.
+    pub fn forget_deleted_fragments(&mut self, deleted: &HashSet<u64>) {
+        if deleted.is_empty() {
+            return;
+        }
+        let keep = |id| !deleted.contains(&id);
+        for step in &mut self.steps {
+            step.actions.retain_mut(|action| match action {
+                Action::AddDataFile(file) => file.fragment().committed().is_none_or(keep),
+                Action::TombstoneFieldData(tombstone) => {
+                    tombstone.fragment().committed().is_none_or(keep)
+                }
+                Action::RefreshRowVersionMetadata(refresh) => refresh.retain_fragments(keep),
+                _ => true,
+            });
+        }
+    }
+
     /// Unbind `dropped_fields`, those a compatible check found removed since
     /// this operation read (see [`Rebase`]), from the files of fragments it
     /// mints, removing any file left binding nothing.

@@ -274,9 +274,28 @@ impl Footprint {
     /// What it takes for this transaction, pending, to land at the end of
     /// `window`.
     pub fn check(&self, window: &Window<'_>) -> Verdict {
-        match self.conflict_in(window) {
+        // Absence alone is not evidence of a delete: a compaction also
+        // removes its inputs. RelocationFrom still checks the whole window
+        // for updates that moved any of these rows elsewhere.
+        let deleted_fragments = window
+            .committed
+            .iter()
+            .flat_map(|commit| {
+                commit
+                    .did
+                    .deleted_fragments
+                    .intersection(&self.column_targets)
+            })
+            .copied()
+            .filter(|&id| {
+                window.fragment(window.since, id).is_some()
+                    && window.fragment(window.latest, id).is_none()
+            })
+            .collect();
+        match self.conflict_in(window, &deleted_fragments) {
             None => Verdict::Compatible(Rebase {
                 dropped_fields: window.removed_fields.clone(),
+                deleted_fragments,
             }),
             Some(conflict) => Verdict::Conflict(conflict),
         }
@@ -288,7 +307,11 @@ impl Footprint {
     /// anyway, so every conflicting step is found. An opaque committed
     /// transaction is blamed only when nothing the manifests show explains
     /// the conflict.
-    fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
+    fn conflict_in(
+        &self,
+        window: &Window<'_>,
+        deleted_fragments: &HashSet<u64>,
+    ) -> Option<Conflict> {
         if self.did.opaque {
             return Some(Conflict {
                 steps: self.opaque_step.into_iter().collect(),
@@ -305,6 +328,15 @@ impl Footprint {
         let mut steps: BTreeSet<usize> = BTreeSet::new();
         let mut changed: Option<(&Part, &BTreeSet<usize>)> = None;
         for (part, part_steps) in &self.parts {
+            // The file, its tombstone, and the cells whose overlays they
+            // supersede go away together. Independent reads remain strict.
+            if let Part::FragmentExists(id)
+            | Part::FieldData { fragment: id, .. }
+            | Part::Cells { fragment: id, .. } = part
+                && deleted_fragments.contains(id)
+            {
+                continue;
+            }
             if window.changed(part) {
                 steps.extend(part_steps);
                 changed.get_or_insert((part, part_steps));

@@ -141,6 +141,9 @@ struct Did {
     /// Committed fragments it moved rows out of into a fragment of its own, as
     /// a row-moving update does. The moved rows carry the values it read.
     relocated_rows_from: HashSet<u64>,
+    /// Fragments removed as a data change, not by compaction. A row-moving
+    /// update also records the source in `relocated_rows_from`.
+    deleted_fragments: HashSet<u64>,
     /// Row ids its new fragments carry, reserved or kept by a compaction.
     supplied_row_ids: RoaringTreemap,
     /// What it wrote into logical indices.
@@ -317,6 +320,9 @@ pub struct Footprint {
     /// Every part this transaction reads or writes, with the steps that need
     /// it.
     parts: BTreeMap<Part, BTreeSet<usize>>,
+    /// Committed fragments for which the only existence requirements are
+    /// column writes and their row-version refreshes. A delete can discard them.
+    column_targets: HashSet<u64>,
     /// What it did that the manifests do not show.
     did: Did,
     /// What the committed transactions must not have done, each with the step
@@ -418,6 +424,8 @@ pub struct Rebase {
     /// that removed them, not from the ids the latest schema has, since a
     /// field added since may reuse a removed field's id.
     pub dropped_fields: HashSet<i32>,
+    /// Column writes to discard because the target's rows were deleted.
+    pub deleted_fragments: HashSet<u64>,
 }
 
 /// Why a pending transaction cannot land, in terms a user can be told: which
@@ -514,10 +522,16 @@ impl Footprint {
         self.forbids.push((forbid, self.step));
     }
 
-    /// Record that this transaction needs `fragment` still there, but
-    /// tolerates any other change to it: values for a field it mints, an
-    /// overlay, a widened index segment, a restamp.
+    /// An overlay or other independent use requires the fragment even when
+    /// the same action set also writes a column into it.
     pub(super) fn require_fragment(&mut self, fragment: u64) {
+        self.column_targets.remove(&fragment);
+        self.touch(Part::FragmentExists(fragment));
+    }
+
+    /// A column write or restamp needs the fragment unless the check can
+    /// discard the write. A standalone restamp has no such column target.
+    pub(super) fn require_write_target(&mut self, fragment: u64) {
         self.touch(Part::FragmentExists(fragment));
     }
 
@@ -549,8 +563,8 @@ impl Footprint {
     ///
     /// In a committed fragment, each committed field must still exist: a drop
     /// landing first tombstoned it out of the fragment, and a file written for
-    /// it now would put the column back. The fragment must stay too, or the
-    /// cells of minted fields are lost with it. In a minted fragment, a drop is
+    /// it now would put the column back. A column write can be discarded if
+    /// its rows were deleted, but not if they moved. In a minted fragment, a drop is
     /// adapted to after the check instead, but a replacement is forbidden. New
     /// values are prepared against the read schema, so they need
     /// [`Part::NewRowSchema`].
@@ -570,7 +584,7 @@ impl Footprint {
             }
             return;
         };
-        self.require_fragment(fragment);
+        self.require_write_target(fragment);
         self.forbid(Forbid::RelocationFrom(fragment));
         for field in fields.iter().copied() {
             self.touch(Part::FieldExists(field));
@@ -642,6 +656,7 @@ impl Footprint {
     /// which a reader may have expected the deletion to see, nor a change to
     /// the deletions.
     pub(super) fn remove_fragment(&mut self, fragment: u64) {
+        self.did.deleted_fragments.insert(fragment);
         self.require_fragment(fragment);
         self.touch(Part::DataFiles(fragment));
         self.touch(Part::Deletions(fragment));
@@ -652,7 +667,7 @@ impl Footprint {
     /// whatever the fragment held when it read, so nothing written into it
     /// since can be discarded.
     pub(super) fn compact_fragment(&mut self, fragment: u64) {
-        self.touch(Part::FragmentExists(fragment));
+        self.require_fragment(fragment);
         self.touch(Part::DataFiles(fragment));
         self.touch(Part::Overlays(fragment));
         self.touch(Part::RowVersions(fragment));
@@ -776,6 +791,8 @@ impl Footprint {
             self.touch(Part::FieldDefinition(field));
         }
         for fragment in fragments.iter().copied() {
+            // This read is independent of any column write into the fragment.
+            self.column_targets.remove(&fragment);
             // A row-moving update changes only the deletions here and adds the
             // rows elsewhere, with new values no cell of this fragment shows.
             self.forbid(Forbid::RelocationFrom(fragment));
@@ -897,7 +914,18 @@ fn committed_fragments(fragments: impl IntoIterator<Item = Ref>) -> HashSet<u64>
 
 impl From<&CompositeOperation> for Footprint {
     fn from(composite_operation: &CompositeOperation) -> Self {
-        let mut footprint = Self::default();
+        // Collect candidates first so a stricter requirement in any step
+        // wins regardless of action order. Named operations never opt in.
+        let mut footprint = Self {
+            column_targets: composite_operation
+                .iter_actions()
+                .filter_map(|action| match action {
+                    Action::AddDataFile(file) => file.fragment().committed(),
+                    _ => None,
+                })
+                .collect(),
+            ..Self::default()
+        };
         let actions = || {
             composite_operation
                 .steps

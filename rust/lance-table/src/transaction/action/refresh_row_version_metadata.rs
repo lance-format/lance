@@ -144,13 +144,19 @@ impl RefreshRowVersionMetadata {
         false
     }
 
-    /// Each selected fragment, which must still be there. The restamp runs at
+    /// A column write discarded after a delete leaves no rows to restamp.
+    pub(super) fn retain_fragments(&mut self, keep: impl Fn(u64) -> bool) -> bool {
+        self.rows.retain(|row| keep(u64::from(row.fragment_id)));
+        !self.rows.is_empty()
+    }
+
+    /// Each selected fragment, unless its write was discarded. The restamp runs at
     /// apply against the fragment's sequence then, so it composes with any
     /// other change: each row ends up stamped by the later commit that
     /// selected it.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         for selection in &self.rows {
-            footprint.require_fragment(u64::from(selection.fragment_id));
+            footprint.require_write_target(u64::from(selection.fragment_id));
         }
     }
 }

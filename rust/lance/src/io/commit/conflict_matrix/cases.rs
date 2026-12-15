@@ -63,8 +63,8 @@ update_config             | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  X  L  R
 action_append             | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  L  L  L  L  L  L  L
 action_update_config      | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  R  L  R  R  L  L  L
 action_append_and_config  | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  R  L  R  R  L  L  L
-action_add_column         | L  L  R  R  L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  R  L  L
-action_replace_column     | L  L  R  R  R  R* R  R  R  R  R  L  R  R  R  L  L  L  L  L  R  L
+action_add_column         | L  L  L  R  L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  R  L  L
+action_replace_column     | L  L  L  R  R  R* R  R  R  R  R  L  R  R  R  L  L  L  L  L  R  L
 action_rename_column      | L  L  L  L  L  L  L  R  R  R  R  L  L  R  R  L  L  L  L  L  L  R
 ";
 
@@ -748,6 +748,23 @@ async fn overlay_must_not_keep_a_concurrently_dropped_column() {
             );
         }
     }
+}
+
+// The serial oracle cannot restage a replacement on a fragment that is
+// already gone. Check directly that it leaves the surviving rows alone.
+#[tokio::test]
+async fn replacing_a_column_in_a_deleted_fragment_leaves_surviving_rows_unchanged() {
+    let (_, landed) = run(
+        Scenario::ActionReplaceColumn,
+        Scenario::DeleteWholeFragment,
+        Placement::Same,
+    )
+    .await;
+    let (deleted, rebased) = landed.expect("the replacement should land as a no-op");
+    assert_eq!(
+        rebased.scan().try_into_batch().await.unwrap(),
+        deleted.scan().try_into_batch().await.unwrap(),
+    );
 }
 
 fn int_column(batch: &arrow_array::RecordBatch, name: &str) -> Vec<i32> {

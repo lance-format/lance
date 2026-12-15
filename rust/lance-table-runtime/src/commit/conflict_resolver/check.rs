@@ -186,6 +186,7 @@ impl<'a> TransactionRebase<'a> {
                     &mut self.transaction.operation
                 {
                     composite_operation.forget_dropped_fields(&rebase.dropped_fields);
+                    composite_operation.forget_deleted_fragments(&rebase.deleted_fragments);
                 }
                 Ok(())
             }

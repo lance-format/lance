@@ -510,8 +510,16 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 // A removal discards what an overlay wrote over its rows, but an overlay
 // cannot land on rows that are gone.
 #[case::a_removal_and_an_overlay(remove(0), overlay(0), Lands, Conflicts)]
-#[case::a_removal_and_a_rewrite(remove(0), replace_c(0), Conflicts, Conflicts)]
-#[case::a_removal_and_an_added_column(remove(0), add_column(true), Conflicts, Conflicts)]
+// Only the column writer can adapt: the removal still reads the data files.
+#[case::a_removal_and_a_rewrite(remove(0), replace_c(0), Conflicts, Lands)]
+#[case::a_removal_and_an_added_column(remove(0), add_column(true), Conflicts, Lands)]
+#[case::a_removal_with_an_append_and_a_rewrite(
+    removal_with_an_append(0),
+    replace_c(0),
+    Conflicts,
+    Conflicts
+)]
+#[case::a_compaction_and_an_added_column(compaction(0), add_column(true), Conflicts, Conflicts)]
 #[case::a_removal_and_a_delete(remove(0), delete_rows(0), Conflicts, Conflicts)]
 // Delete and repack: the surviving rows are copied as read, so an overlay
 // over them is lost, whether the removal is a compaction's or a data change
@@ -920,6 +928,42 @@ fn test_pairs(
         ours_over_theirs,
         "ours over theirs"
     );
+}
+
+#[rstest]
+#[case::overlay(overlay(0))]
+#[case::assertion(assert_unchanged_in(C, 0))]
+fn test_a_column_write_does_not_weaken_other_fragment_requirements(#[case] other: Operation) {
+    let Operation::CompositeOperation(mut write) = add_column(true) else {
+        unreachable!()
+    };
+    let Operation::CompositeOperation(other) = other else {
+        unreachable!()
+    };
+    write.steps.extend(other.steps);
+    assert_eq!(
+        outcome(&Operation::CompositeOperation(write), &remove(0)),
+        Conflicts
+    );
+}
+
+#[test]
+fn test_a_deleted_column_target_does_not_discard_local_files_or_other_refreshes() {
+    let Operation::CompositeOperation(mut write) = replace_c(0) else {
+        unreachable!()
+    };
+    let actions = &mut write.steps[0].actions;
+    actions.push(refresh(&[0, 1]));
+    // Local fragment token 0 is unrelated to committed fragment 0.
+    actions.extend(append_actions());
+    let ours = Operation::CompositeOperation(write.clone());
+    let Verdict::Compatible(rebase) = verdict_over(&table(), &ours, &[|_| remove(0)]) else {
+        panic!("the column write should adapt to the deletion")
+    };
+    write.forget_deleted_fragments(&rebase.deleted_fragments);
+    let mut expected = vec![refresh(&[1])];
+    expected.extend(append_actions());
+    assert_eq!(write.steps[0].actions, expected);
 }
 
 /// A legacy V1 file places columns by field position, so it cannot be adapted
