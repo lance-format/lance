@@ -11,6 +11,7 @@ use arrow_array::{
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::physical_plan::{ExecutionPlan, collect};
+use lance_arrow::FixedSizeListArrayExt;
 use lance_core::ROW_ID;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
@@ -214,13 +215,13 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
     let dim = 32usize;
 
     // 4 fragments × 512 rows = 2,048 rows.
-    // Fragment 0 has clustered tenant == 42 on rows 0..24 (with rows 0..4 containing outer null,
+    // Fragment 0 has clustered tenant == 42 on rows 0..60 (with rows 0..4 containing outer null,
     // inner child null, NaN, and Inf to prove KeepFiniteVectors bit-for-bit parity!).
     let b0 = make_f32_batch(
         0,
         512,
         dim,
-        |i| if i < 24 { 42 } else { 100 + (i as i32 % 50) },
+        |i| if i < 60 { 42 } else { 100 + (i as i32 % 50) },
         true,
     );
     let schema = b0.schema();
@@ -307,20 +308,21 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
     let q_vals: Vec<f32> = (0..dim).map(|d| (d as f32 + 1.0) / dim as f32).collect();
     let q_arr = Float32Array::from(q_vals);
 
-    // 1. Exact top-120 parity vs flat (k=120 guarantees Cosine AutoProbePolicy min_probes >= 18 > 14
-    // deterministically regardless of k-means seed, while testing bad vectors, deletions,
-    // unindexed tail, and Cosine 2.0/0.5 scaling!).
+    // 1. Exact top-40 parity vs flat (k=40 < 58 indexed rows so M > k does not invoke the
+    // unbounded `<= k` unseen-row shortcut, while Cosine AutoProbePolicy min_probes >= 20 > 14
+    // deterministically triggers Tier 1 regardless of k-means seed, testing bad vectors,
+    // deletions, unindexed tail, and Cosine 2.0/0.5 scaling!).
     let (ann, flat, direct_rows, parts) = run_ann_and_flat_parity(
         &cold_ds,
         &q_arr,
         "tenant = 42",
-        120,
+        40,
         DistanceType::Cosine,
         None,
         None,
     )
     .await;
-    assert_eq!(direct_rows, 22, "24 indexed rows minus 2 deleted rows");
+    assert_eq!(direct_rows, 58, "60 indexed rows minus 2 deleted rows");
     assert_eq!(parts, 0, "direct take must issue 0 IVF partition searches");
     // Row 0 = outer null, row 1 = inner child null, row 2 = NaN, row 3 = Inf.
     // `KeepFiniteVectors` excludes all 4 (while raw flat KNN admits inner child null row 1).
@@ -331,8 +333,8 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
         );
     }
     let flat_finite: Vec<(u64, f32)> = flat.into_iter().filter(|(r, _)| *r != 1).collect();
-    assert_eq!(ann.len(), 20, "18 finite indexed + 2 unindexed tail rows");
-    assert_eq!(ann.len(), flat_finite.len());
+    assert_eq!(ann.len(), 40);
+    assert!(flat_finite.len() >= 39 && flat_finite.len() <= 40);
     for ((ar, ad), (fr, fd)) in ann.iter().zip(flat_finite.iter()) {
         assert_eq!(ar, fr, "row id mismatch vs exact flat oracle");
         assert!(
@@ -342,6 +344,7 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
     }
 
     // 2. Distance range [lower_bound, upper_bound) parity on quantized Cosine scale!
+    // Even with k=120 >= 58, distance_range disables the unseen-row shortcut so O6A fires.
     let lb = flat_finite[2].1;
     let ub = flat_finite[7].1;
     let (ann_r, flat_r, direct_rows_r, parts_r) = run_ann_and_flat_parity(
@@ -354,7 +357,7 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
         None,
     )
     .await;
-    assert_eq!(direct_rows_r, 22);
+    assert_eq!(direct_rows_r, 58);
     assert_eq!(parts_r, 0);
     let flat_r_finite: Vec<(u64, f32)> = flat_r.into_iter().filter(|(r, _)| *r != 1).collect();
     assert_eq!(
@@ -742,6 +745,504 @@ async fn test_direct_take_hamming_binary_vectors_parity() {
 }
 
 #[tokio::test]
+async fn test_direct_take_declines_partial_tagged_fri_segment_selection() {
+    // Regression test for partial tagged-FRI segment selection (`with_index_segments([A])`
+    // without `with_fragments`): two IVF_RQ segments contribute disjoint rows to the same
+    // destination fragments after a tagged FRI compaction. Selecting only segment A with an
+    // exact clustered BTree filter matching rows contributed by B MUST decline O6A
+    // (`direct_take_rows == 0`) and return 0 rows (never leaking unselected contributor B!).
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim = 32usize;
+
+    // Frag 0 (segment A): tenant = 10 on rows 0..24, tenant = 100 on rest.
+    let b0 = make_f32_batch(0, 512, dim, |i| if i < 24 { 10 } else { 100 }, false);
+    // Frag 1 (segment B): tenant = 20 on rows 0..24, tenant = 200 on rest.
+    let b1 = make_f32_batch(512, 512, dim, |i| if i < 24 { 20 } else { 200 }, false);
+    let schema = b0.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            max_rows_per_file: 512,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.fragments().len(), 2);
+
+    let ivf_params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(32),
+        RQBuildParams {
+            num_bits: 5,
+            ..Default::default()
+        },
+    );
+    let mut segs = Vec::new();
+    for frag_id in ds
+        .fragments()
+        .iter()
+        .map(|f| f.id as u32)
+        .collect::<Vec<_>>()
+    {
+        segs.push(
+            crate::index::CreateIndexBuilder::new(
+                &mut ds,
+                &["vec"],
+                IndexType::Vector,
+                &ivf_params,
+            )
+            .name("vec_idx".into())
+            .fragments(vec![frag_id])
+            .execute_uncommitted()
+            .await
+            .unwrap(),
+        );
+    }
+    let seg_a_uuid = segs[0].uuid;
+    ds.commit_existing_index_segments("vec_idx", "vec", segs)
+        .await
+        .unwrap();
+
+    // Perform a tagged FRI rewrite mapping source fragments [0, 1] into shared destinations.
+    let read_version = ds.manifest.version;
+    let old_fragments = ds.fragments().as_ref().clone();
+    let (transition, new_fragments) = crate::index::frag_reuse_reader::tests::prepare(&ds).await;
+    let frag_reuse_index = Some(
+        crate::index::frag_reuse::frag_reuse_entry_appending(&ds, vec![transition])
+            .await
+            .unwrap(),
+    );
+    let mut ds = crate::dataset::CommitBuilder::new(Arc::new(ds))
+        .execute(lance_table::transaction::Transaction::new(
+            read_version,
+            lance_table::transaction::Operation::Rewrite {
+                groups: vec![lance_table::transaction::RewriteGroup {
+                    old_fragments,
+                    new_fragments,
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Build BTree index on `tenant` so `tenant = 20` / `tenant = 10` yield exact clustered masks.
+    ds.create_index(
+        &["tenant"],
+        IndexType::BTree,
+        Some("tenant_btree".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let cold_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let q_arr = Float32Array::from(vec![0.25f32; dim]);
+
+    // Segment-only selection `[seg_a_uuid]` (no `with_fragments`) filtering for `tenant = 20`
+    // (which lives exclusively in unselected contributor `seg_b`): MUST decline O6A and return 0!
+    let mut scan_b = cold_ds.scan();
+    scan_b
+        .with_row_id()
+        .project(&["id", "tenant"])
+        .unwrap()
+        .with_index_segments(vec![seg_a_uuid])
+        .unwrap()
+        .filter("tenant = 20")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_arr, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine);
+    let plan_b = scan_b.create_plan().await.unwrap();
+    let batches_b = collect(
+        plan_b.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    let rows_b: usize = batches_b.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        sum_metric_by_name(&plan_b, DIRECT_TAKE_ROWS_METRIC),
+        0,
+        "tagged FRI dataset must decline O6A"
+    );
+    assert_eq!(
+        rows_b, 0,
+        "segment-only FRI selection [A] must NEVER return rows contributed by unselected segment B"
+    );
+
+    // Same segment-only selection `[seg_a_uuid]` filtering for `tenant = 10` (owned by seg A):
+    // returns 10 matching rows from seg A with `direct_take_rows == 0`.
+    let mut scan_a = cold_ds.scan();
+    scan_a
+        .with_row_id()
+        .project(&["id", "tenant"])
+        .unwrap()
+        .with_index_segments(vec![seg_a_uuid])
+        .unwrap()
+        .filter("tenant = 10")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_arr, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine);
+    let plan_a = scan_a.create_plan().await.unwrap();
+    let batches_a = collect(
+        plan_a.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    let rows_a: usize = batches_a.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(sum_metric_by_name(&plan_a, DIRECT_TAKE_ROWS_METRIC), 0);
+    assert_eq!(rows_a, 10);
+}
+
+#[tokio::test]
+async fn test_direct_take_preserves_ivf_sq_dot_single_vs_batch_parity() {
+    // Regression test for single-query vs batch-query parity on non-IVF_RQ indices:
+    // Cold IVF_SQ Dot with 64 partitions, k=10, and 20 clustered matches uses `ANNIvfBatch`
+    // in batch mode; single-query MUST decline O6A so both return identical rows and distances.
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim = 32usize;
+
+    let b0 = make_f32_batch(
+        0,
+        2048,
+        dim,
+        |i| if i < 20 { 7 } else { 100 + (i as i32 % 40) },
+        false,
+    );
+    let schema = b0.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0)], schema),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["tenant"],
+        IndexType::BTree,
+        Some("tenant_btree".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let sq_params = VectorIndexParams::with_ivf_sq_params(
+        DistanceType::Dot,
+        IvfBuildParams::new(64),
+        lance_index::vector::sq::builder::SQBuildParams::default(),
+    );
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("vec_idx".to_string()),
+        &sq_params,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let cold_single = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let cold_batch = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    let q_vals: Vec<f32> = (0..dim).map(|d| (d as f32 + 1.0) / dim as f32).collect();
+    let q_single = Float32Array::from(q_vals.clone());
+    let mut batch_vals = q_vals.clone();
+    batch_vals.extend(q_vals.iter().map(|v| -v));
+    let q_batch =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(batch_vals), dim as i32)
+            .unwrap();
+
+    let mut s_scan = cold_single.scan();
+    s_scan
+        .with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .filter("tenant = 7")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_single, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Dot);
+    let s_plan = s_scan.create_plan().await.unwrap();
+    let s_batches = collect(
+        s_plan.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sum_metric_by_name(&s_plan, DIRECT_TAKE_ROWS_METRIC),
+        0,
+        "IVF_SQ must decline O6A to preserve ANNIvfBatch single-vs-batch parity"
+    );
+
+    let mut b_scan = cold_batch.scan();
+    b_scan
+        .with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .filter("tenant = 7")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_batch, 10)
+        .unwrap()
+        .distance_metric(DistanceType::Dot);
+    let b_explain = b_scan.explain_plan(false).await.unwrap();
+    assert!(
+        b_explain.contains("ANNIvfBatch"),
+        "expected IVF_SQ batch plan to use ANNIvfBatch:\n{b_explain}"
+    );
+    let b_res = b_scan.try_into_batch().await.unwrap();
+
+    let mut single_rows: Vec<(u64, u32)> = Vec::new();
+    for b in s_batches {
+        let rids = b
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<arrow::datatypes::UInt64Type>();
+        let dists = b
+            .column_by_name(DIST_COL)
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        for i in 0..b.num_rows() {
+            single_rows.push((rids.value(i), dists.value(i).to_bits()));
+        }
+    }
+    let q_idx = b_res
+        .column_by_name("query_index")
+        .unwrap()
+        .as_primitive::<arrow::datatypes::Int32Type>();
+    let b_rids = b_res
+        .column_by_name(ROW_ID)
+        .unwrap()
+        .as_primitive::<arrow::datatypes::UInt64Type>();
+    let b_dists = b_res
+        .column_by_name(DIST_COL)
+        .unwrap()
+        .as_primitive::<Float32Type>();
+    let batch_q0: Vec<(u64, u32)> = (0..b_res.num_rows())
+        .filter(|&i| q_idx.value(i) == 0)
+        .map(|i| (b_rids.value(i), b_dists.value(i).to_bits()))
+        .collect();
+    assert_eq!(single_rows.len(), 10);
+    assert_eq!(
+        single_rows, batch_q0,
+        "single-query IVF_SQ Dot must match ANNIvfBatch bit-for-bit"
+    );
+}
+
+#[tokio::test]
+async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered() {
+    // Regression tests for:
+    // (1) Tier 1 unbounded `M <= k` exclusion: with k=2 and 2 matching rows (1 NaN + 1 finite),
+    //     unbounded query MUST decline O6A (`direct_take_rows == 0`) so standard IVF's
+    //     `LateSearchBudget` unseen-row shortcut preserves 2-row cardinality; adding a distance
+    //     bound disables the shortcut and enables O6A (`direct_take_rows == 2`, 1 finite row).
+    // (2) Early O(1) scattered rejection: `estimate_take_io` returns `None` as soon as
+    //     `distinct_fragments > MAX_DIRECT_TAKE_FRAGMENTS` (5 fragments) and `Some` at 4.
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim = 32usize;
+
+    // Row 2 has NaN (from `inject_bad_vectors = true`), row 4 is finite -> tenant = 99 has 2 rows.
+    let b0 = make_f32_batch(
+        0,
+        1024,
+        dim,
+        |i| {
+            if i == 2 || i == 4 {
+                99
+            } else {
+                100 + (i as i32 % 40)
+            }
+        },
+        true,
+    );
+    let schema = b0.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0)], schema),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["tenant"],
+        IndexType::BTree,
+        Some("tenant_btree".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let ivf_params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(64),
+        RQBuildParams {
+            num_bits: 5,
+            ..Default::default()
+        },
+    );
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("vec_idx".to_string()),
+        &ivf_params,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let cold_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let q_arr = Float32Array::from(vec![0.25f32; dim]);
+
+    // Unbounded k=2 on 2-row mask (1 NaN + 1 finite): O6A MUST decline so unseen-row shortcut runs!
+    let mut unbounded = cold_ds.scan();
+    unbounded
+        .with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .filter("tenant = 99")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_arr, 2)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine);
+    let u_plan = unbounded.create_plan().await.unwrap();
+    let u_batches = collect(
+        u_plan.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    let u_rows: usize = u_batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        sum_metric_by_name(&u_plan, DIRECT_TAKE_ROWS_METRIC),
+        0,
+        "unbounded M <= k mask must decline O6A in Tier 1 too"
+    );
+    assert_eq!(
+        u_rows, 2,
+        "standard IVF unseen-row shortcut must preserve 2-row cardinality (1 finite + 1 +inf)"
+    );
+
+    // Adding an upper distance bound disables the unseen-row shortcut -> O6A fires on cold IVF_RQ!
+    let cold_ds2 = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let mut bounded = cold_ds2.scan();
+    bounded
+        .with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .filter("tenant = 99")
+        .unwrap()
+        .prefilter(true)
+        .nearest("vec", &q_arr, 2)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine)
+        .distance_range(None, Some(2.0));
+    let b_plan = bounded.create_plan().await.unwrap();
+    let b_batches = collect(
+        b_plan.clone(),
+        Arc::new(datafusion::execution::TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    let b_rows: usize = b_batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        sum_metric_by_name(&b_plan, DIRECT_TAKE_ROWS_METRIC),
+        2,
+        "bounded M <= k mask disables unseen-row shortcut and allows O6A"
+    );
+    assert_eq!(b_rows, 1, "direct take filters out the NaN row");
+
+    // Verify `estimate_take_io` early-exits on the 5th fragment (`> MAX_DIRECT_TAKE_FRAGMENTS`).
+    let mut tree_4 = lance_select::RowAddrTreeMap::new();
+    for frag in 0u64..4 {
+        tree_4.insert(frag << 32);
+    }
+    let mask_4 = lance_select::RowAddrMask::from_allowed(tree_4);
+    let est_4 = super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_4, 4, dim * 4);
+    assert!(
+        est_4.is_some_and(|e| e.distinct_fragments == 4),
+        "4-fragment mask must remain eligible for cost evaluation"
+    );
+
+    let mut tree_5 = lance_select::RowAddrTreeMap::new();
+    for frag in 0u64..5 {
+        tree_5.insert(frag << 32);
+    }
+    let mask_5 = lance_select::RowAddrMask::from_allowed(tree_5);
+    assert!(
+        super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_5, 5, dim * 4).is_none(),
+        "5-fragment scattered mask must early-exit immediately with None"
+    );
+}
+
+#[tokio::test]
 async fn test_direct_take_rejects_inexact_scalar_prefilter_overestimate() {
     use lance_select::{IndexExprResult, RowAddrMask, RowAddrTreeMap};
 
@@ -870,7 +1371,7 @@ async fn test_direct_take_multi_segment_delta_parity() {
     let uri = dir.as_str();
     let dim = 16usize;
 
-    let b0 = make_f32_batch(0, 512, dim, |i| if i < 10 { 88 } else { 100 }, false);
+    let b0 = make_f32_batch(0, 2048, dim, |i| if i < 130 { 88 } else { 100 }, false);
     let schema = b0.schema();
     let mut ds = Dataset::write(
         RecordBatchIterator::new(vec![Ok(b0)], schema.clone()),
@@ -893,7 +1394,7 @@ async fn test_direct_take_multi_segment_delta_parity() {
     .unwrap();
     let ivf_params = VectorIndexParams::with_ivf_rq_params(
         DistanceType::Cosine,
-        IvfBuildParams::new(64),
+        IvfBuildParams::new(128),
         RQBuildParams::new(5),
     );
     ds.create_index(
@@ -906,8 +1407,8 @@ async fn test_direct_take_multi_segment_delta_parity() {
     .await
     .unwrap();
 
-    // Append a 2nd fragment containing 8 more tenant == 88 rows and create a 2nd delta segment!
-    let b1 = make_f32_batch(512, 512, dim, |i| if i < 8 { 88 } else { 200 }, false);
+    // Append a 2nd fragment containing 130 more tenant == 88 rows and create a 2nd delta segment!
+    let b1 = make_f32_batch(2048, 2048, dim, |i| if i < 130 { 88 } else { 200 }, false);
     ds = Dataset::write(
         RecordBatchIterator::new(vec![Ok(b1)], schema),
         uri,
@@ -944,7 +1445,8 @@ async fn test_direct_take_multi_segment_delta_parity() {
     assert_eq!(vec_segs.len(), 2, "expected 2 delta IVF_RQ segments");
 
     let q_arr = Float32Array::from(vec![0.6f32; dim]);
-    // k=250 guarantees Cosine AutoProbePolicy min_probes >= 28 per segment (56 total >> 28.0)
+    // k=250 (< 260 surviving rows, so M > k does not invoke the unbounded `<= k` shortcut)
+    // guarantees Cosine AutoProbePolicy min_probes >= 28 per segment (>= 56 total >> 28.0)
     // deterministically across both delta segments regardless of k-means seed.
     let (ann, flat, direct_rows, parts) = run_ann_and_flat_parity(
         &cold_ds,
@@ -956,7 +1458,7 @@ async fn test_direct_take_multi_segment_delta_parity() {
         Some(2),
     )
     .await;
-    assert_eq!(direct_rows, 18, "10 rows in seg0 + 8 rows in seg1");
+    assert_eq!(direct_rows, 260, "130 rows in seg0 + 130 rows in seg1");
     assert_eq!(
         parts, 0,
         "multi-segment direct take must issue 0 IVF probes"

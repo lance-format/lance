@@ -51,6 +51,13 @@ pub(super) const MAX_DIRECT_TAKE_ROWS: usize = 4_096;
 /// against parallel IVF partition reads.
 pub(super) const MAX_DIRECT_TAKE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Hard upper bound on distinct data fragments touched by surviving rows (`F_surv`).
+/// Beyond 4 fragments, cold fragment metadata GETs (`6 * F_surv + R >= 35`) cannot
+/// cleanly beat Wave-1 IVF by the `2.0x` safety margin; rejecting on the 5th fragment
+/// inside `estimate_take_io` ensures scattered filters exit in O(1) (~50 ns) with
+/// ZERO per-segment `AutoProbePolicy` or cache residency work.
+pub(super) const MAX_DIRECT_TAKE_FRAGMENTS: usize = 4;
+
 /// Matches `lance-io`'s `CLOUD_BURST_COALESCE_MAX_SPAN` (`1 MiB`) so the cost model
 /// never over-estimates range coalescing on cloud object storage.
 const SCHEDULER_MAX_COALESCE_SPAN_BYTES: u64 = 1024 * 1024;
@@ -99,7 +106,10 @@ impl DirectTakeCostConfig {
         take_io: &TakeIoEstimate,
         ivf_work: &IvfGuaranteedWork,
     ) -> bool {
-        if surviving_rows == 0 || ivf_work.total_min_probes == 0 {
+        if surviving_rows == 0
+            || take_io.distinct_fragments > MAX_DIRECT_TAKE_FRAGMENTS
+            || ivf_work.total_min_probes == 0
+        {
             return false;
         }
         // When zero Wave-1 IVF partitions are provably cold (warm RAM cache, resident store,
@@ -131,7 +141,7 @@ impl DirectTakeCostConfig {
         if surviving_rows == 0
             || surviving_rows > MAX_DIRECT_TAKE_ROWS
             || take_io.take_bytes > MAX_DIRECT_TAKE_BYTES
-            || take_io.distinct_fragments > 4
+            || take_io.distinct_fragments > MAX_DIRECT_TAKE_FRAGMENTS
             || expected_remaining_cold_probes == 0
         {
             return false;
@@ -205,6 +215,28 @@ pub(super) fn plan_eligible_vector_byte_width(
     if indices.is_empty() || !indices.iter().all(|idx| idx.fragment_bitmap.is_some()) {
         return None;
     }
+    // Tagged fragment reuse allows multiple index segments to contribute disjoint rows
+    // into the same destination fragment (`with_index_segments([A])` without `with_fragments`
+    // must exclude unselected contributors). Decline O6A whenever the table uses tagged FRI
+    // (and `ANNIvfSubIndexExec` also declines on any active `FRAG_REUSE_INDEX_NAME` entry).
+    if dataset.manifest().reader_feature_flags
+        & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX
+        != 0
+    {
+        return None;
+    }
+    // Restrict O6A to adaptive IVF_RQ segments. Adaptive `IVF_FLAT`/`IVF_PQ`/`IVF_SQ`
+    // share the `ANNIvfBatch` planner for batch queries, which requires bit-for-bit
+    // single-query == batch parity; adaptive `IVF_RQ` always uses the per-query
+    // `ANNIvfSubIndexExec` path (see `Scanner::can_use_batch_ivf`).
+    if !indices.iter().all(|segment| {
+        segment.index_details.as_ref().is_some_and(|details| {
+            let name = crate::index::vector::details::derive_vector_index_type(details);
+            matches!(IndexType::try_from(name.as_str()), Ok(IndexType::IvfRq))
+        })
+    }) {
+        return None;
+    }
     // Restrict strictly to top-level single-vector `FixedSizeList` columns
     // (excludes nested dotted paths like `data.embedding` and multivector `List`).
     if query.column.contains('.') {
@@ -238,7 +270,10 @@ pub(super) fn estimate_take_io(
     if dataset.manifest().uses_stable_row_ids() {
         // Without reading `RowIdIndex` from storage, physical clustering is unknown;
         // conservatively assume completely scattered across fragments so SRID queries
-        // never regress.
+        // never regress (and reject immediately when `surviving_rows > MAX_DIRECT_TAKE_FRAGMENTS`).
+        if surviving_rows > MAX_DIRECT_TAKE_FRAGMENTS {
+            return None;
+        }
         return Some(TakeIoEstimate {
             distinct_fragments: surviving_rows,
             coalesced_ranges: surviving_rows,
@@ -263,6 +298,9 @@ pub(super) fn estimate_take_io(
         let run_end_excl = u64::from(*range.end()).saturating_add(1);
         if current_frag != Some(frag_id) {
             distinct_fragments += 1;
+            if distinct_fragments > MAX_DIRECT_TAKE_FRAGMENTS {
+                return None;
+            }
             coalesced_ranges += 1;
             current_frag = Some(frag_id);
             span_start_row = run_start;
