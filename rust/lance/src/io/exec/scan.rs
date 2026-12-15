@@ -35,7 +35,7 @@ use lance_core::{
 use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::read_budget::{BudgetReader, QueryId};
+use lance_io::read_budget::BudgetReader;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::Fragment;
 use lance_table::utils::stream::ReadBatchFut;
@@ -1072,13 +1072,16 @@ impl ExecutionPlan for LanceScanExec {
             ..self.config.clone()
         };
         let metrics = self.metrics.clone();
-        let scan_budget = dataset.session.read_budget().map(|budget| {
-            ScanBudget::new(
-                budget.reader(QueryId::of(&context)),
-                super::budget_wait_time(metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition)),
-            )
-            .with_decoded_column_widths(self.decoded_column_widths.clone())
-        });
+        let scan_budget =
+            super::utils::query_read_budget(&dataset.session, &context).map(|reader| {
+                ScanBudget::new(
+                    reader,
+                    super::budget_wait_time(
+                        metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                    ),
+                )
+                .with_decoded_column_widths(self.decoded_column_widths.clone())
+            });
         let fragment_id_column = self.fragment_id_column.clone();
 
         let lance_fut_stream = stream::once(async move {
