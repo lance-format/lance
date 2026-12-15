@@ -1867,8 +1867,9 @@ public class DatasetTest {
     }
   }
 
-  @Test
-  void testNestedDictionarySchema(@TempDir Path tempDir) {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testNestedDictionarySchema(boolean includeTopLevelDictionary, @TempDir Path tempDir) {
     DictionaryEncoding first = new DictionaryEncoding(0, false, new ArrowType.Int(8, true));
     DictionaryEncoding second = new DictionaryEncoding(1, false, new ArrowType.Int(32, true));
     Field child =
@@ -1879,7 +1880,8 @@ public class DatasetTest {
     Field parent = new Field("info", FieldType.nullable(ArrowType.Struct.INSTANCE), List.of(child));
     Field score =
         new Field("score", new FieldType(true, new ArrowType.Int(64, true), second), null);
-    Schema schema = new Schema(List.of(parent, score), Map.of("source", "test"));
+    List<Field> fields = includeTopLevelDictionary ? List.of(parent, score) : List.of(parent);
+    Schema schema = new Schema(fields, Map.of("source", "test"));
     try (RootAllocator allocator = new RootAllocator();
         Dataset dataset =
             Dataset.write()

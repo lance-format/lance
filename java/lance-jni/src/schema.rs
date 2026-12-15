@@ -41,17 +41,7 @@ fn convert_to_java_field<'local>(
                     lance_field.name
                 )));
             }
-            let index_type = convert_arrow_type(env, &index)?;
-            let encoding = env.new_object(
-                "org/apache/arrow/vector/types/pojo/DictionaryEncoding",
-                "(JZLorg/apache/arrow/vector/types/pojo/ArrowType$Int;)V",
-                &[
-                    JValue::Long(*next_dictionary_id),
-                    // Lance stores dictionaries as unordered.
-                    JValue::Bool(false.into()),
-                    JValue::Object(&index_type),
-                ],
-            )?;
+            let encoding = convert_dictionary_encoding(env, *next_dictionary_id, &index)?;
             *next_dictionary_id += 1;
             (convert_arrow_type(env, &value)?, encoding)
         }
@@ -154,6 +144,24 @@ pub fn convert_arrow_type<'local>(
             "ArrowSchema conversion error".to_string(),
         )),
     }
+}
+
+fn convert_dictionary_encoding<'local>(
+    env: &mut JNIEnv<'local>,
+    dictionary_id: i64,
+    index_type: &DataType,
+) -> Result<JObject<'local>> {
+    let index_type = convert_arrow_type(env, index_type)?;
+    Ok(env.new_object(
+        "org/apache/arrow/vector/types/pojo/DictionaryEncoding",
+        "(JZLorg/apache/arrow/vector/types/pojo/ArrowType$Int;)V",
+        &[
+            JValue::Long(dictionary_id),
+            // Lance stores dictionaries as unordered.
+            JValue::Bool(false.into()),
+            JValue::Object(&index_type),
+        ],
+    )?)
 }
 
 fn convert_null_type<'local>(env: &mut JNIEnv<'local>) -> Result<JObject<'local>> {

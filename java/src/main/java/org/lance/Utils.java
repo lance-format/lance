@@ -36,31 +36,38 @@ import java.util.Set;
 public class Utils {
 
   /**
-   * Import a standalone schema in Arrow message format. For a dictionary column, {@code
-   * field.getType()} describes the values and {@code field.getDictionary().getIndexType()}
-   * describes the indices. Record batches retain Arrow's in-memory representation.
+   * Import an Arrow C Data schema as a standalone schema in Arrow message format.
+   *
+   * <p>For dictionary columns, {@code field.getType()} describes the values and {@code
+   * field.getDictionary().getIndexType()} describes the indices.
    *
    * <pre>{@code
    * Schema schema = Utils.fromFfi(ffiSchema, allocator);
    * }</pre>
    *
    * @param ffiSchema C Data schema consumed by this call
-   * @param allocator buffer allocator for temporary dictionary vectors
+   * @param allocator buffer allocator used during import
    * @return the standalone schema
    */
   public static Schema fromFfi(ArrowSchema ffiSchema, BufferAllocator allocator) {
     try (CDataDictionaryProvider dictionaries = new CDataDictionaryProvider()) {
-      Schema schema = Data.importSchema(allocator, ffiSchema, dictionaries);
-      if (dictionaries.getDictionaryIds().isEmpty()) {
-        return schema;
-      }
-      Set<Long> dictionaryIds = new HashSet<>();
-      List<Field> fields = new ArrayList<>(schema.getFields().size());
-      for (Field field : schema.getFields()) {
-        fields.add(DictionaryUtility.toMessageFormat(field, dictionaries, dictionaryIds));
-      }
-      return new Schema(fields, schema.getCustomMetadata());
+      Schema memorySchema = Data.importSchema(allocator, ffiSchema, dictionaries);
+      return toMessageSchema(memorySchema, dictionaries);
     }
+  }
+
+  private static Schema toMessageSchema(Schema memorySchema, DictionaryProvider dictionaries) {
+    if (dictionaries.getDictionaryIds().isEmpty()) {
+      return memorySchema;
+    }
+
+    // In memory, dictionary fields expose indices. Keep the value types before the provider closes.
+    Set<Long> dictionaryIds = new HashSet<>();
+    List<Field> fields = new ArrayList<>(memorySchema.getFields().size());
+    for (Field field : memorySchema.getFields()) {
+      fields.add(DictionaryUtility.toMessageFormat(field, dictionaries, dictionaryIds));
+    }
+    return new Schema(fields, memorySchema.getCustomMetadata());
   }
 
   /**
@@ -73,11 +80,24 @@ public class Utils {
    * @return the C Data schema to pass to the native consumer
    */
   public static ArrowSchema toFfi(Schema schema, BufferAllocator allocator) {
-    Map<Long, Field> dictionaryFields = new HashMap<>();
-    collectDictionaryFields(schema.getFields(), dictionaryFields);
-    if (dictionaryFields.isEmpty()) {
+    if (!hasDictionary(schema.getFields())) {
       return exportSchema(schema, allocator, null);
     }
+    return exportSchemaWithDictionaries(schema, allocator);
+  }
+
+  private static boolean hasDictionary(List<Field> fields) {
+    for (Field field : fields) {
+      if (field.getDictionary() != null || hasDictionary(field.getChildren())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static ArrowSchema exportSchemaWithDictionaries(
+      Schema schema, BufferAllocator allocator) {
+    validateDictionaryTypes(schema.getFields(), new HashMap<>());
 
     // C Data uses the index type on each field and a separate schema for its dictionary.
     Map<Long, Dictionary> dictionaries = new HashMap<>();
@@ -96,7 +116,7 @@ public class Utils {
   }
 
   // Arrow's toMemoryFormat reuses the first value vector for each ID without checking its type.
-  private static void collectDictionaryFields(List<Field> fields, Map<Long, Field> byId) {
+  private static void validateDictionaryTypes(List<Field> fields, Map<Long, Field> byId) {
     for (Field field : fields) {
       if (field.getDictionary() != null) {
         long id = field.getDictionary().getId();
@@ -113,7 +133,7 @@ public class Utils {
                   + field);
         }
       }
-      collectDictionaryFields(field.getChildren(), byId);
+      validateDictionaryTypes(field.getChildren(), byId);
     }
   }
 
