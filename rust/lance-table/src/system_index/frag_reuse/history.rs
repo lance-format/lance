@@ -126,14 +126,9 @@ impl StoredRecord {
         &self.record
     }
 
-    /// The complete serialized field, as stored.
-    pub fn raw(&self) -> &Bytes {
-        &self.raw
-    }
-
     /// The fragments this record rewrites from (`old_frags`, `sources`).
     /// Empty for an uninterpretable record.
-    pub fn sources(&self) -> Vec<u64> {
+    fn sources(&self) -> Vec<u64> {
         match &self.record {
             Record::LegacyVersion(version) => version.old_frag_ids(),
             Record::Transition(transition) => transition.sources.iter().map(|d| d.id).collect(),
@@ -143,7 +138,7 @@ impl StoredRecord {
 
     /// The fragments this record rewrites into (`new_frags`, `destinations`).
     /// Empty for an uninterpretable record.
-    pub fn destinations(&self) -> Vec<u64> {
+    fn destinations(&self) -> Vec<u64> {
         match &self.record {
             Record::LegacyVersion(version) => version.new_frag_ids(),
             Record::Transition(transition) => {
