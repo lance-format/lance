@@ -1219,12 +1219,14 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     );
     assert_eq!(b_rows, 1, "direct take filters out the NaN row");
 
-    // Verify `estimate_take_io` early-exits on the 5th fragment (`> MAX_DIRECT_TAKE_FRAGMENTS`).
+    // Verify `mask_has_bounded_fragments` + `estimate_take_io` reject on the 5th fragment
+    // (`> MAX_DIRECT_TAKE_FRAGMENTS`) and on `RowAddrSelection::Full` BEFORE cardinality scans.
     let mut tree_4 = lance_select::RowAddrTreeMap::new();
     for frag in 0u64..4 {
         tree_4.insert(frag << 32);
     }
     let mask_4 = lance_select::RowAddrMask::from_allowed(tree_4);
+    assert!(super::direct_take::mask_has_bounded_fragments(&mask_4));
     let est_4 = super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_4, 4, dim * 4);
     assert!(
         est_4.is_some_and(|e| e.distinct_fragments == 4),
@@ -1236,9 +1238,19 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
         tree_5.insert(frag << 32);
     }
     let mask_5 = lance_select::RowAddrMask::from_allowed(tree_5);
+    assert!(!super::direct_take::mask_has_bounded_fragments(&mask_5));
     assert!(
         super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_5, 5, dim * 4).is_none(),
         "5-fragment scattered mask must early-exit immediately with None"
+    );
+
+    let mut tree_full = lance_select::RowAddrTreeMap::new();
+    tree_full.insert_fragment(0);
+    let mask_full = lance_select::RowAddrMask::from_allowed(tree_full);
+    assert!(!super::direct_take::mask_has_bounded_fragments(&mask_full));
+    assert!(
+        super::direct_take::estimate_take_io(cold_ds.as_ref(), &mask_full, 10, dim * 4).is_none(),
+        "Full fragment selection must reject without panicking on iter_runs"
     );
 }
 

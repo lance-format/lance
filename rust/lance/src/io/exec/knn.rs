@@ -4000,18 +4000,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         .is::<lance_index::vector::pretransform::PreTransformIndex>()
                 });
                 // Verify physical index type is `IvfRq` across all opened segments (legacy
-                // or raw-committed segments can differ from manifest details) and decline
-                // whenever any Fragment Reuse Index entry exists on the dataset (so partial
-                // contributor segment selections never leak unselected rows).
+                // or raw-committed segments can differ from manifest details).
                 let all_ivf_rq = prepared
                     .iter()
                     .all(|s| s.raw_index.index_type() == IndexType::IvfRq);
-                let has_frag_reuse_index =
-                    crate::index::DatasetIndexExt::load_indices(ds.as_ref())
-                        .await
-                        .map_err(DataFusionError::from)?
-                        .iter()
-                        .any(|idx| idx.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
                 // Preserve streaming overlap whenever ANY segment would overlap partition
                 // I/O with a pending prefilter: either partition-parallel / non-shared-heap
                 // paths (`prepare_partition` try_join!) OR request-planned partition preloads
@@ -4027,10 +4019,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         || s.raw_index.preloads_partitions()
                 });
 
-                if !any_pre_transform
-                    && all_ivf_rq
-                    && !has_frag_reuse_index
-                    && (!would_lose_overlap || pre_filter.is_ready())
+                if !any_pre_transform && all_ivf_rq && (!would_lose_overlap || pre_filter.is_ready())
                 {
                     pre_filter.wait_for_ready().await?;
                     if pre_filter.selects_nothing() {
@@ -4039,28 +4028,44 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     }
                     if pre_filter.is_exact_mask() {
                         let mask = pre_filter.mask();
-                        // Apply the unbounded `M <= k` unseen-row shortcut exclusion BEFORE
-                        // BOTH Tier 1 and Tier 2 so direct take never changes result
-                        // cardinality on masks containing inner-null or non-finite vectors.
-                        let budget = LateSearchBudget::new(&mask, original_query.k)
-                            .with_distance_range_of(&original_query);
-                        if !budget.emits_unseen_rows(0)
+                        // Check bounded fragment count (at most 5 `BTreeMap` entries) BEFORE
+                        // any full-mask cardinality scan (`max_len()` / `allow.len()`) so
+                        // scattered masks reject immediately with zero cardinality scans,
+                        // zero `load_indices()` calls, and zero cache residency probes.
+                        if direct_take::mask_has_bounded_fragments(mask.as_ref())
                             && let Some(m) = mask.max_len().map(|len| len as usize)
                             && m > 0
                             && m <= direct_take::MAX_DIRECT_TAKE_ROWS
                             && m.saturating_mul(vector_byte_width)
                                 <= direct_take::MAX_DIRECT_TAKE_BYTES
-                            && let Some(take_io) = direct_take::estimate_take_io(
-                                ds.as_ref(),
-                                mask.as_ref(),
-                                m,
-                                vector_byte_width,
-                            )
                         {
-                            // `estimate_take_io` already exits in O(1) (~50 ns) on the 5th
-                            // fragment (`distinct_fragments > MAX_DIRECT_TAKE_FRAGMENTS`),
-                            // guaranteeing ZERO per-segment `AutoProbePolicy` or cache
-                            // residency work on scattered filters.
+                            let budget = LateSearchBudget::new(&mask, original_query.k)
+                                .with_distance_range_of(&original_query);
+                            if !budget.emits_unseen_rows(0)
+                                && let Some(take_io) = direct_take::estimate_take_io(
+                                    ds.as_ref(),
+                                    mask.as_ref(),
+                                    m,
+                                    vector_byte_width,
+                                )
+                                // Tagged FRI is already rejected synchronously in
+                                // `plan_eligible_vector_byte_width` via `FLAG_FRAGMENT_REUSE_INDEX`.
+                                // Defer the legacy v0 FRI `load_indices()` check until AFTER all
+                                // eligibility and geometry checks pass, and fall back conservatively
+                                // to standard IVF on any error so it never adds a failure point.
+                                && !crate::index::DatasetIndexExt::load_indices(ds.as_ref())
+                                    .await
+                                    .map(|all| {
+                                        all.iter().any(|idx| {
+                                            idx.name
+                                                == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
+                                        })
+                                    })
+                                    .unwrap_or(true)
+                            {
+                            // `mask_has_bounded_fragments` + `estimate_take_io` already guaranteed
+                            // `distinct_fragments <= MAX_DIRECT_TAKE_FRAGMENTS`, so scattered
+                            // filters never reach this per-segment residency loop.
                             let mut ivf_work = direct_take::IvfGuaranteedWork::default();
                             for seg in &mut prepared {
                                 // Skip delta segments whose ownership-restricted prefilter
@@ -4435,6 +4440,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             }
                         }
                     }
+                }
 
                 // Fallback to standard IVF search over the already-opened segments.
                 let fallback = stream::iter(

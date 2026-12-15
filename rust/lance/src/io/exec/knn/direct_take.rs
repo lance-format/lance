@@ -27,7 +27,7 @@ use lance_index::vector::flat::compute_distance;
 use lance_index::vector::graph::OrderedFloat;
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::DistanceType;
-use lance_select::{RowAddrMask, RowSetOps};
+use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 use num_traits::Float;
 use uuid::Uuid;
@@ -54,8 +54,9 @@ pub(super) const MAX_DIRECT_TAKE_BYTES: usize = 4 * 1024 * 1024;
 /// Hard upper bound on distinct data fragments touched by surviving rows (`F_surv`).
 /// Beyond 4 fragments, cold fragment metadata GETs (`6 * F_surv + R >= 35`) cannot
 /// cleanly beat Wave-1 IVF by the `2.0x` safety margin; rejecting on the 5th fragment
-/// inside `estimate_take_io` ensures scattered filters exit in O(1) (~50 ns) with
-/// ZERO per-segment `AutoProbePolicy` or cache residency work.
+/// entry via [`mask_has_bounded_fragments`] before any cardinality scan (`max_len()` /
+/// `allow.len()`) ensures scattered filters perform zero per-segment `AutoProbePolicy`
+/// or cache residency work.
 pub(super) const MAX_DIRECT_TAKE_FRAGMENTS: usize = 4;
 
 /// Matches `lance-io`'s `CLOUD_BURST_COALESCE_MAX_SPAN` (`1 MiB`) so the cost model
@@ -258,6 +259,29 @@ pub(super) fn plan_eligible_vector_byte_width(
     (dim as usize).checked_mul(elem_width)
 }
 
+/// Fast bounded-fragment pre-check executed BEFORE any cardinality scan
+/// (`RowAddrMask::max_len()` / `RowAddrTreeMap::len()`).
+///
+/// Inspects at most `MAX_DIRECT_TAKE_FRAGMENTS + 1` (5) `BTreeMap` entries in
+/// `mask.allow_list()`, immediately rejecting block-lists, `RowAddrSelection::Full`,
+/// empty masks, and scattered masks spanning more than 4 fragments.
+pub(super) fn mask_has_bounded_fragments(mask: &RowAddrMask) -> bool {
+    let Some(allow) = mask.allow_list() else {
+        return false;
+    };
+    let mut count = 0usize;
+    for (_, sel) in allow.iter() {
+        if matches!(sel, lance_select::RowAddrSelection::Full) {
+            return false;
+        }
+        count += 1;
+        if count > MAX_DIRECT_TAKE_FRAGMENTS {
+            return false;
+        }
+    }
+    count > 0
+}
+
 /// Estimate physical take I/O geometry (`F_surv`, `R_coalesced`, `take_cold_gets`, `take_bytes`)
 /// from an exact `RowAddrMask` using the scheduler's actual coalescing rules.
 pub(super) fn estimate_take_io(
@@ -266,6 +290,9 @@ pub(super) fn estimate_take_io(
     surviving_rows: usize,
     vector_byte_width: usize,
 ) -> Option<TakeIoEstimate> {
+    if !mask_has_bounded_fragments(mask) {
+        return None;
+    }
     let take_bytes = surviving_rows.checked_mul(vector_byte_width)?;
     if dataset.manifest().uses_stable_row_ids() {
         // Without reading `RowIdIndex` from storage, physical clustering is unknown;
@@ -282,8 +309,6 @@ pub(super) fn estimate_take_io(
         });
     }
     let allow = mask.allow_list()?;
-    // Guard against `RowAddrSelection::Full`, for which `iter_runs()` panics.
-    allow.len()?;
     let block_size_bytes = (dataset.table_state.object_store.block_size().max(4096)) as u64;
     let row_bytes = (vector_byte_width.max(1)) as u64;
 
