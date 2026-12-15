@@ -52,6 +52,40 @@ def _is_pyarrow_binary_type(t: pa.DataType) -> bool:
     return pa.types.is_binary(t) or pa.types.is_large_binary(t)
 
 
+def _to_logical_order(
+    tensors: pa.FixedShapeTensorArray,
+) -> tuple[pa.FixedSizeListArray, list[int]]:
+    """Return the storage of permuted tensors in their logical order, and its shape.
+
+    ``shape`` is the physical shape of each tensor, and logical axis ``j`` is the
+    physical axis ``permutation[j]``.
+    """
+    tensor_type = tensors.type
+    shape = list(tensor_type.shape)
+    permutation = list(tensor_type.permutation)
+    storage = tensors.storage
+    num_tensors = len(storage)
+    list_size = storage.type.list_size
+    indices = (
+        np.arange(num_tensors * list_size)
+        .reshape((num_tensors, *shape))
+        .transpose(0, *(np.array(permutation) + 1))
+        .reshape(-1)
+    )
+    values = storage.values.slice(storage.offset * list_size, num_tensors * list_size)
+    validity = None
+    if storage.null_count:
+        validity = storage.is_valid().buffers()[1]
+    logical_storage = pa.Array.from_buffers(
+        storage.type,
+        num_tensors,
+        [validity],
+        null_count=storage.null_count,
+        children=[values.take(pa.array(indices))],
+    )
+    return logical_storage, [shape[axis] for axis in permutation]
+
+
 class ImageURIType(pa.ExtensionType):
     def __init__(self, storage_type: pa.DataType = pa.string()):
         # TODO: allow string_view once available?
@@ -412,24 +446,28 @@ class EncodedImageArray(ImageArray):
                 )
 
         image_array = decoder(self.storage)
-        tensor_array = None
         if isinstance(image_array, pa.FixedShapeTensorArray):
             tensor_array = typing.cast("pa.FixedShapeTensorArray", image_array)
-            # The image tensor type keeps only the storage, which holds each tensor in
-            # its physical order, so a permuted array is converted to its logical order.
             permutation = tensor_array.type.permutation
-            if permutation is not None and permutation != sorted(permutation):
-                image_array = tensor_array.to_numpy_ndarray()
-                tensor_array = None
-        if tensor_array is None:
-            # Arrow stores a non-contiguous array, such as a transposed one, permuted.
+            if permutation is not None and list(permutation) != sorted(permutation):
+                # The image tensor type keeps only the storage, which holds each
+                # tensor in its physical order. Reordering the storage itself, rather
+                # than converting through NumPy, keeps null images.
+                storage, shape = _to_logical_order(tensor_array)
+            else:
+                storage, shape = tensor_array.storage, list(tensor_array.type.shape)
+        else:
+            # Building the storage directly keeps the decoder's shape:
+            # FixedShapeTensorArray.from_numpy_ndarray may record a singleton axis in
+            # a different position, or the physical order of a non-contiguous array.
             pixels = np.ascontiguousarray(image_array)
-            tensor_array = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+            shape = list(pixels.shape[1:])
+            storage = pa.FixedSizeListArray.from_arrays(
+                pa.array(pixels.reshape(-1)), int(np.prod(shape))
+            )
 
-        tensor_type = tensor_array.type
         return pa.ExtensionArray.from_storage(
-            FixedShapeImageTensorType(tensor_type.value_type, tensor_type.shape),
-            tensor_array.storage,
+            FixedShapeImageTensorType(storage.type.value_type, shape), storage
         )
 
 
