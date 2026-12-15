@@ -1004,6 +1004,15 @@ impl Transaction {
                 replacement.clustering_id = None;
                 replacement.metadata = Default::default();
             }
+            // A remapped segment has the minor version its writer stated, not
+            // the one it inherited from the segment it was copied from.
+            if rewritten_index.new_id != rewritten_index.old_id || replacements.len() > 1 {
+                replacement.minor_version = replacements
+                    .iter()
+                    .map(|replacement| replacement.new_minor_version.unwrap_or(0))
+                    .min()
+                    .unwrap_or(0);
+            }
             replacement.dataset_version = source_indices
                 .iter()
                 .map(|(_, source)| source.dataset_version)
@@ -1869,6 +1878,8 @@ mod tests {
         first.metadata = HashMap::from([("org.example.k".to_string(), "a".to_string())]);
         second.clustering_id = Some(2);
         second.metadata = HashMap::from([("org.example.k".to_string(), "b".to_string())]);
+        first.minor_version = 2;
+        second.minor_version = 1;
         let first_id = first.uuid;
         let second_id = second.uuid;
         let merged_id = Uuid::new_v4();
@@ -1883,7 +1894,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
-                new_minor_version: None,
+                new_minor_version: Some(1),
             },
             RewrittenIndex {
                 old_id: second_id,
@@ -1891,7 +1902,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
-                new_minor_version: None,
+                new_minor_version: Some(1),
             },
         ];
         let groups = vec![RewriteGroup {
@@ -1935,6 +1946,8 @@ mod tests {
             indices[0].clustering_id, None,
             "a merged segment is a new object"
         );
+        // Its minor version is the one the remapping writer stated.
+        assert_eq!(indices[0].minor_version, 1);
         assert!(indices[0].metadata.is_empty());
     }
 
@@ -1977,6 +1990,48 @@ mod tests {
             indices[0].metadata,
             HashMap::from([("org.example.k".to_string(), "a".to_string())])
         );
+    }
+
+    /// A remapped segment records the minor version its transaction states, and
+    /// 0 when it states none: the remapping writer may not know the layout.
+    #[rstest::rstest]
+    #[case::stated(Some(2), 2)]
+    #[case::unstated(None, 0)]
+    fn test_handle_rewrite_indices_records_the_stated_minor_version(
+        #[case] stated: Option<u32>,
+        #[case] expected: u32,
+    ) {
+        let mut source = create_test_index(
+            "vector_idx",
+            1,
+            3,
+            Some(RoaringBitmap::from_iter([1])),
+            true,
+        );
+        source.minor_version = 3;
+        let rewritten = |new_id| RewrittenIndex {
+            old_id: source.uuid,
+            new_id,
+            new_index_details: prost_types::Any::default(),
+            new_index_version: 1,
+            new_index_files: None,
+            new_minor_version: stated,
+        };
+        let groups = vec![RewriteGroup {
+            old_fragments: vec![Fragment::new(1)],
+            new_fragments: vec![Fragment::new(5)],
+        }];
+
+        let mut indices = vec![source.clone()];
+        let remapped = [rewritten(Uuid::new_v4())];
+        Transaction::handle_rewrite_indices(&mut indices, &remapped, &groups).unwrap();
+        assert_eq!(indices[0].minor_version, expected);
+
+        // A segment kept under its own id keeps what it recorded.
+        let mut indices = vec![source.clone()];
+        let kept = [rewritten(source.uuid)];
+        Transaction::handle_rewrite_indices(&mut indices, &kept, &groups).unwrap();
+        assert_eq!(indices[0].minor_version, 3);
     }
 
     #[rstest::rstest]
@@ -2296,6 +2351,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -2363,6 +2419,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

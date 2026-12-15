@@ -216,7 +216,7 @@ async fn test_describe_table_snapshot_selectors(#[case] manifest_enabled: bool) 
 }
 
 #[tokio::test]
-async fn test_describe_listed_branch_stays_within_its_prefix() {
+async fn test_describe_table_snapshot_selectors_discovered_branch() {
     let (ns, _temp) = create_test_namespace().await;
     create_scalar_table(&ns, "users").await;
     let mut main = open_dataset(&ns, "users").await;
@@ -239,9 +239,11 @@ async fn test_describe_listed_branch_stays_within_its_prefix() {
         .unwrap();
     let mut request = DescribeTableRequest {
         id: Some(vec!["dev".into()]),
+        load_detailed_metadata: Some(true),
         ..Default::default()
     };
     let local = listing.describe_table(request.clone()).await.unwrap();
+    assert_eq!(local.version, Some(2));
     assert_eq!(
         uri_to_url(&local.location.unwrap())
             .unwrap()
@@ -249,45 +251,57 @@ async fn test_describe_listed_branch_stays_within_its_prefix() {
             .unwrap(),
         path
     );
-
-    request.load_detailed_metadata = Some(true);
-    let error = listing.describe_table(request.clone()).await.unwrap_err();
-    assert_eq!(
-        namespace_code(&error),
-        Some(ErrorCode::InvalidInput),
-        "{error}"
-    );
-    assert!(error.to_string().contains("base_store_params"), "{error}");
-
-    for tag in ["dev-tag", "main-tag", "other-tag"] {
-        let error = listing
+    for (tag, expected_error) in [
+        ("dev-tag", None),
+        ("main-tag", Some(ErrorCode::Unsupported)),
+        ("other-tag", Some(ErrorCode::Unsupported)),
+        ("missing", Some(ErrorCode::TableTagNotFound)),
+    ] {
+        let tagged = listing
             .describe_table(DescribeTableRequest {
                 tag: Some(tag.to_owned()),
                 ..request.clone()
             })
-            .await
-            .unwrap_err();
+            .await;
+        if let Some(code) = expected_error {
+            assert_eq!(namespace_code(&tagged.unwrap_err()), Some(code));
+        } else {
+            let tagged = tagged.unwrap();
+            assert_eq!(tagged.version, Some(1));
+            assert_eq!(tagged.schema.unwrap().fields[0].name, "id");
+            assert_eq!(
+                uri_to_url(&tagged.location.unwrap())
+                    .unwrap()
+                    .to_file_path()
+                    .unwrap(),
+                path
+            );
+        }
+    }
+    for branch in ["", "main"] {
+        request.branch = Some(branch.into());
+        let error = listing.describe_table(request.clone()).await.unwrap_err();
         assert_eq!(
             namespace_code(&error),
-            Some(ErrorCode::TableTagNotFound),
+            Some(ErrorCode::Unsupported),
             "{error}"
         );
     }
     request.branch = Some("dev.lance".into());
     request.version = Some(1);
+    let same_branch = listing.describe_table(request.clone()).await.unwrap();
+    assert_eq!(same_branch.version, Some(1));
+    assert_eq!(same_branch.schema.unwrap().fields[0].name, "id");
+    request.version = Some(99);
     let error = listing.describe_table(request.clone()).await.unwrap_err();
     assert_eq!(
         namespace_code(&error),
-        Some(ErrorCode::TableBranchNotFound),
+        Some(ErrorCode::TableVersionNotFound),
         "{error}"
     );
 
-    request.id = Some(vec!["users".into()]);
-    assert_eq!(
-        ns.describe_table(request.clone()).await.unwrap().version,
-        Some(1)
-    );
-    // The version manifest may outlive its branch registration during deletion.
+    // Branch deletion removes its ref first. The version manifest can still
+    // be present when an open observes that the branch has disappeared.
     let (store, base, _) = ns
         .configured_builder(main.uri())
         .build_object_store()
@@ -300,12 +314,16 @@ async fn test_describe_listed_branch_stays_within_its_prefix() {
         ))
         .await
         .unwrap();
-    let error = ns.describe_table(request).await.unwrap_err();
-    assert_eq!(
-        namespace_code(&error),
-        Some(ErrorCode::TableBranchNotFound),
-        "{error}"
-    );
+    request.version = Some(1);
+    for branch in [None, Some("dev.lance".into())] {
+        request.branch = branch;
+        let error = listing.describe_table(request.clone()).await.unwrap_err();
+        assert_eq!(
+            namespace_code(&error),
+            Some(ErrorCode::TableBranchNotFound),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -371,19 +389,21 @@ async fn test_describe_table_snapshot_selectors_in_tree_named_directory() {
         assert_eq!(tagged.schema.unwrap().fields[0].name, field);
         assert_eq!(tagged.location, described.location);
     }
-    let error = ns
-        .describe_table(DescribeTableRequest {
-            branch: Some("events.lance".into()),
-            version: Some(1),
-            ..request
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        namespace_code(&error),
-        Some(ErrorCode::TableBranchNotFound),
-        "{error}"
-    );
+    // Only a readable selected manifest can establish whether this table is a branch.
+    for (version, expected) in [
+        (1, ErrorCode::TableBranchNotFound),
+        (99, ErrorCode::TableVersionNotFound),
+    ] {
+        let error = ns
+            .describe_table(DescribeTableRequest {
+                branch: Some("events.lance".into()),
+                version: Some(version),
+                ..request.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(namespace_code(&error), Some(expected), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -606,8 +626,7 @@ impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
 }
 
 #[cfg(feature = "dir-aws")]
-#[tokio::test]
-async fn test_create_table_version_on_opendal_branch() {
+async fn opendal_memory_namespace() -> DirectoryNamespace {
     let registry = Arc::new(ObjectStoreRegistry::default());
     registry.insert(
         "memory",
@@ -615,13 +634,49 @@ async fn test_create_table_version_on_opendal_branch() {
             lance_io::object_store::ObjectStore::opendal_memory_for_test(),
         )),
     );
-    let namespace = DirectoryNamespaceBuilder::new("memory:///catalog")
+    DirectoryNamespaceBuilder::new("memory:///catalog")
         .session(Arc::new(Session::new(0, 0, registry)))
         .manifest_enabled(false)
         .build()
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn test_create_table_version_on_opendal_branch() {
+    let namespace = opendal_memory_namespace().await;
     check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn opendal_version_lookup_preserves_reopenable_path() {
+    let namespace = opendal_memory_namespace().await;
+    let uri = "memory:///catalog/hash%2523";
+    let table = namespace.object_store_path_from_uri(uri).unwrap();
+    let path = ManifestNamingScheme::V2.manifest_path(&table, 1);
+    namespace.object_store.put(&path, b"first").await.unwrap();
+
+    let listed = namespace
+        .list_table_versions_from_storage(uri, false, None)
+        .await
+        .unwrap();
+    let record = namespace
+        .find_stored_version(uri, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].manifest_path, record.manifest_path);
+    assert_eq!(record.manifest_path, path.as_ref());
+    let reopened = object_store::path::Path::parse(&record.manifest_path).unwrap();
+    let bytes = namespace
+        .object_store
+        .read_one_all(&reopened)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), b"first");
 }
 
 async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, branch: &str) {
@@ -2481,9 +2536,8 @@ async fn test_delete_branch_retry_after_alias_conflict() {
         .to_file_path()
         .unwrap()
         .join("tree");
-    // Introduce the alias after the reservation, while the child path is still absent.
-    let reservation = main.reserve_branch("route/child", 1).await.unwrap();
     std::os::unix::fs::symlink("dev", tree.join("route")).unwrap();
+    let reservation = main.reserve_branch("route/child", 1).await.unwrap();
     let id = Some(vec!["users".into()]);
     let request = DeleteTableBranchRequest {
         id: id.clone(),

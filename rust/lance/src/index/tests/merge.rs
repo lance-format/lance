@@ -148,6 +148,7 @@ fn test_merged_covered_metadata_is_committable() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
 
     let merged = IndexMetadata {

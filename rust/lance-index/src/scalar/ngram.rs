@@ -2329,6 +2329,14 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         NGRAM_INDEX_VERSION
     }
@@ -2369,6 +2377,26 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
         .await? as Arc<dyn ScalarIndex>)
     }
     fn supports_batch_row_id_remapping(&self) -> bool {
+        true
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(NGRAM_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        false
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
         true
     }
 

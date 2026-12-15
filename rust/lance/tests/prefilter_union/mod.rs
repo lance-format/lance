@@ -20,7 +20,7 @@ use lance::{
 };
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::{
-    IndexExprResult, RowAddrMask, RowAddrTreeMap, result::IndexExprResultWireFormat,
+    IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResultWireFormat,
 };
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -233,6 +233,7 @@ async fn prefilter_union_metadata_roundtrip(
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].schema(), format.schema().clone());
     let (result, evaluated) = IndexExprResult::deserialize(&batches[0]).unwrap();
+    assert_eq!(result.domain, MaskDomain::RowId);
     let mut expected = if empty_scope {
         vec![]
     } else {

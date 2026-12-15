@@ -11,11 +11,13 @@ use lance_core::{
     datatypes::{BlobV2Layout, Field as LanceField, Schema},
 };
 use lance_io::stream::SendableRecordBatchStream;
+use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
 use super::{BlobDescriptor, BlobDescriptorArrayBuilder};
 use crate::Table;
+use crate::optimize::budget::ActiveBatchReservation;
 
 #[doc(hidden)]
 pub fn field_contains_blob(field: &LanceField) -> bool {
@@ -117,8 +119,28 @@ pub fn stored_blob_rows<'a>(
 #[doc(hidden)]
 pub async fn managed_references(
     table: &Table,
+    stream: SendableRecordBatchStream,
+    include_registered_sidecars: bool,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    collect_managed_references(table, stream, include_registered_sidecars, None).await
+}
+
+/// Discover payloads to copy and retain the IDs of bases used by External Blobs
+/// during the same descriptor scan for a Managed Blob deep clone.
+#[doc(hidden)]
+pub async fn managed_clone_references(
+    table: &Table,
+    stream: SendableRecordBatchStream,
+    external_base_ids: Option<&mut RoaringBitmap>,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    collect_managed_references(table, stream, true, external_base_ids).await
+}
+
+async fn collect_managed_references(
+    table: &Table,
     mut stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
+    mut external_base_ids: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
     let leaves = blob_leaf_paths(table.schema());
     let mut references = HashSet::new();
@@ -139,6 +161,11 @@ pub async fn managed_references(
                     {
                         if let (Some(base_id), uri) = locator.sidecar(addr, blob_id)? {
                             references.insert((Some(base_id), uri.to_string()));
+                        }
+                    }
+                    StoredBlob::External { base_id, .. } if base_id != 0 => {
+                        if let Some(ids) = &mut external_base_ids {
+                            ids.insert(base_id);
                         }
                     }
                     _ => {}
@@ -187,6 +214,27 @@ pub async fn preserve_managed_descriptors(
     row_addrs: &[u64],
     field: &ArrowField,
     target_base_id: Option<u32>,
+) -> Result<ArrayRef> {
+    preserve_managed_descriptors_with_reservation(
+        dataset,
+        field_id,
+        values,
+        row_addrs,
+        field,
+        target_base_id,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn preserve_managed_descriptors_with_reservation(
+    dataset: &Table,
+    field_id: u32,
+    values: &StructArray,
+    row_addrs: &[u64],
+    field: &ArrowField,
+    target_base_id: Option<u32>,
+    batch_reservation: Option<&ActiveBatchReservation>,
 ) -> Result<ArrayRef> {
     if values.len() != row_addrs.len() {
         return Err(Error::invalid_input(format!(
@@ -237,12 +285,18 @@ pub async fn preserve_managed_descriptors(
     // Inline payloads are copied into the output. Read them in one planned
     // read, which coalesces neighbours, instead of a round trip per row.
     let mut inline_files = Vec::new();
+    let mut inline_total_bytes: u64 = 0;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
         if let Some(blob @ (StoredBlob::Empty | StoredBlob::Inline { .. })) =
             StoredBlob::parse(values, row)?
         {
-            inline_files.push(locator.locate(&blob, row_addr).await?);
+            let file = locator.locate(&blob, row_addr).await?;
+            inline_total_bytes = inline_total_bytes.saturating_add(file.size());
+            inline_files.push(file);
         }
+    }
+    if let Some(reservation) = batch_reservation {
+        reservation.grow_by(inline_total_bytes);
     }
     let mut inline_payloads = read_blob_files(inline_files.iter().map(Some))
         .try_into_stream()

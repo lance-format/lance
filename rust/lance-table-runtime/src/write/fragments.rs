@@ -30,14 +30,12 @@ use super::bases::blob_v2_external_base_resolver;
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
 use super::schema::{
-    prepare_write_schema, promote_legacy_blob_schema, split_row_lineage_fields,
-    validate_blob_v2_write_schema, validate_legacy_blob_write_schema, validate_row_limits,
+    prepare_write_schema, promote_legacy_blob_schema_for_version, split_row_lineage_fields,
+    validate_external_blob_write_params, validate_format_and_blob_schema, validate_row_limits,
 };
 use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
-use super::{
-    ExternalBlobMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats,
-};
+use super::{PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats};
 use crate::Table;
 use crate::blob::{
     BlobPayloadInventory, ExternalBaseResolver, SidecarRewrite, prepared_to_logical_blob_schema,
@@ -408,6 +406,10 @@ where
     }
     .await;
 
+    // Release the input stream (and any buffered batches / read-budget
+    // reservations) before running async failure cleanup.
+    drop(buffered_reader);
+
     if let Err(error) = write_result {
         // A retry can reuse a preassigned file and its sidecars. Their paths
         // alone do not establish that this attempt owns them.
@@ -636,8 +638,34 @@ pub async fn write_fragments(
     base_dir: &Path,
     schema: Schema,
     data: SendableRecordBatchStream,
+    params: WriteParams,
+    options: FragmentWriteOptions<'_>,
+) -> Result<(Vec<Fragment>, Schema)> {
+    write_fragments_with_v1_buffer_accounting(
+        version,
+        dataset,
+        object_store,
+        base_dir,
+        schema,
+        data,
+        params,
+        options,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_fragments_with_v1_buffer_accounting(
+    version: ConcreteFileVersion,
+    dataset: Option<&Table>,
+    object_store: Arc<ObjectStore>,
+    base_dir: &Path,
+    schema: Schema,
+    data: SendableRecordBatchStream,
     mut params: WriteParams,
     options: FragmentWriteOptions<'_>,
+    v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
 ) -> Result<(Vec<Fragment>, Schema)> {
     let FragmentWriteOptions {
         target_bases_info,
@@ -662,13 +690,7 @@ pub async fn write_fragments(
     if dataset.is_none() {
         assign_new_table_field_ids(&mut normalized_schema, inherited_field_ids)?;
     }
-    let normalized_schema = match version {
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            promote_legacy_blob_schema(&normalized_schema)?
-        }
-        _ => normalized_schema,
-    };
-    let version_name = format!("{version:?}");
+    let normalized_schema = promote_legacy_blob_schema_for_version(version, normalized_schema)?;
     let mut schema = prepare_write_schema(
         dataset,
         normalized_schema,
@@ -677,20 +699,13 @@ pub async fn write_fragments(
         inherited_field_ids,
     )?;
     schema.fields.extend(lineage_fields);
-    match version {
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
-            validate_legacy_blob_write_schema(&schema, &version_name)?;
-        }
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            validate_blob_v2_write_schema(&schema)?;
-        }
-    }
+    validate_format_and_blob_schema(&schema, version)?;
     let seeds = if !matches!(params.mode, WriteMode::Overwrite) {
         SeedCollector::for_write(version, dataset, &schema, seed_hook).await?
     } else {
         SeedCollector::disabled()
     };
-    let fragments = Box::pin(write_fragments_direct(
+    let fragments = Box::pin(write_fragments_direct_with_v1_buffer_accounting(
         version,
         dataset,
         object_store,
@@ -705,6 +720,7 @@ pub async fn write_fragments(
         created_blob_payloads,
         disable_dictionary_split,
         sidecar_rewrite,
+        v1_buffer_accounting,
     ))
     .await?;
     Ok((fragments, schema))
@@ -726,6 +742,44 @@ pub async fn write_fragments_direct(
     created_blob_payloads: Option<BlobPayloadInventory>,
     disable_dictionary_split: bool,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+) -> Result<Vec<Fragment>> {
+    write_fragments_direct_with_v1_buffer_accounting(
+        version,
+        dataset,
+        object_store,
+        base_dir,
+        schema,
+        data,
+        params,
+        target_bases_info,
+        seeds,
+        file_row_counts,
+        preassigned_data_file_name,
+        created_blob_payloads,
+        disable_dictionary_split,
+        sidecar_rewrite,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_fragments_direct_with_v1_buffer_accounting(
+    version: ConcreteFileVersion,
+    dataset: Option<&Table>,
+    object_store: Arc<ObjectStore>,
+    base_dir: &Path,
+    schema: &Schema,
+    data: SendableRecordBatchStream,
+    params: WriteParams,
+    target_bases_info: Option<Vec<TargetBaseInfo>>,
+    seeds: SeedCollector,
+    file_row_counts: Option<Vec<usize>>,
+    preassigned_data_file_name: Option<Arc<String>>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+    disable_dictionary_split: bool,
+    sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+    v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -755,7 +809,12 @@ pub async fn write_fragments_direct(
                                 .step_by(max_rows_per_group)
                                 .map(move |offset| (file_rows - offset).min(max_rows_per_group))
                         });
-                chunk_stream_with_sizes(data, batch_row_counts)
+                match v1_buffer_accounting {
+                    Some(accounting) => accounting.wrap_chunked_stream(data, move |stream| {
+                        chunk_stream_with_sizes(stream, batch_row_counts)
+                    }),
+                    None => chunk_stream_with_sizes(data, batch_row_counts),
+                }
             }
             ConcreteFileVersion::V2_0
             | ConcreteFileVersion::V2_1
@@ -764,7 +823,15 @@ pub async fn write_fragments_direct(
         }
     } else {
         match version {
-            ConcreteFileVersion::V1 => chunk_stream(data, params.max_rows_per_group),
+            ConcreteFileVersion::V1 => {
+                let max_rows_per_group = params.max_rows_per_group;
+                match v1_buffer_accounting {
+                    Some(accounting) => accounting.wrap_chunked_stream(data, move |stream| {
+                        chunk_stream(stream, max_rows_per_group)
+                    }),
+                    None => chunk_stream(data, max_rows_per_group),
+                }
+            }
             ConcreteFileVersion::V2_0
             | ConcreteFileVersion::V2_1
             | ConcreteFileVersion::V2_2
@@ -818,18 +885,6 @@ pub async fn write_fragments_direct(
         dictionary_budget,
     )
     .await
-}
-
-fn validate_external_blob_write_params(params: &WriteParams) -> Result<()> {
-    if params.external_blob_mode == ExternalBlobMode::Ingest
-        && params.allow_external_blob_outside_bases
-    {
-        return Err(Error::invalid_input(
-            "allow_external_blob_outside_bases only applies when external_blob_mode=\"reference\"",
-        ));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

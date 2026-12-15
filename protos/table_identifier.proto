@@ -17,12 +17,4 @@ message TableIdentifier {
   optional string manifest_etag = 3;
   optional bytes serialized_manifest = 4;
   map<string, string> storage_options = 5;
-
-  /* The sender's bound table root and named branch. These fields appear
-   * together for a branch selected under an authorized table root. The uri
-   * remains the physical branch URI. With both fields absent, reads are
-   * scoped to uri.
-   */
-  optional string table_root_uri = 6;
-  optional string branch = 7;
 }

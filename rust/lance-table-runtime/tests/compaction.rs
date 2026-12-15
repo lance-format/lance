@@ -13,13 +13,15 @@ use lance_file::version::LanceFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::{Operation, Transaction};
+use lance_table_runtime::optimize::remapping::transpose_row_addrs;
 use lance_table_runtime::optimize::{
     CompactionMode, CompactionOptions, CompactionPlan, CompactionScope, CompactionTask,
     CompactionTaskKind, RewriteResult, TaskData, commit_compaction, compact_files, plan_compaction,
 };
 use lance_table_runtime::{
-    CommitBuilder, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams,
+    CommitBuilder, FileFragment, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams,
 };
+use roaring::RoaringTreemap;
 use rstest::rstest;
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -208,11 +210,16 @@ async fn distributed_rewrite_preserves_rows_and_lineage(
 
 #[tokio::test]
 async fn forced_binary_copy_preserves_source_pages() {
+    use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
+
+    // Cross the per-task reader limit and verify the reopened suffix too.
+    const FILES: usize = 17;
+    const ROWS: usize = FILES * 4;
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut table = write(
         uri,
-        record_batch!(("value", Int32, (0..12).collect::<Vec<i32>>())).unwrap(),
+        record_batch!(("value", Int32, (0..ROWS as i32).collect::<Vec<_>>())).unwrap(),
         &WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_3),
             max_rows_per_file: 4,
@@ -221,11 +228,14 @@ async fn forced_binary_copy_preserves_source_pages() {
         },
     )
     .await;
-    assert_eq!(table.count_fragments(), 3);
+    assert_eq!(table.count_fragments(), FILES);
+    let inputs = table.fragments().clone();
+    let store = table.object_store(None).await.unwrap();
+    let _ = store.io_stats_incremental();
     let metrics = compact_files(
         &mut table,
         CompactionOptions {
-            target_rows_per_fragment: 12,
+            target_rows_per_fragment: ROWS,
             compaction_mode: Some(CompactionMode::ForceBinaryCopy),
             ..Default::default()
         },
@@ -233,7 +243,19 @@ async fn forced_binary_copy_preserves_source_pages() {
     .await
     .unwrap();
     assert_eq!(metrics.fragments_added, 1);
-    assert_eq!(metrics.fragments_removed, 3);
+    assert_eq!(metrics.fragments_removed, FILES);
+
+    let io = store.io_stats_incremental();
+    let constrained = constrained_cgroup_limit_bytes(cgroup_memory_limit_bytes()).is_some();
+    for (i, fragment) in inputs.iter().enumerate() {
+        let path = &fragment.files[0].path;
+        let reads = io
+            .requests
+            .iter()
+            .filter(|r| r.range.is_some() && r.path.as_ref().ends_with(path.as_str()))
+            .count();
+        assert_eq!(reads, if constrained || i >= 16 { 2 } else { 1 }, "{path}");
+    }
 
     let reopened = Table::open(uri).await.unwrap();
     let file = &reopened.fragments()[0].files[0];
@@ -253,14 +275,14 @@ async fn forced_binary_copy_preserves_source_pages() {
         .iter()
         .map(|page| page.num_rows)
         .collect::<Vec<_>>();
-    assert_eq!(page_rows, [4, 4, 4]);
+    assert_eq!(page_rows, [4; FILES]);
     let projection = reopened
         .schema()
         .project_preserve_system_columns(&["value", ROW_ID])
         .unwrap();
-    let offsets = (0..12).collect::<Vec<_>>();
+    let offsets = (0..ROWS as u64).collect::<Vec<_>>();
     let batch = reopened.take(&offsets, &projection).await.unwrap();
-    assert_eq!(values(&batch), (0..12).collect::<Vec<_>>());
+    assert_eq!(values(&batch), (0..ROWS as i32).collect::<Vec<_>>());
     assert_eq!(system_values(&batch, ROW_ID), offsets);
 }
 
@@ -425,6 +447,7 @@ async fn eager_compaction_without_bindings_preserves_opaque_index(#[case] stable
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let mut table = commit(
         &table,
@@ -463,4 +486,65 @@ async fn eager_compaction_without_bindings_preserves_opaque_index(#[case] stable
     assert_eq!(table.fragments()[0], protected);
     let stored = table.load_index_metadata().await.unwrap();
     assert_eq!(*stored, vec![index]);
+}
+
+#[tokio::test]
+async fn direct_remap_preserves_binary_copy_fragment_order() {
+    let table = write(
+        "memory://",
+        record_batch!(("value", Int32, [0, 1, 2, 3])).unwrap(),
+        &WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_file: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let [first, second] = table.fragments().as_slice() else {
+        panic!("expected two source fragments");
+    };
+    let task = CompactionTask {
+        task: TaskData::rewrite_fragments(vec![second.clone(), first.clone()]),
+        read_version: table.version_id(),
+        options: CompactionOptions {
+            target_rows_per_fragment: 4,
+            compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+            defer_index_remap: true,
+            ..Default::default()
+        },
+    };
+    let rewrite = task.execute(&table).await.unwrap();
+    let [output] = rewrite.new_fragments.as_slice() else {
+        panic!("expected one output fragment");
+    };
+    let mut output = output.clone();
+    output.id = second.id + 1;
+    let file = FileFragment::new(Arc::new(table.clone()), output.clone());
+    let data = file.take(&[0, 1, 2, 3], table.schema()).await.unwrap();
+    assert_eq!(
+        data["value"].as_primitive::<Int32Type>().values().as_ref(),
+        &[2, 3, 0, 1]
+    );
+
+    let old_addrs =
+        RoaringTreemap::deserialize_from(rewrite.row_addrs.as_deref().unwrap()).unwrap();
+    let mapping = transpose_row_addrs(
+        old_addrs,
+        &rewrite.original_fragments,
+        std::slice::from_ref(&output),
+    );
+    let address =
+        |fragment_id, offset| u64::from(RowAddress::new_from_parts(fragment_id as u32, offset));
+    for offset in [0, 1] {
+        assert_eq!(
+            mapping[&address(second.id, offset)],
+            Some(address(output.id, offset)),
+            "rows copied from the second input fragment came first"
+        );
+        assert_eq!(
+            mapping[&address(first.id, offset)],
+            Some(address(output.id, offset + 2)),
+            "rows copied from the first input fragment came last"
+        );
+    }
 }

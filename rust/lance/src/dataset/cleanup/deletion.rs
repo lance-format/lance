@@ -5,9 +5,10 @@
 
 use super::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
+use super::telemetry;
 use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
-    DeleteExecution, ExpiredManifest, LocalDataReferences,
+    DeleteExecution, ExpiredManifest,
 };
 use crate::dataset::refs::REFS_DIR;
 use chrono::{DateTime, Utc};
@@ -23,6 +24,7 @@ use object_store::ObjectMeta;
 use object_store::path::Path;
 use std::collections::{HashMap, HashSet};
 use std::future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::OnceCell;
@@ -135,12 +137,7 @@ impl<'a> CleanupTask<'a> {
         let retained_data_dirs = if deletes_files && removes_empty_dirs {
             inspection
                 .referenced_files
-                .data_paths
-                .iter()
-                .chain(&inspection.referenced_files.sidecar_owners)
-                .filter_map(|path| path.as_ref().strip_suffix(".lance"))
-                .map(|path| Path::parse(format!("{}/{path}", self.dataset.table_state.base)))
-                .collect::<std::result::Result<HashSet<_>, _>>()?
+                .sidecar_directories(&self.dataset.table_state.base)?
         } else {
             HashSet::new()
         };
@@ -151,11 +148,13 @@ impl<'a> CleanupTask<'a> {
         let undeleted_manifest_versions = Mutex::new(HashSet::new());
         let candidate_file_limit = self.action.candidate_file_limit();
         let local_data_references = OnceCell::new();
+        let local_sidecar_references = OnceCell::new();
 
         // Build stream for a managed subtree
         let build_listing_stream = |dir: Path, unmodified_since| {
             let inspection_ref = &inspection;
             let local_data_references = &local_data_references;
+            let local_sidecar_references = &local_sidecar_references;
             self.dataset
                 .table_state
                 .object_store
@@ -176,6 +175,7 @@ impl<'a> CleanupTask<'a> {
                     let Some(obj_meta) = obj_meta else {
                         return Ok(None);
                     };
+                    telemetry::record_listed_object();
                     // If a file is new-ish then it might be part of an ongoing operation and so we only
                     // delete it if we can verify it is part of an old version.
                     let maybe_in_progress = !self.policy.delete_unverified
@@ -185,6 +185,7 @@ impl<'a> CleanupTask<'a> {
                         maybe_in_progress,
                         inspection_ref,
                         local_data_references,
+                        local_sidecar_references,
                     )
                     .await
                 })
@@ -325,12 +326,20 @@ impl<'a> CleanupTask<'a> {
             .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
             .boxed();
 
+        let store = &self.dataset.table_state.object_store;
         let all_files = stream::iter(vec![
             unreferenced_files,
             local_staging_files,
             manifest_files,
         ])
-        .flatten();
+        .flatten()
+        .try_filter_map(|file| async move {
+            let pinned = self
+                .tags
+                .protects_file(store, &file.path, Some(file.size_bytes))
+                .await?;
+            Ok((!pinned).then_some(file))
+        });
         let all_files_to_remove = all_files.map(|file| -> Result<CleanupFile> {
             let file = file?;
             if deletes_files {
@@ -377,6 +386,7 @@ impl<'a> CleanupTask<'a> {
                     parent = dir_path.parent();
                 }
             }
+            telemetry::record_candidate(file.kind);
             Ok(file)
         });
 
@@ -483,6 +493,9 @@ impl<'a> CleanupTask<'a> {
         }
 
         let cleanup_result = cleanup_result.into_inner().unwrap();
+        if deletes_files {
+            telemetry::record_removals(&cleanup_result.stats);
+        }
 
         let span = Span::current();
         span.record("bytes_removed", cleanup_result.stats.bytes_removed);
@@ -625,6 +638,7 @@ impl<'a> CleanupTask<'a> {
             let mut ticker = limiter.lock().await;
             ticker.tick().await;
         }
+        telemetry::record_delete_request(1);
         let outcome = match store.delete(&file.path).await {
             Ok(()) => Ok(()),
             // Cleanup lists first and deletes after, so a concurrent writer or a
@@ -680,6 +694,7 @@ impl<'a> CleanupTask<'a> {
             .map(|file| (file.path.clone(), file))
             .collect();
         let paths = pending.keys().cloned().collect::<Vec<_>>();
+        telemetry::record_delete_request(paths.len());
 
         // The bulk API consumes a `'static` stream. Feed it owned paths and apply the
         // path-rate limit as the store pulls them, so a batch cannot admit more paths
@@ -767,7 +782,8 @@ impl<'a> CleanupTask<'a> {
         obj_meta: ObjectMeta,
         maybe_in_progress: bool,
         inspection: &CleanupInspection,
-        local_data_references: &OnceCell<Option<LocalDataReferences>>,
+        local_data_references: &OnceCell<Option<HashSet<PathBuf>>>,
+        local_sidecar_references: &OnceCell<HashSet<PathBuf>>,
     ) -> Result<Option<CleanupFile>> {
         let path = obj_meta.location;
         let relative_path = remove_prefix(&path, &self.dataset.table_state.base);
@@ -806,25 +822,55 @@ impl<'a> CleanupTask<'a> {
             return Ok(None);
         };
         let store = &self.dataset.table_state.object_store;
-        if matches!(file.reference, FileReference::DataFile(_)) && is_local_scheme(store.scheme()) {
+        if is_local_scheme(store.scheme())
+            && matches!(
+                file.reference,
+                FileReference::DataFile(_) | FileReference::BlobSidecar { .. }
+            )
+        {
             let Some(canonical_path) = store.canonicalize_local_path(&path).await? else {
                 return Ok(None);
             };
-            let Some(references) = local_data_references
-                .get_or_try_init(|| self.load_local_data_references(inspection).boxed())
+            let data_dir = self.dataset.data_dir();
+            let Some(canonical_dir) = self
+                .canonical_local_data_dir
+                .get_or_try_init(|| store.canonicalize_local_path(&data_dir))
                 .await?
             else {
                 return Ok(None);
             };
-            if references.retained.contains(&canonical_path) {
-                return Ok(None);
-            }
             // The local listing follows symlinks. Only delete the entry at its real
             // location within data/, so aliases cannot widen the cleanup scope or
             // cause the same file to be deleted twice.
-            if relative_local_data_path(&references.canonical_dir, &canonical_path)?.as_ref()
+            if relative_local_data_path(canonical_dir, &canonical_path)?.as_ref()
                 != Some(&relative_path)
             {
+                return Ok(None);
+            }
+            let retained = if matches!(file.reference, FileReference::DataFile(_)) {
+                let Some(references) = local_data_references
+                    .get_or_try_init(|| {
+                        self.load_local_data_references(inspection, canonical_dir)
+                            .boxed()
+                    })
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                references.contains(&canonical_path)
+            } else {
+                // A sidecar directory can resolve independently of its .lance file.
+                let directories = local_sidecar_references
+                    .get_or_try_init(|| {
+                        self.load_local_sidecar_references(inspection, canonical_dir)
+                            .boxed()
+                    })
+                    .await?;
+                canonical_path
+                    .parent()
+                    .is_some_and(|dir| directories.contains(dir))
+            };
+            if retained {
                 return Ok(None);
             }
         }

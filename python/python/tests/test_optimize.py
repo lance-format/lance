@@ -1746,6 +1746,21 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
         assert metrics.fragments_removed == 2
 
 
+def test_optimize_indices_upgrade_option(tmp_path: Path):
+    """An upgrade reaches every entry point; nothing is behind at minor 0."""
+    uri = str(tmp_path / "dataset")
+    dataset = lance.write_dataset(pa.table({"id": range(64)}), uri)
+    dataset.start_tracking_index_minor_versions()
+    dataset.create_scalar_index("id", "BTREE", name="id_idx")
+    [segment] = dataset.describe_indices()[0].segments
+    assert dataset.stats.index_stats("id_idx")["num_segments_behind"] == 0
+
+    dataset.optimize.optimize_indices(max_rows_to_upgrade=1)
+    plan = OptimizeIndices.plan(dataset, {"max_rows_to_upgrade": 1})
+    assert not plan.tasks
+    assert [s.uuid for s in dataset.describe_indices()[0].segments] == [segment.uuid]
+
+
 def test_optimize_indices_rejects_unknown_options(tmp_path: Path):
     """An option name optimize_indices does not know must raise. Ignored, a
     misspelled ``index_names`` runs the default optimize over every index."""

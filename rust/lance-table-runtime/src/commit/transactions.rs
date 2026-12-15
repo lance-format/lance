@@ -187,6 +187,38 @@ async fn read_catch_up_manifest(
     Ok(sections)
 }
 
+/// Read a historical parent from the active commit store, without using the
+/// ordinary manifest cache, which can alias across independent stores.
+pub(super) async fn read_rebase_parent_manifest(dataset: &Table, version: u64) -> Result<Manifest> {
+    let state = &dataset.state;
+    let location = state
+        .commit_handler
+        .resolve_version_location(&state.base, version, &state.object_store.inner)
+        .await?;
+    if location.version != version {
+        return Err(Error::corrupt_file(
+            location.path,
+            format!(
+                "expected parent version {version}, found {}",
+                location.version
+            ),
+        ));
+    }
+    if let TransactionInput::Verified { sections, .. } =
+        load_transaction_input(dataset, &location, TransactionReadSource::Storage, false).await?
+    {
+        return Ok(sections.manifest);
+    }
+
+    let (location, reader) =
+        Table::open_catch_up_snapshot(&state.object_store, &location, &state.session).await?;
+    Ok(
+        read_catch_up_manifest(dataset, &location, reader.as_ref(), false)
+            .await?
+            .manifest,
+    )
+}
+
 async fn load_transaction_input(
     dataset: &Table,
     location: &ManifestLocation,

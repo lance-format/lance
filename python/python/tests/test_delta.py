@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import os
+import random
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
 
@@ -41,6 +42,43 @@ def test_delta_get_inserted_rows():
         total_rows += batch.num_rows
 
     assert total_rows == 2
+
+
+def test_delta_inserted_rows_projection(tmp_path):
+    ds = write_dataset(
+        pa.table({"id": [1, 2], "val": ["a", "b"], "payload": [b"a", b"b"]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+    )
+    payload = random.Random(42).randbytes(2 * 1024 * 1024)
+    ds.insert(pa.table({"id": [3], "val": ["c"], "payload": [payload]}))
+    delta = ds.delta(begin_version=1, end_version=2)
+    system = ["_rowid", "_row_created_at_version", "_row_last_updated_at_version"]
+
+    ds.io_stats_incremental()
+    projected = delta.get_inserted_rows(columns=["val", "id"]).read_all()
+    # Allow for metadata and read-ahead, but not a full read of the binary page.
+    assert ds.io_stats_incremental().read_bytes < len(payload) // 2
+    full = delta.get_inserted_rows().read_all()
+    assert ds.io_stats_incremental().read_bytes >= len(payload)
+    assert full.column_names == ["id", "val", "payload", *system]
+    assert full["id"].to_pylist() == [3]
+    assert projected.equals(full.select(["val", "id", *system]))
+    assert delta.get_inserted_rows(columns=[]).read_all().equals(full.select(system))
+
+    # Resolve projected columns against the end snapshot even after a schema change.
+    ds.drop_columns(["val"])
+    historical = ds.delta(begin_version=1, end_version=2)
+    actual = historical.get_inserted_rows(columns=["val"]).read_all()
+    assert actual.equals(full.select(["val", *system]))
+
+    empty = ds.delta(begin_version=2, end_version=3)
+    reader = empty.get_inserted_rows(columns=["id"])
+    assert reader.schema == full.select(["id", *system]).schema
+    assert reader.read_all().num_rows == 0
+    with pytest.raises(ValueError, match="val"):
+        empty.get_inserted_rows(columns=["val"])
 
 
 def test_delta_get_updated_rows():

@@ -315,26 +315,12 @@ pub(super) async fn open_fts_segments_with_partitions(
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
     let segment_refs = segments.iter().collect::<Vec<_>>();
-    // A segment persisted before `INVERTED_ROW_ADDR_DOMAIN_VERSION` stores row
-    // ids, which can remain live in a sibling segment after a stable-row-id
-    // row moves; a segment built since stores row addresses, which do not
-    // (see `SegmentRowDomain`). Opening is the chokepoint every indexed FTS
-    // path funnels through, so this is where a committed index whose segments
-    // disagree fails loudly rather than answering from two numbering systems
-    // at once.
-    fts_segments_are_address_domain(dataset, segments)?;
-    // Deliberately the segment's own declared domain rather than the `true`
-    // the check just returned: that answer is about whether the *results*
-    // need translating, and it is `true` for every segment once stable row
-    // ids are off. This asks the different question of how to read the
-    // identifiers a segment stores, which is what its `index_version` says.
-    // The two agree wherever it matters -- under stable row ids the check
-    // above has already rejected any disagreement, and without them a row id
-    // and a row address are the same value, so coverage resolves identically
-    // either way.
-    let row_domain = match segments.first() {
-        Some(first) if first.results_are_row_addrs() => SegmentRowDomain::RowAddress,
-        _ => SegmentRowDomain::RowId,
+    // Without stable row ids, even segments written with a row-id label store
+    // addresses. Restrict those hits to the fragments each segment still covers.
+    let row_domain = if fts_segments_are_address_domain(dataset, segments)? {
+        SegmentRowDomain::RowAddress
+    } else {
+        SegmentRowDomain::RowId
     };
     let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
     try_join_all(segments.iter().enumerate().map(|(index, segment)| {
@@ -1136,6 +1122,7 @@ mod tests {
             clustering_id: None,
             local_fragment_aliases: Default::default(),
             metadata: Default::default(),
+            minor_version: 0,
         }
     }
 

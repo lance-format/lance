@@ -22,6 +22,7 @@ fn segment(aliases: BTreeMap<u32, u32>) -> IndexMetadata {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: aliases,
+        minor_version: 0,
     }
 }
 
@@ -1963,6 +1964,7 @@ mod integration {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let mut seg2 = seg1.clone();
         seg2.uuid = uuid::Uuid::new_v4();

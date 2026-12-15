@@ -86,7 +86,7 @@ from .dependencies import (
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .fragment import FragmentSlice, LanceFragment
-from .indices import IndexConfig, IndexSegment, SupportedDistributedIndices
+from .indices import IndexConfig, IndexSegment
 from .lance import (
     CleanupExplanation,
     CleanupStats,
@@ -228,10 +228,8 @@ class LanceDataset(pa.dataset.Dataset):
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
-        _serialized_branch_root: Optional[Tuple[str, str]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
-        read_params = dict(read_params) if read_params is not None else None
         self._storage_options = storage_options
         self._base_store_params = base_store_params
         # operator.index raises TypeError for a non-integer, as the bindings do.
@@ -280,7 +278,6 @@ class LanceDataset(pa.dataset.Dataset):
             table_id=table_id,
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
-            serialized_branch_root=_serialized_branch_root,
         )
         self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
@@ -299,7 +296,6 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client: Optional["LanceNamespace"] = None,
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
-        serialized_branch_root: Optional[Tuple[str, str]] = None,
     ):
         return cls(
             uri,
@@ -312,7 +308,6 @@ class LanceDataset(pa.dataset.Dataset):
             namespace_client=namespace_client,
             table_id=table_id,
             namespace_client_managed_versioning=namespace_client_managed_versioning,
-            _serialized_branch_root=serialized_branch_root,
         )
 
     @classmethod
@@ -327,9 +322,9 @@ class LanceDataset(pa.dataset.Dataset):
         """Create a LanceDataset from a Pydantic model class and a list of instances.
 
         The table name is inferred from the model class name converted to snake_case.
-        The schema is inferred from the model class's field annotations, not from
-        the data, so optional fields are typed correctly even if every value in a
-        given batch happens to be None.
+        Unless you pass an Arrow schema, Lance infers the schema from the model's
+        field annotations, so optional fields keep their type even when all values
+        in a batch are None.
 
         Parameters
         ----------
@@ -343,7 +338,8 @@ class LanceDataset(pa.dataset.Dataset):
         mode : str, optional
             The write mode. One of "create", "overwrite", or "append".
         **kwargs
-            Additional arguments passed to write_dataset().
+            Additional arguments for write_dataset(). Pass ``schema=dataset.schema``
+            to append a mixed tuple whose values fit the existing column.
         """
         if not _is_pydantic_base_model_class(model_class):
             raise TypeError(
@@ -357,11 +353,14 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import pydantic_to_schema
+        from .pydantic import _pydantic_table_with_schema, pydantic_to_schema
 
-        dicts = [model_to_dict(item, use_field_names=True) for item in data]
-        schema = pydantic_to_schema(model_class)
-        table = pa.Table.from_pylist(dicts, schema=schema)
+        schema = kwargs.pop("schema", None)
+        if schema is None:
+            dicts = [model_to_dict(item, use_field_names=True) for item in data]
+            table = pa.Table.from_pylist(dicts, schema=pydantic_to_schema(model_class))
+        else:
+            table = _pydantic_table_with_schema(model_class, data, schema)
         return write_dataset(table, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
@@ -375,23 +374,47 @@ class LanceDataset(pa.dataset.Dataset):
             self._ds.serialized_manifest(),
             self._default_scan_options,
             self._read_params,
-            self._ds._base_storage_options() or None,
+            self._base_store_params,
         )
-        branch_root = self._ds._serialized_branch_root()
-        if self._namespace_client is None and branch_root is None:
+        if self._namespace_client is None:
             return state
-        # Preserve both the namespace binding and the caller-supplied table root
-        # when reconstructing the native handle.
+        # The namespace client supplies credential refresh and, when it manages
+        # versioning, the commit handler. Dropping it would make a restored
+        # dataset commit straight to storage and bypass the namespace.
         return state + (
             self._namespace_client,
             self._table_id,
             self._namespace_client_managed_versioning,
-            branch_root,
         )
 
     def __setstate__(self, state):
-        restored = type(self).__deserialize__(*state)
-        self.__dict__.update(restored.__dict__)
+        # Handle backwards compatibility - state may not have read_params or
+        # base_store_params.
+        (
+            self._uri,
+            self._storage_options,
+            version,
+            manifest,
+            default_scan_options,
+            *rest,  # Capture optional read_params and base_store_params.
+        ) = state
+        read_params = rest[0] if rest else None
+        base_store_params = rest[1] if len(rest) > 1 else None
+        self._ds = _Dataset(
+            self._uri,
+            version,
+            storage_options=self._storage_options,
+            manifest=manifest,
+            default_scan_options=default_scan_options,
+            read_params=read_params,
+            base_store_params=base_store_params,
+        )
+        self._default_scan_options = default_scan_options
+        self._read_params = read_params
+        self._base_store_params = base_store_params
+        self._namespace_client = None
+        self._table_id = None
+        self._namespace_client_managed_versioning = False
 
     def __copy__(self):
         ds = LanceDataset.__new__(LanceDataset)
@@ -435,14 +458,15 @@ class LanceDataset(pa.dataset.Dataset):
 
         Examples
         --------
-
-        .. code-block:: python
-
-            ds = lance.open("dataset.lance")
-            ds.tags.create("v2-prod-20250203", 10, metadata={"owner": "analytics"})
-
-            tags = ds.tags.list()
-
+        >>> from tempfile import TemporaryDirectory
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with TemporaryDirectory() as uri:
+        ...     _ = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     ds = lance.dataset(uri)
+        ...     ds.tags.create("prod", ds.version, metadata={"owner": "analytics"})
+        ...     ds.tags.list()["prod"]["metadata"]["owner"]
+        'analytics'
         """
         return Tags(self._ds)
 
@@ -452,15 +476,15 @@ class LanceDataset(pa.dataset.Dataset):
 
         Examples
         --------
-        --------
-
-        .. code-block:: python
-
-            ds = lance.open("dataset.lance")
-            ds.create_branch("v2-prod-20250203", metadata={"owner": "analytics"})
-
-            branches = ds.branches.list()
-
+        >>> from tempfile import TemporaryDirectory
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with TemporaryDirectory() as uri:
+        ...     _ = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     ds = lance.dataset(uri)
+        ...     branch = ds.create_branch("prod", metadata={"owner": "analytics"})
+        ...     ds.branches.list()["prod"]["metadata"]["owner"]
+        'analytics'
         """
         return Branches(self._ds)
 
@@ -1572,16 +1596,19 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("partitioning not yet supported")
 
+    # Calling the inherited PyArrow implementation on a LanceDataset can segfault.
     def replace_schema(self, schema: Schema):
-        """
-        Not implemented (just override pyarrow dataset to prevent segfault)
+        """Replacing the dataset schema is unsupported.
 
-        See :py:method:`replace_schema_metadata` or :py:method:`replace_field_metadata`
+        Use :meth:`update_schema_metadata` or :meth:`update_field_metadata`
+        to change metadata. By default, only the supplied keys are updated.
+        Pass ``replace=True`` to replace all metadata on the schema or on
+        each specified field.
         """
         raise NotImplementedError(
-            "Cannot replace the schema of a dataset.  This method exists for backwards"
-            " compatibility with pyarrow.  Use replace_schema_metadata or "
-            "replace_field_metadata to change the metadata"
+            "Cannot replace the schema of a dataset. Use update_schema_metadata "
+            "or update_field_metadata to change metadata. Pass replace=True to "
+            "replace all metadata on the schema or each specified field."
         )
 
     def replace_schema_metadata(self, new_metadata: Dict[str, str]):
@@ -1691,6 +1718,14 @@ class LanceDataset(pa.dataset.Dataset):
         {...}
         """
         return self._ds.update_metadata(values, replace=replace)
+
+    def start_tracking_index_minor_versions(self) -> None:
+        """Record the minor version of the layout each new index segment is
+        written in, so ``optimize.optimize_indices(max_rows_to_upgrade=...)``
+        can rebuild segments that are behind. This refuses writers that do not
+        record minor versions, and cannot be undone.
+        """
+        self._ds.start_tracking_index_minor_versions()
 
     def update_config(
         self, values: Dict[str, Optional[str]], *, replace: bool = False
@@ -3436,6 +3471,14 @@ class LanceDataset(pa.dataset.Dataset):
         Once this cleanup task has run you will not be able to checkout or restore
         these older versions.
 
+        Open a table with managed versioning through its namespace to protect
+        both storage tags and catalog tags. Cleanup stops before deleting files
+        if the catalog cannot list all tags or confirm the storage location.
+        For manual and automatic cleanup, have the namespace return the same
+        storage options (including custom endpoints) in `describe_table`, then
+        reopen the table. Vended credentials can rotate.
+        Opening a storage URI directly gives cleanup access only to storage tags.
+
         Parameters
         ----------
 
@@ -3566,6 +3609,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         The newest version, tags on the current branch, and versions a branch is rooted
         at are never removed.
+
+        When a table with managed versioning is opened through its namespace,
+        expiry requires the same storage location and complete catalog tag list
+        as :meth:`cleanup_old_versions` before removing manifests.
 
         Parameters
         ----------
@@ -3897,23 +3944,6 @@ class LanceDataset(pa.dataset.Dataset):
             "FM",
         }
 
-    @classmethod
-    def _requires_uncommitted_scalar_index(
-        cls,
-        index_type: Union[str, IndexConfig],
-    ) -> bool:
-        return cls._normalized_index_type(index_type) in {
-            "BTREE",
-            "BITMAP",
-            "NGRAM",
-            "RTREE",
-            "ZONEMAP",
-            "BLOOMFILTER",
-            "LABEL_LIST",
-            "MINHASHLSH",
-            "FM",
-        }
-
     def create_scalar_index(
         self,
         column: str,
@@ -4047,17 +4077,11 @@ class LanceDataset(pa.dataset.Dataset):
             structure. If False, an empty index will be created that can be
             populated later.
         fragment_ids : List[int], optional
-            If provided, the index will be created only on the specified fragments.
-            This enables distributed/fragment-level indexing. When provided, the
-            method returns metadata for one segment but does not commit
-            the index to the dataset. The segment can be optionally merged with
-            other segments and committed later with
-            ``commit_existing_index_segments(...)``.
-            This parameter is passed via kwargs internally.
+            Use :meth:`create_index_uncommitted` to build an index over a
+            fragment subset.
         index_uuid : str, optional
-            A UUID to use for the segment written by this call.
-            If not provided, a new UUID will be generated. This parameter is
-            passed via kwargs internally.
+            A UUID to use for the index written by this call. If omitted,
+            Lance generates one.
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
@@ -4166,8 +4190,10 @@ class LanceDataset(pa.dataset.Dataset):
         split_identifiers: bool, default False
             This is for the ``INVERTED`` index with the code analyzer. If True,
             identifiers such as ``getUserName`` are split into subwords
-            (``get``, ``User``, ``Name``) so each subword is searchable. When
-            False, an identifier is only indexed as a whole, so ``getUserName``
+            (``get``, ``User``, ``Name``) so each subword is searchable. Plural
+            acronyms such as ``URLs`` in ``parseURLs`` produce both ``URLs`` and
+            ``URL`` at the same position. When False, an identifier is only
+            indexed as a whole, so ``getUserName``
             is not matched by ``user``.
         split_on_numerics: bool, default False (True for the "code" analyzer)
             This is for the ``INVERTED`` index with the code analyzer. If True,
@@ -4227,7 +4253,7 @@ class LanceDataset(pa.dataset.Dataset):
             column, index_type, kwargs
         )
 
-        if fragment_ids is not None and self._requires_uncommitted_scalar_index(
+        if fragment_ids is not None and self._is_segment_native_scalar_index_type(
             logical_index_type
         ):
             raise ValueError(
@@ -5276,48 +5302,23 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
     ):
         """
-        Merge distributed scalar index metadata.
-
-        Vector and Bitmap distributed indexing no longer use this API. For
-        those index families, build segments with
-        :meth:`create_index_uncommitted`, optionally merge caller-defined
-        groups with :meth:`merge_existing_index_segments`, and publish them with
-        :meth:`commit_existing_index_segments`.
-
-        This method does NOT commit changes.
-
-        This API merges temporary scalar index files (for example per-fragment
-        BTree or inverted index outputs).
-        After this method returns, callers MUST explicitly commit
-        the index manifest using lance.LanceDataset.commit(...)
-        with a LanceOperation.CreateIndex.
-
-        Parameters
-        ----------
-        index_uuid: str
-            The shared UUID used when building fragment-level scalar indices.
-        index_type: str
-            Index type name. Must be one of the enum values in
-            :class:`lance.indices.SupportedDistributedIndices`
-            supported by scalar distributed merge.
-        batch_readhead: int, optional
-            Prefetch concurrency used by BTREE merge reader. Default: 1.
-        progress_callback: callable, optional
-            A callback that receives :class:`lance.progress.IndexProgress` events while
-            metadata is being merged.
+        Deprecated. Build segments with :meth:`create_index_uncommitted`,
+        optionally merge them with :meth:`merge_existing_index_segments`,
+        then publish them with :meth:`commit_existing_index_segments`.
         """
-        # Normalize type
-        t = index_type.upper()
-
-        valid = {member.name for member in SupportedDistributedIndices}
-        if t not in valid:
-            raise NotImplementedError(
-                f"Only {', '.join(sorted(valid))} are supported, received {index_type}"
-            )
-
-        # Merge physical index files at the index directory
-        self._ds.merge_index_metadata(index_uuid, t, batch_readhead, progress_callback)
-        return None
+        migration = (
+            "Use create_index_uncommitted(), optionally "
+            "merge_existing_index_segments(), then commit_existing_index_segments()."
+        )
+        warnings.warn(
+            f"LanceDataset.merge_index_metadata() is deprecated. {migration}",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        raise ValueError(
+            f"{index_type} distributed indexing no longer supports "
+            f"merge_index_metadata. {migration}"
+        )
 
     def merge_existing_index_segments(self, segments: List[Index]) -> Index:
         """
@@ -5350,6 +5351,27 @@ class LanceDataset(pa.dataset.Dataset):
         return base_store_params
 
     @staticmethod
+    def _inherit_connection(ds: LanceDataset, source: Optional[LanceDataset]) -> None:
+        """Fill connection settings the caller left unset from the source dataset.
+
+        The native handle of a dataset committed onto ``source`` keeps the
+        source's object store and commit handler. Pickling and clones rebuild
+        from these Python fields instead, so a restored copy would otherwise
+        lose the source's credentials and commit straight to storage instead
+        of through its namespace.
+        """
+        if source is None:
+            return
+        if ds._storage_options is None:
+            ds._storage_options = source._storage_options
+        if ds._namespace_client is None and ds._table_id is None:
+            ds._namespace_client = source._namespace_client
+            ds._table_id = source._table_id
+            ds._namespace_client_managed_versioning = (
+                source._namespace_client_managed_versioning
+            )
+
+    @staticmethod
     def _commit(
         base_uri: Union[str, Path],
         operation: LanceOperation.BaseOperation,
@@ -5380,6 +5402,7 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         commit_timeout: Optional[timedelta] = _DEFAULT_COMMIT_TIMEOUT,
+        append_idempotency_property: Optional[str] = None,
     ) -> LanceDataset:
         """Create a new version of dataset
 
@@ -5407,15 +5430,16 @@ class LanceDataset(pa.dataset.Dataset):
             The base uri of the dataset, or the dataset object itself. Using
             the dataset object can be more efficient because it can re-use the
             file metadata cache.
-        operation: BaseOperation
-            The operation to apply to the dataset.  This describes what changes
-            have been made. See available operations under :class:`LanceOperation`.
+        operation: BaseOperation or Transaction
+            The operation to apply (see :class:`LanceOperation`) or a transaction
+            that includes the operation and its read version.
         read_version: int, optional
-            The version of the dataset that was used as the base for the changes.
-            This is not needed for overwrite or restore operations.
+            The base version for a bare operation. Optional for overwrite and
+            restore. For a Transaction, omit this argument or supply the same
+            value as ``Transaction.read_version``. A mismatch raises ``ValueError``.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
-            atomic commits.  See the user guide for more details.
+            atomic commits. Omit this for a namespace-managed destination.
         storage_options : optional, dict
             Extra options that make sense for a particular storage connection. This is
             used to store connection parameters like credentials, endpoint, etc.
@@ -5458,6 +5482,36 @@ class LanceDataset(pa.dataset.Dataset):
             conflict) to complete. Defaults to 30 minutes. Pass ``None`` to
             disable the timeout entirely. Must be a positive duration.
 
+        append_idempotency_property : str, optional
+            Name of a transaction property whose nonempty value identifies a
+            logical append, for example ``"job_id"``. Requires an Append Transaction
+            on an existing dataset and a non-detached commit. Use a distinct
+            value for each append. Only versions after ``Transaction.read_version``
+            are checked. Preserve that version and the same property name and
+            value on retries. Retain the intervening history.
+            The first matching append on this branch wins even if files differ.
+            All writers of the logical append must use this option.
+
+            .. code-block:: python
+
+                txn = lance.Transaction(
+                    base.version,
+                    lance.LanceOperation.Append(fragments),
+                    transaction_properties={"job_id": "batch-42"},
+                )
+                try:
+                    version = lance.LanceDataset.commit(
+                        base, txn, append_idempotency_property="job_id"
+                    ).version
+                except lance.AppendAlreadyCommittedError as exc:
+                    version = exc.committed_version
+
+        Raises
+        ------
+        lance.AppendAlreadyCommittedError
+            The append already committed. Its original version is available
+            as ``committed_version``. No new version is published.
+
         Returns
         -------
         LanceDataset
@@ -5487,6 +5541,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params = LanceDataset._inherit_base_store_params(
             base_uri, base_store_params
         )
+        source = base_uri if isinstance(base_uri, LanceDataset) else None
 
         if isinstance(base_uri, Path):
             base_uri = str(base_uri)
@@ -5497,11 +5552,7 @@ class LanceDataset(pa.dataset.Dataset):
                 f"base_uri must be str, Path, or LanceDataset, got {type(base_uri)}"
             )
 
-        if commit_lock:
-            if not callable(commit_lock):
-                raise TypeError(
-                    f"commit_lock must be a function, got {type(commit_lock)}"
-                )
+        _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
 
         if (
             isinstance(operation, LanceOperation.BaseOperation)
@@ -5518,6 +5569,11 @@ class LanceDataset(pa.dataset.Dataset):
         # Storage options provider is automatically created in Rust when
         # namespace_client and table_id are provided
         if isinstance(operation, Transaction):
+            if read_version is not None and read_version != operation.read_version:
+                raise ValueError(
+                    f"read_version ({read_version}) does not match "
+                    f"Transaction.read_version ({operation.read_version})"
+                )
             if commit_message is not None:
                 raise ValueError(
                     "commit_message is not supported when calling commit with "
@@ -5537,9 +5593,15 @@ class LanceDataset(pa.dataset.Dataset):
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
+                append_idempotency_property=append_idempotency_property,
                 base_store_params=base_store_params,
             )
         elif isinstance(operation, LanceOperation.BaseOperation):
+            if append_idempotency_property is not None:
+                raise ValueError(
+                    "append_idempotency_property requires a Transaction with "
+                    "transaction_properties"
+                )
             new_ds = _Dataset.commit(
                 base_uri,
                 operation,
@@ -5569,6 +5631,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._namespace_client = namespace_client
         ds._table_id = table_id
         ds._namespace_client_managed_versioning = namespace_client_managed_versioning
+        LanceDataset._inherit_connection(ds, source)
         ds._ds = new_ds
         ds._uri = new_ds.uri
         ds._default_scan_options = None
@@ -5646,6 +5709,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params = LanceDataset._inherit_base_store_params(
             dest, base_store_params
         )
+        source = dest if isinstance(dest, LanceDataset) else None
 
         if isinstance(dest, Path):
             dest = str(dest)
@@ -5681,6 +5745,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._namespace_client = None
         ds._table_id = None
         ds._namespace_client_managed_versioning = False
+        LanceDataset._inherit_connection(ds, source)
         ds._default_scan_options = None
         ds._read_params = None
         return BulkCommitResult(
@@ -5756,9 +5821,7 @@ class LanceDataset(pa.dataset.Dataset):
         default_scan_options = _snapshot_scan_scope_defaults(
             kwargs.pop("default_scan_options", None)
         )
-        read_params = dict(self._read_params or {})
-        read_params.update(kwargs.pop("read_params", None) or {})
-        read_params = read_params or None
+        read_params = kwargs.pop("read_params", None)
 
         if storage_options is None:
             storage_options = self._storage_options
@@ -6596,6 +6659,17 @@ class LanceDataset(pa.dataset.Dataset):
 # LanceOperation is a namespace for operations that can be applied to a dataset.
 
 
+def _validate_commit_lock(
+    commit_lock: Optional[CommitLock], managed_versioning: bool
+) -> None:
+    if commit_lock is None:
+        return
+    if not callable(commit_lock):
+        raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
+    if managed_versioning:
+        raise ValueError("Omit commit_lock for a namespace-managed table")
+
+
 def write_dataset(
     data_obj: ReaderLike,
     uri: Optional[Union[str, Path, LanceDataset]] = None,
@@ -6677,8 +6751,9 @@ def write_dataset(
         Best-effort maximum page size in bytes. If not set, the current file
         writer uses its configured default. Ignored for legacy V1 files.
     commit_lock : CommitLock, optional
-        A custom commit lock.  Only needed if your object store does not support
-        atomic commits.  See the user guide for more details.
+        A custom commit lock for stores without atomic commits. A managed
+        namespace coordinates creation itself. Omit the lock when appending
+        to or overwriting a managed table.
     progress: FragmentWriteProgress, optional
         *Experimental API*. Progress tracking for writing the fragment. Pass
         a custom class that defines hooks to be called when each fragment is
@@ -6885,6 +6960,12 @@ def write_dataset(
     else:
         namespace_client_managed_versioning = False
 
+    # A managed declaration already reserved the name. As in Rust, let the
+    # namespace publish the initial version instead of abandoning the reservation.
+    if namespace_client_managed_versioning and mode == "create":
+        commit_lock = None
+    _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
+
     if use_legacy_format is not None:
         warnings.warn(
             "use_legacy_format is deprecated, use data_storage_version instead",
@@ -6941,15 +7022,11 @@ def write_dataset(
         )
 
     if commit_lock:
-        if not callable(commit_lock):
-            raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
         params["commit_handler"] = commit_lock
 
-    read_params = None
     if isinstance(uri, Path):
         uri = os.fspath(uri)
     elif isinstance(uri, LanceDataset):
-        read_params = uri._read_params
         uri = uri._ds
     elif not isinstance(uri, str):
         raise TypeError(f"dest must be a str, Path, or LanceDataset. Got {type(uri)}")
@@ -6965,7 +7042,7 @@ def write_dataset(
     ds._ds = inner_ds
     ds._uri = inner_ds.uri
     ds._default_scan_options = None
-    ds._read_params = read_params
+    ds._read_params = None
     return ds
 
 

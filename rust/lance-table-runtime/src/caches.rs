@@ -64,7 +64,15 @@ impl DeepSizeOf for GlobalMetadataCache {
 
 /// A type-safe wrapper around a LanceCache that enforces namespaces and keys
 /// for dataset metadata.
+#[derive(Debug)]
 pub struct DSMetadataCache(pub(crate) LanceCache);
+
+impl DSMetadataCache {
+    /// Create a no-op metadata cache that never retains entries.
+    pub fn no_cache() -> Self {
+        Self(LanceCache::no_cache())
+    }
+}
 
 impl Deref for DSMetadataCache {
     type Target = LanceCache;

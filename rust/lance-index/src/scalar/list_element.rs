@@ -1377,6 +1377,14 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         LIST_ELEMENT_INDEX_VERSION
     }
@@ -1434,6 +1442,14 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
     /// them in batches.
     fn supports_batch_row_id_remapping(&self) -> bool {
         BTreeIndexPlugin.supports_batch_row_id_remapping()
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
     }
 
     /// Loads the target through the B-tree's own batch path. The snapshot and

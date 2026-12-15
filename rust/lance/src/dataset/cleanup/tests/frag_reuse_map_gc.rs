@@ -515,6 +515,7 @@ async fn reference_resolution_reads_external_entries() {
         clustering_id: None,
         local_fragment_aliases: Default::default(),
         metadata: Default::default(),
+        minor_version: 0,
     };
 
     let task = CleanupTask::new(

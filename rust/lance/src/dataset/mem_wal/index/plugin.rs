@@ -272,7 +272,7 @@ impl GenerationWrite<'_> {
         index_details: prost_types::Any,
         index_version: i32,
     ) -> IndexMetadata {
-        IndexMetadata {
+        let mut metadata = IndexMetadata {
             uuid,
             name: self.name.to_string(),
             fields: field_ids,
@@ -287,7 +287,10 @@ impl GenerationWrite<'_> {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
-        }
+            minor_version: 0,
+        };
+        metadata.minor_version = crate::index::segment::written_minor_version(&metadata);
+        metadata
     }
 }
 
@@ -703,5 +706,41 @@ impl std::fmt::Debug for MemIndexSpec {
             .field("version", &self.plugin.version())
             .field("params", &self.params)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::segment::test_minor_version;
+    use arrow_array::{RecordBatchIterator, record_batch};
+    use lance_core::utils::tempfile::TempStrDir;
+
+    #[tokio::test]
+    async fn a_flushed_index_records_the_current_minor_version() {
+        let dir = TempStrDir::default();
+        let batch = record_batch!(("value", Int32, [1])).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &dir,
+            None,
+        )
+        .await
+        .unwrap();
+        let object_store = dataset.object_store(None).await.unwrap();
+        let path = Path::from("generation");
+        let generation = GenerationWrite {
+            path: &path,
+            object_store: &object_store,
+            dataset: &dataset,
+            total_rows: 1,
+            name: "idx",
+            storage_version: ConcreteFileVersion::V2_1,
+        };
+        test_minor_version::set(2);
+        let details =
+            prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap();
+        let metadata = generation.index_metadata(Uuid::new_v4(), vec![0], details, 1);
+        assert_eq!(metadata.minor_version, 2);
     }
 }

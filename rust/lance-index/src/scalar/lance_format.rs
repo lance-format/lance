@@ -12,7 +12,13 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, cache::LanceCache};
 use lance_derive::async_trait;
-use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
+use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding, PageInfo};
+use lance_encoding::format::metadata::{
+    RepDefLayer, compressive_encoding::Compression, full_zip_layout::Details, page_layout::Layout,
+};
+use lance_encoding::format::pb::{
+    Flat, array_encoding::ArrayEncoding, buffer::BufferType, nullable::Nullability,
+};
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{
     CachedFileMetadata, FOOTER_LEN, FileReader as CurrentFileReader, FileReaderOptions,
@@ -163,6 +169,18 @@ impl LanceIndexStore {
             self.fts_document_columns.as_deref()?,
             self.fts_document_batch_bytes,
         ))
+    }
+
+    /// Lifetime-safe storage binding identity for independently cached index payloads:
+    /// matches `is_same_storage_binding` (`Arc::ptr_eq(&object_store) && index_dir == index_dir`)
+    /// while returning a `Weak<ObjectStore>` guard that reserves the `ArcInner` address against
+    /// allocator reuse (ABA) for as long as the cached value remains resident.
+    pub(crate) fn cache_binding_identity(&self) -> (usize, std::sync::Weak<ObjectStore>, String) {
+        (
+            Arc::as_ptr(&self.object_store) as usize,
+            Arc::downgrade(&self.object_store),
+            self.index_dir.to_string(),
+        )
     }
 
     /// Create a new index store at the given directory
@@ -607,7 +625,131 @@ impl IndexReader for V1IndexReader {
 }
 
 /// Newtype wrapper to allow implementing IndexReader for CurrentFileReader (a foreign type)
-struct CurrentIndexReader(CurrentFileReader);
+pub(super) struct CurrentIndexReader(CurrentFileReader);
+
+/// Keep the native reader available to scalar indices that need to inspect the
+/// on-disk encoding before issuing a multi-row read.
+#[derive(Clone)]
+pub(super) enum OpenedIndexFile {
+    Current(Arc<CurrentIndexReader>),
+    Other(Arc<dyn IndexReader>),
+}
+
+impl OpenedIndexFile {
+    pub(super) fn into_reader(self) -> Arc<dyn IndexReader> {
+        match self {
+            Self::Current(reader) => reader,
+            Self::Other(reader) => reader,
+        }
+    }
+
+    /// Bound the I/O and Arrow scratch for reading distinct rows from a plain
+    /// Binary column without assuming uniform row sizes.
+    pub(super) fn plain_binary_read_bound(&self, column: &str, rows: usize) -> Option<u64> {
+        let Self::Current(reader) = self else {
+            return None;
+        };
+        if reader.0.schema().field(column)?.data_type() != DataType::Binary {
+            return None;
+        }
+        let projection = reader.resolve_projection(Some(&[column])).ok()?;
+        let [column_index] = projection.column_indices.as_slice() else {
+            return None;
+        };
+        let pages = &reader
+            .0
+            .metadata()
+            .column_infos
+            .get(*column_index as usize)?
+            .page_infos;
+        let index_bytes = match pages.as_ref() {
+            // FullZip can schedule whole pages including their padding. Limit
+            // admission to one page, with one index copy per in-flight read.
+            [page] if matches!(page.encoding, PageEncoding::Structural(_)) => {
+                plain_full_zip_index_bytes(page)?
+            }
+            pages => {
+                pages.iter().try_for_each(plain_legacy_binary)?;
+                0
+            }
+        };
+        let (start, end) = pages.iter().try_fold((u64::MAX, 0), |span, page| {
+            page.buffer_offsets_and_sizes.iter().try_fold(
+                span,
+                |(start, end), &(position, size)| {
+                    Some((start.min(position), end.max(position.checked_add(size)?)))
+                },
+            )
+        })?;
+        // The span includes gaps a scheduler may read when coalescing buffers.
+        // Payloads for distinct rows are disjoint. Budget for their staging
+        // and copies, including repeated offset/index reads and Arrow scratch.
+        let scratch_per_read = index_bytes.checked_mul(3)?.checked_add(128)?;
+        end.checked_sub(start)?
+            .checked_mul(3)?
+            .checked_add((rows as u64).checked_mul(scratch_per_read)?)
+    }
+}
+
+fn plain_legacy_binary(page: &PageInfo) -> Option<()> {
+    let PageEncoding::Legacy(encoding) = &page.encoding else {
+        return None;
+    };
+    let ArrayEncoding::Binary(binary) = encoding.array_encoding.as_ref()? else {
+        return None;
+    };
+    let ArrayEncoding::Nullable(indices) = binary.indices.as_ref()?.array_encoding.as_ref()? else {
+        return None;
+    };
+    let Nullability::NoNulls(indices) = indices.nullability.as_ref()? else {
+        return None;
+    };
+    let ArrayEncoding::Flat(offsets) = indices.values.as_ref()?.array_encoding.as_ref()? else {
+        return None;
+    };
+    let ArrayEncoding::Flat(data) = binary.bytes.as_ref()?.array_encoding.as_ref()? else {
+        return None;
+    };
+    let plain_page_buffer = |flat: &Flat, bits| {
+        flat.bits_per_value == bits
+            && flat.compression.is_none()
+            && flat.buffer.as_ref().is_some_and(|buffer| {
+                buffer.buffer_type == BufferType::Page as i32
+                    && (buffer.buffer_index as usize) < page.buffer_offsets_and_sizes.len()
+            })
+    };
+    (plain_page_buffer(data, 8) && plain_page_buffer(offsets, 64)).then_some(())
+}
+
+fn plain_full_zip_index_bytes(page: &PageInfo) -> Option<u64> {
+    let PageEncoding::Structural(layout) = &page.encoding else {
+        return None;
+    };
+    let Layout::FullZipLayout(layout) = layout.layout.as_ref()? else {
+        return None;
+    };
+    let Compression::Variable(values) = layout.value_compression.as_ref()?.compression.as_ref()?
+    else {
+        return None;
+    };
+    let Compression::Flat(offsets) = values.offsets.as_ref()?.compression.as_ref()? else {
+        return None;
+    };
+    let [_, (_, index_bytes)] = page.buffer_offsets_and_sizes.as_ref() else {
+        return None;
+    };
+    let index_width = index_bytes.checked_div(page.num_rows.checked_add(1)?)?;
+    (matches!(layout.details, Some(Details::BitsPerOffset(32)))
+        && layout.bits_rep == 0
+        && layout.bits_def == 0
+        && layout.layers == [RepDefLayer::RepdefAllValidItem as i32]
+        && u64::from(layout.num_items) == page.num_rows
+        && layout.num_visible_items == layout.num_items
+        && matches!(offsets.bits_per_value, 32 | 64)
+        && matches!(index_width, 1 | 2 | 4 | 8)
+        && (page.num_rows + 1) * index_width == *index_bytes)
+        .then_some(*index_bytes)
+}
 
 #[derive(Debug)]
 struct LanceBinaryReader(lance_encoding::encodings::physical::binary::PreparedBinaryValue);
@@ -624,6 +766,22 @@ impl IndexBinaryReader for LanceBinaryReader {
 }
 
 impl CurrentIndexReader {
+    pub(super) async fn read_posting_stream(
+        &self,
+        range: Range<usize>,
+        projection: &[&str],
+    ) -> Result<Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
+        self.0
+            .read_stream_projected_with_inline_decode(
+                ReadBatchParams::Range(range),
+                1,
+                1,
+                self.resolve_projection(Some(projection))?,
+                FilterExpression::no_filter(),
+            )
+            .await
+    }
+
     /// Row range covered by batch `offset`, clamped to the end of the file.
     fn batch_range(&self, offset: u64, batch_size: u64) -> Range<usize> {
         // Match `num_batches` and `read_range_stream` for a zero batch size.
@@ -919,6 +1077,27 @@ impl IndexReader for CurrentIndexReader {
         Ok(batch)
     }
 
+    async fn estimate_read(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<u64> {
+        let num_rows = self.0.num_rows();
+        let ranges = ranges
+            .iter()
+            .map(|range| (range.start as u64).min(num_rows)..(range.end as u64).min(num_rows))
+            .filter(|range| !range.is_empty())
+            .collect::<Vec<_>>();
+        if ranges.is_empty() {
+            return Ok(0);
+        }
+        let estimate = self
+            .0
+            .estimate_read(&ranges, Some(self.resolve_projection(projection)?))
+            .await?;
+        Ok(estimate.total_bytes())
+    }
+
     async fn read_ranges(
         &self,
         ranges: &[std::ops::Range<usize>],
@@ -932,18 +1111,7 @@ impl IndexReader for CurrentIndexReader {
         if ranges.is_empty() {
             return empty_batch();
         }
-        let projection = if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.0.metadata().version(),
-                self.0.schema(),
-                projection,
-            )?
-        } else {
-            versions::reader_projection_from_whole_schema(
-                self.0.schema(),
-                self.0.metadata().version(),
-            )
-        };
+        let projection = self.resolve_projection(projection)?;
         // `DecodeBatchScheduler::schedule_ranges` requires sorted,
         // non-overlapping ranges; sort internally and permute the
         // result back to caller order so callers don't have to know.
@@ -1015,18 +1183,7 @@ impl IndexReader for CurrentIndexReader {
                 futures::stream::empty(),
             )));
         }
-        let projection = if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.0.metadata().version(),
-                self.0.schema(),
-                projection,
-            )?
-        } else {
-            versions::reader_projection_from_whole_schema(
-                self.0.schema(),
-                self.0.metadata().version(),
-            )
-        };
+        let projection = self.resolve_projection(projection)?;
         // The v2 decoder emits exactly `batch_size` rows per batch for a range read
         // (only the final batch is shorter), so the stream is page-aligned with
         // `read_record_batch` when the range starts on a page boundary.
@@ -1108,12 +1265,16 @@ impl LanceIndexStore {
         self.scheduler.stats()
     }
 
+    pub(super) async fn open_bitmap_postings(&self, name: &str) -> Result<OpenedIndexFile> {
+        self.open_index_file_inner(name, None, false).await
+    }
+
     async fn open_index_file_inner(
         &self,
         name: &str,
         open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
         bind_returned_reader: bool,
-    ) -> Result<Arc<dyn IndexReader>> {
+    ) -> Result<OpenedIndexFile> {
         let path = self.index_file_path(name)?;
         // Use cached file size if available, otherwise unknown (requires HEAD call)
         let cached_size = self
@@ -1155,7 +1316,9 @@ impl LanceIndexStore {
                 options,
             )
             .await?;
-            return Ok(Arc::new(CurrentIndexReader(reader)));
+            return Ok(OpenedIndexFile::Current(Arc::new(CurrentIndexReader(
+                reader,
+            ))));
         }
 
         let open_file_scheduler = if let Some(&file_size) = self.file_sizes.get(name)
@@ -1187,7 +1350,7 @@ impl LanceIndexStore {
                     Some(&self.metadata_cache),
                 )
                 .await?;
-                Ok(Arc::new(V1IndexReader(reader)))
+                Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
             }
             OpenedFileReader::Current(reader) => {
                 let metadata = reader.metadata().clone();
@@ -1213,9 +1376,13 @@ impl LanceIndexStore {
                         options,
                     )
                     .await?;
-                    return Ok(Arc::new(CurrentIndexReader(unbound)));
+                    return Ok(OpenedIndexFile::Current(Arc::new(CurrentIndexReader(
+                        unbound,
+                    ))));
                 }
-                Ok(Arc::new(CurrentIndexReader(reader)))
+                Ok(OpenedIndexFile::Current(Arc::new(CurrentIndexReader(
+                    reader,
+                ))))
             }
         }
     }
@@ -1239,7 +1406,7 @@ impl IndexStore for LanceIndexStore {
     }
 
     fn readers_may_pin_local_files(&self) -> bool {
-        self.object_store.range_readers_may_pin_local_files()
+        self.object_store.has_direct_local_paths()
     }
 
     fn can_cache_readers_in(&self, cache: &lance_core::cache::WeakLanceCache) -> bool {
@@ -1313,7 +1480,9 @@ impl IndexStore for LanceIndexStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, None, false).await
+        self.open_index_file_inner(name, None, false)
+            .await
+            .map(OpenedIndexFile::into_reader)
     }
 
     async fn open_index_file_with_io_stats(
@@ -1321,7 +1490,9 @@ impl IndexStore for LanceIndexStore {
         name: &str,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, Some(stats), true).await
+        self.open_index_file_inner(name, Some(stats), true)
+            .await
+            .map(OpenedIndexFile::into_reader)
     }
 
     async fn open_index_file_recording_open(
@@ -1331,6 +1502,7 @@ impl IndexStore for LanceIndexStore {
     ) -> Result<Arc<dyn IndexReader>> {
         self.open_index_file_inner(name, Some(open_stats), false)
             .await
+            .map(OpenedIndexFile::into_reader)
     }
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {

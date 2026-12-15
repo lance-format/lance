@@ -47,7 +47,7 @@ pub use crate::index::api::{
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};
 pub use crate::index::vector::{LogicalIvfView, LogicalVectorIndex};
-pub use create::CreateIndexBuilder;
+pub use create::{CreateIndexBuilder, IndexSegmentBuilder};
 pub use lance_index::IndexDescription;
 pub use lance_index::IndexParams;
 pub use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
@@ -57,6 +57,7 @@ pub use scan_statistics::{
     IndexScanSegmentStatistics, IndexScanStatistics, IndexScanStatisticsOptions,
     IndexTermStatistics,
 };
+pub use segment::{current_minor_version, segment_is_behind};
 pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
 
 /// Register a statically linked scalar index plugin before using any datasets.

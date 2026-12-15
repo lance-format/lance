@@ -2543,6 +2543,14 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         ZONEMAP_INDEX_VERSION
     }
@@ -2626,6 +2634,14 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
     }
 
     fn supports_batch_row_id_remapping(&self) -> bool {
+        true
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_merge(&self) -> bool {
         true
     }
 

@@ -77,6 +77,9 @@ pub struct AddIndexSegmentParts {
     pub dataset_version: Option<u64>,
     /// See [`AddFragmentParts::data_change`](super::AddFragmentParts::data_change).
     pub data_change: bool,
+    /// The minor version of the segment's layout, as
+    /// [`IndexMetadata::minor_version`] records it.
+    pub minor_version: u32,
 }
 
 /// Add an index segment.
@@ -169,6 +172,15 @@ impl AddIndexSegment {
         self.parts
     }
 
+    /// Construct an [`AddIndexSegment`] from [`IndexMetadata`], preserving
+    /// keyed vs covering field separation and build provenance.
+    ///
+    /// The caller must uphold the file and coverage preconditions documented on
+    /// [`Self::try_new_unchecked`].
+    pub fn from_metadata_unchecked(metadata: &IndexMetadata) -> Result<Self> {
+        Self::try_new_unchecked(AddIndexSegmentParts::try_from(metadata)?)
+    }
+
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         reject_frag_reuse_history("AddIndexSegment", &self.parts.name)?;
         let fields = self
@@ -213,6 +225,7 @@ impl AddIndexSegment {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: self.parts.minor_version,
         };
         // Cannot fail: the constructor refused repeated or keyless covering
         // fields, and distinct references resolve to distinct fields.
@@ -445,8 +458,9 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .created_at
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.parts.dataset_version,
-            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
-            minor_version: None,
+            minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 }
@@ -455,6 +469,11 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddIndexSegment) -> Result<Self> {
+        if message.clustering_id.is_some() || !message.metadata.is_empty() {
+            return Err(Error::not_supported(
+                "AddIndexSegment actions with clustering_id or metadata are not supported by this version of Lance",
+            ));
+        }
         let created_at = message
             .created_at
             .map(|millis| {
@@ -507,8 +526,75 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
             base: message.base.map(Ref::try_from).transpose()?,
             created_at,
             dataset_version: message.dataset_version,
+            minor_version: message.minor_version.unwrap_or_default(),
             data_change: !message.data_unchanged,
         })
+    }
+}
+
+impl TryFrom<&IndexMetadata> for AddIndexSegmentParts {
+    type Error = Error;
+
+    fn try_from(metadata: &IndexMetadata) -> Result<Self> {
+        if !metadata.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids. Rewrite the index files before \
+                 converting to AddIndexSegment",
+                metadata.uuid
+            )));
+        }
+        if metadata.clustering_id.is_some() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} has a clustering_id, which AddIndexSegment cannot represent",
+                metadata.uuid
+            )));
+        }
+        if !metadata.metadata.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} carries segment metadata, which AddIndexSegment cannot represent",
+                metadata.uuid
+            )));
+        }
+        metadata.validate_covering_fields()?;
+        let fields = metadata
+            .keyed_fields()
+            .iter()
+            .copied()
+            .map(FieldRef::Committed)
+            .collect();
+        let covering_fields = metadata
+            .covering_fields
+            .iter()
+            .copied()
+            .map(FieldRef::Committed)
+            .collect();
+        let covered_fragments = metadata
+            .fragment_bitmap
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| Ref::Committed(u64::from(id))).collect());
+        Ok(Self {
+            uuid: metadata.uuid,
+            name: metadata.name.clone(),
+            fields,
+            covering_fields,
+            index_details: metadata.index_details.clone(),
+            index_version: metadata.index_version,
+            covered_fragments,
+            files: metadata.files.clone().unwrap_or_default(),
+            base: metadata.base_id.map(|id| Ref::Committed(u64::from(id))),
+            created_at: metadata.created_at,
+            dataset_version: Some(metadata.dataset_version),
+            data_change: metadata.name == MEM_WAL_INDEX_NAME,
+            minor_version: metadata.minor_version,
+        })
+    }
+}
+
+impl TryFrom<IndexMetadata> for AddIndexSegmentParts {
+    type Error = Error;
+
+    fn try_from(metadata: IndexMetadata) -> Result<Self> {
+        Self::try_from(&metadata)
     }
 }
 
@@ -544,6 +630,7 @@ mod tests {
             created_at: None,
             dataset_version: None,
             data_change: false,
+            minor_version: 0,
         })
         .unwrap()
     }
@@ -579,6 +666,50 @@ mod tests {
         // operation read, so replaying it elsewhere restamps it.
         assert_eq!(index.dataset_version, manifest.version);
         assert!(index.dataset_version < next.version);
+    }
+
+    /// The stated minor version is recorded on a table that tracks minor
+    /// versions, including one that opts in within the same operation, and
+    /// dropped on one that does not.
+    #[rstest::rstest]
+    #[case::tracked(true, false, 3)]
+    #[case::opted_in_together(false, true, 3)]
+    #[case::untracked(false, false, 0)]
+    fn test_add_index_segment_records_its_minor_version(
+        #[case] tracked: bool,
+        #[case] opt_in: bool,
+        #[case] expected: u32,
+    ) {
+        let mut manifest = backed_manifest();
+        if tracked {
+            manifest.writer_feature_flags |= crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS;
+        }
+        let mut actions = Vec::new();
+        if opt_in {
+            actions.push(Action::ConfigUpdate(
+                crate::transaction::action::ConfigUpdate::default().with_config(
+                    crate::transaction::UpdateMap {
+                        update_entries: vec![
+                            (crate::feature_flags::INDEX_MINOR_VERSIONS_KEY, Some("true")).into(),
+                        ],
+                        replace: false,
+                    },
+                ),
+            ));
+        }
+        actions.push(Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                minor_version: 3,
+                ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            })
+            .unwrap(),
+        ));
+        let (next, indices) = apply_with_indices(&manifest, actions, Vec::new()).unwrap();
+        assert_eq!(indices[0].minor_version, expected);
+        assert_eq!(
+            crate::feature_flags::tracks_index_minor_versions(&next),
+            expected != 0
+        );
     }
 
     /// A segment that does not say what it reflects reflects the version its

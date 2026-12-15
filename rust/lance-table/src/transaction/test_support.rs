@@ -52,6 +52,7 @@ pub fn sample_index_metadata(name: &str) -> IndexMetadata {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 

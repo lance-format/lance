@@ -33,8 +33,7 @@ impl MemoryStoreProvider {
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations: None,
-            table_scope: None,
-            hf_revision_can_change: false,
+            directory_store: None,
             local_fsync: false,
             scheme: String::from("memory"),
             block_size,
@@ -51,6 +50,7 @@ impl MemoryStoreProvider {
             // Listed in full: the store is already in memory, so a page costs no less than
             // the directory does.
             paginated_lister: None,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }

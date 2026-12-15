@@ -335,7 +335,7 @@ pub(crate) fn index_metadata_to_java<'a>(
     // Create Index object
     Ok(env.new_object(
         "org/lance/index/Index",
-        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;Ljava/util/Map;)V",
+        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;Ljava/util/Map;I)V",
         &[
             JValue::Object(&uuid),
             JValue::Object(&fields),
@@ -353,6 +353,12 @@ pub(crate) fn index_metadata_to_java<'a>(
             JValue::Object(&clustering_id),
             JValue::Object(&metadata),
             JValue::Object(&local_fragment_aliases),
+            JValue::Int(i32::try_from(index_meta.minor_version).map_err(|_| {
+                Error::input_error(format!(
+                    "index minor version {} is outside the Java int range",
+                    index_meta.minor_version
+                ))
+            })?),
         ],
     )?)
 }
@@ -514,6 +520,7 @@ mod tests {
             clustering_id: None,
             metadata: HashMap::new(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

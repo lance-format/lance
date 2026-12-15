@@ -4,6 +4,7 @@
 //! WAL replay into memtables and generations.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lance_core::{Error, Result};
 use lance_index::mem_wal::ShardManifest;
@@ -19,7 +20,7 @@ use crate::dataset::mem_wal::index::MemIndexSpec;
 use crate::dataset::mem_wal::memtable::MemTable;
 use crate::dataset::mem_wal::memtable::batch_store::StoredBatch;
 use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
-use crate::dataset::mem_wal::wal::{WalFlusher, WalTailer};
+use crate::dataset::mem_wal::wal::{WalFlusher, WalReplayReader, WalTailer};
 
 /// Replay WAL entries written after the last successfully-flushed SSTable
 /// into the freshly-built MemTable. Updates any in-memory indexes attached to
@@ -43,6 +44,8 @@ pub(super) struct ReplayResult {
     pub(super) active: MemTable,
     /// One past the highest WAL entry position observed — the next write position.
     pub(super) next_wal_position: u64,
+    /// Whether this open issued a speculative WAL body read.
+    pub(super) used_prefetch: bool,
 }
 
 /// Replay a shard's WAL into memory, flushing frozen memtables as the batch store
@@ -63,6 +66,7 @@ pub(super) struct ReplayResult {
 /// file descriptors always remain paired with the sidecars written before the
 /// WAL append.
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(name = "mem_wal_replay", level = "debug", skip_all, fields(%shard_id))]
 pub(super) async fn replay_memtable_from_wal(
     object_store: Arc<ObjectStore>,
     base_path: Path,
@@ -70,6 +74,7 @@ pub(super) async fn replay_memtable_from_wal(
     shard_id: Uuid,
     our_epoch: u64,
     manifest: &ShardManifest,
+    fence_position: Option<u64>,
     base_generation: u64,
     mut make_memtable: impl FnMut(u64, usize, Option<MemTableDataTarget>) -> Result<MemTable>,
     // Conforming a replayed entry needs these: a primary key the entry does not
@@ -93,13 +98,15 @@ pub(super) async fn replay_memtable_from_wal(
     let start_position = manifest.replay_after_wal_entry_position.saturating_add(1);
 
     let tailer = WalTailer::new(object_store, base_path, dir_id, shard_id);
+    let used_prefetch = AtomicBool::new(false);
+    let mut reader = WalReplayReader::new(&tailer, start_position, fence_position, &used_prefetch);
     let mut position = start_position;
 
     let mut active = make_memtable(base_generation, 0, None)?;
     let mut last_replayed_generation: Option<u64> = None;
 
     loop {
-        match tailer.read_entry(position).await? {
+        match reader.read_entry(position).await? {
             // The first NotFound proves the WAL tip is at `position`, which
             // is the next write position to hand back.
             None => break,
@@ -291,12 +298,14 @@ pub(super) async fn replay_memtable_from_wal(
             }
         }
     }
+    drop(reader);
 
     index_replayed_batches(&active).await?;
 
     Ok(ReplayResult {
         active,
         next_wal_position: position,
+        used_prefetch: used_prefetch.load(Ordering::Relaxed),
     })
 }
 

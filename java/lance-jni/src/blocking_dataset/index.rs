@@ -25,7 +25,7 @@ use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::optimize::OptimizeOptions;
-use lance_index::progress::{IndexBuildProgress, noop_progress};
+use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::{IndexParams, IndexType};
 use lance_table::io::manifest::read_manifest_indexes;
@@ -448,129 +448,6 @@ fn inner_drop_index(env: &mut JNIEnv, java_dataset: JObject, name: JString) -> R
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_innerMergeIndexMetadata<'local>(
-    mut env: JNIEnv<'local>,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject, // Optional<Integer>
-) {
-    ok_or_throw_without_return!(
-        env,
-        inner_merge_index_metadata(
-            &mut env,
-            java_dataset,
-            index_uuid,
-            index_type_code_jobj,
-            batch_readhead_jobj
-        )
-    );
-}
-
-fn inner_merge_index_metadata(
-    env: &mut JNIEnv,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject, // Optional<Integer>
-) -> Result<()> {
-    let (index_uuid, index_type, batch_readhead) = parse_merge_index_metadata_args(
-        env,
-        index_uuid,
-        index_type_code_jobj,
-        batch_readhead_jobj,
-    )?;
-
-    // Clone the inner Dataset out of the `get_rust_field` guard and drop the
-    // guard before the long-lived merge. Otherwise nested JNI callbacks that
-    // touch the same Dataset would deadlock on the native field mutex.
-    let inner_dataset = unsafe {
-        let dataset_guard =
-            env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET)?;
-        dataset_guard.inner.clone()
-    };
-
-    block_on(async {
-        inner_dataset
-            .merge_index_metadata(&index_uuid, index_type, batch_readhead, noop_progress())
-            .await
-    })?;
-    Ok(())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_innerMergeIndexMetadataWithProgress<'local>(
-    mut env: JNIEnv<'local>,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject,
-    progress_jobj: JObject,
-) {
-    ok_or_throw_without_return!(
-        env,
-        inner_merge_index_metadata_with_progress(
-            &mut env,
-            java_dataset,
-            index_uuid,
-            index_type_code_jobj,
-            batch_readhead_jobj,
-            progress_jobj,
-        )
-    );
-}
-
-fn inner_merge_index_metadata_with_progress(
-    env: &mut JNIEnv,
-    java_dataset: JObject,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject,
-    progress_jobj: JObject,
-) -> Result<()> {
-    let (index_uuid, index_type, batch_readhead) = parse_merge_index_metadata_args(
-        env,
-        index_uuid,
-        index_type_code_jobj,
-        batch_readhead_jobj,
-    )?;
-    let progress = Arc::new(JavaIndexBuildProgress::new(env, &progress_jobj)?);
-
-    // Clone the inner Dataset out of the `get_rust_field` guard and drop the
-    // guard before the long-lived merge. Progress callbacks are allowed to
-    // re-enter Dataset JNI methods; holding the guard across those callbacks
-    // would deadlock on the native field mutex (see update.rs).
-    let inner_dataset = unsafe {
-        let dataset_guard =
-            env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET)?;
-        dataset_guard.inner.clone()
-    };
-
-    block_on(async {
-        inner_dataset
-            .merge_index_metadata(&index_uuid, index_type, batch_readhead, progress)
-            .await
-    })?;
-    Ok(())
-}
-
-fn parse_merge_index_metadata_args(
-    env: &mut JNIEnv,
-    index_uuid: JString,
-    index_type_code_jobj: jint,
-    batch_readhead_jobj: JObject,
-) -> Result<(Uuid, IndexType, Option<usize>)> {
-    let index_uuid_str = index_uuid.extract(env)?;
-    let index_uuid = Uuid::parse_str(&index_uuid_str)
-        .map_err(|e| Error::input_error(format!("Invalid UUID string for index_uuid: {e}")))?;
-    let index_type = IndexType::try_from(index_type_code_jobj)?;
-    let batch_readhead = env
-        .get_int_opt(&batch_readhead_jobj)?
-        .map(|val| val as usize);
-    Ok((index_uuid, index_type, batch_readhead))
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeMergeExistingIndexSegments<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -716,6 +593,8 @@ pub(crate) fn optimize_options_from_java(
             env.get_optional_u64_from_method(java_options, "getMaxRowsPerSegment")?;
         options.max_rows_to_consolidate =
             env.get_optional_u64_from_method(java_options, "getMaxRowsToConsolidate")?;
+        options.max_rows_to_upgrade =
+            env.get_optional_u64_from_method(java_options, "getMaxRowsToUpgrade")?;
     }
 
     Ok(options)
@@ -730,6 +609,27 @@ fn inner_optimize_indices(
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
     block_on(dataset_guard.inner.optimize_indices(&options))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeStartTrackingIndexMinorVersions(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_start_tracking_index_minor_versions(&mut env, java_dataset)
+    );
+}
+
+fn inner_start_tracking_index_minor_versions(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+) -> Result<()> {
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.start_tracking_index_minor_versions())?;
     Ok(())
 }
 

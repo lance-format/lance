@@ -19,10 +19,7 @@ use std::sync::Arc;
 
 impl FromJObjectWithEnv<BasePath> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<BasePath> {
-        let java_id = env.call_method(self, "getId", "()I", &[])?.i()?;
-        let id = u32::try_from(java_id).map_err(|_| {
-            Error::input_error(format!("BasePath.id must be non-negative, got {java_id}"))
-        })?;
+        let id = env.get_u32_bits_from_method(self, "getId")?;
         let name = env.get_optional_string_from_method(self, "getName")?;
         let path = env.get_string_from_method(self, "getPath")?;
         let is_dataset_root = env.get_boolean_from_method(self, "isDatasetRoot")?;
@@ -37,9 +34,6 @@ impl FromJObjectWithEnv<BasePath> for JObject<'_> {
 
 impl IntoJava for &BasePath {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let id = i32::try_from(self.id).map_err(|_| {
-            Error::runtime_error(format!("Base path id {} exceeds Java int range", self.id))
-        })?;
         let name = match self.name.as_ref() {
             Some(name) => env.new_string(name)?.into(),
             None => JObject::null(),
@@ -57,7 +51,7 @@ impl IntoJava for &BasePath {
             "org/lance/BasePath",
             "(ILjava/util/Optional;Ljava/lang/String;Z)V",
             &[
-                JValue::Int(id),
+                JValue::Int(self.id as i32),
                 JValue::Object(&name),
                 JValue::Object(&path),
                 JValue::Bool(self.is_dataset_root.into()),

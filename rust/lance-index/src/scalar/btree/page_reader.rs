@@ -20,7 +20,7 @@ use super::{
     BTREE_IDS_COLUMN, BTREE_PAGES_NAME, BTreeLookup, Matches, PAGE_PREFETCH_CHUNK_SIZE, PageQuery,
     flat::PageMatches,
 };
-use crate::metrics::MetricsCollector;
+use crate::metrics::{MetricsCollector, reserve_index_load};
 use crate::scalar::{IndexReader, IndexStore};
 
 impl BTreeLookup {
@@ -82,6 +82,12 @@ impl BTreeLookup {
     }
 }
 
+/// The rows of page `page_number` in a pages file of `batch_size` rows per page.
+pub(super) fn page_rows(page_number: u32, batch_size: u64) -> std::ops::Range<usize> {
+    let start = page_number as usize * batch_size as usize;
+    start..start + batch_size as usize
+}
+
 /// Read `ids`-only projections for fully-matched (`Matches::All`) or
 /// all-unknown (`Matches::AllUnknown`) cold BTree pages in bounded chunks
 /// without decoding the `values` column, preserving each page's tag.
@@ -98,6 +104,19 @@ pub(super) async fn read_ids_only_pages(
     let reader = page_reader.get().await?;
     for chunk in pages.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
         let batch_numbers: Vec<u64> = chunk.iter().map(|m| m.page_id() as u64).collect();
+        let _reservation = reserve_index_load(metrics, || {
+            let pages: Vec<_> = chunk
+                .iter()
+                .map(|m| page_rows(m.page_id(), batch_size))
+                .collect();
+            let reader = reader.clone();
+            async move {
+                reader
+                    .estimate_read(&pages, Some(&[BTREE_IDS_COLUMN]))
+                    .await
+            }
+        })
+        .await;
         let batches = reader
             .read_record_batches_projected(&batch_numbers, batch_size, Some(&[BTREE_IDS_COLUMN]))
             .await?;
@@ -508,53 +527,29 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
-    use lance_core::{
-        ROW_ADDR,
-        cache::LanceCache,
-        utils::{address::RowAddress, tempfile::TempDir},
-    };
+    use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
     use lance_select::RowAddrTreeMap;
     use object_store::path::Path;
-    use rand::{Rng, SeedableRng, rngs::SmallRng};
-    use rstest::rstest;
 
-    use super::super::{BTREE_PAGES_NAME, BTreeIndex, BTreeLookup, Matches, train_btree_index};
+    use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
     use crate::metrics::LocalMetricsCollector;
     use crate::scalar::{SargableQuery, ScalarIndex, SearchResult, lance_format::LanceIndexStore};
 
-    #[rstest]
-    #[case::memory(false)]
-    #[case::scoped_local(true)]
     #[tokio::test]
-    async fn test_null_heavy_range_reads_projected_pages(#[case] scoped_local: bool) {
-        let tempdir = scoped_local.then(TempDir::default);
-        let (object_store, index_dir) = if let Some(tempdir) = &tempdir {
-            let root = tempdir.obj_path();
-            let object_store = Arc::new(ObjectStore::local()).scoped_to(&root).unwrap();
-            (object_store, root)
-        } else {
-            (Arc::new(ObjectStore::memory()), Path::default())
-        };
+    async fn test_null_heavy_range_reads_projected_pages() {
         let store = Arc::new(LanceIndexStore::with_format_version(
-            object_store.clone(),
-            index_dir.clone(),
+            Arc::new(ObjectStore::memory()),
+            Path::default(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         ));
         // Eight all-null pages, one mixed page, and a run of fully covered
         // pages between two pages that still need predicate evaluation.
         let null_count = 8_u32 * 16 + 3;
-        // Keep the compressed page file large enough to use a native reader
-        // with the default local block size.
-        let mut rng = SmallRng::seed_from_u64(42);
         let values = std::iter::repeat_n(None, null_count as usize)
-            .chain((0..140).map(|key| {
-                let first: u128 = rng.random();
-                let second: u128 = rng.random();
-                Some(format!("{key:03}-{first:032x}{second:032x}"))
-            }))
+            .chain((0..140).map(|key| Some(format!("{key:03}"))))
             .collect::<Vec<_>>();
         let address = |row: u32| u64::from(RowAddress::new_from_parts(row % 3, row / 3));
         let ids = (0..null_count + 140).map(address).collect::<Vec<_>>();
@@ -566,13 +561,6 @@ mod tests {
         train_btree_index(input, store.as_ref(), 16, None, None)
             .await
             .unwrap();
-        if scoped_local {
-            let pages_size = object_store
-                .size(&index_dir.join(BTREE_PAGES_NAME))
-                .await
-                .unwrap();
-            assert!(pages_size > object_store.block_size() as u64);
-        }
 
         let cache = LanceCache::no_cache();
         let index = BTreeIndex::load(store, None, &cache, true).await.unwrap();
@@ -598,10 +586,9 @@ mod tests {
             "one projected read and one full read"
         );
 
-        assert_eq!(index.page_reader.index_reader.initialized(), !scoped_local);
         let reader = index.page_reader().get().await.unwrap();
         let reused = index.page_reader().get().await.unwrap();
-        assert_eq!(Arc::ptr_eq(&reader, &reused), !scoped_local);
+        assert!(Arc::ptr_eq(&reader, &reused));
         let rebound = index.with_io_buffer_size(1024 * 1024);
         let rebound_reader = rebound.page_reader().get().await.unwrap();
         assert!(!Arc::ptr_eq(&reader, &rebound_reader));

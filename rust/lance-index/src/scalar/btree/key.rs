@@ -106,6 +106,7 @@ pub struct EncodedRange {
 ///     clustering_id: None,
 ///     metadata: HashMap::new(),
 ///     local_fragment_aliases: Default::default(),
+///     minor_version: 0,
 /// };
 /// let layout = BTreeKeyLayout::try_new(&index, &manifest)?.expect("details set key_layout");
 /// let names: Vec<_> = layout.keys().iter().map(|key| key.name.as_str()).collect();
@@ -483,6 +484,7 @@ mod tests {
             clustering_id: None,
             metadata: HashMap::new(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

@@ -191,6 +191,7 @@ pub async fn commit_synthetic_covered_index(
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
 
     dataset
