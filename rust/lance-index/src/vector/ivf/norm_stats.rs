@@ -512,8 +512,7 @@ impl NormStatsAccumulator {
         #[inline]
         fn norm_sq_f32_unrolled(xs: &[f32]) -> f64 {
             let mut s = [0.0_f64; 4];
-            let chunks = xs.chunks_exact(4);
-            let rem = chunks.remainder();
+            let (chunks, rem) = xs.as_chunks::<4>();
             for c in chunks {
                 let a = f64::from(c[0]);
                 let b = f64::from(c[1]);
@@ -536,11 +535,9 @@ impl NormStatsAccumulator {
         fn norm_sq_and_dot_f32_unrolled(xs: &[f32], cs: &[f32]) -> (f64, f64) {
             let mut n = [0.0_f64; 4];
             let mut d = [0.0_f64; 4];
-            let x_chunks = xs.chunks_exact(4);
-            let c_chunks = cs.chunks_exact(4);
-            let x_rem = x_chunks.remainder();
-            let c_rem = c_chunks.remainder();
-            for (xc, cc) in x_chunks.zip(c_chunks) {
+            let (x_chunks, x_rem) = xs.as_chunks::<4>();
+            let (c_chunks, c_rem) = cs.as_chunks::<4>();
+            for (xc, cc) in x_chunks.iter().zip(c_chunks.iter()) {
                 let x0 = f64::from(xc[0]);
                 let x1 = f64::from(xc[1]);
                 let x2 = f64::from(xc[2]);
