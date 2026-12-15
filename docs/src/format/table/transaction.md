@@ -439,8 +439,8 @@ Here are the operations that are retryable conflicts with Update:
   - It keeps every field the update read with the same id, name, logical type, and parent, and does not make a nullable
     field required.
   - It leaves every fragment the update modifies as the update read it: same data files (same path, field ids, column
-    indices, file version and base; a cached file size or metadata size hint may differ), same overlays (same file,
-    coverage and committed version), deletion file, physical row count, and row id and version metadata.
+    indices, file version and base; a cached file size or metadata size hint may differ), same overlays,
+    deletion file, physical row count, and row id and version metadata.
 
 These are the conditions a rebase needs to be correct; a writer may treat further merges as conflicts and retry, which
 is always safe.
