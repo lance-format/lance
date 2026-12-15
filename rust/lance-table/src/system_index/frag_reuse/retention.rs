@@ -615,7 +615,7 @@ mod tests {
     fn test_tagged_retention_legacy_branch_uses_per_version_reach() {
         let v1 = reuse_version(10, &[4, 5], &[6]);
         let v2 = reuse_version(20, &[8, 9], &[10]);
-        let elements = vec![Record::LegacyVersion(v1), Record::LegacyVersion(v2)];
+        let elements = [Record::LegacyVersion(v1), Record::LegacyVersion(v2)];
         // `f` still pins v1; `a` was rebuilt after v1 over [6]. Neither touches v2.
         let indices = vec![index_meta("a", 15, &[6]), index_meta("f", 5, &[6])];
         let live: RoaringBitmap = [6, 10].into_iter().collect();
@@ -827,7 +827,7 @@ mod tests {
             destinations: vec![pb_frag_digest(21)],
             mapping: None,
         };
-        let elements = vec![
+        let elements = [
             Record::LegacyVersion(legacy.clone()),
             Record::Transition(downstream),
         ];
