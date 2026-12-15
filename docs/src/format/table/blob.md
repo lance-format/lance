@@ -163,7 +163,8 @@ Both Managed kinds use a non-empty canonical relative `blob_uri`: no `://`,
 backslashes, leading or trailing slash, empty components, or `.` or `..`
 components.
 
-Writers must use one of these payload paths relative to the resolved base.
+New writes must use one of these canonical payload paths relative to the
+resolved base.
 
 - `_blobs/<path>.blob`, including nested object names.
 - An adopted sidecar, `data/<stem>/<encoded_blob_id>.blob` at a dataset
@@ -171,11 +172,8 @@ Writers must use one of these payload paths relative to the resolved base.
   ID is exactly 32 binary digits with at least one `1`, as specified in [Sidecar Resolution](#sidecar-resolution).
 - The transitional upload path `_blobs/<namespace>/<attempt>/<object>.payload`.
 
-Every top-level directory beginning with `_` except `_blobs/` is reserved,
-including `_versions/`, `_indices/`, `_deletions/`, `_transactions/` and `_fri/`.
-Cleanup must validate Managed paths in all participating snapshots before
-any deletion, including across a branch cascade. A path outside this namespace
-aborts the entire cleanup even if written by an older writer.
+Writers must reject paths under reserved top-level directories (all names
+beginning with `_` except `_blobs/`).
 
 Resolve the base according to the descriptor kind.
 
@@ -320,6 +318,21 @@ immediately release the old mapping in the new snapshot, even if sibling
 columns keep the same file. Cleanup can reclaim exclusive objects once no
 protected snapshot uses that mapping or otherwise references those objects.
 
+Before any deletion, cleanup must resolve every existing Managed reference in
+all participating snapshots, including across a branch cascade. For objects
+within the cleanup owner's storage root, validate the resolved path relative
+to that root against the [Managed payload layouts](#managed-resolution).
+For example, base `T/_blobs` with `blob_uri` `receipt.blob` and base `T` with
+`blob_uri` `_blobs/receipt.blob` both resolve to `T/_blobs/receipt.blob`, a
+valid payload for owner `T`.
+
+If any Managed reference resolves inside the owner's storage root but outside
+its payload namespace, the entire cleanup must abort before any deletion.
+This includes references to `.lance` data files and objects under reserved
+metadata directories such as `_versions/`, `_indices/`, `_deletions/`,
+`_transactions/` or `_fri/`. Objects outside the owner's storage remain
+outside its deletion authority.
+
 Inline lifetime follows its data file. Packed and Dedicated sidecars remain
 protected by their owning data files, and adopted sidecars also remain
 protected by Managed references. Any live range retains the whole object;
@@ -351,12 +364,14 @@ source tag, and does not independently extend object lifetime.
 A deep clone guarantees payload fidelity only for rows live after applying
 source deletion vectors. Deleted slots may be blank in the clone and must not
 retain references to uncopied Managed objects in base files or overlays.
-The clone must validate Managed payload paths even when copying descriptor
-files unchanged. Local Managed objects keep
-their relative paths, allowing files without deletions to be copied unchanged.
-Registered-base objects are copied and their references rebound to the
-destination. The clone must survive removal of the source dataset. External
-references remain externally owned in both clone modes.
+A deep clone must verify that each Managed reference it copies or retains
+resolves within the owning storage root's payload namespace, even when it
+copies descriptor files unchanged. Local Managed objects keep their relative
+paths. The clone copies registered-base objects and rebinds their references
+to the destination. Rewritten references must use canonical payload paths
+relative to the resolved destination base. The clone must survive removal of
+the source dataset. External references remain externally owned in both clone
+modes.
 
 ## Capability and Compatibility
 
