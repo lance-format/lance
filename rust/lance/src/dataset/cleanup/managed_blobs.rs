@@ -269,7 +269,9 @@ impl<'a> CleanupTask<'a> {
                         found = true;
                         if let Some(key) = key {
                             payloads.reference(key, retained).await?;
-                        } else if retained {
+                        } else if retained && !payloads.unresolved_local_reference {
+                            warn!(target: "lance::dataset::cleanup", version, fragment_id,
+                                "Skipping .blob and .payload deletions because a retained local reference has no resolvable physical path");
                             payloads.unresolved_local_reference = true;
                         }
                     }

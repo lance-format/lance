@@ -74,6 +74,14 @@ pub(in crate::dataset) async fn managed_paths(
     retained: bool,
 ) -> Result<HashSet<Option<String>>> {
     let local_root = tokio::sync::OnceCell::new();
+    let retained_key =
+        async |store: &ObjectStore, path: &Path| match store.resolve_local_reference(path).await {
+            Ok(key) => key.and_then(|p| p.into_os_string().into_string().ok()),
+            Err(error) => {
+                tracing::warn!(%path, %error, "Cannot resolve retained local blob reference");
+                None
+            }
+        };
     let base = &owner.table_state.base;
     let owner_store = &owner.table_state.object_store;
     // OpenDAL trims whitespace at the end of a key, so append the directory
@@ -119,7 +127,7 @@ pub(in crate::dataset) async fn managed_paths(
                 } else if retained {
                     // A directory link below an unrelated local base can enter the
                     // owner's payload tree. Resolve it before rejecting the prefix.
-                    let key = crate::dataset::cleanup::payload_key(store, &path).await?;
+                    let key = retained_key(store, &path).await;
                     let physical_base = local_root
                         .get_or_try_init(|| owner_store.canonicalize_local_path(base))
                         .await?;
@@ -149,7 +157,11 @@ pub(in crate::dataset) async fn managed_paths(
         if retained && owner_base_ids.contains(&base_id) {
             let path = join_base_and_relative_path(base, uri)?;
             if in_scope(&owner_store.object_key(&path)) {
-                paths.insert(crate::dataset::cleanup::payload_key(owner_store, &path).await?);
+                if crate::dataset::cleanup::is_local_scheme(owner_store.scheme()) {
+                    paths.insert(retained_key(owner_store, &path).await);
+                } else {
+                    paths.insert(crate::dataset::cleanup::payload_key(owner_store, &path).await?);
+                }
             }
         }
     }

@@ -302,6 +302,31 @@ pub(crate) fn canonicalize_local_io_result(
     }
 }
 
+/// A permission denial returned by a backend deleting one specific object.
+/// Bulk request errors must never be wrapped in this type.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct DeletePermissionDenied(object_store::Error);
+
+impl std::fmt::Display for DeletePermissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DeletePermissionDenied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn delete_permission_denied(location: &Path, error: object_store::Error) -> object_store::Error {
+    object_store::Error::PermissionDenied {
+        path: location.to_string(),
+        source: Box::new(DeletePermissionDenied(error)),
+    }
+}
+
 /// Preserve "already gone" across the stream's error type.
 ///
 /// An absent staging file is the outcome the caller wanted, but the generic
@@ -1788,6 +1813,49 @@ impl ObjectStore {
         Ok(None)
     }
 
+    /// Resolve a local reference even when its final components do not exist.
+    /// A dangling symlink has no proven physical identity.
+    #[doc(hidden)]
+    pub async fn resolve_local_reference(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let local = if let Some(operations) = &self.local_dir_operations {
+            operations.directory_to_filesystem(path)?
+        } else if self.has_absolute_local_mapping() {
+            PathBuf::from(super::local::to_local_path(path))
+        } else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
+            for ancestor in local.ancestors() {
+                match ancestor.canonicalize() {
+                    Ok(root) if ancestor == local => return Ok(Some(root)),
+                    Ok(root) => {
+                        let suffix = local.strip_prefix(ancestor).unwrap();
+                        if suffix
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        {
+                            return Ok(Some(root.join(suffix)));
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        // canonicalize follows links. Only peel off a component
+                        // when the directory entry itself is absent.
+                        match ancestor.symlink_metadata() {
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                            Ok(_) => return Ok(None),
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| Error::io(format!("Failed to resolve local reference {path}: {e}")))?
+    }
+
     pub fn is_cloud(&self) -> bool {
         if self.is_local() || self.scheme == "memory" || self.scheme == "shared-memory" {
             return false;
@@ -2636,7 +2704,23 @@ impl ObjectStore {
                                 .await
                                 .map_err(|error| staging_delete_error(&location, error))?;
                         }
-                        None => inner.delete(&location).await?,
+                        None => inner.delete(&location).await.map_err(|error| {
+                            // LocalFileSystem wraps remove_file's OS error in a private
+                            // error type. Preserve the key before unordered buffering.
+                            if let object_store::Error::Generic {
+                                store: "LocalFileSystem",
+                                source,
+                            } = &error
+                                && let Some(io) = source
+                                    .source()
+                                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                                && io.kind() == ErrorKind::PermissionDenied
+                                && io.raw_os_error().is_some()
+                            {
+                                return delete_permission_denied(&location, error);
+                            }
+                            error
+                        })?,
                     }
                     Ok(location)
                 }

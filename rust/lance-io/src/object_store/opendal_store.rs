@@ -374,7 +374,29 @@ impl OSObjectStore for OpendalStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         if !self.is_directory_view {
-            return self.inner.delete_stream(locations);
+            // The bridge deletes one key at a time but drops its path on
+            // Generic errors. Keep the key alongside the typed OpenDAL error.
+            let inner = self.inner.clone();
+            return locations
+                .and_then(move |location| {
+                    let inner = inner.clone();
+                    async move {
+                        object_store::ObjectStoreExt::delete(&inner, &location)
+                            .await
+                            .map_err(|error| {
+                                if let object_store::Error::Generic { source, .. } = &error
+                                    && let Some(denial) = source.downcast_ref::<opendal::Error>()
+                                    && denial.kind() == ErrorKind::PermissionDenied
+                                    && denial.is_permanent()
+                                {
+                                    return super::delete_permission_denied(&location, error);
+                                }
+                                error
+                            })?;
+                        Ok(location)
+                    }
+                })
+                .boxed();
         }
         let operator = self.operator.clone();
         locations
@@ -502,6 +524,31 @@ mod tests {
 
     use super::*;
     use crate::object_store::ObjectStore;
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn opendal_delete_preserves_denied_key() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string(
+                "<Error><Code>AccessDenied</Code><Message>Denied</Message></Error>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let backend = opendal::services::S3::default()
+            .bucket("test-bucket")
+            .region("us-east-1")
+            .endpoint(&server.uri())
+            .skip_signature();
+        let store = OpendalStore::new(Operator::new(backend).unwrap());
+        let key = Path::parse("data/a%20b.blob").unwrap();
+        let error = store.delete(&key).await.unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::PermissionDenied { path, source }
+            if path == key.as_ref() && source.is::<crate::object_store::DeletePermissionDenied>())
+        );
+    }
 
     #[rstest]
     #[case::plain("tables/plain")]

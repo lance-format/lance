@@ -819,7 +819,7 @@ impl<'a> CleanupTask<'a> {
         let mut first_error: Option<object_store::Error> = None;
         while let Some(outcome) = results.next().await {
             if payload_limit.is_some() {
-                // Only a typed, path-specific filesystem denial proves isolation.
+                // Only a typed denial from a single-key operation proves isolation.
                 // HTTP status errors (including 408/504) and opaque request failures
                 // have no reliable per-key attribution, even for a one-key request.
                 let (path, failed) = match &outcome {
@@ -835,10 +835,11 @@ impl<'a> CleanupTask<'a> {
                         (Path::parse(path)?, false)
                     }
                     Err(object_store::Error::PermissionDenied { path, source })
-                        if source.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                            e.kind() == std::io::ErrorKind::PermissionDenied
-                                && e.get_ref().is_none()
-                        }) =>
+                        if source.is::<lance_io::object_store::DeletePermissionDenied>()
+                            || source.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                e.kind() == std::io::ErrorKind::PermissionDenied
+                                    && e.get_ref().is_none()
+                            }) =>
                     {
                         (Path::parse(path)?, true)
                     }

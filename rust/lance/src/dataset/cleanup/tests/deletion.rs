@@ -763,6 +763,35 @@ pub(super) async fn deletion_fixture(
         .await
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_payload_permission_denied_counts_as_one_failure() -> Result<()> {
+    let root = TempStrDir::default();
+    let uri = format!("file-object-store://{}", root.as_str());
+    let dataset = InsertBuilder::new(uri.as_str())
+        .execute(vec![arrow_array::record_batch!(("i", Int32, [1]))?])
+        .await?;
+    let data = std::path::Path::new(root.as_str()).join("data");
+    let locked = data.join("locked");
+    std::fs::create_dir(&locked)?;
+    let denied = locked.join("old.blob");
+    let descriptor = data.join("dead.lance");
+    std::fs::write(&denied, b"x")?;
+    std::fs::write(&descriptor, b"d")?;
+    let original = locked.metadata()?.permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&locked, readonly)?;
+    // Privileged processes can bypass directory permissions.
+    let writable = std::fs::write(locked.join("probe"), b"").is_ok();
+    let result = dataset.cleanup(expire_below(1, true)).execute().await;
+    std::fs::set_permissions(&locked, original)?;
+    assert_eq!(result?.failed_deletes, u64::from(!writable));
+    assert_eq!(denied.exists(), !writable);
+    assert!(!descriptor.exists());
+    Ok(())
+}
+
 #[cfg(feature = "aws")]
 #[rstest]
 #[tokio::test]

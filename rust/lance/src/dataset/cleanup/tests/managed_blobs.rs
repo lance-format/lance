@@ -13,9 +13,15 @@ use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 
 #[cfg(unix)]
 #[rstest]
+#[case::direct("live", None)]
+#[case::alias("alias", None)]
+#[case::external("external", None)]
+#[case::dangling("external", Some("absent"))]
+#[case::cycle("external", Some("missing"))]
 #[tokio::test]
 async fn managed_directory_symlink_preserves_live_target(
-    #[values("live", "alias", "external")] directory: &str,
+    #[case] directory: &str,
+    #[case] link_target: Option<&str>,
 ) -> Result<()> {
     let root = TempStrDir::default();
     let uri = format!("file-object-store://{}", root.as_str());
@@ -28,11 +34,23 @@ async fn managed_directory_symlink_preserves_live_target(
         offset: 0,
         size: 1,
     })?;
+    values.push(BlobDescriptor::Managed {
+        base_id,
+        uri: "_blobs/missing/empty.blob".into(),
+        offset: 0,
+        size: 0,
+    })?;
+    values.push(BlobDescriptor::Managed {
+        base_id: None,
+        uri: "_blobs/task/expired.blob".into(),
+        offset: 0,
+        size: 1,
+    })?;
     let (field, column) = values.finish()?.into_parts();
     let schema = Arc::new(managed_blob_schema(vec![field]));
     let batch = RecordBatch::try_new(schema.clone(), vec![column])?;
     let dataset = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
+        RecordBatchIterator::new([Ok(batch.slice(2, 1))], schema.clone()),
         uri.as_str(),
         Some(WriteParams {
             initial_bases: base_id.map(|id| {
@@ -47,19 +65,39 @@ async fn managed_directory_symlink_preserves_live_target(
         }),
     )
     .await?;
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.slice(0, 2))], schema),
+        Arc::new(dataset),
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await?;
     let task = std::path::Path::new(root.as_str()).join("_blobs/task");
     std::fs::create_dir_all(task.join("live"))?;
     std::fs::write(task.join("live/a.payload"), b"a")?;
     std::fs::write(task.join("live/orphan.payload"), b"b")?;
+    std::fs::write(task.join("expired.blob"), b"c")?;
     std::os::unix::fs::symlink("live", task.join("alias"))?;
     if base_id.is_some() {
         let external = std::path::Path::new(archive.as_str()).join("_blobs/task");
         std::fs::create_dir_all(&external)?;
         std::os::unix::fs::symlink(task.join("live"), external.join(directory))?;
     }
-    dataset.cleanup(expire_below(1, true)).execute().await?;
+    if let Some(target) = link_target {
+        std::os::unix::fs::symlink(
+            target,
+            std::path::Path::new(archive.as_str()).join("_blobs/missing"),
+        )?;
+    }
+    dataset.cleanup(expire_below(2, true)).execute().await?;
     assert_eq!(std::fs::read(task.join("alias/a.payload"))?, b"a");
-    assert!(!task.join("live/orphan.payload").exists());
+    assert_eq!(
+        task.join("live/orphan.payload").exists(),
+        link_target.is_some()
+    );
+    assert_eq!(task.join("expired.blob").exists(), link_target.is_some());
     Ok(())
 }
 
