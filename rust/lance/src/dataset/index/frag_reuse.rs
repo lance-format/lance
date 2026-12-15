@@ -9,14 +9,11 @@ use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
 #[cfg(test)]
 use crate::index::frag_reuse::load_frag_reuse_index_details;
 use crate::index::frag_reuse::{
-    build_frag_reuse_index_metadata, decode_frag_reuse_ledger_from_content,
-    load_raw_frag_reuse_content,
+    decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
 };
 use crate::index::loading::DatasetIndexInternalExt;
 use lance_core::{Error, Result};
-use lance_index::frag_reuse::{
-    CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails,
-};
+use lance_index::frag_reuse::{CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME};
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
@@ -31,7 +28,7 @@ use lance_table::system_index::frag_reuse::retention::{
 };
 use lance_table_runtime::frag_reuse::{
     SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,
-    TaggedTrimOutcome,
+    TaggedTrimOutcome, build_frag_reuse_entry,
 };
 use roaring::RoaringBitmap;
 
@@ -168,15 +165,11 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
     };
     // The entry is kept even when every version is removed; the commit
     // validates the trim against the manifest it publishes.
-    let retained = FragReuseIndexDetails {
-        versions: trimmed.legacy_versions().cloned().collect(),
-    };
-    let fragment_bitmap = retained.new_frag_bitmap();
-    let new_index_meta = build_frag_reuse_index_metadata(
-        dataset,
-        Some(frag_reuse_index_meta),
-        retained,
-        fragment_bitmap,
+    let new_index_meta = build_frag_reuse_entry(
+        &dataset.table_view().to_table(),
+        frag_reuse_index_meta.index_version,
+        trimmed.content().to_vec(),
+        trimmed.destination_fragments(),
     )
     .await?;
     let transaction = Transaction::new(
@@ -451,7 +444,7 @@ pub(crate) mod tests {
     use lance_datagen::Dimension;
     use lance_derive::async_trait;
     use lance_index::IndexType;
-    use lance_index::frag_reuse::FragReuseVersion;
+    use lance_index::frag_reuse::{FragReuseIndexDetails, FragReuseVersion};
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::object_store::ObjectStore;
     use lance_table::format::Manifest;

@@ -1290,6 +1290,7 @@ pub(crate) async fn build_new_frag_reuse_index(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn build_frag_reuse_index_metadata(
     dataset: &Dataset,
     index_meta: Option<&IndexMetadata>,

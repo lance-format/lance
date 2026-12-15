@@ -486,11 +486,13 @@ pub(super) fn decode_records(content: &[u8]) -> lance_core::Result<InlineContent
     })
 }
 
-/// Package assembled tagged FRI content bytes into a fresh manifest entry,
-/// spilling to an external details file above the inline threshold. The
-/// content must already be validated (a decodable ledger); this only encodes.
-pub async fn build_tagged_frag_reuse_entry(
+/// Package assembled FRI content bytes into a fresh manifest entry stamped
+/// `index_version`, spilling to an external details file above the inline
+/// threshold. The content must already be validated for that version; this
+/// only encodes.
+pub async fn build_frag_reuse_entry(
     dataset: &Table,
+    index_version: i32,
     content: Vec<u8>,
     fragment_bitmap: RoaringBitmap,
 ) -> lance_core::Result<IndexMetadata> {
@@ -514,7 +516,7 @@ pub async fn build_tagged_frag_reuse_entry(
             type_url: "/lance.table.FragmentReuseIndexDetails".into(),
             value: details_value,
         })),
-        index_version: 1,
+        index_version,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         // The row-map files live in their own directories referenced from the

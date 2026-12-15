@@ -14,8 +14,7 @@ use crate::Table;
 use crate::commit::{CommitIndexHook, index::index_usability};
 
 use super::{
-    build_tagged_frag_reuse_entry, decode_frag_reuse_ledger_from_content,
-    load_raw_frag_reuse_content,
+    build_frag_reuse_entry, decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
 };
 
 /// Conflict-source marker for a trim whose rebase derived nothing left to
@@ -155,8 +154,13 @@ pub async fn derive_tagged_trim(
     let new_content = trimmed.content().to_vec();
     // The filtered history must itself decode as a well-formed ledger.
     decode_frag_reuse_ledger_from_content(entry.index_version, &new_content).await?;
-    let new_entry =
-        build_tagged_frag_reuse_entry(dataset, new_content, trimmed.lineage_fragments()).await?;
+    let new_entry = build_frag_reuse_entry(
+        dataset,
+        entry.index_version,
+        new_content,
+        trimmed.lineage_fragments(),
+    )
+    .await?;
     Ok(TaggedTrimOutcome::Replace {
         new_entry: Box::new(new_entry),
         current_entry: Box::new(entry),

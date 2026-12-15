@@ -105,20 +105,11 @@ fn segment(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata
     }
 }
 
-/// The history's retention, checked against the borrowed legacy path, which
-/// must decide the same for a legacy format.
 fn retention(history: &FragReuseHistory, indices: &[IndexMetadata]) -> Vec<bool> {
     let live = live();
-    let context = RetentionContext::new(indices, &live);
-    let retained = history.retention(&context).unwrap();
-    if history.format() != HistoryFormat::Tagged {
-        let versions: Vec<_> = history.legacy_versions().collect();
-        assert_eq!(
-            FragReuseHistory::legacy_retention(history.format(), &versions, &context).unwrap(),
-            retained
-        );
-    }
-    retained
+    history
+        .retention(&RetentionContext::new(indices, &live))
+        .unwrap()
 }
 
 /// Field 9, length-delimited, holding `"later"`. No released writer stores it.
@@ -158,10 +149,25 @@ fn legacy_versions_encode_as_stored(#[case] format: HistoryFormat) {
 
     assert_eq!(built.content().as_ref(), content(format).as_slice());
     assert_eq!(built.records(), history(format).records());
-    assert_eq!(
-        built.legacy_versions().cloned().collect::<Vec<_>>(),
-        versions
-    );
+}
+
+#[rstest]
+#[case::legacy(HistoryFormat::Legacy)]
+#[case::legacy_stable_row_ids(HistoryFormat::LegacyStableRowIds)]
+fn legacy_row_mappings_stay_in_the_stored_bytes(#[case] format: HistoryFormat) {
+    let mut mapped = version(10, 1, 2);
+    mapped.groups[0].changed_row_addrs = vec![1, 2, 3];
+    let built = FragReuseHistory::from_legacy_versions(format, [&mapped]).unwrap();
+    let decoded = FragReuseHistory::decode(format, built.content()).unwrap();
+
+    let stored = pb::InlineContent::decode(decoded.content()).unwrap();
+    assert_eq!(stored.legacy_versions, vec![pb::Version::from(&mapped)]);
+    for history in [&built, &decoded] {
+        assert_eq!(
+            history.records()[0].record(),
+            &Record::LegacyVersion(version(10, 1, 2))
+        );
+    }
 }
 
 #[test]
@@ -191,12 +197,6 @@ fn legacy_formats_refuse_transitions(#[case] format: HistoryFormat) {
 #[test]
 fn tagged_history_is_not_built_from_legacy_versions() {
     let error = FragReuseHistory::from_legacy_versions(HistoryFormat::Tagged, []).unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-
-    let live = live();
-    let context = RetentionContext::new(&[], &live);
-    let error =
-        FragReuseHistory::legacy_retention(HistoryFormat::Tagged, &[], &context).unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
 }
 
@@ -324,9 +324,14 @@ fn only_tagged_histories_read_usability(
 #[test]
 fn lineage_fragments_name_every_source_and_destination() {
     for format in [HistoryFormat::Legacy, HistoryFormat::Tagged] {
+        let history = history(format);
         assert_eq!(
-            history(format).lineage_fragments(),
+            history.lineage_fragments(),
             RoaringBitmap::from_iter([1, 2, 3, 8, 9])
+        );
+        assert_eq!(
+            history.destination_fragments(),
+            RoaringBitmap::from_iter([2, 3, 9])
         );
     }
 }

@@ -99,7 +99,9 @@ impl HistoryFormat {
 /// One record of a history, decoded.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Record {
-    /// A compaction version (`InlineContent.legacy_versions`).
+    /// A compaction version (`InlineContent.legacy_versions`), lineage only:
+    /// its row mappings stay in the record's raw bytes, since no retention
+    /// rule reads them.
     LegacyVersion(FragReuseVersion),
     /// A tagged transition (`InlineContent.transitions`) whose fields this
     /// build knows.
@@ -212,7 +214,8 @@ impl FragReuseHistory {
     }
 
     /// The history holding `versions`, in the given order, under a legacy
-    /// format.
+    /// format. Each version is encoded once; the history keeps the bytes and
+    /// drops the row mappings from its decoded view.
     pub fn from_legacy_versions<'a>(
         format: HistoryFormat,
         versions: impl IntoIterator<Item = &'a FragReuseVersion>,
@@ -226,44 +229,16 @@ impl FragReuseHistory {
         let records = versions
             .into_iter()
             .map(|version| {
+                let version = pb::Version::from(version);
                 let mut raw = BytesMut::new();
-                prost::encoding::message::encode(
-                    LEGACY_VERSION_FIELD,
-                    &pb::Version::from(version),
-                    &mut raw,
-                );
-                StoredRecord {
+                prost::encoding::message::encode(LEGACY_VERSION_FIELD, &version, &mut raw);
+                Ok(StoredRecord {
                     raw: raw.freeze(),
-                    record: Record::LegacyVersion(version.clone()),
-                }
+                    record: Record::LegacyVersion(lineage(version)?),
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self::new(format, records))
-    }
-
-    /// Which of `versions` some index of `context` still needs under a legacy
-    /// `format`: what [`Self::retention`] decides for the history
-    /// [`Self::from_legacy_versions`] builds. The legacy rules read only
-    /// lineage, so this borrows the versions instead of copying their row
-    /// mappings.
-    pub fn legacy_retention(
-        format: HistoryFormat,
-        versions: &[&FragReuseVersion],
-        context: &RetentionContext,
-    ) -> Result<Vec<bool>> {
-        match format {
-            HistoryFormat::Legacy => Ok(impls::legacy::compute_v0_retention(
-                versions,
-                context.indices,
-            )),
-            HistoryFormat::LegacyStableRowIds => Ok(impls::legacy_srid::stable_row_id_retention(
-                versions,
-                context.indices,
-            )),
-            HistoryFormat::Tagged => Err(Error::invalid_input(
-                "a tagged fragment reuse history holds no compaction versions to judge",
-            )),
-        }
     }
 
     fn new(format: HistoryFormat, records: Vec<StoredRecord>) -> Self {
@@ -299,21 +274,20 @@ impl FragReuseHistory {
         content.freeze()
     }
 
-    /// The compaction versions, in serialized order.
-    pub fn legacy_versions(&self) -> impl Iterator<Item = &FragReuseVersion> {
-        self.records()
-            .iter()
-            .filter_map(|stored| match &stored.record {
-                Record::LegacyVersion(version) => Some(version),
-                _ => None,
-            })
-    }
-
     /// Every fragment a record rewrites from or into.
     pub fn lineage_fragments(&self) -> RoaringBitmap {
         self.records()
             .iter()
             .flat_map(|stored| stored.sources().into_iter().chain(stored.destinations()))
+            .filter_map(|id| u32::try_from(id).ok())
+            .collect()
+    }
+
+    /// Every fragment a record rewrites into.
+    pub fn destination_fragments(&self) -> RoaringBitmap {
+        self.records()
+            .iter()
+            .flat_map(StoredRecord::destinations)
             .filter_map(|id| u32::try_from(id).ok())
             .collect()
     }
@@ -393,11 +367,9 @@ fn split_records(format: HistoryFormat, content: Bytes) -> Result<Vec<StoredReco
         };
         let raw = content.slice(start..total - remaining.remaining());
         let record = match (field, payload) {
-            (LEGACY_VERSION_FIELD, Some(payload)) => Record::LegacyVersion(
-                pb::Version::decode(payload)
-                    .map_err(|e| corrupt(e.to_string()))?
-                    .try_into()?,
-            ),
+            (LEGACY_VERSION_FIELD, Some(payload)) => Record::LegacyVersion(lineage(
+                pb::Version::decode(payload).map_err(|e| corrupt(e.to_string()))?,
+            )?),
             (TRANSITION_FIELD, Some(_)) if format != HistoryFormat::Tagged => {
                 return Err(corrupt("tagged transitions require FRI index_version 1"));
             }
@@ -410,6 +382,15 @@ fn split_records(format: HistoryFormat, content: Bytes) -> Result<Vec<StoredReco
         records.push(StoredRecord { raw, record });
     }
     Ok(records)
+}
+
+/// The lineage of a compaction version: the version without its row
+/// mappings, which can dwarf everything else it holds.
+fn lineage(mut version: pb::Version) -> Result<FragReuseVersion> {
+    for group in &mut version.groups {
+        group.changed_row_addrs = Default::default();
+    }
+    version.try_into()
 }
 
 /// A transition with only known fields decodes; one with a field this build

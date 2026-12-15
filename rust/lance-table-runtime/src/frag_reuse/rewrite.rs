@@ -17,7 +17,7 @@ use crate::commit::{CommitIndexHook, load_all_indices};
 
 use super::deletions::{current_deleted_rows, validate_folded_deletions};
 use super::storage::{
-    build_tagged_frag_reuse_entry, decode_records, encode_length_delimited_field,
+    build_frag_reuse_entry, decode_records, encode_length_delimited_field,
     load_raw_frag_reuse_content,
 };
 
@@ -588,6 +588,6 @@ pub async fn build_frag_reuse_rewrite_entry(
         }
     }
 
-    let entry = build_tagged_frag_reuse_entry(dataset, content, fragment_bitmap).await?;
+    let entry = build_frag_reuse_entry(dataset, 1, content, fragment_bitmap).await?;
     Ok((entry, base_entry_version))
 }
