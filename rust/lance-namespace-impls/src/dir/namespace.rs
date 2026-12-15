@@ -1739,10 +1739,18 @@ impl LanceNamespace for DirectoryNamespace {
             .into_iter()
             .map(|f| async move { f.count_rows(None).await })
             .collect();
-        let fragment_row_results = futures::future::join_all(fragment_row_futures).await;
-        let mut fragment_row_counts: Vec<i64> = fragment_row_results
+        let mut fragment_row_counts: Vec<i64> = futures::future::try_join_all(fragment_row_futures)
+            .await
+            .map_err(|e| {
+                Error::namespace_source(
+                    format!(
+                        "Failed to count fragment rows for table at '{}': {}",
+                        table_uri, e
+                    )
+                    .into(),
+                )
+            })?
             .into_iter()
-            .filter_map(|r| r.ok())
             .map(|r| r as i64)
             .collect();
 

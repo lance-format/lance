@@ -917,6 +917,40 @@ async fn test_get_table_stats_excludes_deleted_rows() {
 }
 
 #[tokio::test]
+async fn test_get_table_stats_fails_when_a_fragment_cannot_be_counted() {
+    use lance_namespace::models::GetTableStatsRequest;
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    // Lance 0.7.5 wrote deletion files without their row count, so counting the fragment's
+    // rows reads the deletion file. Removing that file makes the count fail.
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test_data/v0.7.5/with_deletions");
+    let table_path = temp_dir.join("legacy.lance");
+    copy_dir(&source, &table_path);
+    std::fs::remove_dir_all(table_path.join("_deletions")).unwrap();
+
+    let mut req = GetTableStatsRequest::new();
+    req.id = Some(vec!["legacy".to_string()]);
+    let err = namespace.get_table_stats(req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("Failed to count fragment rows"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn test_explain_table_query_plan() {
     use lance_namespace::models::QueryTableRequestVector;
     use lance_namespace::models::{ExplainTableQueryPlanRequest, QueryTableRequest};
