@@ -51,7 +51,9 @@ pub use transaction::{
     commit_attempt_budget, commit_transaction,
 };
 #[doc(hidden)]
-pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
+pub use transactions::{
+    TransactionReadSource, load_and_sort_new_transactions, load_and_trace_new_transactions,
+};
 
 #[cfg(feature = "dynamodb")]
 pub use lance_table::io::commit::dynamodb;
