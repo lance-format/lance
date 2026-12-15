@@ -61,10 +61,17 @@ pub struct VectorNormStats {
     /// (`0.0` when `mean_norm == 0.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cv_norm: Option<f64>,
+    /// Exact build-time mean inner product `E[<x, c_hat(x)>]` of non-null
+    /// partitioned vectors with their assigned `Dot` IVF centroid (equivalent to
+    /// the Euclidean norm `r_bar` of the unnormalized L2-KMeans centroid on unit
+    /// vectors). Present only on proven-lossless `Dot` builds/merges; cleared
+    /// (`None`) on any lossy remap or merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_centroid_sim: Option<f64>,
 }
 
 impl VectorNormStats {
-    /// Construct a bounds-only instance (exact moments cleared).
+    /// Construct a bounds-only instance (exact moments and `mean_centroid_sim` cleared).
     pub fn from_bounds_only(min_norm: f64, max_norm: f64) -> Option<Self> {
         let stats = Self {
             version: VECTOR_NORM_STATS_VERSION,
@@ -74,17 +81,30 @@ impl VectorNormStats {
             mean_norm: None,
             m2_norm: None,
             cv_norm: None,
+            mean_centroid_sim: None,
         };
         stats.is_valid().then_some(stats)
     }
 
-    /// Construct from exact Chan/Welford accumulators.
+    /// Construct from exact Chan/Welford accumulators (with `mean_centroid_sim: None`).
     pub fn from_exact(
         min_norm: f64,
         max_norm: f64,
         count: u64,
         mean_norm: f64,
         m2_norm: f64,
+    ) -> Option<Self> {
+        Self::from_exact_with_centroid_sim(min_norm, max_norm, count, mean_norm, m2_norm, None)
+    }
+
+    /// Construct from exact Chan/Welford accumulators and optional exact `mean_centroid_sim`.
+    pub fn from_exact_with_centroid_sim(
+        min_norm: f64,
+        max_norm: f64,
+        count: u64,
+        mean_norm: f64,
+        m2_norm: f64,
+        mean_centroid_sim: Option<f64>,
     ) -> Option<Self> {
         if count == 0 {
             return None;
@@ -111,11 +131,13 @@ impl VectorNormStats {
             mean_norm: Some(mean_norm),
             m2_norm: Some(m2_clamped),
             cv_norm: Some(cv_norm),
+            mean_centroid_sim,
         };
         stats.is_valid().then_some(stats)
     }
 
-    /// Return a copy with exact moments cleared, preserving sound `[min_norm, max_norm]`.
+    /// Return a copy with exact moments and `mean_centroid_sim` cleared,
+    /// preserving sound `[min_norm, max_norm]` subset bounds.
     pub fn without_exact_moments(&self) -> Self {
         Self {
             version: self.version,
@@ -125,6 +147,7 @@ impl VectorNormStats {
             mean_norm: None,
             m2_norm: None,
             cv_norm: None,
+            mean_centroid_sim: None,
         }
     }
 
@@ -137,6 +160,11 @@ impl VectorNormStats {
             || !self.max_norm.is_finite()
             || self.min_norm < 0.0
             || self.min_norm > self.max_norm
+        {
+            return false;
+        }
+        if let Some(sim) = self.mean_centroid_sim
+            && !sim.is_finite()
         {
             return false;
         }
@@ -160,6 +188,13 @@ impl VectorNormStats {
         self.is_valid()
             && self.min_norm >= 1.0 - UNIT_NORM_TOLERANCE
             && self.max_norm <= 1.0 + UNIT_NORM_TOLERANCE
+    }
+
+    /// Whether `mean_centroid_sim` is present and valid for certified unit-norm `Dot`
+    /// L2-equivalent alignment (`0.0 < r <= 1.0 + UNIT_NORM_TOLERANCE`).
+    pub fn has_valid_unit_norm_dot_centroid_sim(&self) -> bool {
+        self.mean_centroid_sim
+            .is_some_and(|r| r.is_finite() && r > 0.0 && r <= 1.0 + UNIT_NORM_TOLERANCE)
     }
 
     /// Compare two [`VectorNormStats`] allowing tiny `f64` rounding differences
@@ -192,6 +227,7 @@ impl VectorNormStats {
             && opt_close(self.mean_norm, other.mean_norm)
             && opt_close(self.m2_norm, other.m2_norm)
             && opt_close(self.cv_norm, other.cv_norm)
+            && opt_close(self.mean_centroid_sim, other.mean_centroid_sim)
     }
 
     /// Serialize to compact JSON for Arrow/Lance schema metadata.
@@ -247,9 +283,11 @@ pub fn reconcile_vector_norm_stats(
     let mut min_norm = f64::INFINITY;
     let mut max_norm = f64::NEG_INFINITY;
     let mut exact_ok = allow_exact_moments;
+    let mut sim_ok = allow_exact_moments;
     let mut merged_count: u64 = 0;
     let mut merged_mean: f64 = 0.0;
     let mut merged_m2: f64 = 0.0;
+    let mut merged_sim: f64 = 0.0;
 
     for entry in inputs {
         let stats = entry.as_ref()?;
@@ -267,6 +305,11 @@ pub fn reconcile_vector_norm_stats(
                     merged_count = n_b;
                     merged_mean = mean_b;
                     merged_m2 = m2_b;
+                    if let Some(sim_b) = stats.mean_centroid_sim {
+                        merged_sim = sim_b;
+                    } else {
+                        sim_ok = false;
+                    }
                 } else if let Some(total) = merged_count.checked_add(n_b) {
                     let n_a_f = merged_count as f64;
                     let n_b_f = n_b as f64;
@@ -274,18 +317,35 @@ pub fn reconcile_vector_norm_stats(
                     let delta = mean_b - merged_mean;
                     merged_mean += delta * (n_b_f / total_f);
                     merged_m2 += m2_b + delta * delta * (n_a_f * n_b_f / total_f);
+                    if sim_ok {
+                        if let Some(sim_b) = stats.mean_centroid_sim {
+                            merged_sim += (sim_b - merged_sim) * (n_b_f / total_f);
+                        } else {
+                            sim_ok = false;
+                        }
+                    }
                     merged_count = total;
                 } else {
                     exact_ok = false;
+                    sim_ok = false;
                 }
             } else {
                 exact_ok = false;
+                sim_ok = false;
             }
         }
     }
 
     if exact_ok && merged_count == final_rows {
-        VectorNormStats::from_exact(min_norm, max_norm, merged_count, merged_mean, merged_m2)
+        let mean_centroid_sim = sim_ok.then_some(merged_sim);
+        VectorNormStats::from_exact_with_centroid_sim(
+            min_norm,
+            max_norm,
+            merged_count,
+            merged_mean,
+            merged_m2,
+            mean_centroid_sim,
+        )
     } else {
         VectorNormStats::from_bounds_only(min_norm, max_norm)
     }
@@ -350,13 +410,18 @@ pub fn are_centroids_unit_norm(centroids: Option<&FixedSizeListArray>) -> bool {
 
 /// Shared unit-norm `Dot` certification predicate used by both cold open
 /// (`IVFIndex::try_new`) and cached reconstruction (`IVFIndex::from_cached_state`).
+///
+/// Strictly requires unit-norm bounds, valid `mean_centroid_sim` in
+/// `(0.0, 1.0 + UNIT_NORM_TOLERANCE]`, and unit-norm centroids. Any missing,
+/// cleared (e.g., post-deletion remap), or out-of-range `mean_centroid_sim`
+/// fails closed to shipped `Dot`.
 pub fn certify_unit_norm_dot(
     distance_type: DistanceType,
     ivf: &IvfModel,
     stats: Option<&VectorNormStats>,
 ) -> bool {
     distance_type == DistanceType::Dot
-        && stats.is_some_and(VectorNormStats::is_unit_norm)
+        && stats.is_some_and(|s| s.is_unit_norm() && s.has_valid_unit_norm_dot_centroid_sim())
         && are_centroids_unit_norm(ivf.centroids.as_ref())
 }
 
@@ -368,9 +433,12 @@ struct AccumulatorInner {
     max_norm: f64,
     mean_norm: f64,
     m2_norm: f64,
+    sim_ok: bool,
+    mean_centroid_sim: f64,
 }
 
-/// Thread-safe parallel Chan/Welford + min/max L2 norm accumulator for IVF builds.
+/// Thread-safe parallel Chan/Welford + min/max L2 norm (and optional `Dot`
+/// centroid similarity) accumulator for IVF builds.
 #[derive(Debug, Default)]
 pub struct NormStatsAccumulator {
     inner: Mutex<AccumulatorInner>,
@@ -386,6 +454,8 @@ impl NormStatsAccumulator {
                 max_norm: f64::NEG_INFINITY,
                 mean_norm: 0.0,
                 m2_norm: 0.0,
+                sim_ok: true,
+                mean_centroid_sim: 0.0,
             }),
         }
     }
@@ -407,13 +477,22 @@ impl NormStatsAccumulator {
     /// under a single lock acquisition per batch. Poisons the accumulator on
     /// unsupported value types, inner null elements, or any non-finite vector norm.
     pub fn observe_fixed_size_list(&self, fsl: &FixedSizeListArray) {
-        self.observe_fixed_size_list_with_part_ids(fsl, None);
+        self.observe_fixed_size_list_with_part_ids_and_centroids(fsl, None, None);
     }
 
     pub fn observe_fixed_size_list_with_part_ids(
         &self,
         fsl: &FixedSizeListArray,
         part_ids: Option<&UInt32Array>,
+    ) {
+        self.observe_fixed_size_list_with_part_ids_and_centroids(fsl, part_ids, None);
+    }
+
+    pub fn observe_fixed_size_list_with_part_ids_and_centroids(
+        &self,
+        fsl: &FixedSizeListArray,
+        part_ids: Option<&UInt32Array>,
+        centroids: Option<&FixedSizeListArray>,
     ) {
         if fsl.is_empty() {
             return;
@@ -430,13 +509,80 @@ impl NormStatsAccumulator {
             return;
         }
 
+        #[inline]
+        fn norm_sq_f32_unrolled(xs: &[f32]) -> f64 {
+            let mut s = [0.0_f64; 4];
+            let chunks = xs.chunks_exact(4);
+            let rem = chunks.remainder();
+            for c in chunks {
+                let a = f64::from(c[0]);
+                let b = f64::from(c[1]);
+                let cc = f64::from(c[2]);
+                let d = f64::from(c[3]);
+                s[0] += a * a;
+                s[1] += b * b;
+                s[2] += cc * cc;
+                s[3] += d * d;
+            }
+            let mut total = (s[0] + s[1]) + (s[2] + s[3]);
+            for &v in rem {
+                let vf = f64::from(v);
+                total += vf * vf;
+            }
+            total
+        }
+
+        #[inline]
+        fn norm_sq_and_dot_f32_unrolled(xs: &[f32], cs: &[f32]) -> (f64, f64) {
+            let mut n = [0.0_f64; 4];
+            let mut d = [0.0_f64; 4];
+            let x_chunks = xs.chunks_exact(4);
+            let c_chunks = cs.chunks_exact(4);
+            let x_rem = x_chunks.remainder();
+            let c_rem = c_chunks.remainder();
+            for (xc, cc) in x_chunks.zip(c_chunks) {
+                let x0 = f64::from(xc[0]);
+                let x1 = f64::from(xc[1]);
+                let x2 = f64::from(xc[2]);
+                let x3 = f64::from(xc[3]);
+                n[0] += x0 * x0;
+                n[1] += x1 * x1;
+                n[2] += x2 * x2;
+                n[3] += x3 * x3;
+                d[0] += x0 * f64::from(cc[0]);
+                d[1] += x1 * f64::from(cc[1]);
+                d[2] += x2 * f64::from(cc[2]);
+                d[3] += x3 * f64::from(cc[3]);
+            }
+            let mut norm_sq = (n[0] + n[1]) + (n[2] + n[3]);
+            let mut dot = (d[0] + d[1]) + (d[2] + d[3]);
+            for (&xv, &cv) in x_rem.iter().zip(c_rem.iter()) {
+                let xf = f64::from(xv);
+                norm_sq += xf * xf;
+                dot += xf * f64::from(cv);
+            }
+            (norm_sq, dot)
+        }
+
         let mut local_count: u64 = 0;
         let mut local_min = f64::INFINITY;
         let mut local_max = f64::NEG_INFINITY;
         let mut local_mean: f64 = 0.0;
         let mut local_m2: f64 = 0.0;
+        let mut local_sim_sum: f64 = 0.0;
 
-        let mut push_norm = |norm: f64| -> bool {
+        let values = fsl.values();
+        let valid_centroids = centroids.filter(|c| {
+            part_ids.is_some()
+                && !c.is_empty()
+                && c.null_count() == 0
+                && c.value_length() as usize == dim
+                && c.values().data_type() == values.data_type()
+                && c.values().null_count() == 0
+        });
+        let mut local_sim_ok = valid_centroids.is_some();
+
+        let mut push_row = |norm: f64, sim: Option<f64>| -> bool {
             if !norm.is_finite() {
                 return false;
             }
@@ -447,15 +593,27 @@ impl NormStatsAccumulator {
             local_mean += delta / local_count as f64;
             let delta2 = norm - local_mean;
             local_m2 += delta * delta2;
+            if local_sim_ok {
+                match sim {
+                    Some(s) if s.is_finite() => local_sim_sum += s,
+                    _ => local_sim_ok = false,
+                }
+            }
             true
         };
 
-        let values = fsl.values();
         let has_inner_nulls = values.null_count() > 0;
         let base = fsl.offset() * dim;
         let ok = match values.data_type() {
             DataType::Float32 => {
                 let raw = values.as_primitive::<Float32Type>().values();
+                let c_info = valid_centroids.map(|c| {
+                    (
+                        c.values().as_primitive::<Float32Type>().values(),
+                        c.offset() * dim,
+                        c.len(),
+                    )
+                });
                 let mut all_ok = true;
                 for row in 0..fsl.len() {
                     if fsl.is_null(row) || part_ids.is_some_and(|ids| ids.is_null(row)) {
@@ -466,14 +624,24 @@ impl NormStatsAccumulator {
                         all_ok = false;
                         break;
                     }
-                    let norm_sq: f64 = raw[start..start + dim]
-                        .iter()
-                        .map(|&v| {
-                            let vf = f64::from(v);
-                            vf * vf
-                        })
-                        .sum();
-                    if !push_norm(norm_sq.sqrt()) {
+                    let row_slice = &raw[start..start + dim];
+                    let (norm_sq, sim) =
+                        if let (Some((c_raw, c_base, c_len)), Some(pids)) = (c_info, part_ids) {
+                            let pid = pids.value(row) as usize;
+                            if pid < c_len {
+                                let c_start = c_base + pid * dim;
+                                let (ns, dot) = norm_sq_and_dot_f32_unrolled(
+                                    row_slice,
+                                    &c_raw[c_start..c_start + dim],
+                                );
+                                (ns, Some(dot))
+                            } else {
+                                (norm_sq_f32_unrolled(row_slice), None)
+                            }
+                        } else {
+                            (norm_sq_f32_unrolled(row_slice), None)
+                        };
+                    if !push_row(norm_sq.sqrt(), sim) {
                         all_ok = false;
                         break;
                     }
@@ -482,6 +650,13 @@ impl NormStatsAccumulator {
             }
             DataType::Float16 => {
                 let raw = values.as_primitive::<Float16Type>().values();
+                let c_info = valid_centroids.map(|c| {
+                    (
+                        c.values().as_primitive::<Float16Type>().values(),
+                        c.offset() * dim,
+                        c.len(),
+                    )
+                });
                 let mut all_ok = true;
                 for row in 0..fsl.len() {
                     if fsl.is_null(row) || part_ids.is_some_and(|ids| ids.is_null(row)) {
@@ -492,14 +667,42 @@ impl NormStatsAccumulator {
                         all_ok = false;
                         break;
                     }
-                    let norm_sq: f64 = raw[start..start + dim]
-                        .iter()
-                        .map(|&v| {
-                            let vf = f64::from(v.to_f32());
-                            vf * vf
-                        })
-                        .sum();
-                    if !push_norm(norm_sq.sqrt()) {
+                    let row_slice = &raw[start..start + dim];
+                    let (norm_sq, sim) = if let (Some((c_raw, c_base, c_len)), Some(pids)) =
+                        (c_info, part_ids)
+                    {
+                        let pid = pids.value(row) as usize;
+                        if pid < c_len {
+                            let c_start = c_base + pid * dim;
+                            let mut ns = 0.0_f64;
+                            let mut dot = 0.0_f64;
+                            for (&xv, &cv) in row_slice.iter().zip(&c_raw[c_start..c_start + dim]) {
+                                let xf = f64::from(xv.to_f32());
+                                ns += xf * xf;
+                                dot += xf * f64::from(cv.to_f32());
+                            }
+                            (ns, Some(dot))
+                        } else {
+                            let ns: f64 = row_slice
+                                .iter()
+                                .map(|&v| {
+                                    let vf = f64::from(v.to_f32());
+                                    vf * vf
+                                })
+                                .sum();
+                            (ns, None)
+                        }
+                    } else {
+                        let ns: f64 = row_slice
+                            .iter()
+                            .map(|&v| {
+                                let vf = f64::from(v.to_f32());
+                                vf * vf
+                            })
+                            .sum();
+                        (ns, None)
+                    };
+                    if !push_row(norm_sq.sqrt(), sim) {
                         all_ok = false;
                         break;
                     }
@@ -508,6 +711,13 @@ impl NormStatsAccumulator {
             }
             DataType::Float64 => {
                 let raw = values.as_primitive::<Float64Type>().values();
+                let c_info = valid_centroids.map(|c| {
+                    (
+                        c.values().as_primitive::<Float64Type>().values(),
+                        c.offset() * dim,
+                        c.len(),
+                    )
+                });
                 let mut all_ok = true;
                 for row in 0..fsl.len() {
                     if fsl.is_null(row) || part_ids.is_some_and(|ids| ids.is_null(row)) {
@@ -518,8 +728,29 @@ impl NormStatsAccumulator {
                         all_ok = false;
                         break;
                     }
-                    let norm_sq: f64 = raw[start..start + dim].iter().map(|&v| v * v).sum();
-                    if !push_norm(norm_sq.sqrt()) {
+                    let row_slice = &raw[start..start + dim];
+                    let (norm_sq, sim) = if let (Some((c_raw, c_base, c_len)), Some(pids)) =
+                        (c_info, part_ids)
+                    {
+                        let pid = pids.value(row) as usize;
+                        if pid < c_len {
+                            let c_start = c_base + pid * dim;
+                            let mut ns = 0.0_f64;
+                            let mut dot = 0.0_f64;
+                            for (&xv, &cv) in row_slice.iter().zip(&c_raw[c_start..c_start + dim]) {
+                                ns += xv * xv;
+                                dot += xv * cv;
+                            }
+                            (ns, Some(dot))
+                        } else {
+                            let ns: f64 = row_slice.iter().map(|&v| v * v).sum();
+                            (ns, None)
+                        }
+                    } else {
+                        let ns: f64 = row_slice.iter().map(|&v| v * v).sum();
+                        (ns, None)
+                    };
+                    if !push_row(norm_sq.sqrt(), sim) {
                         all_ok = false;
                         break;
                     }
@@ -536,6 +767,12 @@ impl NormStatsAccumulator {
         if local_count == 0 {
             return;
         }
+        let local_mean_sim = if local_sim_ok {
+            let m = local_sim_sum / local_count as f64;
+            if m.is_finite() { Some(m) } else { None }
+        } else {
+            None
+        };
 
         let Ok(mut guard) = self.inner.lock() else {
             return;
@@ -549,6 +786,11 @@ impl NormStatsAccumulator {
             guard.max_norm = local_max;
             guard.mean_norm = local_mean;
             guard.m2_norm = local_m2;
+            if let Some(ms) = local_mean_sim {
+                guard.mean_centroid_sim = ms;
+            } else {
+                guard.sim_ok = false;
+            }
         } else if let Some(total) = guard.count.checked_add(local_count) {
             let n_a = guard.count as f64;
             let n_b = local_count as f64;
@@ -558,6 +800,13 @@ impl NormStatsAccumulator {
             guard.m2_norm += local_m2 + delta * delta * (n_a * n_b / total_f);
             guard.min_norm = guard.min_norm.min(local_min);
             guard.max_norm = guard.max_norm.max(local_max);
+            if guard.sim_ok {
+                if let Some(ms) = local_mean_sim {
+                    guard.mean_centroid_sim += (ms - guard.mean_centroid_sim) * (n_b / total_f);
+                } else {
+                    guard.sim_ok = false;
+                }
+            }
             guard.count = total;
         } else {
             guard.unknown = true;
@@ -570,21 +819,25 @@ impl NormStatsAccumulator {
         if guard.unknown || guard.count == 0 {
             return None;
         }
-        VectorNormStats::from_exact(
+        let mean_centroid_sim = guard.sim_ok.then_some(guard.mean_centroid_sim);
+        VectorNormStats::from_exact_with_centroid_sim(
             guard.min_norm,
             guard.max_norm,
             guard.count,
             guard.mean_norm,
             guard.m2_norm,
+            mean_centroid_sim,
         )
     }
 }
 
-/// Pass-through IVF transform stage that observes L2 norms of finite, in-range
-/// raw vectors right before quantization.
+/// Pass-through IVF transform stage that observes L2 norms (and for `Dot`,
+/// assigned centroid similarity) of finite, in-range raw vectors right before
+/// quantization.
 #[derive(Debug)]
 pub struct VectorNormStatsObserver {
     column: String,
+    centroids: Option<FixedSizeListArray>,
     accumulator: Arc<NormStatsAccumulator>,
 }
 
@@ -592,6 +845,19 @@ impl VectorNormStatsObserver {
     pub fn new(column: impl Into<String>, accumulator: Arc<NormStatsAccumulator>) -> Self {
         Self {
             column: column.into(),
+            centroids: None,
+            accumulator,
+        }
+    }
+
+    pub fn with_centroids(
+        column: impl Into<String>,
+        centroids: FixedSizeListArray,
+        accumulator: Arc<NormStatsAccumulator>,
+    ) -> Self {
+        Self {
+            column: column.into(),
+            centroids: Some(centroids),
             accumulator,
         }
     }
@@ -608,7 +874,11 @@ impl Transformer for VectorNormStatsObserver {
         {
             Some(fsl) => self
                 .accumulator
-                .observe_fixed_size_list_with_part_ids(fsl, part_ids),
+                .observe_fixed_size_list_with_part_ids_and_centroids(
+                    fsl,
+                    part_ids,
+                    self.centroids.as_ref(),
+                ),
             None => self.accumulator.mark_unknown(),
         }
         Ok(batch.clone())
@@ -653,24 +923,85 @@ mod tests {
         assert!((merged.cv_norm.unwrap() - (2.0_f64.sqrt() / 3.0)).abs() < 1e-12);
         assert!(!merged.is_unit_norm());
 
-        // Row count mismatch clears exact moments but keeps sound [min, max]
+        // Row count mismatch clears exact moments AND mean_centroid_sim while keeping sound [min, max]
+        let sim_a =
+            VectorNormStats::from_exact_with_centroid_sim(0.9999, 1.0001, 3, 1.0, 0.0, Some(0.8))
+                .unwrap();
+        let sim_b =
+            VectorNormStats::from_exact_with_centroid_sim(0.9999, 1.0001, 2, 1.0, 0.0, Some(0.4))
+                .unwrap();
+        let exact_sim_merge =
+            reconcile_vector_norm_stats(&[Some(sim_a.clone()), Some(sim_b.clone())], 5, true)
+                .unwrap();
+        // Exact count-weighted mean: (3*0.8 + 2*0.4)/5 = 3.2/5 = 0.64
+        assert!((exact_sim_merge.mean_centroid_sim.unwrap() - 0.64).abs() < 1e-12);
+        assert!(exact_sim_merge.has_valid_unit_norm_dot_centroid_sim());
+
         let dropped = reconcile_vector_norm_stats(
-            &[a.finish(), b.finish()],
+            &[Some(sim_a), Some(sim_b)],
             4, // 1 row dropped!
             true,
         )
         .unwrap();
-        assert_eq!(dropped.min_norm, 1.0);
-        assert_eq!(dropped.max_norm, 5.0);
+        assert_eq!(dropped.min_norm, 0.9999);
+        assert_eq!(dropped.max_norm, 1.0001);
         assert_eq!(dropped.count, None);
         assert_eq!(dropped.mean_norm, None);
         assert_eq!(dropped.m2_norm, None);
         assert_eq!(dropped.cv_norm, None);
+        assert_eq!(dropped.mean_centroid_sim, None);
+        assert!(!dropped.has_valid_unit_norm_dot_centroid_sim());
 
         // Missing source fails closed
         assert!(reconcile_vector_norm_stats(&[a.finish(), None], 5, true).is_none());
         // Empty output omits metadata
         assert!(reconcile_vector_norm_stats(&[a.finish()], 0, true).is_none());
+    }
+
+    #[test]
+    fn test_observer_with_centroids_exact_mean_centroid_sim_and_fail_closed_cert() {
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0]),
+            2,
+        )
+        .unwrap();
+        // 3 unit vectors: (0.8, 0.6) -> part 0 (dot=0.8), (0.6, 0.8) -> part 1 (dot=0.8), (1.0, 0.0) -> part 0 (dot=1.0)
+        // mean_centroid_sim = (0.8 + 0.8 + 1.0) / 3 = 2.6 / 3
+        let vecs = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.8_f32, 0.6, 0.6, 0.8, 1.0, 0.0]),
+            2,
+        )
+        .unwrap();
+        let pids = UInt32Array::from(vec![0u32, 1, 0]);
+        let acc = NormStatsAccumulator::new();
+        acc.observe_fixed_size_list_with_part_ids_and_centroids(
+            &vecs,
+            Some(&pids),
+            Some(&centroids),
+        );
+        let stats = acc.finish().unwrap();
+        assert!(stats.is_unit_norm());
+        assert!((stats.mean_centroid_sim.unwrap() - (2.6 / 3.0)).abs() < 1e-6);
+
+        let ivf = IvfModel {
+            centroids: Some(centroids),
+            offsets: vec![0, 2, 3],
+            lengths: vec![2, 1],
+            loss: None,
+        };
+        assert!(certify_unit_norm_dot(DistanceType::Dot, &ivf, Some(&stats)));
+        // Missing / nonpositive / out-of-range mean_centroid_sim fails closed!
+        let bounds_only = stats.without_exact_moments();
+        assert!(!certify_unit_norm_dot(
+            DistanceType::Dot,
+            &ivf,
+            Some(&bounds_only)
+        ));
+        for bad_sim in [None, Some(0.0), Some(-0.5), Some(1.05)] {
+            let bad = VectorNormStats::from_exact_with_centroid_sim(1.0, 1.0, 3, 1.0, 0.0, bad_sim)
+                .unwrap();
+            assert!(!certify_unit_norm_dot(DistanceType::Dot, &ivf, Some(&bad)));
+        }
     }
 
     #[test]

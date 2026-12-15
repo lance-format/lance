@@ -276,10 +276,16 @@ impl IvfTransformer {
         }
 
         if let Some(observer) = norm_observer {
-            transforms.push(Arc::new(norm_stats::VectorNormStatsObserver::new(
-                vector_column,
-                observer,
-            )));
+            let stage = if dt == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transforms.push(Arc::new(stage));
         }
 
         transforms.push(Arc::new(FlatTransformer::new(vector_column)));
@@ -338,10 +344,16 @@ impl IvfTransformer {
         }
 
         if let Some(observer) = norm_observer {
-            transforms.push(Arc::new(norm_stats::VectorNormStatsObserver::new(
-                vector_column,
-                observer,
-            )));
+            let stage = if distance_type == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transforms.push(Arc::new(stage));
         }
 
         if ProductQuantizer::use_residual(distance_type) {
@@ -406,10 +418,16 @@ impl IvfTransformer {
         }
 
         if let Some(observer) = norm_observer {
-            transforms.push(Arc::new(norm_stats::VectorNormStatsObserver::new(
-                vector_column,
-                observer,
-            )));
+            let stage = if distance_type == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transforms.push(Arc::new(stage));
         }
 
         transforms.push(Arc::new(SQTransformer::new(
@@ -479,10 +497,16 @@ impl IvfTransformer {
         }
 
         if let Some(observer) = norm_observer {
-            transforms.push(Arc::new(norm_stats::VectorNormStatsObserver::new(
-                vector_column,
-                observer,
-            )));
+            let stage = if distance_type == DistanceType::Dot {
+                norm_stats::VectorNormStatsObserver::with_centroids(
+                    vector_column,
+                    centroids.clone(),
+                    observer,
+                )
+            } else {
+                norm_stats::VectorNormStatsObserver::new(vector_column, observer)
+            };
+            transforms.push(Arc::new(stage));
         }
 
         transforms.push(Arc::new(ResidualTransform::new(

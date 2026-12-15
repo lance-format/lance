@@ -76,11 +76,17 @@ pub struct AutoProbePrefilterContext {
 /// (such as unfiltered `k <= 10_000` queries) can still supply certified
 /// per-segment geometry without altering existing prefilter structs.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AutoProbeGeometry {
     /// True when the segment is a `DistanceType::Dot` IVF index whose indexed
     /// vectors and centroids are all certified unit-norm (`1.0 ± 1e-3`).
     pub certified_unit_norm_dot: bool,
+    /// Exact build-time mean inner product `E[<x, c_hat(x)>]` of indexed vectors
+    /// with their assigned unit-sphere `Dot` centroid (equivalent to the
+    /// Euclidean norm `r_bar` of the unnormalized L2-KMeans centroid on unit
+    /// vectors). Required for certified unit-norm `Dot` alignment; missing or
+    /// invalid values fail closed to shipped `Dot`.
+    pub mean_centroid_sim: Option<f64>,
 }
 
 impl AutoProbeGeometry {
@@ -88,6 +94,7 @@ impl AutoProbeGeometry {
     pub const fn new(certified_unit_norm_dot: bool) -> Self {
         Self {
             certified_unit_norm_dot,
+            mean_centroid_sim: None,
         }
     }
 
@@ -95,6 +102,25 @@ impl AutoProbeGeometry {
     pub const fn with_certified_unit_norm_dot(mut self, certified: bool) -> Self {
         self.certified_unit_norm_dot = certified;
         self
+    }
+
+    /// Set the segment's exact build-time mean centroid similarity `r_bar`.
+    pub const fn with_mean_centroid_sim(mut self, mean_centroid_sim: Option<f64>) -> Self {
+        self.mean_centroid_sim = mean_centroid_sim;
+        self
+    }
+
+    /// Return the validated `mean_centroid_sim` if and only if unit-norm `Dot`
+    /// alignment is certified and `r_bar` lies in `(0.0, 1.0 + UNIT_NORM_TOLERANCE]`.
+    fn validated_unit_norm_dot_centroid_sim(self) -> Option<f64> {
+        if !self.certified_unit_norm_dot {
+            return None;
+        }
+        let r = self.mean_centroid_sim?;
+        (r.is_finite()
+            && r > 0.0
+            && r <= 1.0 + lance_index::vector::ivf::storage::UNIT_NORM_TOLERANCE)
+            .then_some(r)
     }
 }
 
@@ -161,6 +187,7 @@ pub(super) enum AutoProbePolicy {
     AdaptiveUnitNormDot {
         cosine: AutoProbeConfig,
         fallback_dot: AutoProbeConfig,
+        mean_centroid_sim: f64,
     },
     DeletionsL2(AutoProbeConfig),
 }
@@ -173,7 +200,8 @@ impl AutoProbePolicy {
         segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Self> {
         let metric = index.metric_type();
-        let geometry = AutoProbeGeometry::new(index.is_certified_unit_norm_dot());
+        let geometry = AutoProbeGeometry::new(index.is_certified_unit_norm_dot())
+            .with_mean_centroid_sim(index.vector_norm_stats().and_then(|s| s.mean_centroid_sim));
         let prefilter_ctx = if query.k > PREVIOUS_CALIBRATED_K
             && query.maximum_nprobes != Some(query.minimum_nprobes)
             && metric != DistanceType::Hamming
@@ -275,7 +303,9 @@ impl AutoProbePolicy {
         Self::select_with_metric_and_geometry(
             query,
             index.metric_type(),
-            AutoProbeGeometry::new(index.is_certified_unit_norm_dot()),
+            AutoProbeGeometry::new(index.is_certified_unit_norm_dot()).with_mean_centroid_sim(
+                index.vector_norm_stats().and_then(|s| s.mean_centroid_sim),
+            ),
             true,
             &mut read_config,
         )
@@ -298,7 +328,10 @@ impl AutoProbePolicy {
         ) {
             return Ok(Self::Legacy);
         }
-        if metric == DistanceType::Dot && geometry.certified_unit_norm_dot && allow_unit_norm_dot {
+        if metric == DistanceType::Dot
+            && allow_unit_norm_dot
+            && let Some(mean_centroid_sim) = geometry.validated_unit_norm_dot_centroid_sim()
+        {
             let Some(cosine) = read_config(query, DistanceType::Cosine)? else {
                 return Ok(Self::Fixed);
             };
@@ -308,6 +341,7 @@ impl AutoProbePolicy {
             return Ok(Self::AdaptiveUnitNormDot {
                 cosine,
                 fallback_dot,
+                mean_centroid_sim,
             });
         }
         Ok(read_config(query, metric)?.map_or(Self::Fixed, Self::Adaptive))
@@ -328,8 +362,9 @@ impl AutoProbePolicy {
             Self::AdaptiveUnitNormDot {
                 cosine,
                 fallback_dot,
+                mean_centroid_sim,
             } => {
-                if apply_unit_norm_dot_probes(cosine, query, distances) {
+                if apply_unit_norm_dot_probes(cosine, mean_centroid_sim, query, distances) {
                     DistanceType::Cosine
                 } else {
                     fallback_dot.apply(query, distances, DistanceType::Dot);
@@ -817,13 +852,16 @@ fn query_l2_norm(key: &dyn Array) -> Option<f64> {
 }
 
 /// Apply `Cosine`-aligned adaptive probing on a certified unit-norm `Dot`
-/// segment using `scale = (||q|| - dot_0).max(0.0)`.
+/// segment using the exact L2-centroid-equivalent scale:
+/// `scale = (||q|| - dot_0).max(0.0) + ||q|| * (1 - r_clamped)^2 / (2 * r_clamped)`,
+/// where `r_clamped = mean_centroid_sim.clamp(0.05, 1.0)`.
 ///
 /// Returns `true` if the unit-norm `Dot` formula applied, or `false` when the
 /// caller should fall back to the shipped `Dot` policy (unsupported/invalid
 /// query norm or out-of-bounds `|dot_0| > ||q|| * 1.01`).
 fn apply_unit_norm_dot_probes(
     cosine_config: AutoProbeConfig,
+    mean_centroid_sim: f64,
     query: &mut Query,
     distances: &[f32],
 ) -> bool {
@@ -833,6 +871,9 @@ fn apply_unit_norm_dot_probes(
     let Some(q_norm) = query_l2_norm(query.key.as_ref()) else {
         return false;
     };
+    let r_clamped = mean_centroid_sim.clamp(0.05, 1.0);
+    let one_minus_r = 1.0 - r_clamped;
+    let centroid_norm_term = (one_minus_r * one_minus_r) / (2.0 * r_clamped);
     let selected = match distances.first().copied() {
         Some(nearest) if nearest.is_finite() => {
             let nearest = f64::from(nearest);
@@ -840,7 +881,7 @@ fn apply_unit_norm_dot_probes(
             if dot_0.abs() > q_norm * 1.01 {
                 return false;
             }
-            let scale = (q_norm - dot_0).max(0.0);
+            let scale = (q_norm - dot_0).max(0.0) + q_norm * centroid_norm_term;
             let allowed_gap = f64::from(cosine_config.margin) * scale;
             distances.partition_point(|distance| {
                 distance.is_finite() && f64::from(*distance) - nearest <= allowed_gap
@@ -2241,42 +2282,62 @@ mod tests {
         }
         assert!(distances[0] < distances[1], "y must rank ahead of x in Dot");
 
-        let geom = AutoProbeGeometry::default().with_certified_unit_norm_dot(true);
+        let geom = AutoProbeGeometry::default()
+            .with_certified_unit_norm_dot(true)
+            .with_mean_centroid_sim(Some(1.0));
         let budget =
             compute_auto_probe_nprobes_with_geometry(&q, &distances, DistanceType::Dot, None, geom)
                 .unwrap();
-        // dot_0 = 1.0003 <= 1.01, so scale = (1.0 - 1.0003).max(0.0) = 0.0 -> Cosine floor (8).
+        // dot_0 = 1.0003 <= 1.01, r = 1.0 => scale = (1.0 - 1.0003).max(0.0) = 0.0 -> Cosine floor (8).
         assert_eq!(budget, 8);
 
         // Exact q -> lambda*q scale invariance across lambda in {0.1, 1.0, 10.0, 100.0},
-        // matching Cosine's exact budget on identical angular centroid distances,
-        // including cos_0 < 0 (d_0 > 1.0).
-        for (name, cos_vals) in [
+        // matching Cosine's exact squared-L2 budget on unnormalized L2 centroids of radius r_bar
+        // (both r_bar = 1.0 and r_bar = 0.60), including cos_0 < 0 (d_0 > 1.0).
+        for (name, r_bar, cos_vals) in [
             (
-                "positive_cos",
+                "positive_cos_r1",
+                1.0_f64,
                 (0..256)
                     .map(|i| 0.85_f64 - (i as f64) * 0.004)
                     .collect::<Vec<_>>(),
             ),
             (
-                "negative_cos",
+                "positive_cos_r060",
+                0.60_f64,
+                (0..256)
+                    .map(|i| 0.60_f64 - (i as f64) * 0.004)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "negative_cos_r065",
+                0.65_f64,
                 (0..256)
                     .map(|i| -0.20_f64 - (i as f64) * 0.003)
                     .collect::<Vec<_>>(),
             ),
         ] {
-            let cos_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
+            // Exact squared-L2 distance from unit query to unnormalized centroid r_bar * c_hat:
+            // ||q_hat - r_bar * c_hat||^2 = 1 + r_bar^2 - 2 * r_bar * cos(theta).
+            let cos_l2_dists: Vec<f32> = cos_vals
+                .iter()
+                .map(|&c| (1.0 + r_bar * r_bar - 2.0 * r_bar * c) as f32)
+                .collect();
             let mut q_cos = query();
             q_cos.k = 10;
             let expected_cos =
-                compute_auto_probe_nprobes(&q_cos, &cos_dists, DistanceType::Cosine, None).unwrap();
+                compute_auto_probe_nprobes(&q_cos, &cos_l2_dists, DistanceType::Cosine, None)
+                    .unwrap();
+            let raw_dot_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
             let shipped_dot =
-                compute_auto_probe_nprobes(&q_cos, &cos_dists, DistanceType::Dot, None).unwrap();
+                compute_auto_probe_nprobes(&q_cos, &raw_dot_dists, DistanceType::Dot, None)
+                    .unwrap();
             assert_ne!(
                 expected_cos, shipped_dot,
-                "{name}: fixture must distinguish Cosine from shipped Dot"
+                "{name}: fixture must distinguish Cosine L2-centroid budget from shipped Dot"
             );
 
+            let geom_r = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(r_bar));
             for &lambda in &[0.1_f32, 1.0, 10.0, 100.0] {
                 let mut q_scaled = query();
                 q_scaled.k = 10;
@@ -2290,12 +2351,12 @@ mod tests {
                     &dot_dists,
                     DistanceType::Dot,
                     None,
-                    geom,
+                    geom_r,
                 )
                 .unwrap();
                 assert_eq!(
                     got, expected_cos,
-                    "{name}: certified unit-norm Dot at lambda={lambda} must match Cosine"
+                    "{name}: certified unit-norm Dot at lambda={lambda} must match Cosine L2-centroid budget"
                 );
             }
         }
@@ -2303,7 +2364,7 @@ mod tests {
 
     #[test]
     fn test_unit_norm_dot_filtered_large_k_and_bounds() {
-        let geom = AutoProbeGeometry::new(true);
+        let geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(1.0));
         let cos_vals: Vec<f64> = (0..2048).map(|i| 0.90 - (i as f64) * 0.0005).collect();
         let dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
 
@@ -2357,11 +2418,12 @@ mod tests {
 
     #[test]
     fn test_unit_norm_dot_runtime_fallbacks_and_dot_effort_scales() {
-        let geom = AutoProbeGeometry::new(true);
+        let geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(0.65));
         let dists: Vec<f32> = (0..512).map(|i| 0.2 + (i as f32) * 0.002).collect();
 
-        // Unsupported dtype (UInt8), zero-norm, NaN-norm, and out-of-bounds |dot_0| > ||q|| * 1.01
-        // must all fall back to shipped Dot config AND DistanceType::Dot effort_scales.
+        // Unsupported dtype (UInt8), zero-norm, NaN-norm, out-of-bounds |dot_0| > ||q|| * 1.01,
+        // and missing/nonpositive/nonfinite/out-of-range mean_centroid_sim must ALL fail closed
+        // to shipped Dot config AND DistanceType::Dot effort_scales (never Rev 3 r = 1.0).
         let mut q_base = query();
         q_base.k = 10;
         q_base.search_effort = 0.25;
@@ -2370,6 +2432,47 @@ mod tests {
         let cosine_at_025 =
             compute_auto_probe_nprobes(&q_base, &dists, DistanceType::Cosine, None).unwrap();
         assert_ne!(expected_dot, cosine_at_025);
+
+        // 0. Missing, nonpositive, nonfinite, or out-of-range mean_centroid_sim -> shipped Dot!
+        for bad_sim in [
+            None,
+            Some(0.0),
+            Some(-0.2),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(1.05),
+        ] {
+            let bad_geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(bad_sim);
+            assert_eq!(
+                compute_auto_probe_nprobes_with_geometry(
+                    &q_base,
+                    &dists,
+                    DistanceType::Dot,
+                    None,
+                    bad_geom
+                )
+                .unwrap(),
+                expected_dot,
+                "invalid mean_centroid_sim={bad_sim:?} must fail closed to shipped Dot"
+            );
+        }
+
+        // Very small positive r (e.g., 0.01) clamps to 0.05 and stays bounded by Cosine's cap (77 at k=10).
+        let mut q_e05 = query();
+        q_e05.k = 10;
+        let tiny_r_geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(0.01));
+        let tiny_r_budget = compute_auto_probe_nprobes_with_geometry(
+            &q_e05,
+            &dists,
+            DistanceType::Dot,
+            None,
+            tiny_r_geom,
+        )
+        .unwrap();
+        assert!(
+            tiny_r_budget <= 77,
+            "tiny r must remain clamped by Cosine cap"
+        );
 
         // 1. Unsupported dtype (e.g. UInt8 / BFloat16)
         let mut q_u8 = q_base.clone();
@@ -2439,7 +2542,7 @@ mod tests {
             &batch_q,
             DistanceType::Dot,
             None,
-            AutoProbeGeometry::new(true),
+            AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(1.0)),
         )
         .unwrap();
         assert!(matches!(
@@ -2486,7 +2589,7 @@ mod tests {
         let mut q = query();
         q.k = 10;
         let dists: Vec<f32> = (0..512).map(|i| 0.2 + (i as f32) * 0.003).collect();
-        let geom = AutoProbeGeometry::new(true);
+        let geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(1.0));
         let got =
             compute_auto_probe_nprobes_with_geometry(&q, &dists, DistanceType::Dot, None, geom)
                 .unwrap();

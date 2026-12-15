@@ -468,7 +468,8 @@ async fn test_norm_stats_remap_and_optimize_reconciliation_and_stale_defense() {
     assert!(idx0.is_certified_unit_norm_dot());
     assert_eq!(idx0.vector_norm_stats().unwrap().count, Some(256));
 
-    // Delete 32 rows & compact -> remap with drops -> bounds-only, still certified unit-norm!
+    // Delete 32 rows & compact -> remap with drops -> sound [min, max] preserved,
+    // exact moments AND mean_centroid_sim cleared -> fails closed to uncertified!
     ds.delete("id < 32").await.unwrap();
     compact_files(
         &mut ds,
@@ -491,7 +492,39 @@ async fn test_norm_stats_remap_and_optimize_reconciliation_and_stale_defense() {
     assert!(s_drop.is_unit_norm());
     assert!(s_drop.count.is_none(), "row drops must clear exact moments");
     assert!(s_drop.cv_norm.is_none());
-    assert!(idx_drop.is_certified_unit_norm_dot());
+    assert!(
+        s_drop.mean_centroid_sim.is_none(),
+        "row drops must clear mean_centroid_sim"
+    );
+    assert!(
+        !idx_drop.is_certified_unit_norm_dot(),
+        "lossy remap must fail closed to shipped Dot"
+    );
+
+    // Lossless remap of an uncertified source (bounds-only) must NOT upgrade it to certified!
+    let identity_map = lance_index::scalar::RowAddrTranslator::sync(
+        lance_core::utils::row_addr_remap::RowAddrRemap::Direct(std::collections::HashMap::new()),
+    );
+    let mut all_frags = roaring::RoaringBitmap::new();
+    for frag in ds.get_fragments() {
+        all_frags.insert(frag.id() as u32);
+    }
+    let no_upgrade_uuid = Uuid::new_v4();
+    crate::index::vector::ivf::remap_index_file_v3(
+        &ds,
+        &no_upgrade_uuid,
+        idx_drop.clone(),
+        &identity_map,
+        "vector".to_string(),
+        Some(&all_frags),
+    )
+    .await
+    .unwrap();
+    let s_no_upgrade = read_file_norm_stats(&ds, &no_upgrade_uuid, INDEX_FILE_NAME)
+        .await
+        .unwrap();
+    assert!(s_no_upgrade.mean_centroid_sim.is_none());
+    assert!(!s_no_upgrade.has_valid_unit_norm_dot_centroid_sim());
 
     // Remap with ALL rows deleted (0 final rows) -> norm stats omitted (None), uncertified!
     let empty_mapping = lance_index::scalar::RowAddrTranslator::sync(
@@ -558,6 +591,12 @@ async fn test_norm_stats_remap_and_optimize_reconciliation_and_stale_defense() {
         .unwrap();
     assert!(idx_uu.is_certified_unit_norm_dot());
     assert_eq!(idx_uu.vector_norm_stats().unwrap().count, Some(512));
+    assert!(
+        idx_uu
+            .vector_norm_stats()
+            .unwrap()
+            .has_valid_unit_norm_dot_centroid_sim()
+    );
 
     // --- 3. optimize_indices: unit + unit with soft deletions vs materialized deletions ---
     // Soft deletions stay physically inside the IVF segment (filtered at query time),
@@ -614,8 +653,14 @@ async fn test_norm_stats_remap_and_optimize_reconciliation_and_stale_defense() {
         .open_vector_index("vector", &uud_meta[0].uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    assert!(idx_uud.is_certified_unit_norm_dot());
-    assert!(idx_uud.vector_norm_stats().unwrap().count.is_none());
+    let s_uud = idx_uud.vector_norm_stats().unwrap();
+    assert!(s_uud.is_unit_norm());
+    assert!(s_uud.count.is_none());
+    assert!(s_uud.mean_centroid_sim.is_none());
+    assert!(
+        !idx_uud.is_certified_unit_norm_dot(),
+        "merging a lossy bounds-only segment must fail closed to shipped Dot"
+    );
 
     // --- 4. optimize_indices: unit + non-unit -> uncertified ---
     let (b1, _) = make_vectors_batch(256, dim, 6301, (1.0, 1.0), 0);
@@ -832,9 +877,19 @@ async fn test_norm_stats_four_way_cache_reconstruction_parity() {
             .unwrap();
         budgets.push((label, q.minimum_nprobes));
     }
-    // Every path resolves the exact Cosine-aligned budget (20), NOT shipped Dot (144).
+    let expected_budget = crate::dataset::retrieval::compute_auto_probe_nprobes_with_geometry(
+        &make_query(),
+        &dists,
+        DistanceType::Dot,
+        None,
+        crate::dataset::retrieval::AutoProbeGeometry::new(true)
+            .with_mean_centroid_sim(expected_stats.as_ref().and_then(|s| s.mean_centroid_sim)),
+    )
+    .unwrap();
+    // Must use exact r_bar-adjusted L2-equivalent budget (> r=1.0 budget 20, < shipped Dot 144).
+    assert!(expected_budget > 20 && expected_budget < 144);
     for (label, b) in budgets {
-        assert_eq!(b, 20, "{label}: budget mismatch");
+        assert_eq!(b, expected_budget, "{label}: budget mismatch");
     }
 }
 
