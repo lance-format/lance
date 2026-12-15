@@ -1191,8 +1191,8 @@ mod tests {
         #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
         encoding: TestEncoding,
         #[values(4096, 1024 * 1024)] page_size: u64,
-        // Many sliced arrays already exercise accumulation across batches in the
-        // child encoders, so independently generated batches add nothing.
+        // One whole array plus many sliced arrays covers both single-batch encoding
+        // and accumulation across batches in the child encoders.
         #[values((false, 1), (true, 10))] ingest: (bool, u32),
     ) {
         let (use_slicing, ingest_batch_count) = ingest;
