@@ -198,8 +198,9 @@ impl TableStorage {
         // caller supplies read credentials for it. Comparing locations
         // does not require opening or authorizing a read of that store.
         let explicit = matching_base_params(&base.path, self.base_store_params.as_deref())?;
-        let params = if let Some(params) = &explicit {
-            Some(params)
+        let scoped = if let Some(params) = &explicit {
+            // The registry strips scoped directives from explicit per-URI bindings.
+            Some(params.scoped_to_base(None))
         } else if is_same_registered_base_authority(
             &self.uri,
             self.initial_storage_options(),
@@ -207,11 +208,12 @@ impl TableStorage {
         )? || scheme == "az"
         {
             // Only the prefix is computed. Never inherit a read grant across authorities.
-            self.store_params.as_deref()
+            self.store_params
+                .as_deref()
+                .map(|params| params.scoped_to_base(Some(base.id)))
         } else {
             return Ok(None);
         };
-        let scoped = params.map(|params| params.scoped_to_base(Some(base.id)));
         let options = scoped.as_ref().and_then(|params| params.storage_options());
         let prefix = self
             .store_registry
@@ -861,6 +863,44 @@ pub async fn has_any_entry(object_store: &ObjectStore, prefix: &Path) -> Result<
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[tokio::test]
+    async fn explicit_azure_base_ignores_scoped_account_override() {
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("account_name".into(), "account-a".into()),
+                    ("base_7.account_name".into(), "account-b".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let owner = "az://container/orders";
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (store, root) = ObjectStore::from_uri_and_params(registry.clone(), owner, &params)
+            .await
+            .unwrap();
+        let storage = TableStorage::simple(store, root, owner)
+            .with_store_registry(registry)
+            .with_store_params(params.clone());
+        let base = BasePath::new(7, "az://container/orders/_blobs".into(), None, false);
+        assert!(
+            storage
+                .nested_managed_base_error(&base)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let storage = storage.with_base_store_params(HashMap::from([(base.path.clone(), params)]));
+        assert!(
+            storage
+                .nested_managed_base_error(&base)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[rstest]
     #[case::same_account(
