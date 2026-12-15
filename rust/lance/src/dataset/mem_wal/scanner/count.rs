@@ -1201,9 +1201,9 @@ mod tests {
             .await
             .unwrap();
         let expected_codec = if codec == "lz4" {
-            CompressionScheme::CompressionAlgorithmLz4
+            CompressionScheme::Lz4
         } else {
-            CompressionScheme::CompressionAlgorithmZstd
+            CompressionScheme::Zstd
         };
         assert!(metadata.data.column_infos[1].page_infos.iter().any(|page| {
             let dense;
@@ -1335,9 +1335,11 @@ mod tests {
         else {
             panic!("fixture must have outer compression")
         };
-        assert!(general.compression.is_some_and(|codec| {
-            codec.scheme() == CompressionScheme::CompressionAlgorithmZstd
-        }));
+        assert!(
+            general
+                .compression
+                .is_some_and(|codec| { codec.scheme() == CompressionScheme::Zstd })
+        );
         assert!(matches!(
             general.values.as_ref().and_then(|codec| codec.compression.as_ref()),
             Some(Compression::ByteStreamSplit(split)) if split.bits_per_value == 16
