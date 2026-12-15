@@ -352,6 +352,64 @@ mod direct_consumers_report_row_ids {
     }
 }
 
+/// A caller reading a partition's stored identifiers -- Python's
+/// `VectorIndexReader.read_partition`, say -- gets what the file holds, so it
+/// has to learn which numbering system that is before reporting a row id or
+/// taking a row. The index statistics are where it reads that.
+#[tokio::test]
+async fn index_statistics_report_each_segment_identity_domain() {
+    const ROWS: usize = 128;
+    let dir = TempStrDir::default();
+    let (batch, schema) = make_seeded_vector_batch(ROWS);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 32,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    async fn segment_domains(dataset: &Dataset, name: &str) -> Vec<bool> {
+        let stats: serde_json::Value =
+            serde_json::from_str(&dataset.index_statistics(name).await.unwrap()).unwrap();
+        let formats = stats["segment_formats"].as_array().unwrap();
+        assert!(!formats.is_empty());
+        formats
+            .iter()
+            .map(|segment| segment["results_are_row_addrs"].as_bool().unwrap())
+            .collect()
+    }
+    assert_eq!(
+        segment_domains(&dataset, "vec_idx").await,
+        vec![true],
+        "a fresh build on a stable-row-id dataset stores addresses and must say so"
+    );
+
+    // A segment the migration leaves in the row-id domain reports the other
+    // answer, so the field tracks the segment rather than the dataset.
+    create_row_id_domain_vector_index(&mut dataset, "vector", "legacy_idx").await;
+    assert!(
+        segment_domains(&dataset, "legacy_idx")
+            .await
+            .iter()
+            .all(|is_addr| !is_addr)
+    );
+}
+
 /// A legacy row-id-domain vector index keeps taking new data incrementally,
 /// and everything it writes while doing so stays in its own domain.
 ///

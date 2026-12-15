@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, Union
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -101,6 +101,10 @@ class VectorIndexReader:
         assert reader.num_partitions() == 4
         partition = reader.read_partition(0)
         assert "_rowid" in partition.column_names
+        # `_rowid` holds whatever the index stores; translate before using it
+        # as a row id.
+        row_ids = reader.to_row_ids(partition["_rowid"])
+        assert len(row_ids) == partition.num_rows
 
     Exceptions
     ----------
@@ -130,6 +134,61 @@ class VectorIndexReader:
 
         return self.stats["indices"][0]["num_partitions"]
 
+    @property
+    def results_are_row_addrs(self) -> bool:
+        """
+        Whether this index stores row addresses rather than row IDs.
+
+        From the row-address migration on, a vector index stores each vector's
+        physical row address, ``(fragment_id << 32) | offset``, in the column
+        :meth:`read_partition` returns as ``_rowid``. An index built before the
+        migration, or on a dataset without stable row IDs, stores row IDs
+        there. Every segment of one index agrees on this.
+
+        Returns
+        -------
+        bool
+            True when ``_rowid`` holds row addresses.
+        """
+
+        formats = self.stats.get("segment_formats") or []
+        return any(segment.get("results_are_row_addrs") for segment in formats)
+
+    def to_row_ids(
+        self, identifiers: Union[pa.Array, pa.ChunkedArray]
+    ) -> pa.UInt64Array:
+        """
+        Translate a ``_rowid`` column from :meth:`read_partition` into row IDs.
+
+        Row IDs are what the rest of the API speaks: they are what a search
+        reports and what :meth:`LanceDataset.take_row_ids` accepts. This is a
+        no-op for an index that stores row IDs already, so a caller does not
+        have to branch on :attr:`results_are_row_addrs` itself.
+
+        An address whose row has since been deleted or rewritten comes back as
+        null: the row it named is gone, and its slot may now hold an unrelated
+        row, so there is no row ID to report.
+
+        Parameters
+        ----------
+        identifiers : pyarrow.Array or pyarrow.ChunkedArray
+            The ``_rowid`` column of a partition, as this index stores it.
+
+        Returns
+        -------
+        pyarrow.UInt64Array
+            Row IDs in input order, null where an address no longer resolves.
+        """
+
+        import pyarrow as pa
+
+        if isinstance(identifiers, pa.ChunkedArray):
+            identifiers = identifiers.combine_chunks()
+        identifiers = identifiers.cast(pa.uint64())
+        if not self.results_are_row_addrs:
+            return identifiers
+        return pa.array(self.dataset._ds.row_addrs_to_row_ids(identifiers))
+
     def read_partition(
         self, partition_id: int, *, with_vector: bool = False
     ) -> pa.Table:
@@ -147,8 +206,24 @@ class VectorIndexReader:
         Returns
         -------
         pa.Table
-            A pyarrow table for the given partition,
-            containing the row IDs, and quantized vectors (if with_vector is True).
+            A pyarrow table for the given partition, containing the identifier
+            column ``_rowid`` and quantized vectors (if with_vector is True).
+
+        Notes
+        -----
+        This reports what the partition physically holds, so ``_rowid`` is in
+        the index's own identity domain: row addresses when
+        :attr:`results_are_row_addrs` is true, and row IDs otherwise.
+        Translating here would deny callers that want the physical identifiers
+        -- a remap, a storage audit -- the ones they came for.
+
+        So a caller that wants row IDs, or that means to feed this column to
+        :meth:`LanceDataset.take_row_ids`, must translate it first with
+        :meth:`to_row_ids`, which is a no-op on an index that stores row IDs::
+
+            partition = reader.read_partition(0)
+            row_ids = reader.to_row_ids(partition["_rowid"])
+            rows = dataset.take_row_ids(row_ids.drop_null().to_pylist())
         """
 
         if partition_id < 0 or partition_id >= self.num_partitions():

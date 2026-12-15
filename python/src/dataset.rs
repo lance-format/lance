@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::refs::{BranchLocation, Ref, TagContents};
-use lance::dataset::rowids::row_ids_to_row_addrs;
+use lance::dataset::rowids::{row_addrs_to_row_ids, row_ids_to_row_addrs};
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
     FragmentSlice, MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
@@ -1316,6 +1316,34 @@ impl Dataset {
             .map(|id| id.and_then(|_| addrs.next().flatten()))
             .collect();
         Ok(PyArrowType(result.to_data()))
+    }
+
+    /// Look up the current row id of each row address. Null addresses, and
+    /// addresses whose row is no longer live in this version, come back as
+    /// null. Without stable row ids, row addresses are row ids, so non-null
+    /// addresses are returned unchanged.
+    fn row_addrs_to_row_ids(
+        &self,
+        py: Python,
+        row_addrs: PyArrowType<ArrayData>,
+    ) -> PyResult<PyArrowType<ArrayData>> {
+        let array = make_array(row_addrs.0);
+        let row_addrs = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "row addresses must be uint64, got {}",
+                    array.data_type()
+                ))
+            })?;
+        let ids = rt()
+            .block_on(
+                Some(py),
+                row_addrs_to_row_ids(self.ds.as_ref(), row_addrs.iter()),
+            )?
+            .infer_error()?;
+        Ok(PyArrowType(UInt64Array::from_iter(ids).to_data()))
     }
 
     fn serialized_manifest(&self, py: Python) -> Py<PyAny> {

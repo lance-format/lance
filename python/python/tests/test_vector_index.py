@@ -3982,6 +3982,61 @@ def test_read_partition(indexed_dataset):
         VectorIndexReader(indexed_dataset, "id_idx")
 
 
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_read_partition_identifiers_translate_to_row_ids(tmp_path, stable_row_ids):
+    # A partition reports what it physically stores, so `_rowid` is in the
+    # index's own domain. `to_row_ids` is the documented adaptation, and is the
+    # identity for an index that stores row ids already.
+    vectors = np.random.default_rng(7).random((256, 8), dtype=np.float32)
+    table = vec_to_table(vectors)
+    dataset = lance.write_dataset(
+        table,
+        tmp_path / "domain.lance",
+        max_rows_per_file=64,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    reader = VectorIndexReader(dataset, "vector_idx")
+    assert reader.results_are_row_addrs == stable_row_ids
+
+    stored = reader.read_partition(0)["_rowid"]
+    row_ids = reader.to_row_ids(stored)
+    assert row_ids.null_count == 0
+    # The dataset spans four fragments, so the stored identifiers are addresses
+    # well past the row count either way -- what differs is whether they are
+    # also the row ids.
+    assert max(stored.to_pylist()) >= 1 << 32
+    if stable_row_ids:
+        assert sorted(row_ids.to_pylist()) == list(range(256))
+    else:
+        # Without stable row ids a row id is its address: nothing to translate.
+        assert row_ids.to_pylist() == stored.to_pylist()
+
+    # The documented follow-on works on the translated ids.
+    taken = dataset.take_row_ids(row_ids.to_pylist()[:5], columns=["vector"])
+    assert taken.num_rows == 5
+
+
+def test_read_partition_drops_identifiers_of_deleted_rows(tmp_path):
+    # An address whose row is gone has no row id to report: its slot may now
+    # hold an unrelated row, so `to_row_ids` yields null rather than name it.
+    vectors = np.random.default_rng(11).random((64, 8), dtype=np.float32)
+    table = vec_to_table(vectors).append_column("id", pa.array(np.arange(64)))
+    dataset = lance.write_dataset(
+        table,
+        tmp_path / "deleted.lance",
+        max_rows_per_file=16,
+        enable_stable_row_ids=True,
+    )
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    dataset.delete("id < 16")
+
+    reader = VectorIndexReader(lance.dataset(tmp_path / "deleted.lance"), "vector_idx")
+    row_ids = reader.to_row_ids(reader.read_partition(0)["_rowid"])
+    assert row_ids.null_count == 16
+    assert sorted(row_ids.drop_null().to_pylist()) == list(range(16, 64))
+
+
 def test_read_partition_nested_vector_quoted_field(tmp_path):
     num_rows = 1024
     dimensions = 8
