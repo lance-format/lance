@@ -20,6 +20,7 @@ no-default-features = true
 ignored = ["tracing-chrome"]
 
 [dependencies]
+tempfile.workspace = true
 arc-swap = { workspace = true }
 async-channel.workspace = true
 lance-arrow = { workspace = true }
@@ -129,7 +130,6 @@ lance-index = { workspace = true, features = ["test-oracle"] }
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
 tracing-mock.workspace = true
 env_logger.workspace = true
-tempfile.workspace = true
 test-log.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-chrome = "0.7.1"

@@ -53,14 +53,15 @@ pub(super) async fn blob_descriptor_stream(
 /// Where a managed blob base sits relative to the dataset being cleaned.
 #[derive(Clone)]
 enum BaseResolution {
-    Resolved(Path),
+    Resolved(Arc<ObjectStore>, Path),
     /// Opened store is not the dataset being cleaned.
     Foreign,
     /// The base did not open.
     Unresolved,
 }
 
-/// Blob paths this cleanup owner may still reference.
+/// Physical payload keys this cleanup owner may still reference.
+/// A missing key means local identity could not be established.
 ///
 /// Retained snapshots can protect a path through lineage when a base is
 /// unavailable. Expired snapshots only verify paths on the owner's store
@@ -71,7 +72,22 @@ pub(in crate::dataset) async fn managed_paths(
     owner_base_ids: &BTreeSet<Option<u32>>,
     references: &HashSet<(Option<u32>, String)>,
     retained: bool,
-) -> Result<HashSet<Path>> {
+) -> Result<HashSet<Option<String>>> {
+    let local_root = tokio::sync::OnceCell::new();
+    let base = &owner.table_state.base;
+    let owner_store = &owner.table_state.object_store;
+    // OpenDAL trims whitespace at the end of a key, so append the directory
+    // before normalizing to preserve trailing spaces in the table name.
+    let directories = [base.clone().join("_blobs"), base.clone().join("data")];
+    let prefixes = directories
+        .each_ref()
+        .map(|dir| owner_store.object_key(dir));
+    let in_scope = |key: &str| {
+        prefixes.iter().any(|prefix| {
+            key.strip_prefix(prefix.as_ref())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
     let mut paths = HashSet::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
     let primary = primary_root(dataset, owner, retained);
@@ -91,10 +107,39 @@ pub(in crate::dataset) async fn managed_paths(
             None => primary.clone(),
         };
         match &root {
-            BaseResolution::Resolved(root) => {
+            BaseResolution::Resolved(store, root) => {
                 let path = join_base_and_relative_path(root, uri)?;
-                if crate::dataset::cleanup::in_blob_deletion_scope(&owner.table_state.base, &path) {
-                    paths.insert(path);
+                if !crate::dataset::cleanup::is_local_scheme(store.scheme()) {
+                    // Each adapter decodes its own base and relative path.
+                    let key = store.object_key(&path);
+                    if in_scope(&key) {
+                        paths.insert(Some(key.into_owned()));
+                        continue;
+                    }
+                } else if retained {
+                    // A directory link below an unrelated local base can enter the
+                    // owner's payload tree. Resolve it before rejecting the prefix.
+                    let key = crate::dataset::cleanup::payload_key(store, &path).await?;
+                    let physical_base = local_root
+                        .get_or_try_init(|| owner_store.canonicalize_local_path(base))
+                        .await?;
+                    match (physical_base, key) {
+                        (Some(root), Some(key)) => {
+                            let path = std::path::Path::new(&key);
+                            if path.starts_with(root.join("_blobs"))
+                                || path.starts_with(root.join("data"))
+                            {
+                                paths.insert(Some(key));
+                                continue;
+                            }
+                        }
+                        _ => {
+                            paths.insert(None);
+                            continue;
+                        }
+                    }
+                } else if in_scope(path.as_ref()) {
+                    paths.insert(crate::dataset::cleanup::payload_key(store, &path).await?);
                     continue;
                 }
             }
@@ -102,7 +147,10 @@ pub(in crate::dataset) async fn managed_paths(
             BaseResolution::Unresolved => {}
         }
         if retained && owner_base_ids.contains(&base_id) {
-            paths.insert(join_base_and_relative_path(&owner.table_state.base, uri)?);
+            let path = join_base_and_relative_path(base, uri)?;
+            if in_scope(&owner_store.object_key(&path)) {
+                paths.insert(crate::dataset::cleanup::payload_key(owner_store, &path).await?);
+            }
         }
     }
     Ok(paths)
@@ -128,7 +176,10 @@ fn primary_root(dataset: &Dataset, owner: &Dataset, retained: bool) -> BaseResol
         &dataset.table_state.object_store,
         retained,
     ) {
-        BaseResolution::Resolved(dataset.table_state.base.clone())
+        BaseResolution::Resolved(
+            dataset.table_state.object_store.clone(),
+            dataset.table_state.base.clone(),
+        )
     } else {
         BaseResolution::Foreign
     }
@@ -166,7 +217,7 @@ async fn registered_root(
                         ))
                     })?
                     .extract_path(registry)?;
-                BaseResolution::Resolved(root)
+                BaseResolution::Resolved(base_store, root)
             }
         }
         // An inherited base may be unavailable here. Fall back to lineage.

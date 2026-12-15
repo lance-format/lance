@@ -33,7 +33,7 @@ async fn explain_cleanup_does_not_delete_files() {
     let preview = CleanupTask::new_with_ignored_manifests(
         &operation,
         preview.action,
-        HashSet::new(),
+        Default::default(),
         false,
         true,
         execution.delete_execution,
@@ -537,6 +537,32 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
         .unwrap();
     assert_eq!(recovered.data_files_removed, 120);
     assert_eq!(recovered.failed_deletes, 0);
+
+    // Even a tolerance larger than the batch cannot admit a request-level
+    // failure. The descriptor must remain available to the next sweep.
+    let descriptor = data_dir.clone().join("old.lance");
+    let store = &dataset.table_state.object_store;
+    store.put(&descriptor, b"descriptor").await.unwrap();
+    for i in 0..BULK_DELETE_MIN_FILES {
+        store
+            .put(
+                &data_dir.clone().join("old").join(format!("{i}.blob")),
+                b"payload",
+            )
+            .await
+            .unwrap();
+    }
+    observations
+        .fail_whole_request
+        .store(true, Ordering::SeqCst);
+    let error = dataset
+        .cleanup(policy())
+        .with_max_isolated_payload_delete_failures(200)
+        .execute()
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "bulk delete request rejected");
+    assert!(store.exists(&descriptor).await.unwrap());
 }
 
 #[tokio::test]
@@ -579,4 +605,325 @@ async fn cleanup_preserves_unmanaged_dirs_and_files() {
     assert!(os.exists(&img).await.unwrap());
     assert!(os.exists(&misc).await.unwrap());
     assert!(os.exists(&branch_file).await.unwrap());
+}
+
+#[rstest]
+#[case::single_failure(1, 0, false)]
+#[case::bulk_failure(100, 0, false)]
+#[case::single_isolated(1, 1, false)]
+#[case::bulk_isolated(100, 1, false)]
+#[case::single_request(1, 16, true)]
+#[tokio::test]
+async fn payload_failure_quota(
+    #[case] count: usize,
+    #[case] limit: u64,
+    #[case] request: bool,
+) -> Result<()> {
+    let observations = Arc::new(BulkDeleteObservations::new());
+    observations
+        .fail_whole_request
+        .store(request, Ordering::SeqCst);
+    let dataset = deletion_fixture(observations.clone(), None).await?;
+    let store = &dataset.table_state.object_store;
+    let descriptor = dataset.data_dir().join("dead.lance");
+    store.put(&descriptor, b"d").await?;
+    for i in 0..count {
+        let name = if i == 0 {
+            "key-denied-0.blob".into()
+        } else {
+            format!("{i}.blob")
+        };
+        store
+            .put(&dataset.data_dir().join("dead").join(name), b"x")
+            .await?;
+    }
+    let result = dataset
+        .cleanup(expire_below(1, true))
+        .with_max_isolated_payload_delete_failures(limit)
+        .execute()
+        .await;
+    assert_eq!(observations.batch_sizes()[0], count);
+    if request || limit == 0 {
+        assert_contains!(
+            result.unwrap_err().to_string(),
+            if request {
+                "bulk delete request rejected"
+            } else {
+                "payload batch delete failed"
+            }
+        );
+        assert!(store.exists(&descriptor).await?);
+    } else {
+        assert_eq!(result?.failed_deletes, 1);
+        assert!(!store.exists(&descriptor).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_cascade_failure_cancels_barrier_waiters() {
+    let barrier = tokio::sync::Barrier::new(32);
+    let later_steps = std::sync::atomic::AtomicUsize::new(0);
+    let barrier = &barrier;
+    let later_steps = &later_steps;
+    let tasks = (0..32).map(|index| async move {
+        if index == 31 {
+            return Err(Error::internal("payload failure"));
+        }
+        for _ in 2..=3 {
+            barrier.wait().await;
+            later_steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(super::super::CleanupRunResult::default())
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        super::super::run_cascade_children(tasks),
+    )
+    .await
+    .unwrap();
+    assert_contains!(result.unwrap_err().to_string(), "payload failure");
+    assert_eq!(later_steps.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn deletion_waits_for_completion_before_advancing() -> Result<()> {
+    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+    let records = Arc::new(IdentifiedStore::default());
+    let (gate, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let observations = Arc::new(BulkDeleteObservations::new());
+    let mut dataset = deletion_fixture(
+        observations.clone(),
+        Some(Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: records.clone(),
+        })),
+    )
+    .await?;
+    dataset.update_config([("key", "value")]).await?;
+    let store = &dataset.table_state.object_store;
+    let descriptor = dataset.data_dir().join("dead.lance");
+    let payload = dataset.data_dir().join("dead").join("x.blob");
+    store.put(&descriptor, b"d").await?;
+    store.put(&payload, b"x").await?;
+    let manifest = Path::parse(records.get("", 1).await?)?;
+    *observations.gate.lock().unwrap() = Some(gate);
+    let operation = dataset.cleanup(expire_below(2, true));
+    let mut cleanup = Box::pin(operation.execute());
+    let mut saw_descriptor = false;
+    let mut saw_manifest = false;
+    loop {
+        tokio::select! {
+            result = &mut cleanup => { result?; break; }
+            request = requests.recv() => {
+                let (paths, release) = request.unwrap();
+                assert!(futures::poll!(&mut cleanup).is_pending());
+                assert!(records.get("",1).await.is_ok());
+                if paths.contains(&payload) {
+                    assert!(requests.is_empty());
+                    assert!(store.exists(&descriptor).await?);
+                } else {
+                    assert!(!store.exists(&payload).await?);
+                    if paths.contains(&descriptor) {
+                        saw_descriptor = true;
+                        assert!(store.exists(&manifest).await?);
+                    }
+                    if paths.contains(&manifest) {
+                        assert!(saw_descriptor);
+                        assert!(!store.exists(&descriptor).await?);
+                        saw_manifest = true;
+                    }
+                }
+                release.send(()).unwrap();
+            }
+        }
+    }
+    assert!(saw_manifest);
+    assert!(records.get("", 1).await.unwrap_err().is_not_found());
+    Ok(())
+}
+
+pub(super) async fn deletion_fixture(
+    observations: Arc<BulkDeleteObservations>,
+    commit_handler: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
+) -> Result<Dataset> {
+    let uri = format!("memory://{}", Uuid::new_v4());
+    InsertBuilder::new(uri.as_str())
+        .with_params(&WriteParams {
+            commit_handler,
+            store_params: Some(ObjectStoreParams {
+                object_store_wrapper: Some(Arc::new(BulkDeleteStoreWrapper {
+                    observations,
+                    latency: Duration::ZERO,
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .execute(vec![arrow_array::record_batch!(("i", Int32, [1])).unwrap()])
+        .await
+}
+
+#[cfg(feature = "aws")]
+#[rstest]
+#[tokio::test]
+async fn payload_http_error_aborts(#[values(404, 408, 504)] status: u16) -> Result<()> {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(status))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_bucket_name("{{BUCKET_mlkwwpij}}")
+        .with_region("us-east-1")
+        .with_endpoint(server.uri())
+        .with_allow_http(true)
+        .with_skip_signature(true)
+        .with_retry(object_store::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .build()?;
+    let observations = Arc::new(BulkDeleteObservations {
+        request_store: Some(Arc::new(s3)),
+        ..BulkDeleteObservations::new()
+    });
+    let mut dataset = deletion_fixture(observations.clone(), None).await?;
+    let manifest = dataset.manifest_location().path.clone();
+    dataset.update_config([("key", "value")]).await?;
+    let store = &dataset.table_state.object_store;
+    let descriptor = dataset.data_dir().join("dead.lance");
+    store.put(&descriptor, b"d").await?;
+    store
+        .put(&dataset.data_dir().join("dead").join("x.blob"), b"x")
+        .await?;
+    let error = dataset
+        .cleanup(expire_below(2, true))
+        .execute()
+        .await
+        .unwrap_err();
+    assert_eq!(observations.batch_sizes(), vec![1]);
+    assert_contains!(error.to_string(), status.to_string());
+    assert!(store.exists(&descriptor).await?);
+    assert!(store.exists(&manifest).await?);
+    Ok(())
+}
+
+#[rstest]
+#[case::success("ok", 0)]
+#[case::missing("missing", 0)]
+#[case::wrapped_not_found("wrapped", 1)]
+#[case::unattributed("denied", 1)]
+#[case::timeout("timeout", 1)]
+#[case::spill_cap("spill", 1)]
+#[tokio::test]
+async fn ordered_payload_cleanup(#[case] outcome: &'static str, #[case] limit: u64) {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    let dataset = fixture.load().await.unwrap();
+    let store = &dataset.table_state.object_store;
+    let blob = dataset
+        .table_state
+        .base
+        .clone()
+        .join("_blobs")
+        .join("old.blob");
+    let payload = dataset
+        .table_state
+        .base
+        .clone()
+        .join("_blobs")
+        .join("task")
+        .join("attempt")
+        .join("old.payload");
+    store.put(&blob, b"first").await.unwrap();
+    if outcome != "wrapped" {
+        store.put(&payload, b"second").await.unwrap();
+    }
+    let before = fixture.count_files().await.unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "observe_cleanup",
+        Arc::new(move |method, path| {
+            if method != "delete" {
+                return Ok(());
+            }
+            recorded.lock().unwrap().push(path.clone());
+            if path.extension() == Some("blob") {
+                match outcome {
+                    "missing" => {
+                        std::fs::remove_file(lance_io::local::to_local_path(path))?;
+                    }
+                    "wrapped" => return Err(Error::not_found(path.to_string())),
+                    "timeout" => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                    }
+                    "denied" => {
+                        return Err(
+                            std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }),
+    );
+    let result = dataset
+        .cleanup(expire_below(2, true))
+        .with_payload_merge_config(PayloadMergeConfig {
+            memory_budget_bytes: 1,
+            max_spill_bytes: if outcome == "spill" { 0 } else { 4096 },
+            ..Default::default()
+        })
+        .unwrap()
+        .with_max_isolated_payload_delete_failures(limit)
+        .execute()
+        .await;
+    let after = fixture.count_files().await.unwrap();
+    let calls = calls.lock().unwrap().clone();
+    if outcome == "spill" {
+        assert_contains!(result.unwrap_err().to_string(), "max_spill_bytes");
+        assert!(calls.is_empty());
+        assert_eq!(before.num_bytes, after.num_bytes);
+        return;
+    }
+    assert!(calls.contains(&blob));
+    if matches!(outcome, "timeout" | "denied" | "wrapped") {
+        let error = result.unwrap_err();
+        if outcome == "wrapped" {
+            assert_eq!(calls, vec![blob.clone()]);
+            assert!(matches!(error, Error::Cleanup { .. }));
+            assert_contains!(error.to_string(), "payload batch delete failed");
+        }
+        assert!(
+            calls
+                .iter()
+                .all(|p| matches!(p.extension(), Some("blob" | "payload")))
+        );
+        assert_eq!(after.num_data_files, 2);
+        assert_eq!(after.num_manifest_files, 2);
+        return;
+    }
+    let stats = result.unwrap();
+    assert!(calls.contains(&payload));
+    assert!(calls.iter().any(|p| p.extension() == Some("lance")));
+    assert!(calls.iter().any(|p| p.extension() == Some("manifest")));
+    assert!(
+        calls
+            .iter()
+            .map(|path| match path.extension() {
+                Some("blob" | "payload") => 1,
+                Some("manifest") => 3,
+                _ => 2,
+            })
+            .is_sorted(),
+        "{calls:?}"
+    );
+    assert_eq!(stats.old_versions, 1);
+    assert_eq!(stats.failed_deletes, 0);
+    assert_eq!(stats.bytes_removed, before.num_bytes - after.num_bytes);
+    assert!(!store.exists(&blob).await.unwrap());
 }

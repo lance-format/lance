@@ -3380,6 +3380,38 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Prune verified direct children without rescanning unrelated sidecar directories.
+    #[doc(hidden)]
+    pub async fn prune_empty_children(&self, root: Path, children: HashSet<Path>) -> Result<()> {
+        if !self.has_absolute_local_mapping() {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || {
+            let local = PathBuf::from(super::local::to_local_path(&root));
+            if !std::fs::symlink_metadata(&local)?.is_dir() {
+                return Ok(());
+            }
+            for child in children {
+                if child.parent().as_ref() != Some(&root) {
+                    continue;
+                }
+                // remove_dir never follows a symlink in the final component.
+                if let Err(error) = std::fs::remove_dir(super::local::to_local_path(&child))
+                    && !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::DirectoryNotEmpty
+                            | std::io::ErrorKind::NotADirectory
+                    )
+                {
+                    return Err(error.into());
+                }
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     /// Remove eligible materialized empty directories below a local root.
     ///
     /// This is a no-op for object stores, which do not materialize directories.
@@ -5464,6 +5496,21 @@ mod tests {
 
         create_dir_all(path.join("fresh")).unwrap();
         create_dir_all(path.join("verified")).unwrap();
+        create_dir_all(path.join("prunable")).unwrap();
+        store
+            .prune_empty_children(
+                base.clone(),
+                HashSet::from([
+                    base.clone().join("prunable"),
+                    base.clone().join("file_bearing"),
+                    base.clone().join("retained").join("child"),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert!(!path.join("prunable").exists());
+        assert!(path.join("retained").join("child").exists());
+        assert!(path.join("file_bearing").exists());
         store
             .remove_empty_dirs(
                 base.clone(),

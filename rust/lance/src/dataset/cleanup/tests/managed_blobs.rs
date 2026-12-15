@@ -11,6 +11,271 @@ use lance_core::datatypes::BlobHandling;
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 
+#[cfg(unix)]
+#[rstest]
+#[tokio::test]
+async fn managed_directory_symlink_preserves_live_target(
+    #[values("live", "alias", "external")] directory: &str,
+) -> Result<()> {
+    let root = TempStrDir::default();
+    let uri = format!("file-object-store://{}", root.as_str());
+    let archive = TempStrDir::default();
+    let base_id = (directory == "external").then_some(7);
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    values.push(BlobDescriptor::Managed {
+        base_id,
+        uri: format!("_blobs/task/{directory}/a.payload"),
+        offset: 0,
+        size: 1,
+    })?;
+    let (field, column) = values.finish()?.into_parts();
+    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![column])?;
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        uri.as_str(),
+        Some(WriteParams {
+            initial_bases: base_id.map(|id| {
+                vec![BasePath::new(
+                    id,
+                    format!("file-object-store://{}", archive.as_str()),
+                    None,
+                    false,
+                )]
+            }),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let task = std::path::Path::new(root.as_str()).join("_blobs/task");
+    std::fs::create_dir_all(task.join("live"))?;
+    std::fs::write(task.join("live/a.payload"), b"a")?;
+    std::fs::write(task.join("live/orphan.payload"), b"b")?;
+    std::os::unix::fs::symlink("live", task.join("alias"))?;
+    if base_id.is_some() {
+        let external = std::path::Path::new(archive.as_str()).join("_blobs/task");
+        std::fs::create_dir_all(&external)?;
+        std::os::unix::fs::symlink(task.join("live"), external.join(directory))?;
+    }
+    dataset.cleanup(expire_below(1, true)).execute().await?;
+    assert_eq!(std::fs::read(task.join("alias/a.payload"))?, b"a");
+    assert!(!task.join("live/orphan.payload").exists());
+    Ok(())
+}
+
+#[cfg(feature = "aws")]
+fn s3_params(opendal: bool) -> ObjectStoreParams {
+    ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([
+                ("use_opendal".into(), opendal.to_string()),
+                ("region".into(), "us-west-2".into()),
+                ("skip_signature".into(), "true".into()),
+            ]),
+        ))),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
+    use super::super::{external_merge::PayloadMerge, managed_blobs::payload_key};
+    let (store, base) = ObjectStore::from_uri_and_params(
+        Arc::new(ObjectStoreRegistry::default()),
+        "s3://cleanup-test/table%20",
+        &s3_params(true),
+    )
+    .await?;
+    assert!(store.uses_opendal_path_encoding());
+    let mut owner =
+        deletion::deletion_fixture(Arc::new(BulkDeleteObservations::new()), None).await?;
+    owner.table_state.object_store = store.clone();
+    owner.table_state.base = base;
+    let keys = crate::dataset::blob::managed_paths(
+        &owner,
+        &owner,
+        &BTreeSet::new(),
+        &HashSet::from([(None, "_blobs/live.blob".into())]),
+        true,
+    )
+    .await?;
+    let path = Path::parse("table /_blobs/live.blob")?;
+    let key = payload_key(&store, &path).await?.unwrap();
+    assert_eq!(keys, HashSet::from([Some(key.clone())]));
+    let mut merge = PayloadMerge::default();
+    for reference in keys {
+        merge.reference(reference.unwrap(), true).await?;
+    }
+    merge
+        .list(
+            key,
+            CleanupFile {
+                path,
+                kind: CleanupFileKind::Data,
+                unverified: true,
+                size_bytes: 1,
+            },
+            false,
+        )
+        .await?;
+    let (_, mut files) = merge.candidates().await?;
+    assert!(files.try_next().await?.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "aws")]
+#[rstest]
+#[case::native(false, false, "table")]
+#[case::opendal(true, true, "table")]
+#[case::native_reference(true, false, "table")]
+#[case::opendal_reference(false, true, "table")]
+#[case::encoded_opendal_reference(false, true, "%2574able")]
+#[tokio::test]
+async fn payload_join_respects_storage_encoding(
+    #[case] opendal: bool,
+    #[case] reference_opendal: bool,
+    #[case] reference_base: &str,
+) -> Result<()> {
+    use super::super::{external_merge::PayloadMerge, managed_blobs::payload_key};
+    let (store, _) = ObjectStore::from_uri_and_params(
+        Arc::new(ObjectStoreRegistry::default()),
+        "s3://cleanup-test/table",
+        &s3_params(opendal),
+    )
+    .await?;
+    let mut owner =
+        deletion::deletion_fixture(Arc::new(BulkDeleteObservations::new()), None).await?;
+    owner.table_state.object_store = store.clone();
+    owner.table_state.base = Path::from("table");
+    let reference_uri = format!("s3://cleanup-test/{reference_base}");
+    let mut snapshot = owner.clone();
+    Arc::make_mut(&mut snapshot.manifest)
+        .base_paths
+        .insert(7, BasePath::new(7, reference_uri.clone(), None, false));
+    snapshot.table_state.base_store_params = Some(Arc::new(HashMap::from([(
+        reference_uri,
+        s3_params(reference_opendal),
+    )])));
+    assert_eq!(
+        snapshot
+            .object_store(Some(7))
+            .await?
+            .uses_opendal_path_encoding(),
+        reference_opendal
+    );
+    let keys = crate::dataset::blob::managed_paths(
+        &snapshot,
+        &owner,
+        &BTreeSet::new(),
+        &HashSet::from([(Some(7), "_blobs/task/attempt/%61.payload".into())]),
+        true,
+    )
+    .await?;
+    let mut merge = PayloadMerge::default();
+    merge.config.memory_budget_bytes = 1;
+    let encoded = Path::parse(if opendal {
+        "table/_blobs/task/attempt/%2561.payload"
+    } else {
+        "table/_blobs/task/attempt/%61.payload"
+    })?;
+    let plain = Path::parse("table/_blobs/task/attempt/a.payload")?;
+    for key in keys {
+        merge.reference(key.unwrap(), true).await?;
+    }
+    for path in [plain.clone(), encoded.clone()] {
+        merge
+            .list(
+                payload_key(&store, &path).await?.unwrap(),
+                CleanupFile {
+                    path,
+                    kind: CleanupFileKind::Data,
+                    unverified: true,
+                    size_bytes: 1,
+                },
+                false,
+            )
+            .await?;
+    }
+    let (_, files) = merge.candidates().await?;
+    let paths = files
+        .map_ok(|file| file.path)
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(
+        paths,
+        if reference_opendal {
+            vec![encoded]
+        } else {
+            vec![plain]
+        }
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::list(false, 2049, 0)]
+#[case::large_list(true, 512, 700)]
+#[tokio::test]
+async fn nested_managed_batches_bound_expanded_rows(
+    #[case] large: bool,
+    #[case] count: usize,
+    #[case] padding: usize,
+) -> Result<()> {
+    use arrow_array::{ArrayRef, LargeListArray, ListArray};
+    use arrow_buffer::OffsetBuffer;
+    let mut builder = BlobDescriptorArrayBuilder::new("item");
+    for i in 0..count {
+        builder.push(BlobDescriptor::Managed {
+            base_id: None,
+            uri: format!("_blobs/{}{i}.blob", "a".repeat(padding)),
+            offset: 0,
+            size: 1,
+        })?;
+    }
+    let (field, values) = builder.finish()?.into_parts();
+    let list: ArrayRef = if large {
+        Arc::new(LargeListArray::try_new(
+            Arc::new(field),
+            OffsetBuffer::from_lengths([count]),
+            values,
+            None,
+        )?)
+    } else {
+        Arc::new(ListArray::try_new(
+            Arc::new(field),
+            OffsetBuffer::from_lengths([count]),
+            values,
+            None,
+        )?)
+    };
+    let schema = Arc::new(managed_blob_schema(vec![Field::new(
+        "blobs",
+        list.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![list])?;
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await?;
+    let table = dataset.table_view().to_table();
+    let fragment = table.get_fragments().remove(0);
+    let file = &fragment.metadata().files[0];
+    let id = lance_table_runtime::blob::blob_leaf_paths(dataset.schema())[0].0;
+    let mut batches =
+        lance_table_runtime::blob::managed_column_reference_batches(&fragment, file, id).await?;
+    let mut total = 0;
+    while let Some(batch) = batches.try_next().await? {
+        assert!(batch.len() < count && batch.len() <= 1024);
+        total += batch.len();
+    }
+    assert_eq!(total, count);
+    Ok(())
+}
+
 fn blob_v2_batch(blob_len: usize) -> Box<dyn RecordBatchReader + Send> {
     let mut blobs = BlobArrayBuilder::new(1);
     blobs.push_bytes(vec![0u8; blob_len]).unwrap();
@@ -89,6 +354,13 @@ async fn managed_cleanup_preserves_protected_rows(
             error_if_tagged_old_versions: false,
             ..Default::default()
         })
+        .with_payload_merge_config(PayloadMergeConfig {
+            memory_budget_bytes: 128,
+            max_open_fds: 3,
+            partition_count: 1,
+            ..Default::default()
+        })
+        .unwrap()
         .execute()
         .await
         .unwrap();
@@ -208,9 +480,10 @@ async fn managed_cleanup_distinguishes_column_projections(#[values(false, true)]
             inspection
                 .lock()
                 .unwrap()
-                .referenced_files
-                .managed_blob_paths
-                .len(),
+                .payloads
+                .try_lock()
+                .unwrap()
+                .reference_count(true),
             4
         );
     }
@@ -473,13 +746,15 @@ async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
     task.inspect_managed_blobs(&snapshot, false, &inspection)
         .await
         .unwrap();
-    assert!(
+    assert_eq!(
         inspection
             .lock()
             .unwrap()
-            .verified_files
-            .managed_blob_paths
-            .is_empty()
+            .payloads
+            .try_lock()
+            .unwrap()
+            .reference_count(false),
+        0
     );
     task.inspect_managed_blobs(&snapshot, true, &inspection)
         .await
@@ -488,9 +763,10 @@ async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
         inspection
             .lock()
             .unwrap()
-            .referenced_files
-            .managed_blob_paths
-            .len(),
+            .payloads
+            .try_lock()
+            .unwrap()
+            .reference_count(true),
         2
     );
 }
@@ -652,9 +928,10 @@ async fn managed_cleanup_reads_base_and_overlay_columns(
         inspection
             .lock()
             .unwrap()
-            .referenced_files
-            .managed_blob_paths
-            .len(),
+            .payloads
+            .try_lock()
+            .unwrap()
+            .reference_count(true),
         2
     );
 }
@@ -753,22 +1030,34 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
     assert_eq!(task.managed_scan_permits.available_permits(), 0);
     assert!(latest.await.unwrap());
     assert_eq!(task.managed_scan_permits.available_permits(), 2);
+    let permits = task.managed_scan_permits.acquire_many(2).await.unwrap();
+    let mut replay = Box::pin(task.inspect_managed_blobs(&dataset, true, &inspection));
+    assert!(futures::poll!(&mut replay).is_pending());
+    drop(permits);
+    assert!(replay.await.unwrap());
+    let mut uncached = task.clone();
+    uncached.payload_merge.memory_budget_bytes = 1;
+    let tiny = Mutex::new(CleanupInspection::default());
+    assert!(
+        uncached
+            .inspect_managed_blobs(&dataset, true, &tiny)
+            .await
+            .unwrap()
+    );
+    assert!(tiny.lock().unwrap().managed_scans.is_empty());
     assert_eq!(
         inspection
             .lock()
             .unwrap()
-            .referenced_files
-            .managed_blob_paths
-            .len(),
+            .payloads
+            .try_lock()
+            .unwrap()
+            .reference_count(true),
         4
     );
 }
 
-#[rstest]
-#[case::execute(CleanupAction::Execute)]
-#[case::explain(CleanupAction::Explain { max_candidate_files: 100 })]
-#[tokio::test]
-async fn managed_cleanup_cascade_shares_scan_budget(#[case] action: CleanupAction) {
+async fn cascade_fixture() -> (MockDatasetFixture, Dataset) {
     let batch = managed_blob_batch();
     // Use the existing filesystem fixture so branch base-path resolution
     // can reopen the parent's objects through a separate object store.
@@ -819,6 +1108,82 @@ async fn managed_cleanup_cascade_shares_scan_budget(#[case] action: CleanupActio
             .await
             .unwrap();
     }
+    (fixture, parent)
+}
+
+#[rstest]
+#[case::parent(0)]
+#[case::sibling(2)]
+#[tokio::test]
+async fn cascade_payload_error_preserves_all_descriptors_and_manifests(
+    #[case] failed: usize,
+) -> Result<()> {
+    let (fixture, parent) = cascade_fixture().await;
+    let datasets = [
+        &parent,
+        &parent.checkout_version(("first", None)).await?,
+        &parent.checkout_version(("second", None)).await?,
+    ];
+    let mut payloads = Vec::new();
+    let mut protected = Vec::new();
+    for dataset in datasets {
+        let store = &dataset.table_state.object_store;
+        let descriptor = dataset.data_dir().join("dead.lance");
+        let payload = dataset.data_dir().join("dead").join("x.blob");
+        store.put(&descriptor, b"descriptor").await?;
+        store.put(&payload, b"payload").await?;
+        payloads.push(payload);
+        protected.push(descriptor);
+        protected.extend(
+            store
+                .read_dir_all(&dataset.versions_dir(), None)
+                .map_ok(|o| o.location)
+                .try_collect::<Vec<_>>()
+                .await?,
+        );
+    }
+    MockClock::advance_system_time(Duration::from_secs(10 * 86400));
+    let target = payloads[failed].clone();
+    let deletes = Arc::new(Mutex::new(Vec::new()));
+    let observed = deletes.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "fail_payload",
+        Arc::new(move |op, path| {
+            if op == "delete" {
+                observed.lock().unwrap().push(path.clone());
+                if path == &target {
+                    return Err(Error::io("payload request failed"));
+                }
+            }
+            Ok(())
+        }),
+    );
+    let error = parent
+        .cleanup(CleanupPolicy {
+            before_version: Some(parent.version_id()),
+            clean_referenced_branches: true,
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "payload request failed");
+    assert!(deletes.lock().unwrap().iter().all(|p| payloads.contains(p)));
+    for path in protected {
+        assert!(
+            parent.table_state.object_store.exists(&path).await?,
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::execute(CleanupAction::Execute)]
+#[case::explain(CleanupAction::Explain { max_candidate_files: 100 })]
+#[tokio::test]
+async fn managed_cleanup_cascade_shares_scan_budget(#[case] action: CleanupAction) {
+    let (fixture, parent) = cascade_fixture().await;
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();
     fixture.mock_store.policy.lock().unwrap().set_before_policy(
@@ -955,19 +1320,22 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
             inspection
                 .lock()
                 .unwrap()
-                .referenced_files
-                .managed_blob_paths
-                .len(),
+                .payloads
+                .try_lock()
+                .unwrap()
+                .reference_count(true),
             2
         );
 
-        assert!(
+        assert_eq!(
             inspection
                 .lock()
                 .unwrap()
-                .verified_files
-                .managed_blob_paths
-                .is_empty()
+                .payloads
+                .try_lock()
+                .unwrap()
+                .reference_count(false),
+            0
         );
         assert_eq!(task.managed_scan_permits.available_permits(), 1);
     }
