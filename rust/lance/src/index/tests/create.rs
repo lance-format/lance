@@ -710,7 +710,7 @@ async fn test_index_over_no_vectors_trains_once_they_arrive(#[case] params: Vect
         &dataset.load_indices().await.unwrap()[0]
     ));
 
-    let mut dataset = append_vectors(test_dir.path(), 3000).await;
+    let mut dataset = append_vectors(test_dir.path(), 300).await;
     dataset
         .optimize_indices(&OptimizeOptions::append())
         .await

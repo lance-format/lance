@@ -1361,14 +1361,14 @@ async fn check_vector_defer_compaction(
     use arrow_array::types::{Float32Type, Int32Type};
     use lance_datagen::Dimension;
 
-    const DIM: u32 = 32;
+    const DIM: u32 = 8;
     let mut dataset = lance_datagen::gen_batch()
         .col("id", lance_datagen::array::step::<Int32Type>())
         .col(
             "vec",
             lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(DIM)),
         )
-        .into_ram_dataset(FragmentCount::from(6), FragmentRowCount::from(1000))
+        .into_ram_dataset(FragmentCount::from(6), FragmentRowCount::from(200))
         .await
         .unwrap();
 

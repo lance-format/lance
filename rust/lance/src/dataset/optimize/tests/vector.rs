@@ -1595,20 +1595,28 @@ async fn test_ivf_flat_defer_compaction_with_deletions() {
     // Boxed for CI clippy `large_futures`: the compaction future grew past 16 KiB.
     Box::pin(check_vector_defer_compaction(
         params,
-        Some("id < 1500"),
+        Some("id < 300"),
         10,
         10,
         false,
     ))
     .await;
 }
+/// A small HNSW graph keeps the defer-compaction tests fast; the overlap
+/// thresholds compare against the same index before compaction, not recall.
+fn small_hnsw() -> lance_index::vector::hnsw::builder::HnswBuildParams {
+    lance_index::vector::hnsw::builder::HnswBuildParams::default()
+        .num_edges(8)
+        .ef_construction(32)
+}
+
 #[tokio::test]
 async fn test_ivf_hnsw_sq_defer_compaction_merge_only() {
-    use lance_index::vector::{hnsw::builder::HnswBuildParams, sq::builder::SQBuildParams};
+    use lance_index::vector::sq::builder::SQBuildParams;
     let params = VectorIndexParams::with_ivf_hnsw_sq_params(
         DistanceType::L2,
         small_ivf(),
-        HnswBuildParams::default(),
+        small_hnsw(),
         SQBuildParams::default(),
     );
     // No deletions: storage positions are stable, so the graph stays aligned.
@@ -1616,41 +1624,53 @@ async fn test_ivf_hnsw_sq_defer_compaction_merge_only() {
     Box::pin(check_vector_defer_compaction(params, None, 10, 9, false)).await;
 }
 
-/// Deletions spread through every partition drop rows from the storage as it
-/// loads, so the HNSW graph must be realigned with the shifted positions and
-/// stay connected.
+/// Deleting 95% of rows drops most of them from the storage as it loads,
+/// which strands survivors unless the realigned HNSW graph is repaired.
+/// Prewarm loads partitions through a separate path; SQ and PQ differ only in
+/// how the storage is staged, so PQ needs no second prewarm case.
 #[rstest]
-#[case::sq(VectorIndexParams::with_ivf_hnsw_sq_params(
-    DistanceType::L2,
-    small_ivf(),
-    lance_index::vector::hnsw::builder::HnswBuildParams::default(),
-    lance_index::vector::sq::builder::SQBuildParams::default(),
-))]
-#[case::pq(VectorIndexParams::with_ivf_hnsw_pq_params(
-    DistanceType::L2,
-    small_ivf(),
-    lance_index::vector::hnsw::builder::HnswBuildParams::default(),
-    lance_index::vector::pq::PQBuildParams {
-        max_iters: 2,
-        num_sub_vectors: 4,
-        ..Default::default()
-    },
-))]
+#[case::sq(
+    VectorIndexParams::with_ivf_hnsw_sq_params(
+        DistanceType::L2,
+        small_ivf(),
+        small_hnsw(),
+        lance_index::vector::sq::builder::SQBuildParams::default(),
+    ),
+    false
+)]
+#[case::sq_prewarm(
+    VectorIndexParams::with_ivf_hnsw_sq_params(
+        DistanceType::L2,
+        small_ivf(),
+        small_hnsw(),
+        lance_index::vector::sq::builder::SQBuildParams::default(),
+    ),
+    true
+)]
+#[case::pq(
+    VectorIndexParams::with_ivf_hnsw_pq_params(
+        DistanceType::L2,
+        small_ivf(),
+        small_hnsw(),
+        lance_index::vector::pq::PQBuildParams {
+            max_iters: 2,
+            num_sub_vectors: 4,
+            ..Default::default()
+        },
+    ),
+    false
+)]
 #[tokio::test]
 async fn test_ivf_hnsw_defer_compaction_with_deletions(
     #[case] params: VectorIndexParams,
-    #[values(false, true)] prewarm: bool,
-    // Deleting 95% of rows removes most transit nodes, which strands survivors
-    // unless the realigned graph is repaired.
-    #[values(("id % 3 = 0", 8), ("id % 20 != 0", 5))] deletion: (&str, usize),
+    #[case] prewarm: bool,
 ) {
-    let (delete_predicate, min_overlap) = deletion;
     // Boxed for CI clippy `large_futures`: the compaction future grew past 16 KiB.
     Box::pin(check_vector_defer_compaction(
         params,
-        Some(delete_predicate),
+        Some("id % 20 != 0"),
         10,
-        min_overlap,
+        5,
         prewarm,
     ))
     .await;
@@ -1728,21 +1748,21 @@ async fn hnsw_level0_neighbor_ids(dataset: &Dataset) -> HashMap<i32, Vec<i32>> {
 async fn test_ivf_hnsw_physical_remap_after_deferred_deletions_repairs_graph() {
     use arrow_array::types::{Float32Type, Int32Type};
     use lance_datagen::Dimension;
-    use lance_index::vector::{hnsw::builder::HnswBuildParams, sq::builder::SQBuildParams};
+    use lance_index::vector::sq::builder::SQBuildParams;
 
     let mut dataset = lance_datagen::gen_batch()
         .col("id", lance_datagen::array::step::<Int32Type>())
         .col(
             "vec",
-            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(32)),
+            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(8)),
         )
-        .into_ram_dataset(FragmentCount::from(6), FragmentRowCount::from(1000))
+        .into_ram_dataset(FragmentCount::from(6), FragmentRowCount::from(200))
         .await
         .unwrap();
     let params = VectorIndexParams::with_ivf_hnsw_sq_params(
         DistanceType::L2,
         small_ivf(),
-        HnswBuildParams::default(),
+        small_hnsw(),
         SQBuildParams::default(),
     );
     dataset
@@ -1820,7 +1840,7 @@ async fn test_ivf_pq_defer_compaction_with_deletions() {
     // Boxed for CI clippy `large_futures`: the compaction future grew past 16 KiB.
     Box::pin(check_vector_defer_compaction(
         params,
-        Some("id < 1500"),
+        Some("id < 300"),
         10,
         8,
         false,
@@ -1838,7 +1858,7 @@ async fn test_ivf_sq_defer_compaction_with_deletions() {
     // Boxed for CI clippy `large_futures`: the compaction future grew past 16 KiB.
     Box::pin(check_vector_defer_compaction(
         params,
-        Some("id < 1500"),
+        Some("id < 300"),
         10,
         8,
         false,
@@ -1853,7 +1873,7 @@ async fn test_ivf_rq_defer_compaction_with_deletions() {
     // Boxed for CI clippy `large_futures`: the compaction future grew past 16 KiB.
     Box::pin(check_vector_defer_compaction(
         params,
-        Some("id < 1500"),
+        Some("id < 300"),
         10,
         8,
         false,

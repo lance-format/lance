@@ -2569,9 +2569,10 @@ mod tests {
         );
     }
 
-    /// A multivector dataset of `lengths.len()` rows in files of two rows: row
-    /// `i` holds `lengths[i]` 4-d vectors whose values are all `i`, or is null.
-    async fn multivector_rows(lengths: &[Option<usize>]) -> Dataset {
+    /// A multivector dataset of `lengths.len()` rows in files of
+    /// `rows_per_file` rows: row `i` holds `lengths[i]` 4-d vectors whose
+    /// values are all `i`, or is null.
+    async fn multivector_rows(lengths: &[Option<usize>], rows_per_file: usize) -> Dataset {
         let total = lengths.iter().flatten().sum::<usize>();
         let mut values = Vec::with_capacity(total * 4);
         for (row, len) in lengths.iter().enumerate() {
@@ -2592,7 +2593,7 @@ mod tests {
         let batch = RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap();
         InsertBuilder::new("memory://")
             .with_params(&WriteParams {
-                max_rows_per_file: 2,
+                max_rows_per_file: rows_per_file,
                 ..Default::default()
             })
             .execute(vec![batch])
@@ -2603,7 +2604,7 @@ mod tests {
     #[tokio::test]
     async fn test_estimate_multivector_vectors_per_row_is_the_mean() {
         let lengths: Vec<_> = (1..=10).map(Some).collect();
-        let dataset = multivector_rows(&lengths).await;
+        let dataset = multivector_rows(&lengths, 2).await;
         let n = estimate_multivector_vectors_per_row(&dataset, "mv", lengths.len(), None)
             .await
             .unwrap();
@@ -2621,7 +2622,7 @@ mod tests {
     ) {
         let mut lengths = vec![Some(100); 8];
         lengths.extend([None, Some(0)]);
-        let dataset = multivector_rows(&lengths).await;
+        let dataset = multivector_rows(&lengths, 2).await;
         let rows: Vec<usize> = rows.into_iter().collect();
         let fragment_ids = fragment_ids.as_deref();
         let num_rows = count_rows(&dataset, fragment_ids).await.unwrap();
@@ -2656,7 +2657,7 @@ mod tests {
     #[tokio::test]
     async fn test_maybe_sample_training_data_large_multivector_rows() {
         let vectors_per_row = LARGE_MULTIVECTOR_ROW_BYTES / 16;
-        let dataset = multivector_rows(&[Some(vectors_per_row); 4]).await;
+        let dataset = multivector_rows(&[Some(vectors_per_row); 4], 2).await;
         let sample = maybe_sample_training_data(&dataset, "mv", 1000, None)
             .await
             .unwrap();
@@ -2678,7 +2679,7 @@ mod tests {
         let mut lengths = vec![None; 4000];
         lengths.extend(vec![Some(0); 96 - full]);
         lengths.extend(vec![Some(vectors_per_row); full]);
-        let dataset = multivector_rows(&lengths).await;
+        let dataset = multivector_rows(&lengths, 256).await;
         for _ in 0..4 {
             let sample = maybe_sample_training_data(&dataset, "mv", vectors_per_row, None)
                 .await
@@ -2692,7 +2693,7 @@ mod tests {
     async fn test_estimate_multivector_vectors_per_row_skips_empty_rows() {
         let mut lengths = vec![None; 60];
         lengths.extend([Some(0), Some(0), Some(7), Some(7)]);
-        let dataset = multivector_rows(&lengths).await;
+        let dataset = multivector_rows(&lengths, 2).await;
         for _ in 0..8 {
             let n = estimate_multivector_vectors_per_row(&dataset, "mv", lengths.len(), None)
                 .await
