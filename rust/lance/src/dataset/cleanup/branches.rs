@@ -289,8 +289,6 @@ impl<'a> CleanupTask<'a> {
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
-        // Read the index section before a checkout, which may finalize a detached
-        // version and delete the staging copy this location names.
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,

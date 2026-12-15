@@ -286,6 +286,7 @@ impl CleanupRunResult {
 #[derive(Clone, Copy, Debug)]
 enum CleanupAction {
     Execute,
+    CascadePreflight,
     Explain { max_candidate_files: usize },
 }
 
@@ -297,6 +298,7 @@ impl CleanupAction {
     fn candidate_file_limit(self) -> Option<usize> {
         match self {
             Self::Execute => None,
+            Self::CascadePreflight => Some(0),
             Self::Explain {
                 max_candidate_files,
             } => Some(max_candidate_files),
@@ -708,16 +710,6 @@ impl<'a> CleanupTask<'a> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
         let tags = Arc::new(tags);
-        if self.action.deletes_files() && self.policy.clean_referenced_branches {
-            // A cascade removes descendants first. Simulate those removals so
-            // every participating branch and the parent finish inspection before
-            // the first delete, without collecting a list of candidate files.
-            let mut preview = self.clone();
-            preview.action = CleanupAction::Explain {
-                max_candidate_files: 0,
-            };
-            preview.run_with_tags(tags.clone()).boxed().await?;
-        }
         self.run_with_tags(tags).await
     }
 
@@ -776,7 +768,25 @@ impl<'a> CleanupTask<'a> {
                     })
                     .collect();
             }
-            if self.policy.clean_referenced_branches {
+            if self.policy.clean_referenced_branches && !cascade_candidates.is_empty() {
+                // Descendants are deleted first. Validate all participating snapshots
+                // before the first deletion, including the parent's expired versions.
+                if self.action.deletes_files() {
+                    let mut preview = self.clone();
+                    preview.action = CleanupAction::CascadePreflight;
+                    let simulated = preview
+                        .clean_referenced_branches(&cascade_candidates)
+                        .await?;
+                    preview
+                        .finish_cleanup(
+                            simulated,
+                            &referenced_branches,
+                            &expiring_sources,
+                            expiry.clone(),
+                            verification_threshold,
+                        )
+                        .await?;
+                }
                 let _phase = telemetry::PhaseTimer::start("cascade");
                 final_result.merge(
                     self.clean_referenced_branches(&cascade_candidates).await?,
@@ -785,6 +795,24 @@ impl<'a> CleanupTask<'a> {
             }
         }
 
+        self.finish_cleanup(
+            final_result,
+            &referenced_branches,
+            &expiring_sources,
+            expiry,
+            verification_threshold,
+        )
+        .await
+    }
+
+    async fn finish_cleanup(
+        &self,
+        mut final_result: CleanupRunResult,
+        referenced_branches: &[(String, u64)],
+        expiring_sources: &HashSet<u64>,
+        expiry: VersionExpiry,
+        verification_threshold: DateTime<Utc>,
+    ) -> Result<CleanupRunResult> {
         let current_branch = self.dataset.manifest.branch.as_deref();
         let tagged_versions = self
             .tags
@@ -808,8 +836,8 @@ impl<'a> CleanupTask<'a> {
             inspection = self
                 .retain_branch_lineage_files(
                     inspection,
-                    &referenced_branches,
-                    &expiring_sources,
+                    referenced_branches,
+                    expiring_sources,
                     &ignored_manifests,
                 )
                 .await?
@@ -835,7 +863,7 @@ impl<'a> CleanupTask<'a> {
             self.delete_unreferenced_files(inspection, verification_threshold)
                 .await?
         };
-        final_result.merge(deleted, candidate_file_limit);
+        final_result.merge(deleted, self.action.candidate_file_limit());
         Ok(final_result)
     }
 }

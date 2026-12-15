@@ -127,22 +127,14 @@ impl<'a> CleanupTask<'a> {
         retained: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<bool> {
-        // Only a staging path may need finalization. For final manifests, scan
-        // this physical snapshot even when another path has the same version.
-        let snapshot = if is_detached_version(manifest.version)
-            && location.path.extension() != Some("manifest")
-        {
-            self.dataset
-                .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
-                .await?
-        } else {
-            let table = self
-                .dataset
-                .table_view()
-                .open_manifest_at(manifest.clone(), location.clone())
-                .await?;
-            Dataset::from_table(table, self.dataset.session())
-        };
+        // Bind the exact snapshot already read. Resolving a detached version
+        // through its commit handler can finalize and delete its staging copy.
+        let table = self
+            .dataset
+            .table_view()
+            .open_manifest_at(manifest.clone(), location.clone())
+            .await?;
+        let snapshot = Dataset::from_table(table, self.dataset.session());
         self.inspect_managed_blobs(&snapshot, retained, inspection)
             .await
     }

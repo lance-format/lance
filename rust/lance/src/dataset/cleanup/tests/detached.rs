@@ -518,13 +518,13 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
     let dataset = Arc::new(
         InsertBuilder::new(uri.as_str())
             .with_params(&params(WriteMode::Create))
-            .execute(vec![id_batch(0)])
+            .execute(vec![managed_blob_batch()])
             .await
             .unwrap(),
     );
     let append = InsertBuilder::new(dataset.clone())
         .with_params(&params(WriteMode::Append))
-        .execute_uncommitted(vec![id_batch(100)])
+        .execute_uncommitted(vec![managed_blob_batch()])
         .await
         .unwrap();
     let detached = CommitBuilder::new(dataset.clone())
@@ -590,7 +590,7 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
         &staging
     };
     assert!(dataset.table_state.object_store.exists(kept).await.unwrap());
-    assert_eq!(scanned_rows(&latest, detached).await, 200);
+    assert_eq!(scanned_rows(&latest, detached).await, 4);
 }
 
 #[tokio::test]

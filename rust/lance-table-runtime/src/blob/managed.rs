@@ -155,8 +155,18 @@ pub async fn managed_column_references(
         .into_iter()
         .map(|field| BlobHandling::BlobsDescriptions.unload_if_needed(field))
         .collect();
+    // The session cache is scoped by URI and path, which can name different
+    // layouts on different stores. Cleanup deduplicates by store separately.
     let reader = fragment
-        .open_reader(file, Some(&projection), &FragReadConfig::default(), None)
+        .read_context()
+        .without_metadata_cache()
+        .open_reader(
+            fragment.metadata(),
+            file,
+            Some(&projection),
+            &FragReadConfig::default(),
+            None,
+        )
         .await?
         .ok_or_else(|| {
             Error::invalid_input(format!("Missing Blob field {field_id} in {}", file.path))
