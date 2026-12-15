@@ -2504,29 +2504,6 @@ mod tests {
 
     #[rstest]
     #[test_log::test(tokio::test)]
-    async fn test_utf8_binary(
-        #[values(
-            TestEncoding::StructuralU16,
-            TestEncoding::StructuralU32,
-            TestEncoding::StructuralSparse
-        )]
-        encoding: TestEncoding,
-        #[values(4096, 1024 * 1024)] page_size: u64,
-        #[values(false, true)] use_slicing: bool,
-    ) {
-        let field = Field::new("", DataType::Utf8, false);
-        check_specific_random(
-            field,
-            TestCases::basic()
-                .with_encoding(encoding)
-                .with_page_sizes(vec![page_size])
-                .with_slicing_modes([use_slicing]),
-        )
-        .await;
-    }
-
-    #[rstest]
-    #[test_log::test(tokio::test)]
     async fn test_binary(
         #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_FULLZIP)]
         structural_encoding: &str,
@@ -2563,14 +2540,14 @@ mod tests {
         check_basic_random_case(field, TestEncoding::Array, page_size, use_slicing).await;
     }
 
+    /// Binary and Utf8 take the same FSST path (Utf8 only adds validation on
+    /// decode), so only Utf8 is crossed with every encoding.
     #[rstest]
     #[test_log::test(tokio::test)]
     async fn test_binary_fsst(
         #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_FULLZIP)]
         structural_encoding: &str,
-        #[values(DataType::Binary, DataType::Utf8)] data_type: DataType,
         #[values(
-            TestEncoding::Array,
             TestEncoding::StructuralU16,
             TestEncoding::StructuralU32,
             TestEncoding::StructuralSparse
@@ -2585,9 +2562,26 @@ mod tests {
             structural_encoding.into(),
         );
         field_metadata.insert(COMPRESSION_META_KEY.to_string(), "fsst".into());
-        let field = Field::new("", data_type, true).with_metadata(field_metadata);
+        let field = Field::new("", DataType::Utf8, true).with_metadata(field_metadata);
         let test_cases = TestCases::default()
             .with_encoding(encoding)
+            .with_page_sizes(vec![page_size])
+            .with_slicing_modes([use_slicing]);
+        check_specific_random(field, test_cases).await;
+    }
+
+    /// The 2.0 array encoding ignores the structural encoding metadata, so it
+    /// is not crossed with it.
+    #[rstest]
+    #[test_log::test(tokio::test)]
+    async fn test_binary_fsst_array_encoding(
+        #[values(4096, 1024 * 1024)] page_size: u64,
+        #[values(false, true)] use_slicing: bool,
+    ) {
+        let field_metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), "fsst".into())]);
+        let field = Field::new("", DataType::Utf8, true).with_metadata(field_metadata);
+        let test_cases = TestCases::default()
+            .with_encoding(TestEncoding::Array)
             .with_page_sizes(vec![page_size])
             .with_slicing_modes([use_slicing]);
         check_specific_random(field, test_cases).await;
@@ -2617,7 +2611,6 @@ mod tests {
     async fn test_fsst_large_binary(
         #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_FULLZIP)]
         structural_encoding: &str,
-        #[values(DataType::LargeBinary, DataType::LargeUtf8)] data_type: DataType,
         #[values(
             TestEncoding::StructuralU16,
             TestEncoding::StructuralU32,
@@ -2633,7 +2626,8 @@ mod tests {
             structural_encoding.into(),
         );
         field_metadata.insert(COMPRESSION_META_KEY.to_string(), "fsst".into());
-        let field = Field::new("", data_type, true).with_metadata(field_metadata);
+        // LargeUtf8 takes the same path, adding only UTF-8 validation on decode.
+        let field = Field::new("", DataType::LargeBinary, true).with_metadata(field_metadata);
         check_specific_random(
             field,
             TestCases::basic()

@@ -1234,7 +1234,13 @@ impl PerValueCompressor for ValueEncoder {
 // public tests module because we share the PRIMITIVE_TYPES constant with fixed_size_list
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use arrow_array::{
         Array, ArrayRef, Decimal128Array, FixedSizeListArray, Int32Array, ListArray, NullArray,
@@ -1260,7 +1266,7 @@ mod tests {
         },
         format::metadata::compressive_encoding::Compression,
         testing::{
-            TestCases, TestEncoding, check_basic_random_case, check_round_trip_encoding_of_data,
+            TestCases, TestEncoding, check_round_trip_encoding_of_data, check_specific_random,
         },
     };
 
@@ -1416,7 +1422,26 @@ mod tests {
         let data_type =
             DataType::FixedSizeList(Arc::new(Field::new("", DataType::Int32, false)), 128);
         let field = Field::new("", data_type, false);
-        check_basic_random_case(field, encoding, page_size, use_slicing).await;
+        // Full-zip selection depends on the 512-byte value width, not the row
+        // count. 2,500 rows still fill more than one 1 MiB page.
+        let max_pages = Arc::new(AtomicUsize::new(0));
+        let max_pages_seen = max_pages.clone();
+        let test_cases = TestCases::default()
+            .with_num_rows(2500)
+            .with_range(0..50)
+            .with_range(1000..1300)
+            .with_indices(vec![0])
+            .with_indices(vec![2499])
+            .with_indices(vec![10, 1210, 2400])
+            .with_indices((100..300).step_by(3).collect())
+            .with_encoding(encoding)
+            .with_page_sizes(vec![page_size])
+            .with_slicing_modes([use_slicing])
+            .with_verify_column_pages(Arc::new(move |columns| {
+                max_pages_seen.fetch_max(columns[0].page_infos.len(), Ordering::Relaxed);
+            }));
+        check_specific_random(field, test_cases).await;
+        assert!(max_pages.load(Ordering::Relaxed) > 1);
     }
 
     #[rstest::rstest]

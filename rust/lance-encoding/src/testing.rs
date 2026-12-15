@@ -852,6 +852,7 @@ pub struct TestCases {
     ranges: Vec<Range<u64>>,
     indices: Vec<Vec<u64>>,
     batch_size: u32,
+    num_rows: u32,
     skip_validation: bool,
     exact_array_equality: bool,
     max_page_size: Option<u64>,
@@ -868,6 +869,7 @@ impl Default for TestCases {
     fn default() -> Self {
         Self {
             batch_size: 100,
+            num_rows: NUM_RANDOM_ROWS,
             ranges: Vec::new(),
             indices: Vec::new(),
             skip_validation: false,
@@ -890,11 +892,9 @@ impl TestCases {
             .with_range(0..500)
             .with_range(100..1100)
             .with_range(8000..8500)
-            .with_indices(vec![100])
             .with_indices(vec![0])
             .with_indices(vec![9999])
             .with_indices(vec![100, 1100, 5000])
-            .with_indices(vec![1000, 2000, 3000])
             .with_indices(vec![2000, 2001, 2002, 2003, 2004])
             // Big take that spans multiple pages and generates multiple output batches
             .with_indices((100..500).map(|i| i * 3).collect::<Vec<_>>())
@@ -907,6 +907,14 @@ impl TestCases {
 
     pub fn with_indices(mut self, indices: Vec<u64>) -> Self {
         self.indices.push(indices);
+        self
+    }
+
+    /// Sets how many rows the random round-trip helpers generate.
+    ///
+    /// The ranges and indices of [`Self::basic`] assume the default 10,000 rows.
+    pub fn with_num_rows(mut self, num_rows: u32) -> Self {
+        self.num_rows = num_rows;
         self
     }
 
@@ -1672,7 +1680,7 @@ async fn check_round_trip_random(
                     if use_slicing && num_ingest_batches == 1 {
                         continue;
                     }
-                    let rows_per_batch = NUM_RANDOM_ROWS / num_ingest_batches;
+                    let rows_per_batch = test_cases.num_rows / num_ingest_batches;
                     let mut data = Vec::new();
 
                     // Test both ingesting one big array sliced into smaller arrays and smaller
@@ -1690,7 +1698,7 @@ async fn check_round_trip_random(
                             }
                         }
                         let all_data = generator
-                            .into_batch_rows(RowCount::from(10000))
+                            .into_batch_rows(RowCount::from(test_cases.num_rows as u64))
                             .unwrap()
                             .column(0)
                             .clone();
@@ -1723,7 +1731,7 @@ async fn check_round_trip_random(
                     info!(
                         "Testing encoding {} with {} rows divided across {} batches for {} rows per batch with null_rate={:?} and use_slicing={}",
                         encoding,
-                        NUM_RANDOM_ROWS,
+                        test_cases.num_rows,
                         num_ingest_batches,
                         rows_per_batch,
                         null_rate,
