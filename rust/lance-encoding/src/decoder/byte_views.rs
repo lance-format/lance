@@ -19,7 +19,9 @@ use lance_core::{Error, Result};
 use super::{DecodePageTask, DecodedArray, StructuralDecodeArrayTask};
 use crate::repdef::CompositeRepDefUnraveler;
 
-pub(super) fn schema(input: &Schema) -> SchemaRef {
+/// Return the schema for a byte-view read, preserving metadata and nested fields.
+/// For example, a top-level LargeUtf8 field becomes Utf8View.
+pub fn schema(input: &Schema) -> SchemaRef {
     let fields = input
         .fields()
         .iter()

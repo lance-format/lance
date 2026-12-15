@@ -272,6 +272,7 @@ use crate::repdef::{CompositeRepDefUnraveler, RepDefUnraveler};
 use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 
 pub(crate) mod byte_views;
+pub use byte_views::schema as byte_view_schema;
 mod late_reads;
 
 pub(crate) use late_reads::LateReadGuard;

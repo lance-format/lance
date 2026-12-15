@@ -25,7 +25,7 @@ use lance_encoding::{
     decoder::{
         ColumnInfo, DecoderConfig, DecoderPlugins, ListReadMode, PageEncoding, PageInfo,
         ReadBatchTask, RequestedRows, ReusableStructuralScheduler, SchedulerDecoderConfig,
-        StructuralPageSchedulerPool, schedule_and_decode_blocking,
+        StructuralPageSchedulerPool, byte_view_schema, schedule_and_decode_blocking,
     },
     encoder::EncodedBatch,
 };
@@ -299,7 +299,7 @@ impl FileMetadataIndex {
     ) -> Result<Vec<Arc<ColumnInfo>>> {
         self.validate_column_indices(column_indices)?;
         let decode_column = versions::read_projection(self.version)?
-            .indexed_column_decoder()
+            .structural_column_decoder()
             .ok_or_else(|| {
                 Error::not_supported(format!(
                     "Indexed column metadata is unavailable for file version {}",
@@ -521,7 +521,7 @@ pub(crate) trait ReadProjection: Debug + Send + Sync {
         metadata_index: &FileMetadataIndex,
     ) -> Result<()>;
 
-    fn indexed_column_decoder(&self) -> Option<structural::DecodeColumn> {
+    fn structural_column_decoder(&self) -> Option<structural::DecodeColumn> {
         None
     }
 
@@ -2573,6 +2573,18 @@ impl DecodeEngine {
             ));
         }
         if mode == StreamMode::ByteViews {
+            // Files finalized without batches have no pages to build a scheduler from.
+            if plan.output_schema.is_none()
+                && plan.read_len == 0
+                && self.num_rows() == 0
+                && self.read_projection.structural_column_decoder().is_some()
+            {
+                params_to_requested_rows(&params, plan.read_len)?;
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    byte_view_schema(&plan.arrow_schema),
+                    futures::stream::empty(),
+                )));
+            }
             return Err(Error::not_supported(
                 "Byte views require a structural projection without blob descriptor expansion",
             ));

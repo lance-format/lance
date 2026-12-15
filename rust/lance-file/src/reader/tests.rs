@@ -4078,6 +4078,56 @@ async fn test_byte_budget_feedback_across_variable_pages(
 }
 
 #[tokio::test]
+async fn byte_views_project_empty_file() {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::UInt32, false),
+        Field::new("text", DataType::Utf8, true),
+    ]));
+    let fs = FsFixture::default();
+    let written = write_lance_file(
+        RecordBatchIterator::new([], schema),
+        &fs,
+        ConcreteFileVersion::V2_2,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::<DecoderPlugins>::default(), Default::default()).await;
+    let projection = ReaderProjection {
+        schema: Arc::new(written.schema.project(&["text"]).unwrap()),
+        column_indices: vec![1],
+    };
+    let mut stream = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::RangeFull,
+            4,
+            1,
+            Some(projection),
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.schema().as_ref(),
+        &ArrowSchema::new(vec![Field::new("text", DataType::Utf8View, true)])
+    );
+    assert!(stream.next().await.is_none());
+
+    let invalid = reader
+        .read_stream_with_byte_views(
+            ReadBatchParams::Range(0..1),
+            4,
+            1,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await;
+    assert!(matches!(
+        invalid,
+        Err(error @ lance_core::Error::InvalidInput { .. }) if error.to_string().contains("0 rows")
+    ));
+}
+
+#[tokio::test]
 async fn byte_view_ranges_cross_pages_and_batches() {
     let values = (0..48)
         .map(|row| format!("long string value {row:02}"))
