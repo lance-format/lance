@@ -642,8 +642,11 @@ async fn deep_clone_adopts_ordinary_sidecars_on_nested_base() {
         "lance-encoding:blob-dedicated-size-threshold".into(),
         "5".into(),
     );
-    let batch =
-        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), batch.columns().to_vec()).unwrap();
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        [("lance.blob.managed".into(), "false".into())].into(),
+    ));
+    let batch = RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
     let mut dataset = InsertBuilder::new(root.as_str())
         .with_params(&WriteParams {
             initial_bases: Some(vec![BasePath::new(
