@@ -873,7 +873,7 @@ fn chunk_offset_violation_error<T: Copy + Into<u64>>(offsets: &[T], chunk_len: u
 }
 
 /// Read and validate chunk-relative offsets for a whole chunk or a decoded prefix.
-fn checked_legacy_offsets<T: ArrowNativeType + Into<u64> + Ord>(
+pub(crate) fn checked_legacy_offsets<T: ArrowNativeType + Into<u64> + Ord>(
     data: &LanceBuffer,
     num_values: u64,
 ) -> Result<ScalarBuffer<T>> {
@@ -966,6 +966,13 @@ impl BinaryMiniBlockDecompressor {
 }
 
 impl MiniBlockDecompressor for BinaryMiniBlockDecompressor {
+    fn interleaved_binary_offset_bits(&self) -> Option<u8> {
+        match self.layout {
+            BinaryMiniBlockLayout::Legacy { bits_per_offset } => Some(bits_per_offset),
+            BinaryMiniBlockLayout::Generic { .. } => None,
+        }
+    }
+
     fn num_buffers(&self) -> usize {
         match self.layout {
             BinaryMiniBlockLayout::Legacy { .. } => 1,

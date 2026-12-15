@@ -9,7 +9,9 @@ mod staging;
 
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
+use super::{
+    CommitArtifacts, CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts,
+};
 use crate::dataset::blob::logical_blob_field;
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
@@ -1155,6 +1157,7 @@ impl UpdateJob {
     ) -> Result<UpdateResult> {
         let rows_updated = uncommitted.rows_updated;
         let affected_rows = uncommitted.affected_rows.clone();
+        let cleanup_fragments = uncommitted.new_fragments.clone();
         let Some(transaction) = build_update_transaction(uncommitted, dataset.table_view())? else {
             return Ok(UpdateResult {
                 new_dataset: dataset,
@@ -1165,6 +1168,7 @@ impl UpdateJob {
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(affected_rows)
             .with_inserted_row_count(0)
+            .with_artifacts(CommitArtifacts::new().with_data_fragments(cleanup_fragments))
             .execute(transaction)
             .await?;
 

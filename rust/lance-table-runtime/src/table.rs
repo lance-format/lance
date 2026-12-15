@@ -29,9 +29,8 @@ use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
 
-use crate::base::{has_any_entry, log_unregistered_base_scoped_options};
+use crate::base::{BaseObjectStores, has_any_entry, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::manifest::TaggedManifest;
@@ -124,11 +123,6 @@ pub struct CatchUpSnapshot {
     /// Raw index metadata from this publication, if it has an index section.
     pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
-
-/// The cell coalesces concurrent first resolutions into one build.
-/// Keyed by `(base_id, base_path)` so cloned manifest views that rebind the same
-/// `base_id` to a different bucket or URI cannot share an object store.
-type BaseObjectStores = Arc<Mutex<HashMap<(u32, String), Arc<OnceCell<Arc<ObjectStore>>>>>>;
 
 impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.
@@ -747,13 +741,12 @@ impl<'a> TableView<'a> {
         if need_io.is_empty() {
             return Ok(num_rows);
         }
-        let table = Arc::new(self.to_table());
-        let fragments: Vec<FileFragment> = need_io
-            .into_iter()
-            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
-            .collect();
-        stream::iter(fragments)
-            .map(|fragment| async move { fragment.live_rows().await })
+        let read_ctx = self.read_context();
+        stream::iter(need_io.into_iter().cloned())
+            .map(move |fragment| {
+                let read_ctx = read_ctx.clone();
+                async move { read_ctx.live_rows(&fragment).await }
+            })
             .buffer_unordered(16)
             .try_fold(num_rows, |total, rows| {
                 futures::future::ready(Ok(total + rows))
@@ -778,13 +771,12 @@ impl<'a> TableView<'a> {
         if need_io.is_empty() {
             return Ok(deleted_rows);
         }
-        let table = Arc::new(self.to_table());
-        let fragments: Vec<FileFragment> = need_io
-            .into_iter()
-            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
-            .collect();
-        stream::iter(fragments)
-            .map(|fragment| async move { fragment.count_deletions().await })
+        let read_ctx = self.read_context();
+        stream::iter(need_io.into_iter().cloned())
+            .map(move |fragment| {
+                let read_ctx = read_ctx.clone();
+                async move { read_ctx.count_deletions(&fragment).await }
+            })
             .buffer_unordered(self.state.object_store.io_parallelism())
             .try_fold(deleted_rows, |total, count| {
                 futures::future::ready(Ok(total + count))
