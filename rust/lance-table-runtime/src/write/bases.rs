@@ -402,6 +402,7 @@ pub async fn blob_base_resolver(
                 &store.store_prefix,
                 &path,
             )
+            .await?
         {
             nested.insert(base.id, reason);
         }

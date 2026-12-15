@@ -578,6 +578,7 @@ async fn managed_cleanup_aborts_on_legacy_non_payload_path(
     }
     let before = fixture.count_files().await.unwrap();
     let blobs = fixture.count_blob_files().await.unwrap();
+    let deletes = super::base_paths::count_deletes(&fixture);
     let error = dataset
         .cleanup(CleanupPolicy {
             clean_referenced_branches: cascade,
@@ -587,6 +588,7 @@ async fn managed_cleanup_aborts_on_legacy_non_payload_path(
         .await
         .unwrap_err();
     assert_contains!(error.to_string(), "outside the allowed payload namespace");
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
     assert_eq!(fixture.count_files().await.unwrap(), before);
     assert_eq!(fixture.count_blob_files().await.unwrap(), blobs);
     if !cascade {
@@ -875,11 +877,13 @@ async fn managed_cleanup_cascade_shares_scan_budget(#[case] action: CleanupActio
 #[tokio::test]
 async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     let fixture = MockDatasetFixture::try_new().unwrap();
+    let sibling = TempStrDir::default();
     let batch = managed_blob_batch();
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
         &fixture.dataset_path,
         Some(WriteParams {
+            initial_bases: Some(vec![BasePath::new(7, sibling.to_string(), None, false)]),
             store_params: Some(fixture.os_params()),
             data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
             ..Default::default()
@@ -887,7 +891,6 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     )
     .await
     .unwrap();
-    dataset.update_config([("version", "2")]).await.unwrap();
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let read_count = reads.clone();
     fixture.mock_store.policy.lock().unwrap().set_before_policy(
@@ -898,6 +901,12 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
             }
             Ok(())
         }),
+    );
+    dataset.update_config([("version", "2")]).await.unwrap();
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "commit read descriptors for a sibling base"
     );
     let mut task = CleanupTask::new(
         &dataset.cleanup(CleanupPolicy::default()),

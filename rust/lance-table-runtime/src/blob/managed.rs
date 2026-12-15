@@ -137,24 +137,67 @@ fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
     }))
 }
 
-pub fn nested_base_error(
+// Resolve links in existing ancestors even before the writer creates the leaf.
+async fn physical_directory(
+    store: &ObjectStore,
+    path: &Path,
+) -> Result<Option<std::path::PathBuf>> {
+    let mut ancestor = path.clone();
+    loop {
+        if let Some(mut directory) = store.canonicalize_local_path(&ancestor).await? {
+            directory.extend(
+                path.prefix_match(&ancestor)
+                    .unwrap()
+                    .map(|part| part.as_ref().to_owned()),
+            );
+            return Ok(Some(directory));
+        }
+        let Some(parent) = ancestor.parent() else {
+            return Ok(None);
+        };
+        ancestor = parent;
+    }
+}
+
+// Azure prefixes already encode container and account. This equivalence is
+// for overlap detection only and grants no read authority.
+pub fn storage_scheme(scheme: &str) -> &str {
+    match scheme {
+        "az" | "azure" | "abfs" | "abfss" => "az",
+        other => canonical_storage_scheme(other),
+    }
+}
+
+pub async fn nested_base_error(
     store: &ObjectStore,
     root: &Path,
     base: &BasePath,
     prefix: &str,
     path: &Path,
-) -> Option<String> {
+) -> Result<Option<String>> {
     fn identity(prefix: &str) -> (&str, &str) {
         let (scheme, location) = prefix.split_once('$').unwrap_or((prefix, ""));
-        (canonical_storage_scheme(scheme), location)
+        (storage_scheme(scheme), location)
     }
-    (path != root && path.prefix_matches(root) && identity(prefix) == identity(&store.store_prefix))
-        .then(|| {
-            format!(
-                "Managed blob base_id {} ({}) is nested inside table root /{root}",
-                base.id, base.path
-            )
-        })
+    let primary = identity(&store.store_prefix);
+    if identity(prefix) != primary {
+        return Ok(None);
+    }
+    let mut nested = path != root && path.prefix_matches(root);
+    if !nested
+        && primary.0 == "file"
+        && path != root
+        && let Some(root) = physical_directory(store, root).await?
+        && let Some(path) = physical_directory(store, path).await?
+    {
+        nested = path != root && path.starts_with(root);
+    }
+    Ok(nested.then(|| {
+        format!(
+            "Managed blob base_id {} ({}) is nested inside table root /{root}",
+            base.id, base.path
+        )
+    }))
 }
 
 // Prepared data files bypass the writer. A kind 5 descriptor can select a
@@ -163,7 +206,7 @@ pub fn nested_base_error(
 pub async fn validate_commit_bases(storage: TableStorage, manifest: &Manifest) -> Result<()> {
     let mut nested = HashMap::new();
     for (&id, base) in &manifest.base_paths {
-        if let Some(reason) = storage.nested_managed_base_error(base)? {
+        if let Some(reason) = storage.nested_managed_base_error(base).await? {
             nested.insert(id, reason);
         }
     }
@@ -186,6 +229,11 @@ pub async fn validate_commit_bases(storage: TableStorage, manifest: &Manifest) -
                         if let Some(reason) = base_id.and_then(|id| nested.get(&id)) {
                             return Err(Error::invalid_input(format!(
                                 "{reason}, blob_uri {uri:?}"
+                            )));
+                        }
+                        if !manifest.has_managed_blobs() {
+                            return Err(Error::invalid_input(format!(
+                                "Managed blob_uri {uri:?} requires lance.blob.managed=true"
                             )));
                         }
                         Ok(())
@@ -218,18 +266,21 @@ fn reference_error(
     ))
 }
 
-pub(super) fn validate_payload_path(
+async fn validate_payload_path(
+    checked: &mut HashSet<u32>,
     storage: &TableStorage,
     bases: &HashMap<u32, BasePath>,
     base_id: Option<u32>,
     uri: &str,
 ) -> Result<()> {
-    let result = (|| {
+    let result = async {
         let dataset_root = if let Some(id) = base_id {
             let base = bases.get(&id).ok_or_else(|| {
                 Error::invalid_input(format!("Managed blob references unknown base_id {id}"))
             })?;
-            if let Some(reason) = storage.nested_managed_base_error(base)? {
+            if checked.insert(id)
+                && let Some(reason) = storage.nested_managed_base_error(base).await?
+            {
                 return Err(Error::invalid_input(reason));
             }
             base.is_dataset_root
@@ -237,7 +288,8 @@ pub(super) fn validate_payload_path(
             true
         };
         lance_core::utils::blob::validate_managed_payload_path(uri, Some(dataset_root))
-    })();
+    }
+    .await;
     result.map_err(|error| reference_error(storage, bases, base_id, uri, error))
 }
 
@@ -262,9 +314,10 @@ pub async fn managed_column_references(
         },
     )
     .await?;
+    let mut checked = HashSet::new();
     for (id, uri) in &references {
         let ctx = fragment.read_context();
-        validate_payload_path(ctx.storage(), ctx.base_paths(), *id, uri)?;
+        validate_payload_path(&mut checked, ctx.storage(), ctx.base_paths(), *id, uri).await?;
     }
     Ok(references)
 }
@@ -352,6 +405,8 @@ async fn collect_managed_references(
     include_registered_sidecars: bool,
     mut external_base_ids: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
+    let storage = table.state.to_storage();
+    let mut checked = HashSet::new();
     let leaves = blob_leaf_paths(table.schema());
     let mut references = HashSet::new();
     if leaves.is_empty() {
@@ -364,7 +419,18 @@ async fn collect_managed_references(
                 let (addr, blob) = row?;
                 match blob {
                     StoredBlob::Managed { base_id, uri, .. } => {
-                        references.insert((locator.managed_base(base_id, addr)?, uri.to_owned()));
+                        // Ordinary sidecars may live on nested data bases. Validate
+                        // Managed references before merging the two sets.
+                        let id = locator.managed_base(base_id, addr)?;
+                        validate_payload_path(
+                            &mut checked,
+                            &storage,
+                            &table.manifest.base_paths,
+                            id,
+                            uri,
+                        )
+                        .await?;
+                        references.insert((id, uri.to_owned()));
                     }
                     StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. }
                         if include_registered_sidecars =>

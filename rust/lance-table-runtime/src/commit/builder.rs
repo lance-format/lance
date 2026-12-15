@@ -841,7 +841,7 @@ impl<'a> CommitBuilder<'a> {
     }
 
     async fn execute_attempt(
-        self,
+        mut self,
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: &mut ManifestPublication,
@@ -992,6 +992,15 @@ impl<'a> CommitBuilder<'a> {
         };
         *resolved_target = Some((object_store.clone(), base_path.clone()));
 
+        // Validation must see the same per-base bindings as the returned table.
+        if let CommitDestination::Table(dataset) = &mut self.dest
+            && let Some(extra) = &self.base_store_params
+        {
+            let state = &mut Arc::make_mut(dataset).state;
+            let params = state.base_store_params.get_or_insert_with(Default::default);
+            Arc::make_mut(params).extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+            state.clear_base_object_stores();
+        }
         let dest = match &self.dest {
             CommitDestination::Table(dataset) => CommitDestination::Table(dataset.clone()),
             CommitDestination::Uri(uri) => {
@@ -1171,6 +1180,8 @@ impl<'a> CommitBuilder<'a> {
                 hooks,
                 Some(publication),
                 source_table,
+                self.store_params.as_ref(),
+                self.base_store_params.as_deref(),
             )
             .await?
         };
@@ -1188,21 +1199,6 @@ impl<'a> CommitBuilder<'a> {
         match &self.dest {
             CommitDestination::Table(dataset) => {
                 let mut committed = dataset.as_ref().clone();
-                if let Some(extra_base_params) = &self.base_store_params {
-                    let mut merged = committed
-                        .state
-                        .base_store_params
-                        .as_deref()
-                        .cloned()
-                        .unwrap_or_default();
-                    merged.extend(
-                        extra_base_params
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone())),
-                    );
-                    committed.state.base_store_params = Some(Arc::new(merged));
-                    committed.state.clear_base_object_stores();
-                }
                 committed.set_manifest(Arc::new(manifest), manifest_location);
                 committed.state.session = session;
                 Ok(committed)

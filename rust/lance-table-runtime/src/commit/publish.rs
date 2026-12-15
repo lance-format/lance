@@ -521,7 +521,12 @@ async fn publish_manifest(
         }
     }
     lance_table::feature_flags::validate_data_overlay_files(manifest)?;
-    if manifest.has_managed_blobs() && !manifest.base_paths.is_empty() {
+    if !manifest.base_paths.is_empty()
+        && manifest
+            .schema
+            .fields_pre_order()
+            .any(|field| field.is_blob_v2())
+    {
         Box::pin(crate::blob::managed::validate_commit_bases(
             storage(),
             manifest,

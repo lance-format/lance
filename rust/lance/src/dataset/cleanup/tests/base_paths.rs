@@ -353,32 +353,32 @@ fn managed_descriptor_batch(base_id: Option<u32>) -> RecordBatch {
 async fn managed_write_rejects_nested_base(#[case] batch: RecordBatch, #[case] target: bool) {
     let root = TempStrDir::default();
     let nested = local_file_uri("file-object-store", &format!("{}/_blobs", root.as_str()));
-    let error = Dataset::write(
-        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-        root.as_str(),
-        Some(WriteParams {
+    let error = InsertBuilder::new(root.as_str())
+        .with_params(&WriteParams {
             initial_bases: Some(vec![BasePath::new(7, nested.clone(), None, false)]),
             target_bases: target.then_some(vec![7]),
             ..Default::default()
-        }),
-    )
-    .await
-    .unwrap_err();
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap_err();
     let message = error.to_string();
     assert_contains!(message.as_str(), "nested inside table root");
     assert_contains!(message, nested.as_str());
-    assert!(
-        !std::path::Path::new(root.as_str())
-            .join("_blobs/_blobs")
-            .exists()
-    );
+    assert_eq!(std::fs::read_dir(root.as_str()).unwrap().count(), 0);
 }
 
 #[rstest]
-#[case::implicit(None)]
-#[case::explicit(Some(7))]
+#[case::implicit(None, false, false)]
+#[case::explicit(Some(7), false, false)]
+#[case::stripped(Some(7), true, false)]
+#[cfg_attr(unix, case::symlink(Some(7), false, true))]
 #[tokio::test]
-async fn managed_commit_rejects_rebound_base(#[case] base_id: Option<u32>) {
+async fn managed_commit_rejects_rebound_base(
+    #[case] base_id: Option<u32>,
+    #[case] strip: bool,
+    #[case] alias: bool,
+) {
     let root = TempStrDir::default();
     let sibling = TempStrDir::default();
     let mut txn = InsertBuilder::new(root.as_str())
@@ -391,13 +391,31 @@ async fn managed_commit_rejects_rebound_base(#[case] base_id: Option<u32>) {
         .await
         .unwrap();
     let Operation::Overwrite {
+        schema,
         initial_bases: Some(bases),
         ..
     } = &mut txn.operation
     else {
         panic!("expected initial bases")
     };
-    let nested = format!("{}/sub", root.as_str());
+    if strip {
+        schema
+            .metadata
+            .remove(lance_table::feature_flags::MANAGED_BLOBS_META_KEY)
+            .unwrap();
+    }
+    let nested = format!("{}/_blobs", root.as_str());
+    #[cfg(unix)]
+    let nested = if alias {
+        std::fs::create_dir(&nested).unwrap();
+        let link = format!("{}/archive", sibling.as_str());
+        std::os::unix::fs::symlink(nested, &link).unwrap();
+        link
+    } else {
+        nested
+    };
+    #[cfg(not(unix))]
+    assert!(!alias);
     if base_id.is_none() {
         std::fs::rename(sibling.as_str(), &nested).unwrap();
     }
@@ -453,6 +471,112 @@ async fn branch_managed_payload_survives_cleanup_and_deep_clone(#[case] sibling:
     );
 }
 
+#[cfg(unix)]
+#[rstest]
+#[case::existing("")]
+#[case::missing_leaf("/pending")]
+#[tokio::test]
+async fn managed_write_rejects_symlink_into_table(#[case] suffix: &str) {
+    let dir = TempStrDir::default();
+    let root = format!("{dir}/table");
+    let archive = format!("{dir}/archive");
+    std::fs::create_dir_all(format!("{root}/_blobs")).unwrap();
+    std::os::unix::fs::symlink(format!("{root}/_blobs"), &archive).unwrap();
+    let error = InsertBuilder::new(root.as_str())
+        .with_params(&WriteParams {
+            initial_bases: Some(vec![BasePath::new(
+                7,
+                format!("{archive}{suffix}"),
+                None,
+                false,
+            )]),
+            target_bases: Some(vec![7]),
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![managed_blob_batch()])
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "nested inside table root");
+    assert_eq!(std::fs::read_dir(archive).unwrap().count(), 0);
+}
+
+#[rstest]
+#[case::external(external_descriptor_batch("receipt.blob"))]
+#[case::managed_sibling(managed_descriptor_batch(Some(8)))]
+#[tokio::test]
+async fn nested_data_base_accepts_independent_blob_references(#[case] batch: RecordBatch) {
+    let root = TempStrDir::default();
+    let sibling = TempStrDir::default();
+    let nested = format!("{root}/archive");
+    let dataset = InsertBuilder::new(root.as_str())
+        .with_params(&WriteParams {
+            initial_bases: Some(vec![
+                BasePath::new(7, nested, None, false),
+                BasePath::new(8, sibling.to_string(), None, false),
+            ]),
+            target_bases: Some(vec![7]),
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments()[0].files[0].base_id, Some(7));
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn deep_clone_adopts_ordinary_sidecars_on_nested_base() {
+    use lance_core::datatypes::BlobKind;
+    let root = TempStrDir::default();
+    let target = TempStrDir::default();
+    let batch = managed_blob_batch();
+    let mut fields = batch.schema().fields().to_vec();
+    Arc::make_mut(&mut fields[1]).metadata_mut().insert(
+        "lance-encoding:blob-dedicated-size-threshold".into(),
+        "5".into(),
+    );
+    let batch =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), batch.columns().to_vec()).unwrap();
+    let mut dataset = InsertBuilder::new(root.as_str())
+        .with_params(&WriteParams {
+            initial_bases: Some(vec![BasePath::new(
+                7,
+                format!("{root}/archive"),
+                None,
+                false,
+            )]),
+            target_bases: Some(vec![7]),
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+    let blobs = Arc::new(dataset.clone())
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    assert_eq!(blobs[0].as_ref().unwrap().kind(), BlobKind::Packed);
+    assert_eq!(blobs[1].as_ref().unwrap().kind(), BlobKind::Dedicated);
+    dataset
+        .update_schema_metadata([("lance.blob.managed", "true")])
+        .await
+        .unwrap();
+    let cloned = dataset
+        .deep_clone(target.as_str(), dataset.version_id(), None)
+        .await
+        .unwrap();
+    drop(root);
+    let blobs = Arc::new(cloned)
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    for (blob, bytes) in blobs.into_iter().zip([b"first".as_slice(), b"second"]) {
+        let blob = blob.unwrap();
+        assert_eq!(blob.kind(), BlobKind::Managed);
+        assert_eq!(blob.read().await.unwrap().as_ref(), bytes);
+    }
+}
+
 fn external_descriptor_batch(uri: &str) -> RecordBatch {
     let mut values = BlobDescriptorArrayBuilder::new("blob");
     values
@@ -483,7 +607,7 @@ async fn simulate_legacy_managed_reference(dataset: &Dataset) {
     store.put(&path, &bytes).await.unwrap();
 }
 
-fn count_deletes(fixture: &MockDatasetFixture) -> Arc<AtomicUsize> {
+pub(super) fn count_deletes(fixture: &MockDatasetFixture) -> Arc<AtomicUsize> {
     let deletes = Arc::new(AtomicUsize::new(0));
     let observed = deletes.clone();
     fixture.mock_store.policy.lock().unwrap().set_before_policy(
@@ -499,12 +623,30 @@ fn count_deletes(fixture: &MockDatasetFixture) -> Arc<AtomicUsize> {
 }
 
 #[rstest]
-#[case::bare("receipt.blob")]
-#[case::canonical("_blobs/01912345-6789-7000-8000-000000000000.blob")]
+#[case::bare("receipt.blob", false)]
+#[case::canonical("_blobs/01912345-6789-7000-8000-000000000000.blob", false)]
+#[cfg_attr(unix, case::symlink("_blobs/receipt.blob", true))]
 #[tokio::test]
-async fn cleanup_rejects_nested_managed_base_before_deletion(#[case] uri: &str) {
+async fn cleanup_rejects_nested_managed_base_before_deletion(
+    #[case] uri: &str,
+    #[case] alias: bool,
+) {
     let fixture = MockDatasetFixture::try_new().unwrap();
     let nested = format!("{}/_blobs", fixture.dataset_path);
+    let physical = std::path::Path::new(fixture.tmpdir.as_str()).join("my_db/_blobs");
+    let payload = physical.join(uri);
+    std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+    std::fs::write(&payload, b"receipt").unwrap();
+    #[cfg(unix)]
+    let nested = if alias {
+        let link = format!("{}/archive", fixture.tmpdir.as_str());
+        std::os::unix::fs::symlink(physical, &link).unwrap();
+        link
+    } else {
+        nested
+    };
+    #[cfg(not(unix))]
+    assert!(!alias);
     let batch = external_descriptor_batch(uri);
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
@@ -549,6 +691,7 @@ async fn cleanup_rejects_nested_managed_base_before_deletion(#[case] uri: &str) 
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
     assert_eq!(fixture.count_files().await.unwrap(), before);
     assert!(store.exists(&orphan).await.unwrap());
+    assert_eq!(std::fs::read(payload).unwrap(), b"receipt");
     let target = TempStrDir::default();
     let error = dataset
         .deep_clone(target.as_str(), dataset.version_id(), None)

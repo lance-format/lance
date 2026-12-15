@@ -420,10 +420,9 @@ impl BlobPreprocessor {
         Ok(())
     }
 
-    pub(crate) fn with_managed_base(mut self, base_id: Option<u32>, root: Path) -> Result<Self> {
-        self.validate_managed_base(base_id)?;
+    pub(crate) fn with_managed_base(mut self, base_id: Option<u32>, root: Path) -> Self {
         self.managed_base = Some((base_id, root));
-        Ok(self)
+        self
     }
 
     /// Record every managed payload object this preprocessor creates into
@@ -489,6 +488,7 @@ impl BlobPreprocessor {
     /// does not, so callers can reserve in row order and upload concurrently.
     fn reserve_dedicated(&mut self) -> Result<DedicatedUpload> {
         let (target, path) = if let Some((base_id, root)) = &self.managed_base {
+            self.validate_managed_base(*base_id)?;
             let (location, path) = new_managed_payload(
                 *base_id,
                 root,
@@ -540,6 +540,7 @@ impl BlobPreprocessor {
                 pack.writer.finish().await?;
             }
             let (address, path) = if let Some((base_id, root)) = &self.managed_base {
+                self.validate_managed_base(*base_id)?;
                 let (location, path) = new_managed_payload(
                     *base_id,
                     root,
@@ -724,6 +725,9 @@ impl BlobPreprocessor {
                 relative_path,
                 size,
             } => {
+                if let Some((id, _)) = &self.managed_base {
+                    self.validate_managed_base(*id)?;
+                }
                 let path = root.parts().chain(relative_path.parts()).collect();
                 if !check_length_with_get {
                     let actual_size = self.object_store.size(&path).await?;

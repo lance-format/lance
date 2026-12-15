@@ -213,10 +213,11 @@ impl Table {
             ));
         }
 
+        let mut resolver = None;
         let mut preprocessor = if has_blob || blob_ids.is_some() {
             let data_dir = self.view().data_file_dir_for_base(target.base_id)?;
             let object_store = self.object_store(target.base_id).await?;
-            let external_base_resolver = blob_v2_external_base_resolver(
+            resolver = blob_v2_external_base_resolver(
                 Some(self),
                 &WriteParams::default(),
                 target.schema.as_ref(),
@@ -228,7 +229,7 @@ impl Table {
                     data_dir,
                     target.data_file_key().to_string(),
                     target.schema.as_ref(),
-                    external_base_resolver,
+                    resolver.clone(),
                     false,
                     ExternalBlobMode::Reference,
                     self.session().store_registry(),
@@ -242,7 +243,7 @@ impl Table {
         };
         let root = self.view().blob_base_path(target.base_id)?;
         if managed && let Some(writer) = preprocessor.take() {
-            preprocessor = Some(writer.with_managed_base(target.base_id, root.clone())?);
+            preprocessor = Some(writer.with_managed_base(target.base_id, root.clone()));
         }
 
         let file_name = format!("{}.part", generate_random_filename());
@@ -253,7 +254,7 @@ impl Table {
         let mut writer = V2WriterAdapter::new(
             file_versions::create_writer(
                 target.version,
-                store.create(&path).await?,
+                super::file::create_blob_data_writer(&store, &path, resolver.as_deref()).await?,
                 target.schema.as_ref().clone(),
                 file_writer_options,
             )?,
