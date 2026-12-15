@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
@@ -10,15 +11,18 @@ use lance_core::{
     Error, ROW_ADDR, Result,
     datatypes::{BlobHandling, BlobV2Layout, Field as LanceField, Schema},
 };
+use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::{ObjectStore, canonical_storage_scheme};
 use lance_io::stream::SendableRecordBatchStream;
+use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
+use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
 use super::{BlobDescriptor, BlobDescriptorArrayBuilder};
 use crate::optimize::budget::ActiveBatchReservation;
-use crate::{FileFragment, FragReadConfig, Table};
-use lance_table::format::DataFile;
+use crate::{FileFragment, FragReadConfig, FragmentReadContext, Table, TableStorage};
 
 #[doc(hidden)]
 pub fn field_contains_blob(field: &LanceField) -> bool {
@@ -59,13 +63,14 @@ pub fn stored_blob_rows<'a>(
         .column_by_name(ROW_ADDR)
         .ok_or_else(|| Error::internal("Missing row addresses during Blob descriptor scan"))?
         .as_primitive::<UInt64Type>();
-    stored_blob_slots(batch, ancestry, addresses.values().iter().copied())
+    stored_blob_slots(batch, ancestry, addresses.values().iter().copied(), None)
 }
 
 fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
     batch: &'a RecordBatch,
     ancestry: &[&LanceField],
     addresses: I,
+    physical: Option<(&'a FragmentReadContext, Option<u32>)>,
 ) -> Result<impl Iterator<Item = Result<(u64, StoredBlob<'a>)>> + Send + use<'a, I>> {
     let (root, children) = ancestry
         .split_first()
@@ -117,27 +122,123 @@ fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
         Error::internal("Expected a Blob descriptor struct during reference scan")
     })?;
     Ok(rows.filter_map(move |(row, addr)| {
-        StoredBlob::parse(values, row)
-            .transpose()
-            .map(|value| value.map(|blob| (addr, blob)))
+        StoredBlob::parse_with_context(values, row, |id, uri, error| match physical {
+            Some((ctx, file_base)) => reference_error(
+                ctx.storage(),
+                ctx.base_paths(),
+                id.or(file_base),
+                uri,
+                error,
+            ),
+            None => error,
+        })
+        .transpose()
+        .map(|value| value.map(|blob| (addr, blob)))
     }))
 }
 
-pub(super) fn validate_payload_path(table: &Table, base_id: Option<u32>, uri: &str) -> Result<()> {
-    let is_dataset_root = match base_id {
-        None => true,
-        Some(id) => {
-            table
-                .manifest
-                .base_paths
-                .get(&id)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!("Managed blob references unknown base_id {id}"))
-                })?
-                .is_dataset_root
+pub fn nested_base_error(
+    store: &ObjectStore,
+    root: &Path,
+    base: &BasePath,
+    prefix: &str,
+    path: &Path,
+) -> Option<String> {
+    fn identity(prefix: &str) -> (&str, &str) {
+        let (scheme, location) = prefix.split_once('$').unwrap_or((prefix, ""));
+        (canonical_storage_scheme(scheme), location)
+    }
+    (path != root && path.prefix_matches(root) && identity(prefix) == identity(&store.store_prefix))
+        .then(|| {
+            format!(
+                "Managed blob base_id {} ({}) is nested inside table root /{root}",
+                base.id, base.path
+            )
+        })
+}
+
+// Prepared data files bypass the writer. A kind 5 descriptor can select a
+// different base from its file, so only inspect columns when a binding is
+// nested. Ordinary data and External descriptors may still use that binding.
+pub async fn validate_commit_bases(storage: TableStorage, manifest: &Manifest) -> Result<()> {
+    let mut nested = HashMap::new();
+    for (&id, base) in &manifest.base_paths {
+        if let Some(reason) = storage.nested_managed_base_error(base)? {
+            nested.insert(id, reason);
         }
+    }
+    if nested.is_empty() {
+        return Ok(());
+    }
+    let context = FragmentReadContext::from_manifest(Arc::new(storage), Arc::new(manifest.clone()));
+    let leaves = blob_leaf_paths(&manifest.schema);
+    for fragment in manifest.fragments.iter() {
+        for file in fragment.referenced_lance_files() {
+            if !matches!(
+                file.file_version()?,
+                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+            ) {
+                continue;
+            }
+            for (id, _) in &leaves {
+                if file.fields.contains(id) {
+                    visit_managed_column(&context, fragment, file, *id, |base_id, uri| {
+                        if let Some(reason) = base_id.and_then(|id| nested.get(&id)) {
+                            return Err(Error::invalid_input(format!(
+                                "{reason}, blob_uri {uri:?}"
+                            )));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reference_error(
+    storage: &TableStorage,
+    bases: &HashMap<u32, BasePath>,
+    id: Option<u32>,
+    uri: &str,
+    error: Error,
+) -> Error {
+    let binding = match id {
+        None => format!("primary base {}", storage.uri),
+        Some(id) => format!(
+            "base_id {id} ({})",
+            bases.get(&id).map_or("unknown", |base| base.path.as_str())
+        ),
     };
-    lance_core::utils::blob::validate_managed_payload_path(uri, Some(is_dataset_root))
+    Error::invalid_input(format!(
+        "Table {} {binding}, Managed blob_uri {uri:?}: {error}. Please rewrite the affected references to use the canonical layout before cleanup or deep clone.",
+        storage.uri
+    ))
+}
+
+pub(super) fn validate_payload_path(
+    storage: &TableStorage,
+    bases: &HashMap<u32, BasePath>,
+    base_id: Option<u32>,
+    uri: &str,
+) -> Result<()> {
+    let result = (|| {
+        let dataset_root = if let Some(id) = base_id {
+            let base = bases.get(&id).ok_or_else(|| {
+                Error::invalid_input(format!("Managed blob references unknown base_id {id}"))
+            })?;
+            if let Some(reason) = storage.nested_managed_base_error(base)? {
+                return Err(Error::invalid_input(reason));
+            }
+            base.is_dataset_root
+        } else {
+            true
+        };
+        lance_core::utils::blob::validate_managed_payload_path(uri, Some(dataset_root))
+    })();
+    result.map_err(|error| reference_error(storage, bases, base_id, uri, error))
 }
 
 /// Read every physical slot in one descriptor column. Opening the file directly
@@ -149,7 +250,33 @@ pub async fn managed_column_references(
     file: &DataFile,
     field_id: i32,
 ) -> Result<HashSet<(Option<u32>, String)>> {
-    let mut projection = fragment.schema().project_by_ids(&[field_id], true);
+    let mut references = HashSet::new();
+    visit_managed_column(
+        fragment.read_context(),
+        fragment.metadata(),
+        file,
+        field_id,
+        |base_id, uri| {
+            references.insert((base_id, uri.to_owned()));
+            Ok(())
+        },
+    )
+    .await?;
+    for (id, uri) in &references {
+        let ctx = fragment.read_context();
+        validate_payload_path(ctx.storage(), ctx.base_paths(), *id, uri)?;
+    }
+    Ok(references)
+}
+
+async fn visit_managed_column(
+    context: &FragmentReadContext,
+    fragment: &Fragment,
+    file: &DataFile,
+    field_id: i32,
+    mut visit: impl FnMut(Option<u32>, &str) -> Result<()>,
+) -> Result<()> {
+    let mut projection = context.schema().project_by_ids(&[field_id], true);
     projection.fields = projection
         .fields
         .into_iter()
@@ -157,11 +284,10 @@ pub async fn managed_column_references(
         .collect();
     // The session cache is scoped by URI and path, which can name different
     // layouts on different stores. Cleanup deduplicates by store separately.
-    let reader = fragment
-        .read_context()
+    let reader = context
         .without_metadata_cache()
         .open_reader(
-            fragment.metadata(),
+            fragment,
             file,
             Some(&projection),
             &FragReadConfig::default(),
@@ -172,7 +298,7 @@ pub async fn managed_column_references(
             Error::invalid_input(format!("Missing Blob field {field_id} in {}", file.path))
         })?;
     if reader.is_legacy_blob(field_id) {
-        return Ok(HashSet::new());
+        return Ok(());
     }
     let leaves = blob_leaf_paths(&projection);
     let [(_, ancestry)] = leaves.as_slice() else {
@@ -183,18 +309,20 @@ pub async fn managed_column_references(
     let mut tasks = reader
         .read_all_tasks(1024, reader.projection().clone())
         .await?;
-    let mut references = HashSet::new();
     while let Some(task) = tasks.next().await {
         let batch = task.task.await?;
-        for slot in stored_blob_slots(&batch, ancestry, 0..batch.num_rows() as u64)? {
+        for slot in stored_blob_slots(
+            &batch,
+            ancestry,
+            0..batch.num_rows() as u64,
+            Some((context, file.base_id)),
+        )? {
             if let (_, StoredBlob::Managed { base_id, uri, .. }) = slot? {
-                let base_id = base_id.or(file.base_id);
-                validate_payload_path(fragment.table(), base_id, uri)?;
-                references.insert((base_id, uri.to_owned()));
+                visit(base_id.or(file.base_id), uri)?;
             }
         }
     }
-    Ok(references)
+    Ok(())
 }
 
 /// Discover referenced objects from stored descriptors without reading payloads.

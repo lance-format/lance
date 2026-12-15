@@ -1069,8 +1069,9 @@ mod tests {
         // 6. Multi-Base ManagedWithBase (2 registered bases written across fragments -> fixed-width!).
         {
             let dir = TempStrDir::default();
-            let base1_dir = std::path::Path::new(dir.as_str()).join("base1");
-            let base2_dir = std::path::Path::new(dir.as_str()).join("base2");
+            let bases = TempStrDir::default();
+            let base1_dir = std::path::Path::new(bases.as_str()).join("base1");
+            let base2_dir = std::path::Path::new(bases.as_str()).join("base2");
             std::fs::create_dir_all(&base1_dir).unwrap();
             std::fs::create_dir_all(&base2_dir).unwrap();
             let field = blob_field("blob", false).with_metadata(HashMap::from([

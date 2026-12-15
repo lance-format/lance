@@ -242,7 +242,7 @@ impl Table {
         };
         let root = self.view().blob_base_path(target.base_id)?;
         if managed && let Some(writer) = preprocessor.take() {
-            preprocessor = Some(writer.with_managed_base(target.base_id, root.clone()));
+            preprocessor = Some(writer.with_managed_base(target.base_id, root.clone())?);
         }
 
         let file_name = format!("{}.part", generate_random_filename());

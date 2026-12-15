@@ -278,9 +278,10 @@ pub async fn copy_blob_columns_with_initial_lock(
     target.state.clear_base_object_stores();
     target.manifest = Arc::new(manifest.clone());
     let mut copies = HashMap::new();
+    let storage = source.state.to_storage();
     for (id, uri) in references {
+        super::managed::validate_payload_path(&storage, &source.manifest.base_paths, id, &uri)?;
         let root = source.view().blob_base_path(id)?;
-        super::managed::validate_payload_path(source, id, &uri)?;
         let path = join_base_and_relative_path(&root, &uri)?;
         // Local objects keep their relative address, so their data files can be
         // copied verbatim. Registered bases may contain colliding object names.

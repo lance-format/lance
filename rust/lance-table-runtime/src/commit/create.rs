@@ -375,6 +375,10 @@ pub(super) async fn commit_new_dataset_with_publication(
     let mut submitted = false;
     let mut initial_publication = InitialManifestPublication::Unverified;
     let result = write_manifest_file_for_transaction(
+        || {
+            crate::TableStorage::simple(Arc::new(object_store.clone()), base_path.clone(), uri)
+                .with_store_registry(session.store_registry())
+        },
         object_store,
         commit_handler.as_ref(),
         base_path,

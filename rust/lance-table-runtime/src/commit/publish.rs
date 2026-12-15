@@ -365,6 +365,13 @@ pub async fn write_manifest_file(
         config,
         naming_scheme,
         transaction,
+        || {
+            crate::TableStorage::simple(
+                std::sync::Arc::new(object_store.clone()),
+                base_path.clone(),
+                base_path.to_string(),
+            )
+        },
         None,
         may_change_schema,
         hooks,
@@ -379,6 +386,7 @@ pub async fn write_manifest_file(
 /// Sets `submitted` only after the manifest has passed local validation.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_manifest_file_for_transaction(
+    storage: impl FnOnce() -> crate::TableStorage,
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
@@ -402,6 +410,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         config,
         naming_scheme,
         transaction,
+        storage,
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
         hooks,
@@ -419,6 +428,7 @@ async fn publish_manifest(
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
+    storage: impl FnOnce() -> crate::TableStorage,
     attempted: Option<(
         &Transaction,
         &mut bool,
@@ -511,6 +521,13 @@ async fn publish_manifest(
         }
     }
     lance_table::feature_flags::validate_data_overlay_files(manifest)?;
+    if manifest.has_managed_blobs() && !manifest.base_paths.is_empty() {
+        Box::pin(crate::blob::managed::validate_commit_bases(
+            storage(),
+            manifest,
+        ))
+        .await?;
+    }
 
     validate_non_reusable_field_id_flags(manifest).map_err(CommitError::OtherError)?;
     finalize_manifest_storage_version(manifest)?;

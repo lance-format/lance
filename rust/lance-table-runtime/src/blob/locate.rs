@@ -97,6 +97,14 @@ impl<'a> StoredBlob<'a> {
     /// descriptor with a nonzero position, and a `position + size` that
     /// overflows `u64`.
     pub fn parse(descriptions: &'a StructArray, row: usize) -> Result<Option<Self>> {
+        Self::parse_with_context(descriptions, row, |_, _, error| error)
+    }
+
+    pub(super) fn parse_with_context(
+        descriptions: &'a StructArray,
+        row: usize,
+        managed_error: impl FnOnce(Option<u32>, &str, Error) -> Error,
+    ) -> Result<Option<Self>> {
         let kinds = descriptions.column(0).as_primitive::<UInt8Type>();
         if descriptions.is_null(row) || kinds.is_null(row) {
             return Ok(None);
@@ -151,9 +159,11 @@ impl<'a> StoredBlob<'a> {
                 size,
             },
             BlobKind::Managed | BlobKind::ManagedWithBase => {
-                validate_managed_reference(uri, position, size)?;
+                let base_id = (kind == BlobKind::ManagedWithBase).then_some(blob_id);
+                validate_managed_reference(uri, position, size)
+                    .map_err(|error| managed_error(base_id, uri, error))?;
                 Self::Managed {
-                    base_id: (kind == BlobKind::ManagedWithBase).then_some(blob_id),
+                    base_id,
                     uri,
                     position,
                     size,

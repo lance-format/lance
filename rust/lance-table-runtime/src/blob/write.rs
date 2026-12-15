@@ -410,9 +410,20 @@ impl BlobPreprocessor {
         self
     }
 
-    pub(crate) fn with_managed_base(mut self, base_id: Option<u32>, root: Path) -> Self {
+    fn validate_managed_base(&self, base_id: Option<u32>) -> Result<()> {
+        if let Some(id) = base_id
+            && let Some(resolver) = &self.external_base_resolver
+            && let Some(reason) = resolver.nested_managed_bases.get(&id)
+        {
+            return Err(Error::invalid_input(reason.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_managed_base(mut self, base_id: Option<u32>, root: Path) -> Result<Self> {
+        self.validate_managed_base(base_id)?;
         self.managed_base = Some((base_id, root));
-        self
+        Ok(self)
     }
 
     /// Record every managed payload object this preprocessor creates into
@@ -1068,6 +1079,7 @@ impl BlobPreprocessor {
                         } else {
                             self.managed_base.as_ref().and_then(|(id, _)| *id)
                         };
+                        self.validate_managed_base(base_id)?;
                         let is_dataset_root = base_id.is_none_or(|id| {
                             self.external_base_resolver.as_ref()
                                 .is_none_or(|resolver| resolver.is_dataset_root(id))

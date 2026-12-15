@@ -225,6 +225,7 @@ async fn do_commit_detached_transaction(
         *publication = ManifestPublication::Unknown;
         let mut submitted = false;
         let result = write_manifest_file_for_transaction(
+            || dataset.state.to_storage(),
             object_store,
             commit_handler,
             &dataset.state.base,

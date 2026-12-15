@@ -173,6 +173,38 @@ impl TableStorage {
         )))
     }
 
+    pub(crate) fn nested_managed_base_error(&self, base: &BasePath) -> Result<Option<String>> {
+        let path = base.extract_path(self.store_registry.clone())?;
+        if path == self.base || !path.prefix_matches(&self.base) {
+            return Ok(None);
+        }
+        // A new table can register an independent authority before the
+        // caller supplies read credentials for it. Comparing locations
+        // does not require opening or authorizing a read of that store.
+        let params = matching_base_params(&base.path, self.base_store_params.as_deref())?;
+        let options = if let Some(params) = &params {
+            params.storage_options()
+        } else if is_same_registered_base_authority(
+            &self.uri,
+            self.initial_storage_options(),
+            &base.path,
+        )? {
+            self.initial_storage_options()
+        } else {
+            return Ok(None);
+        };
+        let prefix = self
+            .store_registry
+            .calculate_object_store_prefix(&base.path, options)?;
+        Ok(crate::blob::managed::nested_base_error(
+            &self.object_store,
+            &self.base,
+            base,
+            &prefix,
+            &path,
+        ))
+    }
+
     pub(crate) fn validate_base_paths(&self, base_paths: &HashMap<u32, BasePath>) -> Result<()> {
         for base_path in base_paths.values() {
             self.resolve_base_binding(base_path)?;

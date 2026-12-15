@@ -718,7 +718,7 @@ where
         )
     {
         preprocessor = preprocessor
-            .with_managed_base(base_id, base_dir.clone())
+            .with_managed_base(base_id, base_dir.clone())?
             .with_created_payloads(created_blob_payloads);
     }
     Ok(Box::new(V2WriterAdapter::new(

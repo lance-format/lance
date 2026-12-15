@@ -331,96 +331,241 @@ async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
     assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
 }
 
-#[rstest]
-#[case::recorded_path(str::to_string)]
-#[case::file_object_store_scheme(|dir: &str| local_file_uri("file-object-store", dir))]
-#[tokio::test]
-async fn cleanup_keeps_then_reclaims_a_branch_blob_on_a_nested_base(
-    #[case] base_uri: fn(&str) -> String,
-) {
-    let uri = TempStrDir::default();
-    let payload = b"receipt";
-    let blob_dir = format!("{}/_blobs", uri.as_str());
-    std::fs::create_dir_all(format!("{blob_dir}/_blobs")).unwrap();
-    std::fs::write(format!("{blob_dir}/_blobs/receipt.blob"), payload).unwrap();
-    let blob_base = base_uri(&blob_dir);
-
+fn managed_descriptor_batch(base_id: Option<u32>) -> RecordBatch {
     let mut values = BlobDescriptorArrayBuilder::new("blob");
     values
         .push(BlobDescriptor::Managed {
-            base_id: Some(7),
+            base_id,
             uri: "_blobs/receipt.blob".to_string(),
             offset: 0,
-            size: payload.len() as u64,
+            size: 7,
         })
         .unwrap();
     let (field, column) = values.finish().unwrap().into_parts();
-    let schema = Arc::new(managed_blob_schema(vec![field]));
-    let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
-    let mut parent = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
-        uri.as_str(),
+    RecordBatch::try_new(Arc::new(managed_blob_schema(vec![field])), vec![column]).unwrap()
+}
+
+#[rstest]
+#[case::generated(managed_blob_batch(), true)]
+#[case::implicit(managed_descriptor_batch(None), true)]
+#[case::explicit(managed_descriptor_batch(Some(7)), false)]
+#[tokio::test]
+async fn managed_write_rejects_nested_base(#[case] batch: RecordBatch, #[case] target: bool) {
+    let root = TempStrDir::default();
+    let nested = local_file_uri("file-object-store", &format!("{}/_blobs", root.as_str()));
+    let error = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        root.as_str(),
         Some(WriteParams {
-            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
-            initial_bases: Some(vec![BasePath::new(7, blob_base, None, false)]),
+            initial_bases: Some(vec![BasePath::new(7, nested.clone(), None, false)]),
+            target_bases: target.then_some(vec![7]),
             ..Default::default()
         }),
     )
     .await
-    .unwrap();
-    parent
-        .create_branch("branch", parent.version_id(), None)
+    .unwrap_err();
+    let message = error.to_string();
+    assert_contains!(message.as_str(), "nested inside table root");
+    assert_contains!(message, nested.as_str());
+    assert!(
+        !std::path::Path::new(root.as_str())
+            .join("_blobs/_blobs")
+            .exists()
+    );
+}
+
+#[rstest]
+#[case::implicit(None)]
+#[case::explicit(Some(7))]
+#[tokio::test]
+async fn managed_commit_rejects_rebound_base(#[case] base_id: Option<u32>) {
+    let root = TempStrDir::default();
+    let sibling = TempStrDir::default();
+    let mut txn = InsertBuilder::new(root.as_str())
+        .with_params(&WriteParams {
+            initial_bases: Some(vec![BasePath::new(7, sibling.to_string(), None, false)]),
+            target_bases: base_id.is_none().then_some(vec![7]),
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![managed_descriptor_batch(base_id)])
         .await
         .unwrap();
+    let Operation::Overwrite {
+        initial_bases: Some(bases),
+        ..
+    } = &mut txn.operation
+    else {
+        panic!("expected initial bases")
+    };
+    let nested = format!("{}/sub", root.as_str());
+    if base_id.is_none() {
+        std::fs::rename(sibling.as_str(), &nested).unwrap();
+    }
+    bases[0].path = nested.clone();
+    let error = CommitBuilder::new(root.as_str())
+        .execute(txn)
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "nested inside table root");
+    assert_contains!(error.to_string(), nested.as_str());
+    assert!(Dataset::open(root.as_str()).await.is_err());
+}
 
-    let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
-    let parent = Dataset::write(
-        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
-        Arc::new(parent),
+#[rstest]
+#[case::ancestor(false)]
+#[case::sibling(true)]
+#[tokio::test]
+async fn branch_managed_payload_survives_cleanup_and_deep_clone(#[case] sibling: bool) {
+    let temp = TempStrDir::default();
+    let root = format!("{}/table", temp.as_str());
+    let batch = managed_blob_batch();
+    let mut parent = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        root.as_str(),
         Some(WriteParams {
-            mode: WriteMode::Overwrite,
+            initial_bases: sibling
+                .then(|| vec![BasePath::new(7, format!("{root}-objects"), None, false)]),
+            target_bases: sibling.then_some(vec![7]),
             ..Default::default()
         }),
     )
     .await
     .unwrap();
+    let mut child = parent
+        .create_branch("child", parent.version_id(), None)
+        .await
+        .unwrap();
+    parent.delete("id >= 0").await.unwrap();
     clean_every_old_version_in(&parent).await;
-
-    let branch = parent.checkout_branch("branch").await.unwrap();
-    let values = Arc::new(branch)
+    let target = TempStrDir::default();
+    let cloned = child
+        .deep_clone(target.as_str(), child.version_id(), None)
+        .await
+        .unwrap();
+    drop(temp);
+    let blobs = Arc::new(cloned)
         .take_blobs_by_indices(&[0], "blob")
         .await
         .unwrap();
     assert_eq!(
-        values[0].as_ref().unwrap().read().await.unwrap().as_ref(),
-        payload
+        blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"first"
     );
+}
 
-    let mut parent = Dataset::open(uri.as_str()).await.unwrap();
-    let receipt = parent
+fn external_descriptor_batch(uri: &str) -> RecordBatch {
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    values
+        .push(BlobDescriptor::External {
+            base_id: 7,
+            uri: uri.to_string(),
+            offset: 0,
+            size: 7,
+        })
+        .unwrap();
+    let (field, column) = values.finish().unwrap().into_parts();
+    let schema = Arc::new(managed_blob_schema(vec![field]));
+    RecordBatch::try_new(schema, vec![column]).unwrap()
+}
+
+// Simulate an old writer by changing only the kind in a single packed V2.2 row.
+async fn simulate_legacy_managed_reference(dataset: &Dataset) {
+    use lance_core::datatypes::BlobKind;
+    assert!(dataset.manifest.has_managed_blobs());
+    let store = &dataset.table_state.object_store;
+    let path = dataset
+        .data_dir()
+        .join(dataset.fragments()[0].files[0].path.as_str());
+    let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
+    let kind = &mut bytes[size_of::<u32>()];
+    assert_eq!(*kind, BlobKind::External as u8);
+    *kind = BlobKind::ManagedWithBase as u8;
+    store.put(&path, &bytes).await.unwrap();
+}
+
+fn count_deletes(fixture: &MockDatasetFixture) -> Arc<AtomicUsize> {
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let observed = deletes.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "count_deletes",
+        Arc::new(move |op, _| {
+            if op.contains("delete") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }),
+    );
+    deletes
+}
+
+#[rstest]
+#[case::bare("receipt.blob")]
+#[case::canonical("_blobs/01912345-6789-7000-8000-000000000000.blob")]
+#[tokio::test]
+async fn cleanup_rejects_nested_managed_base_before_deletion(#[case] uri: &str) {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let nested = format!("{}/_blobs", fixture.dataset_path);
+    let batch = external_descriptor_batch(uri);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(WriteParams {
+            initial_bases: Some(vec![BasePath::new(7, nested.clone(), None, false)]),
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            store_params: Some(fixture.os_params()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    simulate_legacy_managed_reference(&dataset).await;
+    let store = &dataset.table_state.object_store;
+    let orphan = dataset
         .table_state
         .base
         .clone()
         .join("_blobs")
-        .join("_blobs")
-        .join("receipt.blob");
-    parent.delete_branch("branch").await.unwrap();
-    clean_every_old_version_in(&parent).await;
-    assert!(
-        !parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap(),
-        "cleanup retained {receipt}"
-    );
+        .join("orphan.blob");
+    store.put(&orphan, b"orphan").await.unwrap();
+    let deletes = count_deletes(&fixture);
+    let before = fixture.count_files().await.unwrap();
+    let error = dataset
+        .cleanup(expire_below(dataset.version_id(), true))
+        .execute()
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    for detail in [
+        dataset.uri(),
+        "base_id 7",
+        &nested,
+        uri,
+        "nested inside table root",
+        "rewrite",
+        "canonical layout",
+    ] {
+        assert_contains!(message.as_str(), detail);
+    }
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.count_files().await.unwrap(), before);
+    assert!(store.exists(&orphan).await.unwrap());
+    let target = TempStrDir::default();
+    let error = dataset
+        .deep_clone(target.as_str(), dataset.version_id(), None)
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "nested inside table root");
+    assert!(Dataset::open(target.as_str()).await.is_err());
 }
 
+#[rstest]
+#[case::bare_on_sibling("receipt.blob", false)]
+#[case::canonical_on_nested_base("_blobs/receipt.blob", true)]
 #[tokio::test]
-async fn cascade_rejects_bare_blob_uri_on_nested_base_in_expired_child_before_deletion() {
-    use lance_core::datatypes::BlobKind;
-
+async fn cascade_rejects_invalid_managed_reference_in_expired_child_before_deletion(
+    #[case] uri: &str,
+    #[case] nested: bool,
+) {
     let fixture = MockDatasetFixture::try_new().unwrap();
     let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
     let mut parent = Dataset::write(
@@ -437,43 +582,22 @@ async fn cascade_rejects_bare_blob_uri_on_nested_base_in_expired_child_before_de
         .create_branch_and_load(&mut parent, "child", (None, None))
         .await
         .unwrap();
+    let child_uri = child.uri().to_string();
+    let base = format!(
+        "{}/_blobs",
+        if nested {
+            &child_uri
+        } else {
+            &fixture.dataset_path
+        }
+    );
     let child = Arc::new(child)
-        .add_bases(
-            vec![BasePath::new(
-                7,
-                format!("{}/_blobs", fixture.dataset_path),
-                None,
-                false,
-            )],
-            None,
-        )
+        .add_bases(vec![BasePath::new(7, base.clone(), None, false)], None)
         .await
         .unwrap();
-    let store = &parent.table_state.object_store;
-    let receipt = parent
-        .table_state
-        .base
-        .clone()
-        .join("_blobs")
-        .join("receipt.blob");
-    store.put(&receipt, b"receipt").await.unwrap();
-
-    // A bare filename is valid for an External descriptor. Simulate an old
-    // Managed writer by changing only the kind in the single packed V2.2 row.
-    let mut values = BlobDescriptorArrayBuilder::new("blob");
-    values
-        .push(BlobDescriptor::External {
-            base_id: 7,
-            uri: "receipt.blob".to_string(),
-            offset: 0,
-            size: 7,
-        })
-        .unwrap();
-    let (field, column) = values.finish().unwrap().into_parts();
-    let schema = Arc::new(managed_blob_schema(vec![field]));
-    let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+    let batch = external_descriptor_batch(uri);
     let child = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
         Arc::new(child),
         Some(WriteParams {
             mode: WriteMode::Overwrite,
@@ -483,16 +607,7 @@ async fn cascade_rejects_bare_blob_uri_on_nested_base_in_expired_child_before_de
     )
     .await
     .unwrap();
-    assert!(child.manifest.has_managed_blobs());
-    let path = child
-        .data_dir()
-        .join(child.fragments()[0].files[0].path.as_str());
-    let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
-    let kind = &mut bytes[size_of::<u32>()]; // Skip the packed row length.
-    assert_eq!(*kind, BlobKind::External as u8);
-    *kind = BlobKind::ManagedWithBase as u8;
-    store.put(&path, &bytes).await.unwrap();
-
+    simulate_legacy_managed_reference(&child).await;
     let mut child = Dataset::write(
         RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
         Arc::new(child),
@@ -511,17 +626,7 @@ async fn cascade_rejects_bare_blob_uri_on_nested_base_in_expired_child_before_de
         .await
         .unwrap();
     parent.update_config([("revision", "2")]).await.unwrap();
-    let deletes = Arc::new(AtomicUsize::new(0));
-    let observed = deletes.clone();
-    fixture.mock_store.policy.lock().unwrap().set_before_policy(
-        "count_deletes",
-        Arc::new(move |op, _| {
-            if op.contains("delete") {
-                observed.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(())
-        }),
-    );
+    let deletes = count_deletes(&fixture);
     let before = fixture.count_files().await.unwrap();
     let error = parent
         .cleanup(CleanupPolicy {
@@ -531,10 +636,14 @@ async fn cascade_rejects_bare_blob_uri_on_nested_base_in_expired_child_before_de
         .execute()
         .await
         .unwrap_err();
-    assert_contains!(
-        error.to_string(),
-        "Managed blob_uri \"receipt.blob\" is outside the allowed payload namespace"
-    );
+    let reason = if nested {
+        "nested inside table root"
+    } else {
+        "outside the allowed payload namespace"
+    };
+    for detail in [&child_uri, "base_id 7", &base, uri, reason, "rewrite"] {
+        assert_contains!(error.to_string(), detail);
+    }
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
     assert_eq!(fixture.count_files().await.unwrap(), before);
 }

@@ -1214,6 +1214,7 @@ async fn commit_transaction_inner(
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;
         let result = write_manifest_file_for_transaction(
+            || dataset.state.to_storage(),
             object_store,
             commit_handler,
             &dataset.state.base,

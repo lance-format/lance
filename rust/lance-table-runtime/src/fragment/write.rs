@@ -25,9 +25,9 @@ use crate::write::schema::{
     validate_external_blob_write_params, validate_format_and_blob_schema,
 };
 use crate::write::{
-    SeedCollector, TargetBaseInfo, WriteMode, WriteParams, WriterOptions,
-    blob_v2_external_base_resolver, open_writer, validate_and_resolve_target_bases_with_primary,
-    validate_row_limits, write_fragments_direct, writes_blob_v2,
+    SeedCollector, TargetBaseInfo, WriteMode, WriteParams, WriterOptions, open_writer,
+    validate_and_resolve_target_bases_with_primary, validate_row_limits, write_fragments_direct,
+    writes_blob_v2,
 };
 use crate::{Table, TableBuilder};
 
@@ -318,7 +318,13 @@ impl<'a> FragmentCreateBuilder<'a> {
         // The dataset's writer, not a raw file writer: it carries the version's
         // write policies, such as preparing Blob v2 columns for the encoders.
         let external_base_resolver = if writes_blob_v2(version) {
-            blob_v2_external_base_resolver(existing_dataset.as_ref(), &params, &schema).await?
+            crate::write::bases::blob_base_resolver(
+                existing_dataset.as_ref(),
+                &params,
+                &schema,
+                Some((&object_store, &base_path)),
+            )
+            .await?
         } else {
             None
         };

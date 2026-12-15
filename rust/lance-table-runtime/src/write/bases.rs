@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::{Error, Result, datatypes::Schema};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_table::format::BasePath;
 use object_store::path::Path;
 
@@ -331,27 +331,6 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
     Ok(Some(bases_info))
 }
 
-fn append_external_base_candidate(
-    base_path: &BasePath,
-    store_prefix: String,
-    extracted_path: Path,
-    store_params: ObjectStoreParams,
-    candidates: &mut Vec<ExternalBaseCandidate>,
-    seen_base_ids: &mut HashSet<u32>,
-) {
-    if base_path.is_dataset_root {
-        return;
-    }
-    if seen_base_ids.insert(base_path.id) {
-        candidates.push(ExternalBaseCandidate {
-            base_id: base_path.id,
-            store_prefix,
-            base_path: extracted_path,
-            store_params,
-        });
-    }
-}
-
 fn write_store_params_for_base<S>(
     params: &WriteParamsWithSession<S>,
     base_path: &BasePath,
@@ -373,76 +352,70 @@ fn write_store_params_for_base<S>(
     }
 }
 
-async fn append_external_initial_bases(
-    initial_bases: Option<&Vec<BasePath>>,
-    store_registry: Arc<ObjectStoreRegistry>,
-    params: &WriteParams,
-    candidates: &mut Vec<ExternalBaseCandidate>,
-    seen_base_ids: &mut HashSet<u32>,
-) -> Result<()> {
-    if let Some(initial_bases) = initial_bases {
-        for base_path in initial_bases {
-            let store_params = write_store_params_for_base(params, base_path);
-            let (store, extracted_path) = ObjectStore::from_uri_and_params(
-                store_registry.clone(),
-                &base_path.path,
-                &store_params,
-            )
-            .await?;
-            append_external_base_candidate(
-                base_path,
-                store.store_prefix.clone(),
-                extracted_path,
-                store_params,
-                candidates,
-                seen_base_ids,
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn build_external_base_resolver(
+#[doc(hidden)]
+pub async fn blob_v2_external_base_resolver(
     dataset: Option<&Table>,
     params: &WriteParams,
-) -> Result<ExternalBaseResolver> {
+    schema: &Schema,
+) -> Result<Option<Arc<ExternalBaseResolver>>> {
+    let owner = dataset.map(|table| (table.state.object_store.as_ref(), &table.state.base));
+    blob_base_resolver(dataset, params, schema, owner).await
+}
+
+pub async fn blob_base_resolver(
+    dataset: Option<&Table>,
+    params: &WriteParams,
+    schema: &Schema,
+    owner: Option<(&ObjectStore, &Path)>,
+) -> Result<Option<Arc<ExternalBaseResolver>>> {
+    if !schema.fields_pre_order().any(|field| field.is_blob_v2()) {
+        return Ok(None);
+    }
     let store_registry = dataset
-        .map(|ds| ds.session().store_registry())
+        .map(|table| table.session().store_registry())
         .unwrap_or_else(|| params.store_registry());
-
-    let mut seen_base_ids = HashSet::new();
-    let mut candidates = vec![];
-
-    if let Some(dataset) = dataset {
-        for base_path in dataset.manifest.base_paths.values() {
-            let store_params = dataset.store_params_for_base(Some(base_path));
-            let (store, extracted_path) = ObjectStore::from_uri_and_params(
-                store_registry.clone(),
-                &base_path.path,
-                &store_params,
+    let existing = dataset.into_iter().flat_map(|table| {
+        table
+            .manifest
+            .base_paths
+            .values()
+            .map(move |base| (base, table.store_params_for_base(Some(base))))
+    });
+    let initial = params
+        .initial_bases
+        .iter()
+        .flatten()
+        .map(|base| (base, write_store_params_for_base(params, base)));
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let mut nested = HashMap::new();
+    let bindings = existing.chain(initial).collect::<Vec<_>>();
+    for (base, store_params) in bindings {
+        let (store, path) =
+            ObjectStore::from_uri_and_params(store_registry.clone(), &base.path, &store_params)
+                .await?;
+        if let Some((primary, root)) = owner
+            && let Some(reason) = crate::blob::managed::nested_base_error(
+                primary,
+                root,
+                base,
+                &store.store_prefix,
+                &path,
             )
-            .await?;
-            append_external_base_candidate(
-                base_path,
-                store.store_prefix.clone(),
-                extracted_path,
+        {
+            nested.insert(base.id, reason);
+        }
+        if !base.is_dataset_root && seen.insert(base.id) {
+            candidates.push(ExternalBaseCandidate {
+                base_id: base.id,
+                store_prefix: store.store_prefix.clone(),
+                base_path: path,
                 store_params,
-                &mut candidates,
-                &mut seen_base_ids,
-            );
+            });
         }
     }
-
-    append_external_initial_bases(
-        params.initial_bases.as_ref(),
-        store_registry.clone(),
-        params,
-        &mut candidates,
-        &mut seen_base_ids,
-    )
-    .await?;
-
     let mut resolver = ExternalBaseResolver::new(candidates, store_registry);
+    resolver.nested_managed_bases = nested;
     resolver.unregistered_external_blob_policy = dataset
         .map(|dataset| dataset.state.session.as_ref())
         .or(params.session.as_deref())
@@ -453,22 +426,7 @@ async fn build_external_base_resolver(
         .flat_map(|dataset| dataset.manifest.base_paths.keys().copied())
         .chain(params.initial_bases.iter().flatten().map(|base| base.id))
         .collect();
-    Ok(resolver)
-}
-
-#[doc(hidden)]
-pub async fn blob_v2_external_base_resolver(
-    dataset: Option<&Table>,
-    params: &WriteParams,
-    schema: &Schema,
-) -> Result<Option<Arc<ExternalBaseResolver>>> {
-    if schema.fields_pre_order().any(|field| field.is_blob_v2()) {
-        Ok(Some(Arc::new(
-            build_external_base_resolver(dataset, params).await?,
-        )))
-    } else {
-        Ok(None)
-    }
+    Ok(Some(Arc::new(resolver)))
 }
 
 #[derive(Clone)]

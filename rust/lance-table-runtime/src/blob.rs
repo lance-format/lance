@@ -8,7 +8,7 @@ mod external;
 mod file;
 #[doc(hidden)]
 pub mod locate;
-mod managed;
+pub(crate) mod managed;
 mod materialize;
 mod prepared;
 mod read;
