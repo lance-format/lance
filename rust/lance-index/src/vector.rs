@@ -535,6 +535,22 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         1
     }
 
+    /// Whether sequential partition search preloads its probe range ahead of
+    /// awaiting a pending prefilter (e.g. request-planned coalesced reads).
+    #[doc(hidden)]
+    fn preloads_partitions(&self) -> bool {
+        false
+    }
+
+    /// Count how many of `partition_ids` are provably absent from all cache tiers
+    /// right now using side-effect-free residency peeks (no hit/miss accounting, no
+    /// eviction recency updates), stopping early once `stop_at` cold partitions are
+    /// found. Partitions with uncertain residency are conservatively treated as warm.
+    #[doc(hidden)]
+    async fn count_cold_partitions(&self, _partition_ids: &[u32], _stop_at: usize) -> usize {
+        0
+    }
+
     /// Prepare a query and index pair for the partition-search stage.
     ///
     /// Decorators can transform the query once and return their wrapped index,
