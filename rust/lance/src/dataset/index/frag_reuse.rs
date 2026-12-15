@@ -148,16 +148,16 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         return Ok(());
     };
 
-    // A tagged history is trimmed through its own derivation, which also prunes
-    // superseded segments and rebases onto concurrent commits.
-    if frag_reuse_index_meta.index_version != 0 {
-        return cleanup_tagged_frag_reuse_index(dataset).await;
-    }
-
     let format = HistoryFormat::of(
         frag_reuse_index_meta.index_version,
         dataset.manifest.uses_stable_row_ids(),
     )?;
+    // A tagged history is trimmed through its own derivation, which also prunes
+    // superseded segments and rebases onto concurrent commits.
+    if format == HistoryFormat::Tagged {
+        return cleanup_tagged_frag_reuse_index(dataset).await;
+    }
+
     // Raw content, not `FragReuseIndexDetails`: decoding the details drops
     // records this version cannot interpret, which must refuse the trim.
     let content = load_raw_frag_reuse_content(dataset, frag_reuse_index_meta).await?;
