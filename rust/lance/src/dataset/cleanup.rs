@@ -53,7 +53,6 @@ pub mod retention;
 mod telemetry;
 
 use branches::cascade_branch_task;
-use cache_reclamation::ExpiredManifest;
 pub(crate) use deletion::calculate_duration;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
 use expiry::VersionExpiry;
@@ -73,7 +72,7 @@ use lance_core::{
 use lance_io::object_store::ObjectStore;
 use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
-    io::commit::ManifestNamingScheme,
+    io::commit::{ManifestLocation, ManifestNamingScheme},
 };
 use object_store::path::Path;
 use std::{
@@ -380,7 +379,7 @@ struct CleanupInspection {
     // Completed scans have already added their paths to the sets below. Keep
     // only whether they found owner paths, not another copy of all references.
     managed_scans: HashMap<ManagedScanKey, Arc<OnceCell<bool>>>,
-    old_manifests: HashMap<Path, ExpiredManifest>,
+    old_manifests: HashMap<Path, ManifestLocation>,
     /// Store records to retire once their manifests are gone, by version;
     /// see `CommitHandler::forget_version`.
     retired_records: HashMap<u64, String>,
@@ -813,14 +812,12 @@ impl<'a> CleanupTask<'a> {
             ));
         }
 
-        let stale_versions = cache_reclamation::stale_versions(&inspection);
         let deleted = {
             let _phase = telemetry::PhaseTimer::start("delete");
             self.delete_unreferenced_files(inspection, verification_threshold)
                 .await?
         };
         final_result.merge(deleted, candidate_file_limit);
-        self.invalidate_stale_version_caches(&stale_versions).await;
         Ok(final_result)
     }
 }

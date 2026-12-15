@@ -7,8 +7,7 @@ use super::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
 use super::telemetry;
 use super::{
-    CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
-    DeleteExecution, ExpiredManifest,
+    CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask, DeleteExecution,
 };
 use crate::dataset::refs::REFS_DIR;
 use chrono::{DateTime, Utc};
@@ -19,6 +18,7 @@ use lance_core::utils::tracing::{
 };
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -307,17 +307,16 @@ impl<'a> CleanupTask<'a> {
             })
             .boxed();
 
-        let old_manifests = inspection.old_manifests.clone();
-        let manifest_files = stream::iter(old_manifests)
-            .map(|(path, expired)| async move {
+        let manifest_files = stream::iter(inspection.old_manifests.values())
+            .map(|expired| async move {
                 let size_bytes = expired_manifest_size(
                     &self.dataset.table_state.object_store,
-                    &path,
-                    expired.size_bytes,
+                    &expired.path,
+                    expired.size,
                 )
                 .await?;
                 Ok::<CleanupFile, Error>(CleanupFile {
-                    path,
+                    path: expired.path.clone(),
                     kind: CleanupFileKind::Manifest,
                     unverified: false,
                     size_bytes,
@@ -494,6 +493,7 @@ impl<'a> CleanupTask<'a> {
 
         let cleanup_result = cleanup_result.into_inner().unwrap();
         if deletes_files {
+            self.invalidate_stale_version_caches(&inspection).await;
             telemetry::record_removals(&cleanup_result.stats);
         }
 
@@ -530,7 +530,7 @@ impl<'a> CleanupTask<'a> {
         store: &ObjectStore,
         execution: Arc<DeleteExecution>,
         concurrency: usize,
-        old_manifests: &HashMap<Path, ExpiredManifest>,
+        old_manifests: &HashMap<Path, ManifestLocation>,
         cleanup_result: &Mutex<CleanupRunResult>,
         undeleted_manifest_versions: &Mutex<HashSet<u64>>,
         candidate_file_limit: Option<usize>,
@@ -623,7 +623,7 @@ impl<'a> CleanupTask<'a> {
         file: CleanupFile,
         store: &ObjectStore,
         execution: &DeleteExecution,
-        old_manifests: &HashMap<Path, ExpiredManifest>,
+        old_manifests: &HashMap<Path, ManifestLocation>,
         cleanup_result: &Mutex<CleanupRunResult>,
         undeleted_manifest_versions: &Mutex<HashSet<u64>>,
         candidate_file_limit: Option<usize>,

@@ -156,6 +156,60 @@ async fn cleanup_evicts_stale_version_caches() {
     assert_eq!(dataset.count_rows(None).await.unwrap(), expected_rows);
 }
 
+#[rstest]
+#[tokio::test]
+async fn cleanup_reclaims_only_expired_manifest_transactions(
+    #[values(false, true)] delete_unverified: bool,
+) {
+    use crate::session::caches::ManifestTransactionKey;
+
+    let uri = format!("shared-memory://cleanup_transactions_{delete_unverified}");
+    let mut writer = Dataset::write(some_batch(), &uri, None).await.unwrap();
+    writer.append(some_batch(), None).await.unwrap();
+    // Resolve both generations through storage, since a writer may lack the listing ETag.
+    let old = DatasetBuilder::from_uri(&uri)
+        .with_session(writer.session.clone())
+        .with_version(1)
+        .load()
+        .await
+        .unwrap();
+    let live = DatasetBuilder::from_uri(&uri)
+        .with_session(writer.session.clone())
+        .load()
+        .await
+        .unwrap();
+    let state = &live.table_state;
+    let cache = &state.metadata_cache;
+    let old_key =
+        ManifestTransactionKey::new(&state.object_store, old.manifest_location()).unwrap();
+    let live_key =
+        ManifestTransactionKey::new(&state.object_store, live.manifest_location()).unwrap();
+    let old_txn = old.read_transaction().await.unwrap().unwrap();
+    let live_txn = live.read_transaction().await.unwrap().unwrap();
+    assert_eq!(
+        cache.get_with_key(&old_key).await.unwrap().uuid,
+        old_txn.uuid
+    );
+    assert_eq!(
+        cache.get_with_key(&live_key).await.unwrap().uuid,
+        live_txn.uuid
+    );
+
+    let cleanup = live.cleanup(expire_below(2, delete_unverified));
+    assert_eq!(cleanup.explain().await.unwrap().stats.old_versions, 1);
+    assert!(cache.get_with_key(&old_key).await.is_some());
+    assert_eq!(cleanup.execute().await.unwrap().old_versions, 1);
+    assert!(cache.get_with_key(&old_key).await.is_none());
+    assert_eq!(
+        cache.get_with_key(&live_key).await.unwrap().uuid,
+        live_txn.uuid
+    );
+    assert_eq!(
+        live.read_transaction().await.unwrap().unwrap().uuid,
+        live_txn.uuid
+    );
+}
+
 /// The row id index lives in the dataset's *index* cache (its insertion path,
 /// `get_row_id_index_with`, passes `&dataset.index_cache`), so cleanup must
 /// invalidate it there. Invalidation that still targeted the metadata cache

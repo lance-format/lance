@@ -8,7 +8,7 @@ use super::expiry::{
 };
 use super::locations::remove_prefix;
 use super::telemetry;
-use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest};
+use super::{BaseDataReferences, CleanupInspection, CleanupTask};
 use crate::dataset::TRANSACTIONS_DIR;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
@@ -80,6 +80,15 @@ pub(super) async fn read_listed_manifest(
             (location, read)
         }
         read => (location, read),
+    }
+}
+
+impl CleanupInspection {
+    fn expire_manifest(&mut self, mut location: ManifestLocation) {
+        if let Some(identity) = location.identity.take() {
+            self.retired_records.insert(location.version, identity);
+        }
+        self.old_manifests.insert(location.path.clone(), location);
     }
 }
 
@@ -254,19 +263,7 @@ impl<'a> CleanupTask<'a> {
         // must also be read so all of their files join the working set.
         if self.policy.delete_unverified && expiry.is_expired_by_version(location.version) {
             let mut inspection = inspection.lock().unwrap();
-            inspection.old_manifests.insert(
-                location.path.clone(),
-                ExpiredManifest {
-                    version: location.version,
-                    size_bytes: location.size,
-                    e_tag: location.e_tag.clone(),
-                },
-            );
-            if let Some(identity) = location.identity {
-                inspection
-                    .retired_records
-                    .insert(location.version, identity);
-            }
+            inspection.expire_manifest(location);
             // The commit time stays unknown, which is safe because `delete_unverified`
             // lists without a cutoff.
             telemetry::record_manifest("skipped");
@@ -370,21 +367,10 @@ impl<'a> CleanupTask<'a> {
         )?;
         let commit_ts = manifest.timestamp();
         if !in_working_set {
-            inspection.old_manifests.insert(
-                location.path.clone(),
-                ExpiredManifest {
-                    version: manifest.version,
-                    // Carried from the listing so the delete phase need not HEAD
-                    // every manifest just to report bytes removed.
-                    size_bytes: location.size,
-                    e_tag: location.e_tag.clone(),
-                },
-            );
-            if let Some(identity) = location.identity.clone() {
-                inspection
-                    .retired_records
-                    .insert(manifest.version, identity);
-            }
+            inspection.expire_manifest(ManifestLocation {
+                version: manifest.version,
+                ..location
+            });
             match inspection.latest_deleted_manifest_time {
                 Some(ts) if commit_ts <= ts => {}
                 _ => inspection.latest_deleted_manifest_time = Some(commit_ts),

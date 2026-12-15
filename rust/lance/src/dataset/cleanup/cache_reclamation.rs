@@ -4,29 +4,8 @@
 //! Reclaim session-cache entries whose dataset versions cleanup removes.
 
 use super::{CleanupInspection, CleanupTask};
-use crate::session::caches::{ManifestKey, RowAddrMaskKey, TransactionKey};
+use crate::session::caches::{ManifestKey, ManifestTransactionKey, RowAddrMaskKey};
 use crate::session::index_caches::RowIdIndexKey;
-
-/// A manifest that has aged out and is queued for deletion.
-#[derive(Clone, Debug)]
-pub(super) struct ExpiredManifest {
-    pub(super) version: u64,
-    /// Size from the manifest listing. `None` means it must be fetched before it can
-    /// be counted in `crate::dataset::cleanup::RemovalStats::bytes_removed`.
-    pub(super) size_bytes: Option<u64>,
-    /// E-tag from the manifest listing, used to rebuild this version's exact
-    /// session-cache keys.
-    pub(super) e_tag: Option<String>,
-}
-
-/// Snapshot cache identities before cleanup consumes the inspection result.
-pub(super) fn stale_versions(inspection: &CleanupInspection) -> Vec<(u64, Option<String>)> {
-    inspection
-        .old_manifests
-        .values()
-        .map(|expired| (expired.version, expired.e_tag.clone()))
-        .collect()
-}
 
 impl<'a> CleanupTask<'a> {
     /// Evict known session-cache entries for versions selected by cleanup.
@@ -35,9 +14,9 @@ impl<'a> CleanupTask<'a> {
     /// prefix; instead each stale version's exact
     /// [`CacheKey`](lance_core::cache::CacheKey)s are rebuilt the same way the
     /// write and read paths build them and invalidated one by one. This covers
-    /// the key families whose identity can be rebuilt from the version and
-    /// manifest-listing e-tag: [`ManifestKey`],
-    /// [`TransactionKey`], and whole-dataset [`RowAddrMaskKey`] in the
+    /// the key families whose identity can be rebuilt from the listed
+    /// manifest location and store: [`ManifestKey`],
+    /// [`ManifestTransactionKey`], and whole-dataset [`RowAddrMaskKey`] in the
     /// dataset's metadata cache, and both [`RowIdIndexKey`] variants in the
     /// dataset's index cache.
     ///
@@ -54,37 +33,22 @@ impl<'a> CleanupTask<'a> {
     /// differs from the listing, derived index listings, segment ownership
     /// masks, row address masks restricted to a query-specific fragment subset,
     /// and per-fragment deletion-vector and row-id-sequence entries.
-    pub(super) async fn invalidate_stale_version_caches(
-        &self,
-        stale_versions: &[(u64, Option<String>)],
-    ) {
-        // Explain runs must stay side-effect free. Per-object deletion is
-        // best-effort; evicting an entry whose object remains only causes the
-        // next access to refill it.
-        if !self.action.deletes_files() || stale_versions.is_empty() {
-            return;
-        }
-
-        for (version, e_tag) in stale_versions {
-            let e_tag = e_tag.as_deref();
-            self.dataset
-                .table_state
+    pub(super) async fn invalidate_stale_version_caches(&self, inspection: &CleanupInspection) {
+        let state = &self.dataset.table_state;
+        for location in inspection.old_manifests.values() {
+            let version = location.version;
+            let e_tag = location.e_tag.as_deref();
+            state
                 .metadata_cache
-                .invalidate_key(&ManifestKey {
-                    version: *version,
-                    e_tag,
-                })
+                .invalidate_key(&ManifestKey { version, e_tag })
                 .await;
-            self.dataset
-                .table_state
-                .metadata_cache
-                .invalidate_key(&TransactionKey { version: *version })
-                .await;
-            self.dataset
-                .table_state
+            if let Some(key) = ManifestTransactionKey::new(&state.object_store, location) {
+                state.metadata_cache.invalidate_key(&key).await;
+            }
+            state
                 .metadata_cache
                 .invalidate_key(&RowAddrMaskKey {
-                    version: *version,
+                    version,
                     e_tag,
                     restrict_hash: None,
                 })
@@ -95,7 +59,7 @@ impl<'a> CleanupTask<'a> {
             self.dataset
                 .index_cache
                 .invalidate_key(&RowIdIndexKey {
-                    version: *version,
+                    version,
                     with_deletions: true,
                     e_tag,
                 })
@@ -103,7 +67,7 @@ impl<'a> CleanupTask<'a> {
             self.dataset
                 .index_cache
                 .invalidate_key(&RowIdIndexKey {
-                    version: *version,
+                    version,
                     with_deletions: false,
                     e_tag,
                 })
