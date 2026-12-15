@@ -4,6 +4,7 @@
 //! Equi-join a stream against a Lance table through scalar index lookups.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,12 +15,13 @@ use arrow_array::{
     cast::AsArray,
     types::{UInt32Type, UInt64Type},
 };
+use arrow_row::{Row, RowConverter, Rows, SortField};
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::JoinType;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, Partitioning, PlanProperties,
@@ -32,12 +34,13 @@ use datafusion_physical_expr::EquivalenceProperties;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::{
-    Result,
+    ROW_ADDR, ROW_ID, Result,
     utils::{address::RowAddress, deletion::DeletionVector},
 };
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
+use rustc_hash::FxBuildHasher;
 use tokio::sync::OnceCell;
 use tokio::sync::mpsc::Sender;
 
@@ -70,6 +73,12 @@ pub struct IndexJoinSpec {
     pub key: Arc<LookupIndex>,
     /// The table columns the join emits ahead of the input's columns.
     pub output_columns: Vec<TargetColumn>,
+    /// Rows the lookups cannot see, which are matched through an in-memory map
+    /// instead: the live fragments outside the index's coverage, and the
+    /// index's overlay-stale rows ([`LookupIndex::stale_rows`]).
+    pub uncovered_fragments: Vec<Fragment>,
+    /// How many rows those are, as the manifest records them.
+    pub uncovered_rows: u64,
 }
 
 /// A table column emitted by [`IndexJoinExec`].
@@ -82,6 +91,12 @@ pub enum TargetColumn {
     RowAddr,
 }
 
+impl IndexJoinSpec {
+    fn has_uncovered_rows(&self) -> bool {
+        !self.uncovered_fragments.is_empty() || !self.key.stale_rows.is_empty()
+    }
+}
+
 /// Joins each input batch against a Lance table by looking its keys up in the
 /// table's scalar index, so no table data is read for rows the index covers.
 ///
@@ -89,6 +104,9 @@ pub enum TargetColumn {
 /// the same as a hash join with the table on the left. Unmatched input rows
 /// are kept, with null table columns, for [`JoinType::Right`]. Null keys never
 /// match.
+///
+/// Rows the index does not cover (see [`IndexJoinSpec::uncovered_fragments`]
+/// and [`LookupIndex::stale_rows`]) are matched through an in-memory map.
 #[derive(Debug)]
 pub struct IndexJoinExec {
     input: Arc<dyn ExecutionPlan>,
@@ -142,6 +160,17 @@ impl DisplayAs for IndexJoinExec {
                     "IndexJoin: type={}, index={}({})",
                     self.spec.join_type, self.spec.key.index_name, self.spec.key.column
                 )?;
+                if !self.spec.uncovered_fragments.is_empty() {
+                    write!(
+                        f,
+                        ", unindexed_fragments={}",
+                        self.spec.uncovered_fragments.len()
+                    )?;
+                }
+                if !self.spec.key.stale_rows.is_empty() {
+                    let stale_rows: u64 = self.spec.key.stale_rows.values().map(|r| r.len()).sum();
+                    write!(f, ", overlay_stale_rows={stale_rows}")?;
+                }
                 Ok(())
             }
         }
@@ -233,6 +262,8 @@ impl ExecutionPlan for IndexJoinExec {
         let mut builder = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
         let output = builder.tx();
         builder.spawn(async move {
+            // Finish the uncovered scan before starting a source scan that
+            // may compete for the same session's read budget.
             let mut prepared = Prepared::load(spec, &memory_pool, analysis).await?;
             let mut input = input.execute(0, context)?;
             while let Some(batch) = input.try_next().await? {
@@ -270,6 +301,7 @@ impl ExecutionPlan for IndexJoinExec {
 struct Prepared {
     fragments: FragmentStates,
     lookup_filter: LookupFilter,
+    uncovered: Option<UncoveredRows>,
     // Only structured analysis needs to deduplicate hits across batches.
     mapped: Option<DistinctRowAddrs>,
 }
@@ -445,6 +477,121 @@ impl FragmentStates {
     }
 }
 
+/// The keys of the rows the indices cannot see, for probing in memory.
+///
+/// Stored flat, one entry per row, so loading allocates per batch rather
+/// than per row: the encoded keys share one buffer, and rows with the same
+/// key hash are chained through `next`.
+#[derive(Debug)]
+struct UncoveredRows {
+    converter: RowConverter,
+    /// Encoded keys, one `Rows` per scanned batch, each allocated once at its
+    /// exact size.
+    keys: Vec<Rows>,
+    /// The entry number of each `keys` batch's first row.
+    batch_starts: Vec<u32>,
+    row_ids: Vec<u64>,
+    row_addrs: Vec<u64>,
+    /// Key hash to the last entry with that hash.
+    heads: HashMap<u64, u32, FxBuildHasher>,
+    /// The previous entry with the same key hash, or [`END_OF_CHAIN`].
+    next: Vec<u32>,
+    /// What the map holds, reserved from the memory pool before it is
+    /// allocated.
+    reservation: MemoryReservation,
+}
+
+const END_OF_CHAIN: u32 = u32::MAX;
+
+/// Bytes the map of uncovered rows holds for `rows` rows whose keys encode
+/// to `encoded_key_bytes` each. The planner sizes the map with this before
+/// choosing an index join, so it must match what [`UncoveredRows`] reserves.
+pub fn uncovered_map_bytes(rows: u64, encoded_key_bytes: u64) -> u64 {
+    let fixed = fixed_bytes(usize::try_from(rows).unwrap_or(usize::MAX)) as u64;
+    // Each encoded key also has an offset into its batch's `Rows`.
+    let key = encoded_key_bytes.saturating_add(std::mem::size_of::<usize>() as u64);
+    fixed.saturating_add(rows.saturating_mul(key))
+}
+
+/// The bytes the map's row encoding takes for one key of `key_type`, whose
+/// Arrow values take `value_bytes` each when that is variable. Mirrors
+/// `arrow_row`: a fixed-width value takes a null byte plus its width, and a
+/// variable-width one a sentinel byte plus 8-byte mini-blocks, then 32-byte
+/// blocks, each followed by a continuation byte.
+pub fn encoded_key_bytes(key_type: &DataType, value_bytes: u64) -> u64 {
+    const BLOCK: u64 = 32;
+    const MINI_BLOCK: u64 = 8;
+    match key_type {
+        DataType::Boolean => 2,
+        DataType::FixedSizeBinary(width) => 1 + *width as u64,
+        _ => match key_type.primitive_width() {
+            Some(width) => 1 + width as u64,
+            None if value_bytes <= BLOCK => 1 + value_bytes.div_ceil(MINI_BLOCK) * (MINI_BLOCK + 1),
+            None => BLOCK / MINI_BLOCK + value_bytes.div_ceil(BLOCK) * (BLOCK + 1),
+        },
+    }
+}
+
+/// The bytes `keys` take once row encoded, computed from their value lengths
+/// so they can be reserved before encoding; `None` for a key type whose
+/// encoding is not computed here.
+fn encoded_batch_bytes(keys: &dyn Array) -> Option<usize> {
+    let data_type = keys.data_type();
+    let encoded = |len: usize| encoded_key_bytes(data_type, len as u64) as usize;
+    // A null value encodes as one byte, as an empty one does.
+    let lengths = |len: &dyn Fn(usize) -> usize| -> usize {
+        (0..keys.len())
+            .map(|row| encoded(if keys.is_null(row) { 0 } else { len(row) }))
+            .sum()
+    };
+    let values = match data_type {
+        DataType::Utf8 => {
+            let keys = keys.as_string::<i32>();
+            lengths(&|row| keys.value_length(row) as usize)
+        }
+        DataType::LargeUtf8 => {
+            let keys = keys.as_string::<i64>();
+            lengths(&|row| keys.value_length(row) as usize)
+        }
+        DataType::Binary => {
+            let keys = keys.as_binary::<i32>();
+            lengths(&|row| keys.value_length(row) as usize)
+        }
+        DataType::LargeBinary => {
+            let keys = keys.as_binary::<i64>();
+            lengths(&|row| keys.value_length(row) as usize)
+        }
+        DataType::Utf8View => {
+            let keys = keys.as_string_view();
+            lengths(&|row| keys.value(row).len())
+        }
+        DataType::BinaryView => {
+            let keys = keys.as_binary_view();
+            lengths(&|row| keys.value(row).len())
+        }
+        DataType::Boolean | DataType::FixedSizeBinary(_) => keys.len() * encoded(0),
+        _ if data_type.primitive_width().is_some() => keys.len() * encoded(0),
+        _ => return None,
+    };
+    // `Rows` also holds one offset per row, plus one.
+    Some(std::mem::size_of::<Rows>() + values + (keys.len() + 1) * std::mem::size_of::<usize>())
+}
+
+/// Bytes the map holds for `rows` rows besides their keys: the row id and
+/// address, the chain link and the hash table, sized as `HashMap::reserve`
+/// sizes it (a power of two of buckets at most 7/8 full, each holding an
+/// entry and a control byte).
+fn fixed_bytes(rows: usize) -> usize {
+    let buckets = rows
+        .saturating_mul(8)
+        .div_ceil(7)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    let bucket = std::mem::size_of::<(u64, u32)>() + 1;
+    rows.saturating_mul(2 * std::mem::size_of::<u64>() + std::mem::size_of::<u32>())
+        .saturating_add(buckets.saturating_mul(bucket))
+}
+
 impl Prepared {
     async fn load(
         spec: Arc<IndexJoinSpec>,
@@ -462,9 +609,15 @@ impl Prepared {
                 MemoryConsumer::new("IndexJoinExec mapped rows").register(memory_pool),
             )
         });
+        let uncovered = if spec.has_uncovered_rows() {
+            Some(UncoveredRows::load(&spec, memory_pool, analysis).await?)
+        } else {
+            None
+        };
         Ok(Self {
             fragments,
             lookup_filter,
+            uncovered,
             mapped,
         })
     }
@@ -499,6 +652,164 @@ fn stale_row_addrs(spec: &IndexJoinSpec) -> RowAddrTreeMap {
         stale.insert_bitmap(fragment_id, offsets.clone());
     }
     stale
+}
+
+impl UncoveredRows {
+    async fn load(
+        spec: &IndexJoinSpec,
+        memory_pool: &Arc<dyn MemoryPool>,
+        analysis: Option<Arc<AnalysisScope>>,
+    ) -> Result<Self> {
+        let dataset = &spec.dataset;
+        let column = &spec.key.column;
+        let field = dataset.schema().field(column).ok_or_else(|| {
+            lance_core::Error::internal(format!(
+                "index join column '{column}' is missing from the dataset schema"
+            ))
+        })?;
+        let converter = RowConverter::new(vec![SortField::new(field.data_type())])?;
+
+        let mut scanner = dataset.scan();
+        if spec.key.stale_rows.is_empty() {
+            scanner.with_fragments(spec.uncovered_fragments.clone());
+        } else {
+            // Read only the stale rows of covered fragments, as the legacy
+            // indexed path does.
+            let mut rows = stale_row_addrs(spec);
+            for fragment in &spec.uncovered_fragments {
+                rows.insert_fragment(fragment.id as u32);
+            }
+            scanner.with_physical_row_addr_prefilter(rows);
+        }
+        scanner.project(&[column])?.with_row_id().with_row_address();
+        if let Some(scope) = analysis {
+            scanner.scan_stats_callback(Arc::new(move |summary| {
+                scope.record_uncovered_reads(summary)
+            }));
+        }
+        let mut stream = scanner.try_into_stream().await?;
+        // The manifest records how many rows there are, so everything but the
+        // keys is reserved and allocated once, at its final size.
+        let rows = usize::try_from(spec.uncovered_rows).unwrap_or(usize::MAX);
+        let mut uncovered = Self {
+            converter,
+            keys: Vec::new(),
+            batch_starts: Vec::new(),
+            row_ids: Vec::new(),
+            row_addrs: Vec::new(),
+            heads: HashMap::default(),
+            next: Vec::new(),
+            reservation: MemoryConsumer::new("IndexJoinExec uncovered rows").register(memory_pool),
+        };
+        uncovered.reservation.try_grow(fixed_bytes(rows))?;
+        uncovered.row_ids.reserve_exact(rows);
+        uncovered.row_addrs.reserve_exact(rows);
+        uncovered.next.reserve_exact(rows);
+        uncovered.heads.reserve(rows);
+        while let Some(batch) = stream.try_next().await? {
+            let keys = batch.column_by_name(column).cloned().ok_or_else(|| {
+                lance_core::Error::internal(format!(
+                    "index join scan is missing key column '{column}'"
+                ))
+            })?;
+            uncovered.insert(
+                keys,
+                column_u64(&batch, ROW_ID)?,
+                column_u64(&batch, ROW_ADDR)?,
+            )?;
+        }
+        Ok(uncovered)
+    }
+
+    fn insert(
+        &mut self,
+        keys: ArrayRef,
+        row_ids: &UInt64Array,
+        row_addrs: &UInt64Array,
+    ) -> Result<()> {
+        let first = self.row_ids.len();
+        // Entries are numbered in a u32 below `END_OF_CHAIN`.
+        if u32::try_from(first + row_ids.len()).is_err() {
+            return Err(lance_core::Error::internal(format!(
+                "index join holds more than {} unindexed rows",
+                u32::MAX
+            )));
+        }
+        if first + row_ids.len() > self.row_ids.capacity() {
+            // More rows than the manifest recorded: reserve the growth of the
+            // fixed-size buffers too.
+            let rows = (first + row_ids.len()).max(self.row_ids.capacity() * 2);
+            self.reservation
+                .try_grow(fixed_bytes(rows).saturating_sub(fixed_bytes(self.row_ids.capacity())))?;
+            let additional = rows - first;
+            self.row_ids.reserve_exact(additional);
+            self.row_addrs.reserve_exact(additional);
+            self.next.reserve_exact(additional);
+            self.heads.reserve(additional);
+        }
+        // Reserve the encoded keys before encoding them, then settle the
+        // reservation on their exact size.
+        let estimate = encoded_batch_bytes(keys.as_ref());
+        self.reservation.try_grow(estimate.unwrap_or_default())?;
+        let encoded = self
+            .converter
+            .convert_columns(std::slice::from_ref(&keys))?;
+        let reserved = estimate.unwrap_or_default();
+        if encoded.size() > reserved {
+            self.reservation.try_grow(encoded.size() - reserved)?;
+        } else {
+            self.reservation.shrink(reserved - encoded.size());
+        }
+        self.batch_starts.push(first as u32);
+        self.keys.push(encoded);
+        self.row_ids.extend_from_slice(row_ids.values());
+        self.row_addrs.extend_from_slice(row_addrs.values());
+        for row in 0..row_ids.len() {
+            let entry = (first + row) as u32;
+            // Null keys never match, so they are kept out of the chains.
+            if keys.is_null(row) {
+                self.next.push(END_OF_CHAIN);
+                continue;
+            }
+            let hash = FxBuildHasher.hash_one(self.key(entry).as_ref());
+            let previous = self.heads.insert(hash, entry).unwrap_or(END_OF_CHAIN);
+            self.next.push(previous);
+        }
+        Ok(())
+    }
+
+    fn key(&self, entry: u32) -> Row<'_> {
+        let batch = self.batch_starts.partition_point(|&start| start <= entry) - 1;
+        self.keys[batch].row((entry - self.batch_starts[batch]) as usize)
+    }
+
+    /// The `(row id, row address)` of every row whose key is `key`.
+    fn get<'a>(&'a self, key: Row<'a>) -> impl Iterator<Item = (u64, u64)> + 'a {
+        let mut entry = self
+            .heads
+            .get(&FxBuildHasher.hash_one(key.as_ref()))
+            .copied()
+            .unwrap_or(END_OF_CHAIN);
+        std::iter::from_fn(move || {
+            while entry != END_OF_CHAIN {
+                let current = entry as usize;
+                entry = self.next[current];
+                if self.key(current as u32) == key {
+                    return Some((self.row_ids[current], self.row_addrs[current]));
+                }
+            }
+            None
+        })
+    }
+}
+
+fn column_u64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a UInt64Array> {
+    batch
+        .column_by_name(name)
+        .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+        .ok_or_else(|| {
+            lance_core::Error::internal(format!("index join scan is missing a u64 '{name}' column"))
+        })
 }
 
 /// Bound the source data copied by each take, including repeated rows.
@@ -724,6 +1035,35 @@ impl BatchJoiner {
         let (input_rows, targets) = self.resolve(input_rows, rows, prepared).await?;
         self.send_matches(&probe, input_rows, targets, &mut matched, output)
             .await?;
+
+        if let Some(uncovered) = &prepared.uncovered {
+            let encoded = uncovered
+                .converter
+                .convert_columns(std::slice::from_ref(&keys))?;
+            let mut input_rows = Vec::new();
+            let mut targets = Vec::new();
+            for row in 0..batch.num_rows() {
+                if keys.is_null(row) {
+                    continue;
+                }
+                for target in uncovered.get(encoded.row(row)) {
+                    input_rows.push(row as u32);
+                    targets.push(target);
+                    if targets.len() >= self.batch_size {
+                        self.send_matches(
+                            &probe,
+                            std::mem::take(&mut input_rows),
+                            std::mem::take(&mut targets),
+                            &mut matched,
+                            output,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            self.send_matches(&probe, input_rows, targets, &mut matched, output)
+                .await?;
+        }
 
         if self.spec.join_type == JoinType::Right {
             let unmatched = (0..batch.num_rows() as u32)
@@ -955,12 +1295,7 @@ mod tests {
             .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(10))
             .await
             .unwrap();
-        let key = lookup_index(
-            &mut dataset,
-            RoaringBitmap::from_iter([0, 1]),
-            HashMap::new(),
-        )
-        .await;
+        let key = lookup_index(&mut dataset, RoaringBitmap::from_iter([0]), HashMap::new()).await;
         let scope = Arc::new(AnalysisScope::new(dataset.uri()));
         // Charging each of 1024 occurrences would require 256 KiB.
         let runtime = RuntimeEnvBuilder::new()
@@ -976,27 +1311,18 @@ mod tests {
         .task_ctx();
         let spec = Arc::new(IndexJoinSpec {
             key,
-            join_type: JoinType::Right,
-            output_columns: vec![
-                TargetColumn::Key,
-                TargetColumn::RowId,
-                TargetColumn::RowAddr,
-            ],
+            join_type: JoinType::Inner,
+            output_columns: vec![],
+            uncovered_fragments: vec![dataset.fragments()[1].clone()],
+            uncovered_rows: 10,
             dataset: Arc::new(dataset),
         });
         let batch = arrow_array::record_batch!(("id", Int64, vec![1; 1024])).unwrap();
-        let tail = arrow_array::record_batch!(("id", Int64, [1, 2, 21, 22])).unwrap();
+        let tail = arrow_array::record_batch!(("id", Int64, [1, 2, 11, 12])).unwrap();
         let input =
             MemorySourceConfig::try_new_exec(&[vec![batch.clone(), tail]], batch.schema(), None)
                 .unwrap();
-        use arrow_schema::{Field, Schema};
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Int64, true),
-            Field::new("row_id", DataType::UInt64, true),
-            Field::new("addr", DataType::UInt64, true),
-            batch.schema().field(0).clone(),
-        ]));
-        let join = IndexJoinExec::try_new(input, spec, 0, schema).unwrap();
+        let join = IndexJoinExec::try_new(input, spec, 0, batch.schema()).unwrap();
         let output = join
             .execute(0, ctx.clone())
             .unwrap()
@@ -1007,6 +1333,7 @@ mod tests {
             output.iter().map(RecordBatch::num_rows).sum::<usize>(),
             1028
         );
+        assert_eq!(scope.target_reads(), (Some(10), Some(1)));
         assert_eq!(
             join.metrics()
                 .unwrap()
@@ -1015,11 +1342,6 @@ mod tests {
                 .as_usize(),
             2
         );
-        let unmatched = output.last().unwrap();
-        assert_eq!(unmatched.num_rows(), 2);
-        for column in &unmatched.columns()[..3] {
-            assert_eq!(column.null_count(), 2);
-        }
         assert_eq!(ctx.memory_pool().reserved(), 0);
     }
 
@@ -1085,5 +1407,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("fragment has 10 rows"), "{err}");
+    }
+
+    /// The planner's per-key size, and the size reserved before a batch is
+    /// encoded, match the row encoding the map stores.
+    #[test]
+    fn test_encoded_key_bytes_matches_row_encoding() {
+        let strings = (0..100).map(|len| "x".repeat(len)).collect::<Vec<_>>();
+        let columns: [(DataType, ArrayRef, Vec<u64>); 2] = [
+            (
+                DataType::Int64,
+                Arc::new(arrow_array::Int64Array::from(vec![1, -2])),
+                vec![0, 0],
+            ),
+            (
+                DataType::Utf8,
+                Arc::new(arrow_array::StringArray::from_iter_values(&strings)),
+                (0..100).collect(),
+            ),
+        ];
+        for (data_type, values, lengths) in columns {
+            let converter = RowConverter::new(vec![SortField::new(data_type.clone())]).unwrap();
+            let rows = converter
+                .convert_columns(std::slice::from_ref(&values))
+                .unwrap();
+            assert_eq!(encoded_batch_bytes(values.as_ref()), Some(rows.size()));
+            for (row, length) in lengths.into_iter().enumerate() {
+                assert_eq!(
+                    rows.row(row).as_ref().len() as u64,
+                    encoded_key_bytes(&data_type, length),
+                    "{data_type} of {length} bytes"
+                );
+            }
+        }
     }
 }
