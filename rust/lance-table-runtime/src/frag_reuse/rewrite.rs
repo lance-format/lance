@@ -588,6 +588,6 @@ pub async fn build_frag_reuse_rewrite_entry(
         }
     }
 
-    let entry = build_frag_reuse_entry(dataset, 1, content, fragment_bitmap).await?;
+    let entry = build_frag_reuse_entry(dataset, 1, &content, fragment_bitmap).await?;
     Ok((entry, base_entry_version))
 }

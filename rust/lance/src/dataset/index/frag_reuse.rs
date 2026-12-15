@@ -168,7 +168,7 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
     let new_index_meta = build_frag_reuse_entry(
         &dataset.table_view().to_table(),
         frag_reuse_index_meta.index_version,
-        trimmed.content().to_vec(),
+        &trimmed.content(),
         trimmed.destination_fragments(),
     )
     .await?;

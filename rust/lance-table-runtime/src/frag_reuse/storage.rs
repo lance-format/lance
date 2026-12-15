@@ -493,7 +493,7 @@ pub(super) fn decode_records(content: &[u8]) -> lance_core::Result<InlineContent
 pub async fn build_frag_reuse_entry(
     dataset: &Table,
     index_version: i32,
-    content: Vec<u8>,
+    content: &[u8],
     fragment_bitmap: RoaringBitmap,
 ) -> lance_core::Result<IndexMetadata> {
     let index_id = Uuid::new_v4();
@@ -536,14 +536,14 @@ pub(super) async fn encode_tagged_frag_reuse_details(
     object_store: &ObjectStore,
     indices_dir: Path,
     index_id: Uuid,
-    content: Vec<u8>,
+    content: &[u8],
 ) -> lance_core::Result<Vec<u8>> {
     if content.len() > FRAG_REUSE_INLINE_DETAILS_LIMIT {
         let file_path = indices_dir
             .join(index_id.to_string())
             .join(FRAG_REUSE_DETAILS_FILE_NAME);
         let mut writer = object_store.create(&file_path).await?;
-        writer.write_all(&content).await?;
+        writer.write_all(content).await?;
         writer.shutdown().await?;
         let external_file = ExternalFile {
             path: FRAG_REUSE_DETAILS_FILE_NAME.to_owned(),
@@ -555,7 +555,7 @@ pub(super) async fn encode_tagged_frag_reuse_details(
             &external_file.encode_to_vec(),
         ))
     } else {
-        Ok(encode_length_delimited_field(1, &content))
+        Ok(encode_length_delimited_field(1, content))
     }
 }
 
@@ -617,7 +617,7 @@ pub async fn spill_frag_reuse_history(
             &dataset.state.object_store,
             dataset.indices_dir(),
             entry.uuid,
-            content,
+            &content,
         )
         .await?;
         entry.index_details = Some(Arc::new(prost_types::Any {

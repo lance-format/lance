@@ -337,7 +337,7 @@ pub async fn relocate_tagged_entry_for_clone(
             .join(FRAG_REUSE_DETAILS_FILE_NAME)
     });
     let details_value =
-        encode_tagged_frag_reuse_details(target_store, target_indices_dir, index_id, relocated)
+        encode_tagged_frag_reuse_details(target_store, target_indices_dir, index_id, &relocated)
             .await?;
     Ok((
         IndexMetadata {

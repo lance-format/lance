@@ -2185,7 +2185,7 @@ async fn install_external_tagged_history(dataset: &mut Dataset) {
     let tagged = build_frag_reuse_entry(
         &dataset.table_view().to_table(),
         1,
-        content,
+        &content,
         details.new_frag_bitmap(),
     )
     .await
