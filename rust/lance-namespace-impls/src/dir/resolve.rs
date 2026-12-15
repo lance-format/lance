@@ -31,7 +31,7 @@ impl DirectoryNamespace {
     pub(super) async fn manifest_ns_for_write(
         &self,
     ) -> Result<Option<Arc<manifest::ManifestNamespace>>> {
-        if !self.manifest_enabled {
+        if !self.table_discovery_mode.has_manifest() {
             return Ok(None);
         }
 
@@ -44,7 +44,7 @@ impl DirectoryNamespace {
                     self.session.clone(),
                     self.object_store.clone(),
                     self.base_path.clone(),
-                    self.dir_listing_enabled,
+                    self.table_discovery_mode.has_directory_listing(),
                     self.inline_optimization_enabled,
                     self.commit_retries,
                 )
@@ -67,7 +67,7 @@ impl DirectoryNamespace {
     /// once the cell is populated; unlike `manifest_ns_for_write` it never
     /// creates the manifest.
     pub(super) async fn ensure_read_manifest(&self) -> Result<()> {
-        if !self.manifest_enabled
+        if !self.table_discovery_mode.has_manifest()
             || self.manifest_ns.get().is_some()
             || self.write_manifest_ns.get().is_some()
         {
@@ -82,7 +82,7 @@ impl DirectoryNamespace {
                     self.session.clone(),
                     self.object_store.clone(),
                     self.base_path.clone(),
-                    self.dir_listing_enabled,
+                    self.table_discovery_mode.has_directory_listing(),
                     self.inline_optimization_enabled,
                     self.commit_retries,
                 )
@@ -102,7 +102,7 @@ impl DirectoryNamespace {
     }
 
     pub(super) fn child_namespace_requires_manifest_error(&self) -> Error {
-        if self.manifest_enabled {
+        if self.table_discovery_mode.has_manifest() {
             NamespaceError::NamespaceNotFound {
                 message: "Child namespace reads require an existing __manifest dataset".to_string(),
             }
@@ -274,6 +274,18 @@ impl DirectoryNamespace {
             .into());
         }
 
+        // `table_full_uri` appends the raw name to the root URI, where these
+        // characters would end the path or decode into a different one.
+        manifest::root_table_dir_name(&id[0])?;
+        if id[0].contains(['?', '#', '%']) {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "A directory-listed table name must not contain '?', '#' or '%', got {:?}",
+                    id[0]
+                ),
+            }
+            .into());
+        }
         Ok(id[0].clone())
     }
 
@@ -313,12 +325,12 @@ impl DirectoryNamespace {
         table_uri: &str,
     ) -> lance_core::Error {
         match err {
-            lance_core::Error::RefNotFound { .. } => NamespaceError::TableTagNotFound {
-                message: format!("tag '{}' for table at '{}'", tag, table_uri),
+            lance_core::Error::RefNotFound { message } => NamespaceError::TableTagNotFound {
+                message: format!("{message} for table at '{table_uri}'"),
             }
             .into(),
-            lance_core::Error::RefConflict { .. } => NamespaceError::TableTagAlreadyExists {
-                message: format!("tag '{}' for table at '{}'", tag, table_uri),
+            lance_core::Error::RefConflict { message } => NamespaceError::ConcurrentModification {
+                message: format!("{message} for table at '{table_uri}'"),
             }
             .into(),
             lance_core::Error::InvalidRef { message } => NamespaceError::InvalidInput {
@@ -433,6 +445,7 @@ impl DirectoryNamespace {
                     "Too many concurrent writes for {} on table at '{}', please retry later: {}",
                     operation, table_uri, detail
                 ),
+                retry_after: None,
             },
             // Semantic conflicts: a concurrent change is incompatible with this one and retrying
             // as-is would not help, so surface them as `ConcurrentModification` (kept aligned with
@@ -633,8 +646,8 @@ impl DirectoryNamespace {
     /// Resolves a branch to its `(uri, object-store path, parent_version)` for
     /// `create_table_version`.
     ///
-    /// `BranchContents` is the source of truth, so check the ref first: a
-    /// registered branch commits directly and returns its `parent_version` for
+    /// Resolve the ref through the table's branch registry so its backing store
+    /// selects the metadata key. A registered branch returns its `parent_version` for
     /// empty-chain CAS. With no ref, accept the commit only on an empty chain
     /// (the `create_branch` bootstrap, whose first commit precedes its ref) and
     /// return `parent_version = None`; reject a chain that already holds
@@ -826,6 +839,7 @@ impl DirectoryNamespace {
                     message: format!(
                         "Storage request was throttled while resolving table: {detail}"
                     ),
+                    retry_after: None,
                 }
                 .into();
             }
@@ -871,12 +885,15 @@ impl DirectoryNamespace {
         false
     }
 
-    /// Map a dataset/version/branch open error: a transient IO error propagates
-    /// typed via [`classify_storage_error`], while a genuine not-found (missing
-    /// dataset, version, or ref) keeps the caller's `not_found` variant.
+    /// Map a dataset/version/branch open error: a transient IO error or a corrupt
+    /// file propagates typed via [`classify_storage_error`], while a genuine
+    /// not-found (missing dataset, version, or ref) keeps the caller's `not_found`
+    /// variant.
     pub(super) fn map_open_error(err: Error, not_found: NamespaceError) -> Error {
-        if matches!(err.find_root(), Error::IO { .. })
-            && !manifest::ManifestNamespace::is_not_found_load_error(&err)
+        if matches!(
+            err.find_root(),
+            Error::IO { .. } | Error::CorruptFile { .. }
+        ) && !manifest::ManifestNamespace::is_not_found_load_error(&err)
         {
             return Self::classify_storage_error(err);
         }

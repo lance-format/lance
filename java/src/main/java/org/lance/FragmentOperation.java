@@ -14,7 +14,6 @@
 package org.lance;
 
 import org.apache.arrow.c.ArrowSchema;
-import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -56,7 +55,7 @@ public abstract class FragmentOperation {
       Preconditions.checkNotNull(allocator);
       Preconditions.checkNotNull(path);
       Preconditions.checkNotNull(readVersion);
-      return Dataset.commitAppend(path, readVersion, fragments, storageOptions);
+      return Dataset.commitAppend(allocator, path, readVersion, fragments, storageOptions);
     }
   }
 
@@ -80,10 +79,9 @@ public abstract class FragmentOperation {
       Preconditions.checkNotNull(allocator);
       Preconditions.checkNotNull(path);
       Preconditions.checkNotNull(readVersion);
-      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, schema, null, arrowSchema);
+      try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
         return Dataset.commitOverwrite(
-            path, arrowSchema.memoryAddress(), readVersion, fragments, storageOptions);
+            allocator, path, arrowSchema.memoryAddress(), readVersion, fragments, storageOptions);
       }
     }
   }

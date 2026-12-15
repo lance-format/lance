@@ -29,6 +29,10 @@ import java.util.Optional;
  * <p>Match and phrase overloads without a {@link DocumentGranularity} infer the unique indexed
  * granularity for the field. They use row documents when no index exists and fail as ambiguous when
  * row and list-element indexes coexist.
+ *
+ * <p>Match queries use exact term matching by default. In overloads that take a fuzziness argument,
+ * pass {@code Optional.of(0)} for exact matching or {@code Optional.empty()} to select the edit
+ * distance by the length of each analyzed term.
  */
 public abstract class FullTextQuery {
   public enum Type {
@@ -75,14 +79,12 @@ public abstract class FullTextQuery {
   public abstract Type getType();
 
   public static FullTextQuery match(String queryText, String column) {
-    return new MatchQuery(
-        queryText, column, 1.0f, Optional.empty(), 50, Operator.OR, 0, Optional.empty());
+    return match(queryText, column, 1.0f, Optional.of(0), 50, Operator.OR, 0);
   }
 
   public static FullTextQuery match(
       String queryText, String column, DocumentGranularity documentGranularity) {
-    return match(
-        queryText, column, 1.0f, Optional.empty(), 50, Operator.OR, 0, documentGranularity);
+    return match(queryText, column, 1.0f, Optional.of(0), 50, Operator.OR, 0, documentGranularity);
   }
 
   public static FullTextQuery match(
@@ -233,6 +235,7 @@ public abstract class FullTextQuery {
       return boost;
     }
 
+    /** Maximum edit distance, or empty to select the distance by term length. Defaults to zero. */
     public Optional<Integer> getFuzziness() {
       return fuzziness;
     }

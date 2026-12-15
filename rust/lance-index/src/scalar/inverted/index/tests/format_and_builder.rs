@@ -6,6 +6,127 @@ use super::*;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 
 #[rstest::rstest]
+#[case::exact(1024, 0, true)]
+#[case::alignment_tail(1088, 0, true)]
+#[case::alignment_prefix(1088, 64, true)]
+#[case::oversized_tail(1152, 0, false)]
+#[case::rare_slice(16 * 1024, 512, false)]
+fn test_shared_positions_bound_retained_allocation_and_preserve_lifetime(
+    #[case] capacity: usize,
+    #[case] offset: i64,
+    #[case] shares_backing: bool,
+    #[values(false, true)] arrow_aligned: bool,
+) {
+    let data = (0..capacity).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let expected = data[offset as usize..offset as usize + 1024].to_vec();
+    let backing = if arrow_aligned {
+        Buffer::from(data.as_slice())
+    } else {
+        Buffer::from_vec(data)
+    };
+    assert_eq!(backing.capacity(), capacity);
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![offset, offset + 1024].into()),
+        backing,
+        None,
+    );
+    let address = values.value(0).as_ptr();
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0, 512], values);
+    assert_eq!(stream.bytes().as_ptr() == address, shares_backing);
+    let retained = if shares_backing { capacity } else { 1024 };
+    assert_eq!(stream.size(), retained + 2 * std::mem::size_of::<u32>());
+    assert_eq!(stream.block(0), &expected[..512]);
+    let clone = stream.clone();
+    drop(stream);
+    assert_eq!(clone.block(1), &expected[512..]);
+    // Allocation accounting is not part of position-stream value equality.
+    assert_eq!(
+        clone,
+        SharedPositionStream::new(
+            PositionStreamCodec::PackedDelta,
+            vec![0, 512],
+            bytes::Bytes::from(expected),
+        )
+    );
+}
+
+#[test]
+fn test_shared_positions_do_not_retain_an_aliased_owned_buffer() {
+    let backing = Buffer::from_vec(vec![7_u8; 1024]);
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![0_i64, 1024].into()),
+        backing.clone(),
+        None,
+    );
+    let address = values.value(0).as_ptr();
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0], values);
+    assert_ne!(stream.bytes().as_ptr(), address);
+    assert_eq!(backing.strong_count(), 1);
+    assert_eq!(stream.block(0), &[7_u8; 1024]);
+}
+
+#[rstest::rstest]
+#[case::compact(1088, true)]
+#[case::oversized(4096, false)]
+fn test_shared_positions_reuse_uniquely_owned_io_bytes(
+    #[case] capacity: usize,
+    #[case] shares_backing: bool,
+) {
+    let mut data = Vec::with_capacity(capacity);
+    data.extend((0..1088).map(|i| (i % 251) as u8));
+    let expected = data[64..].to_vec();
+    let bytes = bytes::Bytes::from(data).slice(64..1088);
+    let buffer = lance_encoding::buffer::LanceBuffer::from_bytes(bytes, 1).into_buffer();
+    let pointer = buffer.as_ptr();
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![0_i64, 1024].into()),
+        buffer,
+        None,
+    );
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0], values);
+    assert_eq!(stream.bytes().as_ptr() == pointer, shares_backing);
+    assert_eq!(stream.bytes(), expected);
+    assert_eq!(
+        stream.size(),
+        (if shares_backing { capacity } else { 1024 }) + std::mem::size_of::<u32>()
+    );
+}
+
+#[test]
+fn test_shared_positions_copy_external_owner_with_hidden_capacity() {
+    struct Owner(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for Owner {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_slice()
+        }
+    }
+    let parent = Arc::new((0..16 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let expected = parent[512..1536].to_vec();
+    let owner = Arc::downgrade(&parent);
+    let bytes = bytes::Bytes::from_owner(Owner(parent)).slice(512..1536);
+    let backing = lance_encoding::buffer::LanceBuffer::from_bytes(bytes, 1).into_buffer();
+    // Custom capacity is only the visible span, not its owner's allocation.
+    assert_eq!(backing.capacity(), 1024);
+    assert!(owner.upgrade().is_some());
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![0_i64, 1024].into()),
+        backing,
+        None,
+    );
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0], values);
+    assert!(
+        owner.upgrade().is_none(),
+        "the hidden 16 KiB owner must be released"
+    );
+    assert_eq!(stream.size(), 1024 + std::mem::size_of::<u32>());
+    assert_eq!(stream.block(0), expected.as_slice());
+}
+
+#[rstest::rstest]
 #[case::zero_width(vec![2; 2048], 16 * 1024)]
 #[case::chunk_boundary(vec![3000, 1096], 5 * 1024)]
 fn test_position_blocks_keep_small_blocks_compact(
@@ -1313,6 +1434,51 @@ async fn test_posting_builder_remap() {
     );
 }
 
+// Sparse gaps must shift document IDs without changing frequencies or positions.
+#[rstest::rstest]
+#[case::empty(Vec::new(), vec![1, 2])]
+#[case::no_deletions(vec![0, 17, 100_000], Vec::new())]
+#[case::all_deleted(vec![0, 17, 100_000], vec![0, 17, 100_000])]
+#[case::deletions_after(vec![0, 1, 2], vec![3, 4, 5])]
+#[case::long_prefix(vec![90_001, 99_999, 100_000], (0..90_000).collect())]
+#[case::large_gaps(vec![0, 100, 1000, 10_000, 99_999], (0..100_000).step_by(3).collect())]
+#[case::block_boundaries((0..800).collect(), (0..800).step_by(3).collect())]
+#[case::max_id(vec![0, 1, u32::MAX - 1, u32::MAX], vec![0, 9, u32::MAX])]
+fn test_posting_builder_remap_preserves_entries(
+    #[case] docs: Vec<u32>,
+    #[case] removed: Vec<u32>,
+    #[values(false, true)] with_positions: bool,
+    #[values(PostingTailCodec::Fixed32, PostingTailCodec::VarintDelta)] codec: PostingTailCodec,
+) {
+    let mut builder =
+        PostingListBuilder::new_with_posting_tail_codec_and_block_size(with_positions, codec, 256);
+    for (index, &doc) in docs.iter().enumerate() {
+        let count = (index % 4 + 1) as u32;
+        let positions = if with_positions {
+            PositionRecorder::Position((0..count).map(|i| i * 3 + 1).collect())
+        } else {
+            PositionRecorder::Count(count)
+        };
+        builder.add(doc, positions);
+    }
+    // Independent oracle: filter and count over the complete removal list.
+    let expected = builder
+        .iter()
+        .filter_map(|(doc, freq, positions)| {
+            if removed.contains(&doc) {
+                return None;
+            }
+            let shift = removed.iter().filter(|&&removed| removed < doc).count() as u32;
+            Some((doc - shift, freq, positions))
+        })
+        .collect::<Vec<_>>();
+    builder.remap(&removed);
+    assert_eq!(builder.iter().collect::<Vec<_>>(), expected);
+    assert_eq!(builder.posting_tail_codec, codec);
+    assert_eq!(builder.block_size_log2, 8);
+    assert_eq!(builder.has_positions(), with_positions);
+}
+
 /// Doc id gaps and frequencies that exercise one- to five-byte varints in the
 /// builder's tail encoding.
 fn varied_postings(len: usize) -> (Vec<u32>, Vec<u32>) {
@@ -1849,7 +2015,9 @@ async fn test_remap_to_empty_posting_list() {
         Arc::new(LanceCache::no_cache()),
     ));
 
-    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    let source_format = InvertedListFormatVersion::V3;
+    let mut builder =
+        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), source_format);
 
     // index of docs:
     // 0: lance
@@ -1876,7 +2044,7 @@ async fn test_remap_to_empty_posting_list() {
     )
     .await
     .unwrap();
-    let mut builder = index.into_builder().await.unwrap();
+    let mut builder = index.into_builder_for_format(source_format).await.unwrap();
 
     let mapping = HashMap::from([(0, None), (2, Some(3))]);
     builder.remap(&RowAddrRemap::direct(mapping)).await.unwrap();
@@ -1891,6 +2059,12 @@ async fn test_remap_to_empty_posting_list() {
     assert_eq!(builder.docs.row_id(1), 3);
 
     builder.write(store.as_ref()).await.unwrap();
+
+    let posting_file = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    assert_eq!(
+        parse_format_version_from_metadata(&posting_file.schema().metadata).unwrap(),
+        source_format
+    );
 
     // remap to delete all docs
     let mapping = HashMap::from([(1, None), (3, None)]);

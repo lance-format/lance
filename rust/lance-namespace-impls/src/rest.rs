@@ -14,8 +14,8 @@ use crate::OpsMetrics;
 use crate::merge_insert_on_columns;
 use tls::{ReloadableClient, TlsConfig};
 
-use async_trait::async_trait;
 use bytes::Bytes;
+use lance_derive::async_trait;
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 
@@ -63,7 +63,7 @@ use lance_core::utils::parse::str_to_bool;
 use lance_core::{Error, Result};
 
 use lance_namespace::LanceNamespace;
-use lance_namespace::error::NamespaceError;
+use lance_namespace::error::{ErrorCode, NamespaceError};
 
 /// HTTP client wrapper that supports per-request header injection.
 ///
@@ -528,6 +528,16 @@ fn object_id_str(id: &Option<Vec<String>>, delimiter: &str) -> Result<String> {
     }
 }
 
+/// Percent-encode `segment` for use as a single URL path segment.
+///
+/// `urlencode` applies form encoding, which writes a space as `+`. In a path a
+/// `+` is a literal plus sign, so servers would decode `my table` as
+/// `my+table`. A literal `+` is already escaped as `%2B`, so every `+` left in
+/// the output stands for a space.
+fn encode_path_segment(segment: &str) -> String {
+    urlencode(segment).replace('+', "%20")
+}
+
 const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
 
 /// The HTTP body of a request.
@@ -577,6 +587,19 @@ fn parse_error(e: serde_json::Error) -> Error {
         message: format!("Failed to parse response: {:?}", e),
     }
     .into()
+}
+
+/// Parses the `Retry-After` response header into a duration.
+///
+/// Only the delay-seconds form defined by RFC 9110 is supported. The
+/// HTTP-date form is ignored, since callers cannot act on an absolute
+/// timestamp without trusting the server's clock.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
 }
 
 /// Parses a JSON response. Every object response is a model with a context
@@ -682,12 +705,26 @@ impl RestNamespace {
     /// Deserializes the response as an `ErrorResponse` model (the spec-defined
     /// flat JSON format with a required numeric `code` field). The error code is
     /// the sole source of truth for error classification. When deserialization
-    /// fails, returns Internal with the raw response as context.
-    fn parse_error_response(status: reqwest::StatusCode, content: &str) -> lance_core::Error {
+    /// fails, returns Internal with the raw response as context. Throttling
+    /// errors additionally carry the normalized `Retry-After` header, when the
+    /// server sent one.
+    fn parse_error_response(
+        status: reqwest::StatusCode,
+        headers: &HeaderMap,
+        content: &str,
+    ) -> lance_core::Error {
         match serde_json::from_str::<ErrorResponse>(content) {
             Ok(err_resp) => {
                 let message = err_resp.error.as_deref().unwrap_or(content);
-                NamespaceError::from_code(err_resp.code as u32, message).into()
+                if err_resp.code == ErrorCode::Throttling.as_u32() as i32 {
+                    NamespaceError::Throttling {
+                        message: message.to_string(),
+                        retry_after: parse_retry_after(headers),
+                    }
+                    .into()
+                } else {
+                    NamespaceError::from_code(err_resp.code as u32, message).into()
+                }
             }
             Err(e) => NamespaceError::Internal {
                 message: format!(
@@ -744,6 +781,7 @@ impl RestNamespace {
         } else {
             Err(Self::parse_error_response(
                 status,
+                &headers,
                 &String::from_utf8_lossy(&content),
             ))
         }
@@ -942,7 +980,7 @@ impl RestNamespace {
     ) -> Result<AlterTableBackfillColumnsResponse> {
         self.record_op("alter_table_backfill_columns");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/backfill_column", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         if extra.is_empty() {
@@ -964,7 +1002,7 @@ impl RestNamespace {
     ) -> Result<RefreshMaterializedViewResponse> {
         self.record_op("refresh_materialized_view");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/materialized_view/{}/refresh", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         if extra.is_empty() {
@@ -986,7 +1024,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListNamespacesResponse> {
         self.record_op("list_namespaces");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1009,7 +1047,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeNamespaceResponse> {
         self.record_op("describe_namespace");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/describe", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_namespace", &id)
@@ -1022,7 +1060,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateNamespaceResponse> {
         self.record_op("create_namespace");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_namespace", &id)
@@ -1032,7 +1070,7 @@ impl LanceNamespace for RestNamespace {
     async fn drop_namespace(&self, request: DropNamespaceRequest) -> Result<DropNamespaceResponse> {
         self.record_op("drop_namespace");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/drop", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "drop_namespace", &id)
@@ -1042,7 +1080,7 @@ impl LanceNamespace for RestNamespace {
     async fn namespace_exists(&self, request: NamespaceExistsRequest) -> Result<()> {
         self.record_op("namespace_exists");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/exists", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json_no_content(&path, &query, &request, "namespace_exists", &id)
@@ -1052,7 +1090,7 @@ impl LanceNamespace for RestNamespace {
     async fn list_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
         self.record_op("list_tables");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/table/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1077,7 +1115,7 @@ impl LanceNamespace for RestNamespace {
     async fn describe_table(&self, request: DescribeTableRequest) -> Result<DescribeTableResponse> {
         self.record_op("describe_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/describe", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let with_uri_str;
@@ -1102,7 +1140,7 @@ impl LanceNamespace for RestNamespace {
     async fn register_table(&self, request: RegisterTableRequest) -> Result<RegisterTableResponse> {
         self.record_op("register_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/register", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "register_table", &id)
@@ -1112,7 +1150,7 @@ impl LanceNamespace for RestNamespace {
     async fn table_exists(&self, request: TableExistsRequest) -> Result<()> {
         self.record_op("table_exists");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/exists", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json_no_content(&path, &query, &request, "table_exists", &id)
@@ -1122,7 +1160,7 @@ impl LanceNamespace for RestNamespace {
     async fn drop_table(&self, request: DropTableRequest) -> Result<DropTableResponse> {
         self.record_op("drop_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/drop", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json_no_body(&path, &query, &request, "drop_table", &id)
@@ -1135,7 +1173,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeregisterTableResponse> {
         self.record_op("deregister_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/deregister", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "deregister_table", &id)
@@ -1145,7 +1183,7 @@ impl LanceNamespace for RestNamespace {
     async fn count_table_rows(&self, request: CountTableRowsRequest) -> Result<i64> {
         self.record_op("count_table_rows");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/count_rows", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "count_table_rows", &id)
@@ -1159,7 +1197,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableResponse> {
         self.record_op("create_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/create", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let mode_str;
@@ -1200,7 +1238,7 @@ impl LanceNamespace for RestNamespace {
     async fn declare_table(&self, request: DeclareTableRequest) -> Result<DeclareTableResponse> {
         self.record_op("declare_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/declare", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "declare_table", &id)
@@ -1214,7 +1252,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<InsertIntoTableResponse> {
         self.record_op("insert_into_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/insert", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         if let Some(ref branch) = request.branch {
@@ -1241,7 +1279,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<MergeInsertIntoTableResponse> {
         self.record_op("merge_insert_into_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
 
         let on = merge_insert_on_columns(request.on.as_deref(), "merge_insert_into_table")?;
 
@@ -1307,7 +1345,7 @@ impl LanceNamespace for RestNamespace {
     async fn update_table(&self, request: UpdateTableRequest) -> Result<UpdateTableResponse> {
         self.record_op("update_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/update", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "update_table", &id)
@@ -1320,7 +1358,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeleteFromTableResponse> {
         self.record_op("delete_from_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "delete_from_table", &id)
@@ -1330,7 +1368,7 @@ impl LanceNamespace for RestNamespace {
     async fn query_table(&self, request: QueryTableRequest) -> Result<Bytes> {
         self.record_op("query_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/query", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         let (_, content) = self
@@ -1353,7 +1391,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableIndexResponse> {
         self.record_op("create_table_index");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/create_index", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_index", &id)
@@ -1366,7 +1404,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableIndicesResponse> {
         self.record_op("list_table_indices");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/index/list", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "list_table_indices", &id)
@@ -1379,12 +1417,12 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeTableIndexStatsResponse> {
         self.record_op("describe_table_index_stats");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let index_name = request.index_name.as_deref().unwrap_or("");
         let path = format!(
             "/v1/table/{}/index/{}/stats",
             encoded_id,
-            urlencode(index_name)
+            encode_path_segment(index_name)
         );
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_table_index_stats", &id)
@@ -1397,7 +1435,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeTransactionResponse> {
         self.record_op("describe_transaction");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/transaction/{}/describe", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_transaction", &id)
@@ -1410,7 +1448,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTransactionResponse> {
         self.record_op("alter_transaction");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/transaction/{}/alter", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_transaction", &id)
@@ -1423,7 +1461,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableScalarIndexResponse> {
         self.record_op("create_table_scalar_index");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/create_scalar_index", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_scalar_index", &id)
@@ -1436,12 +1474,12 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DropTableIndexResponse> {
         self.record_op("drop_table_index");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let index_name = request.index_name.as_deref().unwrap_or("");
         let path = format!(
             "/v1/table/{}/index/{}/drop",
             encoded_id,
-            urlencode(index_name)
+            encode_path_segment(index_name)
         );
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         if let Some(ref branch) = request.branch {
@@ -1477,7 +1515,7 @@ impl LanceNamespace for RestNamespace {
     async fn restore_table(&self, request: RestoreTableRequest) -> Result<RestoreTableResponse> {
         self.record_op("restore_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/restore", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "restore_table", &id)
@@ -1487,7 +1525,7 @@ impl LanceNamespace for RestNamespace {
     async fn rename_table(&self, request: RenameTableRequest) -> Result<RenameTableResponse> {
         self.record_op("rename_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/rename", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "rename_table", &id)
@@ -1500,7 +1538,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableVersionsResponse> {
         self.record_op("list_table_versions");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1535,7 +1573,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableVersionResponse> {
         self.record_op("create_table_version");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_version", &id)
@@ -1548,7 +1586,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeTableVersionResponse> {
         self.record_op("describe_table_version");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/describe", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_table_version", &id)
@@ -1561,7 +1599,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<BatchDeleteTableVersionsResponse> {
         self.record_op("batch_delete_table_versions");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "batch_delete_table_versions", &id)
@@ -1596,7 +1634,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<UpdateTableSchemaMetadataResponse> {
         self.record_op("update_table_schema_metadata");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/schema_metadata/update", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         if let Some(ref branch) = request.branch {
@@ -1624,7 +1662,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<UpdateFieldMetadataResponse> {
         self.record_op("update_field_metadata");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/update_field_metadata", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "update_field_metadata", &id)
@@ -1637,7 +1675,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<GetTableStatsResponse> {
         self.record_op("get_table_stats");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/stats", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "get_table_stats", &id)
@@ -1650,7 +1688,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<String> {
         self.record_op("explain_table_query_plan");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/explain_plan", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "explain_table_query_plan", &id)
@@ -1663,7 +1701,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<String> {
         self.record_op("analyze_table_query_plan");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/analyze_plan", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "analyze_table_query_plan", &id)
@@ -1676,7 +1714,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTableAddColumnsResponse> {
         self.record_op("alter_table_add_columns");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/add_columns", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_table_add_columns", &id)
@@ -1689,7 +1727,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTableAlterColumnsResponse> {
         self.record_op("alter_table_alter_columns");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/alter_columns", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_table_alter_columns", &id)
@@ -1702,7 +1740,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTableDropColumnsResponse> {
         self.record_op("alter_table_drop_columns");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/drop_columns", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_table_drop_columns", &id)
@@ -1731,7 +1769,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateMaterializedViewResponse> {
         self.record_op("create_materialized_view");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/materialized_view/{}/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_materialized_view", &id)
@@ -1744,7 +1782,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableTagsResponse> {
         self.record_op("list_table_tags");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1767,7 +1805,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<GetTableTagVersionResponse> {
         self.record_op("get_table_tag_version");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/version", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "get_table_tag_version", &id)
@@ -1780,7 +1818,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableTagResponse> {
         self.record_op("create_table_tag");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_tag", &id)
@@ -1793,7 +1831,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeleteTableTagResponse> {
         self.record_op("delete_table_tag");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "delete_table_tag", &id)
@@ -1806,7 +1844,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<UpdateTableTagResponse> {
         self.record_op("update_table_tag");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/update", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "update_table_tag", &id)
@@ -1819,7 +1857,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableBranchResponse> {
         self.record_op("create_table_branch");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/branches/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_branch", &id)
@@ -1832,7 +1870,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableBranchesResponse> {
         self.record_op("list_table_branches");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/branches/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1855,7 +1893,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeleteTableBranchResponse> {
         self.record_op("delete_table_branch");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/branches/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "delete_table_branch", &id)
@@ -2196,6 +2234,58 @@ mod tests {
 
         // Should return an error
         assert!(result.is_err());
+    }
+
+    async fn throttling_error_with_retry_after(retry_after: Option<&str>) -> lance_core::Error {
+        let mock_server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(429).set_body_json(serde_json::json!({
+            "code": 21,
+            "error": "Too many requests",
+        }));
+        if let Some(retry_after) = retry_after {
+            response = response.insert_header("Retry-After", retry_after);
+        }
+        Mock::given(method("GET"))
+            .and(path("/v1/namespace/test/list"))
+            .respond_with(response)
+            .mount(&mock_server)
+            .await;
+
+        let namespace = RestNamespaceBuilder::new(mock_server.uri()).build();
+        let request = ListNamespacesRequest {
+            id: Some(vec!["test".to_string()]),
+            ..Default::default()
+        };
+        namespace
+            .list_namespaces(request)
+            .await
+            .expect_err("throttling response should fail")
+    }
+
+    #[tokio::test]
+    async fn test_throttling_error_preserves_retry_after() {
+        let err = throttling_error_with_retry_after(Some("2")).await;
+        let Error::Namespace { source, .. } = err else {
+            panic!("expected namespace error, got {err:?}");
+        };
+        let ns_err = source
+            .downcast_ref::<NamespaceError>()
+            .expect("expected NamespaceError source");
+        assert_eq!(ns_err.code(), ErrorCode::Throttling);
+        assert_eq!(ns_err.retry_after(), Some(Duration::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn test_throttling_error_without_retry_after() {
+        let err = throttling_error_with_retry_after(None).await;
+        let Error::Namespace { source, .. } = err else {
+            panic!("expected namespace error, got {err:?}");
+        };
+        let ns_err = source
+            .downcast_ref::<NamespaceError>()
+            .expect("expected NamespaceError source");
+        assert_eq!(ns_err.code(), ErrorCode::Throttling);
+        assert_eq!(ns_err.retry_after(), None);
     }
 
     #[tokio::test]

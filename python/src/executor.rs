@@ -16,12 +16,9 @@ use std::sync::mpsc::RecvTimeoutError;
 
 use futures::Future;
 use pyo3::{PyResult, Python, exceptions::PyRuntimeError};
+use tokio::sync::Notify;
 
 pub const SIGNAL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-
-fn is_python314_or_later(py: Option<Python<'_>>) -> bool {
-    py.is_some_and(|py| py.version_info() >= (3, 14))
-}
 
 /// A wrapper around tokio runtime.
 ///
@@ -177,11 +174,18 @@ impl BackgroundExecutor {
         }
     }
 
-    /// Block on a future, periodically draining a caller-provided pump.
+    /// Block on a future, draining a caller-provided pump whenever `wake` is
+    /// notified and at least every `SIGNAL_CHECK_INTERVAL`.
     ///
     /// This is intended for progress callbacks where the future emits events from
     /// background tasks and the caller needs to run Python code while waiting for
-    /// the future to complete.
+    /// the future to complete. A producer that waits for its event to be pumped
+    /// notifies `wake` so that it does not wait for the next interval.
+    ///
+    /// A pump error while the future runs is returned and the future is dropped
+    /// unfinished. The pump runs once more after the future completes, so events
+    /// queued during the final poll are still delivered; an error from that final
+    /// drain is logged and the future's own output is returned.
     ///
     /// Unlike [`block_on`], this method does **not** wrap the future in
     /// `result_or_interrupt`, so keyboard interrupts are only checked on the
@@ -192,6 +196,7 @@ impl BackgroundExecutor {
         &self,
         py: Option<Python<'_>>,
         future: F,
+        wake: &Notify,
         mut pump: P,
     ) -> PyResult<F::Output>
     where
@@ -199,8 +204,6 @@ impl BackgroundExecutor {
         F::Output: Send,
         P: FnMut() -> PyResult<()>,
     {
-        let should_propagate_on_completion = is_python314_or_later(py);
-
         let mut future = std::pin::pin!(future);
 
         loop {
@@ -217,6 +220,7 @@ impl BackgroundExecutor {
                     self.runtime.block_on(async {
                         tokio::select! {
                             result = &mut future => Some(result),
+                            _ = wake.notified() => None,
                             _ = tokio::time::sleep(SIGNAL_CHECK_INTERVAL) => None,
                         }
                     })
@@ -226,6 +230,7 @@ impl BackgroundExecutor {
                     self.runtime.block_on(async {
                         tokio::select! {
                             result = &mut future => Some(result),
+                            _ = wake.notified() => None,
                             _ = tokio::time::sleep(SIGNAL_CHECK_INTERVAL) => None,
                         }
                     })
@@ -236,28 +241,22 @@ impl BackgroundExecutor {
                 self.runtime.block_on(async {
                     tokio::select! {
                         result = &mut future => Some(result),
+                        _ = wake.notified() => None,
                         _ = tokio::time::sleep(SIGNAL_CHECK_INTERVAL) => None,
                     }
                 })
             };
 
             if let Some(output) = maybe_output {
-                // When the index build finishes so fast that no pump cycles
-                // occurred during execution, pending events sit in the channel
-                // buffer and get drained after completion. Python ≥ 3.14 changed
-                // GIL/async scheduling timing such that callback invocations may
-                // only be visible in this post-completion drain, so we propagate
-                // errors for 3.14+. For ≤ 3.13 we keep the old tolerant behavior
-                // to avoid spurious failures when scheduling shifts slightly.
-                if should_propagate_on_completion {
-                    pump()?;
-                } else {
-                    if let Err(err) = pump() {
-                        log::warn!(
-                            "Ignoring progress callback error after operation completed successfully: {}",
-                            err
-                        );
-                    }
+                // Producers that must not continue past a rejected event wait
+                // for it to be pumped, so whatever is left here only reports
+                // work that already finished. Whether the operation succeeded
+                // must not depend on how late such an event was drained.
+                if let Err(err) = pump() {
+                    log::warn!(
+                        "Ignoring progress callback error after the index operation finished: {}",
+                        err
+                    );
                 }
                 return Ok(output);
             }

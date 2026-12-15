@@ -2,25 +2,32 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::bitmap::{PyBitmap, bitmap_from_iterable, is_int, value_from_py};
-use crate::dataset::DatasetBasePath;
+use crate::dataset::base_path::DatasetBasePath;
+use crate::error::PythonErrorExt;
 use crate::schema::LanceSchema;
 use crate::utils::{PyLance, class_name, export_vec, extract_vec};
-use arrow::pyarrow::PyArrowType;
+use arrow::pyarrow::{FromPyArrow, PyArrowType};
+use arrow_array::{ArrayRef, make_array};
+use arrow_data::ArrayData;
 use arrow_schema::Schema as ArrowSchema;
 use lance::dataset::transaction::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
     UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
 };
 use lance::datatypes::{Field, Schema};
+use lance_table::format::key_existence::{
+    BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS, BLOOM_FILTER_DEFAULT_PROBABILITY, FilterType,
+    KeyExistenceFilter,
+};
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata};
 use lance_table::system_index::mem_wal::CompactedSsTable;
 use pyo3::exceptions::PyValueError;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use pyo3::{Bound, FromPyObject, PyAny, PyResult, Python};
 use pyo3::{intern, prelude::*};
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -30,10 +37,22 @@ impl FromPyObject<'_, '_> for PyLance<IndexFile> {
     fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
         let path = ob.getattr("path")?.extract()?;
         let size_bytes = ob.getattr("size_bytes")?.extract()?;
+        let file_metadata_size_bytes = match ob.getattr("file_metadata_size_bytes") {
+            Ok(val) => match val.extract::<Option<u64>>()? {
+                Some(0) => {
+                    return Err(PyValueError::new_err(
+                        "file_metadata_size_bytes must be positive",
+                    ));
+                }
+                Some(v) => std::num::NonZeroU64::new(v),
+                None => None,
+            },
+            Err(_) => None,
+        };
         Ok(Self(IndexFile {
             path,
             size_bytes,
-            file_metadata_size_bytes: None,
+            file_metadata_size_bytes,
         }))
     }
 }
@@ -51,7 +70,15 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexFile> {
         let cls = namespace
             .getattr("IndexFile")
             .expect("Failed to get IndexFile class");
-        cls.call1((self.0.path.clone(), self.0.size_bytes))
+        let file_metadata_size_bytes = self
+            .0
+            .file_metadata_size_bytes
+            .map(std::num::NonZeroU64::get);
+        cls.call1((
+            self.0.path.clone(),
+            self.0.size_bytes,
+            file_metadata_size_bytes,
+        ))
     }
 }
 
@@ -110,6 +137,18 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
             Ok(value) => value.extract()?,
             Err(_) => HashMap::new(),
         };
+        let local_fragment_aliases: BTreeMap<u32, u32> =
+            match ob.getattr(intern!(ob.py(), "local_fragment_aliases")) {
+                Ok(value) => value.extract()?,
+                Err(err) if err.is_instance_of::<pyo3::exceptions::PyAttributeError>(ob.py()) => {
+                    BTreeMap::new()
+                }
+                Err(err) => return Err(err),
+            };
+        let minor_version: u32 = match ob.getattr("minor_version") {
+            Ok(value) => value.extract()?,
+            Err(_) => 0,
+        };
 
         Ok(Self(IndexMetadata {
             uuid: Uuid::parse_str(&uuid).map_err(|e| PyValueError::new_err(e.to_string()))?,
@@ -125,6 +164,8 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
             files,
             clustering_id,
             metadata,
+            local_fragment_aliases,
+            minor_version,
         }))
     }
 }
@@ -164,10 +205,15 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
             .getattr("Index")
             .expect("Failed to get Index class");
         // PyO3 accepts at most twelve positional arguments in one tuple; the
-        // two trailing dataclass fields go by keyword.
+        // trailing dataclass fields go by keyword.
         let kwargs = PyDict::new(py);
         kwargs.set_item(intern!(py, "clustering_id"), self.0.clustering_id)?;
         kwargs.set_item(intern!(py, "metadata"), self.0.metadata.clone())?;
+        kwargs.set_item(
+            intern!(py, "local_fragment_aliases"),
+            self.0.local_fragment_aliases.clone(),
+        )?;
+        kwargs.set_item(intern!(py, "minor_version"), self.0.minor_version)?;
         cls.call(
             (
                 uuid,
@@ -420,22 +466,257 @@ impl<'py> IntoPyObject<'py> for PyLance<&DataOverlayGroup> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PyUpdateMode(pub UpdateMode);
+/// Read-only view of the keys a merge-insert recorded as inserted.
+///
+/// Exact sets compare hashed keys, so a different key with the same hash also
+/// matches. Bloom filters never report a recorded key as absent, but they can
+/// report an absent key as present.
+#[pyclass(
+    name = "InsertedRowsFilter",
+    module = "lance",
+    frozen,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyInsertedRowsFilter {
+    inner: KeyExistenceFilter,
+}
 
-impl FromPyObject<'_, '_> for PyUpdateMode {
-    type Error = PyErr;
-    fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
-        let mode_str: String = ob.extract()?;
-        match mode_str.as_str() {
-            "rewrite_rows" => Ok(Self(UpdateMode::RewriteRows)),
-            "rewrite_columns" => Ok(Self(UpdateMode::RewriteColumns)),
-            _ => Err(PyValueError::new_err(format!(
-                "Invalid UpdateMode: {}. Valid options are: rewrite_rows, rewrite_columns",
-                mode_str
-            ))),
+#[pymethods]
+impl PyInsertedRowsFilter {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let (num_bits, number_of_items, probability) = match &self.inner.filter {
+            FilterType::ExactSet(_) => (None, None, None),
+            FilterType::Bloom {
+                num_bits,
+                number_of_items,
+                probability,
+                ..
+            } => (Some(*num_bits), Some(*number_of_items), Some(*probability)),
+        };
+        let ctor = py
+            .import("lance")?
+            .getattr("InsertedRowsFilter")?
+            .getattr("_from_state")?
+            .unbind();
+        let args = (
+            self.inner.field_ids.clone(),
+            self.kind(),
+            self.payload(),
+            num_bits,
+            number_of_items,
+            probability,
+        )
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        Ok((ctor, args))
+    }
+
+    /// Reconstruct a filter from its complete transport state.
+    #[staticmethod]
+    fn _from_state(
+        field_ids: Vec<i32>,
+        kind: &str,
+        payload: Vec<u8>,
+        num_bits: Option<u32>,
+        number_of_items: Option<u64>,
+        probability: Option<f64>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: build_inserted_rows_filter(
+                field_ids,
+                kind,
+                payload,
+                num_bits,
+                number_of_items,
+                probability,
+            )?,
+        })
+    }
+
+    /// Field ids of the join key, in key order.
+    #[getter]
+    fn field_ids(&self) -> Vec<i32> {
+        self.inner.field_ids.clone()
+    }
+
+    /// ``exact`` or ``bloom``.
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match &self.inner.filter {
+            FilterType::ExactSet(_) => "exact",
+            FilterType::Bloom { .. } => "bloom",
         }
     }
+
+    /// Exact sets store sorted little-endian key hashes. Bloom filters store
+    /// the serialized bitset.
+    #[getter]
+    fn payload(&self) -> Vec<u8> {
+        match &self.inner.filter {
+            FilterType::ExactSet(hashes) => {
+                let mut hashes: Vec<u64> = hashes.iter().copied().collect();
+                hashes.sort_unstable();
+                let mut bytes = Vec::with_capacity(hashes.len() * 8);
+                for hash in hashes {
+                    bytes.extend_from_slice(&hash.to_le_bytes());
+                }
+                bytes
+            }
+            FilterType::Bloom { bitmap, .. } => bitmap.clone(),
+        }
+    }
+
+    /// Number of items the Bloom filter was sized for. ``None`` for exact sets.
+    #[getter]
+    fn number_of_items(&self) -> Option<u64> {
+        match &self.inner.filter {
+            FilterType::ExactSet(_) => None,
+            FilterType::Bloom {
+                number_of_items, ..
+            } => Some(*number_of_items),
+        }
+    }
+
+    /// Target false-positive probability of the Bloom filter. ``None`` for
+    /// exact sets.
+    #[getter]
+    fn probability(&self) -> Option<f64> {
+        match &self.inner.filter {
+            FilterType::ExactSet(_) => None,
+            FilterType::Bloom { probability, .. } => Some(*probability),
+        }
+    }
+
+    /// Whether each row might have been inserted.
+    ///
+    /// `values` is a pyarrow Array (one key column), RecordBatch, or Table
+    /// whose columns are in `field_ids` order. A null in any key column is
+    /// reported as absent. Each column must have its key field's type: a
+    /// float, time or decimal key of another width, unit or scale is reported
+    /// as absent.
+    fn might_contain(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
+        let columns = key_columns_from_pyarrow(values)?;
+        self.inner.might_contain_columns(&columns).infer_error()
+    }
+}
+
+fn key_columns_from_pyarrow(values: &Bound<'_, PyAny>) -> PyResult<Vec<ArrayRef>> {
+    if values.hasattr("num_columns")? && values.hasattr("column")? {
+        let num_columns: usize = values.getattr("num_columns")?.extract()?;
+        let mut columns = Vec::with_capacity(num_columns);
+        for index in 0..num_columns {
+            let column = values.call_method1("column", (index,))?;
+            let array = if column.hasattr("combine_chunks")? {
+                column.call_method0("combine_chunks")?
+            } else {
+                column
+            };
+            columns.push(array_from_pyarrow(&array)?);
+        }
+        return Ok(columns);
+    }
+    Ok(vec![array_from_pyarrow(values)?])
+}
+
+fn array_from_pyarrow(values: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
+    let data = ArrayData::from_pyarrow_bound(values)?;
+    Ok(make_array(data))
+}
+
+fn build_inserted_rows_filter(
+    field_ids: Vec<i32>,
+    kind: &str,
+    payload: Vec<u8>,
+    num_bits: Option<u32>,
+    number_of_items: Option<u64>,
+    probability: Option<f64>,
+) -> PyResult<KeyExistenceFilter> {
+    let filter = match kind {
+        "exact" => {
+            if !payload.len().is_multiple_of(8) {
+                return Err(PyValueError::new_err(format!(
+                    "exact inserted_rows_filter payload length must be a multiple of 8, got {}",
+                    payload.len()
+                )));
+            }
+            let mut hashes = HashSet::with_capacity(payload.len() / 8);
+            for chunk in payload.as_chunks::<8>().0 {
+                hashes.insert(u64::from_le_bytes(*chunk));
+            }
+            FilterType::ExactSet(hashes)
+        }
+        "bloom" => {
+            if payload.is_empty() {
+                return Err(PyValueError::new_err(
+                    "bloom inserted_rows_filter payload must not be empty",
+                ));
+            }
+            if !payload.len().is_multiple_of(32) {
+                return Err(PyValueError::new_err(format!(
+                    "bloom inserted_rows_filter payload length must be a multiple of 32 bytes, \
+                     got {}",
+                    payload.len()
+                )));
+            }
+            let derived_num_bits = u32::try_from(payload.len())
+                .ok()
+                .and_then(|len| len.checked_mul(8))
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "bloom inserted_rows_filter payload is too large: {} bytes",
+                        payload.len()
+                    ))
+                })?;
+            FilterType::Bloom {
+                num_bits: num_bits.unwrap_or(derived_num_bits),
+                bitmap: payload,
+                number_of_items: number_of_items.unwrap_or(BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS),
+                probability: probability.unwrap_or(BLOOM_FILTER_DEFAULT_PROBABILITY),
+            }
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "inserted_rows_filter kind must be 'exact' or 'bloom', got {other}"
+            )));
+        }
+    };
+    let filter = KeyExistenceFilter { field_ids, filter };
+    filter.validate().infer_error()?;
+    Ok(filter)
+}
+
+fn extract_inserted_rows_filter(ob: &Bound<'_, PyAny>) -> PyResult<KeyExistenceFilter> {
+    if let Ok(filter) = ob.cast::<PyInsertedRowsFilter>() {
+        let filter = filter.borrow().inner.clone();
+        filter.validate().infer_error()?;
+        return Ok(filter);
+    }
+
+    let field_ids: Vec<i32> = ob.getattr("field_ids")?.extract()?;
+    let kind: String = ob.getattr("kind")?.extract()?;
+    let payload: Vec<u8> = ob.getattr("payload")?.extract()?;
+    let num_bits = match ob.getattr("num_bits") {
+        Ok(value) if !value.is_none() => Some(value.extract::<u32>()?),
+        _ => None,
+    };
+    let number_of_items = match ob.getattr("number_of_items") {
+        Ok(value) if !value.is_none() => Some(value.extract::<u64>()?),
+        _ => None,
+    };
+    let probability = match ob.getattr("probability") {
+        Ok(value) if !value.is_none() => Some(value.extract::<f64>()?),
+        _ => None,
+    };
+    build_inserted_rows_filter(
+        field_ids,
+        &kind,
+        payload,
+        num_bits,
+        number_of_items,
+        probability,
+    )
 }
 
 fn import_compacted_sstables(values: &Bound<'_, PyAny>) -> PyResult<Vec<CompactedSsTable>> {
@@ -524,16 +805,19 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
 
                 let fields_modified = ob.getattr("fields_modified")?.extract()?;
 
-                let fields_for_preserving_frag_bitmap = ob
-                    .getattr("fields_for_preserving_frag_bitmap")?
-                    .extract()
-                    .unwrap_or_default();
-
-                let update_mode = ob
-                    .getattr("update_mode")?
-                    .extract::<PyUpdateMode>()
-                    .ok()
-                    .map(|py_mode| py_mode.0);
+                let fields_for_preserving_frag_bitmap =
+                    ob.getattr("fields_for_preserving_frag_bitmap")?.extract()?;
+                let mode: String = ob.getattr("update_mode")?.extract()?;
+                let update_mode = match mode.as_str() {
+                    "" => None,
+                    "rewrite_rows" => Some(UpdateMode::RewriteRows),
+                    "rewrite_columns" => Some(UpdateMode::RewriteColumns),
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "Invalid update_mode {mode:?}, expected \"\", \"rewrite_rows\" or \"rewrite_columns\""
+                        )));
+                    }
+                };
 
                 // Absent on objects predating the field.
                 let updated_fragment_offsets = ob
@@ -560,6 +844,13 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                     .transpose()?
                     .map(UpdatedFragmentOffsets);
 
+                let inserted_rows_filter = ob
+                    .getattr("inserted_rows_filter")
+                    .ok()
+                    .filter(|value| !value.is_none())
+                    .map(|value| extract_inserted_rows_filter(&value))
+                    .transpose()?;
+
                 let compacted_sstables = match ob.getattr("compacted_sstables") {
                     Ok(value) => import_compacted_sstables(&value)?,
                     Err(_) => Vec::new(),
@@ -576,7 +867,7 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                     mem_wal_dir_id,
                     fields_for_preserving_frag_bitmap,
                     update_mode,
-                    inserted_rows_filter: None,
+                    inserted_rows_filter,
                     updated_fragment_offsets,
                 };
                 Ok(Self(op))
@@ -654,8 +945,12 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
             }
             "DataReplacement" => {
                 let replacements = extract_vec(&ob.getattr("replacements")?)?;
+                let data_change = ob.getattr("data_change")?.extract::<bool>()?;
 
-                let op = Operation::DataReplacement { replacements };
+                let op = Operation::DataReplacement {
+                    replacements,
+                    data_change,
+                };
 
                 Ok(Self(op))
             }
@@ -767,7 +1062,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     .expect("Failed to get Overwrite class");
 
                 let initial_bases_py = if let Some(bases) = initial_bases {
-                    use crate::dataset::DatasetBasePath;
+                    use crate::dataset::base_path::DatasetBasePath;
                     // Convert each Rust BasePath to a Python DatasetBasePath object
                     let bases_py: Vec<DatasetBasePath> = bases
                         .iter()
@@ -790,6 +1085,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                 updated_fragment_offsets,
                 compacted_sstables,
                 mem_wal_dir_id,
+                inserted_rows_filter,
                 ..
             } => {
                 let removed_fragment_ids = removed_fragment_ids.into_pyobject(py)?;
@@ -823,6 +1119,17 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                                 .collect::<HashMap<u64, Vec<u8>>>()
                         });
                 let compacted_sstables = export_compacted_sstables(py, compacted_sstables)?;
+                let inserted_rows_filter = match inserted_rows_filter {
+                    Some(filter) => Py::new(
+                        py,
+                        PyInsertedRowsFilter {
+                            inner: filter.clone(),
+                        },
+                    )?
+                    .into_bound(py)
+                    .into_any(),
+                    None => py.None().into_bound(py),
+                };
                 let cls = namespace
                     .getattr("Update")
                     .expect("Failed to get Update class");
@@ -836,14 +1143,18 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     updated_fragment_offsets,
                     compacted_sstables,
                     mem_wal_dir_id,
+                    inserted_rows_filter,
                 ))
             }
-            Operation::DataReplacement { replacements } => {
+            Operation::DataReplacement {
+                replacements,
+                data_change,
+            } => {
                 let replacements = export_vec(py, replacements.as_slice())?;
                 let cls = namespace
                     .getattr("DataReplacement")
                     .expect("Failed to get DataReplacement class");
-                cls.call1((replacements,))
+                cls.call1((replacements, *data_change))
             }
             Operation::DataOverlay { groups } => {
                 let groups = export_vec(py, groups.as_slice())?;
@@ -972,7 +1283,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
             }
             Operation::UpdateBases { new_bases } => {
                 if let Ok(cls) = namespace.getattr("UpdateBases") {
-                    use crate::dataset::DatasetBasePath;
+                    use crate::dataset::base_path::DatasetBasePath;
                     let new_bases_py: Vec<DatasetBasePath> = new_bases
                         .iter()
                         .map(|bp| DatasetBasePath::from(bp.clone()))
@@ -1119,6 +1430,7 @@ impl FromPyObject<'_, '_> for PyLance<RewrittenIndex> {
             },
             new_index_version,
             new_index_files: None,
+            new_minor_version: None,
         }))
     }
 }
@@ -1137,7 +1449,16 @@ impl<'py> IntoPyObject<'py> for PyLance<&RewrittenIndex> {
 
         let old_id = self.0.old_id.to_string();
         let new_id = self.0.new_id.to_string();
-        cls.call1((old_id, new_id))
+        let new_details_type_url = self.0.new_index_details.type_url.clone();
+        let new_details_value = PyBytes::new(py, &self.0.new_index_details.value);
+        let new_index_version = self.0.new_index_version;
+        cls.call1((
+            old_id,
+            new_id,
+            new_details_type_url,
+            new_details_value,
+            new_index_version,
+        ))
     }
 }
 

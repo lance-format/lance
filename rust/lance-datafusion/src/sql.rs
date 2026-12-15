@@ -42,23 +42,36 @@ impl Dialect for LanceDialect {
     fn supports_bitwise_shift_operators(&self) -> bool {
         self.0.supports_bitwise_shift_operators()
     }
+
+    /// Parse `x -> body` as a lambda, for
+    /// `array_any_match(list, x -> x.a = 1 AND x.b > 2)`, which the planner
+    /// rewrites to `any_element`.
+    ///
+    /// Without this, `->` is the JSON arrow operator, which Lance rejects
+    /// anyway, so no accepted filter changes meaning. `->>` is unaffected.
+    fn supports_lambda_functions(&self) -> bool {
+        true
+    }
 }
 
 /// Parse sql filter to Expression.
+///
+/// The filter must be exactly one expression, optionally ended by `;`: trailing
+/// clauses such as `LIMIT 1` are rejected rather than ignored.
 pub(crate) fn parse_sql_filter(filter: &str) -> Result<Expr> {
-    let sql = format!("SELECT 1 FROM t WHERE {filter}");
-    let statement = parse_statement(&sql)?;
-
-    if let Statement::Query(query) = statement
-        && let SetExpr::Select(select) = *query.body
-        && let Some(expr) = select.selection
-    {
-        Ok(expr)
-    } else {
-        Err(Error::invalid_input(format!(
-            "Filter is not valid: {filter}"
-        )))
+    let dialect = LanceDialect::new();
+    let mut parser = Parser::new(&dialect).with_tokens(tokenize(&dialect, filter)?);
+    let expr = parser
+        .parse_expr()
+        .map_err(|e| Error::invalid_input(format!("Error parsing filter: {filter} ({e})")))?;
+    while parser.consume_token(&Token::SemiColon) {}
+    let trailing = parser.next_token().token;
+    if trailing != Token::EOF {
+        return Err(Error::invalid_input(format!(
+            "Error parsing filter: {filter} (expected one expression, found {trailing} after it)"
+        )));
     }
+    Ok(expr)
 }
 
 /// Parse a SQL expression to Expression. This is more lenient than parse_sql_filter
@@ -86,19 +99,25 @@ pub(crate) fn parse_sql_expr(expr: &str) -> Result<Expr> {
 
 fn parse_statement(statement: &str) -> Result<Statement> {
     let dialect = LanceDialect::new();
+    Parser::new(&dialect)
+        .with_tokens(tokenize(&dialect, statement)?)
+        .parse_statement()
+        .map_err(|e| Error::invalid_input(format!("Error parsing statement: {statement} ({e})")))
+}
 
+fn tokenize(dialect: &LanceDialect, sql: &str) -> Result<Vec<Token>> {
     // Hack to allow == as equals
     // This is used to parse PyArrow expressions from strings.
     // See: https://github.com/sqlparser-rs/sqlparser-rs/pull/815#issuecomment-1450714278
-    let mut tokenizer = Tokenizer::new(&dialect, statement);
+    let mut tokenizer = Tokenizer::new(dialect, sql);
     let mut tokens = Vec::new();
     let mut token_iter = tokenizer
         .tokenize()
-        .map_err(|e| {
-            Error::invalid_input(format!("Error tokenizing statement: {statement} ({e})"))
-        })?
+        .map_err(|e| Error::invalid_input(format!("Error tokenizing statement: {sql} ({e})")))?
         .into_iter();
-    let mut prev_token = token_iter.next().unwrap();
+    let Some(mut prev_token) = token_iter.next() else {
+        return Ok(tokens);
+    };
     for next_token in token_iter {
         if let (Token::Eq, Token::Eq) = (&prev_token, &next_token) {
             continue; // skip second equals
@@ -107,11 +126,7 @@ fn parse_statement(statement: &str) -> Result<Statement> {
         tokens.push(token);
     }
     tokens.push(prev_token);
-
-    Parser::new(&dialect)
-        .with_tokens(tokens)
-        .parse_statement()
-        .map_err(|e| Error::invalid_input(format!("Error parsing statement: {statement} ({e})")))
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -119,9 +134,13 @@ mod tests {
     use super::*;
 
     use datafusion::sql::sqlparser::{
-        ast::{BinaryOperator, Ident, Value, ValueWithSpan},
+        ast::{
+            BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Value,
+            ValueWithSpan,
+        },
         tokenizer::Span,
     };
+    use rstest::rstest;
 
     #[test]
     fn test_double_equal() {
@@ -133,6 +152,34 @@ mod tests {
                 right: Box::new(Expr::Identifier(Ident::new("b")))
             },
             expr
+        );
+    }
+
+    #[rstest]
+    #[case::limit("a > 0 LIMIT 1", "found LIMIT after it")]
+    #[case::order_by("a > 0 ORDER BY a", "found ORDER after it")]
+    #[case::group_by("a > 0 GROUP BY a", "found GROUP after it")]
+    #[case::second_expression("a > 0, b > 0", "found , after it")]
+    #[case::second_statement("a > 0; b > 0", "found b after it")]
+    #[case::empty("", "found: EOF")]
+    fn test_filter_must_be_one_expression(#[case] filter: &str, #[case] found: &str) {
+        let err = parse_sql_filter(filter).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && message.contains(&format!("filter: {filter} ("))
+                && message.contains(found),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::semicolon("a > 0;")]
+    #[case::semicolons("a > 0 ; ;")]
+    fn test_filter_may_end_with_semicolons(#[case] filter: &str) {
+        assert_eq!(
+            parse_sql_filter(filter).unwrap(),
+            parse_sql_filter("a > 0").unwrap()
         );
     }
 
@@ -152,6 +199,48 @@ mod tests {
             },
             expr
         );
+    }
+
+    #[rstest]
+    #[case::bare_parameter("array_any_match(dets, d -> d.label = 'car' AND d.confidence > 0.9)")]
+    #[case::parenthesized_parameter(
+        "array_any_match(dets, (d) -> d.label = 'car' AND d.confidence > 0.9)"
+    )]
+    fn test_lambda_argument(#[case] filter: &str) {
+        let Expr::Function(function) = parse_sql_filter(filter).unwrap() else {
+            panic!("{filter} did not parse as a function call");
+        };
+        let FunctionArguments::List(args) = &function.args else {
+            panic!("{filter} has no argument list");
+        };
+        let [
+            _,
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Lambda(lambda))),
+        ] = args.args.as_slice()
+        else {
+            panic!(
+                "{filter}: the second argument is not a lambda: {:?}",
+                args.args
+            );
+        };
+        // The whole conjunction belongs to the lambda body, not to an outer AND.
+        assert!(
+            matches!(
+                lambda.body.as_ref(),
+                Expr::BinaryOp {
+                    op: BinaryOperator::And,
+                    ..
+                }
+            ),
+            "{filter}: the body is {:?}",
+            lambda.body
+        );
+    }
+
+    #[test]
+    fn test_long_json_arrow_is_not_a_lambda() {
+        let expr = parse_sql_filter("a ->> 'b' = 'c'").unwrap();
+        assert!(!format!("{expr:?}").contains("Lambda"), "{expr:?}");
     }
 
     #[test]

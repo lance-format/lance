@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import lance
 import pyarrow as pa
-import pytest  # pyright: ignore[reportMissingImports]
+import pytest
 from lance.schema import LanceSchema
 
 if TYPE_CHECKING:
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
         ``LanceField`` exists only as a stub type -- ``lance.lance`` is a
         compiled extension that re-exports ``LanceSchema`` alone -- so these
-        assertions cannot run, but pyright checks them.
+        assertions cannot run, but ty checks them.
         """
         assert_type(schema.field("x"), Optional[LanceField])
         assert_type(schema.field_case_insensitive("x"), Optional[LanceField])
@@ -71,13 +71,7 @@ def test_lance_schema(tmp_path: Path):
     assert l_children[0].id() == 5
 
     # Changing column name does not change the id
-    # alter_columns is variadic, but its parameter is annotated
-    # Iterable[AlterColumn] rather than AlterColumn, so a single alteration
-    # does not type check. Unrelated to this file; suppressed rather than
-    # fixed here to keep the change focused.
-    dataset.alter_columns(
-        {"path": "s.a", "name": "new_name"}  # pyright: ignore[reportArgumentType]
-    )
+    dataset.alter_columns({"path": "s.a", "name": "new_name"})
     schema = dataset.lance_schema
     fields = schema.fields()
     s_fields = fields[1].children()

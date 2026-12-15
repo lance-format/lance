@@ -13,8 +13,9 @@
  */
 package org.lance.operation;
 
+import org.lance.Utils;
+
 import org.apache.arrow.c.ArrowSchema;
-import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.types.pojo.Schema;
 
@@ -56,8 +57,7 @@ public abstract class SchemaOperation implements Operation {
    */
   public long exportSchema(BufferAllocator allocator) {
     if (cSchema == null) {
-      this.cSchema = ArrowSchema.allocateNew(allocator);
-      Data.exportSchema(allocator, schema, null, cSchema);
+      this.cSchema = Utils.toFfi(schema, allocator);
     }
     return cSchema.memoryAddress();
   }

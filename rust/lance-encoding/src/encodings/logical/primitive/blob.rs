@@ -37,6 +37,7 @@ pub const TARGET_SHARD_SIZE: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct BlobDescriptionPageScheduler {
+    pub(super) structural_projection: Option<super::structure::StructuralProjection>,
     inner_scheduler: Box<dyn StructuralPageScheduler>,
     def_meaning: Arc<[DefinitionInterpretation]>,
 }
@@ -49,19 +50,22 @@ impl BlobDescriptionPageScheduler {
         Self {
             inner_scheduler,
             def_meaning,
+            structural_projection: None,
         }
     }
 
     fn wrap_decoder_fut(
         decoder_fut: BoxFuture<'static, Result<Box<dyn StructuralPageDecoder>>>,
         def_meaning: Arc<[DefinitionInterpretation]>,
+        structural_projection: Option<super::structure::StructuralProjection>,
     ) -> BoxFuture<'static, Result<Box<dyn StructuralPageDecoder>>> {
         async move {
             let decoder = decoder_fut.await?;
-            Ok(
-                Box::new(BlobDescriptionPageDecoder::new(decoder, def_meaning))
-                    as Box<dyn StructuralPageDecoder>,
-            )
+            Ok(Box::new(BlobDescriptionPageDecoder {
+                inner: decoder,
+                def_meaning,
+                structural_projection,
+            }) as Box<dyn StructuralPageDecoder>)
         }
         .boxed()
     }
@@ -101,7 +105,11 @@ impl StructuralPageScheduler for BlobDescriptionPageScheduler {
         Ok(tasks
             .into_iter()
             .map(|task| PageLoadTask {
-                decoder_fut: Self::wrap_decoder_fut(task.decoder_fut, self.def_meaning.clone()),
+                decoder_fut: Self::wrap_decoder_fut(
+                    task.decoder_fut,
+                    self.def_meaning.clone(),
+                    self.structural_projection.clone(),
+                ),
                 num_rows: task.num_rows,
             })
             .collect())
@@ -110,25 +118,30 @@ impl StructuralPageScheduler for BlobDescriptionPageScheduler {
 
 #[derive(Debug)]
 struct BlobDescriptionPageDecoder {
+    structural_projection: Option<super::structure::StructuralProjection>,
     inner: Box<dyn StructuralPageDecoder>,
     def_meaning: Arc<[DefinitionInterpretation]>,
 }
 
-impl BlobDescriptionPageDecoder {
-    fn new(
-        inner: Box<dyn StructuralPageDecoder>,
-        def_meaning: Arc<[DefinitionInterpretation]>,
-    ) -> Self {
-        Self { inner, def_meaning }
-    }
-}
-
 impl StructuralPageDecoder for BlobDescriptionPageDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        self.inner.decoded_bytes(num_rows)
+    }
+
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        self.inner.decoded_repeated_bytes(num_rows, bits_per_value)
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
-        Ok(Box::new(BlobDescriptionDecodePageTask::new(
-            self.inner.drain(num_rows)?,
-            self.def_meaning.clone(),
-        )))
+        Ok(Box::new(BlobDescriptionDecodePageTask {
+            inner: self.inner.drain(num_rows)?,
+            def_meaning: self.def_meaning.clone(),
+            structural_projection: self.structural_projection.clone(),
+        }))
     }
 
     fn num_rows(&self) -> u64 {
@@ -138,14 +151,9 @@ impl StructuralPageDecoder for BlobDescriptionPageDecoder {
 
 #[derive(Debug)]
 struct BlobDescriptionDecodePageTask {
+    structural_projection: Option<super::structure::StructuralProjection>,
     inner: Box<dyn DecodePageTask>,
     def_meaning: Arc<[DefinitionInterpretation]>,
-}
-
-impl BlobDescriptionDecodePageTask {
-    fn new(inner: Box<dyn DecodePageTask>, def_meaning: Arc<[DefinitionInterpretation]>) -> Self {
-        Self { inner, def_meaning }
-    }
 }
 
 impl DecodePageTask for BlobDescriptionDecodePageTask {
@@ -208,7 +216,11 @@ impl DecodePageTask for BlobDescriptionDecodePageTask {
             RepDefUnraveler::new(rep, def, self.def_meaning.clone(), positions.len() as u64);
 
         Ok(DecodedPage {
-            data: decoded.data,
+            data: if let Some(projection) = &self.structural_projection {
+                projection.placeholder_values(num_values)?
+            } else {
+                decoded.data
+            },
             repdef,
         })
     }
@@ -234,6 +246,7 @@ impl CachedPageData for BlobCacheableState {
 
 #[derive(Debug)]
 pub(super) struct BlobPageScheduler {
+    pub(super) omit_values: bool,
     inner_scheduler: Box<dyn StructuralPageScheduler>,
     row_number: u64,
     num_rows: u64,
@@ -252,6 +265,7 @@ impl BlobPageScheduler {
         Self {
             inner_scheduler,
             row_number,
+            omit_values: false,
             num_rows,
             def_meaning,
             positions: None,
@@ -397,6 +411,10 @@ impl StructuralPageScheduler for BlobPageScheduler {
                         blob.set_bytes(Bytes::new());
                     }
                     loaded_blobs.push(blob);
+                } else if self.omit_values {
+                    let mut blob = LoadedBlob::new(0, 0);
+                    blob.set_bytes(Bytes::new());
+                    loaded_blobs.push(blob);
                 } else {
                     loaded_blobs.push(LoadedBlob::new(0, 0));
                     ranges_to_read.push(position..(position + size));
@@ -471,6 +489,37 @@ impl BlobPageDecoder {
 }
 
 impl StructuralPageDecoder for BlobPageDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let take = usize::try_from(num_rows).map_err(|_| {
+            Error::not_supported("decoded_bytes: blob row count exceeds usize".to_string())
+        })?;
+        if take > self.blobs.len() {
+            return Err(Error::invalid_input(format!(
+                "decoded_bytes requested {take} blob rows, only {} remain",
+                self.blobs.len()
+            )));
+        }
+        let payload_bytes = self
+            .blobs
+            .iter()
+            .take(take)
+            .try_fold(0_u64, |acc, blob| {
+                let len = blob.bytes.as_ref().map_or(0_u64, |b| b.len() as u64);
+                acc.checked_add(len)
+            })
+            .ok_or_else(|| Error::not_supported("decoded_bytes: blob payload overflowed u64"))?;
+        let offset_bytes = num_rows
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| Error::not_supported("decoded_bytes: blob offsets overflowed u64"))?;
+        payload_bytes
+            .checked_add(offset_bytes)
+            .ok_or_else(|| Error::not_supported("decoded_bytes: blob total overflowed u64"))
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let blobs = self.blobs.drain(0..num_rows as usize).collect::<Vec<_>>();
         Ok(Box::new(BlobDecodePageTask::new(

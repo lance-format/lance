@@ -107,6 +107,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -160,6 +162,7 @@ mod tests {
             naming_scheme: ManifestNamingScheme::V1,
             e_tag: written.e_tag,
             identity: None,
+            last_modified: None,
         }
     }
 
@@ -178,6 +181,7 @@ mod tests {
             naming_scheme: ManifestNamingScheme::V1,
             e_tag: None,
             identity: None,
+            last_modified: None,
         };
         ensure_clone_supported(&store, &missing, &unflagged)
             .await

@@ -14,19 +14,27 @@ DirectoryNamespace and RestNamespace implementations.
 import json
 import tempfile
 import threading
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import unquote
 
 import lance.namespace
 import pyarrow as pa
 import pytest
 from lance_namespace import (
     AlterTableBackfillColumnsRequest,
+    BatchCommitTablesRequest,
+    BatchCommitTablesResponse,
+    BatchCreateTableVersionsRequest,
+    BatchCreateTableVersionsResponse,
     CreateNamespaceRequest,
     CreateTableRequest,
     DeclareTableRequest,
     DeregisterTableRequest,
     DescribeNamespaceRequest,
     DescribeTableRequest,
+    DescribeTableVersionRequest,
+    DescribeTableVersionResponse,
     DropNamespaceRequest,
     DropTableRequest,
     ListNamespacesRequest,
@@ -35,6 +43,7 @@ from lance_namespace import (
     RefreshMaterializedViewRequest,
     RegisterTableRequest,
     TableExistsRequest,
+    ThrottlingError,
     connect,
 )
 from pydantic import ConfigDict
@@ -220,6 +229,23 @@ class TestDescribeTable:
 
         error_msg = str(exc_info.value).lower()
         assert "not found" in error_msg or "does not exist" in error_msg
+
+    @pytest.mark.parametrize("use_request_model", [False, True], ids=["dict", "model"])
+    def test_describe_table_version(self, rest_namespace, use_request_model):
+        """Describe version responses are always response models."""
+        rest_namespace.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+        table_id = ["workspace", "test_table"]
+        ipc_data = table_to_ipc_bytes(create_test_data())
+        rest_namespace.create_table(CreateTableRequest(id=table_id), ipc_data)
+
+        request = DescribeTableVersionRequest(id=table_id, version=1)
+        response = rest_namespace.describe_table_version(
+            request if use_request_model else {"id": table_id, "version": 1}
+        )
+
+        assert isinstance(response, DescribeTableVersionResponse)
+        assert response.version.version == 1
+        assert response.model_dump()["version"]["version"] == 1
 
 
 class TestTableOperations:
@@ -756,7 +782,8 @@ class TestDynamicContextProvider:
 
 
 class _CapturingHandler(BaseHTTPRequestHandler):
-    """Records the raw JSON body of every POST and answers with a job id.
+    """Records the path and raw JSON body of every POST and answers with
+    the server's `response_body`, a job id unless a test sets another.
 
     Standing in for a real Phalanx server: RestNamespace only needs a 2xx
     response shaped like AlterTableBackfillColumnsResponse /
@@ -768,10 +795,11 @@ class _CapturingHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
         self.server.captured_bodies.append(json.loads(body.decode("utf-8")))
+        self.server.captured_paths.append(unquote(self.path.split("?")[0]))
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps({"job_id": "captured-job-id"}).encode())
+        self.wfile.write(json.dumps(self.server.response_body).encode())
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         pass
@@ -784,6 +812,8 @@ def capturing_server():
     the wire, independent of how any particular backend would handle it."""
     server = HTTPServer(("127.0.0.1", 0), _CapturingHandler)
     server.captured_bodies = []
+    server.captured_paths = []
+    server.response_body = {"job_id": "captured-job-id"}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -921,3 +951,103 @@ class TestBackfillAndRefreshExtraOptions:
         no_extras_set_body = capturing_server.captured_bodies[-1]
 
         assert no_extras_set_body == plain_body
+
+
+class _ThrottlingHandler(BaseHTTPRequestHandler):
+    """Answers every GET with a spec-shaped throttling error."""
+
+    retry_after: str | None = "2"
+
+    def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler's naming
+        body = json.dumps({"code": 21, "error": "Too many requests"}).encode()
+        self.send_response(429)
+        self.send_header("Content-Type", "application/json")
+        if self.retry_after is not None:
+            self.send_header("Retry-After", self.retry_after)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
+        pass
+
+
+_VERSION = {"version": 2, "manifest_path": "db/table/_versions/2.manifest"}
+
+_SPEC_OPERATIONS = {
+    "batch_create_table_versions": (
+        BatchCreateTableVersionsRequest,
+        {
+            "entries": [
+                {
+                    "id": ["db", "table"],
+                    "version": 2,
+                    "manifest_path": "db/table/_staging/2.manifest",
+                }
+            ]
+        },
+        "/v1/table/version/batch-create",
+        {"versions": [_VERSION], "transaction_id": "txn-1"},
+        BatchCreateTableVersionsResponse,
+    ),
+    "batch_commit_tables": (
+        BatchCommitTablesRequest,
+        {"operations": [{"declare_table": {"id": ["db", "table"]}}]},
+        "/v1/table/batch-commit",
+        {"results": [{"declare_table": {"location": "db/table"}}]},
+        BatchCommitTablesResponse,
+    ),
+}
+
+
+@pytest.mark.parametrize("operation", sorted(_SPEC_OPERATIONS))
+def test_rest_namespace_sends_a_spec_operation(capturing_server, operation):
+    """RestNamespace reaches the two batch spec operations the Rust client
+    serves, instead of falling through to LanceNamespace's default, which
+    raises UnsupportedOperationError."""
+    request_cls, request, path, answer, response_cls = _SPEC_OPERATIONS[operation]
+    capturing_server.response_body = answer
+    client = connect(
+        "rest", {"uri": f"http://127.0.0.1:{capturing_server.server_port}"}
+    )
+
+    response = getattr(client, operation)(request_cls.from_dict(request))
+
+    assert capturing_server.captured_paths == [path]
+    [body] = capturing_server.captured_bodies
+    assert {key: body[key] for key in request} == request
+    assert isinstance(response, response_cls)
+    assert {key: response.to_dict()[key] for key in answer} == answer
+
+
+@pytest.fixture
+def throttling_server(request):
+    handler = type(
+        "_ConfiguredThrottlingHandler",
+        (_ThrottlingHandler,),
+        {"retry_after": request.param},
+    )
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+@pytest.mark.parametrize(
+    ("throttling_server", "expected_retry_after"),
+    [("2", timedelta(seconds=2)), (None, None)],
+    indirect=["throttling_server"],
+)
+def test_throttling_error_exposes_retry_after(throttling_server, expected_retry_after):
+    client = connect(
+        "rest", {"uri": f"http://127.0.0.1:{throttling_server.server_port}"}
+    )
+
+    with pytest.raises(ThrottlingError) as exc_info:
+        client.list_namespaces(ListNamespacesRequest(id=["parent"]))
+
+    assert exc_info.value.retry_after == expected_retry_after

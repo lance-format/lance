@@ -14,6 +14,7 @@ use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::{Expr, ScalarUDFImpl};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use half::f16;
+use lance_core::datatypes::format_field_path_minimal;
 
 const MS_PER_DAY: i64 = 86400000;
 
@@ -233,7 +234,10 @@ pub fn safe_coerce_scalar(value: &ScalarValue, ty: &DataType) -> Option<ScalarVa
             }
             DataType::Float32 => val.map(|v| ScalarValue::Float32(Some(v as f32))),
             DataType::Float64 => val.map(|v| ScalarValue::Float64(Some(v as f64))),
-            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => value.cast_to(ty).ok(),
+            DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _) => value.cast_to(ty).ok(),
             DataType::Time32(TimeUnit::Second) => val.and_then(|v| {
                 i32::try_from(v)
                     .ok()
@@ -465,16 +469,24 @@ pub fn safe_coerce_scalar(value: &ScalarValue, ty: &DataType) -> Option<ScalarVa
             _ => None,
         },
         ScalarValue::Date64(ticks) => match ty {
-            DataType::Date32 => Some(ScalarValue::Date32(ticks.map(|v| (v / MS_PER_DAY) as i32))),
+            DataType::Date32 => match ticks {
+                Some(v) => i32::try_from(v / MS_PER_DAY)
+                    .ok()
+                    .map(|v| ScalarValue::Date32(Some(v))),
+                None => Some(ScalarValue::Date32(None)),
+            },
             DataType::Date64 => Some(value.clone()),
             _ => None,
         },
         ScalarValue::Time32Second(seconds) => {
             match ty {
                 DataType::Time32(TimeUnit::Second) => Some(value.clone()),
-                DataType::Time32(TimeUnit::Millisecond) => {
-                    seconds.map(|val| ScalarValue::Time32Millisecond(Some(val * 1000)))
-                }
+                DataType::Time32(TimeUnit::Millisecond) => match seconds {
+                    Some(val) => val
+                        .checked_mul(1000)
+                        .map(|val| ScalarValue::Time32Millisecond(Some(val))),
+                    None => Some(ScalarValue::Time32Millisecond(None)),
+                },
                 DataType::Time64(TimeUnit::Microsecond) => seconds
                     .map(|val| ScalarValue::Time64Microsecond(Some(i64::from(val) * 1000000))),
                 DataType::Time64(TimeUnit::Nanosecond) => seconds
@@ -496,25 +508,40 @@ pub fn safe_coerce_scalar(value: &ScalarValue, ty: &DataType) -> Option<ScalarVa
             _ => None,
         },
         ScalarValue::Time64Microsecond(micros) => match ty {
-            DataType::Time32(TimeUnit::Second) => {
-                micros.map(|val| ScalarValue::Time32Second(Some((val / 1000000) as i32)))
-            }
-            DataType::Time32(TimeUnit::Millisecond) => {
-                micros.map(|val| ScalarValue::Time32Millisecond(Some((val / 1000) as i32)))
-            }
+            DataType::Time32(TimeUnit::Second) => match micros {
+                Some(val) => i32::try_from(val / 1000000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Second(Some(val))),
+                None => Some(ScalarValue::Time32Second(None)),
+            },
+            DataType::Time32(TimeUnit::Millisecond) => match micros {
+                Some(val) => i32::try_from(val / 1000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Millisecond(Some(val))),
+                None => Some(ScalarValue::Time32Millisecond(None)),
+            },
             DataType::Time64(TimeUnit::Microsecond) => Some(value.clone()),
-            DataType::Time64(TimeUnit::Nanosecond) => {
-                micros.map(|val| ScalarValue::Time64Nanosecond(Some(val * 1000)))
-            }
+            DataType::Time64(TimeUnit::Nanosecond) => match micros {
+                Some(val) => val
+                    .checked_mul(1000)
+                    .map(|val| ScalarValue::Time64Nanosecond(Some(val))),
+                None => Some(ScalarValue::Time64Nanosecond(None)),
+            },
             _ => None,
         },
         ScalarValue::Time64Nanosecond(nanos) => match ty {
-            DataType::Time32(TimeUnit::Second) => {
-                nanos.map(|val| ScalarValue::Time32Second(Some((val / 1000000000) as i32)))
-            }
-            DataType::Time32(TimeUnit::Millisecond) => {
-                nanos.map(|val| ScalarValue::Time32Millisecond(Some((val / 1000000) as i32)))
-            }
+            DataType::Time32(TimeUnit::Second) => match nanos {
+                Some(val) => i32::try_from(val / 1000000000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Second(Some(val))),
+                None => Some(ScalarValue::Time32Second(None)),
+            },
+            DataType::Time32(TimeUnit::Millisecond) => match nanos {
+                Some(val) => i32::try_from(val / 1000000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Millisecond(Some(val))),
+                None => Some(ScalarValue::Time32Millisecond(None)),
+            },
             DataType::Time64(TimeUnit::Microsecond) => {
                 nanos.map(|val| ScalarValue::Time64Microsecond(Some(val / 1000)))
             }
@@ -591,6 +618,14 @@ pub fn safe_coerce_scalar(value: &ScalarValue, ty: &DataType) -> Option<ScalarVa
             DataType::LargeBinary => Some(value.clone()),
             _ => None,
         },
+        ScalarValue::Decimal32(_, _, _) => match ty {
+            DataType::Decimal32(_, _) => value.cast_to(ty).ok(),
+            _ => None,
+        },
+        ScalarValue::Decimal64(_, _, _) => match ty {
+            DataType::Decimal64(_, _) => value.cast_to(ty).ok(),
+            _ => None,
+        },
         ScalarValue::Decimal128(_, _, _) => match ty {
             DataType::Decimal128(_, _) => value.cast_to(ty).ok(),
             _ => None,
@@ -643,7 +678,7 @@ impl TreeNodeVisitor<'_> for ColumnCapturingVisitor {
                 // Build the field path from the column name and any nested fields
                 // The nested field names from get_field already come as literal strings,
                 // so we just need to concatenate them properly
-                let mut path = name.clone();
+                let mut path = format_field_path_minimal(&[name]);
                 for part in self.current_path.drain(..) {
                     path.push('.');
                     // Check if the part needs quoting (contains dots)
@@ -984,6 +1019,41 @@ mod tests {
             ),
             Some(ScalarValue::DurationMillisecond(Some(2)))
         );
+
+        // Overflowing widenings and out-of-range narrowings are rejected instead of
+        // panicking or silently wrapping.
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time32Second(Some(3_000_000)),
+                &DataType::Time32(TimeUnit::Millisecond),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time64Microsecond(Some(i64::MAX)),
+                &DataType::Time64(TimeUnit::Nanosecond),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time64Microsecond(Some(i64::MAX)),
+                &DataType::Time32(TimeUnit::Second),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time64Nanosecond(Some(i64::MAX)),
+                &DataType::Time32(TimeUnit::Millisecond),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(&ScalarValue::Date64(Some(i64::MAX)), &DataType::Date32),
+            None
+        );
     }
 
     #[test]
@@ -1256,6 +1326,24 @@ mod tests {
                 &DataType::Decimal256(76, 2),
             ),
             Some(ScalarValue::Decimal256(Some(i256::from_i128(200)), 76, 2))
+        );
+        assert_eq!(
+            safe_coerce_scalar(&ScalarValue::Int64(Some(2)), &DataType::Decimal32(9, 2)),
+            Some(ScalarValue::Decimal32(Some(200), 9, 2))
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Decimal64(Some(2), 18, 0),
+                &DataType::Decimal64(18, 2),
+            ),
+            Some(ScalarValue::Decimal64(Some(200), 18, 2))
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Int64(Some(10_000_000)),
+                &DataType::Decimal32(9, 2)
+            ),
+            None
         );
     }
 

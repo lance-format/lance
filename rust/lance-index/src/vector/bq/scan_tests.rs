@@ -439,21 +439,25 @@ fn eager_scan(
                 &mut u8s,
                 &mut u32s,
             ),
-            Some(filter) => calc.accumulate_filtered_topk_with_scratch(
-                scan.k,
-                scan.lower,
-                scan.upper,
-                storage
+            Some(filter) => {
+                let selected = storage
                     .row_ids()
                     .enumerate()
-                    .map(|(id, &row_id)| (id as u32, row_id)),
-                |row_id| filter.contains(&row_id),
-                &mut heap,
-                &mut dists,
-                &mut u16s,
-                &mut u8s,
-                &mut u32s,
-            ),
+                    .filter_map(|(offset, row)| filter.contains(row).then_some(offset as u32))
+                    .collect::<Vec<_>>();
+                calc.accumulate_selected_topk_with_scratch(
+                    scan.k,
+                    scan.lower,
+                    scan.upper,
+                    &selected,
+                    |id| storage.row_id(id),
+                    &mut heap,
+                    &mut dists,
+                    &mut u16s,
+                    &mut u8s,
+                    &mut u32s,
+                );
+            }
         }
     }
     (heap, take_captured_prune_counters())
@@ -686,13 +690,13 @@ fn sign_stage_matches_full_store(
             )
         })
         .find(|fixture| {
-            let dist_table = &fixture.raw_query.dist_table;
+            let dist_table = fixture.raw_query.dist_table();
             dist_table.iter().all(|value| value.is_finite())
                 && quantize_dist_table_into(dist_table, &mut Vec::new()) == DistTableDequant::Exact
         })
         .expect("some query scale must force the exact dequantization fallback");
     assert_eq!(
-        quantize_dist_table_u16_into(&exact_fixture.raw_query.dist_table, &mut Vec::new()),
+        quantize_dist_table_u16_into(exact_fixture.raw_query.dist_table(), &mut Vec::new()),
         DistTableDequant::Exact
     );
 

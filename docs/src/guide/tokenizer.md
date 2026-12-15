@@ -43,7 +43,17 @@ tokens = lance.tokenize(
 Options set to `None` use the selected analyzer profile's default. For example,
 the code analyzer disables stemming and stop-word removal unless explicitly
 overridden. The exception is `max_token_length`: omitting it keeps the default
-length limit of 40, while `max_token_length=None` disables the limit.
+length limit of 40 UTF-8 bytes, while `max_token_length=None` disables the limit.
+
+### Token length limit
+
+`max_token_length` is an exclusive limit in UTF-8 bytes, not characters. Tokens
+whose encoded length is at least the limit are removed. With the default of 40,
+`"x" * 39` is retained, but `"x" * 40` is removed. Multibyte characters reach the
+limit sooner: `"é" * 20` contains 20 characters but 40 UTF-8 bytes, so it is also
+removed. To retain a 40-byte token, set `max_token_length` to at least 41 or use
+`None` to disable the limit. This boundary applies to both the text and code
+analyzers.
 
 ## ICU Tokenizer
 
@@ -162,7 +172,13 @@ Create a file named config.json in the root directory of the current model.
 python -m lance.download lindera -l [ipadic|ko-dic|unidic]
 ```
 
-Note that the language models of Lindera need to be compiled. Please install lindera-cli first. For detailed steps, please refer to https://github.com/lindera/lindera/tree/main/lindera-cli.
+Note that the language models of Lindera need to be compiled. Please install lindera-cli first, at the version of the lindera crate that Lance uses, because other major versions write a dictionary format Lance cannot read:
+
+```bash
+cargo install lindera-cli --version 3.0.7 --locked
+```
+
+The command also writes a `config.yml` next to the compiled dictionary, so `base_tokenizer="lindera/<model>"` works without further setup.
 
 The language model is stored by default in ${LANCE_LANGUAGE_MODEL_HOME}/lindera/[ipadic|ko-dic|unidic]
 

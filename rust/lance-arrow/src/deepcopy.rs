@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type};
-use arrow_array::{Array, GenericByteArray, RecordBatch, make_array};
+use arrow_array::types::{
+    ArrowDictionaryKeyType, BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type,
+};
+use arrow_array::{
+    Array, DictionaryArray, GenericByteArray, PrimitiveArray, RecordBatch, UInt64Array,
+    downcast_dictionary_array, make_array, new_empty_array,
+};
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
     OffsetBuffer, ScalarBuffer,
 };
 use arrow_data::{ArrayData, ArrayDataBuilder, transform::MutableArrayData};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, UnionMode};
 
 pub fn deep_copy_buffer(buffer: &Buffer) -> Buffer {
     Buffer::from(buffer.as_slice())
@@ -91,30 +97,95 @@ pub fn deep_copy_batch(batch: &RecordBatch) -> crate::Result<RecordBatch> {
     RecordBatch::try_new(batch.schema(), arrays)
 }
 
-/// Deep copy array data, extracting only the sliced portion using MutableArrayData
-/// This is the most efficient and correct way to copy just the sliced data
+/// Deep copy array data, extracting only the sliced portion.
 pub fn deep_copy_array_data_sliced(data: &ArrayData) -> ArrayData {
-    // Use MutableArrayData to efficiently copy just the slice
-    let mut mutable = MutableArrayData::new(vec![data], false, data.len());
-
-    // Which index this takes depends on the layout, because arrow's extenders
-    // disagree about who applies `ArrayData::offset()`. The bit-packed one adds
-    // it to the raw values buffer itself, so an offset-applied index there
-    // reads from twice the offset and runs off the end of the buffer. Every
-    // other layout either reads through an already-offset-applied view or
-    // forwards the index to children carrying their own offsets, and takes the
-    // absolute index it has always been given.
-    let start = match data.data_type() {
-        DataType::Boolean => 0,
-        _ => data.offset(),
+    let aligned;
+    let source = if needs_child_alignment(data) {
+        aligned = aligned_view(data, 0, data.len());
+        &aligned
+    } else {
+        data
     };
+    let mut copy = MutableArrayData::new(vec![source], needs_null_buffer(source), source.len());
     // The copy holds no more data than the valid source array, so offsets cannot overflow.
-    mutable
-        .try_extend(0, start, start + data.len())
+    copy.try_extend(0, 0, source.len())
         .expect("copying a slice of a valid array cannot overflow its offsets");
+    copy.freeze()
+}
 
-    // Freeze into immutable ArrayData
-    mutable.freeze()
+// MutableArrayData copies every source mask, even when the slice has no nulls.
+fn needs_null_buffer(data: &ArrayData) -> bool {
+    match data.nulls() {
+        // Arrow already enables destination bitmaps for this whole subtree.
+        Some(nulls) if nulls.null_count() > 0 => false,
+        Some(_) => true,
+        None => data.child_data().iter().any(needs_null_buffer),
+    }
+}
+
+// Arrow applies slice offsets when copying values, but forwards the
+// start index unchanged to the children of structs and sparse unions.
+fn needs_child_alignment(data: &ArrayData) -> bool {
+    let children = data.child_data();
+    let parent_window = data.offset() != 0
+        && match data.data_type() {
+            DataType::Struct(_) => children.iter().any(|child| child.len() != data.len()),
+            // Arrow requires sparse children to cover offset + len. A typed
+            // union slice that has already sliced its children has offset zero.
+            DataType::Union(_, UnionMode::Sparse) => true,
+            _ => false,
+        };
+    parent_window || children.iter().any(needs_child_alignment)
+}
+
+// Move those windows into child descriptors before the native copy. All
+// buffers in this view still belong to the source.
+fn aligned_view(data: &ArrayData, start: usize, len: usize) -> ArrayData {
+    let child_width = match data.data_type() {
+        DataType::Struct(_) | DataType::Union(_, UnionMode::Sparse) => Some(1),
+        DataType::FixedSizeList(_, width) => Some(*width as usize),
+        _ => None,
+    };
+    if child_width.is_none() && data.child_data().is_empty() {
+        return data.slice(start, len);
+    }
+
+    let offset = data.offset() + start;
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| {
+            match child_width {
+                // ArrayData::slice already propagated this struct's window.
+                Some(_)
+                    if matches!(data.data_type(), DataType::Struct(_))
+                        && child.len() == data.len() =>
+                {
+                    aligned_view(child, start, len)
+                }
+                Some(width) => {
+                    let child_start = offset.checked_mul(width).expect("child offset overflow");
+                    let child_len = len.checked_mul(width).expect("child length overflow");
+                    aligned_view(child, child_start, child_len)
+                }
+                None => aligned_view(child, 0, child.len()),
+            }
+        })
+        .collect();
+    let mut builder = if child_width.is_some() {
+        ArrayDataBuilder::new(data.data_type().clone())
+            .len(len)
+            .nulls(data.nulls().map(|nulls| nulls.slice(start, len)))
+    } else {
+        data.slice(start, len).into_builder()
+    };
+    if matches!(data.data_type(), DataType::Union(_, UnionMode::Sparse)) {
+        builder = builder.add_buffer(data.buffers()[0].slice_with_length(offset, len));
+    }
+    builder
+        .child_data(children)
+        .build()
+        .expect("aligned children cover the selected rows")
 }
 
 /// Deep copy an array, extracting only the sliced portion.
@@ -124,11 +195,115 @@ pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
         DataType::LargeUtf8 => return deep_copy_bytes(array.as_bytes::<LargeUtf8Type>()),
         DataType::Binary => return deep_copy_bytes(array.as_bytes::<BinaryType>()),
         DataType::LargeBinary => return deep_copy_bytes(array.as_bytes::<LargeBinaryType>()),
+        DataType::Utf8View => {
+            let compacted = array.as_string_view().gc();
+            return make_array(deep_copy_array_data_sliced(&compacted.to_data()));
+        }
+        DataType::BinaryView => {
+            let compacted = array.as_binary_view().gc();
+            return make_array(deep_copy_array_data_sliced(&compacted.to_data()));
+        }
         _ => {}
     }
     let data = array.to_data();
     let data = deep_copy_array_data_sliced(&data);
     make_array(data)
+}
+
+/// Like [`deep_copy_array_sliced`], but also compacts `Dictionary` arrays so
+/// sliced batches drop unreferenced dictionary values. Used by
+/// `rechunk_stream_by_size_deep_copy` where hard per-batch memory caps must not
+/// retain unreferenced dictionary entries, while [`deep_copy_array_sliced`]
+/// keeps dictionary values shared for callers like `split_accounted_batch`.
+pub(crate) fn deep_copy_array_sliced_compact_dictionaries(array: &dyn Array) -> Arc<dyn Array> {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        return deep_copy_dictionary_sliced(array);
+    }
+    deep_copy_array_sliced(array)
+}
+
+pub(crate) fn deep_copy_batch_sliced_compact_dictionaries(
+    batch: &RecordBatch,
+) -> crate::Result<RecordBatch> {
+    let arrays = batch
+        .columns()
+        .iter()
+        .map(|array| deep_copy_array_sliced_compact_dictionaries(array.as_ref()))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(batch.schema(), arrays)
+}
+
+fn copy_sliced_nulls(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
+    nulls.filter(|nulls| nulls.null_count() > 0).map(|nulls| {
+        let mut buffer = BooleanBufferBuilder::new_from_buffer(
+            MutableBuffer::from_len_zeroed(nulls.len().div_ceil(8)),
+            0,
+        );
+        buffer.append_buffer(nulls.inner());
+        // SAFETY: append_buffer preserves the validity bits, length, and null count.
+        unsafe { NullBuffer::new_unchecked(buffer.finish(), nulls.null_count()) }
+    })
+}
+
+fn deep_copy_dictionary_sliced(array: &dyn Array) -> Arc<dyn Array> {
+    downcast_dictionary_array!(
+        array => compact_dictionary_sliced(array),
+        _ => unreachable!("checked Dictionary data type"),
+    )
+}
+
+fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+) -> Arc<dyn Array> {
+    let keys = array.keys();
+    let mut remap: HashMap<usize, K::Native> = HashMap::new();
+    let mut keep_indices: Vec<u64> = Vec::new();
+    let mut new_keys: Vec<K::Native> = Vec::with_capacity(keys.len());
+
+    for idx in 0..keys.len() {
+        if keys.is_valid(idx) {
+            let old_key = keys.value(idx).as_usize();
+            let mapped = *remap.entry(old_key).or_insert_with(|| {
+                let next = keep_indices.len();
+                keep_indices.push(old_key as u64);
+                K::Native::from_usize(next).expect("compacted dictionary key fits in key type")
+            });
+            new_keys.push(mapped);
+        } else {
+            new_keys.push(K::Native::default());
+        }
+    }
+
+    let nulls = copy_sliced_nulls(keys.nulls());
+    if keep_indices.len() == array.values().len() {
+        // Every dictionary value is still referenced by this slice; skip key
+        // remapping / `take`, but still deep-copy/compact `values` so sliced
+        // `Utf8View`/`BinaryView`/byte arrays release unused parent buffers.
+        let copied_keys =
+            PrimitiveArray::<K>::new(ScalarBuffer::from(keys.values().to_vec()), nulls);
+        let copied_values = deep_copy_array_sliced_compact_dictionaries(array.values().as_ref());
+        return Arc::new(
+            DictionaryArray::<K>::try_new(copied_keys, copied_values)
+                .expect("copied dictionary keys match copied values"),
+        );
+    }
+
+    let new_keys = PrimitiveArray::<K>::new(ScalarBuffer::from(new_keys), nulls);
+    let compacted_values = if keep_indices.is_empty() {
+        new_empty_array(array.values().data_type())
+    } else {
+        let taken = arrow_select::take::take(
+            array.values().as_ref(),
+            &UInt64Array::from(keep_indices),
+            None,
+        )
+        .expect("valid dictionary keys are in bounds");
+        deep_copy_array_sliced(taken.as_ref())
+    };
+    Arc::new(
+        DictionaryArray::<K>::try_new(new_keys, compacted_values)
+            .expect("compacted dictionary keys match compacted values"),
+    )
 }
 
 fn deep_copy_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> Arc<dyn Array> {
@@ -143,18 +318,7 @@ fn deep_copy_bytes<T: ByteArrayType>(array: &GenericByteArray<T>) -> Arc<dyn Arr
         buffer.into()
     };
     let values = Buffer::from(&array.value_data()[first.as_usize()..last.as_usize()]);
-    let nulls = array
-        .nulls()
-        .filter(|nulls| nulls.null_count() > 0)
-        .map(|nulls| {
-            let mut buffer = BooleanBufferBuilder::new_from_buffer(
-                MutableBuffer::from_len_zeroed(nulls.len().div_ceil(8)),
-                0,
-            );
-            buffer.append_buffer(nulls.inner());
-            // SAFETY: append_buffer preserves the validity bits, length, and null count.
-            unsafe { NullBuffer::new_unchecked(buffer.finish(), nulls.null_count()) }
-        });
+    let nulls = copy_sliced_nulls(array.nulls());
     let copied_offsets = ScalarBuffer::new(copied_offsets, 0, offsets.len());
     // SAFETY: Subtracting the first offset preserves nonnegative, monotonic offsets.
     // The copied byte range retains the source's value boundaries and UTF-8 validity.
@@ -182,18 +346,17 @@ pub fn deep_copy_batch_sliced(batch: &RecordBatch) -> crate::Result<RecordBatch>
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, BooleanArray, Int32Array, RecordBatch, StringArray};
+    use arrow_array::{Array, BooleanArray, Int32Array, RecordBatch, StringArray, UnionArray};
     use arrow_data::ArrayDataBuilder;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, UnionFields};
 
     #[test]
     fn raw_sliced_fixed_size_list_data_keeps_its_child_offset() {
         // `ArrayData::slice` records the offset on the parent and leaves the
         // child whole -- a shape `FixedSizeListArray::slice` never produces,
         // but a legal one this public helper can be handed directly. Arrow's
-        // extender forwards `start * size` to that unsliced child and adds
-        // nothing, so the index it gets has to be the absolute one; this is
-        // here to stop the boolean fix from being generalised over it.
+        // extender adds that offset itself before scaling by the list size,
+        // so it has to be given the index relative to the slice.
         let child = Int32Array::from(vec![10, 11, 20, 21]).to_data();
         let field = Arc::new(Field::new_list_field(DataType::Int32, false));
         let data = ArrayDataBuilder::new(DataType::FixedSizeList(field, 2))
@@ -209,11 +372,8 @@ mod tests {
     }
 
     #[test]
-    fn raw_sliced_struct_of_fixed_size_list_reaches_the_right_values() {
-        // Slicing raw struct data pushes the window into the struct's children,
-        // and a fixed-size-list child takes it as its own parent offset with
-        // its values left whole. Two levels of offset, and the absolute index
-        // has to remain right through both of them.
+    fn raw_parent_offset_struct_of_fixed_size_list_reaches_the_right_values() {
+        // The struct's offset selects the third list in its unsliced child.
         let values = Int32Array::from(vec![10, 11, 20, 21, 30, 31]).to_data();
         let item = Arc::new(Field::new_list_field(DataType::Int32, false));
         let list = ArrayDataBuilder::new(DataType::FixedSizeList(item, 2))
@@ -223,33 +383,147 @@ mod tests {
             .unwrap();
         let field = Arc::new(Field::new("l", list.data_type().clone(), false));
         let data = ArrayDataBuilder::new(DataType::Struct(vec![field].into()))
-            .len(3)
+            .len(1)
+            .offset(2)
             .add_child_data(list)
             .build()
             .unwrap();
-        let sliced = data.slice(2, 1);
 
-        let copied = super::deep_copy_array_data_sliced(&sliced);
+        let copied = super::deep_copy_array_data_sliced(&data);
         let copied_values = Int32Array::from(copied.child_data()[0].child_data()[0].clone());
         assert_eq!(copied_values.values().as_ref(), &[30, 31]);
     }
 
-    #[test]
-    fn raw_parent_offset_struct_keeps_the_selected_child_row() {
-        // A struct whose children are whole and whose window is the parent
-        // offset: arrow's struct extender forwards the index to those children
-        // untouched, so it has to be the absolute one.
-        let field = Arc::new(Field::new("a", DataType::Int32, false));
+    #[rstest::rstest]
+    #[case::whole_child(false)]
+    #[case::sliced_child(true)]
+    fn raw_struct_offset_keeps_the_selected_child_row(#[case] slice_child: bool) {
+        let field = Arc::new(Field::new("a", DataType::Int32, true));
+        let child = Int32Array::from(vec![None, Some(20)]).to_data();
+        let child = if slice_child {
+            child.slice(1, 1)
+        } else {
+            child
+        };
         let data = ArrayDataBuilder::new(DataType::Struct(vec![field].into()))
             .len(1)
             .offset(1)
-            .add_child_data(Int32Array::from(vec![10, 20]).to_data())
+            .add_child_data(child)
             .build()
             .unwrap();
 
         let copied = super::deep_copy_array_data_sliced(&data);
         let copied_child = Int32Array::from(copied.child_data()[0].clone());
-        assert_eq!(copied_child.values().as_ref(), &[20]);
+        assert_eq!(copied_child, Int32Array::from(vec![20]));
+    }
+
+    #[rstest::rstest]
+    #[case::window_on_parent(false)]
+    #[case::window_on_children(true)]
+    fn nullable_struct_slice_preserves_child_values_and_validity(#[case] slice_children: bool) {
+        let item = Arc::new(Field::new_list_field(DataType::Int32, false));
+        let lists = ArrayDataBuilder::new(DataType::FixedSizeList(item, 2))
+            .len(4)
+            .nulls(Some(arrow_buffer::NullBuffer::from(vec![
+                false, true, true, true,
+            ])))
+            .add_child_data(
+                Int32Array::from(vec![
+                    None,
+                    None,
+                    Some(20),
+                    Some(21),
+                    Some(30),
+                    Some(31),
+                    Some(40),
+                    Some(41),
+                ])
+                .to_data(),
+            )
+            .build()
+            .unwrap()
+            .slice(1, 3);
+        let flags = BooleanArray::from(vec![Some(true), None, Some(false)]).to_data();
+        let variants = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Int32, false),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            variants,
+            vec![0, 1, 0].into(),
+            None,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![4, 5, 6])),
+            ],
+        )
+        .unwrap();
+        let fields = vec![
+            Field::new("list", lists.data_type().clone(), false),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("union", union.data_type().clone(), true),
+        ];
+        let data = ArrayDataBuilder::new(DataType::Struct(fields.into()))
+            .len(3)
+            .nulls(Some(arrow_buffer::NullBuffer::from(vec![
+                true, false, true,
+            ])))
+            .add_child_data(lists)
+            .add_child_data(flags)
+            .add_child_data(union.to_data())
+            .build()
+            .unwrap();
+        let sliced = if slice_children {
+            data.slice(1, 2)
+        } else {
+            let nulls = data.nulls().unwrap().slice(1, 2);
+            data.into_builder()
+                .len(2)
+                .offset(1)
+                .nulls(Some(nulls))
+                .build()
+                .unwrap()
+        };
+
+        let copied = super::deep_copy_array_data_sliced(&sliced);
+        assert_eq!(copied.offset(), 0);
+        assert_eq!(
+            copied.nulls().unwrap().iter().collect::<Vec<_>>(),
+            [false, true]
+        );
+        let values = Int32Array::from(copied.child_data()[0].child_data()[0].clone());
+        assert_eq!(values.values().as_ref(), &[30, 31, 40, 41]);
+        let flags = BooleanArray::from(copied.child_data()[1].clone());
+        assert_eq!(flags.iter().collect::<Vec<_>>(), [None, Some(false)]);
+        let union = UnionArray::from(copied.child_data()[2].clone());
+        assert_eq!(union.type_ids().as_ref(), &[1, 0]);
+        assert_eq!(Int32Array::from(union.value(0).to_data()).value(0), 5);
+        assert_eq!(Int32Array::from(union.value(1).to_data()).value(0), 3);
+    }
+
+    #[test]
+    fn sliced_fixed_size_list_copies_its_struct_values() {
+        let fields = vec![Field::new("value", DataType::Int32, false)];
+        let values = ArrayDataBuilder::new(DataType::Struct(fields.into()))
+            .len(5)
+            .add_child_data(Int32Array::from(vec![10, 20, 30, 40, 50]).to_data())
+            .build()
+            .unwrap()
+            .slice(1, 4);
+        let item = Arc::new(Field::new_list_field(values.data_type().clone(), false));
+        let lists = ArrayDataBuilder::new(DataType::FixedSizeList(item, 2))
+            .len(2)
+            .add_child_data(values)
+            .build()
+            .unwrap();
+
+        let copied = super::deep_copy_array_data_sliced(&lists.slice(1, 1));
+        let values = Int32Array::from(copied.child_data()[0].child_data()[0].clone());
+        assert_eq!(values.values().as_ref(), &[40, 50]);
     }
 
     #[test]
@@ -402,6 +676,26 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::typed_array(false)]
+    #[case::raw_array_data(true)]
+    fn int32_slice_with_all_valid_mask_keeps_its_values(#[case] raw: bool) {
+        let array = Int32Array::from(vec![None, Some(1), Some(2)]);
+        let copied = if raw {
+            // Slicing the descriptor retains its source mask through the copy.
+            let sliced = array.to_data().slice(1, 2);
+            assert_eq!(sliced.nulls().unwrap().null_count(), 0);
+            arrow_array::make_array(super::deep_copy_array_data_sliced(&sliced))
+        } else {
+            let sliced = array.slice(1, 2);
+            assert_eq!(sliced.nulls().unwrap().null_count(), 0);
+            super::deep_copy_array_sliced(&sliced)
+        };
+
+        assert_eq!(copied.as_ref(), &Int32Array::from(vec![1, 2]));
+        assert_eq!(copied.null_count(), 0);
+    }
+
     #[test]
     fn test_deep_copy_array_sliced_with_nulls() {
         let array = Arc::new(Int32Array::from(vec![
@@ -423,5 +717,131 @@ mod tests {
         assert!(copied_int.is_valid(1)); // Some(3)
         assert!(!copied_int.is_valid(2)); // None
         assert_eq!(copied_int.value(1), 3);
+    }
+
+    #[test]
+    fn test_deep_copy_array_sliced_compacts_byte_views() {
+        use arrow_array::{BinaryViewArray, StringViewArray};
+
+        let big_str = "a".repeat(32 * 1024);
+        let vals: Vec<Option<&str>> = (0..64)
+            .map(|i| {
+                if i == 5 {
+                    Some("short_target_value_123456")
+                } else if i == 6 {
+                    None
+                } else {
+                    Some(big_str.as_str())
+                }
+            })
+            .collect();
+        let arr = StringViewArray::from(vals);
+        let whole = arr.get_array_memory_size();
+        let sliced = arr.slice(5, 2);
+        let copied = super::deep_copy_array_sliced(&sliced);
+        assert!(
+            copied.get_array_memory_size() < whole / 10,
+            "expected compacted Utf8View slice << {whole}, got {}",
+            copied.get_array_memory_size()
+        );
+        let out = copied.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.value(0), "short_target_value_123456");
+        assert!(out.is_null(1));
+
+        let big_bin = vec![0xABu8; 32 * 1024];
+        let bvals: Vec<Option<&[u8]>> = (0..64)
+            .map(|i| {
+                if i == 3 {
+                    Some(b"small_binary_payload_1234".as_slice())
+                } else {
+                    Some(big_bin.as_slice())
+                }
+            })
+            .collect();
+        let barr = BinaryViewArray::from(bvals);
+        let bwhole = barr.get_array_memory_size();
+        let bcopied = super::deep_copy_array_sliced(&barr.slice(3, 1));
+        assert!(bcopied.get_array_memory_size() < bwhole / 10);
+        let bout = bcopied.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        assert_eq!(bout.value(0), b"small_binary_payload_1234");
+    }
+
+    #[test]
+    fn test_deep_copy_array_sliced_compacts_dictionary_and_preserves_null_forms() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, StringViewArray};
+
+        // Dictionary has 100 large 16 KiB entries plus one small entry and one NULL value entry.
+        let mut dict_vals: Vec<Option<String>> = (0..100)
+            .map(|i| Some(format!("big_{i:04}_{}", "z".repeat(16 * 1024))))
+            .collect();
+        dict_vals.push(Some("tiny_referenced_value".to_string())); // idx 100
+        dict_vals.push(None); // idx 101: valid key pointing to NULL dictionary value
+        let values = Arc::new(StringViewArray::from(
+            dict_vals.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
+        ));
+        let keys = Int32Array::from(vec![
+            Some(0),
+            Some(100), // tiny
+            None,      // null dictionary key
+            Some(101), // valid key -> null dictionary value
+            Some(100), // repeated tiny
+            Some(1),
+        ]);
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, values).unwrap();
+        let whole = dict.get_array_memory_size();
+
+        // Slice rows 1..5: [Some("tiny"), null key, valid key->null value, Some("tiny")]
+        let sliced = dict.slice(1, 4);
+        let copied = super::deep_copy_array_sliced_compact_dictionaries(&sliced);
+        assert!(
+            copied.get_array_memory_size() < whole / 100,
+            "compacted dictionary slice should drop unreferenced 1.6 MiB backing, got {} vs {whole}",
+            copied.get_array_memory_size()
+        );
+        let out = copied.as_dictionary::<Int32Type>();
+        assert_eq!(out.len(), 4);
+        assert_eq!(out.values().len(), 2); // only "tiny" and NULL value retained
+        let out_vals = out.values().as_string_view();
+        assert!(out.keys().is_valid(0));
+        assert_eq!(
+            out_vals.value(out.keys().value(0) as usize),
+            "tiny_referenced_value"
+        );
+        assert!(out.keys().is_null(1)); // null dictionary key preserved
+        assert!(out.keys().is_valid(2)); // valid key pointing to null value preserved
+        assert!(out_vals.is_null(out.keys().value(2) as usize));
+        assert!(out.keys().is_valid(3));
+        assert_eq!(
+            out_vals.value(out.keys().value(3) as usize),
+            "tiny_referenced_value"
+        );
+    }
+
+    #[test]
+    fn test_deep_copy_array_sliced_shares_dictionary_values_buffers() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, StringArray};
+
+        let values = Arc::new(StringArray::from_iter_values(
+            (0..8).map(|i| format!("{i:02}_{}", "d".repeat(64 * 1024))),
+        ));
+        let keys: Int32Array = (0..32).map(|i| i % 8).collect();
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, values).unwrap();
+
+        // Even a 4-row remainder slice touching only 4 of 8 keys must keep sharing
+        // the dictionary values buffer under `deep_copy_array_sliced`.
+        let copied = super::deep_copy_array_sliced(&dict.slice(28, 4));
+        let out = copied.as_dictionary::<Int32Type>();
+        assert_eq!(out.len(), 4);
+        assert_eq!(
+            out.values().to_data().buffers()[1].as_ptr(),
+            dict.values().to_data().buffers()[1].as_ptr(),
+            "deep_copy_array_sliced must preserve shared dictionary values buffer"
+        );
+        assert_eq!(out.keys().values().as_ref(), &[4, 5, 6, 7]);
     }
 }

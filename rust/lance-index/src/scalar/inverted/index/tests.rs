@@ -4,6 +4,7 @@
 use crate::scalar::inverted::document_tokenizer::DocType;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
+use lance_core::ROW_ADDR;
 use lance_core::cache::{LanceCache, QuickCacheBackend};
 use lance_core::utils::tempfile::TempObjDir;
 use lance_io::object_store::ObjectStore;
@@ -40,21 +41,37 @@ use lance_tokenizer::{Language, SimpleTokenizer, StopWordFilter, TextAnalyzer};
 
 use super::*;
 
+const TEST_GROUP_TOKENS: usize = 128;
+
 async fn write_single_partition_index(
     store: Arc<LanceIndexStore>,
     params: InvertedIndexParams,
     token_set_format: TokenSetFormat,
     token: &str,
     row_id: u64,
+    results_are_row_addresses: bool,
 ) -> Result<Arc<InvertedIndex>> {
     let block_size = params.posting_block_size();
     let format_version = params.resolved_format_version();
+    // The fixture is loaded below in the domain `results_are_row_addresses`
+    // names, so its docs file has to carry that domain's column -- a segment
+    // whose file and declared version disagree is rejected at load, which is
+    // the point of writing it coherently here.
     let mut partition = InnerBuilder::new_with_format_version_and_block_size(
         0,
         false,
         token_set_format,
         format_version,
         block_size,
+    )
+    .with_identity_column(
+        crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+            if results_are_row_addresses {
+                crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION
+            } else {
+                0
+            },
+        ),
     );
     partition.tokens.get_or_add(token);
     let mut posting_list = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
@@ -92,13 +109,20 @@ async fn write_single_partition_index(
         .await?;
     writer.finish_with_metadata(metadata).await?;
 
-    InvertedIndex::load(store, None, &LanceCache::no_cache()).await
+    let cache = LanceCache::no_cache();
+    let load = InvertedIndex::load(store, None, &cache);
+    if results_are_row_addresses {
+        load
+    } else {
+        load.in_legacy_row_id_domain()
+    }
+    .await
 }
 
 fn empty_doc_stream() -> SendableRecordBatchStream {
     let schema = Arc::new(Schema::new(vec![
         Field::new("doc", DataType::Utf8, true),
-        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
     ]));
     Box::pin(RecordBatchStreamAdapter::new(
         schema,
@@ -142,6 +166,24 @@ async fn write_test_metadata(
     writer.finish_with_metadata(metadata).await.unwrap();
 }
 
+/// The same index with every same-position group of compressed postings merged
+/// into one posting up front, the form legacy lists still take, as the oracle
+/// for the lazily iterated group.
+fn with_eager_same_position_union(index: &InvertedIndex) -> Arc<InvertedIndex> {
+    let mut eager = index.clone();
+    eager.partitions = index
+        .partitions
+        .iter()
+        .map(|partition| {
+            Arc::new(InvertedPartition {
+                is_same_position_union_eager: true,
+                ..partition.as_ref().clone()
+            })
+        })
+        .collect();
+    Arc::new(eager)
+}
+
 mod flat_search;
 mod format_and_builder;
 mod grouping;
@@ -149,5 +191,6 @@ mod lifecycle;
 mod position_cache;
 mod prewarm_cache;
 mod query;
+mod same_position_union;
 mod scoring;
 mod stats;

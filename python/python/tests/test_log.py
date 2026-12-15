@@ -152,7 +152,8 @@ def test_lance_log_file_with_directory_creation(tmp_path):
     sys.platform == "win32",
     reason="subprocess does not work correctly in CI on Windows",
 )
-def test_lance_log_filters_trace_event_targets(tmp_path):
+@pytest.mark.parametrize("tracing_level", ["info", "debug"])
+def test_lance_log_filters_trace_event_targets(tmp_path, tracing_level):
     log_file = tmp_path / "lance_rust.log"
 
     result = subprocess.run(
@@ -164,6 +165,7 @@ def test_lance_log_filters_trace_event_targets(tmp_path):
         ],
         capture_output=True,
         env={
+            "LANCE_TRACING": tracing_level,
             "LANCE_LOG": "warn,lance::events::dataset_events=info",
             "LANCE_LOG_FILE": str(log_file),
         },
@@ -172,10 +174,65 @@ def test_lance_log_filters_trace_event_targets(tmp_path):
     assert result.returncode == 0, f"Command failed: {result.stderr.decode()}"
 
     log_content = log_file.read_text()
-    assert "lance::events::dataset_events" in log_content
+    dataset_event_lines = [
+        line
+        for line in log_content.splitlines()
+        if "lance::events::dataset_events" in line
+    ]
+    assert dataset_event_lines, log_content
+    assert all(re.search(r"\bINFO\b", line) for line in dataset_event_lines), (
+        log_content
+    )
     assert 'target="lance::dataset_events"' in log_content
     assert "lance::events::file_audit" not in log_content
     assert "lance::file_audit" not in log_content
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="memory observation reads /proc, so it works on Linux only",
+)
+def test_lance_log_records_memory_events(tmp_path):
+    log_file = tmp_path / "lance_rust.log"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import lance; import pyarrow as pa; "
+            "ds = lance.write_dataset(pa.table({'x': range(10)}), 'memory://test'); "
+            "ds.create_scalar_index('x', 'BTREE')",
+        ],
+        capture_output=True,
+        env={
+            "LANCE_MEMORY_OBSERVE": "1",
+            "LANCE_LOG": "warn,lance::events::memory=info",
+            "LANCE_LOG_FILE": str(log_file),
+        },
+    )
+
+    assert result.returncode == 0, f"Command failed: {result.stderr.decode()}"
+
+    log_content = log_file.read_text()
+    memory_lines = [
+        line for line in log_content.splitlines() if "lance::events::memory" in line
+    ]
+    for event in [
+        "operation_start",
+        "stage_start",
+        "stage_complete",
+        "operation_complete",
+    ]:
+        assert any(f'event="{event}"' in line for line in memory_lines), log_content
+    assert all("operation_id=" in line for line in memory_lines), log_content
+    build_lines = [line for line in memory_lines if 'operation="create_index"' in line]
+    write_lines = [line for line in memory_lines if 'operation="write"' in line]
+    assert build_lines and write_lines, log_content
+    assert len(build_lines) + len(write_lines) == len(memory_lines), log_content
+    assert all('index_type="btree"' in line for line in build_lines), log_content
+    assert not any("index_type=" in line for line in write_lines), log_content
+    assert any('stage="write_fragments"' in line for line in write_lines), log_content
+    assert "lance::events::dataset_events" not in log_content
 
 
 @pytest.mark.skipif(

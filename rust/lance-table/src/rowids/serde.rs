@@ -9,7 +9,7 @@ use num_traits::ops::bytes::ToBytes;
 use std::ops::Range;
 
 use prost::Message;
-use prost::encoding::{WireType, decode_key, decode_varint};
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 
 const ROW_ID_METADATA: &str = "row ID metadata";
 
@@ -448,6 +448,413 @@ fn plain_range(mut bytes: &[u8]) -> Option<Range<u64>> {
         }
     }
     (start < end).then_some(start..end)
+}
+
+/// Fast protobuf u64 varint decoder operating directly on `(buf, pos)`.
+///
+/// Mirrors `prost::encoding::decode_varint` (rejecting truncated varints and
+/// 10th-byte overflows `> 1`).
+#[inline]
+fn decode_varint_at(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let b0 = *buf.get(*pos)?;
+    if b0 < 0x80 {
+        *pos += 1;
+        return Some(u64::from(b0));
+    }
+    let mut value = u64::from(b0 & 0x7f);
+    let mut i = *pos + 1;
+    let mut shift = 7u32;
+    while i < buf.len() {
+        let b = buf[i];
+        i += 1;
+        if shift == 63 && b > 1 {
+            return None;
+        }
+        value |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            *pos = i;
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Fast unrolled varint decoder for values up to 5 bytes (up to `2^35 - 1`),
+/// falling back to [`decode_varint_at`] for wider values.
+#[inline(always)]
+fn decode_varint_fast(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let p = *pos;
+    if let Some(chunk) = buf.get(p..p + 5) {
+        let b0 = chunk[0];
+        if b0 < 0x80 {
+            *pos = p + 1;
+            return Some(u64::from(b0));
+        }
+        let b1 = chunk[1];
+        let mut v = u64::from(b0 & 0x7f) | (u64::from(b1 & 0x7f) << 7);
+        if b1 < 0x80 {
+            *pos = p + 2;
+            return Some(v);
+        }
+        let b2 = chunk[2];
+        v |= u64::from(b2 & 0x7f) << 14;
+        if b2 < 0x80 {
+            *pos = p + 3;
+            return Some(v);
+        }
+        let b3 = chunk[3];
+        v |= u64::from(b3 & 0x7f) << 21;
+        if b3 < 0x80 {
+            *pos = p + 4;
+            return Some(v);
+        }
+        let b4 = chunk[4];
+        v |= u64::from(b4 & 0x7f) << 28;
+        if b4 < 0x80 {
+            *pos = p + 5;
+            return Some(v);
+        }
+    }
+    decode_varint_at(buf, pos)
+}
+
+/// Result of reading one serialized `U64Segment` entry from a `RowIdSequence`
+/// wire buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WireRange {
+    Range(Range<u64>),
+    NonRange,
+}
+
+/// Decode the next `U64Segment` from a raw `RowIdSequence` protobuf buffer,
+/// advancing `*pos`.
+///
+/// Uses a zero-allocation fast path for canonical `Range { start, end }`
+/// entries and falls back to `prost` for unusual `Range` wire layouts (e.g.,
+/// empty `Range`, reordered fields, or unknown fields), returning
+/// `WireRange::NonRange` for any other `U64Segment` variant.
+#[inline]
+pub(super) fn next_wire_range(buf: &[u8], pos: &mut usize) -> Result<WireRange> {
+    let start_pos = *pos;
+    // Ultra-fast canonical path: `0x0a <outer_len> 0x0a <inner_len> 0x08 <start> 0x10 <end>`
+    // with `start <= end`. Any malformed, reversed, empty-field, or non-Range
+    // layout falls through to full validation below.
+    if start_pos + 26 <= buf.len() {
+        let s = &buf[start_pos..start_pos + 26];
+        let outer_len = s[1] as usize;
+        if s[0] == 0x0a
+            && (6..=24).contains(&outer_len)
+            && s[2] == 0x0a
+            && s[3] as usize == outer_len - 2
+            && s[4] == 0x08
+        {
+            let mut p = 5usize;
+            if let Some(start) = decode_varint_fast(s, &mut p)
+                && p < 2 + outer_len
+                && s[p] == 0x10
+            {
+                p += 1;
+                if let Some(end) = decode_varint_fast(s, &mut p)
+                    && p == 2 + outer_len
+                    && start <= end
+                {
+                    *pos = start_pos + 2 + outer_len;
+                    return Ok(WireRange::Range(start..end));
+                }
+            }
+        }
+    }
+
+    let first = *buf.get(start_pos).ok_or_else(|| {
+        corrupt_row_id_metadata("unexpected end of row ID sequence buffer".to_owned())
+    })?;
+    // Outer field 1, wire type LengthDelimited = (1 << 3) | 2 = 0x0a.
+    let seg_end = if first == 0x0a {
+        *pos = start_pos + 1;
+        let len = decode_varint_at(buf, pos).ok_or_else(|| {
+            corrupt_row_id_metadata("failed to decode row ID segment length varint".to_owned())
+        })?;
+        let len = usize::try_from(len).map_err(|_| {
+            corrupt_row_id_metadata(format!("row ID segment length {len} exceeds usize::MAX"))
+        })?;
+        pos.checked_add(len)
+            .filter(|&end| end <= buf.len())
+            .ok_or_else(|| {
+                corrupt_row_id_metadata(format!(
+                    "row ID segment of {len} bytes exceeds the {} remaining",
+                    buf.len() - *pos
+                ))
+            })?
+    } else {
+        let mut slice = &buf[start_pos..];
+        let (field, wire_type) = decode_key(&mut slice).map_err(|error| {
+            corrupt_row_id_metadata(format!("failed to decode row ID sequence: {error}"))
+        })?;
+        if field != 1 || wire_type != WireType::LengthDelimited {
+            return Err(corrupt_row_id_metadata(format!(
+                "unexpected field {field} with wire type {wire_type:?} in row ID sequence"
+            )));
+        }
+        let len = decode_varint(&mut slice).map_err(|error| {
+            corrupt_row_id_metadata(format!("failed to decode row ID sequence: {error}"))
+        })?;
+        let len = usize::try_from(len).map_err(|_| {
+            corrupt_row_id_metadata(format!("row ID segment length {len} exceeds usize::MAX"))
+        })?;
+        let seg_start = buf.len() - slice.len();
+        *pos = seg_start;
+        seg_start
+            .checked_add(len)
+            .filter(|&end| end <= buf.len())
+            .ok_or_else(|| {
+                corrupt_row_id_metadata(format!(
+                    "row ID segment of {len} bytes exceeds the {} remaining",
+                    buf.len() - seg_start
+                ))
+            })?
+    };
+
+    let seg_start = *pos;
+    *pos = seg_end;
+    let seg = &buf[seg_start..seg_end];
+
+    // Fast path: canonical `U64Segment::Range` -> 0x0a <inner_len> [0x08 <start>] [0x10 <end>].
+    if let Some(&0x0a) = seg.first() {
+        let mut inner_pos = 1usize;
+        if let Some(inner_len) = decode_varint_at(seg, &mut inner_pos)
+            && usize::try_from(inner_len).ok() == Some(seg.len() - inner_pos)
+        {
+            let mut start = 0u64;
+            let mut end = 0u64;
+            let mut clean = true;
+            // Ultra-common ordered pair: field 1 (`0x08`) followed by field 2 (`0x10`).
+            if seg.get(inner_pos) == Some(&0x08) {
+                inner_pos += 1;
+                if let Some(v) = decode_varint_at(seg, &mut inner_pos) {
+                    start = v;
+                    if inner_pos == seg.len() {
+                        // end == 0
+                    } else if seg.get(inner_pos) == Some(&0x10) {
+                        inner_pos += 1;
+                        if let Some(v2) = decode_varint_at(seg, &mut inner_pos)
+                            && inner_pos == seg.len()
+                        {
+                            end = v2;
+                        } else {
+                            clean = false;
+                        }
+                    } else {
+                        clean = false;
+                    }
+                } else {
+                    clean = false;
+                }
+            } else {
+                while inner_pos < seg.len() {
+                    let Some(tag) = decode_varint_at(seg, &mut inner_pos) else {
+                        clean = false;
+                        break;
+                    };
+                    let field = tag >> 3;
+                    let wt = tag & 7;
+                    if wt != 0 {
+                        clean = false;
+                        break;
+                    }
+                    let Some(val) = decode_varint_at(seg, &mut inner_pos) else {
+                        clean = false;
+                        break;
+                    };
+                    match field {
+                        1 => start = val,
+                        2 => end = val,
+                        _ => {
+                            clean = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if clean {
+                validate_range("Range", start, end)?;
+                return Ok(WireRange::Range(start..end));
+            }
+        }
+    }
+
+    // Zero-allocation oneof inspection: avoid materializing large `Array` /
+    // `SortedArray` / `RangeWithBitmap` / `RangeWithHoles` payloads via prost
+    // just to return `NonRange` and let the caller fall back to `read_row_ids`.
+    if let Some(2..=5) = inspect_segment_oneof(seg)? {
+        return Ok(WireRange::NonRange);
+    }
+
+    // General path for non-canonical `Range` (or empty/missing oneof): decode
+    // with prost to match `read_row_ids` validation and unknown-field handling.
+    let pb_seg = pb::U64Segment::decode(seg).map_err(|error| {
+        corrupt_row_id_metadata(format!("failed to decode row ID sequence: {error}"))
+    })?;
+    match U64Segment::try_from(pb_seg)? {
+        U64Segment::Range(range) => Ok(WireRange::Range(range)),
+        _ => Ok(WireRange::NonRange),
+    }
+}
+
+/// Inspect a wire-encoded `pb::U64Segment` in O(1) memory without allocating,
+/// returning the winning protobuf `oneof segment` field number (`1..=5`), or
+/// `None` if no known oneof field is present.
+fn inspect_segment_oneof(mut bytes: &[u8]) -> Result<Option<u32>> {
+    let mut last_oneof = None;
+    while !bytes.is_empty() {
+        let (field, wire_type) = decode_key(&mut bytes).map_err(|error| {
+            corrupt_row_id_metadata(format!("failed to decode row ID sequence: {error}"))
+        })?;
+        if (1..=5).contains(&field) {
+            if wire_type != WireType::LengthDelimited {
+                return Err(corrupt_row_id_metadata(format!(
+                    "unexpected wire type {wire_type:?} for row ID segment field {field}"
+                )));
+            }
+            last_oneof = Some(field);
+        }
+        skip_field(wire_type, field, &mut bytes, DecodeContext::default()).map_err(|error| {
+            corrupt_row_id_metadata(format!("failed to decode row ID sequence: {error}"))
+        })?;
+    }
+    Ok(last_oneof)
+}
+
+/// Returns `true` iff `read_row_ids(buf)` would succeed and every decoded
+/// segment would be [`U64Segment::Range`] (i.e. no non-`Range` segment and no
+/// `Range` run that folds into [`U64Segment::Ranges`]).
+///
+/// Mirrors [`read_row_ids`], `push_range`, and [`U64Segment::from_sorted_ranges`]
+/// in O(1) memory without heap allocation, exiting immediately on the first
+/// non-`Range` segment, wire error, or folded `Ranges` flush.
+pub fn is_range_only_inline(mut buf: &[u8]) -> bool {
+    let mut total_len = 0u64;
+    // Pending `push_range` run: (first_start, last_end, disjoint_range_count).
+    let mut pending: Option<(u64, u64, usize)> = None;
+    let flush_folds_to_ranges = |pending: &mut Option<(u64, u64, usize)>| -> bool {
+        if let Some((first_start, last_end, count)) = pending.take() {
+            count >= 2 && u32::try_from(last_end - first_start).is_ok()
+        } else {
+            false
+        }
+    };
+
+    while !buf.is_empty() {
+        let Ok((field, wire_type)) = decode_key(&mut buf) else {
+            return false;
+        };
+        if field != 1 || wire_type != WireType::LengthDelimited {
+            return false;
+        }
+        let Ok(len) = decode_varint(&mut buf) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        if len > buf.len() {
+            return false;
+        }
+        let (segment, rest) = buf.split_at(len);
+        buf = rest;
+
+        if let Some(range) = plain_range(segment) {
+            let Ok(seg_len) = validate_range("Range", range.start, range.end) else {
+                return false;
+            };
+            let Some(next_total) = total_len.checked_add(seg_len as u64) else {
+                return false;
+            };
+            total_len = next_total;
+
+            match &mut pending {
+                Some((_, last_end, _)) if *last_end == range.start => {
+                    *last_end = range.end;
+                }
+                Some((_, last_end, _))
+                    if *last_end > range.start || range.start - *last_end > FOLD_GAP =>
+                {
+                    if flush_folds_to_ranges(&mut pending) {
+                        return false;
+                    }
+                    pending = Some((range.start, range.end, 1));
+                }
+                Some((_, last_end, count)) => {
+                    *last_end = range.end;
+                    *count += 1;
+                }
+                None => {
+                    pending = Some((range.start, range.end, 1));
+                }
+            }
+        } else {
+            if flush_folds_to_ranges(&mut pending) {
+                return false;
+            }
+            // Reject non-Range oneof variants (fields 2..=5), empty segments,
+            // and wire errors without allocating via `pb::U64Segment::decode`.
+            if !matches!(inspect_segment_oneof(segment), Ok(Some(1))) {
+                return false;
+            }
+            let Ok(pb_seg) = pb::U64Segment::decode(segment) else {
+                return false;
+            };
+            let Ok(seg) = U64Segment::try_from(pb_seg) else {
+                return false;
+            };
+            let U64Segment::Range(range) = seg else {
+                return false;
+            };
+            let Some(next_total) = total_len.checked_add(range.end - range.start) else {
+                return false;
+            };
+            total_len = next_total;
+        }
+    }
+
+    !flush_folds_to_ranges(&mut pending)
+}
+
+/// Parse an inline protobuf buffer that encodes a single compact `Range`
+/// segment (fitting within 32 wire bytes and `u32` physical offsets).
+///
+/// Returns `None` for multi-segment sequences, non-`Range` segments, invalid
+/// protobuf bytes, or ranges wider than `u32::MAX + 1`, so callers fall back
+/// to the general path for full handling/error reporting.
+pub fn parse_single_inline_range(mut buf: &[u8]) -> Option<Range<u64>> {
+    if buf.is_empty() || buf.len() > 32 {
+        return None;
+    }
+    let (field, wire_type) = decode_key(&mut buf).ok()?;
+    if field != 1 || wire_type != WireType::LengthDelimited {
+        return None;
+    }
+    let len = usize::try_from(decode_varint(&mut buf).ok()?).ok()?;
+    if len != buf.len() {
+        return None;
+    }
+    let range = if let Some(range) = plain_range(buf) {
+        range
+    } else {
+        let pb_seg = pb::U64Segment::decode(buf).ok()?;
+        match U64Segment::try_from(pb_seg).ok()? {
+            U64Segment::Range(range) => range,
+            _ => return None,
+        }
+    };
+    let seg_len = range.end.checked_sub(range.start)?;
+    if seg_len > u64::from(u32::MAX) + 1 {
+        return None;
+    }
+    Some(range)
 }
 
 #[cfg(test)]
@@ -949,5 +1356,159 @@ mod test {
                 .chain(340..350)
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn encode_pb_ranges(ranges: &[Range<u64>]) -> Vec<u8> {
+        let pb_seq = pb::RowIdSequence {
+            segments: ranges
+                .iter()
+                .map(|r| pb::U64Segment {
+                    segment: Some(pb::u64_segment::Segment::Range(pb::u64_segment::Range {
+                        start: r.start,
+                        end: r.end,
+                    })),
+                })
+                .collect(),
+        };
+        pb_seq.encode_to_vec()
+    }
+
+    #[test]
+    fn test_is_range_only_inline_matches_read_row_ids() {
+        let check = |bytes: &[u8], label: &str| {
+            let expected = read_row_ids(bytes).is_ok_and(|seq| {
+                seq.segments()
+                    .iter()
+                    .all(|seg| matches!(seg, U64Segment::Range(_)))
+            });
+            assert_eq!(is_range_only_inline(bytes), expected, "case {label}");
+        };
+
+        check(&[], "empty");
+        check(&encode_pb_ranges(&[10..50]), "single_range");
+        check(&encode_pb_ranges(&[0..0]), "empty_range");
+        check(&encode_pb_ranges(&[0..10, 10..20]), "adjacent_ranges");
+        check(&encode_pb_ranges(&[100..110, 200..210]), "folded_ranges");
+        let wide_disjoint: Vec<Range<u64>> = (0..17)
+            .map(|i| {
+                let start = i * 262_144;
+                start..start + 4096
+            })
+            .collect();
+        let wide_bytes = encode_pb_ranges(&wide_disjoint);
+        assert!(is_range_only_inline(&wide_bytes));
+        check(&wide_bytes, "17_disjoint_wide_ranges");
+        check(
+            &encode_pb_ranges(&[0..10, 100..(u64::from(u32::MAX) + 500)]),
+            "span_exceeds_u32",
+        );
+        check(&encode_pb_ranges(&[100..110, 10..20]), "descending_ranges");
+        check(
+            &encode_pb_ranges(&[Range { start: 20, end: 10 }]),
+            "reversed_range",
+        );
+        check(
+            &encode_pb_ranges(&[0..u64::MAX, 0..u64::MAX]),
+            "length_overflow",
+        );
+        let non_ranges = [
+            U64Segment::SortedArray(vec![1, 5, 9].into()),
+            U64Segment::Array(vec![9, 1, 5].into()),
+            U64Segment::RangeWithHoles {
+                range: 0..10,
+                holes: vec![3, 7].into(),
+            },
+            U64Segment::RangeWithBitmap {
+                range: 0..8,
+                bitmap: Bitmap::new_full(8),
+            },
+        ];
+        for (idx, seg) in non_ranges.into_iter().enumerate() {
+            let bytes = write_row_ids(&RowIdSequence(vec![seg]));
+            assert!(!is_range_only_inline(&bytes));
+            check(&bytes, &format!("non_range_{idx}"));
+        }
+        check(&[0x0a, 0x10, 0x01], "truncated");
+    }
+
+    #[test]
+    fn test_parse_single_inline_range() {
+        assert_eq!(parse_single_inline_range(&[]), None);
+        assert_eq!(
+            parse_single_inline_range(&encode_pb_ranges(&[10..50])),
+            Some(10..50)
+        );
+        assert_eq!(
+            parse_single_inline_range(&encode_pb_ranges(&[0..0])),
+            Some(0..0)
+        );
+        assert_eq!(
+            parse_single_inline_range(&encode_pb_ranges(&[0..10, 20..30])),
+            None
+        );
+        assert_eq!(
+            parse_single_inline_range(&encode_pb_ranges(&[0..(u64::from(u32::MAX) + 2)])),
+            None
+        );
+        assert_eq!(
+            parse_single_inline_range(&encode_pb_ranges(&[Range { start: 10, end: 5 }])),
+            None
+        );
+        let arr = write_row_ids(&RowIdSequence(vec![U64Segment::SortedArray(
+            vec![1, 5].into(),
+        )]));
+        assert_eq!(parse_single_inline_range(&arr), None);
+    }
+
+    #[test]
+    fn test_next_wire_range_accepts_non_minimal_field_key_and_matches_read_row_ids() {
+        let ranges: Vec<Range<u64>> = (0..4_096u64).map(|i| (i * 2)..(i * 2 + 1)).collect();
+        let canonical = encode_pb_ranges(&ranges);
+        assert_eq!(canonical[0], 0x0a);
+        // Replace leading field 1 LengthDelimited tag `0x0a` with valid non-minimal varint `8a 00`.
+        let mut padded = Vec::with_capacity(canonical.len() + 1);
+        padded.extend_from_slice(&[0x8a, 0x00]);
+        padded.extend_from_slice(&canonical[1..]);
+
+        let expected = read_row_ids(&padded).expect("stock read_row_ids accepts 8a 00");
+        assert_eq!(expected.len(), 4_096);
+        assert!(!is_range_only_inline(&padded));
+
+        let mut pos = 0usize;
+        let mut decoded = Vec::with_capacity(4_096);
+        while pos < padded.len() {
+            match next_wire_range(&padded, &mut pos).expect("next_wire_range accepts 8a 00") {
+                WireRange::Range(r) => decoded.extend(r),
+                WireRange::NonRange => panic!("unexpected NonRange"),
+            }
+        }
+        assert_eq!(decoded, expected.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_inspect_segment_oneof_handles_non_range_and_bad_wire_types() {
+        let arr = write_row_ids(&RowIdSequence(vec![U64Segment::Array(
+            (0..256u64).rev().collect::<Vec<_>>().into(),
+        )]));
+        assert!(!is_range_only_inline(&arr));
+        let mut pos = 0usize;
+        assert_eq!(
+            next_wire_range(&arr, &mut pos).unwrap(),
+            WireRange::NonRange
+        );
+        assert_eq!(pos, arr.len());
+
+        // Known oneof field 5 with wrong wire type (Varint = 0 -> tag (5 << 3) | 0 = 0x28).
+        let bad_wt = [0x0a, 0x02, 0x28, 0x01];
+        assert!(read_row_ids(&bad_wt).is_err());
+        assert!(!is_range_only_inline(&bad_wt));
+        let mut pos = 0usize;
+        assert!(next_wire_range(&bad_wt, &mut pos).is_err());
+
+        // Outer unexpected field 2 (`0x12`) still rejected.
+        let bad_outer = [0x12, 0x00];
+        assert!(read_row_ids(&bad_outer).is_err());
+        let mut pos = 0usize;
+        assert!(next_wire_range(&bad_outer, &mut pos).is_err());
     }
 }

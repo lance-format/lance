@@ -5,6 +5,7 @@ Tests for table operations such as conflict handling and raw commit operations.
 """
 
 import uuid
+from pathlib import Path
 
 import lance
 import pyarrow as pa
@@ -155,22 +156,23 @@ def test_data_file_create_subset_columns(tmp_path: str):
     assert df.column_indices == [0]
 
 
-def test_data_file_create_end_to_end(tmp_path: str):
+@pytest.mark.parametrize("relative_path", ["part.lance", "shard/part.lance"])
+def test_data_file_create_end_to_end(tmp_path: Path, relative_path: str):
     """DataFile.create should work end-to-end with DataReplacement."""
     table = pa.table({"a": range(100)})
     ds = lance.write_dataset(table, tmp_path)
     ds.add_columns({"b": "a + 1"})
     ds = lance.dataset(tmp_path)
 
-    # Write a replacement file for column b
-    new_file_name = f"{uuid.uuid4()}.lance"
-    new_file_path = f"{tmp_path}/data/{new_file_name}"
+    # Native stores have historically used one escaped key for the whole path.
+    staged = tmp_path / "data" / "staged.lance"
     replacement_data = pa.table({"b": range(200, 300)})
-    with LanceFileWriter(new_file_path, pa.schema([("b", pa.int64())])) as writer:
+    with LanceFileWriter(str(staged), pa.schema([("b", pa.int64())])) as writer:
         writer.write_batch(replacement_data)
+    staged.rename(staged.with_name(relative_path.replace("/", "%2F")))
 
-    # Use DataFile.create instead of manual construction
-    df = DataFile.create(ds, new_file_name)
+    df = DataFile.create(ds, relative_path)
+    assert df.path == relative_path
 
     ds.commit(
         ds.uri,
@@ -252,3 +254,31 @@ def test_incompatible_transaction_raises_non_retryable(tmp_path: str):
 
     assert isinstance(exc_info.value, OSError)
     assert exc_info.value.retryable is False
+
+
+@pytest.mark.parametrize("data_change", [True, False])
+def test_data_replacement_data_change_round_trips(tmp_path: str, data_change: bool):
+    """`data_change` survives commit and read_transaction, and only a replacement
+    that changes values withdraws index coverage of the replaced column."""
+    table = pa.Table.from_pydict({"a": range(100)})
+    ds = lance.write_dataset(table, tmp_path)
+    ds.add_columns({"b": "a + 1"})
+    ds.create_scalar_index("b", "BTREE")
+
+    # The same values of b, written to a new file.
+    new_data_file = make_data_file(ds, [1], pa.table({"b": range(1, 101)}))
+    ds = lance.LanceDataset.commit(
+        ds.uri,
+        lance.LanceOperation.DataReplacement(
+            [lance.LanceOperation.DataReplacementGroup(0, new_data_file)],
+            data_change=data_change,
+        ),
+        read_version=ds.version,
+    )
+
+    operation = ds.read_transaction(ds.version).operation
+    assert isinstance(operation, lance.LanceOperation.DataReplacement)
+    assert operation.data_change is data_change
+    [segment] = ds.describe_indices()[0].segments
+    assert list(segment.fragment_ids) == ([] if data_change else [0])
+    assert ds.to_table() == pa.table({"a": range(100), "b": range(1, 101)})

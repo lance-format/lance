@@ -1,0 +1,1839 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! `any_element(list, predicate)`: a predicate on the elements of a
+//! `list<struct>` column, written as an ordinary scalar function call.
+//!
+//! ```sql
+//! any_element(detections, 'label = ''car'' AND confidence > 0.9')
+//! ```
+//!
+//! is TRUE for a row when some element of `detections` satisfies the predicate,
+//! with every condition evaluated on that one element. Two separate conditions
+//! on the list (`array_has(...) AND ...`) cannot express this: they may each be
+//! satisfied by a different element.
+//!
+//! The predicate is a SQL string literal over the element struct's fields,
+//! written as plain column names (`label`, not `d.label`). It is planned with
+//! Lance's filter planner against a schema made of those fields, so it accepts
+//! what a Lance filter accepts, and it may not name columns outside the element.
+//! Because it is a string literal, the call needs no lambda support in the SQL
+//! dialect or in Substrait.
+//!
+//! The result follows SQL three-valued logic, like
+//! `array_any_match(list, x -> predicate)`:
+//!
+//! - NULL when the list is NULL;
+//! - TRUE when the predicate is TRUE on at least one element;
+//! - otherwise NULL when it is NULL on at least one element (a NULL element
+//!   reads as NULL in every field);
+//! - otherwise FALSE, which includes the empty list.
+//!
+//! The predicate is compiled once per (predicate, element type) and cached for
+//! the process, so it may only call immutable functions: a call to `now()` or
+//! `random()` is rejected when the query is planned.
+//!
+//! `all_elements(list, predicate)` is the universal counterpart: it is TRUE when
+//! every element satisfies the predicate, with the same three-valued logic, so
+//! the empty list is TRUE.
+//!
+//! `count_elements(list, 'predicate')` returns how many elements satisfy the
+//! predicate (0 for the empty list, NULL for a NULL list).
+//!
+//! `find_element(list, 'predicate')` returns the first element whose predicate
+//! is TRUE, or NULL when the list is NULL or no element matches.
+//!
+//! `filter_elements(list, 'predicate')` uses the same predicate rules, returning
+//! only elements for which it is TRUE, in their original order. NULL lists stay
+//! NULL; empty lists stay empty. List and LargeList preserve their item field;
+//! FixedSizeList returns List. For example:
+//!
+//! ```sql
+//! filter_elements(detections, 'label = ''car'' AND confidence > 0.9')
+//! ```
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use arrow::compute::{cast, filter, is_null, nullif, take};
+use arrow_array::builder::{BooleanBuilder, Int64Builder, UInt64Builder};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, GenericListArray, Int64Array, OffsetSizeTrait, RecordBatch,
+    RecordBatchOptions, StructArray,
+};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
+};
+use datafusion::physical_plan::PhysicalExpr;
+use datafusion::prelude::Expr;
+use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue, exec_err, plan_err};
+use lance_core::{Error, Result};
+
+use crate::planner::Planner;
+
+mod lambda;
+
+pub use lambda::rewrite_element_lambdas;
+
+/// The name `any_element` is registered under.
+pub const ANY_ELEMENT: &str = "any_element";
+
+const FILTER_ELEMENTS: &str = "filter_elements";
+
+const ALL_ELEMENTS: &str = "all_elements";
+
+const COUNT_ELEMENTS: &str = "count_elements";
+
+const FIND_ELEMENT: &str = "find_element";
+
+/// Compiled predicates kept per process; the cache is cleared when it is full.
+const MAX_COMPILED: usize = 1024;
+
+/// The fields of the struct elements of `list_type` (`List` or `LargeList` of
+/// `Struct`), as the schema an `any_element` predicate is planned against.
+///
+/// Every field is nullable there, because a NULL element reads as NULL in each
+/// of its fields.
+fn element_schema(list_type: &DataType, function: &str) -> Result<SchemaRef> {
+    let element = match list_type {
+        DataType::List(field) | DataType::LargeList(field) => field.data_type(),
+        other => {
+            return Err(Error::invalid_input(format!(
+                "{function} needs a list<struct> column, got {other}"
+            )));
+        }
+    };
+    let DataType::Struct(fields) = element else {
+        return Err(Error::invalid_input(format!(
+            "{function} needs a list<struct> column, got a list of {element}"
+        )));
+    };
+    Ok(Arc::new(Schema::new(
+        fields
+            .iter()
+            .map(|field| field.as_ref().clone().with_nullable(true))
+            .collect::<Vec<Field>>(),
+    )))
+}
+
+/// Parse and optimize an `any_element` predicate over the elements of
+/// `list_type`, the way Lance plans a filter.
+///
+/// Compiled predicates are reused across queries, and optimizing folds a stable
+/// function such as `now()` into a constant. So the predicate is checked for
+/// functions that are not immutable before it is optimized.
+fn parse_element_predicate(planner: &Planner, predicate: &str, function: &str) -> Result<Expr> {
+    let cannot_plan = |err: Error| {
+        Error::invalid_input(format!(
+            "{function}: cannot plan the predicate '{predicate}' over the element fields: {err}"
+        ))
+    };
+    let expr = planner.parse_filter(predicate).map_err(cannot_plan)?;
+    if let Some(called_function) = first_non_immutable_function(&expr)? {
+        return Err(Error::invalid_input(format!(
+            "{function}: the predicate '{predicate}' calls {called_function}(), which is not \
+             immutable; {function} predicates may only call immutable functions"
+        )));
+    }
+    planner.optimize_expr(expr).map_err(cannot_plan)
+}
+
+/// The first function `expr` calls whose result can change between calls with
+/// the same arguments, such as `now()` or `random()`.
+fn first_non_immutable_function(expr: &Expr) -> Result<Option<String>> {
+    let mut found = None;
+    expr.apply(|node| {
+        if let Expr::ScalarFunction(call) = node
+            && call.func.signature().volatility != Volatility::Immutable
+        {
+            found = Some(call.func.name().to_string());
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found)
+}
+
+/// The predicate of an `any_element` call, given its second argument: the
+/// string literal, or `None` when the argument is anything else.
+pub fn any_element_predicate(arg: &Expr) -> Option<&str> {
+    match arg {
+        Expr::Literal(value, _) => predicate_str(value),
+        _ => None,
+    }
+}
+
+/// Parse and optimize `predicate` over the elements of `list_type` exactly as
+/// `any_element` does before evaluating it, so an index can plan the same
+/// expression the scan evaluates.
+///
+/// Fails, with the error `any_element` reports, when `list_type` is not a list
+/// of structs or the predicate does not plan over the element fields.
+pub fn plan_element_predicate(list_type: &DataType, predicate: &str) -> Result<Expr> {
+    parse_element_predicate(
+        &Planner::new(element_schema(list_type, ANY_ELEMENT)?),
+        predicate,
+        ANY_ELEMENT,
+    )
+}
+
+fn predicate_str(value: &ScalarValue) -> Option<&str> {
+    match value {
+        ScalarValue::Utf8(Some(predicate))
+        | ScalarValue::LargeUtf8(Some(predicate))
+        | ScalarValue::Utf8View(Some(predicate)) => Some(predicate),
+        _ => None,
+    }
+}
+
+type Compiled = (SchemaRef, Arc<dyn PhysicalExpr>);
+type PredicateKey = (String, DataType, &'static str);
+
+static COMPILED: LazyLock<Mutex<HashMap<PredicateKey, Compiled>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compile(predicate: &str, list_type: &DataType, function: &'static str) -> Result<Compiled> {
+    // Function identity keeps their input contracts separate: filter_elements
+    // accepts an untyped NULL predicate without changing any_element.
+    let key = (predicate.to_string(), list_type.clone(), function);
+    // The cache only holds finished entries, so a panic while it was locked
+    // cannot leave it inconsistent.
+    if let Some(compiled) = COMPILED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(compiled.clone());
+    }
+    let schema = element_schema(list_type, function)?;
+    let planner = Planner::new(schema.clone());
+    let expr = parse_element_predicate(&planner, predicate, function)?;
+    let mut physical = planner.create_physical_expr(&expr)?;
+    let data_type = physical.data_type(schema.as_ref())?;
+    if function == FILTER_ELEMENTS && data_type == DataType::Null {
+        physical =
+            planner.create_physical_expr(&Expr::Literal(ScalarValue::Boolean(None), None))?;
+    } else if data_type != DataType::Boolean {
+        return Err(Error::invalid_input(format!(
+            "{function}: the predicate '{predicate}' is {data_type}, not boolean"
+        )));
+    }
+    let compiled = (schema, physical);
+    let mut cache = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= MAX_COMPILED {
+        cache.clear();
+    }
+    cache.insert(key, compiled.clone());
+    Ok(compiled)
+}
+
+/// `array` with `null_mask` (TRUE where NULL) applied, and every struct's nulls
+/// pushed down into its children, so a field read below a NULL struct is NULL.
+///
+/// Arrow allows any values under a NULL slot, and DataFusion's `get_field`
+/// returns a struct's child as stored, without the struct's own nulls.
+fn with_nulls_pushed_down(
+    array: &ArrayRef,
+    null_mask: Option<&BooleanArray>,
+) -> DFResult<ArrayRef> {
+    let array = match null_mask {
+        Some(mask) => nullif(array, mask)?,
+        None => array.clone(),
+    };
+    let DataType::Struct(fields) = array.data_type() else {
+        return Ok(array);
+    };
+    if fields.is_empty() {
+        return Ok(array);
+    }
+    let parent = array.as_struct();
+    let child_mask = parent
+        .nulls()
+        .filter(|nulls| nulls.null_count() > 0)
+        .map(|nulls| BooleanArray::new(!nulls.inner(), None));
+    let children = parent
+        .columns()
+        .iter()
+        .map(|child| with_nulls_pushed_down(child, child_mask.as_ref()))
+        .collect::<DFResult<Vec<ArrayRef>>>()?;
+    Ok(Arc::new(StructArray::try_new(
+        fields.clone(),
+        children,
+        parent.nulls().cloned(),
+    )?))
+}
+
+fn evaluate_elements(
+    elements: &StructArray,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<BooleanArray> {
+    // A NULL element reads as NULL in every field, at every nesting level,
+    // whatever its child slots hold.
+    let element_is_null = (elements.null_count() > 0)
+        .then(|| is_null(elements))
+        .transpose()?;
+    let columns = elements
+        .columns()
+        .iter()
+        .map(|column| with_nulls_pushed_down(column, element_is_null.as_ref()))
+        .collect::<DFResult<Vec<ArrayRef>>>()?;
+    let batch = RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(elements.len())),
+    )?;
+    let matched = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+    Ok(matched.as_boolean().clone())
+}
+
+/// Evaluate `predicate` on every element of `list` and fold the element
+/// results into one value per list, in SQL three-valued logic.
+fn any_element<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<BooleanArray> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let elements = list.values().slice(start, end - start);
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    let mut out = BooleanBuilder::with_capacity(list.len());
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            out.append_null();
+            continue;
+        }
+        let (first, last) = (
+            offsets[row].as_usize() - start,
+            offsets[row + 1].as_usize() - start,
+        );
+        let mut is_unknown = false;
+        let mut is_match = false;
+        for element in first..last {
+            if matched.is_null(element) {
+                is_unknown = true;
+            } else if matched.value(element) {
+                is_match = true;
+                break;
+            }
+        }
+        out.append_option(if is_match {
+            Some(true)
+        } else if is_unknown {
+            None
+        } else {
+            Some(false)
+        });
+    }
+    Ok(out.finish())
+}
+
+/// `any_element(list, predicate)`; see the [module documentation](self).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct AnyElement {
+    signature: Signature,
+}
+
+impl Default for AnyElement {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for AnyElement {
+    fn name(&self) -> &str {
+        ANY_ELEMENT
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{ANY_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        if let Err(err) = element_schema(list, ANY_ELEMENT) {
+            return plan_err!("{err}");
+        }
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{ANY_ELEMENT}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        Ok(DataType::Boolean)
+    }
+
+    // Planning passes the predicate literal here, so a bad predicate fails when
+    // the query is planned, not in the middle of a scan. When the literal is
+    // not available, `invoke_with_args` checks it instead.
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [list, predicate] = args.arg_fields else {
+            return plan_err!("{ANY_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        let return_type =
+            self.return_type(&[list.data_type().clone(), predicate.data_type().clone()])?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!("{ANY_ELEMENT}: the predicate must be a non-null string literal");
+            };
+            compile(predicate, list.data_type(), ANY_ELEMENT).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(ANY_ELEMENT, return_type, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, predicate] = args.args.as_slice() else {
+            return exec_err!("{ANY_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        let ColumnarValue::Scalar(predicate) = predicate else {
+            return exec_err!("{ANY_ELEMENT}: the predicate must be a non-null string literal");
+        };
+        let Some(predicate) = predicate_str(predicate) else {
+            return exec_err!("{ANY_ELEMENT}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let (schema, physical) =
+            compile(predicate, list.data_type(), ANY_ELEMENT).map_err(DataFusionError::from)?;
+        let result = match list.data_type() {
+            DataType::List(_) => any_element(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => any_element(list.as_list::<i64>(), &schema, &physical)?,
+            other => return exec_err!("{ANY_ELEMENT} needs a list<struct> column, got {other}"),
+        };
+        Ok(ColumnarValue::Array(Arc::new(result)))
+    }
+}
+
+/// The `any_element` function, registered by [`super::register_functions`].
+pub fn any_element_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(AnyElement::default())
+}
+
+/// Evaluate `predicate` on every element of `list` and fold the element
+/// results into one value per list, in SQL three-valued logic.
+fn all_elements<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<BooleanArray> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let elements = list.values().slice(start, end - start);
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    let mut out = BooleanBuilder::with_capacity(list.len());
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            out.append_null();
+            continue;
+        }
+        let (first, last) = (
+            offsets[row].as_usize() - start,
+            offsets[row + 1].as_usize() - start,
+        );
+        let mut is_unknown = false;
+        let mut is_false = false;
+        for element in first..last {
+            if matched.is_null(element) {
+                is_unknown = true;
+            } else if !matched.value(element) {
+                is_false = true;
+                break;
+            }
+        }
+        out.append_option(if is_false {
+            Some(false)
+        } else if is_unknown {
+            None
+        } else {
+            Some(true)
+        });
+    }
+    Ok(out.finish())
+}
+
+/// `all_elements(list, predicate)`; the universal counterpart of
+/// [`any_element`](AnyElement).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct AllElements {
+    signature: Signature,
+}
+
+impl Default for AllElements {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for AllElements {
+    fn name(&self) -> &str {
+        ALL_ELEMENTS
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{ALL_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        if let Err(err) = element_schema(list, ALL_ELEMENTS) {
+            return plan_err!("{err}");
+        }
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{ALL_ELEMENTS}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        Ok(DataType::Boolean)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [list, predicate] = args.arg_fields else {
+            return plan_err!("{ALL_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let return_type =
+            self.return_type(&[list.data_type().clone(), predicate.data_type().clone()])?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!(
+                    "{ALL_ELEMENTS}: the predicate must be a non-null string literal"
+                );
+            };
+            compile(predicate, list.data_type(), ALL_ELEMENTS).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(ALL_ELEMENTS, return_type, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, predicate] = args.args.as_slice() else {
+            return exec_err!("{ALL_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let ColumnarValue::Scalar(predicate) = predicate else {
+            return exec_err!("{ALL_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let Some(predicate) = predicate_str(predicate) else {
+            return exec_err!("{ALL_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let (schema, physical) =
+            compile(predicate, list.data_type(), ALL_ELEMENTS).map_err(DataFusionError::from)?;
+        let result = match list.data_type() {
+            DataType::List(_) => all_elements(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => all_elements(list.as_list::<i64>(), &schema, &physical)?,
+            other => return exec_err!("{ALL_ELEMENTS} needs a list<struct> column, got {other}"),
+        };
+        Ok(ColumnarValue::Array(Arc::new(result)))
+    }
+}
+
+/// The `all_elements` function, registered by [`super::register_functions`].
+pub(super) fn all_elements_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(AllElements::default())
+}
+
+/// Count the elements of `list` whose predicate is TRUE, per list.
+fn count_elements<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<Int64Array> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let mut elements = list.values().slice(start, end - start);
+    // Hidden values under NULL lists must not reach fallible predicates.
+    let has_hidden_values = list.null_count() > 0
+        && (0..list.len()).any(|row| list.is_null(row) && offsets[row] != offsets[row + 1]);
+    if has_hidden_values {
+        let mut visible = BooleanBuilder::with_capacity(end - start);
+        for row in 0..list.len() {
+            visible.append_n(
+                offsets[row + 1].as_usize() - offsets[row].as_usize(),
+                list.is_valid(row),
+            );
+        }
+        elements = filter(&elements, &visible.finish())?;
+    }
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    let mut out = Int64Builder::with_capacity(list.len());
+    let mut position = 0;
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            out.append_null();
+            continue;
+        }
+        let length = offsets[row + 1].as_usize() - offsets[row].as_usize();
+        out.append_value(matched.slice(position, length).true_count() as i64);
+        position += length;
+    }
+    Ok(out.finish())
+}
+
+/// `count_elements(list, predicate)`; the number of elements whose predicate is
+/// TRUE, or NULL when the list is NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CountElements {
+    signature: Signature,
+}
+
+impl Default for CountElements {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for CountElements {
+    fn name(&self) -> &str {
+        COUNT_ELEMENTS
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{COUNT_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        if let Err(err) = element_schema(list, COUNT_ELEMENTS) {
+            return plan_err!("{err}");
+        }
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{COUNT_ELEMENTS}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        Ok(DataType::Int64)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [list, predicate] = args.arg_fields else {
+            return plan_err!("{COUNT_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let return_type =
+            self.return_type(&[list.data_type().clone(), predicate.data_type().clone()])?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!(
+                    "{COUNT_ELEMENTS}: the predicate must be a non-null string literal"
+                );
+            };
+            compile(predicate, list.data_type(), COUNT_ELEMENTS).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(COUNT_ELEMENTS, return_type, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, predicate] = args.args.as_slice() else {
+            return exec_err!("{COUNT_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let ColumnarValue::Scalar(predicate) = predicate else {
+            return exec_err!("{COUNT_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let Some(predicate) = predicate_str(predicate) else {
+            return exec_err!("{COUNT_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let (schema, physical) =
+            compile(predicate, list.data_type(), COUNT_ELEMENTS).map_err(DataFusionError::from)?;
+        let result = match list.data_type() {
+            DataType::List(_) => count_elements(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => count_elements(list.as_list::<i64>(), &schema, &physical)?,
+            other => return exec_err!("{COUNT_ELEMENTS} needs a list<struct> column, got {other}"),
+        };
+        Ok(ColumnarValue::Array(Arc::new(result)))
+    }
+}
+
+/// The `count_elements` function, registered by [`super::register_functions`].
+pub(super) fn count_elements_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(CountElements::default())
+}
+
+/// Return the first element of `list` whose predicate is TRUE, per list.
+fn find_element<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<ArrayRef> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let mut elements = list.values().slice(start, end - start);
+    // NULL lists may retain values on which a fallible predicate would fail.
+    let has_hidden_values = list.null_count() > 0
+        && (0..list.len()).any(|row| list.is_null(row) && offsets[row] != offsets[row + 1]);
+    if has_hidden_values {
+        let mut visible = BooleanBuilder::with_capacity(end - start);
+        for row in 0..list.len() {
+            visible.append_n(
+                offsets[row + 1].as_usize() - offsets[row].as_usize(),
+                list.is_valid(row),
+            );
+        }
+        elements = filter(&elements, &visible.finish())?;
+    }
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    // One index per row: the first TRUE element's position within `elements`,
+    // or NULL when the list is NULL or no element matches.
+    let mut indices = UInt64Builder::with_capacity(list.len());
+    let mut position = 0;
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            indices.append_null();
+            continue;
+        }
+        let length = offsets[row + 1].as_usize() - offsets[row].as_usize();
+        let last = position + length;
+        let mut found = None;
+        for element in position..last {
+            if matched.is_valid(element) && matched.value(element) {
+                found = Some(element as u64);
+                break;
+            }
+        }
+        match found {
+            Some(index) => indices.append_value(index),
+            None => indices.append_null(),
+        }
+        position = last;
+    }
+    // A NULL struct can match TRUE or IS NULL. Preserve first-match order,
+    // but mask its children (including nested structs) before field access.
+    with_nulls_pushed_down(&take(&elements, &indices.finish(), None)?, None)
+}
+
+/// `find_element(list, predicate)`; the first element whose predicate is TRUE,
+/// or NULL when the list is NULL or no element matches.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FindElement {
+    signature: Signature,
+}
+
+impl Default for FindElement {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for FindElement {
+    fn name(&self) -> &str {
+        FIND_ELEMENT
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{FIND_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        if let Err(err) = element_schema(list, FIND_ELEMENT) {
+            return plan_err!("{err}");
+        }
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{FIND_ELEMENT}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        match list {
+            DataType::List(item) | DataType::LargeList(item) => Ok(item.data_type().clone()),
+            other => plan_err!("{FIND_ELEMENT}: needs a list<struct> column, got {other}"),
+        }
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [list, predicate] = args.arg_fields else {
+            return plan_err!("{FIND_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        let return_type =
+            self.return_type(&[list.data_type().clone(), predicate.data_type().clone()])?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!(
+                    "{FIND_ELEMENT}: the predicate must be a non-null string literal"
+                );
+            };
+            compile(predicate, list.data_type(), FIND_ELEMENT).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(FIND_ELEMENT, return_type, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, predicate] = args.args.as_slice() else {
+            return exec_err!("{FIND_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        let ColumnarValue::Scalar(predicate) = predicate else {
+            return exec_err!("{FIND_ELEMENT}: the predicate must be a non-null string literal");
+        };
+        let Some(predicate) = predicate_str(predicate) else {
+            return exec_err!("{FIND_ELEMENT}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let (schema, physical) =
+            compile(predicate, list.data_type(), FIND_ELEMENT).map_err(DataFusionError::from)?;
+        let result = match list.data_type() {
+            DataType::List(_) => find_element(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => find_element(list.as_list::<i64>(), &schema, &physical)?,
+            other => return exec_err!("{FIND_ELEMENT} needs a list<struct> column, got {other}"),
+        };
+        Ok(ColumnarValue::Array(result))
+    }
+}
+
+/// The `find_element` function, registered by [`super::register_functions`].
+pub(super) fn find_element_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(FindElement::default())
+}
+
+/// Filtering changes the length of each row, so fixed-size lists return List.
+fn filtered_list_type(list: &DataType) -> DataType {
+    match list {
+        DataType::FixedSizeList(item, _) => DataType::List(item.clone()),
+        other => other.clone(),
+    }
+}
+
+fn filter_elements<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<ArrayRef> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let mut elements = list.values().slice(start, end - start);
+    // NULL lists can hide arbitrary values, including inputs on which the
+    // predicate would fail. Exclude those values before evaluating it.
+    let has_hidden_values =
+        (0..list.len()).any(|row| list.is_null(row) && offsets[row] != offsets[row + 1]);
+    if has_hidden_values {
+        let mut visible = BooleanBuilder::with_capacity(end - start);
+        for row in 0..list.len() {
+            visible.append_n(
+                offsets[row + 1].as_usize() - offsets[row].as_usize(),
+                list.is_valid(row),
+            );
+        }
+        elements = filter(&elements, &visible.finish())?;
+    }
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    let mut lengths = Vec::with_capacity(list.len());
+    let mut position = 0;
+    for row in 0..list.len() {
+        let length = if list.is_null(row) {
+            0
+        } else {
+            offsets[row + 1].as_usize() - offsets[row].as_usize()
+        };
+        lengths.push(matched.slice(position, length).true_count());
+        position += length;
+    }
+    // Filter the original elements, not the temporary columns whose struct
+    // nulls were pushed down for predicate evaluation.
+    let values = filter(&elements, &matched)?;
+    let item = match list.data_type() {
+        DataType::List(item) | DataType::LargeList(item) => item.clone(),
+        other => return exec_err!("{FILTER_ELEMENTS}: unexpected list type {other}"),
+    };
+    Ok(Arc::new(GenericListArray::<O>::try_new(
+        item,
+        OffsetBuffer::from_lengths(lengths),
+        values,
+        list.nulls().cloned(),
+    )?))
+}
+
+/// Keep elements whose predicate is TRUE, preserving order and NULL lists.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FilterElements {
+    signature: Signature,
+}
+
+impl Default for FilterElements {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for FilterElements {
+    fn name(&self) -> &str {
+        FILTER_ELEMENTS
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{FILTER_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let output = filtered_list_type(list);
+        element_schema(&output, FILTER_ELEMENTS).map_err(DataFusionError::from)?;
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{FILTER_ELEMENTS}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        Ok(output)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let types = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect::<Vec<_>>();
+        let output = self.return_type(&types)?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!(
+                    "{FILTER_ELEMENTS}: the predicate must be a non-null string literal"
+                );
+            };
+            compile(predicate, &output, FILTER_ELEMENTS).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(FILTER_ELEMENTS, output, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, ColumnarValue::Scalar(literal)] = args.args.as_slice() else {
+            return exec_err!(
+                "{FILTER_ELEMENTS} takes (list<struct>, non-null predicate string literal)"
+            );
+        };
+        let Some(predicate) = predicate_str(literal) else {
+            return exec_err!("{FILTER_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let output = filtered_list_type(list.data_type());
+        let (schema, physical) =
+            compile(predicate, &output, FILTER_ELEMENTS).map_err(DataFusionError::from)?;
+        let list = if list.data_type() == &output {
+            list
+        } else {
+            cast(&list, &output)?
+        };
+        let result = match list.data_type() {
+            DataType::List(_) => filter_elements(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => filter_elements(list.as_list::<i64>(), &schema, &physical)?,
+            other => {
+                return exec_err!("{FILTER_ELEMENTS} needs a list<struct> column, got {other}");
+            }
+        };
+        Ok(ColumnarValue::Array(result))
+    }
+}
+
+/// The list-preserving predicate function registered alongside `any_element`.
+pub(super) fn filter_elements_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(FilterElements::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow::compute::cast;
+    use arrow_array::{Float32Array, Int32Array, ListArray, StringArray};
+    use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
+    use arrow_schema::Fields;
+    use rstest::rstest;
+
+    /// label, confidence, area
+    type Det = (Option<&'static str>, Option<f32>, Option<f32>);
+
+    fn fields() -> Fields {
+        Fields::from(vec![
+            Field::new("label", DataType::Utf8, true),
+            Field::new("confidence", DataType::Float32, true),
+            Field::new("area", DataType::Float32, true),
+        ])
+    }
+
+    fn list_type(is_large: bool) -> DataType {
+        let item = Arc::new(Field::new("item", DataType::Struct(fields()), true));
+        if is_large {
+            DataType::LargeList(item)
+        } else {
+            DataType::List(item)
+        }
+    }
+
+    fn schema(is_large: bool) -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("width", DataType::Int32, false),
+            Field::new("detections", list_type(is_large), true),
+        ]))
+    }
+
+    /// A `None` list is a null list. A `None` element is a null detection whose
+    /// child slots hold a matching car, since Arrow allows any values under a
+    /// null slot.
+    fn batch(rows: &[(i32, Option<Vec<Option<Det>>>)], is_large: bool) -> RecordBatch {
+        let (mut labels, mut confidences, mut areas) = (vec![], vec![], vec![]);
+        let (mut valid, mut lengths, mut list_valid, mut widths) = (vec![], vec![], vec![], vec![]);
+        for (width, dets) in rows {
+            widths.push(*width);
+            list_valid.push(dets.is_some());
+            let dets = dets.clone().unwrap_or_default();
+            lengths.push(dets.len());
+            for det in dets {
+                valid.push(det.is_some());
+                let (l, c, a) = det.unwrap_or((Some("car"), Some(0.99), Some(99999.0)));
+                labels.push(l);
+                confidences.push(c);
+                areas.push(a);
+            }
+        }
+        let elements = StructArray::try_new(
+            fields(),
+            vec![
+                Arc::new(StringArray::from(labels)) as ArrayRef,
+                Arc::new(Float32Array::from(confidences)),
+                Arc::new(Float32Array::from(areas)),
+            ],
+            Some(NullBuffer::from(valid)),
+        )
+        .unwrap();
+        let list: ArrayRef = Arc::new(
+            ListArray::try_new(
+                Arc::new(Field::new("item", DataType::Struct(fields()), true)),
+                OffsetBuffer::from_lengths(lengths),
+                Arc::new(elements),
+                Some(NullBuffer::from(list_valid)),
+            )
+            .unwrap(),
+        );
+        let list = cast(&list, &list_type(is_large)).unwrap();
+        RecordBatch::try_new(
+            schema(is_large),
+            vec![Arc::new(Int32Array::from(widths)), list],
+        )
+        .unwrap()
+    }
+
+    fn car(c: f32, a: f32) -> Option<Det> {
+        Some((Some("car"), Some(c), Some(a)))
+    }
+
+    fn person(c: f32, a: f32) -> Option<Det> {
+        Some((Some("person"), Some(c), Some(a)))
+    }
+
+    fn rows() -> Vec<(i32, Option<Vec<Option<Det>>>)> {
+        vec![
+            // 0: the trap: a low-confidence car next to a high-confidence person.
+            (1280, Some(vec![car(0.30, 20000.0), person(0.95, 5000.0)])),
+            // 1: a matching car.
+            (1280, Some(vec![car(0.95, 500.0)])),
+            // 2: empty list.
+            (3840, Some(vec![])),
+            // 3: null list.
+            (3840, None),
+            // 4: a null detection next to a matching car.
+            (3840, Some(vec![None, car(0.95, 20000.0)])),
+            // 5: only a null detection (its hidden children would match).
+            (1280, Some(vec![None])),
+            // 6: a car with a null confidence.
+            (1280, Some(vec![Some((Some("car"), None, Some(20000.0)))])),
+            // 7: confidence exactly at the boundary.
+            (3840, Some(vec![car(0.90, 20000.0)])),
+            // 8: the area holds on another detection.
+            (2560, Some(vec![car(0.95, 9999.0), person(0.10, 20000.0)])),
+        ]
+    }
+
+    fn try_eval(filter: &str, is_large: bool) -> Result<BooleanArray> {
+        let planner = Planner::new(schema(is_large));
+        let expr = planner.optimize_expr(planner.parse_filter(filter)?)?;
+        let physical = planner.create_physical_expr(&expr)?;
+        let out = physical
+            .evaluate(&batch(&rows(), is_large))?
+            .into_array(rows().len())?;
+        Ok(out.as_boolean().clone())
+    }
+
+    fn eval(filter: &str, is_large: bool) -> BooleanArray {
+        try_eval(filter, is_large).unwrap()
+    }
+
+    fn evaluate_projection(batch: &RecordBatch, sql: &str) -> Result<ArrayRef> {
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_expr(sql)?)?;
+        Ok(planner
+            .create_physical_expr(&expr)?
+            .evaluate(batch)?
+            .into_array(batch.num_rows())?)
+    }
+
+    #[rstest]
+    #[case::matching("d.label = 'car' AND d.confidence > 0.9", 0)]
+    #[case::null_elements("d.label IS NULL", 1)]
+    #[case::all("TRUE", 2)]
+    #[case::none("FALSE", 3)]
+    #[case::unknown("NULL", 3)]
+    fn test_filter_elements_values(
+        #[case] predicate: &str,
+        #[case] mode: usize,
+        #[values(false, true)] is_large: bool,
+    ) {
+        let mut input = rows();
+        input.push((
+            1280,
+            Some(vec![car(0.99, 1.0), person(0.99, 2.0), car(0.99, 1.0)]),
+        ));
+        let expected = input
+            .iter()
+            .map(|(width, list)| {
+                let list = list.as_ref().map(|elements| {
+                    elements
+                        .iter()
+                        .copied()
+                        .filter(|element| match mode {
+                            0 => element.is_some_and(|(label, confidence, _)| {
+                                label == Some("car") && confidence.is_some_and(|c| c > 0.9)
+                            }),
+                            1 => element.is_none_or(|(label, _, _)| label.is_none()),
+                            2 => true,
+                            _ => false,
+                        })
+                        .collect()
+                });
+                (*width, list)
+            })
+            .collect::<Vec<_>>();
+        let input = batch(&input, is_large);
+        let expected = batch(&expected, is_large);
+        let sql = format!(
+            "filter_elements(detections, '{}')",
+            predicate.replace("d.", "").replace('\'', "''")
+        );
+        assert_eq!(
+            evaluate_projection(&input, &sql).unwrap().as_ref(),
+            expected["detections"].as_ref(),
+        );
+        // Sliced input offsets need not start at zero; empty batches are valid.
+        for (offset, length) in [(1, 6), (2, 0)] {
+            assert_eq!(
+                evaluate_projection(&input.slice(offset, length), &sql)
+                    .unwrap()
+                    .as_ref(),
+                expected["detections"].slice(offset, length).as_ref(),
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::string("filter_elements(detections, 'label = ''car'' AND confidence > 0.9')")]
+    #[case::chained(
+        "filter_elements(filter_elements(detections, 'label = ''car'''), 'confidence > 0.9')"
+    )]
+    fn test_filter_elements_composition(#[case] sql: &str) {
+        let input = batch(&rows(), false);
+        let expected = evaluate_projection(
+            &input,
+            "filter_elements(detections, 'label = ''car'' AND confidence > 0.9')",
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_projection(&input, sql).unwrap().as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(
+            eval(
+                &format!("array_any_match({sql}, x -> x.confidence > 0.9)"),
+                false
+            ),
+            BooleanArray::from(vec![F, T, F, N, T, F, F, F, T]),
+        );
+    }
+
+    #[rstest]
+    #[case::single("array_filter(detections, d -> d.label = 'car' AND d.confidence > 0.9)")]
+    #[case::chained(
+        "array_filter(array_filter(detections, d -> d.label = 'car'), x -> x.confidence > 0.9)"
+    )]
+    fn test_filter_elements_lambda_in_filter(#[case] sql: &str) {
+        assert_eq!(
+            eval(&format!("array_length({sql}) > 0"), false),
+            BooleanArray::from(vec![F, T, F, N, T, F, F, F, T]),
+        );
+    }
+
+    #[test]
+    fn test_filter_elements_null_predicate_cache_is_separate() {
+        let input = batch(&rows(), false);
+        evaluate_projection(&input, "filter_elements(detections, 'NULL')").unwrap();
+        let err = try_eval("any_element(detections, 'NULL')", false).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("any_element"), "{err}");
+        assert!(err.to_string().contains("not boolean"), "{err}");
+    }
+
+    #[rstest]
+    fn test_filter_elements_scalar(
+        #[values(false, true)] is_large: bool,
+        #[values(0, 3)] row: usize,
+    ) {
+        let input = batch(&rows(), is_large);
+        let list = ScalarValue::try_from_array(&input["detections"], row).unwrap();
+        let output_type = input["detections"].data_type().clone();
+        let result = filter_elements_udf()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Scalar(list),
+                    ColumnarValue::Scalar(ScalarValue::Utf8(Some("label = 'car'".into()))),
+                ],
+                arg_fields: vec![
+                    input
+                        .schema()
+                        .field_with_name("detections")
+                        .unwrap()
+                        .clone()
+                        .into(),
+                    Arc::new(Field::new("predicate", DataType::Utf8, false)),
+                ],
+                number_rows: 3,
+                return_field: Arc::new(Field::new(FILTER_ELEMENTS, output_type, true)),
+                config_options: Arc::default(),
+            })
+            .unwrap()
+            .into_array(3)
+            .unwrap();
+        let expected_rows = vec![
+            if row == 3 {
+                (3840, None)
+            } else {
+                (1280, Some(vec![car(0.30, 20000.0)]))
+            };
+            3
+        ];
+        assert_eq!(
+            result.as_ref(),
+            batch(&expected_rows, is_large)["detections"].as_ref()
+        );
+    }
+
+    #[rstest]
+    #[case::outside_column("filter_elements(detections, 'width > 1')", "width")]
+    #[case::not_a_list("filter_elements(width, 'x > 1')", "list<struct>")]
+    #[case::not_boolean("filter_elements(detections, 'area + 1')", "not boolean")]
+    #[case::stable("filter_elements(detections, 'now() IS NOT NULL')", "calls now()")]
+    #[case::volatile(
+        "filter_elements(detections, 'confidence < random()')",
+        "calls random()"
+    )]
+    #[case::null_predicate("filter_elements(detections, CAST(NULL AS STRING))", "non-null")]
+    #[case::dynamic_predicate("filter_elements(detections, CAST(width AS STRING))", "literal")]
+    fn test_filter_elements_errors(#[case] sql: &str, #[case] reason: &str) {
+        let err = evaluate_projection(&batch(&rows(), false), sql).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. } | Error::Execution { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+
+    #[rstest]
+    fn test_filter_elements_hidden_values_and_metadata(#[values(false, true)] fixed_size: bool) {
+        let field = Arc::new(
+            Field::new(
+                "entry",
+                DataType::Struct(Fields::from(vec![Field::new(
+                    "value",
+                    DataType::Utf8,
+                    false,
+                )])),
+                false,
+            )
+            .with_metadata(HashMap::from([("source".into(), "test".into())])),
+        );
+        let elements = StructArray::from(vec![(
+            Arc::new(Field::new("value", DataType::Utf8, false)),
+            Arc::new(StringArray::from(vec![
+                "1", "3", "invalid", "invalid", "2", "4",
+            ])) as ArrayRef,
+        )]);
+        let list = ListArray::new(
+            field.clone(),
+            OffsetBuffer::from_lengths([2, 2, 2]),
+            Arc::new(elements),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let input_type = if fixed_size {
+            DataType::FixedSizeList(field.clone(), 2)
+        } else {
+            list.data_type().clone()
+        };
+        let array = cast(&list, &input_type).unwrap();
+        let input = RecordBatch::try_from_iter(vec![("items", array)]).unwrap();
+        let result =
+            evaluate_projection(&input, "filter_elements(items, 'CAST(value AS INT) > 2')")
+                .unwrap();
+        assert_eq!(result.data_type(), &DataType::List(field));
+        let result = result.as_list::<i32>();
+        assert_eq!(result.value_offsets(), &[0, 1, 1, 2]);
+        assert!(result.is_null(1));
+        assert_eq!(
+            result.values().as_struct().column(0).as_string::<i32>(),
+            &StringArray::from(vec!["3", "4"]),
+        );
+        let sliced = evaluate_projection(
+            &input.slice(1, 2),
+            "filter_elements(items, 'CAST(value AS INT) > 2')",
+        )
+        .unwrap();
+        assert_eq!(sliced.as_ref(), &result.slice(1, 2));
+    }
+
+    const T: Option<bool> = Some(true);
+    const F: Option<bool> = Some(false);
+    const N: Option<bool> = None;
+
+    const Q1: &str = "any_element(detections, 'label = ''car'' AND confidence > 0.9')";
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    fn test_same_element_semantics_and_nulls(#[case] is_large: bool) {
+        assert_eq!(
+            eval(Q1, is_large),
+            BooleanArray::from(vec![F, T, F, N, T, N, N, F, T])
+        );
+        assert_eq!(
+            eval(&format!("NOT {Q1}"), is_large),
+            BooleanArray::from(vec![T, F, T, N, F, N, N, T, F])
+        );
+        // A third condition binds to the same element as the others.
+        assert_eq!(
+            eval(
+                "any_element(detections, 'label = ''car'' AND confidence > 0.9 AND area > 10000')",
+                is_large
+            ),
+            BooleanArray::from(vec![F, F, F, N, T, N, N, F, F])
+        );
+        // NULL AND FALSE is FALSE: rows 5 and 6 are narrow.
+        assert_eq!(
+            eval(&format!("{Q1} AND width > 1920"), is_large),
+            BooleanArray::from(vec![F, F, F, N, T, F, F, F, T])
+        );
+    }
+
+    const Q_ALL: &str = "all_elements(detections, 'label = ''car'' AND confidence > 0.9')";
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    fn test_all_elements_semantics_and_nulls(#[case] is_large: bool) {
+        // Empty lists are vacuously TRUE, a NULL element keeps the result
+        // unknown when no element is FALSE, and a FALSE element decides FALSE.
+        assert_eq!(
+            eval(Q_ALL, is_large),
+            BooleanArray::from(vec![F, T, T, N, N, N, N, F, F])
+        );
+        // NULL AND FALSE is FALSE: rows 5 and 6 are narrow.
+        assert_eq!(
+            eval(&format!("{Q_ALL} AND width > 1920"), is_large),
+            BooleanArray::from(vec![F, F, T, N, N, F, F, F, F])
+        );
+    }
+
+    /// The lambda form plans to the same `all_elements` call.
+    #[rstest]
+    fn test_all_elements_lambda_form() {
+        let lambda = "array_all_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)";
+        assert_eq!(eval(lambda, false), eval(Q_ALL, false));
+    }
+
+    const Q_COUNT: &str = "count_elements(detections, 'label = ''car'' AND confidence > 0.9')";
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    fn test_count_elements_semantics(#[case] is_large: bool) {
+        let input = batch(&rows(), is_large);
+        let expected: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(0),
+            Some(1),
+            Some(0),
+            None,
+            Some(1),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(1),
+        ]));
+        assert_eq!(
+            evaluate_projection(&input, Q_COUNT).unwrap().as_ref(),
+            expected.as_ref()
+        );
+        // Sliced input offsets need not start at zero.
+        let expected: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(1),
+            Some(0),
+            None,
+            Some(1),
+            Some(0),
+            Some(0),
+        ]));
+        assert_eq!(
+            evaluate_projection(&input.slice(1, 6), Q_COUNT)
+                .unwrap()
+                .as_ref(),
+            expected.as_ref()
+        );
+    }
+
+    #[rstest]
+    #[case::whole(0, 4, true)]
+    #[case::sliced(1, 3, true)]
+    #[case::all_null(1, 1, true)]
+    #[case::empty_batch(2, 0, true)]
+    #[case::visible_only(3, 1, true)]
+    #[case::visible_invalid(1, 1, false)]
+    fn test_count_and_find_elements_hidden_values(
+        #[case] offset: usize,
+        #[case] length: usize,
+        #[case] is_hidden: bool,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_find: bool,
+    ) {
+        let elements = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("value", DataType::Utf8, false)),
+            Arc::new(StringArray::from(vec![
+                "1", "invalid", "invalid", "-1", "2", "3",
+            ])) as ArrayRef,
+        )]));
+        let item = Arc::new(Field::new("item", elements.data_type().clone(), false));
+        let nulls = Some(NullBuffer::from(vec![true, !is_hidden, true, true]));
+        let list: ArrayRef = if is_large {
+            Arc::new(GenericListArray::<i64>::new(
+                item,
+                OffsetBuffer::from_lengths([1, 2, 0, 3]),
+                elements,
+                nulls,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::from_lengths([1, 2, 0, 3]),
+                elements,
+                nulls,
+            ))
+        };
+        let input = RecordBatch::try_from_iter(vec![("items", list)])
+            .unwrap()
+            .slice(offset, length);
+        let (sql, baseline, expected): (&str, &str, ArrayRef) = if is_find {
+            (
+                "get_field(find_element(items, 'CAST(value AS INT) > 0'), 'value')",
+                "get_field(array_element(filter_elements(items, 'CAST(value AS INT) > 0'), 1), 'value')",
+                Arc::new(StringArray::from(vec![Some("1"), None, None, Some("2")])),
+            )
+        } else {
+            (
+                "count_elements(items, 'CAST(value AS INT) > 0')",
+                "CAST(array_length(filter_elements(items, 'CAST(value AS INT) > 0')) AS BIGINT)",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(0), Some(2)])),
+            )
+        };
+        let expected = expected.slice(offset, length);
+        let result = evaluate_projection(&input, sql);
+        if !is_hidden {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Arrow { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("Cannot cast string 'invalid'"),
+                "{error}"
+            );
+            return;
+        }
+        let result = result.unwrap();
+        assert_eq!(result.as_ref(), expected.as_ref());
+        let filtered = evaluate_projection(&input, baseline).unwrap();
+        assert_eq!(result.as_ref(), filtered.as_ref());
+    }
+
+    const Q_FIND: &str = "find_element(detections, 'label = ''car'' AND confidence > 0.9')";
+
+    #[rstest]
+    #[case::constant("TRUE")]
+    #[case::null_field("label IS NULL")]
+    fn test_find_element_null_first_match(
+        #[case] predicate: &str,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] sliced: bool,
+    ) {
+        let input = batch(
+            &[
+                (1, Some(vec![person(0.9, 1.0)])),
+                (1, Some(vec![None, car(0.9, 2.0)])),
+                (1, Some(vec![None, Some((None, Some(0.9), Some(3.0)))])),
+            ],
+            is_large,
+        );
+        let input = if sliced { input.slice(1, 2) } else { input };
+        let found =
+            evaluate_projection(&input, &format!("find_element(detections, '{predicate}')"))
+                .unwrap();
+        // A matching NULL must stop the search, even if a later element matches.
+        for row in input.num_rows() - 2..input.num_rows() {
+            assert!(found.is_null(row));
+        }
+        let labels = evaluate_projection(
+            &input,
+            &format!("get_field(find_element(detections, '{predicate}'), 'label')"),
+        )
+        .unwrap();
+        let expected = if sliced {
+            vec![None, None]
+        } else {
+            vec![(predicate == "TRUE").then_some("person"), None, None]
+        };
+        assert_eq!(labels.as_ref(), &StringArray::from(expected));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_find_element_large_list_wide_indices() {
+        let boundary = 1_usize << 32;
+        // Packed booleans exercise a real position beyond u32 without wide values.
+        let mut bits = BooleanBufferBuilder::new(boundary + 1);
+        bits.append_n(boundary, false);
+        bits.append(true);
+        let values = StructArray::from(vec![(
+            Arc::new(Field::new("flag", DataType::Boolean, false)),
+            Arc::new(BooleanArray::new(bits.finish(), None)) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", values.data_type().clone(), false));
+        let list = GenericListArray::<i64>::new(
+            item,
+            OffsetBuffer::new(vec![0, boundary as i64, boundary as i64 + 1].into()),
+            Arc::new(values),
+            None,
+        );
+        let input =
+            RecordBatch::try_from_iter(vec![("items", Arc::new(list) as ArrayRef)]).unwrap();
+        let result =
+            evaluate_projection(&input, "get_field(find_element(items, 'TRUE'), 'flag')").unwrap();
+        assert_eq!(result.as_ref(), &BooleanArray::from(vec![false, true]));
+    }
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    fn test_find_element_semantics(#[case] is_large: bool) {
+        let input = batch(&rows(), is_large);
+        let expected: ArrayRef = Arc::new(
+            StructArray::try_new(
+                fields(),
+                vec![
+                    Arc::new(StringArray::from(vec![
+                        None,
+                        Some("car"),
+                        None,
+                        None,
+                        Some("car"),
+                        None,
+                        None,
+                        None,
+                        Some("car"),
+                    ])) as ArrayRef,
+                    Arc::new(Float32Array::from(vec![
+                        None,
+                        Some(0.95),
+                        None,
+                        None,
+                        Some(0.95),
+                        None,
+                        None,
+                        None,
+                        Some(0.95),
+                    ])),
+                    Arc::new(Float32Array::from(vec![
+                        None,
+                        Some(500.0),
+                        None,
+                        None,
+                        Some(20000.0),
+                        None,
+                        None,
+                        None,
+                        Some(9999.0),
+                    ])),
+                ],
+                Some(NullBuffer::from(vec![
+                    false, true, false, false, true, false, false, false, true,
+                ])),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            evaluate_projection(&input, Q_FIND).unwrap().as_ref(),
+            expected.as_ref()
+        );
+        // Sliced input offsets need not start at zero.
+        assert_eq!(
+            evaluate_projection(&input.slice(1, 6), Q_FIND)
+                .unwrap()
+                .as_ref(),
+            expected.slice(1, 6).as_ref()
+        );
+    }
+
+    /// The lambda form plans to the same `any_element` call, so it gets the
+    /// same answers, literal handling and Substrait encoding.
+    #[rstest]
+    #[case::same_element(
+        "array_any_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)",
+        Q1
+    )]
+    #[case::inclusive_float_bound(
+        "array_any_match(detections, d -> d.label = 'car' AND d.confidence >= 0.9)",
+        "any_element(detections, 'label = ''car'' AND confidence >= 0.9')"
+    )]
+    #[case::alias_and_null_test(
+        "any_match(detections, (x) -> x.confidence IS NULL)",
+        "any_element(detections, 'confidence IS NULL')"
+    )]
+    #[case::negated_with_row_column(
+        "NOT array_any_match(detections, d -> d['label'] IN ('person', 'truck')) AND width > 1920",
+        "NOT any_element(detections, '`label` IN (''person'', ''truck'')') AND width > 1920"
+    )]
+    fn test_lambda_form_is_any_element(#[case] lambda: &str, #[case] call: &str) {
+        let planner = Planner::new(schema(false));
+        assert_eq!(
+            planner.parse_filter(lambda).unwrap(),
+            planner.parse_filter(call).unwrap()
+        );
+        assert_eq!(eval(lambda, false), eval(call, false));
+    }
+
+    #[rstest]
+    #[case::comparison_chain(
+        "array_any_match(detections, d -> (d.confidence > 0.5) >= (d.area > 1000) >= (d.label = 'car'))",
+        "any_element(detections, '(confidence > 0.5) >= (area > 1000) >= (label = ''car'')')"
+    )]
+    #[case::longer_chain_under_not(
+        "array_any_match(detections, d -> NOT ((d.confidence > 0.5) >= (d.area > 1000) >= (d.label = 'car') >= (d.area > 0)))",
+        "any_element(detections, 'NOT ((confidence > 0.5) >= (area > 1000) >= (label = ''car'') >= (area > 0))')"
+    )]
+    fn test_lambda_boolean_comparison_grouping(#[case] lambda: &str, #[case] call: &str) {
+        assert_eq!(eval(lambda, false), eval(call, false));
+    }
+
+    /// A deep chain below `NOT` is balanced before the recursive visitors
+    /// reach it, and its lambda calls are still rewritten: if they were not,
+    /// the filter could not be parsed.
+    #[test]
+    fn test_deep_filter_with_lambda_calls() {
+        let lambda = "array_any_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)";
+        let chain = std::iter::repeat_n(lambda, 1000)
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        assert_eq!(
+            eval(&format!("NOT ({chain})"), false),
+            BooleanArray::from(vec![T, F, T, N, F, N, N, T, F])
+        );
+    }
+
+    /// A deep predicate inside the lambda body is balanced before the body is
+    /// cloned, checked and printed, all of which recurse over the AST.
+    #[test]
+    fn test_deep_lambda_body() {
+        let predicate = std::iter::repeat_n("d.label = 'car'", 1000)
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        assert_eq!(
+            eval(
+                &format!("array_any_match(detections, d -> {predicate})"),
+                false
+            ),
+            BooleanArray::from(vec![T, T, F, N, T, N, T, T, T])
+        );
+    }
+
+    #[test]
+    fn test_predicate_forms() {
+        // >=, IN, BETWEEN, IS NULL and OR inside the element predicate.
+        let cases = [
+            (
+                "any_element(detections, 'label = ''car'' AND confidence >= 0.9')",
+                vec![F, T, F, N, T, N, N, T, T],
+            ),
+            (
+                "any_element(detections, 'label IN (''person'', ''truck'') AND confidence > 0.9')",
+                vec![T, F, F, N, N, N, F, F, F],
+            ),
+            (
+                "any_element(detections, 'confidence BETWEEN 0.25 AND 0.35')",
+                vec![T, F, F, N, N, N, N, F, F],
+            ),
+            (
+                "any_element(detections, 'confidence IS NULL')",
+                vec![F, F, F, N, T, T, T, F, F],
+            ),
+            (
+                "any_element(detections, 'label = ''person'' OR area < 1000')",
+                vec![T, T, F, N, N, N, F, F, T],
+            ),
+        ];
+        for (filter, want) in cases {
+            assert_eq!(eval(filter, false), BooleanArray::from(want), "{filter}");
+        }
+    }
+
+    /// A field read below a NULL struct is NULL, whether the NULL is the
+    /// element itself or a struct field of the element.
+    #[test]
+    fn test_nested_fields_below_a_null_struct_are_null() {
+        let label = Field::new("label", DataType::Utf8, true);
+        let element_fields = Fields::from(vec![Field::new(
+            "details",
+            DataType::Struct(Fields::from(vec![label.clone()])),
+            true,
+        )]);
+        // Every hidden label is 'car': under a NULL element (row 0) and under a
+        // NULL `details` (row 1). Rows 2 and 3 hold a car and a truck.
+        let details = StructArray::try_new(
+            Fields::from(vec![label]),
+            vec![Arc::new(StringArray::from(vec!["car", "car", "car", "truck"])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        )
+        .unwrap();
+        let elements = StructArray::try_new(
+            element_fields.clone(),
+            vec![Arc::new(details) as ArrayRef],
+            Some(NullBuffer::from(vec![false, true, true, true])),
+        )
+        .unwrap();
+        let item = Arc::new(Field::new("item", DataType::Struct(element_fields), true));
+        let list = ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::from_lengths([1, 1, 1, 1]),
+            Arc::new(elements),
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "detections",
+            DataType::List(item),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap();
+        let planner = Planner::new(schema);
+        let eval = |filter: &str| {
+            let expr = planner
+                .optimize_expr(planner.parse_filter(filter).unwrap())
+                .unwrap();
+            let physical = planner.create_physical_expr(&expr).unwrap();
+            physical
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+                .as_boolean()
+                .clone()
+        };
+        assert_eq!(
+            eval("any_element(detections, 'details.label = ''car''')"),
+            BooleanArray::from(vec![N, N, T, F])
+        );
+        assert_eq!(
+            eval("any_element(detections, 'details.label IS NULL')"),
+            BooleanArray::from(vec![T, T, F, F])
+        );
+        assert_eq!(
+            eval("array_any_match(detections, d -> d.details.label = 'car')"),
+            BooleanArray::from(vec![N, N, T, F])
+        );
+        let found_labels = evaluate_projection(
+            &batch,
+            "get_field(get_field(find_element(detections, 'TRUE'), 'details'), 'label')",
+        )
+        .unwrap();
+        assert_eq!(
+            found_labels.as_ref(),
+            &StringArray::from(vec![None, None, Some("car"), Some("truck")])
+        );
+        let filtered = evaluate_projection(
+            &batch,
+            "filter_elements(detections, 'details.label IS NULL')",
+        )
+        .unwrap();
+        let filtered = filtered.as_list::<i32>();
+        assert_eq!(filtered.value_offsets(), &[0, 1, 2, 2, 2]);
+        // Preserve the actual elements, including hidden child payloads.
+        assert_eq!(
+            filtered.values().as_ref(),
+            batch["detections"]
+                .as_list::<i32>()
+                .values()
+                .slice(0, 2)
+                .as_ref()
+        );
+    }
+
+    #[test]
+    fn test_bad_predicate_fails_at_planning() {
+        let planner = Planner::new(schema(false));
+        let planned = planner
+            .parse_filter("any_element(detections, 'width > 1')")
+            .and_then(|expr| planner.optimize_expr(expr))
+            .and_then(|expr| planner.create_physical_expr(&expr));
+        let err = planned.expect_err("planning should reject the predicate");
+        assert!(err.to_string().contains("width"), "{err}");
+    }
+
+    #[rstest]
+    #[case::outside_column("any_element(detections, 'width > 1')", "width")]
+    #[case::not_a_list("any_element(width, 'x > 1')", "list<struct>")]
+    #[case::not_boolean("any_element(detections, 'area + 1')", "not boolean")]
+    #[case::stable_function("any_element(detections, 'now() IS NOT NULL')", "calls now()")]
+    #[case::volatile_function("any_element(detections, 'confidence < random()')", "calls random()")]
+    fn test_predicate_errors_are_clear(#[case] filter: &str, #[case] message: &str) {
+        let err = try_eval(filter, false).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains(ANY_ELEMENT) && text.contains(message),
+            "{filter}: {text}"
+        );
+    }
+}

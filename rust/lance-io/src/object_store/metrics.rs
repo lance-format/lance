@@ -177,6 +177,12 @@ fn operation_labels(base: &str, operation: &'static str) -> Vec<metrics::Label> 
     labels
 }
 
+/// The `base` (+ optional `dataset`) label set of a store, for metrics
+/// recorded next to its IO rather than by it.
+pub(crate) fn store_labels(base: &str) -> Vec<metrics::Label> {
+    base_labels(base_label_mode(), base)
+}
+
 /// Recommended histogram bucket boundaries for [`METRIC_DURATION`], in seconds.
 ///
 /// Object store requests can take anywhere from a few milliseconds to the
@@ -230,6 +236,16 @@ pub fn describe_metrics() {
         METRIC_IN_FLIGHT,
         metrics::Unit::Count,
         "Number of object store requests currently in flight, by operation and scheme."
+    );
+    metrics::describe_counter!(
+        crate::object_store::METRIC_SCAN_DECODE_TIME,
+        metrics::Unit::Nanoseconds,
+        "Wall time of scan decode tasks, summed over concurrent tasks. Scan metrics use the dataset's primary store labels."
+    );
+    metrics::describe_counter!(
+        crate::object_store::METRIC_SCAN_TASK_WAIT_TIME,
+        metrics::Unit::Nanoseconds,
+        "Time scan partitions spent waiting for scheduled I/O. Scan metrics use the dataset's primary store labels."
     );
 }
 
@@ -316,7 +332,7 @@ impl std::fmt::Display for MeteredObjectStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl object_store::ObjectStore for MeteredObjectStore {
     async fn put_opts(
@@ -578,7 +594,7 @@ struct MeteredMultipartUpload {
     base: String,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MultipartUpload for MeteredMultipartUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         // Each part upload is a distinct request, recorded under the `put_part`
@@ -632,9 +648,9 @@ impl ObjectStoreMetricsExt for Arc<dyn object_store::ObjectStore> {
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 mod http {
     use super::*;
+    use crate::object_store::throttle::Transport;
     use object_store::client::{
-        ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse,
-        HttpService, ReqwestConnector,
+        ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
     };
 
     /// An [`HttpConnector`] that records throttle and retryable responses
@@ -643,14 +659,19 @@ mod http {
     #[derive(Debug)]
     pub struct MeteringHttpConnector {
         base: String,
-        inner: ReqwestConnector,
+        inner: Transport,
     }
 
     impl MeteringHttpConnector {
         pub fn new(base: String) -> Self {
+            Self::with_transport(base, Transport::new(None))
+        }
+
+        /// Meter the clients `transport` opens, and not object_store's default ones.
+        pub(crate) fn with_transport(base: String, transport: Transport) -> Self {
             Self {
                 base,
-                inner: ReqwestConnector::default(),
+                inner: transport,
             }
         }
     }
@@ -671,7 +692,7 @@ mod http {
         inner: HttpClient,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl HttpService for MeteringHttpService {
         async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
             let response = self.inner.execute(req).await?;
@@ -713,7 +734,7 @@ mod http {
             status: u16,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl HttpService for StaticStatusService {
             async fn call(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
                 Ok(::http::Response::builder()
@@ -1539,8 +1560,8 @@ mod tests {
 
             // Reads go through LocalObjectReader.
             let reader = store.open(&path).await.unwrap();
-            assert_eq!(reader.size().await.unwrap(), data.len());
-            assert_eq!(reader.get_range(0..5).await.unwrap().len(), 5);
+            assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
+            assert_eq!(reader.get_range_u64(0..5).await.unwrap().len(), 5);
             assert_eq!(reader.get_all().await.unwrap().len(), data.len());
             // The file is smaller than the block size, so it streams as one chunk.
             let chunks: Vec<_> = reader.get_stream().await.unwrap().collect().await;
@@ -1604,7 +1625,7 @@ mod tests {
 
             let reader = store.open(&path).await.unwrap();
             // Reading past the end of the file fails.
-            assert!(reader.get_range(0..100).await.is_err());
+            assert!(reader.get_range_u64(0..100).await.is_err());
         });
 
         let labels = [("operation", "get"), ("base", "file")];
@@ -1736,7 +1757,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl object_store::ObjectStore for FailingStreamStore {
         async fn put_opts(
             &self,
@@ -1801,7 +1822,7 @@ mod tests {
     #[derive(Debug)]
     struct FailingUpload;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl MultipartUpload for FailingUpload {
         fn put_part(&mut self, _data: PutPayload) -> UploadPart {
             async { Err(test_error()) }.boxed()
@@ -1830,7 +1851,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl object_store::ObjectStore for BlockingStore {
         async fn put_opts(
             &self,

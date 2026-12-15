@@ -88,6 +88,8 @@ Also see directory-specific guidelines: [rust/](rust/AGENTS.md) | [python/](pyth
 - Include multi-fragment scenarios for dataset operations (reads, indexes, scans).
 - Cover NULL edge cases in index tests: null items, all-null collections, empty collections, null columns.
 - Vector index tests must assert recall metrics (>=0.5 threshold), not just verify creation succeeds.
+- The automatic cross-version compatibility matrix must select only stable releases. Do not add alpha, beta, or release-candidate builds to the matrix or use a pre-release as a `min_version`.
+- Keep tests for current-branch feature behavior and pre-release capability boundaries in ordinary unit or integration tests, not in `python/tests/compat`. Compatibility cases must not assert version boundaries between pre-releases. Once a feature is in a stable release, compatibility cases must test that stable contract without depending on which pre-release introduced it.
 - For backwards compatibility, use the `test_data` directory with checked-in datasets from older versions. Include a `datagen.py` that asserts the Lance version used. Use `copy_test_data_to_tmp` to read this data.
 - Avoid `ignore` in doctests — write Rust doctests that compile a function instead:
   ```
@@ -117,7 +119,7 @@ Also see directory-specific guidelines: [rust/](rust/AGENTS.md) | [python/](pyth
 ## Pull Requests
 
 - Before creating a PR, search for similar PRs and inspect any PRs linked to the issue being addressed. If a matching PR exists, verify its current status and scope before proceeding to avoid creating duplicate work.
-- PR titles must follow the Conventional Commits specification because `.github/workflows/pr-title.yml` validates the PR title and body with commitlint. Use prefixes like `feat:`, `fix:`, `docs:`, `perf:`, `ci:`, `test:`, `build:`, `style:`, or `chore:`; add a scope when useful.
+- PR titles must follow the Conventional Commits specification because the `PR Title Check` (enforced by Lance Format Bot) validates the PR title and body with commitlint rules. Use prefixes like `feat:`, `fix:`, `docs:`, `perf:`, `ci:`, `test:`, `build:`, `style:`, or `chore:`; add a scope when useful.
 - Before creating or updating a PR, run the lint checks for every touched language surface, even when they are expensive. For Rust changes, run `cargo fmt --all` and `cargo clippy --all --tests --benches -- -D warnings`. For Python changes, follow the environment workflow in `python/AGENTS.md` and run `uv run make lint` from `python/`. If a required lint check cannot be run, state the blocker explicitly in the PR summary.
 
 ## Review Guidelines

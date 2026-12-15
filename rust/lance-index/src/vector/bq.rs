@@ -29,9 +29,13 @@ pub mod prune;
 pub mod raw_body;
 pub(crate) mod resident;
 pub mod rotation;
+pub(crate) mod row_addresses;
 pub mod scan_stats;
+#[cfg(target_arch = "x86_64")]
+mod sign_unpack;
 pub mod storage;
 pub mod transform;
+mod walk;
 
 pub const RABIT_MIN_NUM_BITS: u8 = 1;
 pub const RABIT_MAX_NUM_BITS: u8 = 9;

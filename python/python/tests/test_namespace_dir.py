@@ -14,10 +14,17 @@ and a CustomNamespace wrapper to verify Python-Rust binding works correctly for
 custom namespace implementations.
 """
 
+import pickle
+import posixpath
+import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
+from collections import UserDict
+from contextlib import nullcontext
+from datetime import timedelta
+from pathlib import Path
 from threading import Lock
 from typing import Dict, Optional
 
@@ -27,6 +34,8 @@ import pyarrow as pa
 import pytest
 from lance.namespace import LanceNamespace
 from lance_namespace import (
+    BatchDeleteTableVersionsRequest,
+    BatchDeleteTableVersionsResponse,
     CountTableRowsRequest,
     CountTableRowsResponse,
     CreateNamespaceRequest,
@@ -66,6 +75,8 @@ from lance_namespace import (
     ListTableIndicesResponse,
     ListTablesRequest,
     ListTablesResponse,
+    ListTableTagsRequest,
+    ListTableTagsResponse,
     ListTableVersionsRequest,
     ListTableVersionsResponse,
     NamespaceExistsRequest,
@@ -85,7 +96,9 @@ from lance_namespace.errors import (
     TableBranchAlreadyExistsError,
     TableBranchNotFoundError,
     TableNotFoundError,
+    ThrottlingError,
 )
+from lance_namespace_urllib3_client import VersionRange
 
 
 class CustomNamespace(LanceNamespace):
@@ -156,6 +169,9 @@ class CustomNamespace(LanceNamespace):
     ) -> ListTableVersionsResponse:
         return self._inner.list_table_versions(request)
 
+    def list_table_tags(self, request: ListTableTagsRequest) -> ListTableTagsResponse:
+        return self._inner.list_table_tags(request)
+
     def describe_table_version(
         self, request: DescribeTableVersionRequest
     ) -> DescribeTableVersionResponse:
@@ -165,6 +181,11 @@ class CustomNamespace(LanceNamespace):
         self, request: CreateTableVersionRequest
     ) -> CreateTableVersionResponse:
         return self._inner.create_table_version(request)
+
+    def batch_delete_table_versions(
+        self, request: BatchDeleteTableVersionsRequest
+    ) -> BatchDeleteTableVersionsResponse:
+        return self._inner.batch_delete_table_versions(request)
 
     def create_table_branch(
         self, request: CreateTableBranchRequest
@@ -692,6 +713,16 @@ class TestPythonNamespaceErrorMapping:
         with pytest.raises(TableBranchNotFoundError, match="no such branch"):
             lance.dataset(namespace_client=ns, table_id=["t"])
 
+    def test_throttling_retry_after_survives_callback_round_trip(self):
+        exc = ThrottlingError("slow down")
+        exc.retry_after = timedelta(seconds=7)
+        ns = _RaisingNamespace(exc)
+
+        with pytest.raises(ThrottlingError) as exc_info:
+            lance.dataset(namespace_client=ns, table_id=["t"])
+
+        assert exc_info.value.retry_after == timedelta(seconds=7)
+
     def test_foreign_code_attribute_not_trusted(self):
         # The foreign exception must surface as itself, not be reinterpreted
         # as a namespace error via its `code` attribute.
@@ -1113,6 +1144,324 @@ def test_external_manifest_store_invokes_namespace_apis(use_custom):
             _get_ops_metric(inner_ns_client, "describe_table_version")
             == describe_count_before_v1 + 1
         ), "describe_table_version should be called once when opening version 1"
+
+
+@pytest.fixture
+def managed_tag_history(tmp_path):
+    namespace = CustomNamespace(
+        lance.namespace.DirectoryNamespace(
+            root=str(tmp_path), table_version_tracking_enabled="true"
+        )
+    )
+    table = {"namespace_client": namespace, "table_id": ["history"]}
+    for value in range(1, 5):
+        lance.write_dataset(
+            pa.table({"id": [value]}),
+            **table,
+            mode="create" if value == 1 else "overwrite",
+        )
+    return namespace, table, lance.dataset(**table)
+
+
+@pytest.mark.parametrize("mode", ["append", "overwrite", "commit"])
+def test_managed_write_rejects_storage_lock(managed_tag_history, mode, tmp_path):
+    _, table, dataset = managed_tag_history
+    before = set(tmp_path.rglob("*"))
+    with pytest.raises(ValueError, match="commit_lock"):
+        if mode == "commit":
+            dataset.commit(
+                dataset.uri,
+                lance.LanceOperation.Append([]),
+                read_version=dataset.version,
+                commit_lock=nullcontext,
+                namespace_client_managed_versioning=True,
+                **table,
+            )
+        else:
+            lance.write_dataset(
+                pa.table({"id": [5]}), mode=mode, commit_lock=nullcontext, **table
+            )
+    assert set(tmp_path.rglob("*")) == before
+    assert lance.dataset(**table).version == lance.dataset(dataset.uri).version == 4
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_namespace_create_lock(tmp_path, managed):
+    ns = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path), table_version_tracking_enabled=str(managed).lower()
+    )
+    table = {"namespace_client": ns, "table_id": ["history"]}
+    calls = []
+
+    def lock(version):
+        calls.append(version)
+        return nullcontext()
+
+    lance.write_dataset(pa.table({"id": [1]}), commit_lock=lock, **table)
+    assert calls == ([] if managed else [1])
+    assert lance.dataset(**table).to_table()["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize("operation", ["cleanup_old_versions", "expire_versions"])
+def test_managed_tag_retention(managed_tag_history, monkeypatch, operation):
+    namespace, table, dataset = managed_tag_history
+    dataset.tags.create("pin", 2)
+    tokens = []
+
+    def describe(request):
+        assert request.id == table["table_id"]
+        assert request.version is None
+        if isinstance(request, dict):
+            assert request["id"] == request.get("id") == request.model_dump()["id"]
+        return namespace._inner.describe_table(request)
+
+    class EmptyPage:
+        def model_dump(self):
+            return {"tags": {}, "page_token": "more"}
+
+        def to_dict(self):
+            raise AssertionError("custom callbacks serialize with model_dump()")
+
+    def catalog_tags(request):
+        assert isinstance(request, ListTableTagsRequest)
+        assert request.id == table["table_id"]
+        token = request.page_token
+        tokens.append(token)
+        if token is None:
+            return EmptyPage()
+        assert token == "more"
+        return ListTableTagsResponse.from_dict(
+            {
+                "tags": {
+                    "pin": {"branch": "main", "version": 1, "manifestSize": 0},
+                },
+                "page_token": "",
+            }
+        )
+
+    monkeypatch.setattr(namespace, "describe_table", describe)
+    monkeypatch.setattr(namespace, "list_table_tags", catalog_tags)
+    options = (
+        {"versions": [1, 2, 3]}
+        if operation == "cleanup_old_versions"
+        else {"before_version": 4}
+    )
+    preview = getattr(dataset, "explain_" + operation)
+    execute = getattr(dataset, operation)
+    for run in (preview, execute):
+        with pytest.raises(OSError, match="tagged version"):
+            run(**options)
+    assert lance.dataset(**table, version=3).to_table()["id"].to_pylist() == [3]
+
+    options["error_if_tagged_old_versions"] = False
+    plan = preview(**options)
+    stats = execute(**options)
+    if operation == "cleanup_old_versions":
+        assert plan.stats.old_versions == stats.old_versions == 1
+    else:
+        assert plan.versions == [3]
+        assert plan.tagged_but_kept == [1, 2]
+        assert stats.versions_removed == 1
+    assert tokens == [None, "more"] * 4
+    assert [v["version"] for v in lance.dataset(**table).versions()] == [1, 2, 4]
+    for version in (1, 2, 4):
+        assert lance.dataset(**table, version=version).to_table()["id"].to_pylist() == [
+            version
+        ]
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("unavailable", "tag service unavailable"),
+        ("cycle", "repeated a page token"),
+        ("invalid", "negative version"),
+        ("unverified_detached", "unverified negative version"),
+        ("unsupported", "unsupported"),
+    ],
+)
+def test_incomplete_managed_tag_inventory(
+    managed_tag_history, monkeypatch, failure, message
+):
+    namespace, table, dataset = managed_tag_history
+
+    def catalog_tags(request):
+        if failure == "unsupported":
+            raise NotImplementedError("unsupported")
+        if request.page_token is None or failure == "cycle":
+            return {"tags": {}, "page_token": "more"}
+        if failure == "unavailable":
+            raise OSError("tag service unavailable")
+        version = -2 if failure == "unverified_detached" else -1
+        return {"tags": {"pin": {"version": version, "manifestSize": 0}}}
+
+    monkeypatch.setattr(namespace, "list_table_tags", catalog_tags)
+    with pytest.raises(OSError, match=message) as exc:
+        dataset.cleanup_old_versions(versions=[1], error_if_tagged_old_versions=False)
+    if failure in ("unsupported", "unavailable"):
+        assert "list_table_tags" in str(exc.value)
+        assert "history" in str(exc.value)
+    assert lance.dataset(**table, version=1).to_table()["id"].to_pylist() == [1]
+
+    monkeypatch.setattr(namespace, "list_table_tags", lambda _: {"tags": {}})
+    assert dataset.cleanup_old_versions(versions=[1]).old_versions == 1
+
+
+def test_managed_tag_retention_rebound_table(
+    managed_tag_history, tmp_path, monkeypatch
+):
+    namespace, table, stale = managed_tag_history
+
+    # Changing only a routing option must stop maintenance before listing tags.
+    def moved(request):
+        response = namespace._inner.describe_table(request)
+        response.storage_options = {"aws_endpoint": "https://other.example"}
+        return response
+
+    with monkeypatch.context() as patch:
+        patch.setattr(namespace, "describe_table", moved)
+        patch.setattr(
+            namespace, "list_table_tags", lambda _: pytest.fail("listed tags")
+        )
+        with pytest.raises(OSError, match="no longer refers to the opened location"):
+            stale.expire_versions(before_version=2)
+
+    replacement = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path / "replacement"), table_version_tracking_enabled="true"
+    )
+    lance.write_dataset(
+        pa.table({"id": [99]}), namespace_client=replacement, table_id=table["table_id"]
+    )
+    original = stale.uri
+    monkeypatch.setattr(namespace, "_inner", replacement)
+    with pytest.raises(OSError, match="no longer refers to the opened location"):
+        stale.cleanup_old_versions(versions=[1])
+    assert lance.dataset(original, version=1).to_table()["id"].to_pylist() == [1]
+    fresh = lance.dataset(**table)
+    assert fresh.cleanup_old_versions(versions=[1]).old_versions == 0
+    assert fresh.to_table()["id"].to_pylist() == [99]
+
+
+def _register_manifest(namespace, table, monkeypatch, version):
+    # Detached versions have no directory catalog record. Locate their
+    # manifest next to the latest attached one.
+    detached = version >= 2**63
+    request = DescribeTableVersionRequest(
+        id=table["table_id"], version=4 if detached else version
+    )
+    record = namespace._inner.describe_table_version(request)
+    canonical = Path("/") / record.version.manifest_path
+    if detached:
+        canonical = canonical.with_name(f"d{version}.manifest")
+    registered = canonical.parent.parent / "registry" / canonical.name
+    registered.parent.mkdir()
+    canonical.rename(registered)
+    record = DescribeTableVersionResponse.from_dict(
+        {
+            "version": {
+                "version": version,
+                "manifest_path": registered.as_posix().lstrip("/"),
+                "manifest_size": registered.stat().st_size,
+            }
+        }
+    )
+
+    def describe_version(request):
+        if request.version == version:
+            return record
+        return namespace._inner.describe_table_version(request)
+
+    monkeypatch.setattr(namespace, "describe_table_version", describe_version)
+    return canonical
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+@pytest.mark.parametrize("catalog_tag", [True, False], ids=["catalog", "storage"])
+def test_managed_tag_off_directory_manifest(
+    managed_tag_history, tmp_path, monkeypatch, shadow, catalog_tag
+):
+    namespace, table, dataset = managed_tag_history
+    if not catalog_tag:
+        dataset.tags.create("pin", 1)
+    canonical = _register_manifest(namespace, table, monkeypatch, 1)
+    if shadow:
+        decoy = tmp_path / "decoy"
+        lance.write_dataset(pa.table({"id": [99]}), decoy)
+        shutil.copyfile(next((decoy / "_versions").glob("*.manifest")), canonical)
+        shutil.copytree(
+            decoy / "data", canonical.parent.parent / "data", dirs_exist_ok=True
+        )
+
+    monkeypatch.setattr(
+        namespace,
+        "list_table_tags",
+        lambda _: {
+            "tags": {"pin": {"version": 1, "manifestSize": 0}} if catalog_tag else {}
+        },
+    )
+
+    def pinned_rows():
+        return (
+            lance.dataset(**table, version=1 if catalog_tag else "pin")
+            .to_table()["id"]
+            .to_pylist()
+        )
+
+    assert pinned_rows() == [1]
+    with pytest.raises(OSError, match="tagged version"):
+        dataset.expire_versions(before_version=2)
+    options = {"before_version": 2, "error_if_tagged_old_versions": False}
+    plan = dataset.explain_expire_versions(**options)
+    assert plan.tagged_but_kept == [1]
+    assert plan.stats.versions_retained == 4
+    assert dataset.expire_versions(**options).versions_removed == 0
+    for run in (dataset.explain_cleanup_old_versions, dataset.cleanup_old_versions):
+        with pytest.raises(OSError, match="tagged version"):
+            run(versions=[1], delete_unverified=True)
+        run(versions=[1, 2], delete_unverified=True, error_if_tagged_old_versions=False)
+        assert pinned_rows() == [1]
+    assert lance.dataset(**table).to_table()["id"].to_pylist() == [4]
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["canonical", "registered"])
+def test_managed_tag_retention_detached(
+    managed_tag_history, tmp_path, monkeypatch, registered
+):
+    namespace, table, dataset = managed_tag_history
+    raw = lance.dataset(dataset.uri)
+    fragment = lance.LanceFragment.create(raw.uri, pa.table({"id": [7]}))
+    detached = raw.commit(
+        raw.uri,
+        lance.LanceOperation.Append([fragment]),
+        read_version=raw.version,
+        detached=True,
+    )
+    raw.tags.create("staged", detached.version)
+    if registered:
+        _register_manifest(namespace, table, monkeypatch, detached.version)
+
+    def staged_rows():
+        return lance.dataset(**table, version="staged").to_table()["id"].to_pylist()
+
+    assert staged_rows() == [4, 7]
+    plan = dataset.explain_cleanup_old_versions(versions=[1], delete_unverified=True)
+    stats = dataset.cleanup_old_versions(versions=[1], delete_unverified=True)
+    assert plan.stats.old_versions == stats.old_versions == 1
+    assert staged_rows() == [4, 7]
+    config = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    with lance.namespace.RestAdapter("dir", config, port=0) as adapter:
+        rest = lance.namespace.RestNamespace(uri=f"http://127.0.0.1:{adapter.port}")
+        monkeypatch.setattr(namespace, "_inner", rest)
+        plan = dataset.explain_expire_versions(before_version=3)
+        assert plan.versions == [2]
+        assert plan.stats.versions_retained == 2
+        page = rest.list_table_tags(
+            ListTableTagsRequest(id=table["table_id"])
+        ).to_dict()
+        monkeypatch.setattr(namespace, "list_table_tags", lambda _: page)
+        assert dataset.expire_versions(before_version=3).versions_removed == 1
+        assert page["tags"]["staged"]["version"] == detached.version
+        assert staged_rows() == [4, 7]
 
 
 def test_dataset_namespace_open_does_not_pass_version_to_describe_table():
@@ -1558,9 +1907,78 @@ class TestTableVersions:
         describe_req = DescribeTableVersionRequest(
             id=["workspace", "test_table"], version=1
         )
-        response = temp_ns_client.describe_table_version(describe_req.model_dump())
-        assert response is not None
-        assert response.get("version") is not None
+        response = temp_ns_client.describe_table_version(describe_req)
+        assert isinstance(response, DescribeTableVersionResponse)
+        assert response.version.version == 1
+
+    @pytest.mark.parametrize("namespace_impl", ["dir", "custom", "rest"])
+    @pytest.mark.parametrize("request_kind", ["dict", "mapping", "model"])
+    def test_create_and_batch_delete_table_versions(
+        self, tmp_path, request, namespace_impl, request_kind
+    ):
+        """Every supported request form returns the response model."""
+        use_request_model = request_kind == "model"
+        mapping_type = UserDict if request_kind == "mapping" else dict
+        if namespace_impl == "rest":
+            adapter = lance.namespace.RestAdapter(
+                "dir", {"root": str(tmp_path)}, port=0
+            )
+            adapter.start()
+            request.addfinalizer(adapter.stop)
+            ns_client = connect("rest", {"uri": f"http://127.0.0.1:{adapter.port}"})
+        else:
+            ns_client = _wrap_if_custom(
+                connect("dir", {"root": str(tmp_path)}), namespace_impl == "custom"
+            )
+        ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+        table_id = ["workspace", "test_table"]
+        ipc_data = table_to_ipc_bytes(create_test_data())
+        ns_client.create_table(CreateTableRequest(id=table_id), ipc_data)
+
+        describe_req = DescribeTableVersionRequest(id=table_id, version=1)
+        described = ns_client.describe_table_version(
+            describe_req
+            if use_request_model
+            else mapping_type(describe_req.model_dump())
+        )
+        assert isinstance(described, DescribeTableVersionResponse)
+        assert described.version.version == 1
+        manifest_path = described.version.manifest_path
+        assert described.model_dump()["version"]["manifest_path"] == manifest_path
+
+        # Stage a copy of the v1 manifest, as a writer would, and publish it as v2.
+        manifest_name = posixpath.basename(manifest_path)
+        (local_v1,) = [
+            path
+            for path in tmp_path.glob(f"*/_versions/{manifest_name}")
+            if path.parent.parent.name != "__manifest"
+        ]
+        shutil.copy(local_v1, local_v1.with_name("staging.manifest"))
+        staging_path = posixpath.join(
+            posixpath.dirname(manifest_path), "staging.manifest"
+        )
+        create_req = CreateTableVersionRequest(
+            id=table_id, version=2, manifest_path=staging_path
+        )
+        created = ns_client.create_table_version(
+            create_req if use_request_model else mapping_type(create_req.model_dump())
+        )
+        assert isinstance(created, CreateTableVersionResponse)
+        assert created.version.version == 2
+        assert created.model_dump()["version"]["version"] == 2
+
+        delete_req = BatchDeleteTableVersionsRequest(
+            id=table_id, ranges=[VersionRange(start_version=1, end_version=2)]
+        )
+        deleted = ns_client.batch_delete_table_versions(
+            delete_req if use_request_model else mapping_type(delete_req.model_dump())
+        )
+        assert isinstance(deleted, BatchDeleteTableVersionsResponse)
+        assert deleted.deleted_count == 1
+        assert deleted.model_dump()["deleted_count"] == 1
+
+        listed = ns_client.list_table_versions(ListTableVersionsRequest(id=table_id))
+        assert [v.version for v in listed.versions] == [2]
 
     def test_multiple_versions_via_insert(self, temp_ns_client):
         """Test that inserts create new versions."""
@@ -1712,3 +2130,137 @@ def test_import_lance_does_not_load_namespace_client():
         "assert 'lance_namespace' in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+class _PicklableProvider(lance.namespace.DynamicContextProvider):
+    def provide_context(self, info):
+        return {}
+
+
+def _open_managed_dataset(tmp_path):
+    ns_client = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path),
+        table_version_tracking_enabled="true",
+        manifest_enabled="true",
+        ops_metrics_enabled="true",
+    )
+    ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+    table_id = ["workspace", "test_table"]
+    lance.write_dataset(
+        pa.table({"a": [1, 2]}),
+        namespace_client=ns_client,
+        table_id=table_id,
+        mode="create",
+    )
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    return ns_client, table_id, ds
+
+
+def test_pickled_dataset_keeps_namespace_managed_versioning(tmp_path):
+    ns_client, table_id, ds = _open_managed_dataset(tmp_path)
+
+    restored = pickle.loads(pickle.dumps(ds))
+
+    assert restored._table_id == table_id
+    assert restored._namespace_client_managed_versioning is True
+    # The restored dataset must commit through the namespace, not straight to
+    # storage.
+    restored.insert(pa.table({"a": [3]}))
+    assert _get_ops_metric(restored._namespace_client, "create_table_version") == 1
+    latest = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest.version == 2
+    assert latest.count_rows() == 3
+
+
+def test_commit_keeps_namespace_connection(tmp_path):
+    ns_client, table_id, ds = _open_managed_dataset(tmp_path)
+
+    fragments = lance.fragment.write_fragments(pa.table({"a": [3]}), ds)
+    committed = lance.LanceDataset.commit(
+        ds, lance.LanceOperation.Append(fragments), read_version=ds.version
+    )
+    assert _get_ops_metric(ns_client, "create_table_version") == 2
+
+    # The dataset returned by commit() must keep the source dataset's
+    # namespace connection, so later writes, including from a pickled copy,
+    # still go through the namespace.
+    assert committed._table_id == table_id
+    assert committed._namespace_client_managed_versioning is True
+    restored = pickle.loads(pickle.dumps(committed))
+    restored.insert(pa.table({"a": [4]}))
+    assert _get_ops_metric(restored._namespace_client, "create_table_version") == 1
+    latest = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest.version == 3
+    assert latest.count_rows() == 4
+
+
+def test_pickled_namespace_branch_keeps_main_unchanged(tmp_path):
+    ns_client, table_id, main = _open_managed_dataset(tmp_path)
+    ns_client.create_table_branch(CreateTableBranchRequest(id=table_id, name="dev"))
+    branch = main.checkout_version(("dev", None))
+
+    restored = pickle.loads(pickle.dumps(branch))
+    # The commit handler must stay rooted at the table, not at the branch uri.
+    restored.insert(pa.table({"a": [3]}))
+
+    main_versions = ns_client.list_table_versions(ListTableVersionsRequest(id=table_id))
+    assert max(v.version for v in main_versions.versions) == 1
+    latest_main = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest_main.to_table().column("a").to_pylist() == [1, 2]
+    latest_branch = main.checkout_version(("dev", None))
+    assert latest_branch.to_table().column("a").to_pylist() == [1, 2, 3]
+
+
+def test_pickled_fragment_keeps_namespace(tmp_path):
+    _, table_id, ds = _open_managed_dataset(tmp_path)
+
+    fragment = pickle.loads(pickle.dumps(ds.get_fragments()[0]))
+
+    assert fragment._ds._table_id == table_id
+    assert fragment._ds._namespace_client_managed_versioning is True
+
+
+def test_pickle_state_without_namespace_is_unchanged(tmp_path):
+    ds = lance.write_dataset(pa.table({"a": [1, 2]}), str(tmp_path / "plain"))
+
+    # Older readers unpack exactly seven fields.
+    assert len(ds.__getstate__()) == 7
+
+    restored = pickle.loads(pickle.dumps(ds))
+    assert restored._namespace_client is None
+    assert restored.count_rows() == 2
+
+
+@pytest.mark.parametrize("with_provider", [False, True], ids=["plain", "provider"])
+def test_directory_namespace_pickle_roundtrip(tmp_path, with_provider):
+    kwargs = {"context_provider": _PicklableProvider()} if with_provider else {}
+    ns_client = lance.namespace.DirectoryNamespace(root=str(tmp_path), **kwargs)
+    ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+
+    restored = pickle.loads(pickle.dumps(ns_client))
+
+    assert restored.namespace_id() == ns_client.namespace_id()
+    response = restored.list_namespaces(ListNamespacesRequest(id=[]))
+    assert "workspace" in response.namespaces
+
+
+class _UnpicklableNamespace(CustomNamespace):
+    def __init__(self, inner):
+        super().__init__(inner)
+        self.lock = Lock()
+
+
+def test_pickling_dataset_with_unpicklable_namespace_fails(tmp_path):
+    inner = lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    ns_client = _UnpicklableNamespace(inner)
+    table_id = ["test_table"]
+    lance.write_dataset(
+        pa.table({"a": [1]}),
+        namespace_client=ns_client,
+        table_id=table_id,
+        mode="create",
+    )
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+
+    with pytest.raises(TypeError, match="pickle"):
+        pickle.dumps(ds)

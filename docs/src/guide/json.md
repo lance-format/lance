@@ -172,6 +172,31 @@ result = dataset.to_table(
 )
 ```
 
+### Typed JSONPath Extraction
+
+`json_extract_string`, `json_extract_int`, `json_extract_float` and `json_extract_bool` evaluate a
+JSONPath, like `json_extract`, and return a typed value instead of serialized JSON text. They
+convert the value with the same rules as the matching `json_get_*` function.
+
+**Syntax:** `json_extract_int(json_column, json_path)`
+
+**Returns:** String, 64-bit integer, 64-bit float or boolean. The result is null if the path is
+not found, the value is JSON `null`, the value cannot be converted, or the path matches several
+values (which are selected as one array).
+
+**Example:**
+```python
+# Sample data: {"user": {"profile": {"name": "Alice"}, "age": 30}}
+result = dataset.to_table(
+    filter="json_extract_string(data, '$.user.profile.name') = 'Alice' "
+           "AND json_extract_int(data, '$.user.age') > 25"
+)
+```
+
+Use `json_get_*` for one literal key or array index; a key that contains `.` is only
+unambiguous there. Use `json_extract` when you need the JSON text of a nested value. These functions
+do not use a JSON index.
+
 ### Existence and Array Functions
 
 #### json_exists
@@ -218,6 +243,7 @@ Returns the length of a JSON array.
 
 **Returns:** 
 - Integer: length of the array
+- Integer: number of matched values, when the path matches more than one (the length of the array `json_extract` returns for the same path)
 - null: if path doesn't exist or points to a non-array value
 
 **Example:**
@@ -279,7 +305,11 @@ result = dataset.to_table(filter="json_get_int(data, 'x') = 10")
     The JSON index matches queries by path literal. For example, if the index is built
     with `path="x"`, then the filter should also use `"x"` with a function such as
     `json_get_int(data, 'x')`. If the index is built with `path="$.user.name"`, then
-    the filter should use `json_extract(data, '$.user.name')`.
+    a filter such as `json_extract(data, '$.user.name') = '"Alice"'` can look up the
+    decoded string key `Alice`. Equality and `IN` can use canonical JSON string,
+    integer, or boolean literals that match the index type. The path may include
+    nested object keys and individual array positions. Range comparisons use
+    serialized text order, so they are evaluated on the rows.
 
 ### Full-Text Search on JSON Documents
 

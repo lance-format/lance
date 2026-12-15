@@ -23,7 +23,7 @@ use std::{
     ops::Range,
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
@@ -237,7 +237,7 @@ impl IoTask {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BackpressureReservation {
+pub(super) struct BackpressureReservation {
     num_bytes: u64,
     priority: u128,
 }
@@ -264,10 +264,13 @@ struct PrioritiesInFlight {
     in_flight: Vec<u128>,
 }
 
+const MAX_INITIAL_IN_FLIGHT_CAPACITY: u64 = 256;
+
 impl PrioritiesInFlight {
     fn new(capacity: u64) -> Self {
+        let initial_capacity = (capacity.min(MAX_INITIAL_IN_FLIGHT_CAPACITY) as usize) * 2;
         Self {
-            in_flight: Vec::with_capacity(capacity as usize * 2),
+            in_flight: Vec::with_capacity(initial_capacity),
         }
     }
 
@@ -536,6 +539,49 @@ impl IoQueue {
             state: Arc::new(Mutex::new(IoQueueState::new(max_concurrency, max_bytes))),
             stats,
         }
+    }
+
+    /// Bytes admitted and not yet released, as the state event reports them.
+    pub(super) fn reserved_bytes(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let backpressure = state.backpressure_throttle.state();
+        (backpressure.max_bytes as i64 - backpressure.bytes_available).max(0) as u64
+    }
+
+    pub(super) fn try_reserve_sync(
+        &self,
+        num_bytes: u64,
+        priority: u128,
+    ) -> Option<BackpressureReservation> {
+        let Ok(mut state) = self.state.try_lock() else {
+            return None;
+        };
+        let bp = state.backpressure_throttle.state();
+        if bp.no_backpressure
+            || !state.pending_tasks.is_empty()
+            || bp.bytes_available < num_bytes as i64
+        {
+            return None;
+        }
+        let reservation = state
+            .backpressure_throttle
+            .try_acquire(num_bytes, priority)?;
+        let event = state.scheduler_state_event();
+        drop(state);
+        emit_scheduler_state_event(event, &self.stats);
+        Some(reservation)
+    }
+
+    pub(super) fn release_sync_reservation(&self, reservation: BackpressureReservation) {
+        let mut state = self.state.lock().unwrap();
+        state.backpressure_throttle.release(reservation);
+        let _ = self.on_task_complete(state);
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_locked_state<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.state.lock().unwrap();
+        f()
     }
 
     fn push(&self, mut task: IoTask, mut state: MutexGuard<IoQueueState>) -> Result<()> {

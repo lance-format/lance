@@ -242,7 +242,16 @@ pub struct Sbbf {
 
 impl Sbbf {
     /// Create a new SBBF from raw bitset data
+    ///
+    /// The bitset must contain at least one 32-byte block. An empty bitset would
+    /// produce a filter with no blocks, making [`Self::check_hash`] and
+    /// [`Self::insert_hash`] panic on the missing block.
     pub fn new(bitset: &[u8]) -> Result<Self> {
+        if bitset.is_empty() {
+            return Err(SbbfError::InvalidData {
+                message: "Bitset must contain at least one 32-byte block".to_string(),
+            });
+        }
         if !bitset.len().is_multiple_of(32) {
             return Err(SbbfError::InvalidData {
                 message: format!(
@@ -599,6 +608,19 @@ mod tests {
         ] {
             assert_eq!(*log2_num_bytes, min_log2_bytes(*ndv, *fpp));
         }
+    }
+
+    #[test]
+    fn test_sbbf_new_rejects_empty_bitset() {
+        let err = Sbbf::new(&[]).unwrap_err();
+        assert!(matches!(err, SbbfError::InvalidData { .. }), "{err:?}");
+        assert!(err.to_string().contains("at least one"), "{err}");
+    }
+
+    #[test]
+    fn test_sbbf_new_rejects_partial_block() {
+        let err = Sbbf::new(&[0_u8; 33]).unwrap_err();
+        assert!(matches!(err, SbbfError::InvalidData { .. }), "{err:?}");
     }
 
     #[test]

@@ -13,10 +13,12 @@
  */
 package org.lance.index;
 
+import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.LockManager;
 import org.lance.TestUtils;
+import org.lance.Transaction;
 import org.lance.WriteParams;
 import org.lance.index.scalar.FmIndexParams;
 import org.lance.index.scalar.InvertedIndexParams;
@@ -24,6 +26,8 @@ import org.lance.index.scalar.MinHashLshIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
+import org.lance.operation.CreateIndex;
+import org.lance.update.UpdateParams;
 import org.lance.util.JsonUtils;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -49,6 +53,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -74,6 +79,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -842,7 +848,13 @@ public class ScalarIndexTest {
       testDataset.createEmptyDataset().close();
       testDataset.write(1, 10).close();
       // The second fragment holds two NULL names and "P0" through "P5".
-      try (Dataset dataset = testDataset.writeSortByDataset(2)) {
+      try (Dataset written = testDataset.writeSortByDataset(2);
+          Dataset dataset =
+              written
+                  .update(
+                      new UpdateParams(Collections.singletonMap("name", "'Person\0007'"))
+                          .withWhere("name = 'Person 0'"))
+                  .getDataset()) {
         IndexParams indexParams =
             IndexParams.builder()
                 .setScalarIndexParams(FmIndexParams.builder().numSegments(2).build())
@@ -855,15 +867,27 @@ public class ScalarIndexTest {
         List<Index> segments = dataset.describeIndices().get(0).getSegments();
         assertEquals(2, segments.size());
         assertEquals(IndexType.FM, segments.get(0).indexType());
-        // The first fragment holds "Person 0" through "Person 9"; a one-character
-        // pattern is answered by the index as well.
+        // Both the original "Person 7" and the NUL-containing name contain '7'.
         assertEquals(
-            1, dataset.countIndexedRows("name_fm", "contains(name, 'Person 7')", Optional.empty()));
-        assertEquals(
-            1, dataset.countIndexedRows("name_fm", "contains(name, '7')", Optional.empty()));
+            2, dataset.countIndexedRows("name_fm", "contains(name, '7')", Optional.empty()));
         // Every non-NULL name contains 'P'; the two NULL rows do not match.
         assertEquals(
             18, dataset.countIndexedRows("name_fm", "contains(name, 'P')", Optional.empty()));
+
+        String spacedFilter = "contains(name, 'Person 7')";
+        assertEquals(1, dataset.countRows(spacedFilter));
+        // The normalized NUL is an FM candidate, but source rechecking excludes it.
+        assertEquals(1, dataset.countIndexedRows("name_fm", spacedFilter, Optional.empty()));
+        // NUL patterns still cannot produce a sound FM candidate set.
+        IllegalArgumentException error =
+            Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    dataset.countIndexedRows(
+                        "name_fm", "contains(name, 'Person\0')", Optional.empty()));
+        assertTrue(
+            error.getMessage().contains("Filter cannot be planned using scalar index 'name_fm'"));
+        assertEquals(1, dataset.countRows("contains(name, 'Person\0')"));
       }
     }
   }
@@ -886,7 +910,10 @@ public class ScalarIndexTest {
 
         assertEquals(1, dataset.describeIndices().get(0).getSegments().size());
         assertEquals(
-            2, dataset.countIndexedRows("name_fm", "contains(name, 'Person 7')", Optional.empty()));
+            2, dataset.countIndexedRows("name_fm", "contains(name, '7')", Optional.empty()));
+        String spacedFilter = "contains(name, 'Person 7')";
+        assertEquals(2, dataset.countRows(spacedFilter));
+        assertEquals(2, dataset.countIndexedRows("name_fm", spacedFilter, Optional.empty()));
       }
     }
   }
@@ -1294,26 +1321,30 @@ public class ScalarIndexTest {
     }
   }
 
-  @Test
-  public void testBtreeMergeIndexMetadataSoftBreak(@TempDir Path tempDir) throws Exception {
-    String datasetPath = tempDir.resolve("btree_merge_metadata_soft_break").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        Exception ex =
-            Assertions.assertThrows(
-                Exception.class,
-                () ->
-                    dataset.mergeIndexMetadata(
-                        UUID.randomUUID().toString(), IndexType.BTREE, Optional.empty()));
-        assertTrue(
-            ex.getMessage() != null
-                && ex.getMessage().contains("no longer supports merge_index_metadata"),
-            "expected BTree merge_index_metadata soft-break error, got: " + ex.getMessage());
-      }
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @SuppressWarnings("deprecation")
+  public void testMergeIndexMetadataDeprecated(boolean withProgress, @TempDir Path tempDir)
+      throws Exception {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("ds").toString())
+                .createEmptyDataset()) {
+      String uuid = UUID.randomUUID().toString();
+      RecordingIndexBuildProgress progress = new RecordingIndexBuildProgress();
+      IllegalArgumentException error =
+          Assertions.assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                if (withProgress) {
+                  dataset.mergeIndexMetadata(uuid, IndexType.INVERTED, Optional.empty(), progress);
+                } else {
+                  dataset.mergeIndexMetadata(uuid, IndexType.INVERTED, Optional.empty());
+                }
+              });
+      assertTrue(error.getMessage().contains("withFragmentIds"));
+      assertTrue(error.getMessage().contains("commitExistingIndexSegments"));
+      assertTrue(progress.snapshot().isEmpty());
     }
   }
 
@@ -1992,173 +2023,33 @@ public class ScalarIndexTest {
     }
   }
 
-  @Test
-  public void testMergeInvertedIndexMetadataReportsProgress(@TempDir Path tempDir)
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testCreateAndCommitInvertedSegments(boolean merge, @TempDir Path tempDir)
       throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_progress").toString();
+    String datasetPath = tempDir.resolve("inverted_segments").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        RecordingIndexBuildProgress progress = new RecordingIndexBuildProgress();
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        List<String> events = progress.snapshot();
-        assertEventsInOrder(
-            events,
-            "start:read_partition_metadata:",
-            "complete:read_partition_metadata",
-            "start:remap_partition_files:",
-            "complete:remap_partition_files",
-            "start:write_merged_metadata:",
-            "complete:write_merged_metadata");
-        assertTrue(
-            events.contains("progress:read_partition_metadata:2"),
-            "Expected metadata progress to reach both fragments, got: " + events);
-        assertTrue(
-            events.stream().anyMatch(event -> event.startsWith("progress:remap_partition_files:")),
-            "Expected remap progress, got: " + events);
-        assertTrue(
-            events.contains("progress:write_merged_metadata:1"),
-            "Expected merged metadata write progress, got: " + events);
+      testDataset.write(1, 2).close();
+      try (Dataset dataset = testDataset.write(2, 2)) {
+        List<Index> segments = new ArrayList<>();
+        for (Fragment fragment : dataset.getFragments()) {
+          segments.add(dataset.createIndex(createInvertedSegmentOptions(fragment.getId())));
+        }
+        assertNotEquals(segments.get(0).uuid(), segments.get(1).uuid());
+        if (merge) {
+          Index merged = dataset.mergeExistingIndexSegments(segments);
+          assertEquals(
+              Arrays.asList(fragmentId(segments.get(0)), fragmentId(segments.get(1))),
+              merged.fragments().orElseThrow());
+          segments = Collections.singletonList(merged);
+        }
+        List<Index> committed = dataset.commitExistingIndexSegments("fts_idx", "name", segments);
+        assertEquals(merge ? 1 : 2, committed.size());
       }
     }
-  }
-
-  @Test
-  public void testMergeInvertedIndexMetadataPropagatesProgressFailure(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_progress_failure").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-
-        RuntimeException failure =
-            Assertions.assertThrows(
-                RuntimeException.class,
-                () ->
-                    dataset.mergeIndexMetadata(
-                        indexUuid,
-                        IndexType.INVERTED,
-                        Optional.empty(),
-                        new FailingProgressIndexBuildProgress()));
-
-        assertFalse(
-            failure instanceof IllegalArgumentException,
-            "Progress callback failures should not be reported as invalid input: " + failure);
-        assertTrue(
-            causeChainContains(failure, "stageProgress")
-                && causeChainContains(failure, "read_partition_metadata")
-                && causeChainContains(failure, "java.lang.IllegalStateException")
-                && causeChainContains(failure, "progress callback failure"),
-            "Expected callback context and original Java exception details, got: " + failure);
-      }
-    }
-  }
-
-  @Test
-  public void testMergeInvertedIndexMetadataIgnoresCompleteFailure(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_complete_failure").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        FailingCompleteIndexBuildProgress progress = new FailingCompleteIndexBuildProgress();
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        assertTrue(
-            progress.recorder.snapshot().contains("complete:write_merged_metadata"),
-            "Expected merge to continue after stageComplete callback failures");
-      }
-    }
-  }
-
-  @Test
-  @Timeout(value = 60, unit = TimeUnit.SECONDS)
-  public void testMergeInvertedIndexMetadataAllowsReentrantDatasetAccess(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_reentrant_dataset").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        ReentrantDatasetIndexBuildProgress progress =
-            new ReentrantDatasetIndexBuildProgress(dataset);
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        assertTrue(
-            progress.reentries.get() > 0,
-            "Expected progress callbacks to re-enter Dataset JNI methods");
-        assertTrue(
-            progress.recorder.snapshot().contains("complete:write_merged_metadata"),
-            "Expected merge to finish after re-entrant Dataset access, got: "
-                + progress.recorder.snapshot());
-      }
-    }
-  }
-
-  @Test
-  @Timeout(value = 5, unit = TimeUnit.SECONDS)
-  public void testMergeInvertedIndexMetadataRejectsWriteReentryPromptly(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_write_reentry").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        WriteReentrantIndexBuildProgress progress = new WriteReentrantIndexBuildProgress(dataset);
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        RuntimeException failure = progress.writeFailure.get();
-        assertNotNull(failure, "Expected write re-entry to be rejected");
-        assertTrue(
-            failure.getMessage().contains("busy in an index progress callback"),
-            "Unexpected write re-entry failure: " + failure.getMessage());
-        assertTrue(progress.reentries.get() > 0, "Expected callback to attempt a write lock");
-        assertTrue(
-            progress.recorder.snapshot().contains("complete:write_merged_metadata"),
-            "Expected merge to finish after rejected write re-entry, got: "
-                + progress.recorder.snapshot());
-      }
-    }
-  }
-
-  private static String createDistributedInvertedIndex(Dataset dataset) {
-    String indexUuid = UUID.randomUUID().toString();
-    for (Fragment fragment : dataset.getFragments()) {
-      dataset.createIndex(
-          IndexOptions.builder(
-                  Collections.singletonList("name"),
-                  IndexType.INVERTED,
-                  createInvertedIndexParams())
-              .replace(true)
-              .withIndexName("inverted_progress_idx")
-              .withIndexUUID(indexUuid)
-              .withFragmentIds(Collections.singletonList(fragment.getId()))
-              .build());
-    }
-    return indexUuid;
   }
 
   private static IndexOptions createInvertedSegmentOptions(int fragmentId) {
@@ -2364,6 +2255,147 @@ public class ScalarIndexTest {
         assertTrue(
             dataset.listIndexes().contains("rtree_geometry_index"),
             "Expected 'rtree_geometry_index' in: " + dataset.listIndexes());
+      }
+    }
+  }
+
+  @Test
+  public void testGetIndexesInfersTypeWhenIndexDetailsAbsent(@TempDir Path tempDir)
+      throws Exception {
+    String datasetPath = tempDir.resolve("index_type_without_details").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      try (Dataset dataset = testDataset.write(1, 10)) {
+        dataset.createIndex(
+            Collections.singletonList("id"),
+            IndexType.BTREE,
+            Optional.of("id_btree_idx"),
+            IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build(),
+            false);
+        dataset.createIndex(
+            Collections.singletonList("id"),
+            IndexType.BITMAP,
+            Optional.of("id_bitmap_idx"),
+            IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("bitmap")).build(),
+            false);
+        dataset.createIndex(
+            Collections.singletonList("id"),
+            IndexType.ZONEMAP,
+            Optional.of("id_zonemap_idx"),
+            IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("zonemap")).build(),
+            false);
+        dataset.createIndex(
+            Collections.singletonList("name"),
+            IndexType.INVERTED,
+            Optional.of("name_inverted_idx"),
+            createInvertedIndexParams(),
+            false);
+
+        List<Index> originalIndices = dataset.getIndexes();
+        assertEquals(4, originalIndices.size());
+
+        List<Index> strippedIndices = new ArrayList<>();
+        for (Index original : originalIndices) {
+          strippedIndices.add(
+              Index.builder()
+                  .uuid(original.uuid())
+                  .fields(original.fields())
+                  .coveringFields(original.coveringFields())
+                  .name(original.name())
+                  .datasetVersion(original.datasetVersion())
+                  .fragments(original.fragments().orElse(null))
+                  .indexVersion(0)
+                  .createdAt(original.createdAt().orElse(null))
+                  .baseId(original.baseId().orElse(null))
+                  .build());
+        }
+
+        try (Transaction tx =
+            new Transaction.Builder()
+                .readVersion(dataset.version())
+                .operation(
+                    CreateIndex.builder()
+                        .withNewIndices(strippedIndices)
+                        .withRemovedIndices(originalIndices)
+                        .build())
+                .build()) {
+          try (Dataset committed = new CommitBuilder(dataset).execute(tx)) {
+            Map<String, Index> byName =
+                committed.getIndexes().stream()
+                    .collect(java.util.stream.Collectors.toMap(Index::name, idx -> idx));
+            assertEquals(4, byName.size());
+
+            for (Index idx : byName.values()) {
+              assertTrue(
+                  idx.indexDetails().isEmpty(),
+                  "Expected indexDetails to remain empty for " + idx.name());
+            }
+
+            assertEquals(IndexType.BTREE, byName.get("id_btree_idx").indexType());
+            assertEquals(IndexType.BITMAP, byName.get("id_bitmap_idx").indexType());
+            assertEquals(IndexType.ZONEMAP, byName.get("id_zonemap_idx").indexType());
+            assertEquals(IndexType.INVERTED, byName.get("name_inverted_idx").indexType());
+
+            for (IndexDescription desc : committed.describeIndices()) {
+              Index segment = desc.getMetadata().get(0);
+              assertEquals(byName.get(desc.getName()).indexType(), segment.indexType());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = IndexType.class,
+      names = {"FM", "MINHASH_LSH"})
+  public void testMissingDetailsRetainsRecognizableType(IndexType type, @TempDir Path dir)
+      throws Exception {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, dir.resolve("data").toString());
+      fixture.createEmptyDataset().close();
+      try (Dataset dataset = fixture.write(1, 10)) {
+        ScalarIndexParams params =
+            type == IndexType.FM
+                ? FmIndexParams.builder().build()
+                : MinHashLshIndexParams.builder().build();
+        dataset.createIndex(
+            Collections.singletonList("name"),
+            type,
+            Optional.of("text_idx"),
+            IndexParams.builder().setScalarIndexParams(params).build(),
+            false);
+        List<Index> original = dataset.getIndexes();
+        Index old = original.get(0);
+        assertEquals(type, old.indexType());
+        Index stripped =
+            Index.builder()
+                .uuid(old.uuid())
+                .fields(old.fields())
+                .name(old.name())
+                .datasetVersion(old.datasetVersion())
+                .fragments(old.fragments().orElse(null))
+                .files(old.getFiles().orElse(null))
+                .indexVersion(0)
+                .build();
+        try (Transaction tx =
+                new Transaction.Builder()
+                    .readVersion(dataset.version())
+                    .operation(
+                        CreateIndex.builder()
+                            .withNewIndices(Collections.singletonList(stripped))
+                            .withRemovedIndices(original)
+                            .build())
+                    .build();
+            Dataset committed = new CommitBuilder(dataset).execute(tx)) {
+          Index actual = committed.getIndexes().get(0);
+          assertTrue(actual.indexDetails().isEmpty());
+          assertEquals(type, actual.indexType());
+        }
       }
     }
   }

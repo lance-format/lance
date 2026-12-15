@@ -12,12 +12,13 @@ use goosefs_sdk as _;
 use opendal_service_goosefs as _;
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
     ObjectStoreParams, ObjectStoreProvider, StorageOptions,
 };
 use lance_core::error::{Error, Result};
+
+use super::opendal::finish_opendal_store;
 
 /// Default GooseFS Master gRPC port.
 const DEFAULT_GOOSEFS_PORT: u16 = 9200;
@@ -411,11 +412,12 @@ impl GooseFsStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for GooseFsStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
-        let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
+        let storage_options =
+            StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
 
         Self::validate_storage_option_keys(&storage_options)?;
 
@@ -478,26 +480,35 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
         let operator = Operator::from_iter::<GooseFs>(config_map).map_err(|e| {
             Error::invalid_input(format!("Failed to create GooseFS operator: {:?}", e))
         })?;
-
-        // Wrap as object_store::ObjectStore via OpendalStore bridge
-        let opendal_store = Arc::new(OpendalStore::new(operator));
+        let store = finish_opendal_store(operator, storage_options.client_max_retries());
+        let directory_store = Arc::new(store.directory_view());
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(store);
 
         Ok(ObjectStore {
             scheme: "goosefs".to_string(),
-            inner: opendal_store,
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
+            directory_store: Some((directory_store, Arc::downgrade(&inner))),
+            inner,
+            external_blob_inner: None,
+            mutation_backend: None,
+            _external_blob_origin: None,
             local_dir_operations: None,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(false),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count: storage_options.download_retry_count(),
+            scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            native_s3_lister_backend: None,
+            commit_handler_type: None,
         })
     }
 
@@ -558,12 +569,17 @@ mod tests {
     impl RestoreEnv {
         fn unset(key: &'static str) -> Self {
             let original = std::env::var_os(key);
+            // SAFETY: `#[serial]` only keeps the tests that use `RestoreEnv` from changing the
+            // environment at the same time. `set_var` and `remove_var` also require that no other
+            // thread reads or writes it outside `std::env` meanwhile, which nothing here
+            // guarantees when other tests share the process, as under `cargo test`.
             unsafe { std::env::remove_var(key) };
             Self { key, original }
         }
 
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let original = std::env::var_os(key);
+            // SAFETY: see `RestoreEnv::unset`.
             unsafe { std::env::set_var(key, value) };
             Self { key, original }
         }
@@ -571,6 +587,7 @@ mod tests {
 
     impl Drop for RestoreEnv {
         fn drop(&mut self) {
+            // SAFETY: see `RestoreEnv::unset`.
             unsafe {
                 match &self.original {
                     Some(value) => std::env::set_var(self.key, value),

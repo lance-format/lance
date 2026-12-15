@@ -17,6 +17,38 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class MemorySnapshot:
+    """Memory of the whole process and its cgroup, in bytes.
+
+    Unavailable readings are ``None``. These readings exclude heap estimates
+    and component accounting and do not require OpenTelemetry instrumentation.
+
+    Parameters
+    ----------
+    rss_bytes : int, optional
+        Current resident set size of the process.
+    cgroup_bytes : int, optional
+        Memory charged to the cgroup that sets the tightest limit.
+    cgroup_limit_bytes : int, optional
+        The cgroup's memory limit, when finite and available.
+    peak_bytes : int, optional
+        Peak process RSS during the completed stage. Only ``complete`` events
+        populate this field. It is a lower bound: spikes between samples are
+        missed unless they raise the kernel's all-time process RSS peak.
+
+    Examples
+    --------
+    >>> MemorySnapshot(rss_bytes=1024).rss_bytes
+    1024
+    """
+
+    rss_bytes: Optional[int] = None
+    cgroup_bytes: Optional[int] = None
+    cgroup_limit_bytes: Optional[int] = None
+    peak_bytes: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class IndexProgress:
     """Progress event emitted while creating or merging an index.
 
@@ -32,6 +64,15 @@ class IndexProgress:
         The total amount of work for the stage, if known.
     unit : str
         The unit of work for ``completed`` / ``total``.
+    memory : MemorySnapshot, optional
+        Process memory during index training or merging when observation is
+        enabled on Linux. Creating an index definition without training leaves
+        this field set to ``None``, as does running with observation disabled
+        or on other platforms.
+        ``start`` and ``complete`` take fresh readings at the stage boundary.
+        ``progress`` shares readings cached for up to 100 ms across callbacks.
+        Only ``complete`` includes the stage's peak RSS. Completing a stage
+        does not mean the index has been committed.
     """
 
     event: Literal["start", "progress", "complete"]
@@ -39,6 +80,7 @@ class IndexProgress:
     completed: Optional[int] = None
     total: Optional[int] = None
     unit: str = ""
+    memory: Optional[MemorySnapshot] = None
 
     @property
     def fraction(self) -> Optional[float]:

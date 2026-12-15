@@ -10,11 +10,11 @@ use std::sync::Arc;
 use arrow::{array::AsArray, compute::concat_batches, datatypes::UInt64Type};
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::Field;
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance_arrow::RecordBatchExt;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;
@@ -47,6 +47,18 @@ pub trait Quantization:
         distance_type: DistanceType,
         params: &Self::BuildParams,
     ) -> Result<Self>;
+
+    /// Load a supplied artifact using the indexed column's shape and original distance metric.
+    /// The empty array has the type expected after preprocessing. By default artifacts
+    /// are built with the L2 metric used for IVF quantizer training.
+    fn build_precomputed(
+        data: &dyn Array,
+        _input_distance_type: DistanceType,
+        params: &Self::BuildParams,
+    ) -> Result<Self> {
+        Self::build(data, DistanceType::L2, params)
+    }
+
     fn retrain(&mut self, data: &dyn Array) -> Result<()>;
     fn code_dim(&self) -> usize;
     fn column(&self) -> &'static str;
@@ -58,6 +70,11 @@ pub trait Quantization:
     fn quantization_type() -> QuantizationType;
     fn metadata(&self, _: Option<QuantizationMetadata>) -> Self::Metadata;
     fn from_metadata(metadata: &Self::Metadata, distance_type: DistanceType) -> Result<Quantizer>;
+    /// Whether current-format IVF storage should retain one quantizer and pass
+    /// it to each loaded partition.
+    fn retain_quantizer_for_partition_storage() -> bool {
+        false
+    }
     fn field(&self) -> Field;
     fn extra_fields(&self) -> Vec<Field> {
         vec![]
@@ -127,6 +144,13 @@ pub trait QuantizerBuildParams: Send + Sync {
     }
 
     fn use_residual(_: DistanceType) -> bool {
+        false
+    }
+
+    /// Whether these params already carry a precomputed quantizer artifact
+    /// (e.g. a PQ codebook trained elsewhere). When true, callers building a
+    /// quantizer can call [`Quantization::build_precomputed`] without sampling data.
+    fn is_precomputed(&self) -> bool {
         false
     }
 }
@@ -256,7 +280,7 @@ pub trait QuantizerMetadata:
     async fn load(reader: &V1FileReader) -> Result<Self>;
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
     type Metadata: QuantizerMetadata;
 
@@ -298,6 +322,21 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
         ))
     }
 
+    /// Internal entry point for loaders that retain the index-level quantizer.
+    /// Implementations can share query-time state derived from the quantizer
+    /// across all partition storage instances.
+    #[doc(hidden)]
+    fn try_from_batch_with_quantizer(
+        batch: RecordBatch,
+        quantizer: &Quantizer,
+        metadata: &Self::Metadata,
+        distance_type: DistanceType,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<Self> {
+        let _ = quantizer;
+        Self::try_from_batch_with_remapper(batch, metadata, distance_type, frag_reuse_index)
+    }
+
     fn metadata(&self) -> &Self::Metadata;
 
     fn remap(&self, mapping: &RowAddrRemap) -> Result<Self> {
@@ -307,9 +346,13 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                 let mut indices = Vec::with_capacity(b.num_rows());
                 let mut new_row_ids = Vec::with_capacity(b.num_rows());
 
-                let row_ids = b.column(0).as_primitive::<UInt64Type>().values();
-                for (i, row_id) in row_ids.iter().enumerate() {
-                    match mapping.get(*row_id) {
+                let row_ids = b.column(0).as_primitive::<UInt64Type>();
+                let has_nulls = row_ids.null_count() > 0;
+                for (i, &row_id) in row_ids.values().iter().enumerate() {
+                    if has_nulls && row_ids.is_null(i) {
+                        continue;
+                    }
+                    match mapping.get(row_id) {
                         Some(Some(new_id)) => {
                             indices.push(i as u32);
                             new_row_ids.push(new_id);
@@ -317,7 +360,7 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                         Some(None) => {}
                         None => {
                             indices.push(i as u32);
-                            new_row_ids.push(*row_id);
+                            new_row_ids.push(row_id);
                         }
                     }
                 }
@@ -426,6 +469,11 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         self.ivf.num_partitions()
     }
 
+    /// Stored vector counts in partition-ID order.
+    pub fn partition_lengths(&self) -> &[u32] {
+        &self.ivf.lengths
+    }
+
     /// Load one partition of vector storage.
     ///
     /// # Parameters
@@ -473,5 +521,14 @@ mod tests {
             "RABIT".parse::<QuantizationType>().unwrap(),
             QuantizationType::Rabit
         );
+    }
+
+    #[test]
+    fn test_only_product_quantizer_is_retained_for_partition_storage() {
+        assert!(ProductQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!ScalarQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!RabitQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!FlatQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!FlatBinQuantizer::retain_quantizer_for_partition_storage());
     }
 }

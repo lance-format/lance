@@ -13,6 +13,7 @@
  */
 package org.lance;
 
+import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 
 import org.apache.arrow.memory.BufferAllocator;
@@ -21,6 +22,7 @@ import org.apache.arrow.util.Preconditions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Builder for committing a {@link Transaction} to a Lance dataset.
@@ -74,8 +76,10 @@ public class CommitBuilder {
   private String storageFormat;
   private int maxRetries = 0;
   private boolean skipAutoCleanup = false;
+  private List<ClusteringDefinition> clusteringDefinitions;
   // -1 disables the timeout; any positive value is the timeout in nanoseconds.
   private long commitTimeoutNanos = Duration.ofMinutes(30).toNanos();
+  private Optional<String> appendIdempotencyProperty = Optional.empty();
 
   /**
    * Create a commit builder for committing against an existing dataset.
@@ -182,8 +186,8 @@ public class CommitBuilder {
   }
 
   /**
-   * Whether to use stable row ids. This makes the {@code _rowid} column stable after compaction,
-   * but not updates.
+   * Whether to use stable row ids. A row then keeps the same {@code _rowid} for its lifetime, even
+   * when compaction, an update or a merge insert rewrites it.
    *
    * <p>This is only used for new datasets. Existing datasets will use their existing setting.
    * Default is false.
@@ -249,6 +253,36 @@ public class CommitBuilder {
   }
 
   /**
+   * Set the complete list of clustering definitions the table should hold after this commit.
+   *
+   * <p>Only an {@link org.lance.operation.UpdateConfig} commit may carry the list; any other
+   * operation refuses it, and so does a detached commit. Plan the list against the version the
+   * transaction reads: keep the definitions that should stay, leave out the ones to remove, and
+   * append new ones with the next ids, {@link Dataset#getMaxClusteringId()} + 1, + 2 and so on, in
+   * list order. A definition can be removed only while no fragment and no index segment references
+   * it. An empty list removes every definition.
+   *
+   * <p>The list is applied to the version the commit lands on. A definition allocated, removed or
+   * changed by a concurrent commit refuses this one, so the caller can reload the dataset and plan
+   * again. Each new definition's key fields must still be the same typed fields by id when the
+   * commit lands: a renamed field keeps its key, while a retyped or dropped field refuses the
+   * commit. A refusal surfaces from {@link #execute(Transaction)} as an {@link
+   * IllegalArgumentException}.
+   *
+   * <p>Allocating the first definition on a table with reusable field ids makes field ids
+   * non-reusable in the same commit. This is permanent, even after the definitions are removed, and
+   * the versions written before that commit can no longer be restored (they stay readable).
+   *
+   * @param clusteringDefinitions the complete list of definitions, or null (the default) to leave
+   *     them unchanged
+   * @return this builder instance
+   */
+  public CommitBuilder clusteringDefinitions(List<ClusteringDefinition> clusteringDefinitions) {
+    this.clusteringDefinitions = clusteringDefinitions;
+    return this;
+  }
+
+  /**
    * Set a timeout for the commit operation.
    *
    * <p>If the commit (including retries on conflict) does not complete within {@code timeout},
@@ -272,6 +306,31 @@ public class CommitBuilder {
   }
 
   /**
+   * Deduplicate a non-detached append to an existing dataset by a transaction property. Use a
+   * distinct nonempty value for each logical append. Retry on the same branch with the original
+   * read version, property name and value. Retain the intervening transaction history. The first
+   * matching append wins even if the submitted fragments differ. All writers of the same logical
+   * append must use this option.
+   *
+   * <pre>{@code
+   * // txn has transactionProperties(Map.of("job_id", "batch-42")).
+   * CommitBuilder builder = new CommitBuilder(dataset).appendIdempotencyProperty("job_id");
+   * try (Dataset result = builder.execute(txn)) {
+   *   return result.version();
+   * } catch (AppendAlreadyCommittedException e) {
+   *   return e.getCommittedVersion();
+   * }
+   * }</pre>
+   *
+   * @param property name of the property in {@link Transaction#transactionProperties()}
+   * @return this builder
+   */
+  public CommitBuilder appendIdempotencyProperty(String property) {
+    this.appendIdempotencyProperty = Optional.of(property);
+    return this;
+  }
+
+  /**
    * Execute the commit with the given transaction.
    *
    * <p>The caller is responsible for closing the transaction (via try-with-resources or {@link
@@ -279,8 +338,24 @@ public class CommitBuilder {
    *
    * @param transaction the transaction to commit
    * @return a new Dataset at the committed version
+   * @throws AppendAlreadyCommittedException if the keyed append already committed
    */
   public Dataset execute(Transaction transaction) {
+    return execute(transaction, false);
+  }
+
+  /**
+   * Commit the transaction from a prepared merge insert result.
+   *
+   * @param result the result of {@link Dataset#mergeInsertUncommitted}
+   * @return a new dataset at the committed version
+   */
+  public Dataset execute(UncommittedMergeInsertResult result) {
+    Preconditions.checkNotNull(result, "Merge insert result must not be null");
+    return execute(result.transaction());
+  }
+
+  Dataset execute(Transaction transaction, boolean useDerivedAllocator) {
     Preconditions.checkNotNull(transaction, "Transaction must not be null");
     if (dataset != null) {
       try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
@@ -298,8 +373,14 @@ public class CommitBuilder {
                 namespaceClient,
                 tableId,
                 namespaceClientManagedVersioning,
-                commitTimeoutNanos);
-        result.setAllocator(dataset.allocator());
+                commitTimeoutNanos,
+                clusteringDefinitions,
+                appendIdempotencyProperty);
+        if (useDerivedAllocator) {
+          result.initializeDerivedAllocator(dataset);
+        } else {
+          result.shareAllocator(dataset);
+        }
         return result;
       }
     }
@@ -319,7 +400,9 @@ public class CommitBuilder {
               maxRetries,
               skipAutoCleanup,
               namespaceClientManagedVersioning,
-              commitTimeoutNanos);
+              commitTimeoutNanos,
+              clusteringDefinitions,
+              appendIdempotencyProperty);
       result.setAllocator(allocator);
       return result;
     }
@@ -339,7 +422,9 @@ public class CommitBuilder {
       Object namespace,
       Object tableId,
       boolean namespaceClientManagedVersioning,
-      long commitTimeoutNanos);
+      long commitTimeoutNanos,
+      List<ClusteringDefinition> clusteringDefinitions,
+      Optional<String> appendIdempotencyProperty);
 
   private static native Dataset nativeCommitToUri(
       String uri,
@@ -355,5 +440,7 @@ public class CommitBuilder {
       int maxRetries,
       boolean skipAutoCleanup,
       boolean namespaceClientManagedVersioning,
-      long commitTimeoutNanos);
+      long commitTimeoutNanos,
+      List<ClusteringDefinition> clusteringDefinitions,
+      Optional<String> appendIdempotencyProperty);
 }

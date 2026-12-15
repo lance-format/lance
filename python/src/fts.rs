@@ -40,23 +40,25 @@ pub(crate) struct FtsTokenizerOptions {
 
 impl FtsTokenizerOptions {
     pub(crate) fn from_kwargs(kwargs: &Bound<'_, PyDict>) -> PyResult<Self> {
+        // Ordinary None values use profile defaults, matching tokenize(). Only
+        // max_token_length and custom_stop_words distinguish None from omission.
         Ok(Self {
-            analyzer: extract_kwarg(kwargs, "analyzer")?,
-            base_tokenizer: extract_kwarg(kwargs, "base_tokenizer")?,
-            language: extract_kwarg(kwargs, "language")?,
+            analyzer: extract_kwarg(kwargs, "analyzer")?.flatten(),
+            base_tokenizer: extract_kwarg(kwargs, "base_tokenizer")?.flatten(),
+            language: extract_kwarg(kwargs, "language")?.flatten(),
             max_token_length: extract_kwarg(kwargs, "max_token_length")?,
-            lower_case: extract_kwarg(kwargs, "lower_case")?,
-            stem: extract_kwarg(kwargs, "stem")?,
-            remove_stop_words: extract_kwarg(kwargs, "remove_stop_words")?,
+            lower_case: extract_kwarg(kwargs, "lower_case")?.flatten(),
+            stem: extract_kwarg(kwargs, "stem")?.flatten(),
+            remove_stop_words: extract_kwarg(kwargs, "remove_stop_words")?.flatten(),
             custom_stop_words: extract_kwarg(kwargs, "custom_stop_words")?,
-            ascii_folding: extract_kwarg(kwargs, "ascii_folding")?,
-            min_ngram_length: extract_kwarg(kwargs, "min_ngram_length")?,
-            max_ngram_length: extract_kwarg(kwargs, "max_ngram_length")?,
-            prefix_only: extract_kwarg(kwargs, "prefix_only")?,
-            split_identifiers: extract_kwarg(kwargs, "split_identifiers")?,
-            split_on_numerics: extract_kwarg(kwargs, "split_on_numerics")?,
-            preserve_original: extract_kwarg(kwargs, "preserve_original")?,
-            index_operators: extract_kwarg(kwargs, "index_operators")?,
+            ascii_folding: extract_kwarg(kwargs, "ascii_folding")?.flatten(),
+            min_ngram_length: extract_kwarg(kwargs, "min_ngram_length")?.flatten(),
+            max_ngram_length: extract_kwarg(kwargs, "max_ngram_length")?.flatten(),
+            prefix_only: extract_kwarg(kwargs, "prefix_only")?.flatten(),
+            split_identifiers: extract_kwarg(kwargs, "split_identifiers")?.flatten(),
+            split_on_numerics: extract_kwarg(kwargs, "split_on_numerics")?.flatten(),
+            preserve_original: extract_kwarg(kwargs, "preserve_original")?.flatten(),
+            index_operators: extract_kwarg(kwargs, "index_operators")?.flatten(),
         })
     }
 
@@ -174,9 +176,10 @@ impl FtsToken {
 /// The tokenizer options are the same as the tokenizer-related options accepted by
 /// ``LanceDataset.create_scalar_index(..., index_type="INVERTED")``. ``None`` uses
 /// the selected analyzer profile's default, except ``max_token_length=None``, which
-/// disables the length limit; omitting it keeps the default limit of 40. Returned
-/// positions are normalized to the first retained token while preserving gaps left
-/// by token filters.
+/// disables the length limit; omitting it keeps the default limit of 40 UTF-8 bytes.
+/// This is an exclusive limit: tokens whose UTF-8 encoded length is at least the
+/// limit are removed. Returned positions are normalized to the first retained token
+/// while preserving gaps left by token filters.
 ///
 /// Examples
 /// --------

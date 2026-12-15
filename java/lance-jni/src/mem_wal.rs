@@ -41,6 +41,10 @@ use lance_io::ffi::to_ffi_arrow_array_stream;
 use lance_linalg::distance::DistanceType;
 use uuid::Uuid;
 
+use crate::arrow_compat::{
+    reject_java_narrow_decimals, reject_java_narrow_decimals_in_type, widen_reader_for_java,
+    widen_stream_for_java, widened_schema,
+};
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -170,6 +174,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativePut(
 fn inner_put(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
     if batches.is_empty() {
         return Ok(());
@@ -193,6 +198,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeDelete(
 fn inner_delete(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
     if batches.is_empty() {
         return Ok(());
@@ -234,6 +240,7 @@ fn inner_write_pk_sidecar(
     let pk_columns = env.get_strings(&pk_columns)?;
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
     let pk_refs: Vec<&str> = pk_columns.iter().map(String::as_str).collect();
     block_on(write_pk_sidecar(&gen_path, &batches, &pk_refs))?;
@@ -470,8 +477,8 @@ fn inner_scanner_limit(
     limit: JObject,
     offset: JObject,
 ) -> Result<()> {
-    let limit = env.get_u64_opt(&limit)?.map(|v| v as i64);
-    let offset = env.get_u64_opt(&offset)?.map(|v| v as i64);
+    let limit = env.get_long_opt(&limit)?;
+    let offset = env.get_long_opt(&offset)?;
     with_lsm_scanner(env, &this, |scanner| Ok(scanner.limit(limit, offset)?))
 }
 
@@ -515,8 +522,10 @@ fn inner_scanner_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong
         })?;
         block_on(scanner.try_into_stream())?
     };
-    let ffi_stream =
-        to_ffi_arrow_array_stream(DatasetRecordBatchStream::new(stream), RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(
+        widen_stream_for_java(DatasetRecordBatchStream::new(stream)),
+        RT.handle().clone(),
+    )?;
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }
@@ -592,6 +601,8 @@ fn inner_plan_import_schema(env: &mut JNIEnv, this: JObject, schema_addr: jlong)
         }?;
         guard.plan.schema()
     };
+    // Describes the stream from `toReader`, so it carries the same widening.
+    let schema = widened_schema(&schema).unwrap_or(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(schema.as_ref())?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())
@@ -673,7 +684,7 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
         batches.into_iter().map(Ok),
         schema,
     ));
-    let ffi_stream = FFI_ArrowArrayStream::new(reader);
+    let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(reader));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }
@@ -730,7 +741,7 @@ fn inner_evaluate_sharding(
     let schema = result.schema();
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new([Ok(result)].into_iter(), schema));
-    let ffi_stream = FFI_ArrowArrayStream::new(reader);
+    let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(reader));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }
@@ -1143,8 +1154,8 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
     import_vec_to_rust(env, list_obj, |env, obj| {
         let shard_id = env.get_string_from_method(&obj, "shardId")?;
         let uuid = parse_uuid(&shard_id)?;
-        let spec_id = env.get_u32_from_method(&obj, "specId")?;
-        let current_generation = env.get_u64_from_method(&obj, "currentGeneration")?;
+        let spec_id = env.get_u32_bits_from_method(&obj, "specId")?;
+        let current_generation = env.get_u64_bits_from_method(&obj, "currentGeneration")?;
         let mut snapshot = ShardSnapshot::new(uuid)
             .with_spec_id(spec_id)
             .with_current_generation(current_generation);
@@ -1153,7 +1164,7 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
             .call_method(&obj, "sstables", "()Ljava/util/List;", &[])?
             .l()?;
         for sstable in import_vec(env, &sstable_list)? {
-            let generation = env.get_u64_from_method(&sstable, "generation")?;
+            let generation = env.get_u64_bits_from_method(&sstable, "generation")?;
             let path = env.get_string_from_method(&sstable, "path")?;
             snapshot = snapshot.with_sstable(generation, path);
         }
@@ -1286,6 +1297,7 @@ fn import_ffi_array(array_addr: jlong, schema_addr: jlong) -> Result<ArrayRef> {
         )
     };
     let array_data = unsafe { from_ffi(ffi_array, &ffi_schema) }?;
+    reject_java_narrow_decimals_in_type(array_data.data_type())?;
     Ok(make_array(array_data))
 }
 
@@ -1517,7 +1529,7 @@ fn sharding_spec_from_java(env: &mut JNIEnv, spec: &JObject) -> Result<ShardingS
     }
 
     env.with_local_frame(32, |env| {
-        let spec_id = env.call_method(spec, "specId", "()I", &[])?.i()? as u32;
+        let spec_id = env.get_u32_bits_from_method(spec, "specId")?;
         let fields_obj = env
             .call_method(spec, "fields", "()Ljava/util/List;", &[])?
             .l()?;

@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, RwLock, Weak,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::object_store::WrappingObjectStore;
 use crate::object_store::uri_to_url;
+use crate::scheduler::SchedulerErrorMode;
 
 use super::{ObjectStore, ObjectStoreParams, StorageOptions, tracing::ObjectStoreTracingExt};
 use lance_core::error::{Error, LanceOptionExt, Result};
@@ -30,6 +31,17 @@ pub mod goosefs;
 pub mod huggingface;
 pub mod local;
 pub mod memory;
+#[cfg(any(
+    feature = "aws",
+    feature = "azure",
+    feature = "gcp",
+    feature = "goosefs",
+    feature = "huggingface",
+    feature = "oss",
+    feature = "tencent",
+    feature = "tos"
+))]
+pub(in crate::object_store) mod opendal;
 #[cfg(feature = "oss")]
 pub mod oss;
 pub mod shared_memory;
@@ -38,9 +50,52 @@ pub mod tencent;
 #[cfg(feature = "tos")]
 pub mod tos;
 
-#[async_trait::async_trait]
+/// Store policy for publishing new manifest versions.
+///
+/// See [`ObjectStoreProvider::commit_handler`] to select a policy at registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitHandlerType {
+    /// Create the manifest atomically only if the version does not exist.
+    #[default]
+    ConditionalPut,
+    /// Publish the staged manifest with an atomic rename only if the version
+    /// does not exist. Used by the Windows filesystem provider.
+    Rename,
+    /// Refuse uncoordinated writes to Tencent COS, where conditional creation
+    /// depends on the bucket's versioning history.
+    TencentCos,
+    /// Overwrite the manifest without a concurrency check. The deployment must
+    /// enforce a single writer across all clients to avoid losing updates.
+    Unsafe,
+}
+
+#[lance_derive::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
+
+    /// Build a store for an authorized table or base read.
+    ///
+    /// Providers whose resolved target can drift across credential refreshes
+    /// (such as unpinned Hugging Face stores) can override this to pin the
+    /// initial revision.
+    async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<ObjectStore> {
+        self.new_store(base_path, params).await
+    }
+
+    /// Override the default commit policy for stores built by this provider.
+    ///
+    /// `None` keeps the policy of the constructed store, or uses
+    /// [`CommitHandlerType::ConditionalPut`] when it has none. An explicit
+    /// caller-supplied commit handler or external coordinator takes precedence.
+    /// Providers may return `Some(CommitHandlerType::Unsafe)` for a backend
+    /// without atomic publication when all writes are externally serialized.
+    fn commit_handler(&self) -> Option<CommitHandlerType> {
+        None
+    }
 
     /// Extract the path relative to the base of the store.
     ///
@@ -78,6 +133,23 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     ) -> Result<String> {
         Ok(format!("{}${}", url.scheme(), url.authority()))
     }
+
+    /// Calculate the prefix used to decide whether an absolute URI belongs to a
+    /// store configured with the given storage options.
+    ///
+    /// Unlike [`Self::calculate_object_store_prefix`], options that describe a
+    /// different scope of the same store return `Ok(None)` instead of an error.
+    /// This lets a base search skip unrelated bases, such as a different pinned
+    /// revision, while keeping malformed URIs and genuinely invalid
+    /// configurations as errors.
+    fn calculate_object_store_prefix_for_match(
+        &self,
+        url: &Url,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> Result<Option<String>> {
+        self.calculate_object_store_prefix(url, storage_options)
+            .map(Some)
+    }
 }
 
 /// Default smallest cache size at which [`ObjectStoreRegistry::get_store()`]
@@ -95,6 +167,78 @@ pub struct ObjectStoreRegistryStats {
     pub active_stores: usize,
 }
 
+/// Serializes the builds of one cached store key.
+type BuildLock = Arc<tokio::sync::Mutex<()>>;
+
+// A weak reference keeps the provider's allocation, so a replacement cannot
+// reuse its address while an old cache entry or in-flight build still holds
+// the key, yet a stale key does not keep the replaced provider alive.
+#[derive(Clone, Debug)]
+struct ProviderIdentity(Weak<dyn ObjectStoreProvider>);
+
+impl PartialEq for ProviderIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ProviderIdentity {}
+
+impl std::hash::Hash for ProviderIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0.as_ptr().cast::<()>(), state);
+    }
+}
+
+/// Identity of one cached object store.
+///
+/// The storage options accessor is represented by its scoped `accessor_id()`
+/// rather than by the `Arc` itself. Keeping the `Arc` here would let the maps
+/// retain everything the accessor owns, including a namespace client and its
+/// session, which in turn owns this registry. The full params still drive the
+/// actual build; only the cache key strips the accessor.
+///
+/// The provider identity keeps a store built by a replaced provider from
+/// serving opens that resolve to its replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ObjectStoreCacheKey {
+    provider: ProviderIdentity,
+    metrics_base: String,
+    #[cfg(feature = "huggingface")]
+    hf_authority: Option<String>,
+    params: ObjectStoreParams,
+    accessor_id: Option<String>,
+    scheduler_error_mode: SchedulerErrorMode,
+    pin_default_revision: bool,
+}
+
+impl ObjectStoreCacheKey {
+    fn new(
+        provider: &Arc<dyn ObjectStoreProvider>,
+        metrics_base: String,
+        #[cfg(feature = "huggingface")] hf_authority: Option<String>,
+        params: &ObjectStoreParams,
+        scheduler_error_mode: SchedulerErrorMode,
+        pin_default_revision: bool,
+    ) -> Self {
+        let mut params = params.clone();
+        let accessor_id = params
+            .storage_options_accessor
+            .take()
+            .map(|accessor| accessor.accessor_id());
+        Self {
+            provider: ProviderIdentity(Arc::downgrade(provider)),
+            metrics_base,
+            #[cfg(feature = "huggingface")]
+            hf_authority,
+            params,
+            accessor_id,
+            scheduler_error_mode,
+            pin_default_revision,
+        }
+    }
+}
+
 /// A registry of object store providers.
 ///
 /// Use [`Self::default()`] to create one with the available default providers.
@@ -104,6 +248,9 @@ pub struct ObjectStoreRegistryStats {
 /// - `file-object-store`: A local file object store that uses the ObjectStore API,
 ///   for all operations. Used for testing with ObjectStore wrappers.
 /// - `file+uring`: A local file object store using io_uring (Linux only).
+/// - `file+direct` is **not** registered by default. It is a local file object store
+///   that reads with `O_DIRECT`, bypassing the page cache (Linux only); opt in with
+///   `registry.insert("file+direct", Arc::new(local::FileStoreProvider))`.
 /// - `s3`: An S3 object store.
 /// - `s3+ddb`: An S3 object store with DynamoDB for metadata.
 /// - `az`: An Azure Blob Storage object store.
@@ -125,7 +272,10 @@ pub struct ObjectStoreRegistry {
     // Cache of object stores currently in use. We use a weak reference so the
     // cache itself doesn't keep them alive if no object store is actually using
     // it.
-    active_stores: RwLock<HashMap<(String, ObjectStoreParams), Weak<ObjectStore>>>,
+    active_stores: RwLock<HashMap<ObjectStoreCacheKey, Weak<ObjectStore>>>,
+    // Held by `get_store` while it builds the store for a key, so concurrent
+    // cold calls for that key wait for one build instead of each making one.
+    building: Mutex<HashMap<ObjectStoreCacheKey, BuildLock>>,
     // Floor for `prune_threshold`; 0 disables the sweep.
     min_prune_threshold: AtomicUsize,
     // Cache size at which `get_store` sweeps out dead entries before inserting.
@@ -144,11 +294,44 @@ impl ObjectStoreRegistry {
         Self {
             providers: RwLock::new(HashMap::new()),
             active_stores: RwLock::new(HashMap::new()),
+            building: Mutex::new(HashMap::new()),
             min_prune_threshold: AtomicUsize::new(DEFAULT_MIN_PRUNE_THRESHOLD),
             prune_threshold: AtomicUsize::new(DEFAULT_MIN_PRUNE_THRESHOLD),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
+    }
+
+    /// Remove providers before sharing this registry with a session.
+    ///
+    /// Consuming `self` prevents races with in-flight store creation. All cached
+    /// store bindings are discarded so re-registering a scheme cannot resurrect
+    /// an earlier provider's store, even when schemes share a cache prefix.
+    /// Existing store handles held by callers remain usable; this is a
+    /// construction-time restriction, not revocation of issued handles.
+    /// Unknown schemes are ignored. Returns an error if a registry lock is poisoned.
+    ///
+    /// ```
+    /// use lance_io::object_store::ObjectStoreRegistry;
+    /// # fn configured() -> lance_core::Result<()> {
+    /// let registry = ObjectStoreRegistry::default()
+    ///     .without_providers(["file", "file-object-store", "file+uring"])?;
+    /// assert!(registry.get_provider("file").is_none());
+    /// assert!(registry.get_provider("memory").is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn without_providers(
+        mut self,
+        schemes: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self> {
+        let providers = self.providers.get_mut().ok().expect_ok()?;
+        for scheme in schemes {
+            providers.remove(scheme.as_ref());
+        }
+        self.active_stores.get_mut().ok().expect_ok()?.clear();
+        self.building.get_mut().ok().expect_ok()?.clear();
+        Ok(self)
     }
 
     /// Set the smallest cache size at which [`Self::get_store()`] sweeps out
@@ -237,14 +420,43 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
         metrics_base: &str,
+        scheduler_error_mode: SchedulerErrorMode,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
-        let mut store = provider.new_store(base_path, params).await?;
+        let mut store = if authorized_read {
+            provider
+                .new_store_for_authorized_read(base_path, params)
+                .await?
+        } else {
+            provider.new_store(base_path, params).await?
+        };
+        let mutation_backend = store.selected_mutation_backend();
+        let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
+        let native_s3_lister_backend = store.has_native_s3_lister();
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
             store.block_size = block_size;
+            store.has_explicit_block_size = true;
         }
+        // Also apply the option to out-of-tree providers that construct a store
+        // without consulting these params. Built-in providers already set it.
+        if let Some(io_parallelism) = params.io_parallelism
+            && store.io_parallelism.configured.get() != Some(&Some(io_parallelism))
+        {
+            store = store.with_io_parallelism(io_parallelism)?;
+        }
+        // Providers construct the physical store, while the registry owns policies
+        // that affect how the shared store is consumed. Applying the validated mode
+        // here covers built-in and out-of-tree providers uniformly.
+        store.scheduler_error_mode = scheduler_error_mode;
 
+        let commit_handler_type = provider
+            .commit_handler()
+            .or_else(|| store.commit_handler_type())
+            .unwrap_or_default();
+
+        let mut directory_store = store.selected_directory_store().map(|store| store.traced());
         store.inner = store.inner.traced();
 
         // Label metrics by the store's unique prefix (e.g. `s3$bucket`,
@@ -252,12 +464,32 @@ impl ObjectStoreRegistry {
         // the dataset URI when the label mode asks for it.
         crate::object_store::meter_store(&mut store.inner, &mut store.io_tracker, metrics_base);
 
+        if let Some(directory_store) = &mut directory_store {
+            crate::object_store::meter_store(directory_store, &mut store.io_tracker, metrics_base);
+        }
+        store.set_directory_store(directory_store);
+
         if let Some(wrapper) = &params.object_store_wrapper {
             store.apply_wrapper(wrapper.as_ref());
         }
 
         // Always wrap with IO tracking
+        if let Some(external) = &mut store.external_blob_inner {
+            external.inner = store.io_tracker.wrap("", external.inner.clone());
+        }
+        let directory_store = store
+            .selected_directory_store()
+            .map(|inner| store.io_tracker.wrap("", inner));
         store.inner = store.io_tracker.wrap("", store.inner);
+        store.set_directory_store(directory_store);
+        store.set_opendal_path_encoding(uses_opendal_path_encoding);
+        store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
+        store.set_native_s3_lister(native_s3_lister_backend && store.paginated_lister.is_some());
+        if let Some(kind) = mutation_backend
+            && !store.has_wrapper()
+        {
+            store.mutation_backend = Some((kind, Arc::downgrade(&store.inner)));
+        }
 
         Ok(Arc::new(store))
     }
@@ -272,11 +504,30 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
+        self.new_store_impl(base_path, params, false).await
+    }
+
+    #[doc(hidden)]
+    pub async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.new_store_impl(base_path, params, true).await
+    }
+
+    async fn new_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
+    ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building a
         // store for this location.
         let params = params.scoped_to_base(None);
         let params = params.as_ref();
+        let scheduler_error_mode = params.scheduler_error_mode()?;
         let scheme = base_path.scheme();
         let Some(provider) = self.get_provider(scheme) else {
             return Err(self.scheme_not_found_error(scheme));
@@ -285,15 +536,23 @@ impl ObjectStoreRegistry {
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let metrics_base = crate::object_store::metrics_base(&store_prefix, &base_path);
 
-        self.build_store(provider, base_path, params, &metrics_base)
-            .await
+        self.build_store(
+            provider,
+            base_path,
+            params,
+            &metrics_base,
+            scheduler_error_mode,
+            authorized_read,
+        )
+        .await
     }
 
     /// Get an object store for a given base path and parameters.
     ///
     /// If the object store is already in use, it will return a strong reference
     /// to the object store. If the object store is not in use, it will create a
-    /// new object store and return a strong reference to it.
+    /// new object store and return a strong reference to it. Concurrent calls
+    /// for the same key build it once; the others wait and reuse it.
     ///
     /// A dead entry is only found again if the same key is looked up, which
     /// never happens when every key is distinct (each namespace table gets its
@@ -309,12 +568,33 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
+        self.get_store_impl(base_path, params, false).await
+    }
+
+    #[doc(hidden)]
+    pub async fn get_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.get_store_impl(base_path, params, true).await
+    }
+
+    async fn get_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
+    ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building or
         // caching a store for this location. Params already resolved for a
         // base contain no scoped entries, so this is a no-op for them.
         let params = params.scoped_to_base(None);
         let params = params.as_ref();
+        // Validate before cache lookup so a cached store cannot hide an invalid
+        // value. The normalized mode also forms part of the cache identity.
+        let scheduler_error_mode = params.scheduler_error_mode()?;
         let scheme = base_path.scheme();
         let Some(provider) = self.get_provider(scheme) else {
             return Err(self.scheme_not_found_error(scheme));
@@ -327,13 +607,35 @@ impl ObjectStoreRegistry {
             self.set_min_prune_threshold(threshold);
         }
 
-        // Keyed by the metrics identity rather than the bare prefix: in
-        // `dataset` label mode that is the dataset URI, so datasets sharing a
-        // bucket get separate stores and their metrics stay attributed.
+        // Dataset metrics labels require separate metered stores per dataset.
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
-        let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
-        let cache_key = (cache_path.clone(), params.clone());
+        let metrics_base = crate::object_store::metrics_base(&store_prefix, &base_path);
+        // Legacy HF prefixes can be shared by distinct repositories. Include
+        // the full authority independently of the label attached to the store.
+        #[cfg(feature = "huggingface")]
+        let hf_authority = if scheme == "hf" {
+            Some(super::hf_storage_authority(
+                &super::parse_hf_url(&base_path)?,
+                params.storage_options(),
+            )?)
+        } else {
+            None
+        };
+        #[cfg(feature = "huggingface")]
+        let pin_default_revision =
+            authorized_read && huggingface::needs_default_revision_pin(&base_path, params)?;
+        #[cfg(not(feature = "huggingface"))]
+        let pin_default_revision = false;
+        let cache_key = ObjectStoreCacheKey::new(
+            &provider,
+            metrics_base.clone(),
+            #[cfg(feature = "huggingface")]
+            hf_authority,
+            params,
+            scheduler_error_mode,
+            pin_default_revision,
+        );
 
         // Check if we have a cached store for this base path and params
         {
@@ -364,10 +666,47 @@ impl ObjectStoreRegistry {
             }
         }
 
+        // Locks that no call holds any more are swept first, so the map only
+        // grows with the builds in flight.
+        let build_lock = {
+            let mut building = self.building.lock().ok().expect_ok()?;
+            building.retain(|_, lock| Arc::strong_count(lock) > 1);
+            building.entry(cache_key.clone()).or_default().clone()
+        };
+        let _build_guard = match build_lock.try_lock() {
+            Ok(guard) => Some(guard),
+            // Wait for the build in flight without then holding the lock, so if
+            // that build failed, the calls that waited retry together rather
+            // than one after another.
+            Err(_) => {
+                drop(build_lock.lock().await);
+                None
+            }
+        };
+        // Another call may have built the store while this one waited.
+        let maybe_store = self
+            .active_stores
+            .read()
+            .ok()
+            .expect_ok()?
+            .get(&cache_key)
+            .and_then(Weak::upgrade);
+        if let Some(store) = maybe_store {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(store);
+        }
+
         self.misses.fetch_add(1, Ordering::Relaxed);
 
         let store = self
-            .build_store(provider, base_path, params, &cache_path)
+            .build_store(
+                provider,
+                base_path,
+                params,
+                &metrics_base,
+                scheduler_error_mode,
+                authorized_read,
+            )
             .await?;
 
         {
@@ -449,6 +788,8 @@ impl Default for ObjectStoreRegistry {
         providers.insert("oss".into(), Arc::new(oss::OssStoreProvider));
         #[cfg(feature = "tencent")]
         providers.insert("cos".into(), Arc::new(tencent::TencentStoreProvider));
+        #[cfg(feature = "tencent")]
+        providers.insert("cosn".into(), Arc::new(tencent::TencentStoreProvider));
         #[cfg(feature = "huggingface")]
         providers.insert("hf".into(), Arc::new(huggingface::HuggingfaceStoreProvider));
         #[cfg(feature = "tos")]
@@ -456,6 +797,7 @@ impl Default for ObjectStoreRegistry {
         Self {
             providers: RwLock::new(providers),
             active_stores: RwLock::new(HashMap::new()),
+            building: Mutex::new(HashMap::new()),
             min_prune_threshold: AtomicUsize::new(DEFAULT_MIN_PRUNE_THRESHOLD),
             prune_threshold: AtomicUsize::new(DEFAULT_MIN_PRUNE_THRESHOLD),
             hits: AtomicU64::new(0),
@@ -479,19 +821,76 @@ impl ObjectStoreRegistry {
 mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use super::*;
     use crate::object_store::OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION;
     use object_store::ObjectStore as OSObjectStore;
 
     use crate::object_store::providers::memory::MemoryStoreProvider;
+    use crate::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+    use crate::scheduler::SCHEDULER_ERROR_MODE_STORAGE_OPTION;
     use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
     use rstest::rstest;
+
+    /// `file+direct` bypasses the page cache and must never be reachable unless the
+    /// embedder registers it, so restricting local access via `without_providers`
+    /// of the other local schemes leaves no local provider behind.
+    #[test]
+    fn test_file_direct_requires_explicit_registration() {
+        let registry = ObjectStoreRegistry::default();
+        assert!(registry.get_provider("file+direct").is_none());
+        let registry = registry
+            .without_providers(["file", "file-object-store", "file+uring"])
+            .unwrap();
+        for scheme in ["file", "file-object-store", "file+uring", "file+direct"] {
+            assert!(registry.get_provider(scheme).is_none(), "{scheme}");
+        }
+        registry.insert("file+direct", Arc::new(local::FileStoreProvider));
+        assert!(registry.get_provider("file+direct").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_without_providers_discards_cached_bindings() {
+        let registry = ObjectStoreRegistry::default();
+        let params = ObjectStoreParams::default();
+        let memory_uri = Url::parse("memory://").unwrap();
+        let memory = registry
+            .get_store(memory_uri.clone(), &params)
+            .await
+            .unwrap();
+        let file_uri = Url::parse("file-object-store:///tmp").unwrap();
+        let file = registry.get_store(file_uri.clone(), &params).await.unwrap();
+        let registry = registry
+            .without_providers(["file", "file-object-store", "file+uring", "absent"])
+            .unwrap();
+        assert!(registry.active_stores().is_empty());
+        for scheme in ["file", "file-object-store", "file+uring"] {
+            assert!(registry.get_provider(scheme).is_none());
+            let uri = Url::parse(&format!("{scheme}:///tmp")).unwrap();
+            let error = registry.get_store(uri.clone(), &params).await.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("No object store provider found"));
+            let error = registry.new_store(uri, &params).await.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("No object store provider found"));
+        }
+        // Re-registering cannot revive a binding created by the old provider.
+        registry.insert(
+            "file-object-store",
+            Arc::new(SchedulerModeIgnoringStoreProvider),
+        );
+        let replacement = registry.get_store(file_uri, &params).await.unwrap();
+        assert!(!Arc::ptr_eq(&file, &replacement));
+        let reopened = registry.get_store(memory_uri, &params).await.unwrap();
+        assert!(!Arc::ptr_eq(&memory, &reopened));
+        assert_eq!(reopened.scheme(), "memory");
+    }
 
     #[derive(Debug)]
     struct DummyProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for DummyProvider {
         async fn new_store(
             &self,
@@ -502,10 +901,38 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct StableStorageOptionsProvider;
+
+    #[lance_derive::async_trait]
+    impl StorageOptionsProvider for StableStorageOptionsProvider {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            Ok(None)
+        }
+
+        fn provider_id(&self) -> String {
+            "stable-scheduler-mode-provider".to_string()
+        }
+    }
+
+    #[derive(Debug)]
+    struct SchedulerModeIgnoringStoreProvider;
+
+    #[lance_derive::async_trait]
+    impl ObjectStoreProvider for SchedulerModeIgnoringStoreProvider {
+        async fn new_store(
+            &self,
+            _base_path: Url,
+            _params: &ObjectStoreParams,
+        ) -> Result<ObjectStore> {
+            Ok(ObjectStore::memory())
+        }
+    }
+
     /// A lister that exists only to be handed to a wrapper.
     struct StubLister;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for StubLister {
         async fn list_paginated(
             &self,
@@ -520,7 +947,7 @@ mod tests {
     #[derive(Debug)]
     struct PaginatedProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for PaginatedProvider {
         async fn new_store(
             &self,
@@ -633,8 +1060,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_store_resolves_base_scoped_options() {
-        use crate::object_store::StorageOptionsAccessor;
-
         let registry = ObjectStoreRegistry::default();
         let url = Url::parse("memory://test").unwrap();
 
@@ -659,6 +1084,88 @@ mod tests {
         let store_scoped = registry.get_store(url.clone(), &with_scoped).await.unwrap();
         let store_plain = registry.get_store(url, &without_scoped).await.unwrap();
         assert!(Arc::ptr_eq(&store_scoped, &store_plain));
+    }
+
+    #[tokio::test]
+    async fn test_provider_cache_separates_and_validates_scheduler_error_mode() {
+        let registry = ObjectStoreRegistry::default();
+        let url = Url::parse("memory:///table").unwrap();
+        let storage_options_provider = Arc::new(StableStorageOptionsProvider);
+        let params_for = |value: &str| ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                StorageOptionsAccessor::with_initial_and_provider(
+                    HashMap::from([(
+                        SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
+                        value.to_string(),
+                    )]),
+                    storage_options_provider.clone(),
+                ),
+            )),
+            ..Default::default()
+        };
+
+        let best_effort = registry
+            .get_store(url.clone(), &params_for("best_effort"))
+            .await
+            .unwrap();
+        let fail_fast = registry
+            .get_store(url.clone(), &params_for("fail_fast"))
+            .await
+            .unwrap();
+        let best_effort_again = registry
+            .get_store(url.clone(), &params_for("best_effort"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            best_effort.scheduler_error_mode(),
+            SchedulerErrorMode::BestEffort
+        );
+        assert_eq!(
+            fail_fast.scheduler_error_mode(),
+            SchedulerErrorMode::FailFast
+        );
+        assert!(!Arc::ptr_eq(&best_effort, &fail_fast));
+        assert!(Arc::ptr_eq(&best_effort, &best_effort_again));
+
+        let error = registry
+            .get_store(url, &params_for("invalid"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(
+            "Invalid scheduler_error_mode value 'invalid'. Valid values are: best_effort, fail_fast"
+        ));
+
+        let stats = registry.stats();
+        assert_eq!((stats.hits, stats.misses, stats.active_stores), (1, 2, 2));
+    }
+
+    #[tokio::test]
+    async fn test_registry_applies_options_to_custom_provider_store() {
+        let registry = ObjectStoreRegistry::empty();
+        registry.insert(
+            "custom-memory",
+            Arc::new(SchedulerModeIgnoringStoreProvider),
+        );
+        let params = ObjectStoreParams {
+            io_parallelism: Some(3),
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([(
+                    SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
+                    "fail_fast".to_string(),
+                )]),
+            ))),
+            ..Default::default()
+        };
+
+        let store = registry
+            .get_store(Url::parse("custom-memory:///table").unwrap(), &params)
+            .await
+            .unwrap();
+
+        assert_eq!(store.scheduler_error_mode(), SchedulerErrorMode::FailFast);
+        assert_eq!(store.io_parallelism(), 3);
     }
 
     #[test]
@@ -712,7 +1219,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_stats_hit_miss_tracking() {
-        use crate::object_store::StorageOptionsAccessor;
         let registry = ObjectStoreRegistry::default();
         let url = Url::parse("memory://test").unwrap();
 
@@ -743,6 +1249,128 @@ mod tests {
 
         // Same params returns same instance
         assert!(Arc::ptr_eq(&stores[0], &stores[1]));
+    }
+
+    /// A memory store provider whose builds are slow enough to overlap.
+    #[derive(Debug, Default)]
+    struct SlowProvider {
+        builds: AtomicUsize,
+        fail: bool,
+    }
+
+    #[lance_derive::async_trait]
+    impl ObjectStoreProvider for SlowProvider {
+        async fn new_store(
+            &self,
+            base_path: Url,
+            params: &ObjectStoreParams,
+        ) -> Result<ObjectStore> {
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.fail {
+                return Err(Error::io("build failed"));
+            }
+            MemoryStoreProvider.new_store(base_path, params).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_concurrent_get_store_builds_once() {
+        let provider = Arc::new(SlowProvider::default());
+        let registry = ObjectStoreRegistry::empty();
+        registry.insert("slowmem", provider.clone());
+        let url = Url::parse("slowmem:///").unwrap();
+        let params = ObjectStoreParams::default();
+
+        let stores =
+            futures::future::try_join_all((0..8).map(|_| registry.get_store(url.clone(), &params)))
+                .await
+                .unwrap();
+
+        assert_eq!(provider.builds.load(Ordering::Relaxed), 1);
+        assert!(stores.iter().all(|store| Arc::ptr_eq(store, &stores[0])));
+        let stats = registry.stats();
+        assert_eq!((stats.hits, stats.misses), (7, 1));
+    }
+
+    #[rstest]
+    #[case::cached(false)]
+    #[case::building(true)]
+    #[tokio::test(start_paused = true)]
+    async fn test_replacing_provider_uses_new_store(#[case] is_building: bool) {
+        let registry = Arc::new(ObjectStoreRegistry::empty());
+        let original = Arc::new(SlowProvider::default());
+        let observer = Arc::downgrade(&original);
+        registry.insert("slowmem", original.clone());
+        let url = Url::parse("slowmem:///").unwrap();
+        let params = ObjectStoreParams::default();
+        let old_registry = registry.clone();
+        let old_url = url.clone();
+        let old_params = params.clone();
+        let old_open =
+            tokio::spawn(
+                async move { old_registry.get_store(old_url, &old_params).await.unwrap() },
+            );
+        tokio::task::yield_now().await;
+        assert_eq!(original.builds.load(Ordering::Relaxed), 1);
+        if !is_building {
+            // The completed task retains the store and its live cache entry.
+            tokio::time::sleep(Duration::from_millis(101)).await;
+            assert!(old_open.is_finished());
+        }
+        registry.insert("slowmem", Arc::new(SchedulerModeIgnoringStoreProvider));
+        let new_store = registry.get_store(url.clone(), &params).await.unwrap();
+        if is_building {
+            assert!(!old_open.is_finished());
+        }
+        let old_store = old_open.await.unwrap();
+        assert!(!Arc::ptr_eq(&old_store, &new_store));
+        let reopened = registry.get_store(url, &params).await.unwrap();
+        assert!(Arc::ptr_eq(&new_store, &reopened));
+
+        let path = Path::from("data");
+        old_store.put(&path, b"old").await.unwrap();
+        new_store.put(&path, b"new").await.unwrap();
+        assert_eq!(
+            old_store.read_one_all(&path).await.unwrap().as_ref(),
+            b"old"
+        );
+        assert_eq!(reopened.read_one_all(&path).await.unwrap().as_ref(), b"new");
+
+        // The old provider's cache entry is still present, but it must not keep
+        // that provider alive once callers drop it.
+        drop((original, old_store));
+        assert_eq!(registry.active_stores.read().unwrap().len(), 2);
+        assert!(observer.upgrade().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_concurrent_get_store_failures_retry_together() {
+        let provider = Arc::new(SlowProvider {
+            fail: true,
+            ..Default::default()
+        });
+        let registry = ObjectStoreRegistry::empty();
+        registry.insert("slowmem", provider.clone());
+        let url = Url::parse("slowmem:///").unwrap();
+        let params = ObjectStoreParams::default();
+
+        let start = tokio::time::Instant::now();
+        let results =
+            futures::future::join_all((0..8).map(|_| registry.get_store(url.clone(), &params)))
+                .await;
+
+        for result in &results {
+            let Err(error) = result else {
+                panic!("expected the failed build's error");
+            };
+            assert!(matches!(error, Error::IO { .. }), "{error:?}");
+            assert!(error.to_string().contains("build failed"), "{error}");
+        }
+        // The first build fails, then the seven calls that waited retry at once.
+        assert_eq!(provider.builds.load(Ordering::Relaxed), 8);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
     }
 
     #[tokio::test]
@@ -865,6 +1493,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cache_does_not_retain_storage_options_provider() {
+        /// Holds the registry like a namespace client held by a real provider.
+        #[derive(Debug)]
+        struct RegistryHoldingStorageOptionsProvider {
+            // The accessor owns this provider, and this provider owns the
+            // registry. A cache key that retained the accessor closes the cycle.
+            _registry: Arc<ObjectStoreRegistry>,
+        }
+
+        #[lance_derive::async_trait]
+        impl StorageOptionsProvider for RegistryHoldingStorageOptionsProvider {
+            async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+                Ok(None)
+            }
+
+            fn provider_id(&self) -> String {
+                "registry-holding-provider".to_string()
+            }
+        }
+
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let provider = Arc::new(RegistryHoldingStorageOptionsProvider {
+            _registry: registry.clone(),
+        });
+        let accessor = Arc::new(StorageOptionsAccessor::with_provider(provider.clone()));
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(accessor.clone()),
+            ..Default::default()
+        };
+        let store = registry
+            .get_store(Url::parse("file:///tmp").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(store.scheme(), "file");
+        let provider_weak = Arc::downgrade(&provider);
+
+        drop(store);
+        drop(params);
+        drop(accessor);
+        drop(provider);
+        drop(registry);
+
+        assert!(
+            provider_weak.upgrade().is_none(),
+            "the object store cache retained the storage options provider"
+        );
+    }
+
+    #[tokio::test]
     async fn test_new_store_bypasses_cache() {
         let registry = ObjectStoreRegistry::default();
         let url = Url::parse("memory://test").unwrap();
@@ -876,5 +1553,91 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         let stats = registry.stats();
         assert_eq!((stats.hits, stats.misses, stats.active_stores), (0, 0, 0));
+    }
+
+    /// A provider that builds a working in-memory store yet declares it can
+    /// only offer unsafe commits, used to prove the declared capability is
+    /// stamped onto the store the registry builds even for a known scheme.
+    #[derive(Debug)]
+    struct UnsafeMemoryProvider;
+
+    #[lance_derive::async_trait]
+    impl ObjectStoreProvider for UnsafeMemoryProvider {
+        async fn new_store(
+            &self,
+            base_path: Url,
+            params: &ObjectStoreParams,
+        ) -> Result<ObjectStore> {
+            MemoryStoreProvider.new_store(base_path, params).await
+        }
+
+        fn commit_handler(&self) -> Option<CommitHandlerType> {
+            Some(CommitHandlerType::Unsafe)
+        }
+
+        fn calculate_object_store_prefix(
+            &self,
+            url: &Url,
+            storage_options: Option<&HashMap<String, String>>,
+        ) -> Result<String> {
+            MemoryStoreProvider.calculate_object_store_prefix(url, storage_options)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_provider_commit_handler_travels_with_store() {
+        let url = Url::parse("memory://").unwrap();
+        let params = ObjectStoreParams::default();
+        let registry = ObjectStoreRegistry::default();
+        registry.insert("memory", Arc::new(UnsafeMemoryProvider));
+
+        let original = registry.get_store(url.clone(), &params).await.unwrap();
+        let cached = registry.get_store(url.clone(), &params).await.unwrap();
+        assert!(Arc::ptr_eq(&original, &cached));
+        assert_eq!(
+            cached.commit_handler_type(),
+            Some(CommitHandlerType::Unsafe)
+        );
+
+        registry.insert("memory", Arc::new(MemoryStoreProvider));
+        // An uncached build selects the new provider. The cached handle's
+        // policy must still belong to the original store.
+        let replacement = registry.new_store(url, &params).await.unwrap();
+        assert_eq!(
+            replacement.commit_handler_type(),
+            Some(CommitHandlerType::ConditionalPut)
+        );
+        assert_eq!(
+            cached.commit_handler_type(),
+            Some(CommitHandlerType::Unsafe)
+        );
+
+        let mut rebound = cached.as_ref().clone();
+        rebound.inner = replacement.inner.clone();
+        assert_eq!(rebound.commit_handler_type(), None);
+    }
+
+    #[cfg(feature = "tencent")]
+    #[tokio::test]
+    async fn test_tencent_provider_commit_policy_follows_backend_under_alias() {
+        let registry = ObjectStoreRegistry::default();
+        registry.insert("tencent-test", Arc::new(tencent::TencentStoreProvider));
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                crate::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([
+                    (
+                        "cos_endpoint".to_string(),
+                        "https://cos.ap-shanghai.myqcloud.com".to_string(),
+                    ),
+                ])),
+            )),
+            ..Default::default()
+        };
+        let url = Url::parse("tencent-test://example-bucket/manifest").unwrap();
+        let store = registry.new_store(url, &params).await.unwrap();
+        assert_eq!(
+            store.commit_handler_type(),
+            Some(CommitHandlerType::TencentCos)
+        );
     }
 }

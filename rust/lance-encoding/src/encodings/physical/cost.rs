@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::format::metadata::CompressiveEncoding;
 use prost::Message;
 
 /// Container-specific serialized cost applied to every optional payload.
@@ -39,7 +38,7 @@ impl BlockCost {
 }
 
 pub fn wire_bytes(
-    encoding: &CompressiveEncoding,
+    encoding: &impl Message,
     has_payload: bool,
     payload_bytes: &[u64],
     cost: BlockCost,

@@ -18,8 +18,9 @@
 //! search) defines it. It is evaluated as
 //! `(‖x̂a − x̂b‖² − (‖x̂a‖ − ‖x̂b‖)²) / (2‖x̂a‖‖x̂b‖)` from norms staged once per
 //! row, so identical codes score exactly zero. A zero-norm reconstruction has
-//! no cosine distance (NaN). Unrefined ANN search over quantized cosine indices
-//! reports `‖q̂ − x̂‖²` of normalized vectors instead, about twice this value.
+//! no cosine distance (NaN). The underlying PQ, SQ, and RQ ANN scorers use
+//! squared L2 for cosine. A dense scanner can convert those scores to public
+//! cosine units without renormalizing the reconstructed index vectors.
 //!
 //! Each distance depends only on its two rows, with the lower storage position
 //! as the anchor, so results are bit-identical for every batch, block, spill and
@@ -341,8 +342,7 @@ pub(crate) fn column_values<'a, T: ArrowPrimitiveType>(
     batch: &'a RecordBatch,
     name: &str,
 ) -> Result<&'a [T::Native]> {
-    Ok(batch
-        .column_by_name(name)
+    Ok(column(batch, name)
         .and_then(|column| column.as_primitive_opt::<T>())
         .ok_or_else(|| {
             Error::internal(format!(
@@ -358,8 +358,7 @@ pub(crate) fn list_values<'a, T: ArrowPrimitiveType>(
     batch: &'a RecordBatch,
     name: &str,
 ) -> Result<&'a [T::Native]> {
-    Ok(batch
-        .column_by_name(name)
+    Ok(column(batch, name)
         .and_then(|column| column.as_fixed_size_list_opt())
         .and_then(|list| list.values().as_primitive_opt::<T>())
         .ok_or_else(|| {
@@ -369,6 +368,13 @@ pub(crate) fn list_values<'a, T: ArrowPrimitiveType>(
             ))
         })?
         .values())
+}
+
+/// [`RecordBatch::column_by_name`] without cloning the schema `Arc`, whose
+/// refcount traffic serializes multi-threaded HNSW builds.
+fn column<'a>(batch: &'a RecordBatch, name: &str) -> Option<&'a ArrayRef> {
+    let index = batch.schema_ref().index_of(name).ok()?;
+    Some(batch.column(index))
 }
 
 pub(crate) enum EncodedPartition {
@@ -388,7 +394,10 @@ impl SpilledPartition {
         let range = self.ranges.get(batch_id).ok_or_else(|| {
             Error::invalid_input(format!("pairwise spill batch_id={batch_id} out of range"))
         })?;
-        let bytes = self.reader.get_range(range.clone()).await?;
+        let bytes = self
+            .reader
+            .get_range_u64(range.start as u64..range.end as u64)
+            .await?;
         spawn_cpu(move || {
             StreamReader::try_new(Cursor::new(bytes), None)?
                 .next()
@@ -607,7 +616,7 @@ mod tests {
         let mut writer = PairwiseSpillWriter::new(&store).await.unwrap();
         writer.write(batch.clone()).await.unwrap();
         let encoded = writer.finish().await.unwrap();
-        let bytes = encoded.reader.size().await.unwrap();
+        let bytes = encoded.reader.size_u64().await.unwrap();
         let spill_path =
             std::path::PathBuf::from(lance_io::local::to_local_path(encoded.reader.path()));
         let spill_dir = spill_path.parent().unwrap().to_owned();
@@ -629,7 +638,7 @@ mod tests {
             "cancelled preparation must remove temporary files"
         );
 
-        let capped = LocalSpillStore::with_cap(bytes as u64).unwrap();
+        let capped = LocalSpillStore::with_cap(bytes).unwrap();
         let mut writer = PairwiseSpillWriter::new(&capped).await.unwrap();
         writer.write(batch.clone()).await.unwrap();
         let held = writer.finish().await.unwrap();
@@ -660,10 +669,10 @@ mod tests {
             let mut writer = PairwiseSpillWriter::new(&store).await.unwrap();
             writer.write(batch.clone()).await.unwrap();
             let encoded = writer.finish().await.unwrap();
-            let bytes = encoded.reader.size().await.unwrap();
+            let bytes = encoded.reader.size_u64().await.unwrap();
             drop(encoded);
 
-            let capped = LocalSpillStore::with_cap(bytes as u64).unwrap();
+            let capped = LocalSpillStore::with_cap(bytes).unwrap();
             let mut writer = PairwiseSpillWriter::new(&capped).await.unwrap();
             writer.write(batch.clone()).await.unwrap();
             let encoded = writer.finish().await.unwrap();

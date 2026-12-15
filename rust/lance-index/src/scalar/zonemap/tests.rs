@@ -10,22 +10,26 @@ use crate::scalar::registry::VALUE_COLUMN_NAME;
 use crate::scalar::{IndexStore, zonemap::ROWS_PER_ZONE_DEFAULT};
 use std::sync::Arc;
 
+use crate::progress::NoopIndexBuildProgress;
 use crate::scalar::registry::ScalarIndexPlugin;
 use crate::scalar::zoned::ZoneBound;
 use crate::scalar::zonemap::{
     CarriedSeed, MergeableSeed, ZoneMapIndexPlugin, ZoneMapIndexVersion, ZoneMapStatistics,
     make_zone_map_index_details,
 };
-use arrow::datatypes::{ArrowPrimitiveType, Decimal128Type, Float32Type, Float64Type, Int64Type};
+use arrow::datatypes::{
+    ArrowPrimitiveType, Decimal128Type, Float32Type, Float64Type, Int32Type, Int64Type,
+};
 use arrow_array::{
-    Array, Float64Array, PrimitiveArray, RecordBatch, UInt32Array, UInt64Array, record_batch,
+    Array, Float64Array, PrimitiveArray, RecordBatch, StringArray, UInt32Array, UInt64Array,
+    record_batch,
 };
 use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::utils::tempfile::TempObjDir;
+use lance_core::utils::{address::RowAddress, tempfile::TempObjDir};
 use lance_core::{
     ROW_ADDR,
     cache::{LanceCache, WeakLanceCache},
@@ -45,11 +49,12 @@ use crate::scalar::{
     RowIdRemapper, SargableQuery, ScalarIndex, SearchResult,
     lance_format::LanceIndexStore,
     zonemap::{
-        HarvestedZoneSeed, ReusedZones, SEED_NULL_BITMAP_META_KEY, SEED_VERSION_META_KEY,
-        SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
-        ZoneMapIndexBuilderParams, ZoneMapProcessor, ZoneMapSeedWriter, ZoneMapSegmentBase,
-        build_zonemap_segment, merge_seeds_for_binary_copy, merge_zonemap_indices,
-        parse_seed_for_binary_copy, place_records, remap_zone,
+        HarvestedZoneSeed, NullRowsState, ReusedZones, SEED_NULL_BITMAP_META_KEY,
+        SEED_VERSION_META_KEY, SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
+        ZoneMapIndexBuilderParams, ZoneMapProcessor, ZoneMapSeedVersion, ZoneMapSeedWriter,
+        ZoneMapSegmentBase, build_zonemap_segment, collect_zonemap_sources,
+        merge_seeds_for_binary_copy, merge_zonemap_indices, parse_seed_for_binary_copy,
+        place_records, remap_zone, train_zonemap_scan,
     },
 };
 use arrow_array::Int32Array;
@@ -89,10 +94,14 @@ async fn train_and_load<T: ArrowPrimitiveType>(
 where
     PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
 {
-    // The directory goes away with this call; the loaded zones are in
-    // memory, so only tests that reopen the file need `train_and_load_in`.
-    let tmpdir = TempObjDir::default();
-    train_and_load_in::<T>(local_store(&tmpdir), fragments).await
+    // Keep the backing store in memory so lazy null_bitmap loads remain valid
+    // after this helper returns without leaving temporary directories on disk.
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        object_store::path::Path::from("zonemap"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    train_and_load_in::<T>(store, fragments).await
 }
 
 /// Trains a version 1 index over `fragments` (two rows per zone) into
@@ -129,6 +138,7 @@ where
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(2)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -243,7 +253,7 @@ async fn test_remap_nested_mixed_null_zone_keeps_non_null_candidates() {
         2,
     )
     .await;
-    let mut mixed_null_zone = index.zones[0].clone();
+    let mut mixed_null_zone = index.zones()[0].clone();
     mixed_null_zone.null_count = 2;
 
     let new_start = 3_u64 << 32;
@@ -301,10 +311,12 @@ fn test_remap_nested_mixed_null_singleton_without_bitmap_is_rejected() {
 async fn test_merge_legacy_decimal_mixed_null_singleton_is_rejected() {
     let mut source = train_and_load::<Decimal128Type>(vec![vec![None, Some(200)]]).await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
-    let zone = &mut source_mut.zones[0];
-    zone.min = ScalarValue::Decimal128(None, 38, 10);
-    zone.max = ScalarValue::Decimal128(None, 38, 10);
-    source_mut.null_rows = None;
+    source_mut.mutate_zones(|zones| {
+        let zone = &mut zones[0];
+        zone.min = ScalarValue::Decimal128(None, 38, 10);
+        zone.max = ScalarValue::Decimal128(None, 38, 10);
+    });
+    source_mut.null_rows = NullRowsState::Absent;
     source_mut.fri = Some(Arc::new(TestRemapper::new([(1, 3_u64 << 32)])));
 
     let candidate = ScalarValue::Decimal128(Some(200), 38, 10);
@@ -314,12 +326,12 @@ async fn test_merge_legacy_decimal_mixed_null_singleton_is_rejected() {
             Bound::Included(candidate.clone()),
             Bound::Included(candidate.clone()),
         ),
-        SargableQuery::IsIn(vec![candidate]),
+        SargableQuery::IsIn(ScalarValue::iter_to_array([candidate]).unwrap()),
     ];
     for query in queries {
         assert!(
             source
-                .evaluate_zone_against_query(&source.zones[0], &query)
+                .evaluate_zone_against_query(&source.zones()[0], &query)
                 .unwrap(),
             "legacy Decimal source must retain the non-null candidate for {query:?}"
         );
@@ -357,16 +369,38 @@ async fn test_remapped_legacy_nan_marker_zone_keeps_bounded_range_candidate() {
     let mut source = train_and_load::<Float64Type>(vec![vec![Some(5.0), Some(f64::NAN)]]).await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
     source_mut.version = ZoneMapIndexVersion::V0;
-    let zone = &mut source_mut.zones[0];
-    zone.max = ScalarValue::Float64(Some(f64::NAN));
-    zone.negative_nan_count = None;
-    assert_eq!(zone.nan_count, 1);
-    source_mut.null_rows = None;
+    source_mut.mutate_zones(|zones| {
+        let zone = &mut zones[0];
+        zone.max = ScalarValue::Float64(Some(f64::NAN));
+        zone.negative_nan_count = None;
+        assert_eq!(zone.nan_count, 1);
+    });
+    source_mut.null_rows = NullRowsState::Absent;
     let new_row = 3_u64 << 32;
     source_mut.fri = Some(Arc::new(TestRemapper::new([(0, new_row)])));
 
+    let raw_zones = source.zones_as_batch().unwrap();
+    let column_u64 = |name| {
+        raw_zones
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+    };
+    assert_eq!(column_u64("fragment_id").value(0), 0);
+    assert_eq!(column_u64("zone_start").value(0), 0);
+    assert_eq!(column_u64("zone_length").value(0), 2);
+    let negative_nan_count = raw_zones
+        .column_by_name("negative_nan_count")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .unwrap();
+    assert!(negative_nan_count.is_null(0));
+
     let remapped = remap_zone(
-        &source.zones[0],
+        &source.zones()[0],
         source.fri.as_deref().unwrap(),
         None,
         false,
@@ -440,12 +474,12 @@ async fn test_remapped_legacy_null_zone_keeps_bounded_range_candidate() {
     let mut source = train_and_load::<Int64Type>(vec![vec![Some(5), None]]).await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
     source_mut.version = ZoneMapIndexVersion::V0;
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     let new_row = 3_u64 << 32;
     source_mut.fri = Some(Arc::new(TestRemapper::new([(0, new_row)])));
 
     let remapped = remap_zone(
-        &source.zones[0],
+        &source.zones()[0],
         source.fri.as_deref().unwrap(),
         None,
         false,
@@ -586,10 +620,12 @@ async fn test_value_range_over_missing_extrema() {
     // Lance v8 persisted typed-null Decimal extrema even when a zone contained
     // values. Such unknown bounds cannot be skipped like an all-null segment.
     let mut legacy = train_and_load::<Decimal128Type>(vec![vec![Some(100), Some(200)]]).await;
-    for zone in &mut Arc::get_mut(&mut legacy).unwrap().zones {
-        zone.min = ScalarValue::Decimal128(None, 38, 10);
-        zone.max = ScalarValue::Decimal128(None, 38, 10);
-    }
+    Arc::get_mut(&mut legacy).unwrap().mutate_zones(|zones| {
+        for zone in zones {
+            zone.min = ScalarValue::Decimal128(None, 38, 10);
+            zone.max = ScalarValue::Decimal128(None, 38, 10);
+        }
+    });
     let current = train_and_load::<Decimal128Type>(vec![vec![Some(10_000), Some(20_000)]]).await;
     assert_eq!(
         ZoneMapIndex::value_range_over([legacy.as_ref(), current.as_ref()]),
@@ -630,9 +666,14 @@ async fn test_empty_zonemap_index() {
         stream::once(std::future::ready(Ok(data))),
     ));
 
-    ZoneMapIndexPlugin::train_zonemap_index(data_stream, test_store.as_ref(), None)
-        .await
-        .unwrap();
+    ZoneMapIndexPlugin::train_zonemap_index(
+        data_stream,
+        test_store.as_ref(),
+        None,
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
 
     log::debug!("Successfully wrote the index file");
 
@@ -646,7 +687,7 @@ async fn test_empty_zonemap_index() {
     )
     .await
     .expect("Failed to load ZoneMapIndex");
-    assert_eq!(index.zones.len(), 0);
+    assert_eq!(index.zones().len(), 0);
     assert_eq!(index.data_type, DataType::Int32);
     assert_eq!(index.rows_per_zone, ROWS_PER_ZONE_DEFAULT);
 
@@ -680,6 +721,7 @@ async fn test_null_zonemap_index() {
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(5000)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -696,8 +738,8 @@ async fn test_null_zonemap_index() {
     )
     .await
     .expect("Failed to load ZoneMapIndex");
-    assert_eq!(index.zones.len(), 10);
-    for (i, zone) in index.zones.iter().enumerate() {
+    assert_eq!(index.zones().len(), 10);
+    for (i, zone) in index.zones().iter().enumerate() {
         assert_eq!(zone.null_count, 1000);
         assert_eq!(zone.nan_count, 0, "Zone {} should have nan_count = 0", i);
         assert_eq!(zone.bound.length, 5000);
@@ -755,10 +797,10 @@ async fn test_null_zonemap_index() {
     .expect("Failed to load updated ZoneMapIndex");
 
     // Should have original 10 zones + 1 new zone (5000 rows with zone size 5000)
-    assert_eq!(updated_index.zones.len(), 11);
+    assert_eq!(updated_index.zones().len(), 11);
 
     // Verify the new zone was added
-    let new_zone = &updated_index.zones[10]; // Last zone should be the new one
+    let new_zone = &updated_index.zones()[10].clone(); // Last zone should be the new one
     assert_eq!(new_zone.bound.fragment_id, 10u64); // New fragment ID
     assert_eq!(new_zone.bound.length, 5000);
     assert_eq!(new_zone.null_count, 0); // New data has no nulls
@@ -816,7 +858,7 @@ async fn test_zonemap_null_handling_in_queries() {
     let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
 
     // Train and write the zonemap index
-    ZoneMapIndexPlugin::train_zonemap_index(stream, store.as_ref(), None)
+    ZoneMapIndexPlugin::train_zonemap_index(stream, store.as_ref(), None, &NoopIndexBuildProgress)
         .await
         .unwrap();
 
@@ -919,6 +961,7 @@ async fn test_nan_zonemap_index() {
         data_stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(100)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -935,12 +978,12 @@ async fn test_nan_zonemap_index() {
     .expect("Failed to load ZoneMapIndex");
 
     // Should have 5 zones since we have 500 rows and zone size is 100
-    assert_eq!(index.zones.len(), 5);
+    assert_eq!(index.zones().len(), 5);
 
     // Check that each zone has the expected NaN count
     // Each zone has 100 values, and every 5th value (indices 2, 7, 12, ...) is NaN
     // So each zone should have 20 NaN values (100/5 = 20)
-    for (i, zone) in index.zones.iter().enumerate() {
+    for (i, zone) in index.zones().iter().enumerate() {
         assert_eq!(zone.nan_count, 20, "Zone {} should have 20 NaN values", i);
         assert_eq!(
             zone.bound.length, 100,
@@ -955,7 +998,7 @@ async fn test_nan_zonemap_index() {
     }
 
     // Version 1 files keep the ordinary bounds and the exact sign split.
-    let zone = &index.zones[0];
+    let zone = &index.zones()[0].clone();
     assert_eq!(zone.min, ScalarValue::Float32(Some(0.0)));
     assert_eq!(zone.max, ScalarValue::Float32(Some(99.0)));
     assert_eq!(zone.negative_nan_count, Some(0));
@@ -1018,11 +1061,11 @@ async fn test_nan_zonemap_index() {
     assert_eq!(result, SearchResult::at_most(expected));
 
     // Test IsIn query with NaN and finite values
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Float32(Some(f32::NAN)),
-        ScalarValue::Float32(Some(5.0)),
-        ScalarValue::Float32(Some(150.0)), // This value exists in the second zone
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Float32Array::from(vec![
+        f32::NAN,
+        5.0,
+        150.0, // This value exists in the second zone
+    ])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
     // Should match all zones since they all contain NaN values
@@ -1093,18 +1136,18 @@ async fn test_nan_zonemap_index() {
     expected.insert_range(0..500);
     assert_eq!(result, SearchResult::at_most(expected));
 
-    // Test IsIn query with mixed float types (Float16, Float32, Float64)
-    let query = SargableQuery::IsIn(vec![
+    // Each floating-point representation of NaN must keep NaN-bearing zones.
+    for nan in [
         ScalarValue::Float16(Some(half::f16::NAN)),
         ScalarValue::Float32(Some(f32::NAN)),
         ScalarValue::Float64(Some(f64::NAN)),
-        ScalarValue::Float32(Some(5.0)),
-    ]);
-    let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
-    // Should match all zones since they all contain NaN values
-    let mut expected = RowAddrTreeMap::new();
-    expected.insert_range(0..500);
-    assert_eq!(result, SearchResult::at_most(expected));
+    ] {
+        let query = SargableQuery::IsIn(nan.to_array().unwrap());
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        let mut expected = RowAddrTreeMap::new();
+        expected.insert_range(0..500);
+        assert_eq!(result, SearchResult::at_most(expected));
+    }
 }
 
 #[tokio::test]
@@ -1134,6 +1177,7 @@ async fn test_basic_zonemap_index() {
         data_stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(100)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -1188,9 +1232,9 @@ async fn test_basic_zonemap_index() {
     )
     .await
     .expect("Failed to load ZoneMapIndex");
-    assert_eq!(index.zones.len(), 2);
+    assert_eq!(index.zones().len(), 2);
     assert_eq!(
-        index.zones,
+        index.zones(),
         vec![
             ZoneMapStatistics {
                 min: ScalarValue::Int32(Some(0)),
@@ -1219,7 +1263,7 @@ async fn test_basic_zonemap_index() {
         ]
     );
     // Verify nan_count is 0 for all zones (no NaN values in integer data)
-    for (i, zone) in index.zones.iter().enumerate() {
+    for (i, zone) in index.zones().iter().enumerate() {
         assert_eq!(zone.nan_count, 0, "Zone {} should have nan_count = 0", i);
     }
 
@@ -1285,26 +1329,20 @@ async fn test_basic_zonemap_index() {
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::exact(RowAddrTreeMap::new()));
     // 9. IsIn query: [0, 100, 101, 50]
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Int32(Some(0)),
-        ScalarValue::Int32(Some(100)),
-        ScalarValue::Int32(Some(101)),
-        ScalarValue::Int32(Some(50)),
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![
+        0, 100, 101, 50,
+    ])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     // 0 and 50 are in the first zone, 100 in the second, 101 is not present
     assert_eq!(result, SearchResult::at_most(0..=100));
 
     // 10. IsIn query: [101, 102] (should match nothing)
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Int32(Some(101)),
-        ScalarValue::Int32(Some(102)),
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![101, 102])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
     // 11. IsIn query: [null] (should match nothing, as there are no nulls)
-    let query = SargableQuery::IsIn(vec![ScalarValue::Int32(None)]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![None])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
@@ -1343,6 +1381,7 @@ async fn test_complex_zonemap_index() {
         data_stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::default()),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -1359,9 +1398,9 @@ async fn test_complex_zonemap_index() {
     )
     .await
     .expect("Failed to load ZoneMapIndex");
-    assert_eq!(index.zones.len(), 3);
+    assert_eq!(index.zones().len(), 3);
     assert_eq!(
-        index.zones,
+        index.zones(),
         vec![
             ZoneMapStatistics {
                 min: ScalarValue::Int64(Some(0)),
@@ -1402,7 +1441,7 @@ async fn test_complex_zonemap_index() {
         ]
     );
     // Verify nan_count is 0 for all zones (no NaN values in integer data)
-    for (i, zone) in index.zones.iter().enumerate() {
+    for (i, zone) in index.zones().iter().enumerate() {
         assert_eq!(zone.nan_count, 0, "Zone {} should have nan_count = 0", i);
     }
 
@@ -1512,6 +1551,7 @@ async fn test_multiple_fragments_zonemap() {
             data_stream,
             test_store.as_ref(),
             Some(ZoneMapIndexBuilderParams::new(5000)),
+            &NoopIndexBuildProgress,
         )
         .await
         .unwrap();
@@ -1526,9 +1566,9 @@ async fn test_multiple_fragments_zonemap() {
         )
         .await
         .expect("Failed to load ZoneMapIndex");
-        assert_eq!(index.zones.len(), 5);
+        assert_eq!(index.zones().len(), 5);
         assert_eq!(
-            index.zones,
+            index.zones(),
             vec![
                 ZoneMapStatistics {
                     min: ScalarValue::Int64(Some(0)),
@@ -1593,7 +1633,7 @@ async fn test_multiple_fragments_zonemap() {
             ]
         );
         // Verify nan_count is 0 for all zones (no NaN values in integer data)
-        for (i, zone) in index.zones.iter().enumerate() {
+        for (i, zone) in index.zones().iter().enumerate() {
             assert_eq!(zone.nan_count, 0, "Zone {} should have nan_count = 0", i);
         }
 
@@ -1701,7 +1741,7 @@ async fn test_multiple_fragments_zonemap() {
         assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
         // Test is_in query
-        let query = SargableQuery::IsIn(vec![ScalarValue::Int64(Some(16385))]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![16385])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
         let mut expected = RowAddrTreeMap::new();
         expected.insert_range(2u64 << 32..((2u64 << 32) + 42));
@@ -1731,6 +1771,7 @@ async fn test_multiple_fragments_zonemap() {
             data_stream,
             test_store.as_ref(),
             Some(ZoneMapIndexBuilderParams::default()),
+            &NoopIndexBuildProgress,
         )
         .await
         .unwrap();
@@ -1745,9 +1786,9 @@ async fn test_multiple_fragments_zonemap() {
         )
         .await
         .expect("Failed to load ZoneMapIndex");
-        assert_eq!(index.zones.len(), 3);
+        assert_eq!(index.zones().len(), 3);
         assert_eq!(
-            index.zones,
+            index.zones(),
             vec![
                 ZoneMapStatistics {
                     min: ScalarValue::Int64(Some(0)),
@@ -1788,7 +1829,7 @@ async fn test_multiple_fragments_zonemap() {
             ]
         );
         // Verify nan_count is 0 for all zones (no NaN values in integer data)
-        for (i, zone) in index.zones.iter().enumerate() {
+        for (i, zone) in index.zones().iter().enumerate() {
             assert_eq!(zone.nan_count, 0, "Zone {} should have nan_count = 0", i);
         }
 
@@ -1815,6 +1856,7 @@ async fn test_multiple_fragments_zonemap() {
             data_stream,
             test_store.as_ref(),
             Some(ZoneMapIndexBuilderParams::new(ROWS_PER_ZONE_DEFAULT * 3)),
+            &NoopIndexBuildProgress,
         )
         .await
         .unwrap();
@@ -1829,9 +1871,9 @@ async fn test_multiple_fragments_zonemap() {
         )
         .await
         .expect("Failed to load ZoneMapIndex");
-        assert_eq!(index.zones.len(), 3);
+        assert_eq!(index.zones().len(), 3);
         assert_eq!(
-            index.zones,
+            index.zones(),
             vec![
                 ZoneMapStatistics {
                     min: ScalarValue::Int64(Some(0)),
@@ -1872,7 +1914,7 @@ async fn test_multiple_fragments_zonemap() {
             ]
         );
         // Verify nan_count is 0 for all zones (no NaN values in integer data)
-        for (i, zone) in index.zones.iter().enumerate() {
+        for (i, zone) in index.zones().iter().enumerate() {
             assert_eq!(zone.nan_count, 0, "Zone {} should have nan_count = 0", i);
         }
 
@@ -2028,7 +2070,8 @@ async fn test_like_prefix_query() {
     ];
 
     let index = ZoneMapIndex {
-        zones,
+        soa: super::soa::ZoneMapSoa::from_zones(&DataType::Utf8, &zones, ZoneMapIndexVersion::V1)
+            .unwrap(),
         data_type: DataType::Utf8,
         rows_per_zone: ROWS_PER_ZONE_DEFAULT,
         use_seeds: false,
@@ -2038,7 +2081,7 @@ async fn test_like_prefix_query() {
         fri: None,
         batch_remapper: None,
         index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
-        null_rows: None,
+        null_rows: NullRowsState::Absent,
     };
 
     // Test LikePrefix query for "foo"
@@ -2108,7 +2151,8 @@ async fn test_like_prefix_edge_cases() {
     ];
 
     let index = ZoneMapIndex {
-        zones,
+        soa: super::soa::ZoneMapSoa::from_zones(&DataType::Utf8, &zones, ZoneMapIndexVersion::V1)
+            .unwrap(),
         data_type: DataType::Utf8,
         rows_per_zone: ROWS_PER_ZONE_DEFAULT,
         use_seeds: false,
@@ -2118,7 +2162,7 @@ async fn test_like_prefix_edge_cases() {
         fri: None,
         batch_remapper: None,
         index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
-        null_rows: None,
+        null_rows: NullRowsState::Absent,
     };
 
     // Test LikePrefix "test"
@@ -2182,7 +2226,12 @@ async fn test_like_prefix_large_utf8() {
     ];
 
     let index = ZoneMapIndex {
-        zones,
+        soa: super::soa::ZoneMapSoa::from_zones(
+            &DataType::LargeUtf8,
+            &zones,
+            ZoneMapIndexVersion::V1,
+        )
+        .unwrap(),
         data_type: DataType::LargeUtf8,
         rows_per_zone: ROWS_PER_ZONE_DEFAULT,
         use_seeds: false,
@@ -2192,7 +2241,7 @@ async fn test_like_prefix_large_utf8() {
         fri: None,
         batch_remapper: None,
         index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
-        null_rows: None,
+        null_rows: NullRowsState::Absent,
     };
 
     // Test LikePrefix with LargeUtf8
@@ -2203,6 +2252,67 @@ async fn test_like_prefix_large_utf8() {
     let mut expected = RowAddrTreeMap::new();
     expected.insert_range((1u64 << 32)..((1u64 << 32) + 100));
 
+    assert_eq!(result, SearchResult::at_most(expected));
+}
+
+/// Zones trained on a dictionary column have no extrema, so a prefix query
+/// keeps every zone with a non-null value instead of pruning them all.
+#[tokio::test]
+async fn test_like_prefix_dictionary_zones_without_extrema() {
+    let tmpdir = TempObjDir::default();
+    let test_store = local_store(&tmpdir);
+    let values: arrow_array::DictionaryArray<Int32Type> = vec![
+        Some("p012"),
+        Some("p013"),
+        None,
+        None,
+        Some("p099"),
+        Some("x"),
+    ]
+    .into_iter()
+    .collect();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        VALUE_COLUMN_NAME,
+        values.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter([Ok(batch)]),
+    ));
+    ZoneMapIndexPlugin::train_zonemap_index(
+        add_row_addr(stream),
+        test_store.as_ref(),
+        Some(ZoneMapIndexBuilderParams::new(2)),
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
+    let index = ZoneMapIndex::load(
+        test_store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        index
+            .zones()
+            .iter()
+            .all(|zone| zone.min.is_null() && zone.max.is_null()),
+        "dictionary zones are expected to store no extrema"
+    );
+
+    let query = SargableQuery::LikePrefix(ScalarValue::Utf8(Some("p01".to_string())));
+    let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+
+    // The all-null middle zone holds no value the prefix could match
+    let mut expected = RowAddrTreeMap::new();
+    expected.insert_range(0..2);
+    expected.insert_range(4..6);
     assert_eq!(result, SearchResult::at_most(expected));
 }
 
@@ -2453,7 +2563,7 @@ async fn test_legacy_zonemap_no_null_bitmap() {
     .expect("failed to load legacy zonemap");
 
     assert!(
-        index.null_rows.is_none(),
+        !index.has_null_bitmap(),
         "legacy index should have no null bitmap"
     );
 
@@ -2504,8 +2614,8 @@ fn test_zone_map_seed_writer_null_runs_match_positions() {
         assert_eq!(bitmap, Some(expected.clone()));
     }
 
-    // No validity buffer means no nulls: the run scan records nothing.
-    let valid: ArrayRef = Arc::new(Int32Array::from_iter_values(0..10));
+    // An all-valid buffer means no nulls: the run scan records nothing.
+    let valid = arrow::buffer::NullBuffer::new_valid(10);
     let mut writer = ZoneMapSeedWriter::new("c", 64, DataType::Int32).unwrap();
     writer.record_null_runs(&valid, 0);
     assert!(writer.null_offsets.is_empty());
@@ -2572,6 +2682,349 @@ async fn test_zone_map_seed_writer_round_trip() {
     assert_eq!(zones[1].bound.length, rows_per_zone as usize);
 }
 
+/// The `null_count` column and the null bitmap as the file stores them.
+async fn stored_null_stats(store: &dyn IndexStore) -> (Vec<u32>, Option<RowAddrTreeMap>) {
+    let index_file = store.open_index_file(ZONEMAP_FILENAME).await.unwrap();
+    let batch = index_file
+        .read_record_batch(0, index_file.num_rows() as u64)
+        .await
+        .unwrap();
+    let null_counts = batch
+        .column_by_name("null_count")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    let null_rows = match index_file
+        .schema()
+        .metadata
+        .get(super::NULL_BITMAP_META_KEY)
+    {
+        Some(idx) => {
+            let bytes = index_file
+                .read_global_buffer(idx.parse().unwrap())
+                .await
+                .unwrap();
+            Some(RowAddrTreeMap::deserialize_from(bytes.as_ref()).unwrap())
+        }
+        None => None,
+    };
+    (null_counts, null_rows)
+}
+
+/// A Null-typed batch covering `offsets` of fragment `fragment_id`.
+fn null_type_batch(fragment_id: u64, offsets: std::ops::Range<u64>) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(VALUE_COLUMN_NAME, DataType::Null, true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let len = (offsets.end - offsets.start) as usize;
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow_array::NullArray::new(len)),
+            Arc::new(UInt64Array::from_iter_values(
+                offsets.map(|offset| (fragment_id << 32) | offset),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+fn null_type_stream(batches: Vec<RecordBatch>) -> SendableRecordBatchStream {
+    let schema = batches[0].schema();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(batches.into_iter().map(Ok)),
+    ))
+}
+
+/// Training on a `NullArray`, which has no validity buffer, writes every row
+/// as NULL into the zone counts and the null bitmap of the file itself.
+#[tokio::test]
+async fn test_train_null_type_counts_logical_nulls() {
+    let tmpdir = TempObjDir::default();
+    let store = local_store(&tmpdir);
+    ZoneMapIndexPlugin::train_zonemap_index(
+        null_type_stream(vec![null_type_batch(0, 0..5), null_type_batch(1, 0..3)]),
+        store.as_ref(),
+        Some(ZoneMapIndexBuilderParams::new(2)),
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
+
+    let mut all_rows = RowAddrTreeMap::new();
+    all_rows.insert_range(0..5);
+    all_rows.insert_range(1 << 32..(1 << 32) + 3);
+    assert_eq!(
+        stored_null_stats(store.as_ref()).await,
+        (vec![2, 2, 1, 2, 1], Some(all_rows.clone()))
+    );
+
+    let index = ZoneMapIndex::load(
+        store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    let result = index
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(result, SearchResult::exact(all_rows));
+}
+
+/// The `null_count` column of the zone statistics that `ZoneMapIndex`
+/// exposes, as `Dataset::statistics().zone_statistics()` returns it.
+fn public_null_counts(index: &ZoneMapIndex) -> Vec<u32> {
+    index
+        .zones_as_batch()
+        .unwrap()
+        .column_by_name("null_count")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .unwrap()
+        .values()
+        .to_vec()
+}
+
+/// The rows each zone's offset span covers.
+fn zone_spans(spans: &[(u64, std::ops::Range<u64>)]) -> RowAddrTreeMap {
+    let mut rows = RowAddrTreeMap::new();
+    for (fragment_id, offsets) in spans {
+        rows.insert_range((fragment_id << 32) + offsets.start..(fragment_id << 32) + offsets.end);
+    }
+    rows
+}
+
+/// An index an older writer built on a Null-typed column stored a null count
+/// of 0 and an empty null bitmap. Queries infer from the Null type that every
+/// row is NULL, without a rebuild, while the stored statistics keep their
+/// meaning: the stats API and an incremental update leave the old zones' counts
+/// as stored, and only the new zones get the counts training now writes.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_null_type_index_with_stale_null_counts(
+    #[values(ZoneMapIndexVersion::V0, ZoneMapIndexVersion::V1)] version: ZoneMapIndexVersion,
+    #[values(false, true)] store_null_bitmap: bool,
+) {
+    let tmpdir = TempObjDir::default();
+    let store = local_store(&tmpdir);
+    let stale_zone = |fragment_id: u64, start: u64, length: usize| ZoneMapStatistics {
+        min: ScalarValue::Null,
+        max: ScalarValue::Null,
+        null_count: 0,
+        nan_count: 0,
+        negative_nan_count: Some(0),
+        bound: ZoneBound {
+            fragment_id,
+            start,
+            length,
+        },
+    };
+    let params = ZoneMapIndexBuilderParams::new(4).with_null_bitmap(store_null_bitmap);
+    let mut builder = super::ZoneMapIndexBuilder::try_new(params, DataType::Null)
+        .unwrap()
+        .with_version(version);
+    builder.maps = vec![
+        stale_zone(0, 0, 4),
+        stale_zone(0, 4, 2),
+        stale_zone(3, 0, 3),
+    ];
+    builder.set_null_rows(Some(RowAddrTreeMap::new()));
+    builder.write_index(store.as_ref()).await.unwrap();
+
+    let index = ZoneMapIndex::load(store, None, &LanceCache::no_cache(), false, version)
+        .await
+        .unwrap();
+    assert_eq!(public_null_counts(&index), vec![0, 0, 0]);
+    let mut all_rows = zone_spans(&[(0, 0..6), (3, 0..3)]);
+    let expected = |rows: RowAddrTreeMap| {
+        if store_null_bitmap {
+            SearchResult::exact(rows)
+        } else {
+            SearchResult::at_most(rows)
+        }
+    };
+    let result = index
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(result, expected(all_rows.clone()));
+    let candidates = index
+        .candidate_fragment_ids(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(candidates, Some([0, 3].into_iter().collect()));
+    for query in [
+        SargableQuery::Equals(ScalarValue::Null),
+        SargableQuery::IsIn(Arc::new(arrow_array::NullArray::new(1))),
+    ] {
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        assert_eq!(result, SearchResult::at_most(all_rows.clone()), "{query:?}");
+    }
+
+    let updated_dir = TempObjDir::default();
+    let updated_store = local_store(&updated_dir);
+    index
+        .update(
+            null_type_stream(vec![null_type_batch(5, 0..5)]),
+            updated_store.as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+    let new_rows = zone_spans(&[(5, 0..5)]);
+    assert_eq!(
+        stored_null_stats(updated_store.as_ref()).await,
+        (
+            vec![0, 0, 0, 4, 1],
+            store_null_bitmap.then(|| new_rows.clone())
+        )
+    );
+    let updated = ZoneMapIndex::load(updated_store, None, &LanceCache::no_cache(), false, version)
+        .await
+        .unwrap();
+    assert_eq!(public_null_counts(&updated), vec![0, 0, 0, 4, 1]);
+    all_rows |= &new_rows;
+    let result = updated
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(result, expected(all_rows));
+}
+
+/// A zone over a Null-typed column whose offsets have a gap, as when a row was
+/// deleted before the index was built, spans more offsets than it has rows.
+/// Its null count is the number of rows, and that count stays the same in the
+/// file, in the stats API and through an incremental update.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_null_type_zone_with_offset_gap_keeps_its_null_count(
+    #[values(false, true)] store_null_bitmap: bool,
+) {
+    let tmpdir = TempObjDir::default();
+    let store = local_store(&tmpdir);
+    let schema = null_type_batch(0, 0..1).schema();
+    let gapped = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow_array::NullArray::new(3)),
+            Arc::new(UInt64Array::from(vec![0, 2, 3])),
+        ],
+    )
+    .unwrap();
+    ZoneMapIndexPlugin::train_zonemap_index(
+        null_type_stream(vec![gapped, null_type_batch(1, 0..2)]),
+        store.as_ref(),
+        Some(ZoneMapIndexBuilderParams::new(4).with_null_bitmap(store_null_bitmap)),
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
+    let mut null_rows = RowAddrTreeMap::from_iter([0, 2, 3]);
+    null_rows.insert_range(1 << 32..(1 << 32) + 2);
+    assert_eq!(
+        stored_null_stats(store.as_ref()).await,
+        (vec![3, 2], store_null_bitmap.then(|| null_rows.clone()))
+    );
+
+    let index = ZoneMapIndex::load(
+        store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(public_null_counts(&index), vec![3, 2]);
+    let lengths = index.zones_as_batch().unwrap();
+    let lengths = lengths
+        .column_by_name("zone_length")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(lengths, vec![4, 2]);
+    // Offset 1 is in the span; the deletion mask removes it from results.
+    let spans = zone_spans(&[(0, 0..4), (1, 0..2)]);
+    let result = index
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    if store_null_bitmap {
+        assert_eq!(result, SearchResult::exact(spans));
+    } else {
+        assert_eq!(result, SearchResult::at_most(spans));
+    }
+
+    let updated_dir = TempObjDir::default();
+    let updated_store = local_store(&updated_dir);
+    index
+        .update(
+            null_type_stream(vec![null_type_batch(2, 0..3)]),
+            updated_store.as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+    null_rows.insert_range(2 << 32..(2 << 32) + 3);
+    assert_eq!(
+        stored_null_stats(updated_store.as_ref()).await,
+        (vec![3, 2, 3], store_null_bitmap.then_some(null_rows))
+    );
+    let updated = ZoneMapIndex::load(
+        updated_store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(public_null_counts(&updated), vec![3, 2, 3]);
+}
+
+/// A `NullArray` has no validity buffer, so the seed must count its logical
+/// nulls; otherwise `validate_seed` rejects the seed (comparable rows without
+/// bounds) and the fragment is rescanned.
+#[test]
+fn test_zone_map_seed_writer_null_type() {
+    let seed = seed_of(7, 4, arrow_array::NullArray::new(10));
+    let (zones, null_bitmap) = ZoneMapSeedWriter::deserialize_seed(7, &seed.bytes).unwrap();
+    assert_eq!(
+        zones.iter().map(|zone| zone.null_count).collect::<Vec<_>>(),
+        vec![4, 4, 2]
+    );
+    assert_eq!(null_bitmap, Some(RoaringBitmap::from_iter(0..10)));
+
+    let validated = super::validate_seed(&seed, Some(10), &DataType::Null, true)
+        .unwrap()
+        .expect("a Null-typed seed must be reusable");
+    assert_eq!(
+        validated
+            .records
+            .iter()
+            .map(|zone| zone.null_count)
+            .collect::<Vec<_>>(),
+        vec![4, 4, 2]
+    );
+    assert_eq!(
+        validated.null_positions,
+        Some(RoaringBitmap::from_iter(0..10))
+    );
+}
+
 #[tokio::test]
 async fn test_zone_map_seed_writer_spanning_batches() {
     use crate::scalar::seed::IndexSeedWriter;
@@ -2614,6 +3067,298 @@ async fn test_zone_map_seed_writer_empty() {
     let mut writer = ZoneMapSeedWriter::new("col", 8, DataType::Int32).unwrap();
     let result = writer.finish().unwrap();
     assert!(result.is_none(), "empty fragment should return None");
+}
+
+/// Every type configured seed collection covers builds a seed; a type outside
+/// the list is not covered.
+#[rstest::rstest]
+#[case::boolean(DataType::Boolean)]
+#[case::int8(DataType::Int8)]
+#[case::int16(DataType::Int16)]
+#[case::int32(DataType::Int32)]
+#[case::int64(DataType::Int64)]
+#[case::uint8(DataType::UInt8)]
+#[case::uint16(DataType::UInt16)]
+#[case::uint32(DataType::UInt32)]
+#[case::uint64(DataType::UInt64)]
+#[case::float16(DataType::Float16)]
+#[case::float32(DataType::Float32)]
+#[case::float64(DataType::Float64)]
+#[case::date32(DataType::Date32)]
+#[case::date64(DataType::Date64)]
+#[case::time32_s(DataType::Time32(arrow_schema::TimeUnit::Second))]
+#[case::time32_ms(DataType::Time32(arrow_schema::TimeUnit::Millisecond))]
+#[case::time64_us(DataType::Time64(arrow_schema::TimeUnit::Microsecond))]
+#[case::time64_ns(DataType::Time64(arrow_schema::TimeUnit::Nanosecond))]
+#[case::timestamp_s(DataType::Timestamp(arrow_schema::TimeUnit::Second, None))]
+#[case::timestamp_us(DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None))]
+#[case::timestamp_ns_utc(DataType::Timestamp(
+    arrow_schema::TimeUnit::Nanosecond,
+    Some("UTC".into())
+))]
+#[case::duration_s(DataType::Duration(arrow_schema::TimeUnit::Second))]
+#[case::duration_ms(DataType::Duration(arrow_schema::TimeUnit::Millisecond))]
+#[case::duration_us(DataType::Duration(arrow_schema::TimeUnit::Microsecond))]
+#[case::duration_ns(DataType::Duration(arrow_schema::TimeUnit::Nanosecond))]
+#[case::utf8(DataType::Utf8)]
+#[case::large_utf8(DataType::LargeUtf8)]
+#[case::binary(DataType::Binary)]
+#[case::large_binary(DataType::LargeBinary)]
+#[case::fixed_size_binary(DataType::FixedSizeBinary(4))]
+#[case::decimal128(DataType::Decimal128(38, 4))]
+#[case::decimal256(DataType::Decimal256(50, 4))]
+fn test_zone_map_seed_writer_supported_types(#[case] data_type: DataType) {
+    assert!(ZoneMapSeedWriter::supports(&data_type), "{data_type}");
+    let values = seed_test_array(&data_type);
+    assert_eq!(values.data_type(), &data_type);
+    let mut writer = ZoneMapSeedWriter::new("c", 4, data_type.clone()).unwrap();
+    writer.observe_batch(&values).unwrap();
+    let bytes = writer.finish().unwrap().expect("a seed");
+    let (zones, _) = ZoneMapSeedWriter::deserialize_seed(0, &bytes).unwrap();
+    assert_eq!(
+        zones
+            .iter()
+            .map(|zone| (zone.bound.start, zone.bound.length))
+            .collect::<Vec<_>>(),
+        vec![(0, 4), (4, 4), (8, 2)],
+        "{data_type}"
+    );
+    for (zone_idx, zone) in zones.iter().enumerate() {
+        let slice = values.slice(zone.bound.start as usize, zone.bound.length);
+        let (min, max) = expected_min_max(&slice);
+        assert_eq!(zone.min, min, "{data_type} zone {zone_idx} min");
+        assert_eq!(zone.max, max, "{data_type} zone {zone_idx} max");
+        assert_eq!(
+            zone.null_count as usize,
+            slice.null_count(),
+            "{data_type} zone {zone_idx} null count"
+        );
+    }
+}
+
+/// Ten values of `data_type` in a fixed shuffled order with nulls in rows 1
+/// and 6, so every zone of four rows has a different min and max. Signed
+/// types hold a negative value; string and binary values sort differently by
+/// bytes than by the numbers they spell.
+fn seed_test_array(data_type: &DataType) -> ArrayRef {
+    use arrow::datatypes::i256;
+    use arrow_array::{
+        BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
+        Float16Array, LargeBinaryArray, LargeStringArray,
+    };
+    use half::f16;
+
+    const STRINGS: [Option<&str>; 10] = [
+        Some("7"),
+        None,
+        Some("10"),
+        Some("9"),
+        Some("0"),
+        Some("5"),
+        None,
+        Some("30"),
+        Some("8"),
+        Some("100"),
+    ];
+    let signed = matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    );
+    let ints: Vec<Option<i64>> = [7, -1, if signed { -4 } else { 2 }, 9, 0, 5, -1, 3, 8, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(row, value)| (row != 1 && row != 6).then_some(value))
+        .collect();
+    let bytes = |s: Option<&'static str>| s.map(str::as_bytes);
+    match data_type {
+        DataType::Boolean => Arc::new(BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+        ])),
+        DataType::Float16 => Arc::new(Float16Array::from(
+            ints.iter()
+                .map(|v| v.map(|v| f16::from_f32(v as f32 + 0.5)))
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Utf8 => Arc::new(StringArray::from(STRINGS.to_vec())),
+        DataType::LargeUtf8 => Arc::new(LargeStringArray::from(STRINGS.to_vec())),
+        DataType::Binary => Arc::new(BinaryArray::from(
+            STRINGS.iter().map(|s| bytes(*s)).collect::<Vec<_>>(),
+        )),
+        DataType::LargeBinary => Arc::new(LargeBinaryArray::from(
+            STRINGS.iter().map(|s| bytes(*s)).collect::<Vec<_>>(),
+        )),
+        DataType::FixedSizeBinary(4) => Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [
+                    Some([0x7f, 0, 0, 0]),
+                    None,
+                    Some([0x80, 0, 0, 0]),
+                    Some([0x01, 0xff, 0, 0]),
+                    Some([0, 0, 0, 9]),
+                    Some([0xff, 0, 0, 0]),
+                    None,
+                    Some([0, 1, 0, 0]),
+                    Some([0x10, 0, 0, 1]),
+                    Some([0x10, 0, 0, 0]),
+                ]
+                .into_iter(),
+                4,
+            )
+            .unwrap(),
+        ),
+        DataType::Decimal128(precision, scale) => Arc::new(
+            Decimal128Array::from(
+                ints.iter()
+                    .map(|v| v.map(|v| v as i128 * 12_345))
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .unwrap(),
+        ),
+        DataType::Decimal256(precision, scale) => Arc::new(
+            Decimal256Array::from(
+                ints.iter()
+                    .map(|v| v.map(|v| i256::from_i128(v as i128 * 12_345)))
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .unwrap(),
+        ),
+        _ => {
+            let source: ArrayRef = Arc::new(arrow_array::Int64Array::from(ints));
+            // Arrow casts Date32 and Time32 only from 32-bit integers.
+            let source = if matches!(data_type, DataType::Date32 | DataType::Time32(_)) {
+                arrow::compute::cast(&source, &DataType::Int32).unwrap()
+            } else {
+                source
+            };
+            let cast = arrow::compute::cast(&source, data_type).unwrap();
+            assert_eq!(cast.null_count(), 2, "{data_type}");
+            cast
+        }
+    }
+}
+
+/// Min and max of the non-null values of `values` by `ScalarValue` ordering;
+/// both null when every value is null.
+fn expected_min_max(values: &ArrayRef) -> (ScalarValue, ScalarValue) {
+    let mut non_null = (0..values.len())
+        .filter(|&row| values.is_valid(row))
+        .map(|row| ScalarValue::try_from_array(values, row).unwrap());
+    let Some(first) = non_null.next() else {
+        let null = ScalarValue::try_from(values.data_type()).unwrap();
+        return (null.clone(), null);
+    };
+    non_null.fold((first.clone(), first), |(min, max), value| {
+        let below_min = value.partial_cmp(&min).expect("comparable") == std::cmp::Ordering::Less;
+        let above_max = value.partial_cmp(&max).expect("comparable") == std::cmp::Ordering::Greater;
+        (
+            if below_min { value.clone() } else { min },
+            if above_max { value } else { max },
+        )
+    })
+}
+
+#[test]
+fn test_zone_map_seed_writer_supports_rejects_list() {
+    let list = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+    assert!(!ZoneMapSeedWriter::supports(&list));
+}
+
+#[test]
+fn test_zone_map_seed_writer_v0_format_and_nan_marker() {
+    let mut writer = ZoneMapSeedWriter::new("f", 4, DataType::Float64)
+        .unwrap()
+        .with_version(ZoneMapSeedVersion::V0);
+    assert_eq!(writer.required_feature_flags(), 0);
+
+    // Zone 0: finite + negative NaN + null -> V0 keeps ordinary min, writes max = +NaN.
+    // Zone 1: all positive NaNs -> V0 has null min, max = +NaN.
+    // Zone 2: finite only -> V0 keeps ordinary min and max.
+    let values: ArrayRef = Arc::new(Float64Array::from(vec![
+        Some(1.0),
+        Some(5.0),
+        Some(-f64::NAN),
+        None,
+        Some(f64::NAN),
+        Some(f64::NAN),
+        Some(f64::NAN),
+        Some(f64::NAN),
+        Some(10.0),
+        Some(20.0),
+    ]));
+    writer.observe_batch(&values).unwrap();
+    let bytes = writer.finish().unwrap().expect("should produce bytes");
+
+    let reader =
+        arrow_ipc::reader::FileReader::try_new(std::io::Cursor::new(bytes.as_ref()), None).unwrap();
+    let schema = reader.schema();
+    assert!(
+        !schema.metadata.contains_key(SEED_VERSION_META_KEY),
+        "V0 seed must omit version metadata"
+    );
+    assert!(
+        schema.field_with_name("negative_nan_count").is_err(),
+        "V0 seed must omit negative_nan_count"
+    );
+    assert_eq!(schema.fields().len(), 5);
+    assert!(schema.metadata.contains_key(SEED_NULL_BITMAP_META_KEY));
+
+    let (zones, null_bitmap) = ZoneMapSeedWriter::deserialize_seed(3, &bytes).unwrap();
+    assert_eq!(zones.len(), 3);
+    assert_eq!(zones[0].min, ScalarValue::Float64(Some(1.0)));
+    assert!(ZoneMapIndex::scalar_is_nan(&zones[0].max));
+    assert!(!ZoneMapIndex::scalar_is_negative_nan(&zones[0].max));
+    assert_eq!(zones[0].null_count, 1);
+    assert_eq!(zones[0].nan_count, 1);
+    assert_eq!(zones[0].negative_nan_count, None);
+
+    assert_eq!(zones[1].min, ScalarValue::Float64(None));
+    assert!(ZoneMapIndex::scalar_is_nan(&zones[1].max));
+    assert_eq!(zones[1].nan_count, 4);
+    assert_eq!(zones[1].negative_nan_count, None);
+
+    assert_eq!(zones[2].min, ScalarValue::Float64(Some(10.0)));
+    assert_eq!(zones[2].max, ScalarValue::Float64(Some(20.0)));
+    assert_eq!(zones[2].nan_count, 0);
+    assert_eq!(zones[2].negative_nan_count, None);
+
+    let bitmap = null_bitmap.expect("null bitmap should be recorded by default");
+    assert_eq!(bitmap.len(), 1);
+    assert!(bitmap.contains(3));
+
+    // Disabling null positions omits SEED_NULL_BITMAP_META_KEY in V0 as well.
+    let mut no_pos = ZoneMapSeedWriter::new("s", 4, DataType::Utf8)
+        .unwrap()
+        .with_version(ZoneMapSeedVersion::V0)
+        .with_null_positions(false);
+    let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("z")]));
+    no_pos.observe_batch(&strings).unwrap();
+    let no_pos_bytes = no_pos.finish().unwrap().expect("should produce bytes");
+    let (s_zones, s_bitmap) = ZoneMapSeedWriter::deserialize_seed(4, &no_pos_bytes).unwrap();
+    assert_eq!(s_zones.len(), 1);
+    assert_eq!(s_zones[0].min, ScalarValue::Utf8(Some("a".into())));
+    assert_eq!(s_zones[0].max, ScalarValue::Utf8(Some("z".into())));
+    assert_eq!(s_zones[0].null_count, 1);
+    assert_eq!(s_zones[0].negative_nan_count, None);
+    assert_eq!(s_bitmap, None);
 }
 
 /// Seeds produced for fragments that contain null values must carry a null
@@ -2726,7 +3471,7 @@ async fn test_update_with_seeds_propagates_null_bitmap() {
     .await
     .unwrap();
     assert!(
-        index.null_rows.is_some(),
+        index.has_null_bitmap(),
         "initial index must have null bitmap"
     );
 
@@ -2776,8 +3521,9 @@ async fn test_update_with_seeds_propagates_null_bitmap() {
 
     // The updated index must have a null bitmap covering both fragments.
     let null_rows = updated_index
-        .null_rows
-        .as_ref()
+        .load_null_rows(None)
+        .await
+        .unwrap()
         .expect("updated index must have null bitmap");
 
     // Fragment 0: nulls at offsets 0 and 2
@@ -2855,7 +3601,7 @@ async fn test_update_with_seeds_legacy_index_keeps_null_rows_none() {
         )
         .unwrap(),
     );
-    assert!(legacy_index.null_rows.is_none());
+    assert!(!legacy_index.has_null_bitmap());
 
     // Build a seed for fragment 1 with known null positions.
     let rows_per_zone = 10u64;
@@ -2901,7 +3647,7 @@ async fn test_update_with_seeds_legacy_index_keeps_null_rows_none() {
     .unwrap();
 
     assert!(
-        updated.null_rows.is_none(),
+        !updated.has_null_bitmap(),
         "updating a legacy index must not fabricate a null bitmap: \
          the old fragment's null positions were never tracked"
     );
@@ -3029,7 +3775,7 @@ async fn test_merge_modern_and_legacy_index_drops_null_bitmap() {
     .unwrap();
 
     assert!(
-        merged.null_rows.is_none(),
+        !merged.has_null_bitmap(),
         "merging a modern index with a legacy index must drop the null bitmap: \
          the legacy fragment's null positions are unknown"
     );
@@ -3398,7 +4144,7 @@ async fn test_equals_nan_payload_targets() {
         "a -NaN target keeps a zone with negative NaNs regardless of payload"
     );
     let legacy = f32_zone_legacy(&only_neg);
-    let query = SargableQuery::IsIn(vec![ScalarValue::Float32(Some(pos_big))]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Float32Array::from(vec![pos_big])));
     assert!(
         index.evaluate_zone_against_query(&legacy, &query).unwrap(),
         "an unknown sign split stays conservative for NaN targets"
@@ -3757,6 +4503,7 @@ async fn train_and_load_fsl(rows: Vec<Vec<Option<f32>>>, list_size: i32) -> Arc<
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(4)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -3802,24 +4549,24 @@ async fn test_fsl_zonemap_conservative_equals() {
         2,
     )
     .await;
-    assert_eq!(index.zones.len(), 2);
+    assert_eq!(index.zones().len(), 2);
     // min/max are null for nested types
-    assert!(index.zones[0].min.is_null());
-    assert!(index.zones[0].max.is_null());
-    assert_eq!(index.zones[0].null_count, 0);
-    assert_eq!(index.zones[0].nan_count, 0);
+    assert!(index.zones()[0].min.is_null());
+    assert!(index.zones()[0].max.is_null());
+    assert_eq!(index.zones()[0].null_count, 0);
+    assert_eq!(index.zones()[0].nan_count, 0);
 
     // Non-null Equals: conservative — neither zone is pruned
     let q = SargableQuery::Equals(fsl_scalar(vec![Some(100.0), Some(200.0)]));
     assert!(
         index
-            .evaluate_zone_against_query(&index.zones[0], &q)
+            .evaluate_zone_against_query(&index.zones()[0], &q)
             .unwrap(),
         "non-null Equals on nested type is conservative"
     );
     assert!(
         index
-            .evaluate_zone_against_query(&index.zones[1], &q)
+            .evaluate_zone_against_query(&index.zones()[1], &q)
             .unwrap(),
         "non-null Equals on nested type is conservative"
     );
@@ -3828,13 +4575,13 @@ async fn test_fsl_zonemap_conservative_equals() {
     let q_null = SargableQuery::IsNull();
     assert!(
         !index
-            .evaluate_zone_against_query(&index.zones[0], &q_null)
+            .evaluate_zone_against_query(&index.zones()[0], &q_null)
             .unwrap(),
         "IsNull pruned when null_count=0"
     );
     assert!(
         !index
-            .evaluate_zone_against_query(&index.zones[1], &q_null)
+            .evaluate_zone_against_query(&index.zones()[1], &q_null)
             .unwrap(),
         "IsNull pruned when null_count=0"
     );
@@ -3877,6 +4624,7 @@ async fn test_fsl_zonemap_null_list() {
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(4)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -3890,14 +4638,14 @@ async fn test_fsl_zonemap_null_list() {
     .await
     .unwrap();
 
-    assert_eq!(index.zones.len(), 1);
-    assert_eq!(index.zones[0].null_count, 1, "one null list");
+    assert_eq!(index.zones().len(), 1);
+    assert_eq!(index.zones()[0].null_count, 1, "one null list");
 
     // IsNull should match
     let q = SargableQuery::IsNull();
     assert!(
         index
-            .evaluate_zone_against_query(&index.zones[0], &q)
+            .evaluate_zone_against_query(&index.zones()[0], &q)
             .unwrap()
     );
 
@@ -3910,7 +4658,7 @@ async fn test_fsl_zonemap_null_list() {
     let q2 = SargableQuery::Equals(null_scalar);
     assert!(
         index
-            .evaluate_zone_against_query(&index.zones[0], &q2)
+            .evaluate_zone_against_query(&index.zones()[0], &q2)
             .unwrap()
     );
 }
@@ -3932,22 +4680,25 @@ async fn test_fsl_zonemap_is_in_conservative() {
         2,
     )
     .await;
-    assert_eq!(index.zones.len(), 2);
+    assert_eq!(index.zones().len(), 2);
 
     // IsIn with non-null values: conservative — neither zone is pruned
-    let q = SargableQuery::IsIn(vec![
-        fsl_scalar(vec![Some(4.0), Some(5.0)]),
-        fsl_scalar(vec![Some(100.0), Some(200.0)]),
-    ]);
+    let q = SargableQuery::IsIn(
+        ScalarValue::iter_to_array([
+            fsl_scalar(vec![Some(4.0), Some(5.0)]),
+            fsl_scalar(vec![Some(100.0), Some(200.0)]),
+        ])
+        .unwrap(),
+    );
     assert!(
         index
-            .evaluate_zone_against_query(&index.zones[0], &q)
+            .evaluate_zone_against_query(&index.zones()[0], &q)
             .unwrap(),
         "IsIn with non-null values is conservative for nested types"
     );
     assert!(
         index
-            .evaluate_zone_against_query(&index.zones[1], &q)
+            .evaluate_zone_against_query(&index.zones()[1], &q)
             .unwrap(),
         "IsIn with non-null values is conservative for nested types"
     );
@@ -3994,6 +4745,7 @@ async fn test_fsl_zonemap_all_null_zone() {
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(4)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -4007,14 +4759,14 @@ async fn test_fsl_zonemap_all_null_zone() {
     .await
     .unwrap();
 
-    assert_eq!(index.zones[0].null_count, 2);
-    assert!(index.zones[0].min.is_null(), "all-null zone: min is null");
+    assert_eq!(index.zones()[0].null_count, 2);
+    assert!(index.zones()[0].min.is_null(), "all-null zone: min is null");
 
     // When every row is null (null_count == zone length), a non-null query is pruned.
     let q = SargableQuery::Equals(fsl_scalar(vec![Some(1.0), Some(2.0)]));
     assert!(
         !index
-            .evaluate_zone_against_query(&index.zones[0], &q)
+            .evaluate_zone_against_query(&index.zones()[0], &q)
             .unwrap(),
         "all-null zone (null_count == length) is pruned for non-null target"
     );
@@ -4023,7 +4775,7 @@ async fn test_fsl_zonemap_all_null_zone() {
     let q_range = SargableQuery::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
     assert!(
         !index
-            .evaluate_zone_against_query(&index.zones[0], &q_range)
+            .evaluate_zone_against_query(&index.zones()[0], &q_range)
             .unwrap(),
         "all-null zone is pruned for Range query"
     );
@@ -4062,6 +4814,7 @@ async fn test_struct_zonemap_null_tracking() {
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(10)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -4076,16 +4829,16 @@ async fn test_struct_zonemap_null_tracking() {
     .await
     .unwrap();
 
-    assert_eq!(index.zones.len(), 1);
-    assert_eq!(index.zones[0].null_count, 0, "no null struct rows");
-    assert_eq!(index.zones[0].nan_count, 0);
-    assert!(index.zones[0].min.is_null());
-    assert!(index.zones[0].max.is_null());
+    assert_eq!(index.zones().len(), 1);
+    assert_eq!(index.zones()[0].null_count, 0, "no null struct rows");
+    assert_eq!(index.zones()[0].nan_count, 0);
+    assert!(index.zones()[0].min.is_null());
+    assert!(index.zones()[0].max.is_null());
 
     // IsNull: no null rows → zone is pruned
     assert!(
         !index
-            .evaluate_zone_against_query(&index.zones[0], &SargableQuery::IsNull())
+            .evaluate_zone_against_query(&index.zones()[0], &SargableQuery::IsNull())
             .unwrap()
     );
 
@@ -4093,7 +4846,7 @@ async fn test_struct_zonemap_null_tracking() {
     assert!(
         index
             .evaluate_zone_against_query(
-                &index.zones[0],
+                &index.zones()[0],
                 &SargableQuery::Equals(SV::Int32(Some(99)))
             )
             .unwrap()
@@ -4141,6 +4894,7 @@ async fn test_list_zonemap_null_tracking() {
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(10)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -4155,8 +4909,8 @@ async fn test_list_zonemap_null_tracking() {
     .await
     .unwrap();
 
-    assert_eq!(index.zones.len(), 1);
-    assert_eq!(index.zones[0].null_count, 1, "one null list row");
+    assert_eq!(index.zones().len(), 1);
+    assert_eq!(index.zones()[0].null_count, 1, "one null list row");
     // min/max are typed null ScalarValues for nested types
 
     // IsNull search: the null bitmap is populated during training so
@@ -4395,6 +5149,7 @@ async fn test_list_zonemap_training_ignores_child_nulls() {
         stream,
         test_store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(10)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -4408,10 +5163,10 @@ async fn test_list_zonemap_training_ignores_child_nulls() {
     )
     .await
     .unwrap();
-    assert_eq!(index.zones.len(), 1);
-    assert_eq!(index.zones[0].null_count, 1, "only the null list row");
-    assert_eq!(index.zones[0].nan_count, 0);
-    assert!(index.zones[0].min.is_null() && index.zones[0].max.is_null());
+    assert_eq!(index.zones().len(), 1);
+    assert_eq!(index.zones()[0].null_count, 1, "only the null list row");
+    assert_eq!(index.zones()[0].nan_count, 0);
+    assert!(index.zones()[0].min.is_null() && index.zones()[0].max.is_null());
 
     let mut exact_nulls = RowAddrTreeMap::new();
     exact_nulls.insert(0);
@@ -4425,7 +5180,7 @@ async fn test_list_zonemap_training_ignores_child_nulls() {
     assert!(
         index
             .evaluate_zone_against_query(
-                &index.zones[0],
+                &index.zones()[0],
                 &SargableQuery::Equals(SV::Int32(Some(99)))
             )
             .unwrap()
@@ -4506,7 +5261,7 @@ async fn test_eval_nan_sign_split() {
     assert!(eval(&pos, &eq_pos));
     assert!(!eval(&pos, &eq_neg));
     assert!(eval(&unknown, &eq_pos) && eval(&unknown, &eq_neg));
-    let in_neg = SargableQuery::IsIn(vec![ScalarValue::Float64(Some(-f64::NAN))]);
+    let in_neg = SargableQuery::IsIn(Arc::new(arrow_array::Float64Array::from(vec![-f64::NAN])));
     assert!(eval(&neg, &in_neg));
     assert!(!eval(&pos, &in_neg));
 }
@@ -4584,17 +5339,17 @@ async fn test_index_file_v1_round_trip_keeps_bounds_and_sign_split() {
     .await;
     assert_eq!(index.version(), ZoneMapIndexVersion::V1);
     // rows_per_zone = 2: [1.0, -NaN], [3.0, 4.0], [+NaN, +inf].
-    assert_eq!(index.zones.len(), 3);
-    assert_eq!(index.zones[0].min, ScalarValue::Float64(Some(1.0)));
-    assert_eq!(index.zones[0].max, ScalarValue::Float64(Some(1.0)));
-    assert_eq!(index.zones[0].nan_count, 1);
-    assert_eq!(index.zones[0].negative_nan_count, Some(1));
+    assert_eq!(index.zones().len(), 3);
+    assert_eq!(index.zones()[0].min, ScalarValue::Float64(Some(1.0)));
+    assert_eq!(index.zones()[0].max, ScalarValue::Float64(Some(1.0)));
+    assert_eq!(index.zones()[0].nan_count, 1);
+    assert_eq!(index.zones()[0].negative_nan_count, Some(1));
     // The split is known: no positive NaN sorts above 2.0 here, so x > 2
     // is decided by the ordinary bounds alone.
     assert!(
         index
             .evaluate_zone_against_query(
-                &index.zones[0],
+                &index.zones()[0],
                 &range_q(std::ops::Bound::Unbounded, std::ops::Bound::Included(0.0))
             )
             .unwrap()
@@ -4602,24 +5357,24 @@ async fn test_index_file_v1_round_trip_keeps_bounds_and_sign_split() {
     assert!(
         !index
             .evaluate_zone_against_query(
-                &index.zones[0],
+                &index.zones()[0],
                 &range_q(std::ops::Bound::Excluded(2.0), std::ops::Bound::Unbounded)
             )
             .unwrap()
     );
-    assert!(ZoneMapIndex::zone_has_finite_extrema(&index.zones[1]));
-    assert_eq!(index.zones[1].negative_nan_count, Some(0));
+    assert!(ZoneMapIndex::zone_has_finite_extrema(&index.zones()[1]));
+    assert_eq!(index.zones()[1].negative_nan_count, Some(0));
     // Infinities are ordinary bounds; NaNs are counted, not marked.
     assert_eq!(
-        index.zones[2].min,
+        index.zones()[2].min,
         ScalarValue::Float64(Some(f64::INFINITY))
     );
     assert_eq!(
-        index.zones[2].max,
+        index.zones()[2].max,
         ScalarValue::Float64(Some(f64::INFINITY))
     );
-    assert_eq!(index.zones[2].nan_count, 1);
-    assert_eq!(index.zones[2].negative_nan_count, Some(0));
+    assert_eq!(index.zones()[2].nan_count, 1);
+    assert_eq!(index.zones()[2].negative_nan_count, Some(0));
 
     // The file carries the version 1 schema.
     let reader = index.store.open_index_file(ZONEMAP_FILENAME).await.unwrap();
@@ -5011,7 +5766,12 @@ fn test_reuse_rejects_missing_bounds_but_accepts_all_null_records() {
 
     fn seed_from_records(records: &[ZoneMapStatistics]) -> FragmentSeed {
         use arrow_ipc::writer::FileWriter;
-        let batch = ZoneMapSeedWriter::seed_batch_from_zones(records, &DataType::Int32).unwrap();
+        let batch = ZoneMapSeedWriter::seed_batch_from_zones(
+            records,
+            &DataType::Int32,
+            ZoneMapSeedVersion::V1,
+        )
+        .unwrap();
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut writer = FileWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
@@ -5272,15 +6032,15 @@ async fn test_index_file_v0_read_keeps_legacy_contract() {
     .unwrap();
     assert_eq!(index.version(), ZoneMapIndexVersion::V0);
     assert_eq!(index.rows_per_zone, 2);
-    assert!(ZoneMapIndex::scalar_is_nan(&index.zones[0].max));
-    assert_eq!(index.zones[0].negative_nan_count, None);
-    assert_eq!(index.zones[1].negative_nan_count, Some(0));
+    assert!(ZoneMapIndex::scalar_is_nan(&index.zones()[0].max));
+    assert_eq!(index.zones()[0].negative_nan_count, None);
+    assert_eq!(index.zones()[1].negative_nan_count, Some(0));
     // Unknown split: both signs stay possible, so x > 2 keeps the zone
     // even though its hidden ordinary max is 1.0.
     assert!(
         index
             .evaluate_zone_against_query(
-                &index.zones[0],
+                &index.zones()[0],
                 &range_q(std::ops::Bound::Excluded(2.0), std::ops::Bound::Unbounded)
             )
             .unwrap()
@@ -5288,7 +6048,7 @@ async fn test_index_file_v0_read_keeps_legacy_contract() {
     assert!(
         index
             .evaluate_zone_against_query(
-                &index.zones[0],
+                &index.zones()[0],
                 &range_q(std::ops::Bound::Unbounded, std::ops::Bound::Included(0.0))
             )
             .unwrap()
@@ -5443,9 +6203,11 @@ async fn test_unsupported_index_version_is_refused() {
 async fn test_merge_keeps_source_version_and_refuses_mixed_versions() {
     let v1_a = train_and_load::<Float64Type>(vec![vec![Some(1.0), Some(-f64::NAN)]]).await;
     let mut v1_b = train_and_load::<Float64Type>(vec![vec![Some(3.0), Some(4.0)]]).await;
-    for zone in &mut Arc::get_mut(&mut v1_b).unwrap().zones {
-        zone.bound.fragment_id = 1;
-    }
+    Arc::get_mut(&mut v1_b).unwrap().mutate_zones(|zones| {
+        for zone in zones {
+            zone.bound.fragment_id = 1;
+        }
+    });
     let tmpdir_a = TempObjDir::default();
     let store_a = local_store(&tmpdir_a);
     write_v0_float_zonemap(
@@ -5492,10 +6254,10 @@ async fn test_merge_keeps_source_version_and_refuses_mixed_versions() {
     )
     .await
     .unwrap();
-    assert_eq!(merged.zones.len(), 2);
-    assert!(ZoneMapIndex::scalar_is_nan(&merged.zones[0].max));
-    assert_eq!(merged.zones[0].negative_nan_count, None);
-    assert_eq!(merged.zones[1].negative_nan_count, Some(0));
+    assert_eq!(merged.zones().len(), 2);
+    assert!(ZoneMapIndex::scalar_is_nan(&merged.zones()[0].max));
+    assert_eq!(merged.zones()[0].negative_nan_count, None);
+    assert_eq!(merged.zones()[1].negative_nan_count, Some(0));
 
     // Version 1 + version 1 -> version 1.
     let dest_tmpdir = TempObjDir::default();
@@ -5517,9 +6279,9 @@ async fn test_merge_keeps_source_version_and_refuses_mixed_versions() {
     )
     .await
     .unwrap();
-    assert_eq!(merged.zones.len(), 2);
-    assert_eq!(merged.zones[0].max, ScalarValue::Float64(Some(1.0)));
-    assert_eq!(merged.zones[0].negative_nan_count, Some(1));
+    assert_eq!(merged.zones().len(), 2);
+    assert_eq!(merged.zones()[0].max, ScalarValue::Float64(Some(1.0)));
+    assert_eq!(merged.zones()[0].negative_nan_count, Some(1));
 
     // Mixed versions are refused before any write, in either order.
     let dest_tmpdir = TempObjDir::default();
@@ -5561,6 +6323,7 @@ async fn train_float_index_in(
         add_row_addr(stream),
         store.as_ref(),
         Some(ZoneMapIndexBuilderParams::new(rows_per_zone)),
+        &NoopIndexBuildProgress,
     )
     .await
     .unwrap();
@@ -5601,10 +6364,10 @@ async fn test_negative_nan_range_keeps_zones_holding_negative_nans() {
         ],
     )
     .await;
-    assert_eq!(index.zones.len(), 3);
-    assert_eq!(index.zones[0].negative_nan_count, Some(1));
-    assert_eq!(index.zones[1].negative_nan_count, Some(0));
-    assert_eq!(index.zones[2].nan_count, 0);
+    assert_eq!(index.zones().len(), 3);
+    assert_eq!(index.zones()[0].negative_nan_count, Some(1));
+    assert_eq!(index.zones()[1].negative_nan_count, Some(0));
+    assert_eq!(index.zones()[2].nan_count, 0);
 
     let query = SargableQuery::Range(
         Bound::Unbounded,
@@ -5639,9 +6402,11 @@ async fn test_negative_nan_range_is_conservative_in_version_0() {
     .await;
     let index_mut = Arc::get_mut(&mut index).unwrap();
     index_mut.version = ZoneMapIndexVersion::V0;
-    for zone in index_mut.zones.iter_mut() {
-        zone.negative_nan_count = None;
-    }
+    index_mut.mutate_zones(|zones| {
+        for zone in zones.iter_mut() {
+            zone.negative_nan_count = None;
+        }
+    });
 
     let query = SargableQuery::Range(
         Bound::Unbounded,
@@ -5672,7 +6437,7 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
         vec![Some(f64::NAN), Some(f64::NAN), Some(5.0)],
     )
     .await;
-    assert_eq!(source.zones[0].nan_count, 2);
+    assert_eq!(source.zones()[0].nan_count, 2);
     let source_mut = Arc::get_mut(&mut source).unwrap();
     source_mut.fri = Some(Arc::new(TestRemapper::new([(2, new_row)])));
     let dest_tmpdir = TempObjDir::default();
@@ -5694,7 +6459,7 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     let mut source =
         train_float_index_in(local_store(&tmpdir), 3, vec![None, Some(5.0), Some(6.0)]).await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     source_mut.fri = Some(Arc::new(TestRemapper::new([
         (1, new_row),
         (2, new_row + 1),
@@ -5716,7 +6481,7 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     let tmpdir = TempObjDir::default();
     let mut source =
         train_float_index_in(local_store(&tmpdir), 3, vec![None, Some(5.0), Some(6.0)]).await;
-    assert!(source.null_rows.is_some());
+    assert!(source.has_null_bitmap());
     let source_mut = Arc::get_mut(&mut source).unwrap();
     source_mut.fri = Some(Arc::new(TestRemapper::new([
         (1, new_row),
@@ -5740,20 +6505,20 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     )
     .await
     .unwrap();
-    assert_eq!(merged.zones.len(), 1);
-    assert_eq!(merged.zones[0].bound.length, 2);
-    assert_eq!(merged.zones[0].null_count, 0);
-    assert_eq!(merged.zones[0].nan_count, 0);
-    assert_eq!(merged.zones[0].negative_nan_count, Some(0));
+    assert_eq!(merged.zones().len(), 1);
+    assert_eq!(merged.zones()[0].bound.length, 2);
+    assert_eq!(merged.zones()[0].null_count, 0);
+    assert_eq!(merged.zones()[0].nan_count, 0);
+    assert_eq!(merged.zones()[0].negative_nan_count, Some(0));
 
     // An all-null zone narrowed without a bitmap: every surviving row is
     // a null, so the run's count is its own length and the merge is
     // persisted as version 1 rather than forced into a rebuild.
     let tmpdir = TempObjDir::default();
     let mut source = train_float_index_in(local_store(&tmpdir), 3, vec![None, None, None]).await;
-    assert_eq!(source.zones[0].null_count, 3);
+    assert_eq!(source.zones()[0].null_count, 3);
     let source_mut = Arc::get_mut(&mut source).unwrap();
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     source_mut.fri = Some(Arc::new(TestRemapper::new([
         (1, new_row),
         (2, new_row + 1),
@@ -5776,15 +6541,16 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     )
     .await
     .unwrap();
-    assert_eq!(merged.zones.len(), 1);
-    assert_eq!(merged.zones[0].bound.length, 2);
+    assert_eq!(merged.zones().len(), 1);
+    assert_eq!(merged.zones()[0].bound.length, 2);
     assert_eq!(
-        merged.zones[0].null_count, 2,
+        merged.zones()[0].null_count,
+        2,
         "the run's null count is its own length"
     );
-    assert_eq!(merged.zones[0].nan_count, 0);
-    assert_eq!(merged.zones[0].negative_nan_count, Some(0));
-    assert!(merged.zones[0].min.is_null() && merged.zones[0].max.is_null());
+    assert_eq!(merged.zones()[0].nan_count, 0);
+    assert_eq!(merged.zones()[0].negative_nan_count, Some(0));
+    assert!(merged.zones()[0].min.is_null() && merged.zones()[0].max.is_null());
     assert_eq!(
         merged
             .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
@@ -5826,9 +6592,9 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     )
     .await
     .unwrap();
-    assert_eq!(merged.zones[0].bound.length, 3);
-    assert_eq!(merged.zones[0].nan_count, 2);
-    assert_eq!(merged.zones[0].negative_nan_count, Some(1));
+    assert_eq!(merged.zones()[0].bound.length, 3);
+    assert_eq!(merged.zones()[0].nan_count, 2);
+    assert_eq!(merged.zones()[0].negative_nan_count, Some(1));
 }
 
 /// Destination runs outside the output's fragments are dropped before
@@ -5857,7 +6623,7 @@ async fn test_merge_ignores_inexact_runs_outside_the_fragment_filter() {
     )
     .await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     // Offset 2 alone to fragment 3 (narrowed, NaNs lost), offset 4 alone
     // to fragment 5 (mixed-null singleton without positions), and the
     // whole third zone to fragment 4.
@@ -5887,12 +6653,12 @@ async fn test_merge_ignores_inexact_runs_outside_the_fragment_filter() {
     )
     .await
     .unwrap();
-    assert_eq!(merged.zones.len(), 1);
-    assert_eq!(merged.zones[0].bound.fragment_id, 4);
-    assert_eq!(merged.zones[0].bound.length, 3);
-    assert_eq!(merged.zones[0].min, ScalarValue::Float64(Some(1.0)));
-    assert_eq!(merged.zones[0].max, ScalarValue::Float64(Some(3.0)));
-    assert_eq!(merged.zones[0].negative_nan_count, Some(0));
+    assert_eq!(merged.zones().len(), 1);
+    assert_eq!(merged.zones()[0].bound.fragment_id, 4);
+    assert_eq!(merged.zones()[0].bound.length, 3);
+    assert_eq!(merged.zones()[0].min, ScalarValue::Float64(Some(1.0)));
+    assert_eq!(merged.zones()[0].max, ScalarValue::Float64(Some(3.0)));
+    assert_eq!(merged.zones()[0].negative_nan_count, Some(0));
     // The same excluded runs still refuse the merge once they are kept.
     let dest_tmpdir = TempObjDir::default();
     let dest_store = local_store(&dest_tmpdir);
@@ -5954,7 +6720,7 @@ async fn test_update_with_seeds_scans_invalid_version_0_records() {
         }
     }
     let mut v1 = train_and_load::<Float64Type>(vec![vec![Some(1.0), Some(2.0)]]).await;
-    Arc::get_mut(&mut v1).unwrap().null_rows = None;
+    Arc::get_mut(&mut v1).unwrap().null_rows = NullRowsState::Absent;
     let dest_tmpdir = TempObjDir::default();
     let dest_store = local_store(&dest_tmpdir);
     // null_count 2 in a record of length 1.
@@ -6036,12 +6802,12 @@ async fn test_update_keeps_file_version() {
     )
     .await
     .unwrap();
-    assert_eq!(updated.zones.len(), 2);
-    assert_eq!(updated.zones[1].bound.fragment_id, 1);
-    assert_eq!(updated.zones[1].nan_count, 1);
+    assert_eq!(updated.zones().len(), 2);
+    assert_eq!(updated.zones()[1].bound.fragment_id, 1);
+    assert_eq!(updated.zones()[1].nan_count, 1);
     // Written under the version 0 contract: marker max, split unknown.
-    assert!(ZoneMapIndex::scalar_is_nan(&updated.zones[1].max));
-    assert_eq!(updated.zones[1].negative_nan_count, None);
+    assert!(ZoneMapIndex::scalar_is_nan(&updated.zones()[1].max));
+    assert_eq!(updated.zones()[1].negative_nan_count, None);
     assert!(
         ZoneMapIndex::load(
             dest_store,
@@ -6072,9 +6838,9 @@ async fn test_update_keeps_file_version() {
     )
     .await
     .unwrap();
-    assert_eq!(updated.zones.len(), 2);
-    assert_eq!(updated.zones[1].max, ScalarValue::Float64(Some(7.0)));
-    assert_eq!(updated.zones[1].negative_nan_count, Some(1));
+    assert_eq!(updated.zones().len(), 2);
+    assert_eq!(updated.zones()[1].max, ScalarValue::Float64(Some(7.0)));
+    assert_eq!(updated.zones()[1].negative_nan_count, Some(1));
 }
 
 /// The low-level update adds the stream's zones beside the existing
@@ -6086,8 +6852,15 @@ async fn test_update_is_additive_for_a_partially_fed_fragment() {
     use arrow::datatypes::Int32Type;
 
     let index = train_and_load::<Int32Type>(vec![vec![None, Some(2), Some(3), Some(4)]]).await;
-    assert_eq!(index.zones.len(), 2);
-    assert!(index.null_rows.as_ref().unwrap().contains(0));
+    assert_eq!(index.zones().len(), 2);
+    assert!(
+        index
+            .load_null_rows(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(0)
+    );
 
     let schema = Arc::new(Schema::new(vec![
         Field::new(VALUE_COLUMN_NAME, DataType::Int32, true),
@@ -6122,12 +6895,12 @@ async fn test_update_is_additive_for_a_partially_fed_fragment() {
     .unwrap();
 
     let layout: Vec<(u64, u64, usize)> = updated
-        .zones
+        .zones()
         .iter()
         .map(|z| (z.bound.fragment_id, z.bound.start, z.bound.length))
         .collect();
     assert_eq!(layout, vec![(0, 0, 2), (0, 2, 2), (0, 4, 2), (0, 6, 2)]);
-    let nulls = updated.null_rows.as_ref().unwrap();
+    let nulls = updated.load_null_rows(None).await.unwrap().unwrap();
     assert!(
         nulls.contains(0) && nulls.contains(5),
         "old and new null positions"
@@ -6228,7 +7001,7 @@ async fn test_update_with_seeds_version_admission() {
     // seeds never do), so the reference is one without a bitmap: with a
     // bitmap the positions would be required and the seeds scanned.
     let mut v1 = train_and_load::<Float64Type>(vec![vec![Some(1.0), Some(2.0)]]).await;
-    Arc::get_mut(&mut v1).unwrap().null_rows = None;
+    Arc::get_mut(&mut v1).unwrap().null_rows = NullRowsState::Absent;
     let dest_tmpdir = TempObjDir::default();
     let dest_store = local_store(&dest_tmpdir);
     assert!(
@@ -6253,14 +7026,14 @@ async fn test_update_with_seeds_version_admission() {
     )
     .await
     .unwrap();
-    assert_eq!(updated.zones.len(), 3);
-    assert_eq!(updated.zones[1].bound.fragment_id, 1);
-    assert_eq!(updated.zones[1].max, ScalarValue::Float64(Some(6.0)));
-    assert_eq!(updated.zones[1].negative_nan_count, Some(0));
-    assert_eq!(updated.zones[2].bound.fragment_id, 2);
-    assert_eq!(updated.zones[2].max, ScalarValue::Float64(Some(5.0)));
-    assert_eq!(updated.zones[2].nan_count, 1);
-    assert_eq!(updated.zones[2].negative_nan_count, Some(1));
+    assert_eq!(updated.zones().len(), 3);
+    assert_eq!(updated.zones()[1].bound.fragment_id, 1);
+    assert_eq!(updated.zones()[1].max, ScalarValue::Float64(Some(6.0)));
+    assert_eq!(updated.zones()[1].negative_nan_count, Some(0));
+    assert_eq!(updated.zones()[2].bound.fragment_id, 2);
+    assert_eq!(updated.zones()[2].max, ScalarValue::Float64(Some(5.0)));
+    assert_eq!(updated.zones()[2].nan_count, 1);
+    assert_eq!(updated.zones()[2].negative_nan_count, Some(1));
 }
 
 #[tokio::test]
@@ -6293,7 +7066,7 @@ async fn test_index_without_null_bitmap_keeps_that_setting() {
     assert!(!index.has_null_bitmap());
     assert_eq!(index.num_zones(), 2);
     let bounds: Vec<(u64, usize)> = index
-        .zones
+        .zones()
         .iter()
         .map(|z| (z.bound.start, z.bound.length))
         .collect();
@@ -6491,7 +7264,7 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones() {
     .await
     .unwrap();
     let zones: Vec<(u64, u64, usize, u32)> = updated
-        .zones
+        .zones()
         .iter()
         .map(|z| {
             (
@@ -6509,10 +7282,10 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones() {
         zones,
         vec![(0, 0, 2, 1), (1, 0, 4, 2), (1, 4, 2, 1), (2, 0, 2, 1)]
     );
-    let zone = &updated.zones[1];
+    let zone = &updated.zones()[1].clone();
     assert_eq!(zone.min, ScalarValue::Int32(Some(3)));
     assert_eq!(zone.max, ScalarValue::Int32(Some(9)));
-    let nulls = updated.null_rows.as_ref().unwrap();
+    let nulls = updated.load_null_rows(None).await.unwrap().unwrap();
     assert!(nulls.contains(0));
     assert!(nulls.contains(1 << 32));
     assert!(nulls.contains((1 << 32) | 2));
@@ -6540,6 +7313,68 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones() {
     .err()
     .expect("reuse without positions must be rejected");
     assert!(err.to_string().contains("without null positions"), "{err}");
+}
+
+#[tokio::test]
+async fn test_merge_drops_withdrawn_zones_without_losing_exact_null_positions() {
+    let mut withdrawn = train_and_load::<Int32Type>(vec![vec![Some(-1), None]]).await;
+    // The withdrawn source has mixed-null zones but no exact NULL positions.
+    Arc::get_mut(&mut withdrawn).unwrap().null_rows = NullRowsState::Absent;
+    assert!(withdrawn.store_null_bitmap());
+    let retained = train_and_load::<Int32Type>(vec![vec![], vec![None, Some(3)]]).await;
+    let builder = collect_zonemap_sources(&[
+        (&withdrawn, &RoaringBitmap::new()),
+        (&retained, &RoaringBitmap::from_iter([1])),
+    ])
+    .unwrap();
+    let keep_positions = builder.keeps_null_positions();
+
+    let refreshed = record_batch!(
+        (VALUE_COLUMN_NAME, Int32, [None, Some(2)]),
+        (ROW_ADDR, UInt64, [0, 1])
+    )
+    .unwrap();
+    let scan = Box::pin(RecordBatchStreamAdapter::new(
+        refreshed.schema(),
+        stream::iter([Ok(refreshed)]),
+    ));
+    let scanned = train_zonemap_scan(
+        builder.value_type(),
+        builder.rows_per_zone(),
+        keep_positions,
+        HashMap::from([(0, 2)]),
+        scan,
+    )
+    .await
+    .unwrap();
+
+    let dest = TempObjDir::default();
+    let store = local_store(&dest);
+    builder
+        .write_with_new_zones(ReusedZones::new(keep_positions), scanned, store.as_ref())
+        .await
+        .unwrap();
+
+    let merged = ZoneMapIndex::load(
+        store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    let result = merged
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        SearchResult::exact(RowAddrTreeMap::from_iter([
+            u64::from(RowAddress::first_row(0)),
+            u64::from(RowAddress::first_row(1)),
+        ]))
+    );
 }
 
 /// The low-level plugin entry reuses only seeds whose every record fits
@@ -6647,6 +7482,54 @@ fn test_seed_v1_round_trip_and_validation() {
     assert!(err.to_string().contains("not supported"));
 }
 
+/// A FixedSizeBinary seed carries non-null bounds in unsigned byte order, so
+/// reuse accepts it instead of rejecting it as unbounded.
+#[test]
+fn test_seed_fixed_size_binary_bounds_are_reusable() {
+    let data_type = DataType::FixedSizeBinary(2);
+    // Records of two rows: [80 00, 7F FF], [FF 00, null], [00 01, FF FF].
+    let values = arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [
+            Some([0x80_u8, 0x00]),
+            Some([0x7F, 0xFF]),
+            Some([0xFF, 0x00]),
+            None,
+            Some([0x00, 0x01]),
+            Some([0xFF, 0xFF]),
+        ]
+        .into_iter(),
+        2,
+    )
+    .unwrap();
+    let seed = seed_of(5, 2, values);
+
+    let validated = super::validate_seed(&seed, Some(6), &data_type, true)
+        .unwrap()
+        .expect("a FixedSizeBinary seed must be reusable");
+    let scalar = |bytes: [u8; 2]| ScalarValue::FixedSizeBinary(2, Some(bytes.to_vec()));
+    let bounds: Vec<(ScalarValue, ScalarValue)> = validated
+        .records
+        .iter()
+        .map(|record| (record.min.clone(), record.max.clone()))
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![
+            (scalar([0x7F, 0xFF]), scalar([0x80, 0x00])),
+            (scalar([0xFF, 0x00]), scalar([0xFF, 0x00])),
+            (scalar([0x00, 0x01]), scalar([0xFF, 0xFF])),
+        ]
+    );
+    assert_eq!(
+        validated
+            .records
+            .iter()
+            .map(|record| record.null_count)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 0]
+    );
+}
+
 /// Version 0 seeds (no version metadata) keep their legacy semantics:
 /// split unknown, and a legacy +NaN max marker is preserved as data.
 #[test]
@@ -6701,4 +7584,396 @@ fn test_seed_writer_without_positions_writes_counts_only() {
     assert!(positions.is_none());
     let nulls: Vec<u32> = records.iter().map(|r| r.null_count).collect();
     assert_eq!(nulls, vec![2, 1, 1]);
+}
+
+fn fixed_size_binary_scalar(value: [u8; 16]) -> ScalarValue {
+    ScalarValue::FixedSizeBinary(16, Some(value.to_vec()))
+}
+
+/// A FixedSizeBinary column gets real per-zone bounds in unsigned byte order,
+/// so equality and range queries prune zones instead of keeping all of them.
+#[tokio::test]
+async fn test_fixed_size_binary_zonemap_prunes() {
+    let data_type = DataType::FixedSizeBinary(16);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(VALUE_COLUMN_NAME, data_type.clone(), true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    // Two rows per zone: [0x01.., 0x02..], [0x05.., null], [0x09.., 0x08..].
+    let values: Vec<Option<[u8; 16]>> = vec![
+        Some([0x02; 16]),
+        Some([0x01; 16]),
+        Some([0x05; 16]),
+        None,
+        Some([0x09; 16]),
+        Some([0x08; 16]),
+    ];
+    let column: arrow_array::ArrayRef = Arc::new(
+        arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            values.iter().copied(),
+            16,
+        )
+        .unwrap(),
+    );
+    let row_addr: arrow_array::ArrayRef =
+        Arc::new(UInt64Array::from_iter_values(0..values.len() as u64));
+    let batch = RecordBatch::try_new(schema.clone(), vec![column, row_addr]).unwrap();
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::once(std::future::ready(Ok(batch))),
+    ));
+
+    let tmpdir = TempObjDir::default();
+    let test_store = local_store(&tmpdir);
+    ZoneMapIndexPlugin::train_zonemap_index(
+        stream,
+        test_store.as_ref(),
+        Some(ZoneMapIndexBuilderParams::new(2)),
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
+    let index = ZoneMapIndex::load(
+        test_store.clone(),
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(index.zones().len(), 3);
+    let bounds: Vec<(ScalarValue, ScalarValue)> = index
+        .zones()
+        .iter()
+        .map(|zone| (zone.min.clone(), zone.max.clone()))
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![
+            (
+                fixed_size_binary_scalar([0x01; 16]),
+                fixed_size_binary_scalar([0x02; 16])
+            ),
+            (
+                fixed_size_binary_scalar([0x05; 16]),
+                fixed_size_binary_scalar([0x05; 16])
+            ),
+            (
+                fixed_size_binary_scalar([0x08; 16]),
+                fixed_size_binary_scalar([0x09; 16])
+            ),
+        ]
+    );
+    assert_eq!(index.zones()[1].null_count, 1);
+
+    let matching_zones = |query: SargableQuery| -> Vec<usize> {
+        let mask = index.soa.evaluate_zones_mask(&query).unwrap();
+        let soa_hits: Vec<usize> = (0..index.num_zones())
+            .filter(|&i| (mask[i / 64] & (1u64 << (i % 64))) != 0)
+            .collect();
+        let oracle_hits: Vec<usize> = index
+            .zones()
+            .iter()
+            .enumerate()
+            .filter(|(_, zone)| index.evaluate_zone_against_query(zone, &query).unwrap())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(soa_hits, oracle_hits);
+        soa_hits
+    };
+    assert_eq!(
+        matching_zones(SargableQuery::Equals(fixed_size_binary_scalar([0x05; 16]))),
+        vec![1]
+    );
+    assert_eq!(
+        matching_zones(SargableQuery::Equals(fixed_size_binary_scalar([0x03; 16]))),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        matching_zones(SargableQuery::Range(
+            Bound::Excluded(fixed_size_binary_scalar([0x05; 16])),
+            Bound::Unbounded,
+        )),
+        vec![2]
+    );
+    assert_eq!(
+        matching_zones(SargableQuery::IsIn(
+            ScalarValue::iter_to_array([
+                fixed_size_binary_scalar([0x01; 16]),
+                fixed_size_binary_scalar([0x09; 16]),
+            ])
+            .unwrap()
+        )),
+        vec![0, 2]
+    );
+    assert_eq!(matching_zones(SargableQuery::IsNull()), vec![1]);
+}
+
+/// Returns every address as it is and reports the fragments in `.0` as
+/// unchanged.
+#[derive(Debug)]
+struct UnchangedFragments(RoaringBitmap);
+
+#[lance_derive::async_trait]
+impl lance_index_core::remapping::BatchRowIdRemapper for UnchangedFragments {
+    async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+        Ok(row_ids.iter().copied().map(Some).collect())
+    }
+
+    fn returns_fragment_unchanged(&self, fragment: u32) -> bool {
+        self.0.contains(fragment)
+    }
+}
+
+/// Returns every address as it is but keeps the default answer to
+/// `returns_fragment_unchanged`.
+#[derive(Debug)]
+struct DefaultAnswer;
+
+#[lance_derive::async_trait]
+impl lance_index_core::remapping::BatchRowIdRemapper for DefaultAnswer {
+    async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+        Ok(row_ids.iter().copied().map(Some).collect())
+    }
+}
+
+/// Fragment 0 holds two zones and a null, fragment 1 one zone and a null.
+fn remapped_source_values() -> Vec<Vec<Option<i32>>> {
+    vec![vec![Some(1), None, Some(3)], vec![Some(4), None]]
+}
+
+async fn source_with_batch_remapper(
+    remapper: Arc<dyn lance_index_core::remapping::BatchRowIdRemapper>,
+) -> Arc<ZoneMapIndex> {
+    let mut source = train_and_load::<Int32Type>(remapped_source_values()).await;
+    let preloaded = source.load_null_rows(None).await.unwrap();
+    let inner = Arc::get_mut(&mut source).unwrap();
+    if let Some(rows) = preloaded {
+        inner.null_rows = NullRowsState::Loaded(rows);
+    }
+    inner.batch_remapper = Some(remapper);
+    source
+}
+
+fn unchanged(fragments: &[u32]) -> Arc<dyn lance_index_core::remapping::BatchRowIdRemapper> {
+    Arc::new(UnchangedFragments(RoaringBitmap::from_iter(
+        fragments.iter().copied(),
+    )))
+}
+
+fn assert_remapping_refused<T>(result: lance_core::Result<T>) {
+    let Err(error) = result else {
+        panic!("a source with a batch remapper was merged");
+    };
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("does not support asynchronous row-ID remapping"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn test_merge_keeps_a_source_whose_remapper_leaves_its_addresses_unchanged() {
+    let source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    let plain = train_and_load::<Int32Type>(remapped_source_values()).await;
+    let filter = RoaringBitmap::from_iter([0u32, 1]);
+    let source_nulls = source.load_null_rows(None).await.unwrap();
+    assert!(source_nulls.as_ref().is_some_and(|rows| !rows.is_empty()));
+
+    let mut merged = collect_zonemap_sources(&[(source.as_ref(), &filter)]).unwrap();
+    let expected = collect_zonemap_sources(&[(plain.as_ref(), &filter)]).unwrap();
+    assert_eq!(merged.maps.len(), 3);
+    assert_eq!(merged.maps, expected.maps);
+    let merged_nulls = merged.resolve_null_rows().await.unwrap();
+    assert_eq!(merged_nulls.as_deref(), source_nulls.as_deref());
+}
+
+#[tokio::test]
+async fn test_merge_refuses_a_remapped_source_unless_every_stored_address_is_unchanged() {
+    // A zone in a fragment the remapper does not vouch for, even one the
+    // filter leaves out, and even when the filter is empty.
+    let source = source_with_batch_remapper(unchanged(&[0])).await;
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32]),
+    )]));
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::new(),
+    )]));
+
+    // Every zone is vouched for, a null-row key is not.
+    let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    let mut rows = source
+        .load_null_rows(None)
+        .await
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .clone();
+    rows.insert(2u64 << 32);
+    Arc::get_mut(&mut source).unwrap().null_rows = NullRowsState::Loaded(Arc::new(rows));
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+
+    // A null-row entry selecting a whole fragment has no explicit addresses.
+    let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    let mut rows = source
+        .load_null_rows(None)
+        .await
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .clone();
+    rows.insert_fragment(0);
+    Arc::get_mut(&mut source).unwrap().null_rows = NullRowsState::Loaded(Arc::new(rows));
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+
+    // Nothing stored vouches for an empty source.
+    let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    let empty = Arc::get_mut(&mut source).unwrap();
+    empty.mutate_zones(|zones| zones.clear());
+    empty.null_rows = NullRowsState::Loaded(Arc::new(RowAddrTreeMap::new()));
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+
+    // A remapper that does not answer keeps the refusal.
+    let source = source_with_batch_remapper(Arc::new(DefaultAnswer)).await;
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+}
+
+#[tokio::test]
+async fn test_zonemap_calculate_included_frags_uses_bounded_batch_remapping() {
+    use lance_core::Result;
+    use lance_core::utils::address::RowAddress;
+    use lance_index_core::remapping::BatchRowIdRemapper;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct BoundedSpyRemapper {
+        calls: AtomicUsize,
+        max_batch_len: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BatchRowIdRemapper for BoundedSpyRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.max_batch_len
+                .fetch_max(row_ids.len(), Ordering::SeqCst);
+            Ok(row_ids
+                .iter()
+                .map(|&addr| {
+                    let row = RowAddress::from(addr);
+                    let target_frag = if row.fragment_id() == 7 {
+                        42
+                    } else {
+                        row.fragment_id()
+                    };
+                    Some(u64::from(RowAddress::new_from_parts(
+                        target_frag,
+                        row.row_offset(),
+                    )))
+                })
+                .collect())
+        }
+    }
+
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let spy = Arc::new(BoundedSpyRemapper {
+        calls: AtomicUsize::new(0),
+        max_batch_len: AtomicUsize::new(0),
+    });
+
+    let index = ZoneMapIndex {
+        soa: super::soa::ZoneMapSoa::from_zones(
+            &DataType::Int32,
+            &[ZoneMapStatistics {
+                min: ScalarValue::Int32(Some(0)),
+                max: ScalarValue::Int32(Some(99_999)),
+                null_count: 0,
+                nan_count: 0,
+                negative_nan_count: Some(0),
+                bound: ZoneBound {
+                    fragment_id: 7,
+                    start: 0,
+                    length: 100_000,
+                },
+            }],
+            ZoneMapIndexVersion::V1,
+        )
+        .unwrap(),
+        data_type: DataType::Int32,
+        rows_per_zone: 100_000,
+        store: store.clone(),
+        fri: None,
+        batch_remapper: Some(spy.clone()),
+        store_null_bitmap: false,
+        index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
+        null_rows: None.into(),
+        use_seeds: false,
+        version: ZoneMapIndexVersion::V1,
+    };
+
+    let frags = index.calculate_included_frags().await.unwrap();
+    assert_eq!(frags, RoaringBitmap::from_iter([42u32]));
+    assert_eq!(spy.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(spy.max_batch_len.load(Ordering::SeqCst), 65_536);
+
+    // Overflowing zone range and reserved TOMBSTONE_FRAG must return explicit errors.
+    for (fragment_id, start, length, expected) in [
+        (7u64, u32::MAX as u64, 2usize, "overflows"),
+        (RowAddress::TOMBSTONE_FRAG as u64, 0u64, 1usize, "reserved"),
+    ] {
+        let bad_index = ZoneMapIndex {
+            soa: super::soa::ZoneMapSoa::from_zones(
+                &DataType::Int32,
+                &[ZoneMapStatistics {
+                    min: ScalarValue::Int32(Some(0)),
+                    max: ScalarValue::Int32(Some(1)),
+                    null_count: 0,
+                    nan_count: 0,
+                    negative_nan_count: Some(0),
+                    bound: ZoneBound {
+                        fragment_id,
+                        start,
+                        length,
+                    },
+                }],
+                ZoneMapIndexVersion::V1,
+            )
+            .unwrap(),
+            data_type: DataType::Int32,
+            rows_per_zone: 10,
+            store: store.clone(),
+            fri: None,
+            batch_remapper: Some(spy.clone()),
+            store_null_bitmap: false,
+            index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
+            null_rows: None.into(),
+            use_seeds: false,
+            version: ZoneMapIndexVersion::V1,
+        };
+        let err = bad_index.calculate_included_frags().await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err:?}");
+    }
 }

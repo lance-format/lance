@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Bridge common FRI address translation to scalar and vector index loading.
-use super::frag_reuse_reader::FragmentReuseIndex;
+use super::frag_reuse_reader::{FragmentReuseIndex, SegmentOwnership};
 use crate::Dataset;
-use async_trait::async_trait;
 use lance_core::Result;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::address::RowAddress;
+use lance_derive::async_trait;
+use lance_index::INDEX_FILE_NAME;
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
@@ -49,35 +50,50 @@ impl CacheKey for InvertedFormatKey {
     }
 }
 
-/// Whether a full-text segment can be loaded under a translating remapper.
+/// Whether a full-text segment can be loaded under a translating remapper, or
+/// `None` when the question has no answer yet.
 ///
 /// The plugin supports batch remapping, but a legacy-layout index (no
 /// `metadata.lance`; the loader's own format probe) stores per-document
 /// lengths aligned with the row ids it was built with and cannot be
 /// translated. Such a segment is excluded from coverage so the planner scans
 /// its fragments; an untouched (identity) legacy segment still loads.
+///
+/// Only a confirmed missing metadata file reports the legacy layout. Any
+/// other failure to read it propagates and nothing is cached: an
+/// unreachable object store says nothing about the format, and a coverage
+/// withdrawal derived from it would be persisted.
 pub async fn inverted_supports_batch_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<bool> {
-    let supported = dataset
+    if let Some(cached) = dataset
         .index_cache
-        .get_or_insert_with_key(InvertedFormatKey(index.uuid), || async {
-            use crate::dataset::index::LanceIndexStoreExt;
-            let store =
-                lance_index::scalar::lance_format::LanceIndexStore::from_dataset_for_existing(
-                    dataset, index,
-                )
-                .await?;
-            Ok(lance_index::scalar::IndexStore::open_index_file(
-                &store,
-                lance_index::scalar::inverted::METADATA_FILE,
-            )
-            .await
-            .is_ok())
-        })
-        .await?;
-    Ok(*supported)
+        .get_with_key(&InvertedFormatKey(index.uuid))
+        .await
+    {
+        return Ok(*cached);
+    }
+    use crate::dataset::index::LanceIndexStoreExt;
+    let store = lance_index::scalar::lance_format::LanceIndexStore::from_dataset_for_existing(
+        dataset, index,
+    )
+    .await?;
+    let supported = match lance_index::scalar::IndexStore::open_index_file(
+        &store,
+        lance_index::scalar::inverted::METADATA_FILE,
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(e) if e.is_not_found() => false,
+        Err(e) => return Err(e),
+    };
+    dataset
+        .index_cache
+        .insert_with_key(&InvertedFormatKey(index.uuid), Arc::new(supported))
+        .await;
+    Ok(supported)
 }
 
 /// Legacy vector file readers keep their existing V1 behavior and scan fallback.
@@ -91,12 +107,12 @@ pub async fn vector_supports_batch_remapping(
             let path = dataset
                 .indice_files_dir(index)?
                 .join(index.uuid.to_string())
-                .join(super::INDEX_FILE_NAME);
+                .join(INDEX_FILE_NAME);
             let store = dataset.object_store_for_index(index).await?;
             let reader = super::vector::open_index_file(
                 store.as_ref(),
                 &path,
-                super::INDEX_FILE_NAME,
+                INDEX_FILE_NAME,
                 &index.file_size_map(),
             )
             .await?;
@@ -115,6 +131,9 @@ pub(super) struct QueryRowIdRemapper {
     mapping: Arc<FragmentReuseIndex>,
     coverage: RoaringBitmap,
     excluded_fragments: RoaringBitmap,
+    ownership: Option<SegmentOwnership>,
+    /// From the segment's plan; see `SegmentRemappingPlan::Translate`.
+    keeps_live_addresses: bool,
 }
 
 impl std::fmt::Debug for QueryRowIdRemapper {
@@ -122,6 +141,8 @@ impl std::fmt::Debug for QueryRowIdRemapper {
         f.debug_struct("QueryRowIdRemapper")
             .field("coverage", &self.coverage)
             .field("excluded_fragments", &self.excluded_fragments)
+            .field("ownership", &self.ownership)
+            .field("keeps_live_addresses", &self.keeps_live_addresses)
             .finish_non_exhaustive()
     }
 }
@@ -131,11 +152,15 @@ impl QueryRowIdRemapper {
         mapping: Arc<FragmentReuseIndex>,
         coverage: RoaringBitmap,
         excluded_fragments: RoaringBitmap,
+        ownership: Option<SegmentOwnership>,
+        keeps_live_addresses: bool,
     ) -> Self {
         Self {
             mapping,
             coverage,
             excluded_fragments,
+            ownership,
+            keeps_live_addresses,
         }
     }
 }
@@ -146,7 +171,7 @@ impl lance_index::scalar::BatchRowIdRemapper for QueryRowIdRemapper {
         lance_index::scalar::check_batch_remapping_entry()?;
         Ok(self
             .mapping
-            .remap_row_ids_excluding(row_ids, &self.excluded_fragments)
+            .remap_row_ids_excluding(row_ids, &self.excluded_fragments, self.ownership.as_ref())
             .await?
             .into_iter()
             .map(|address| {
@@ -156,5 +181,15 @@ impl lance_index::scalar::BatchRowIdRemapper for QueryRowIdRemapper {
                 })
             })
             .collect())
+    }
+
+    // Mirrors `remap_row_ids_excluding` for a source without ownership:
+    // every start is owned and nothing is excluded at the start, a live start
+    // is returned as it is, and the coverage filter above keeps it.
+    fn returns_fragment_unchanged(&self, fragment: u32) -> bool {
+        self.keeps_live_addresses
+            && self.ownership.is_none()
+            && self.mapping.live_fragments().contains(fragment)
+            && self.coverage.contains(fragment)
     }
 }

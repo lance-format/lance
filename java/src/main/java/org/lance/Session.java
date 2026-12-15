@@ -18,6 +18,7 @@ import org.apache.arrow.util.Preconditions;
 import java.io.Closeable;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A user session that holds runtime state for Lance datasets.
@@ -76,7 +77,12 @@ public class Session implements Closeable {
   /** Default metadata cache size: 1 GiB */
   public static final long DEFAULT_METADATA_CACHE_SIZE_BYTES = 1L * 1024 * 1024 * 1024;
 
+  private static final AtomicLong NEXT_LOCK_ORDER = new AtomicLong();
+
   private long nativeSessionHandle;
+  // Native calls hold the read lock so close() cannot free the handle underneath them.
+  private final LockManager lockManager = new LockManager();
+  private final long lockOrder = NEXT_LOCK_ORDER.getAndIncrement();
 
   private Session(long handle) {
     this.nativeSessionHandle = handle;
@@ -278,8 +284,10 @@ public class Session implements Closeable {
    * @return the size of the session in bytes
    */
   public long sizeBytes() {
-    Preconditions.checkArgument(nativeSessionHandle != 0, "Session is closed");
-    return sizeBytesNative();
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeSessionHandle != 0, "Session is closed");
+      return sizeBytesNative();
+    }
   }
 
   /**
@@ -291,8 +299,70 @@ public class Session implements Closeable {
    * @return the metadata cache statistics
    */
   public CacheStats metadataCacheStats() {
-    Preconditions.checkArgument(nativeSessionHandle != 0, "Session is closed");
-    return metadataCacheStatsNative();
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeSessionHandle != 0, "Session is closed");
+      return metadataCacheStatsNative();
+    }
+  }
+
+  /**
+   * Returns statistics for the index cache of this session.
+   *
+   * <p>The returned legacy statistics reset when the cache is cleared. Use {@link
+   * #getCacheDiagnostics()} for lifetime counts and backend support information.
+   *
+   * @return the index cache statistics
+   */
+  public CacheStats getIndexCacheStats() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeSessionHandle != 0, "Session is closed");
+      return indexCacheStatsNative();
+    }
+  }
+
+  /**
+   * Returns cheap, approximate lifetime diagnostics for both session caches.
+   *
+   * <p>This does not require OpenTelemetry, scan entries, or request backend maintenance. Fields
+   * are sampled independently and may change concurrently.
+   *
+   * @return diagnostics for the index and metadata caches
+   */
+  public CacheDiagnostics getCacheDiagnostics() {
+    return getCacheDiagnostics(CacheDiagnosticsOptions.builder().build());
+  }
+
+  /**
+   * Returns lifetime diagnostics for both session caches.
+   *
+   * <p>When {@code refresh} is true, each backend is asked to perform maintenance before sampling
+   * occupancy. The result is still not an atomic snapshot.
+   *
+   * @param refresh whether to request backend maintenance before sampling
+   * @return diagnostics for the index and metadata caches
+   */
+  public CacheDiagnostics getCacheDiagnostics(boolean refresh) {
+    return getCacheDiagnostics(CacheDiagnosticsOptions.builder().refresh(refresh).build());
+  }
+
+  /**
+   * Returns lifetime diagnostics for both session caches with explicit collection options.
+   *
+   * <p>Per-type collection scans resident backend records and may take time proportional to the
+   * number of entries. Its occupancy is approximate under concurrent mutation. Ordinary diagnostics
+   * remain constant cost.
+   *
+   * @param options refresh and per-type collection options
+   * @return diagnostics for the index and metadata caches
+   */
+  public CacheDiagnostics getCacheDiagnostics(CacheDiagnosticsOptions options) {
+    Preconditions.checkNotNull(options, "options");
+    byte[] diagnostics;
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeSessionHandle != 0, "Session is closed");
+      diagnostics = cacheDiagnosticsNative(options.getRefresh(), options.getByType());
+    }
+    return CacheDiagnostics.fromBytes(diagnostics);
   }
 
   /**
@@ -310,14 +380,24 @@ public class Session implements Closeable {
     if (other == null) {
       return false;
     }
-    if (this.nativeSessionHandle == 0 || other.nativeSessionHandle == 0) {
-      return false;
+    // Both handles must stay alive for the comparison. Lock in a fixed order so that two opposite
+    // comparisons cannot deadlock behind close() calls queued on each session.
+    Session first = this.lockOrder <= other.lockOrder ? this : other;
+    Session second = first == this ? other : this;
+    try (LockManager.ReadLock firstLock = first.lockManager.acquireReadLock();
+        LockManager.ReadLock secondLock = second.lockManager.acquireReadLock()) {
+      if (this.nativeSessionHandle == 0 || other.nativeSessionHandle == 0) {
+        return false;
+      }
+      return isSameAsNative(this.nativeSessionHandle, other.nativeSessionHandle);
     }
-    return isSameAsNative(this.nativeSessionHandle, other.nativeSessionHandle);
   }
 
   /**
    * Returns the native session handle. Used internally for passing to JNI methods.
+   *
+   * <p>The handle is only valid until this session is closed. Callers that pass it to native code
+   * must read it from a session returned by {@link #pin()}, which nothing else can close.
    *
    * @return the native session handle
    */
@@ -326,12 +406,30 @@ public class Session implements Closeable {
   }
 
   /**
+   * Returns a new Session that holds its own reference to the same native session, or null if this
+   * session is closed. The caller owns the returned session and must close it.
+   *
+   * <p>Native calls use this to keep the session alive for their whole duration without holding
+   * this session's lock, so a concurrent {@link #close()} and callbacks that use this session (e.g.
+   * an input reader) are not blocked by the call.
+   *
+   * @return a session sharing the native session, or null if this session is closed
+   */
+  Session pin() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      return nativeSessionHandle == 0 ? null : new Session(cloneHandleNative(nativeSessionHandle));
+    }
+  }
+
+  /**
    * Checks if this session is closed.
    *
    * @return true if the session is closed, false otherwise
    */
   public boolean isClosed() {
-    return nativeSessionHandle == 0;
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      return nativeSessionHandle == 0;
+    }
   }
 
   /**
@@ -340,21 +438,28 @@ public class Session implements Closeable {
    * <p>After calling this method, the session should not be used. Datasets that were opened with
    * this session will continue to work until they are closed, as they hold their own reference to
    * the underlying native session.
+   *
+   * <p>This method is thread-safe and idempotent. It waits for in-flight calls on this session to
+   * finish before releasing the native session.
    */
   @Override
   public void close() {
-    if (nativeSessionHandle != 0) {
-      releaseNative(nativeSessionHandle);
-      nativeSessionHandle = 0;
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (nativeSessionHandle != 0) {
+        releaseNative(nativeSessionHandle);
+        nativeSessionHandle = 0;
+      }
     }
   }
 
   @Override
   public String toString() {
-    if (nativeSessionHandle == 0) {
-      return "Session(closed)";
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      if (nativeSessionHandle == 0) {
+        return "Session(closed)";
+      }
+      return String.format("Session(sizeBytes=%d)", sizeBytes());
     }
-    return String.format("Session(sizeBytes=%d)", sizeBytes());
   }
 
   private static native long createNative(
@@ -371,7 +476,13 @@ public class Session implements Closeable {
 
   private native CacheStats metadataCacheStatsNative();
 
+  private native CacheStats indexCacheStatsNative();
+
+  private native byte[] cacheDiagnosticsNative(boolean refresh, boolean byType);
+
   private static native void releaseNative(long handle);
+
+  private static native long cloneHandleNative(long handle);
 
   private static native boolean isSameAsNative(long handle1, long handle2);
 }

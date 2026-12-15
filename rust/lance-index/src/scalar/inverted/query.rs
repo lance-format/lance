@@ -2,8 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::scalar::inverted::DocumentGranularity;
-use crate::scalar::inverted::document_tokenizer::DocType;
+use crate::scalar::inverted::document_tokenizer::{DocType, encode_json_query, is_json_path_query};
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
+use arrow_schema::Field as ArrowField;
+use lance_arrow::json::JsonEncoding;
+use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
@@ -20,9 +23,11 @@ pub fn uses_fuzzy_expansion(fuzziness: Option<u32>) -> bool {
 }
 
 /// Fully resolved fuzzy options for one token.
-pub(crate) struct FuzzyTermOptions<'a> {
-    pub(crate) edit_distance: u32,
-    pub(crate) exact_prefix: &'a str,
+pub struct FuzzyTermOptions<'a> {
+    /// Maximum number of edits in the value.
+    pub edit_distance: u32,
+    /// Leading bytes that every matching term must share.
+    pub exact_prefix: &'a str,
     pub(crate) fuzzy_suffix: &'a str,
 }
 
@@ -32,7 +37,15 @@ pub(crate) struct FuzzyTermOptions<'a> {
 /// exact; automatic fuzziness and the caller's prefix length apply only to the
 /// value. Prefix lengths count Unicode scalar values, even though the returned
 /// prefix remains a byte slice for the FST automaton.
-pub(crate) fn fuzzy_term_options<'a>(
+///
+/// ```
+/// use lance_index::scalar::inverted::{document_tokenizer::DocType, query::fuzzy_term_options};
+///
+/// let options = fuzzy_term_options("title,str,fox", &DocType::Json, Some(1), 1);
+/// assert_eq!(options.edit_distance, 1);
+/// assert_eq!(options.exact_prefix, "title,str,f");
+/// ```
+pub fn fuzzy_term_options<'a>(
     token: &'a str,
     token_type: &DocType,
     fuzziness: Option<u32>,
@@ -120,6 +133,100 @@ impl FtsSearchParams {
 impl Default for FtsSearchParams {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Callback mapping a stored legacy row ID to its physical snapshot `_rowaddr`
+/// (`Ok(None)` when the row is deleted/absent, `Err` on row-id-index corruption).
+pub type RowIdToAddrFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Send + Sync>;
+
+/// Look up the stable row ID for an index's stored identity. Missing rows are excluded.
+#[doc(hidden)]
+pub type FtsStableRowIdFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Send + Sync>;
+
+type LoadStableRowIds = dyn Fn(roaring::RoaringBitmap) -> futures::future::BoxFuture<'static, Result<FtsStableRowIdFn>>
+    + Send
+    + Sync;
+
+/// Prepare a synchronous stable-row-ID lookup for the fragments a scorer can visit.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum FtsStableRowIdResolver {
+    /// The postings already store stable row IDs.
+    StoredIds,
+    /// Resolve a scope of physical fragments before entering a CPU scorer.
+    RowAddresses(std::sync::Arc<LoadStableRowIds>),
+}
+
+impl FtsStableRowIdResolver {
+    /// Whether the scorer needs a scope of physical fragments.
+    pub fn needs_fragment_scope(&self) -> bool {
+        matches!(self, Self::RowAddresses(_))
+    }
+
+    /// Prepare a lookup for the given fragments of the pinned dataset version.
+    pub async fn prepare(&self, fragments: roaring::RoaringBitmap) -> Result<FtsStableRowIdFn> {
+        match self {
+            Self::StoredIds => Ok(std::sync::Arc::new(|id| Ok(Some(id)))),
+            Self::RowAddresses(prepare) => prepare(fragments).await,
+        }
+    }
+}
+
+/// Normalize negative zero (`-0.0`) to positive zero (`+0.0`) so FTS score
+/// ordering and [`FtsSearchAfter`] cursor bit comparisons are canonical.
+#[inline]
+pub fn normalize_fts_score(score: f32) -> f32 {
+    if score == 0.0 { 0.0 } else { score }
+}
+
+/// Exclusive cursor bound for exact `(score DESC, _rowaddr ASC)` FTS pagination.
+///
+/// Passed orthogonally to [`FtsSearchParams`] so existing struct-literal callers
+/// remain source-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FtsSearchAfter {
+    /// Canonical IEEE-754 `f32::to_bits` of the last delivered row's normalized score.
+    pub score_bits: u32,
+    /// Physical `_rowaddr` of the last delivered row (tie-breaker in ascending order).
+    pub row_addr: u64,
+}
+
+impl FtsSearchAfter {
+    /// Construct a cursor from a score and physical `_rowaddr`, normalizing `-0.0` to `+0.0`.
+    pub fn new(score: f32, row_addr: u64) -> Self {
+        Self {
+            score_bits: normalize_fts_score(score).to_bits(),
+            row_addr,
+        }
+    }
+
+    /// Construct a cursor from raw IEEE-754 score bits and `_rowaddr`, normalizing `-0.0` bits.
+    pub fn from_raw(score_bits: u32, row_addr: u64) -> Self {
+        Self::new(f32::from_bits(score_bits), row_addr)
+    }
+
+    /// Return the normalized `f32` score of this cursor.
+    #[inline]
+    pub fn score(&self) -> f32 {
+        f32::from_bits(self.score_bits)
+    }
+
+    /// Return `true` iff `(score, row_addr)` comes strictly after this cursor in
+    /// canonical `(score DESC, _rowaddr ASC)` order.
+    #[inline]
+    pub fn accepts(&self, score: f32, row_addr: u64) -> bool {
+        let cursor_score = self.score();
+        let normalized = normalize_fts_score(score);
+        if !cursor_score.is_finite() || !normalized.is_finite() {
+            return false;
+        }
+        match normalized.total_cmp(&cursor_score) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => row_addr > self.row_addr,
+            std::cmp::Ordering::Greater => false,
+        }
     }
 }
 
@@ -215,6 +322,72 @@ impl FtsQueryNode for FtsQuery {
 }
 
 impl FtsQuery {
+    /// Validate the targets of literal JSON-path match queries against a schema.
+    ///
+    /// Resolve missing query columns before calling this method. It checks every
+    /// match leaf, including negative clauses and per-column multi-match queries,
+    /// so all execution paths reject JSON-path queries against ordinary text.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+    /// # fn example(schema: &lance_core::datatypes::Schema) -> lance_core::Result<()> {
+    /// let query: FtsQuery = MatchQuery::new("x;y".to_owned())
+    ///     .with_column(Some("document".to_owned()))
+    ///     .with_json_path("a,b")?
+    ///     .into();
+    /// query.validate_json_path_targets(schema)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn validate_json_path_targets(&self, schema: &Schema) -> Result<()> {
+        fn validate_match(query: &MatchQuery, schema: &Schema) -> Result<()> {
+            if !is_json_path_query(&query.terms) {
+                return Ok(());
+            }
+            let column = query
+                .column
+                .as_deref()
+                .ok_or_else(|| Error::invalid_input("json_path requires a target column"))?;
+            let field = schema.field(column).ok_or_else(|| {
+                Error::invalid_input(format!("json_path target column {column:?} does not exist"))
+            })?;
+            let field = ArrowField::from(field);
+            if JsonEncoding::of_field(&field).is_none() {
+                return Err(Error::invalid_input(format!(
+                    "json_path requires a JSON column; column {column:?} has type {}",
+                    field.data_type()
+                )));
+            }
+            Ok(())
+        }
+
+        match self {
+            Self::Match(query) => validate_match(query, schema),
+            Self::MultiMatch(query) => {
+                for child in &query.match_queries {
+                    validate_match(child, schema)?;
+                }
+                Ok(())
+            }
+            Self::Boost(query) => {
+                query.positive.validate_json_path_targets(schema)?;
+                query.negative.validate_json_path_targets(schema)
+            }
+            Self::Boolean(query) => {
+                for child in query
+                    .must
+                    .iter()
+                    .chain(&query.should)
+                    .chain(&query.must_not)
+                {
+                    child.validate_json_path_targets(schema)?;
+                }
+                Ok(())
+            }
+            Self::Phrase(_) | Self::CombinedFields(_) => Ok(()),
+        }
+    }
+
     pub fn query(&self) -> String {
         match self {
             Self::Match(query) => query.terms.clone(),
@@ -349,12 +522,10 @@ pub struct MatchQuery {
     #[serde(default = "MatchQuery::default_boost")]
     pub boost: f32,
 
-    // The max edit distance for fuzzy matching.
-    // If Some(0), it will be exact match.
-    // If None, it will be determined automatically by the rules:
-    // - 0 for terms with length <= 2
-    // - 1 for terms with length <= 5
-    // - 2 for terms with length > 5
+    /// Maximum edit distance. The default, `Some(0)`, requires an exact match.
+    /// With `None`, analyzed terms of up to two characters use zero edits, terms of
+    /// three to five use one, and longer terms use two.
+    #[serde(default = "MatchQuery::default_fuzziness")]
     pub fuzziness: Option<u32>,
 
     /// The maximum final vocabulary size for this Match leaf.
@@ -362,6 +533,8 @@ pub struct MatchQuery {
     /// One budget is shared across all query positions and every selected
     /// physical segment and partition. Sibling Match leaves, including fields
     /// of a MultiMatch query, have independent budgets. Defaults to 50.
+    /// Multi-group AND shares slots in rounds across required groups, preferring
+    /// their present exact terms. A cap below the group count cannot match.
     #[serde(default = "MatchQuery::default_max_expansions")]
     pub max_expansions: usize,
 
@@ -393,7 +566,7 @@ impl MatchQuery {
             column: None,
             terms,
             boost: 1.0,
-            fuzziness: Some(0),
+            fuzziness: Self::default_fuzziness(),
             max_expansions: 50,
             operator: Operator::Or,
             prefix_length: 0,
@@ -403,6 +576,10 @@ impl MatchQuery {
 
     pub(crate) fn default_boost() -> f32 {
         1.0
+    }
+
+    pub(crate) fn default_fuzziness() -> Option<u32> {
+        Some(0)
     }
 
     pub(crate) fn default_max_expansions() -> usize {
@@ -437,6 +614,38 @@ impl MatchQuery {
     pub fn with_prefix_length(mut self, prefix_length: u32) -> Self {
         self.prefix_length = prefix_length;
         self
+    }
+
+    /// Match this query's text at a JSON path without triplet-syntax escaping.
+    ///
+    /// The path and text may contain commas, semicolons, and quotes. This form
+    /// requires exact matching (`fuzziness=Some(0)` and `prefix_length=0`) and
+    /// must target a JSON column with a whole-column INVERTED index. Without
+    /// that index, the current flat-search fallback does not enforce the JSON
+    /// path. It uses the existing index token encoding.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::MatchQuery;
+    /// # fn example() -> lance_core::Result<()> {
+    /// let query = MatchQuery::new("x;y".to_string())
+    ///     .with_column(Some("document".to_string()))
+    ///     .with_json_path("a,b")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_json_path(mut self, json_path: &str) -> Result<Self> {
+        if self.fuzziness != Some(0) || self.prefix_length != 0 {
+            let fuzziness = self
+                .fuzziness
+                .map_or_else(|| "None".to_string(), |distance| distance.to_string());
+            return Err(Error::invalid_input(format!(
+                "json_path requires fuzziness=0 and prefix_length=0; \
+                 got fuzziness={fuzziness}, prefix_length={}",
+                self.prefix_length
+            )));
+        }
+        self.terms = encode_json_query(json_path, &self.terms)?;
+        Ok(self)
     }
 
     pub fn with_document_granularity(mut self, document_granularity: DocumentGranularity) -> Self {
@@ -685,7 +894,8 @@ impl FtsQueryNode for MultiMatchQuery {
 /// node and is scored once over the blended statistics.
 ///
 /// Per-column weights follow Lucene's `CombinedFieldQuery`; see
-/// [`Self::try_with_boosts`] for the accepted range.
+/// [`Self::try_with_boosts`] for the accepted range. To multiply the final
+/// blended score, use [`Self::try_with_boost`].
 ///
 /// Each column is stored together with its weight and every field is private, so
 /// the pairing cannot go out of sync: [`Self::try_new`] and
@@ -699,8 +909,36 @@ pub struct CombinedFieldsQuery {
     weighted_columns: Vec<(String, f32)>,
     /// The query string, tokenized once and matched against every target column.
     terms: String,
-    /// How to combine terms: `And` (all terms must match) or `Or` (default).
-    operator: Operator,
+    scoring: CombinedFieldsScoring,
+}
+
+/// Term matching and final score scaling for a BM25F scan.
+/// Passing an [`Operator`] alone uses the default multiplier of one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombinedFieldsScoring {
+    pub(crate) operator: Operator,
+    pub(crate) boost: f32,
+}
+
+impl From<Operator> for CombinedFieldsScoring {
+    fn from(operator: Operator) -> Self {
+        Self {
+            operator,
+            boost: 1.0,
+        }
+    }
+}
+
+impl From<&CombinedFieldsQuery> for CombinedFieldsScoring {
+    fn from(query: &CombinedFieldsQuery) -> Self {
+        query.scoring
+    }
+}
+
+impl CombinedFieldsScoring {
+    pub(crate) fn scale_score(self, score: f32) -> Result<f32> {
+        super::compound::checked_score(score * self.boost, "CombinedFieldsQuery boost")
+    }
 }
 
 impl CombinedFieldsQuery {
@@ -745,7 +983,7 @@ impl CombinedFieldsQuery {
                 .map(|column| (column, Self::MIN_BOOST))
                 .collect(),
             terms,
-            operator: Operator::Or,
+            scoring: Operator::Or.into(),
         })
     }
 
@@ -783,9 +1021,34 @@ impl CombinedFieldsQuery {
         Ok(self)
     }
 
+    /// Multiply the final BM25F score by a finite, non-negative factor.
+    /// Zero preserves matching rows with a score of zero. The default is one.
+    /// JSON stores this multiplier as `query_boost` and per-column weights as `boost`.
+    ///
+    /// ```
+    /// # use lance_index::scalar::inverted::query::CombinedFieldsQuery;
+    /// let query = CombinedFieldsQuery::try_new("mysql".into(), vec!["title".into(), "body".into()])?
+    ///     .try_with_boost(3.0)?;
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn try_with_boost(mut self, boost: f32) -> Result<Self> {
+        if !boost.is_finite() || boost < 0.0 {
+            return Err(Error::invalid_input(format!(
+                "CombinedFieldsQuery boost must be finite and non-negative, got {boost}"
+            )));
+        }
+        self.scoring.boost = if boost == 0.0 { 0.0 } else { boost };
+        Ok(self)
+    }
+
+    /// The multiplier applied after blending and scoring the fields.
+    pub fn boost(&self) -> f32 {
+        self.scoring.boost
+    }
+
     /// Set the operator used to combine terms.
     pub fn with_operator(mut self, operator: Operator) -> Self {
-        self.operator = operator;
+        self.scoring.operator = operator;
         self
     }
 
@@ -796,7 +1059,7 @@ impl CombinedFieldsQuery {
 
     /// How the query terms are combined.
     pub fn operator(&self) -> Operator {
-        self.operator
+        self.scoring.operator
     }
 
     /// The target columns in query order.
@@ -823,7 +1086,8 @@ impl Serialize for CombinedFieldsQuery {
     where
         S: serde::Serializer,
     {
-        let mut map = serializer.serialize_map(Some(4))?;
+        let has_boost = self.boost() != 1.0;
+        let mut map = serializer.serialize_map(Some(4 + usize::from(has_boost)))?;
         map.serialize_entry("query", &self.terms)?;
         map.serialize_entry("columns", &self.column_names().collect::<Vec<_>>())?;
         map.serialize_entry(
@@ -833,7 +1097,10 @@ impl Serialize for CombinedFieldsQuery {
                 .map(|(_, weight)| weight)
                 .collect::<Vec<_>>(),
         )?;
-        map.serialize_entry("operator", &self.operator)?;
+        map.serialize_entry("operator", &self.operator())?;
+        if has_boost {
+            map.serialize_entry("query_boost", &self.boost())?;
+        }
         map.end()
     }
 }
@@ -848,6 +1115,8 @@ impl<'de> Deserialize<'de> for CombinedFieldsQuery {
             query: String,
             columns: Vec<String>,
             boost: Option<Vec<f32>>,
+            #[serde(default = "MatchQuery::default_boost")]
+            query_boost: f32,
             #[serde(default)]
             operator: Operator,
         }
@@ -860,7 +1129,10 @@ impl<'de> Deserialize<'de> for CombinedFieldsQuery {
                 .map_err(serde::de::Error::custom)?,
             None => query,
         };
-        Ok(query.with_operator(data.operator))
+        query
+            .with_operator(data.operator)
+            .try_with_boost(data.query_boost)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1053,6 +1325,37 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// Reconstruct token values, phrase offsets and logical Match groups.
+    ///
+    /// Each vector must have one entry per token. Tokens sharing a Match group
+    /// are alternatives; different groups remain independent even when their
+    /// phrase offsets are equal. The token lookup map is rebuilt from values.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::Tokens;
+    /// use lance_index::scalar::inverted::document_tokenizer::DocType;
+    /// let tokens = Tokens::try_from_parts(
+    ///     vec!["ab".into(), "bc".into()], vec![0, 0], vec![0, 1], DocType::Text,
+    /// ).unwrap();
+    /// assert_ne!(tokens.term_group(0), tokens.term_group(1));
+    /// ```
+    pub fn try_from_parts(
+        tokens: Vec<String>,
+        positions: Vec<u32>,
+        term_groups: Vec<u32>,
+        token_type: DocType,
+    ) -> Result<Self> {
+        if tokens.len() != positions.len() || tokens.len() != term_groups.len() {
+            return Err(Error::invalid_input(format!(
+                "FTS token state has {} tokens, {} phrase positions and {} Match groups; lengths must agree",
+                tokens.len(),
+                positions.len(),
+                term_groups.len(),
+            )));
+        }
+        Ok(Self::with_positions(tokens, positions, token_type).with_term_groups(term_groups))
+    }
+
     pub fn new(tokens: Vec<String>, token_type: DocType) -> Self {
         let positions = (0..tokens.len() as u32).collect();
         Self::with_positions(tokens, positions, token_type)
@@ -1425,10 +1728,14 @@ mod tests {
         assert!(uses_fuzzy_expansion(None));
 
         for (token, expected) in [
+            ("", 0),
+            ("a", 0),
             ("ab", 0),
             ("abc", 1),
+            ("abcd", 1),
             ("abcde", 1),
             ("abcdef", 2),
+            ("programming", 2),
             ("你好", 0),
             ("你好啊", 1),
             ("你好啊世界", 1),
@@ -1568,7 +1875,6 @@ mod tests {
         let expected = json!({
             "column": "text",
             "terms": "hello world",
-            "fuzziness": 0,
         });
         let query = serde_json::from_str::<MatchQuery>(&expected.to_string()).unwrap();
         assert_eq!(query.column, Some("text".to_owned()));
@@ -1579,6 +1885,14 @@ mod tests {
         assert_eq!(query.operator, Operator::Or);
         assert_eq!(query.prefix_length, 0);
         assert_eq!(query.document_granularity, None);
+
+        let auto: MatchQuery = serde_json::from_value(json!({
+            "column": "text",
+            "terms": "hello world",
+            "fuzziness": null,
+        }))
+        .unwrap();
+        assert_eq!(auto.fuzziness, None);
 
         let query = query.with_document_granularity(DocumentGranularity::ListElement);
         assert_eq!(
@@ -1761,6 +2075,12 @@ mod tests {
 
         let deserialized: CombinedFieldsQuery = serde_json::from_value(serialized).unwrap();
         assert_eq!(deserialized, query);
+        assert_eq!(deserialized.boost(), 1.0);
+
+        let query = query.try_with_boost(0.5).unwrap();
+        let serialized = serde_json::to_value(&query).unwrap();
+        assert_eq!(serialized["boost"], json!([2.0, 1.0]));
+        assert_eq!(serialized["query_boost"], json!(0.5));
 
         // Round-trips as a wrapped FtsQuery variant under the "combined_fields" tag.
         let wrapped = FtsQuery::CombinedFields(query);
@@ -1918,6 +2238,21 @@ mod tests {
         )
         .unwrap();
 
+        for boost in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_invalid_input(
+                query.clone().try_with_boost(boost),
+                "finite and non-negative",
+            );
+        }
+        assert_eq!(
+            query
+                .clone()
+                .try_with_boost(-0.0)
+                .unwrap()
+                .boost()
+                .to_bits(),
+            0
+        );
         // A boost count that does not match the column count is rejected in both
         // directions, and the message names both lengths.
         assert_invalid_input(

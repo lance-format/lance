@@ -160,7 +160,9 @@ where
     T: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
-        self.iter().zip(other.iter()).all(|(a, b)| a == b)
+        // `zip` stops at the shorter iterator, so compare lengths first;
+        // otherwise a prefix would compare equal to the longer list.
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
     }
 }
 
@@ -291,6 +293,16 @@ mod tests {
     fn test_exp_linked_list_from() {
         let mut list = (0..100).collect();
         test_exp_linked_list(&mut list);
+    }
+
+    #[test]
+    fn test_exp_linked_list_eq_requires_same_length() {
+        let short: ExpLinkedList<usize> = (0..3).collect();
+        let long: ExpLinkedList<usize> = (0..4).collect();
+        assert_ne!(short, long);
+        assert_ne!(long, short);
+        assert_eq!(short, (0..3).collect::<ExpLinkedList<usize>>());
+        assert_ne!(ExpLinkedList::<usize>::new(), (0..1).collect());
     }
 
     #[test]

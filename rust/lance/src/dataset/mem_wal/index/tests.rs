@@ -68,7 +68,7 @@ impl StubMemIndex {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for StubMemIndex {
     fn columns(&self) -> &[String] {
         &self.columns
@@ -115,9 +115,9 @@ impl MemIndex for StubMemIndex {
                 .get(&value.to_string())
                 .cloned()
                 .unwrap_or_default(),
-            SargableQuery::IsIn(values) => values
-                .iter()
-                .filter_map(|value| postings.get(&value.to_string()))
+            SargableQuery::IsIn(values) => (0..values.len())
+                .filter_map(|row| Self::key(values.as_ref(), row))
+                .filter_map(|key| postings.get(&key))
                 .flatten()
                 .copied()
                 .collect(),
@@ -137,7 +137,7 @@ impl MemIndex for StubMemIndex {
 #[derive(Debug)]
 struct StubPlugin(&'static str);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for StubPlugin {
     fn name(&self) -> &str {
         "Stub"
@@ -441,6 +441,8 @@ fn fts_index_metadata_with_details(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 
@@ -755,6 +757,8 @@ fn fts_from_metadata_preserves_format_version() {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
+    // Below INVERTED_ROW_ADDR_DOMAIN_VERSION the posting format is implied by
+    // the index version, so metadata without it still resolves.
     for (index_version, expected_format_version) in [
         (0, InvertedListFormatVersion::V1),
         (1, InvertedListFormatVersion::V1),
@@ -774,6 +778,47 @@ fn fts_from_metadata_preserves_format_version() {
             expected_format_version
         );
     }
+
+    // From INVERTED_ROW_ADDR_DOMAIN_VERSION the two axes are independent, so
+    // the posting format is read from the details and any of them can pair
+    // with version 4.
+    for expected_format_version in [
+        InvertedListFormatVersion::V1,
+        InvertedListFormatVersion::V2,
+        InvertedListFormatVersion::V3,
+    ] {
+        let details = pbold::InvertedIndexDetails {
+            posting_format_version: Some(expected_format_version.index_version()),
+            ..Default::default()
+        };
+        let config = FtsMemIndexPlugin::resolve_from_metadata(
+            "fts_idx",
+            &schema,
+            &fts_index_metadata_with_details(4, Some(details)),
+        )
+        .unwrap();
+        let config = fts_params(&config);
+        assert_eq!(
+            config.params.resolved_format_version(),
+            expected_format_version
+        );
+    }
+}
+
+/// From INVERTED_ROW_ADDR_DOMAIN_VERSION the posting format is no longer
+/// implied by the index version, and every writer of such a segment records
+/// it, so metadata missing it is rejected rather than guessed at.
+#[test]
+fn fts_from_metadata_rejects_a_row_address_segment_without_a_posting_format() {
+    let arrow_schema = create_test_schema();
+    let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(4))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("records no posting_format_version"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -781,10 +826,11 @@ fn fts_from_metadata_rejects_unsupported_format_version() {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
-    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(4))
+    // 4 (INVERTED_ROW_ADDR_DOMAIN_VERSION) is supported now; 5 is not.
+    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(5))
         .unwrap_err();
     assert!(
-        err.to_string().contains("unsupported index_version 4"),
+        err.to_string().contains("unsupported index_version 5"),
         "{err}"
     );
 }
@@ -1460,7 +1506,7 @@ struct ApplyCounter {
     batches: AtomicUsize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for ApplyCounter {
     fn columns(&self) -> &[String] {
         &self.columns

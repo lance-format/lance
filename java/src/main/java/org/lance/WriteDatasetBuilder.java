@@ -189,7 +189,9 @@ public class WriteDatasetBuilder {
   /**
    * Sets the schema for the dataset.
    *
-   * <p>If the reader and stream not provided, this is used to create an empty dataset
+   * <p>With no reader or stream, this creates an empty dataset. Use a schema in Arrow message
+   * format, such as {@link Dataset#getSchema()}. For dictionary fields the field type describes the
+   * values and the dictionary encoding describes the indices.
    *
    * @param schema The dataset schema
    * @return this builder instance
@@ -384,6 +386,8 @@ public class WriteDatasetBuilder {
    *
    * @return Dataset
    * @throws IllegalArgumentException if required parameters are missing or invalid
+   * @throws DatasetAlreadyExistsException if the mode is {@link WriteParams.WriteMode#CREATE} and a
+   *     dataset already exists at the target location
    */
   public Dataset execute() {
     // Auto-create allocator if not provided

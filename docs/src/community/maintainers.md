@@ -42,35 +42,30 @@ Maintainers with GitHub write access are additionally encouraged to:
 
 | Name                   | GitHub Handle        | Affiliation       | GitHub Write Access | Ecosystem Roles                                    |
 |------------------------|----------------------|-------------------|---------------------|----------------------------------------------------|
-| Wyatt Alt              | wkalt                | LanceDB           | ✓                   |                                                    |
 | Matt Basta             | mattbasta            | Runway AI         |                     |                                                    |
 | Giuseppe Battista      | giusedroid           | AWS               |                     |                                                    |
 | Timothy Carambat       | timothycarambat      | Anything LLM      |                     |                                                    |
-| Ayush Chaurasia        | AyushExel            | LanceDB           |                     |                                                    |
+| Ayush Chaurasia        | AyushExel            |                   |                     |                                                    |
 | Chongchen Chen         | chenkovsky           | MiraclePlus       |                     |                                                    |
-| Akela Drissner-Schmid  | akelad               | dltHub            |                     |                                                    |
-| Ty Dunn                | TyDunn               | Continue          |                     |                                                    |
+| Akela Drissner-Schmid  | akelad               | Enam Co.          |                     |                                                    |
+| Ty Dunn                | TyDunn               |                   |                     |                                                    |
 | Enwei Jiao             | jiaoew1991           | Luma.ai           | ✓                   | Milvus Maintainer                                  |
 | Bryan Keller           | bryanck              | Netflix           |                     | Apache Iceberg Committer                           |
-| Aman Kishore           | AmanKishore          | Harvey.ai         |                     |                                                    |
+| Aman Kishore           | AmanKishore          | Niteshift         |                     |                                                    |
 | Sangwu Lee             | RE-N-Y               | Krea.ai           |                     |                                                    |
 | Jeremy Leibs           | jleibs               | Genesis AI        |                     |                                                    |
 | Haocheng Liu           | HaochengLIU          | Seven Research    | ✓                   |                                                    |
-| Nathan Ma              | majin1102            | ByteDance         | ✓                   | Apache Amoro (incubating) PPMC Member              |
 | ChanChan Mao           | ccmao1130            | LanceDB           |                     |                                                    |
-| Lu Qiu                 | LuQQiu               | LanceDB           | ✓                   | Alluxio PMC Member                                 |
 | Dan Rammer             | hamersaw             | LanceDB           | ✓                   |                                                    |
 | Rong Rong              | walterddr            | Google DeepMind   |                     | Apache Pinot PMC Member, Apache Flink Committer    |
 | Nat Roth               | nrothGIT             | Meta AI           |                     |                                                    |
-| Kevin Shaffer-Morrison | kevinshaffermorrison | AWS               |                     |                                                    |
-| Noah Shpak             | noahshpak            | Thinking Machines |                     |                                                    |
+| Kevin Shaffer-Morrison | kevinshaffermorrison | Supabase          |                     |                                                    |
+| Noah Shpak             | noahshpak            | Meta              |                     |                                                    |
 | Chunxu Tang            | ChunxuTang           | Google            |                     | PrestoDB Committer                                 |
 | Ankit Vij              | ankitvij-db          | Databricks        |                     |                                                    |
 | Beinan Wang            | beinan               | Microsoft AI      |                     | Alluxio PMC Member, Presto TSC Member              |
 | Jiacheng Yang          | jiachengdb           | Google AI         |                     |                                                    |
-| Yang Jie               | LuciferYang          | Baidu Inc.        |                     | Apache Spark PMC Member, Apache Uniffle PMC Member | 
 | Jianjian Xie           | jja725               | Uber              |                     |                                                    |
-| Zhang Yue              | zhangyue19921010     | ByteDance         |                     | Apache Hudi PMC, Apache Druid Committer, Kafka Contributor |
 | Jinglun                | wojiaodoubao         | ByteDance         |                     | Apache Hadoop Committer                            |
 
 ## Becoming a Maintainer

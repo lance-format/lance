@@ -4,7 +4,7 @@
 // Adapted from Tantivy v0.24.2 tokenizer analyzer.
 // Copyright (c) 2017-present Tantivy contributors.
 
-use crate::{BoxTokenStream, TokenFilter, Tokenizer};
+use crate::{BoxTokenStream, Token, TokenFilter, TokenStream, Tokenizer};
 
 #[derive(Clone)]
 pub struct TextAnalyzer {
@@ -31,12 +31,27 @@ impl TextAnalyzer {
     pub fn token_stream<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a> {
         self.tokenizer.token_stream(text)
     }
+
+    /// Visit each token in `text` without boxing the underlying token stream.
+    /// Return `false` from `f` to stop iteration early.
+    pub fn for_each_token(&mut self, text: &str, mut f: impl FnMut(&Token) -> bool) {
+        self.tokenizer.for_each_token(text, &mut f);
+    }
 }
 
 pub trait BoxableTokenizer: 'static + Send + Sync {
     fn box_token_stream<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a>;
 
     fn box_clone(&self) -> Box<dyn BoxableTokenizer>;
+
+    fn for_each_token(&mut self, text: &str, f: &mut dyn FnMut(&Token) -> bool) {
+        let mut stream = self.box_token_stream(text);
+        while stream.advance() {
+            if !f(stream.token()) {
+                break;
+            }
+        }
+    }
 }
 
 impl<T: Tokenizer> BoxableTokenizer for T {
@@ -46,6 +61,15 @@ impl<T: Tokenizer> BoxableTokenizer for T {
 
     fn box_clone(&self) -> Box<dyn BoxableTokenizer> {
         Box::new(self.clone())
+    }
+
+    fn for_each_token(&mut self, text: &str, f: &mut dyn FnMut(&Token) -> bool) {
+        let mut stream = self.token_stream(text);
+        while stream.advance() {
+            if !f(stream.token()) {
+                break;
+            }
+        }
     }
 }
 

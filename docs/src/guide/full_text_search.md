@@ -9,89 +9,419 @@ Lance full-text search uses an inverted index and BM25 relevance scoring. It sup
 
 For ordinary substring filters, use an [N-gram or FM scalar index](scalar_indexing.md#choose-an-index-type). Those indexes accelerate `contains(...)` filters but do not provide BM25 ranking.
 
+This guide covers the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs.
+
 ## Create a Full-Text Index
 
-Create an `INVERTED` index on a text column with `create_scalar_index`:
+Create an `INVERTED` index on a text column:
 
-```python
-import lance
-import pyarrow as pa
+=== "Python"
 
-uri = "full_text_search.lance"
-table = pa.table(
-    {
-        "id": [1, 2, 3],
-        "title": ["Lance guide", "Cooking ramen", "Evening train"],
-        "body": [
-            "A columnar format for multimodal data",
-            "Simmer the ramen broth for three hours",
-            "The train leaves for Boston in the evening",
-        ],
-        "category": ["docs", "food", "travel"],
-    }
-)
-dataset = lance.write_dataset(table, uri)
-dataset.create_scalar_index("body", "INVERTED")
-```
+    ```python
+    import lance
+    import pyarrow as pa
+
+    uri = "full_text_search.lance"
+    table = pa.table(
+        {
+            "id": [1, 2, 3],
+            "title": ["Lance guide", "Cooking ramen", "Evening train"],
+            "body": [
+                "A columnar format for multimodal data",
+                "Simmer the ramen broth for three hours",
+                "The train leaves for Boston in the evening",
+            ],
+            "category": ["docs", "food", "travel"],
+        }
+    )
+    dataset = lance.write_dataset(table, uri)
+    dataset.create_scalar_index("body", "INVERTED")
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::index::DatasetIndexExt;
+    use lance::Dataset;
+    use lance_index::scalar::InvertedIndexParams;
+    use lance_index::IndexType;
+
+    let mut dataset = Dataset::open("full_text_search.lance").await?;
+    dataset
+        .create_index(
+            &["body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.Dataset;
+    import org.lance.index.IndexOptions;
+    import org.lance.index.IndexParams;
+    import org.lance.index.IndexType;
+    import org.lance.index.scalar.InvertedIndexParams;
+    import java.util.Collections;
+
+    dataset.createIndex(
+        IndexOptions.builder(
+                Collections.singletonList("body"),
+                IndexType.INVERTED,
+                IndexParams.builder()
+                    .setScalarIndexParams(InvertedIndexParams.builder().build())
+                    .build())
+            .replace(true)
+            .build());
+    ```
 
 The default index name is `<column>_idx`. Use a custom `name=...` when a column needs more than one index, such as both an inverted index and an N-gram index.
 
 Use `with_position=True` when phrase queries are required. Positions increase index size but do not affect non-phrase query performance:
 
-```python
-dataset.create_scalar_index("body", "INVERTED", with_position=True)
-```
+=== "Python"
+
+    ```python
+    dataset.create_scalar_index("body", "INVERTED", with_position=True)
+    ```
+
+=== "Rust"
+
+    ```rust
+    dataset
+        .create_index(
+            &["body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default().with_position(true),
+            true,
+        )
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    dataset.createIndex(
+        IndexOptions.builder(
+                Collections.singletonList("body"),
+                IndexType.INVERTED,
+                IndexParams.builder()
+                    .setScalarIndexParams(
+                        InvertedIndexParams.builder().withPosition(true).build())
+                    .build())
+            .replace(true)
+            .build());
+    ```
 
 Common analyzer options include:
 
 - `base_tokenizer`: controls tokenization, such as `simple`, `whitespace`, `raw`, `icu`, or language-specific tokenizers.
 - `lower_case`, `stem`, `remove_stop_words`, `ascii_folding`: control case normalization, stemming, stop-word removal, and accent folding.
 - `language`: selects the language for stemming and default stop words.
-- `max_token_length`: drops tokens longer than the configured limit.
+- `max_token_length`: an exclusive UTF-8 byte limit; tokens whose encoded length is at least the limit are removed.
 - `analyzer="code"`: enables the code-analysis profile and its identifier/operator options.
 
 See [Tokenizers](tokenizer.md) for language models, code analysis, and token inspection with `lance.tokenize`.
 
-## Run Keyword Searches
+### Return identifiers from the index
 
-Pass a string to `full_text_query`. Results are ranked by BM25, with higher `_score` values indicating stronger matches:
+Use `covering_columns` when a row-level search regularly returns a few fields
+such as an external ID. The index stores those values alongside the postings.
+A search that needs only covered fields, the score, and optionally the row ID
+can skip fetching the winning rows from the data files.
 
 ```python
-result = dataset.to_table(full_text_query="train Boston")
+from lance.query import MatchQuery
+
+dataset.create_scalar_index("body", "FTS", covering_columns=["id", "category"])
+hits = dataset.to_table(
+    full_text_query=MatchQuery("format", "body"),
+    columns=["id", "_score"],
+    limit=10,
+)
 ```
+
+Choose top-level scalar fields, including strings, integers, and binary IDs.
+Each field adds storage and build work. Queries load values for the fields they
+request. Small fields can stay in the session's index cache. A field that
+exceeds the available cache budget can still serve individual hits from the
+index when its pages support bounded point reads. Other page encodings,
+additional projected columns, postfilters, and rows outside index coverage
+can require reads from the table.
+
+With a finite DataFusion query memory pool, Lance can use a covered field
+only if the session's metadata cache already contains a verified binding for
+that field ID, the index's source snapshot, and the current table manifest.
+If a read-only session starts without that binding and always uses a finite
+pool, even a query projecting a single covered ID uses `Take` to fetch it
+from the table. Repeated queries still read the table, including after
+`prewarm_index` or with a larger index cache.
+
+Enabling `covering_columns` activates independent covering metadata for the
+dataset snapshot. Lance v14.0.3 and earlier releases that lack this feature
+cannot open that snapshot, even for an ordinary table scan. Before enabling
+it, upgrade every reader and writer that needs to open the new version.
+Earlier snapshots retain their original feature flags.
+
+On datasets with stable row IDs, a newly built FTS index stores physical row
+addresses (index version 4). Lance v15 can open a covered dataset version and
+answer searches by scanning the table. Current readers rank and fetch hits by
+physical row address and return stable row IDs when the query projects `_rowid`.
+
+## Run Keyword Searches
+
+Results are ranked by BM25, with higher `_score` values indicating stronger matches. In Python and Rust, passing a query string searches all indexed text columns:
+
+=== "Python"
+
+    ```python
+    result = dataset.to_table(full_text_query="train Boston")
+    ```
+
+=== "Rust"
+
+    ```rust
+    use arrow_array::RecordBatch;
+    use futures::TryStreamExt;
+    use lance_index::scalar::FullTextSearchQuery;
+
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("train Boston".to_string()))?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
 
 A string query uses the dataset's searchable text configuration. To select a column and control matching explicitly, use `MatchQuery`:
 
-```python
-from lance.query import FullTextOperator, MatchQuery
+=== "Python"
 
-# Both terms must be present
-query = MatchQuery("train Boston", "body", operator=FullTextOperator.AND)
-result = dataset.to_table(full_text_query=query)
+    ```python
+    from lance.query import FullTextOperator, MatchQuery
 
-# Either term may be present
-query = MatchQuery("ramen broth", "body", operator=FullTextOperator.OR)
-result = dataset.to_table(full_text_query=query)
-```
+    # Both terms must be present
+    query = MatchQuery("train Boston", "body", operator=FullTextOperator.AND)
+    result = dataset.to_table(full_text_query=query)
+
+    # Either term may be present
+    query = MatchQuery("ramen broth", "body", operator=FullTextOperator.OR)
+    result = dataset.to_table(full_text_query=query)
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::inverted::query::{MatchQuery, Operator};
+
+    // Both terms must be present
+    let query = MatchQuery::new("train Boston".to_string())
+        .with_column(Some("body".to_string()))
+        .with_operator(Operator::And);
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.apache.arrow.vector.ipc.ArrowReader;
+    import org.lance.ipc.FullTextQuery;
+    import org.lance.ipc.LanceScanner;
+    import org.lance.ipc.ScanOptions;
+    import java.util.Optional;
+
+    // Both terms must be present
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .fullTextQuery(
+                FullTextQuery.match(
+                    "train Boston",
+                    "body",
+                    1.0f,
+                    Optional.empty(),
+                    50,
+                    FullTextQuery.Operator.AND,
+                    0))
+            .build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
 
 Combine metadata filtering in the same scan:
 
-```python
-result = dataset.to_table(
-    full_text_query=MatchQuery("train", "body"),
-    filter="category = 'travel'",
-)
-```
+=== "Python"
+
+    ```python
+    result = dataset.to_table(
+        full_text_query=MatchQuery("train", "body"),
+        filter="category = 'travel'",
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    let query = MatchQuery::new("train".to_string()).with_column(Some("body".to_string()));
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+        .filter("category = 'travel'")?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .fullTextQuery(FullTextQuery.match("train", "body"))
+            .filter("category = 'travel'")
+            .build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
+
+## Select a Named Index
+
+A column can have several FTS indices with different analyzers or fragment coverage. Pin a logical index by name to choose which configuration the query uses. The name is a scan option shared by every query clause:
+
+=== "Python"
+
+    ```python
+    # The selected index supplies the field for a string query.
+    result = dataset.to_table(
+        full_text_query={"query": "train Boston", "index_name": "body_idx"}
+    )
+
+    # Typed queries use the same dictionary option.
+    result = dataset.to_table(
+        full_text_query={
+            "query": MatchQuery("train Boston", "body"),
+            "index_name": "body_idx",
+        }
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    let mut scanner = dataset.scan();
+    scanner.full_text_search(FullTextSearchQuery::new("train Boston".to_string()))?;
+    scanner.with_fts_index_name("body_idx")?;
+    let batches: Vec<RecordBatch> = scanner
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FtsGlobalStatistics;
+    import org.lance.ipc.FtsQueryOptions;
+
+    FullTextQuery query = FullTextQuery.match("train Boston", "body");
+    FtsQueryOptions ftsOptions = FtsQueryOptions.builder().indexName("body_idx").build();
+    ScanOptions options = new ScanOptions.Builder().fullTextQuery(query, ftsOptions).build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+
+    // Collect statistics for all committed segments of the same logical index.
+    FtsGlobalStatistics statistics = dataset.getFtsGlobalStatistics(query, ftsOptions);
+    ```
+
+    Calling `fullTextQuery(query)` clears a previous name on the builder. Copying `ScanOptions` preserves the name. The same options work with `AsyncScanner`.
+
+=== "SQL"
+
+    When `FtsQueryUDTF` is registered as `fts` and the dataset is registered with it as `articles`, pass the name in the options JSON:
+
+    ```sql
+    SELECT * FROM fts(
+        'articles',
+        '{"match": {"column": "body", "terms": "train Boston"}}',
+        '{"index_name": "body_idx"}'
+    );
+    ```
+
+    `HybridQueryUDTF` accepts the same `index_name` option for its FTS branch.
+
+All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
+
+An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage. Java's global statistics cover committed index segments and exclude unindexed rows.
+
+Without a name, Lance preserves its existing selection: the first compatible index in the dataset snapshot's metadata order, including indices with empty coverage. There is no preference for newer indices or greater coverage. Named selection applies to ordinary `Dataset` queries; MemWAL queries do not support this option.
 
 ## Phrase Queries
 
 Phrase queries require an index built with `with_position=True`:
 
-```python
-from lance.query import PhraseQuery
+=== "Python"
 
-result = dataset.to_table(full_text_query=PhraseQuery("for Boston", "body"))
-```
+    ```python
+    from lance.query import PhraseQuery
+
+    result = dataset.to_table(full_text_query=PhraseQuery("ramen broth", "body"))
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::inverted::query::PhraseQuery;
+
+    let phrase = PhraseQuery::new("ramen broth".to_string())
+        .with_column(Some("body".to_string()));
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(phrase.into()))?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .fullTextQuery(FullTextQuery.phrase("ramen broth", "body"))
+            .build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
 
 Stop words affect phrase positions. If phrases must contain stop words, build the index with `remove_stop_words=False`; otherwise those words are absent from the indexed positions and the exact phrase may not match.
 
@@ -99,59 +429,231 @@ Stop words affect phrase positions. If phrases must contain stop words, build th
 
 Use `BooleanQuery` and `Occur` when some clauses are required and others are forbidden:
 
-```python
-from lance.query import BooleanQuery, MatchQuery, Occur
+=== "Python"
 
-query = BooleanQuery(
-    [
-        (Occur.MUST, MatchQuery("train", "body")),
-        (Occur.MUST_NOT, MatchQuery("Boston", "body")),
-    ]
-)
-result = dataset.to_table(full_text_query=query)
-```
+    ```python
+    from lance.query import BooleanQuery, MatchQuery, Occur
+
+    query = BooleanQuery(
+        [
+            (Occur.MUST, MatchQuery("train", "body")),
+            (Occur.MUST_NOT, MatchQuery("Boston", "body")),
+        ]
+    )
+    result = dataset.to_table(full_text_query=query)
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::inverted::query::{BooleanQuery, FtsQuery, Occur};
+
+    let boolean_query = BooleanQuery::new([
+        (
+            Occur::Must,
+            FtsQuery::Match(
+                MatchQuery::new("train".to_string()).with_column(Some("body".to_string())),
+            ),
+        ),
+        (
+            Occur::MustNot,
+            FtsQuery::Match(
+                MatchQuery::new("Boston".to_string()).with_column(Some("body".to_string())),
+            ),
+        ),
+    ]);
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(boolean_query.into()))?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import java.util.Arrays;
+
+    FullTextQuery booleanQuery =
+        FullTextQuery.booleanQuery(
+            Arrays.asList(
+                new FullTextQuery.BooleanClause(
+                    FullTextQuery.Occur.MUST, FullTextQuery.match("train", "body")),
+                new FullTextQuery.BooleanClause(
+                    FullTextQuery.Occur.MUST_NOT, FullTextQuery.match("Boston", "body"))));
+    try (LanceScanner scanner =
+            dataset.newScan(new ScanOptions.Builder().fullTextQuery(booleanQuery).build());
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
 
 `MatchQuery` also supports fuzzy matching with Levenshtein edit distance:
 
-```python
-query = MatchQuery(
-    "ramen",  # matches "ramen" in the document body
-    "body",
-    fuzziness=1,
-    max_expansions=50,
-)
-result = dataset.to_table(full_text_query=query)
-```
+=== "Python"
 
-Set `fuzziness=None` for automatic fuzziness based on term length. Use `prefix_length` to require an exact prefix before edits are allowed.
+    ```python
+    query = MatchQuery(
+        "ramen",  # matches "ramen" in the document body
+        "body",
+        fuzziness=1,
+        max_expansions=50,
+    )
+    result = dataset.to_table(full_text_query=query)
+    ```
+
+=== "Rust"
+
+    ```rust
+    let fuzzy = MatchQuery::new("ramen".to_string())
+        .with_column(Some("body".to_string()))
+        .with_fuzziness(Some(1))
+        .with_max_expansions(50);
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(fuzzy.into()))?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    FullTextQuery fuzzy =
+        FullTextQuery.match(
+            "ramen", "body", 1.0f, Optional.of(1), 50, FullTextQuery.Operator.OR, 0);
+    try (LanceScanner scanner =
+            dataset.newScan(new ScanOptions.Builder().fullTextQuery(fuzzy).build());
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
+
+Match queries use exact term matching by default. To request it explicitly, pass
+`fuzziness=0` in Python or `Optional.of(0)` in Java. For an edit distance based
+on each analyzed term's length, pass `fuzziness=None` in Python or
+`Optional.empty()` in Java. Use `prefix_length` to require an exact prefix
+before edits are allowed.
+
+`max_expansions` bounds the total number of alternatives selected for one
+`MatchQuery`. A fuzzy `AND` with multiple required groups gives each group one
+alternative per round, starting with an exact term when one is present. For
+example, `get user name` needs at least three slots to match all three groups.
+Additional spellings of `get` can use slots left over by the other groups.
 
 ## Search Multiple Columns
 
 Use `MultiMatchQuery` when the best score from any column should win:
 
-```python
-from lance.query import MultiMatchQuery
+=== "Python"
 
-query = MultiMatchQuery(
-    "columnar guide",
-    ["title", "body"],
-    boosts=[2.0, 1.0],  # title matches count more
-)
-result = dataset.to_table(full_text_query=query)
-```
+    ```python
+    from lance.query import MultiMatchQuery
+
+    query = MultiMatchQuery(
+        "columnar guide",
+        ["title", "body"],
+        boosts=[2.0, 1.0],  # title matches count more
+    )
+    result = dataset.to_table(full_text_query=query)
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::inverted::query::MultiMatchQuery;
+
+    let multi = MultiMatchQuery::try_new(
+        "columnar guide".to_string(),
+        vec!["title".to_string(), "body".to_string()],
+    )?
+    .try_with_boosts(vec![2.0, 1.0])?;
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(multi.into()))?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    FullTextQuery multi =
+        FullTextQuery.multiMatch(
+            "columnar guide",
+            Arrays.asList("title", "body"),
+            Arrays.asList(2.0f, 1.0f),
+            FullTextQuery.Operator.OR);
+    try (LanceScanner scanner =
+            dataset.newScan(new ScanOptions.Builder().fullTextQuery(multi).build());
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
 
 Use `CombinedFieldsQuery` (BM25F) when terms may be spread across columns and their corpus statistics should be combined:
 
-```python
-from lance.query import CombinedFieldsQuery, FullTextOperator
+=== "Python"
 
-query = CombinedFieldsQuery(
-    "Lance multimodal",
-    ["title", "body"],
-    operator=FullTextOperator.AND,
-)
-result = dataset.to_table(full_text_query=query)
-```
+    ```python
+    from lance.query import CombinedFieldsQuery, FullTextOperator
+
+    query = CombinedFieldsQuery(
+        "Lance multimodal",
+        ["title", "body"],
+        operator=FullTextOperator.AND,
+    )
+    result = dataset.to_table(full_text_query=query)
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::inverted::query::CombinedFieldsQuery;
+
+    let combined = CombinedFieldsQuery::try_new(
+        "Lance multimodal".to_string(),
+        vec!["title".to_string(), "body".to_string()],
+    )?
+    .with_operator(Operator::And);
+    let batches: Vec<RecordBatch> = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(combined.into()))?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    FullTextQuery combined =
+        FullTextQuery.combinedFields(
+            "Lance multimodal",
+            Arrays.asList("title", "body"),
+            null,
+            FullTextQuery.Operator.AND);
+    try (LanceScanner scanner =
+            dataset.newScan(new ScanOptions.Builder().fullTextQuery(combined).build());
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
 
 Columns in a combined-fields query must use the same tokenizer and index configuration.
 
@@ -159,15 +661,44 @@ Columns in a combined-fields query must use the same tokenizer and index configu
 
 Appended rows remain searchable: Lance combines indexed search with unindexed scans. As unindexed data grows, periodically add new fragments to the index:
 
-```python
-dataset.insert(new_rows)
-dataset.optimize.optimize_indices(index_names=["body_idx"])
+=== "Python"
 
-stats = dataset.stats.index_stats("body_idx")
-print(stats["num_unindexed_rows"], stats["num_indexed_rows"])
-```
+    ```python
+    dataset.insert(new_rows)
+    dataset.optimize.optimize_indices(index_names=["body_idx"])
+
+    stats = dataset.stats.index_stats("body_idx")
+    print(stats["num_unindexed_rows"], stats["num_indexed_rows"])
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::optimize::OptimizeOptions;
+
+    dataset.append(new_rows_reader, None).await?;
+    dataset
+        .optimize_indices(
+            &OptimizeOptions::new().index_names(vec!["body_idx".to_string()]),
+        )
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.index.OptimizeOptions;
+    import java.util.Collections;
+
+    dataset.optimizeIndices(
+        OptimizeOptions.builder()
+            .indexNames(Collections.singletonList("body_idx"))
+            .build());
+    ```
 
 After changing tokenizer or analyzer settings, rebuild the index with `create_scalar_index(..., replace=True)` so the entire dataset uses the new configuration. `optimize_indices()` adds new data to existing indexes; it does not change their analyzer settings.
+
+Upgrading Lance can also change the built-in stop words, such as the list that `icu` and `icu/split` use. If an index removes stop words with a built-in list (`remove_stop_words` is on and `custom_stop_words` is unset), rebuild it after such an upgrade even though its settings have not changed: call `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)` with the same options the index was created with. `optimize_indices()` keeps the existing postings, and `retrain=True` applies only to vector indices. Until the index is rebuilt, rows indexed before the upgrade cannot be found through a word the new list no longer removes, while rows indexed after the upgrade and rows not yet indexed can. An AND or phrase query that contains such a word matches none of the older rows.
 
 For large builds, `num_workers` and `memory_limit` control build parallelism and memory. See [Performance Guide](performance.md#indexes) and the [FTS format specification](../format/index/scalar/fts.md) for resource and compatibility details.
 

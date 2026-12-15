@@ -18,6 +18,7 @@ arrow-ord.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 datafusion-common.workspace = true
 datafusion-functions.workspace = true
 datafusion-physical-expr.workspace = true
@@ -37,10 +38,6 @@ prost.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
-[build-dependencies]
-prost-build.workspace = true
-protobuf-src = { workspace = true, optional = true }
-
 [dev-dependencies]
 geo-types.workspace = true
 geoarrow-array.workspace = true
@@ -52,7 +49,7 @@ rstest.workspace = true
 datagen = ["lance-datafusion-exec/datagen"]
 geo = ["dep:geodatafusion"]
 substrait = ["dep:datafusion-substrait"]
-protoc = ["dep:protobuf-src"]
+protoc = ["datafusion-substrait?/protoc"]
 
 [lints]
 workspace = true

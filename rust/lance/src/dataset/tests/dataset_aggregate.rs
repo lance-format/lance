@@ -321,7 +321,7 @@ async fn test_count_star_subset_fragments() {
     let subset: Vec<Fragment> = all_fragments
         .into_iter()
         .take(2)
-        .map(|f| f.metadata)
+        .map(Fragment::from)
         .collect();
 
     let agg_bytes = create_aggregate_rel(
@@ -534,6 +534,17 @@ async fn test_group_by_with_count() {
     let batch = arrow::compute::concat_batches(&results[0].schema(), &results).unwrap();
     assert_eq!(batch.num_rows(), 3); // 3 categories
 
+    let prefix: Vec<RecordBatch> = scanner
+        .try_into_stream_with_output_limit(Some(1))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let prefix = arrow::compute::concat_batches(&batch.schema(), &prefix).unwrap();
+    assert_eq!(prefix.num_rows(), 1);
+    assert_eq!(prefix.column(1).as_primitive::<Int64Type>().value(0), 40);
+
     // Each category should have 40 rows (120 total / 3 categories)
     let counts: Vec<i64> = batch
         .column(1) // count column
@@ -609,7 +620,7 @@ async fn test_aggregate_specific_fragments() {
         .into_iter()
         .enumerate()
         .filter(|(i, _)| *i == 3 || *i == 5 || *i == 7)
-        .map(|(_, f)| f.metadata)
+        .map(|(_, fragment)| Fragment::from(fragment))
         .collect();
 
     let agg_bytes = create_aggregate_rel(
@@ -648,7 +659,7 @@ async fn test_sum_specific_fragments() {
         .into_iter()
         .enumerate()
         .filter(|(i, _)| *i == 1 || *i == 2)
-        .map(|(_, f)| f.metadata)
+        .map(|(_, fragment)| Fragment::from(fragment))
         .collect();
 
     let agg_bytes = create_aggregate_rel(
@@ -1283,7 +1294,7 @@ async fn test_scanner_count_rows_with_indexed_filter() {
         plan.clone(),
         "AggregateExec: mode=Final, gby=[], aggr=[count(Int32(1))]
   CountFromMask
-    ScalarIndexQuery: query=[x < 50]@x_idx(BTree)",
+    ScalarIndexQuery: query=[x < 50]@x_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1342,7 +1353,7 @@ async fn test_scanner_count_rows_with_indexed_filter_stable_row_ids() {
         plan.clone(),
         "AggregateExec: mode=Final, gby=[], aggr=[count(Int32(1))]
   CountFromMask
-    ScalarIndexQuery: query=[x < 100]@x_idx(BTree)",
+    ScalarIndexQuery: query=[x < 100]@x_idx(BTree), indexed_rows=98/98",
     )
     .await
     .unwrap();
@@ -1421,7 +1432,7 @@ async fn test_scanner_count_rows_indexed_filter_stable_row_ids_after_compaction(
         plan.clone(),
         "AggregateExec: mode=Final, gby=[], aggr=[count(Int32(1))]
   CountFromMask
-    ScalarIndexQuery: query=[x < 100]@x_idx(BTree)",
+    ScalarIndexQuery: query=[x < 100]@x_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1497,7 +1508,7 @@ async fn test_scanner_count_rows_with_partial_index_coverage() {
   CoalescePartitionsExec
     UnionExec
       CountFromMask
-        ScalarIndexQuery: query=[x < 1000]@x_idx(BTree)
+        ScalarIndexQuery: query=[x < 1000]@x_idx(BTree), indexed_rows=100/150
       AggregateExec: mode=Partial, gby=[], aggr=[count(Int32(1))]
         LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=x < Int64(1000), refine_filter=--",
     )
