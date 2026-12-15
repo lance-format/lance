@@ -393,6 +393,43 @@ mod init;
 pub(crate) mod message;
 mod staged_update;
 
+/// Counters for the catch-up cost tests, which commit through the public path
+/// and can't inspect the rebase. Thread-local because each test commits on its
+/// own runtime thread.
+#[cfg(any(test, feature = "test-util"))]
+pub mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PEAK_TRACED: Cell<usize> = const { Cell::new(0) };
+        static WINDOW_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Observed {
+        /// The most fragments a rebase traced for the coverage repair.
+        pub peak_traced: usize,
+        /// How many times a window of committed footprints was checked.
+        pub window_checks: usize,
+    }
+
+    /// What was observed since the last call, resetting the counts.
+    pub fn take() -> Observed {
+        Observed {
+            peak_traced: PEAK_TRACED.with(|peak| peak.replace(0)),
+            window_checks: WINDOW_CHECKS.with(|checks| checks.replace(0)),
+        }
+    }
+
+    pub(super) fn traced(len: usize) {
+        PEAK_TRACED.with(|peak| peak.set(peak.get().max(len)));
+    }
+
+    pub(super) fn checked_window() {
+        WINDOW_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    }
+}
+
 impl<'a> TransactionRebase<'a> {
     #[track_caller]
     fn retryable_conflict_err(&self, other_transaction: &Transaction, other_version: u64) -> Error {

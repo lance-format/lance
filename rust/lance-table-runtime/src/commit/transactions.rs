@@ -743,6 +743,7 @@ type CaughtUp = (
 ///
 /// With `tracer`, also fold every new version's manifest into it, reading
 /// the ones the session no longer holds.
+#[tracing::instrument(level = "debug", skip_all)]
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
