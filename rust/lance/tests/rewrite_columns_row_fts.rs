@@ -108,6 +108,16 @@ async fn update_text(dataset: Arc<Dataset>, value: Option<&str>) -> Arc<Dataset>
 #[case::stable_delete(true, "delete")]
 #[case::physical_repair(false, "repair")]
 #[case::stable_repair(true, "repair")]
+#[case::physical_sibling(false, "sibling")]
+#[case::stable_sibling(true, "sibling")]
+#[case::physical_sibling_bounded(false, "sibling_bounded")]
+#[case::stable_sibling_bounded(true, "sibling_bounded")]
+#[case::physical_append(false, "append")]
+#[case::stable_append(true, "append")]
+#[case::physical_append_bounded(false, "append_bounded")]
+#[case::stable_append_bounded(true, "append_bounded")]
+#[case::physical_delete_bounded(false, "delete_bounded")]
+#[case::stable_delete_bounded(true, "delete_bounded")]
 #[case::physical_combined(false, "combined")]
 #[case::stable_combined(true, "combined")]
 #[tokio::test]
@@ -140,7 +150,9 @@ async fn reviewed_lifecycle_preserves_current_values(#[case] stable: bool, #[cas
             &["text"],
             IndexType::Inverted,
             Some("fts".into()),
-            &InvertedIndexParams::default().stem(false),
+            &InvertedIndexParams::default()
+                .max_token_length(None)
+                .stem(false),
             true,
         )
         .await
@@ -160,11 +172,16 @@ async fn reviewed_lifecycle_preserves_current_values(#[case] stable: bool, #[cas
             .await
             .unwrap();
     }
-    let mut dataset = update_text_rows(Arc::new(dataset), vec![1, 3], Some("newtoken"))
+    let updated_ids = if scenario.starts_with("append") {
+        vec![1]
+    } else {
+        vec![1, 3]
+    };
+    let mut dataset = update_text_rows(Arc::new(dataset), updated_ids, Some("newtoken"))
         .await
         .as_ref()
         .clone();
-    if scenario == "delete" {
+    if scenario.starts_with("delete") {
         dataset.delete("id < 2").await.unwrap();
         let reopened = Dataset::open(&uri).await.unwrap();
         assert_eq!(hits(&reopened, "newtoken", false).await, 1);
@@ -175,12 +192,26 @@ async fn reviewed_lifecycle_preserves_current_values(#[case] stable: bool, #[cas
                 .len(),
             1
         );
+        let mut reopened = reopened;
+        let mut options = OptimizeOptions::append();
+        if scenario.ends_with("bounded") {
+            options.max_rows_per_task = Some(2);
+            options.max_rows_per_segment = Some(2);
+        }
+        reopened.optimize_indices(&options).await.unwrap();
+        assert_eq!(hits(&reopened, "newtoken", true).await, 1);
+        assert_eq!(hits(&reopened, "oldtoken", true).await, 1);
     } else if scenario == "combined" {
         let predicate = "contains_tokens(text, 'newtoken') AND preserved >= 0";
         for indexed in [true, false] {
             let mut scan = dataset.scan();
             scan.filter(predicate).unwrap();
             scan.use_scalar_index(indexed);
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert_eq!(plan.contains("ScalarIndexQuery"), indexed, "{plan}");
+            if indexed {
+                assert!(plan.contains("contains_tokens"), "{plan}");
+            }
             assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 2);
         }
     } else {
@@ -212,10 +243,40 @@ async fn reviewed_lifecycle_preserves_current_values(#[case] stable: bool, #[cas
             .await
             .unwrap();
         let mut dataset = Dataset::open(&uri).await.unwrap();
-        dataset
-            .optimize_indices(&OptimizeOptions::append())
-            .await
-            .unwrap();
+        if scenario.starts_with("append") {
+            // Rebuild withdrawn A by append before B acquires a row mask.
+            dataset
+                .optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+            assert_eq!(dataset.load_indices_by_name("fts").await.unwrap().len(), 2);
+            dataset = update_text_rows(Arc::new(dataset), vec![3], Some("newtoken"))
+                .await
+                .as_ref()
+                .clone();
+        }
+        if scenario.starts_with("sibling") {
+            let params = InvertedIndexParams::default()
+                .max_token_length(None)
+                .stem(false);
+            let replacement = dataset
+                .create_index_builder(&["text"], IndexType::Inverted, &params)
+                .fragments(vec![0])
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            dataset
+                .commit_existing_index_segments("fts", "text", vec![replacement])
+                .await
+                .unwrap();
+            assert_eq!(dataset.load_indices_by_name("fts").await.unwrap().len(), 2);
+        }
+        let mut options = OptimizeOptions::append();
+        if scenario.ends_with("bounded") {
+            options.max_rows_per_task = Some(2);
+            options.max_rows_per_segment = Some(2);
+        }
+        dataset.optimize_indices(&options).await.unwrap();
         assert_eq!(hits(&dataset, "oldtoken", true).await, 2);
         assert_eq!(hits(&dataset, "newtoken", true).await, 2);
         assert_eq!(hits(&dataset, "newtoken", false).await, 2);
@@ -253,7 +314,9 @@ async fn contains_tokens_reads_rewritten_values(#[case] stable: bool) {
             &["text"],
             IndexType::Inverted,
             Some("fts".into()),
-            &InvertedIndexParams::default().stem(false),
+            &InvertedIndexParams::default()
+                .max_token_length(None)
+                .stem(false),
             true,
         )
         .await
@@ -265,6 +328,8 @@ async fn contains_tokens_reads_rewritten_values(#[case] stable: bool) {
             scan.filter(&format!("contains_tokens(text, '{term}')"))
                 .unwrap();
             scan.use_scalar_index(indexed);
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert_eq!(plan.contains("ScalarIndexQuery"), indexed, "{plan}");
             assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
         }
     }

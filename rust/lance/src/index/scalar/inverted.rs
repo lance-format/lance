@@ -1116,17 +1116,22 @@ pub(crate) async fn repair_invalidated_rows<'a>(
     let field_path = resolved.canonical_path.clone();
     let mut stale = RowAddrTreeMap::new();
     let mut coverage = RoaringBitmap::new();
+    let mut source_coverages = Vec::with_capacity(segments.len());
     let query_segments = dataset.load_indices_by_name(&reference.name).await?;
     for segment in segments {
-        let query_segment = query_segments
+        // Tagged query listings omit sources with no effective ownership.
+        let segment_coverage = match query_segments
             .iter()
             .find(|candidate| candidate.uuid == segment.uuid)
-            .ok_or_else(|| Error::not_supported("FTS repair requires derivable query coverage"))?;
-        let segment_coverage = query_segment
-            .fragment_bitmap
-            .as_ref()
-            .ok_or_else(|| Error::invalid_input("FTS repair requires known segment coverage"))?;
-        coverage |= segment_coverage;
+        {
+            Some(query_segment) => query_segment
+                .effective_fragment_bitmap(&dataset.fragment_bitmap)
+                .ok_or_else(|| {
+                    Error::invalid_input("FTS repair requires known segment coverage")
+                })?,
+            None => RoaringBitmap::new(),
+        };
+        coverage |= &segment_coverage;
         let invalidation = segment.fts_invalidation()?;
         let mut rows = RowAddrTreeMap::new();
         for (&fragment, offsets) in invalidation.rows() {
@@ -1137,23 +1142,14 @@ pub(crate) async fn repair_invalidated_rows<'a>(
             }
         }
         stale |= rows;
-    }
-    let live_coverage = &coverage & dataset.fragment_bitmap.as_ref();
-    // Maintenance readers translate postings through FRI. Their derived
-    // coverage must be entirely live before applying current-address masks.
-    if coverage != live_coverage {
-        return Err(Error::not_supported_source(
-            "FTS row repair requires query coverage in current live fragments".into(),
-        ));
+        source_coverages.push(segment_coverage);
     }
     let mut selected = stale.clone();
     // Newly scanned fragments become covered only by the replacement segment.
     // Their old postings may have been withdrawn and must not be trusted again.
-    let mut old_coverage = live_coverage.clone();
-    let mut repair_coverage = live_coverage.clone();
+    let mut repair_coverage = coverage;
     if let Some(scope) = repair_fragment_scope {
         repair_coverage &= scope;
-        old_coverage &= scope;
     }
     for fragment in unindexed {
         let id = u32::try_from(fragment.id)
@@ -1194,16 +1190,23 @@ pub(crate) async fn repair_invalidated_rows<'a>(
     } else {
         stale
     };
-    let mut valid_old = if dataset.manifest.uses_stable_row_ids() {
-        crate::index::append::build_stable_row_id_filter(dataset, &old_coverage).await?
-    } else {
-        let mut rows = RowAddrTreeMap::new();
-        for fragment in old_coverage.iter() {
-            rows.insert_fragment(fragment);
+    let mut old_filters = Vec::with_capacity(segments.len());
+    for mut source_coverage in source_coverages {
+        if let Some(scope) = repair_fragment_scope {
+            source_coverage &= scope;
         }
-        rows
-    };
-    valid_old -= &stale_ids;
+        let mut valid_old = if dataset.manifest.uses_stable_row_ids() {
+            crate::index::append::build_stable_row_id_filter(dataset, &source_coverage).await?
+        } else {
+            let mut rows = RowAddrTreeMap::new();
+            for fragment in source_coverage.iter() {
+                rows.insert_fragment(fragment);
+            }
+            rows
+        };
+        valid_old -= &stale_ids;
+        old_filters.push(Some(OldIndexDataFilter::RowIds(valid_old)));
+    }
     let mut old_indices = Vec::with_capacity(segments.len());
     for segment in segments {
         let index = dataset
@@ -1217,11 +1220,11 @@ pub(crate) async fn repair_invalidated_rows<'a>(
     }
     let uuid = Uuid::new_v4();
     let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
-    let created = InvertedIndex::merge_segments(
+    let created = InvertedIndex::merge_segments_with_filters(
         &old_indices,
         stream,
         &store,
-        Some(OldIndexDataFilter::RowIds(valid_old)),
+        &old_filters,
         options.progress.clone(),
     )
     .await?;

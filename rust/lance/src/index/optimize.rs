@@ -417,15 +417,18 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             let mut repair_coverage = RoaringBitmap::new();
             let query_segments = dataset.load_indices_by_name(&name).await?;
             for segment in &segments {
-                let query_segment = query_segments
+                let Some(query_segment) = query_segments
                     .iter()
                     .find(|candidate| candidate.uuid == segment.uuid)
+                else {
+                    // Tagged readers omit segments with no live ownership.
+                    continue;
+                };
+                repair_coverage |= query_segment
+                    .effective_fragment_bitmap(&dataset.fragment_bitmap)
                     .ok_or_else(|| {
-                        Error::invalid_input("FTS repair requires derivable query coverage")
+                        Error::invalid_input("FTS repair requires known query coverage")
                     })?;
-                repair_coverage |= query_segment.fragment_bitmap.as_ref().ok_or_else(|| {
-                    Error::invalid_input("FTS repair requires known query coverage")
-                })?;
             }
             for fragment in &unindexed {
                 repair_coverage.insert(fragment.id as u32);
@@ -578,7 +581,7 @@ async fn plan_unsplit_index(
         let mut repair_fragments = BTreeSet::new();
         let query_segments = dataset.load_indices_by_name(name).await?;
         for segment in query_segments.iter() {
-            if let Some(coverage) = &segment.fragment_bitmap {
+            if let Some(coverage) = segment.effective_fragment_bitmap(&dataset.fragment_bitmap) {
                 repair_fragments.extend(coverage.iter());
             }
         }
@@ -1383,12 +1386,13 @@ pub async fn commit_optimize_indices(
         if is_fts_repair {
             let query_segments = planned.load_indices_by_name(&name).await?;
             for old in replaced_segments {
-                let query_segment = query_segments
+                let Some(query_segment) = query_segments
                     .iter()
                     .find(|candidate| candidate.uuid == old.uuid)
-                    .ok_or_else(|| {
-                        Error::invalid_input("FTS repair requires derivable query coverage")
-                    })?;
+                else {
+                    // There are no live rows to preserve from an omitted source.
+                    continue;
+                };
                 let required = query_segment
                     .effective_fragment_bitmap(&planned.fragment_bitmap)
                     .ok_or_else(|| Error::invalid_input("FTS repair requires known coverage"))?;
