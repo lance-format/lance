@@ -23,14 +23,14 @@ use crate::dataset::scanner::DatasetRecordBatchStream;
 /// Experimental: the planner and the readers must run the same Lance build.
 ///
 /// `dataset` is the reader's own handle, opened with its own storage options
-/// at the planned version. It must have the URI, version and manifest ETag the
-/// plan names, and a handle without an ETag is refused with
-/// [`Error::NotSupported`]. These detect another version and a table rewritten
-/// at the same path, not another store with the same URI, such as a second
-/// `memory://` dataset, so the caller must open the handle on the planned
-/// store. The assignment must hold one unaltered task of the descriptor's task
-/// set. These checks run before any data is read. Dropping the stream cancels
-/// the scan.
+/// at the planned version. It must have the URI, version, manifest ETag and
+/// [`snapshot_identity`](Dataset::snapshot_identity) the plan names, and a
+/// handle without an ETag is refused with [`Error::NotSupported`]. A version
+/// without a snapshot identity is told apart by its ETag alone, which another
+/// store with the same URI can repeat, as a second `memory://` dataset does.
+/// The assignment must hold one unaltered task of the descriptor's task set.
+/// These checks run before any data is read. Dropping the stream cancels the
+/// scan.
 ///
 /// ```
 /// # use futures::TryStreamExt;
@@ -50,7 +50,7 @@ pub async fn execute_scan_task(
     let descriptor = ScanDescriptor::decode(descriptor)?;
     let slices = descriptor.decode_assignment(assignment)?;
     let table = &descriptor.table;
-    check_table(table, dataset)?;
+    check_table(table, descriptor.snapshot_id.as_deref(), dataset)?;
 
     let schema = Arc::new(prune_schema_for_substrait(&ArrowSchema::from(
         dataset.schema(),
@@ -78,8 +78,12 @@ pub async fn execute_scan_task(
     scanner.try_into_stream().await
 }
 
-/// Check that `dataset` is the table version `table` names.
-fn check_table(table: &TableIdentifier, dataset: &Dataset) -> Result<()> {
+/// Check that `dataset` is the table version `table` and `snapshot_id` name.
+fn check_table(
+    table: &TableIdentifier,
+    snapshot_id: Option<&str>,
+    dataset: &Dataset,
+) -> Result<()> {
     if dataset.uri() != table.uri || dataset.version_id() != table.version {
         return Err(Error::invalid_input(format!(
             "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
@@ -88,6 +92,17 @@ fn check_table(table: &TableIdentifier, dataset: &Dataset) -> Result<()> {
             table.uri,
             dataset.version_id(),
             dataset.uri()
+        )));
+    }
+    // Another store can repeat the URI, the version and the manifest ETag.
+    let supplied = dataset.snapshot_identity().map(|id| id.to_string());
+    if let Some(planned) = snapshot_id
+        && supplied.as_deref() != Some(planned)
+    {
+        return Err(Error::invalid_input(format!(
+            "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
+             its snapshot identity is {supplied:?}, the planned one is {planned}",
+            table.version, table.uri
         )));
     }
     // URI and version alone do not tell apart two tables written at one path.

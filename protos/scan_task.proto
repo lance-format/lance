@@ -27,6 +27,11 @@ message ScanRequestProto {
    * base schema is the table schema without the columns Substrait cannot type.
    */
   repeated bytes predicates = 3;
+  /* Dataset::snapshot_identity of that version, which also differs between two
+   * stores with the same URI. Unset when the version has none; readers then
+   * check the table alone.
+   */
+  optional string snapshot_id = 4;
 }
 
 // Shared description of a planned scan, sent unchanged to every reader.

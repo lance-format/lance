@@ -65,10 +65,11 @@ pub struct TaskPlanOptions {
 /// returns, so its refusals and its limit of 100,000 splits apply. Each
 /// predicate is resolved and optimized on the coordinator and sent as
 /// Substrait, with `now()` bound once for the whole scan. The descriptor names
-/// the table by URI, version and manifest ETag and carries no storage options.
-/// A dataset without a manifest ETag is refused with [`Error::NotSupported`]:
-/// nothing would then tell it apart from another table written at the same
-/// path.
+/// the table by URI, version, manifest ETag and
+/// [`snapshot_identity`](Dataset::snapshot_identity), and carries no storage
+/// options. A dataset without a manifest ETag is refused with
+/// [`Error::NotSupported`]: a version without a snapshot identity would have
+/// nothing to tell it apart from another table written at the same path.
 ///
 /// ```
 /// # use lance::dataset::scanner::{ExprFilter, SplitOptions, TaskPlanOptions, plan_scan_tasks};
@@ -133,6 +134,7 @@ pub async fn plan_scan_tasks(dataset: &Dataset, options: &TaskPlanOptions) -> Re
     let tasks = scanner.plan_splits(&options.split).await?;
     let request = pb::ScanRequestProto {
         table: Some(table),
+        snapshot_id: dataset.snapshot_identity().map(|id| id.to_string()),
         columns: options.columns.clone(),
         predicates,
     };

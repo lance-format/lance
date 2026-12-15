@@ -105,6 +105,8 @@ impl ScanTaskPlan {
 /// A descriptor as a reader decodes it.
 struct ScanDescriptor {
     table: TableIdentifier,
+    /// The planned version's snapshot identity, if it has one.
+    snapshot_id: Option<String>,
     columns: Vec<String>,
     /// Encoded Substrait predicates, joined by AND.
     predicates: Vec<Vec<u8>>,
@@ -146,6 +148,7 @@ impl ScanDescriptor {
             .ok_or_else(|| Error::invalid_input("scan request names no table"))?;
         Ok(Self {
             table,
+            snapshot_id: request.snapshot_id,
             columns: request.columns,
             predicates: request.predicates,
             task_set_id: task_set_id(&proto.request, &task_digests),
@@ -303,6 +306,7 @@ mod tests {
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_table::io::commit::ManifestLocation;
+    use mock_instant::thread_local::MockClock;
     use rstest::rstest;
 
     use super::*;
@@ -710,6 +714,28 @@ mod tests {
             matches!(err, Error::InvalidInput { .. })
                 && err.to_string().contains(&planned)
                 && err.to_string().contains("its manifest ETag is"),
+            "{err}"
+        );
+
+        // Two in-memory stores repeat the URI, the version and the ETag. A
+        // commit at the mocked time zero has no snapshot identity.
+        MockClock::set_system_time(Duration::from_secs(1));
+        let first = Dataset::write(ids(0, 40), "memory://", None).await.unwrap();
+        let second = Dataset::write(ids(1000, 40), "memory://", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.manifest_location().e_tag,
+            second.manifest_location().e_tag
+        );
+        let plan = plan_scan_tasks(&first, &id_scan()).await.unwrap();
+        let assignment = &plan.assignments[0];
+        let rows = execute(&first, &plan.descriptor, assignment).await;
+        assert_eq!(sorted_by_id(&rows).num_rows(), 40);
+        let err = execute_err(&second, &plan.descriptor, assignment).await;
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && err.to_string().contains("its snapshot identity is"),
             "{err}"
         );
     }
