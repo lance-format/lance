@@ -228,8 +228,8 @@ fn prepared_mask_preserves_empty_masks_and_long_ranges() {
 const BROAD_FRAGMENTS: u32 = 128;
 const BROAD_FRAGMENT_ROWS: u32 = 1_000_000;
 /// Rows per probe of [`broad_mask_and_probes`]. The dataset and segment
-/// prefilters prepare a lookup mask only after 65,536 probed rows, which the
-/// second probe reaches.
+/// prefilters prepare a lookup mask only after 65,536 probed rows, which their
+/// tests reach by filtering the first probe twice.
 const BROAD_PROBE_ROWS: u64 = 32_768;
 
 /// Half of every fragment's rows, in runs of 32, so each fragment is cheap as
