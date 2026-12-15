@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use crate::Dataset;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
+#[cfg(test)]
+use crate::index::frag_reuse::load_frag_reuse_index_details;
 use crate::index::frag_reuse::{
     build_frag_reuse_index_metadata, decode_frag_reuse_ledger_from_content,
-    load_frag_reuse_index_details, load_raw_frag_reuse_content,
+    load_raw_frag_reuse_content,
 };
 use crate::index::loading::DatasetIndexInternalExt;
 use lance_core::{Error, Result};
@@ -152,12 +154,14 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         return cleanup_tagged_frag_reuse_index(dataset).await;
     }
 
-    let details = load_frag_reuse_index_details(dataset, frag_reuse_index_meta).await?;
     let format = HistoryFormat::of(
         frag_reuse_index_meta.index_version,
         dataset.manifest.uses_stable_row_ids(),
     )?;
-    let history = FragReuseHistory::from_legacy_versions(format, &details.versions)?;
+    // Raw content, not `FragReuseIndexDetails`: decoding the details drops
+    // records this version cannot interpret, which must refuse the trim.
+    let content = load_raw_frag_reuse_content(dataset, frag_reuse_index_meta).await?;
+    let history = FragReuseHistory::decode(format, content.into())?;
     let live_fragments = dataset.fragment_bitmap().as_ref();
     let Some(trimmed) = history.trim(&RetentionContext::new(&indices, live_fragments))? else {
         return Ok(());
@@ -2070,8 +2074,8 @@ pub(crate) mod tests {
             .await
             .expect_err("corrupt FRI protobuf must return an error");
         assert!(
-            matches!(err, Error::IO { .. }),
-            "expected Error::IO, got: {err}"
+            matches!(err, Error::CorruptFile { .. }),
+            "expected Error::CorruptFile, got: {err}"
         );
         assert!(
             err.to_string().contains("failed to decode"),
