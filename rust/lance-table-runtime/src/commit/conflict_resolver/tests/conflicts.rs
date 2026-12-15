@@ -3052,3 +3052,131 @@ async fn test_settling_an_action_delete_against_a_concurrent_delete(
         ),
     }
 }
+
+/// A set may give a fragment's deletion file in more than one step, and the
+/// last one is what lands. The concurrent deletions merge into that one, so a
+/// later restatement cannot bring back a row the other commit deleted.
+#[tokio::test]
+async fn test_a_later_deletion_set_keeps_a_concurrent_delete() {
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let mut ours_fragment = dataset.fragments()[0].clone();
+    let first = apply_deletion(&[0], &mut ours_fragment, &dataset)
+        .await
+        .deletion_file
+        .unwrap();
+    let mut restated = first.clone();
+    restated.num_deleted_rows = None;
+    let ours = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![
+            UserStep::new(
+                "delete row 0",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(ActionRef::Committed(0), first, None, true)
+                        .unwrap(),
+                )],
+            ),
+            UserStep::new(
+                "restate the same deletions",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        ActionRef::Committed(0),
+                        restated,
+                        None,
+                        false,
+                    )
+                    .unwrap(),
+                )],
+            ),
+        ])),
+    );
+
+    let mut theirs_fragment = dataset.fragments()[0].clone();
+    let theirs = apply_deletion(&[1], &mut theirs_fragment, &dataset).await;
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![theirs],
+                deleted_fragment_ids: vec![],
+                predicate: "a = 1".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let committed = CommitBuilder::new(Arc::new(dataset))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(RowAddrTreeMap::from_iter([0u64]))
+        .execute(ours)
+        .await
+        .unwrap();
+    let deletion_file = committed.fragments()[0].deletion_file.clone().unwrap();
+    let merged = crate::io::deletion::read_table_deletion_file(&committed, 0, &deletion_file)
+        .await
+        .unwrap();
+    assert_eq!(
+        RoaringBitmap::from(merged.as_ref()),
+        RoaringBitmap::from_iter([0u32, 1])
+    );
+}
+
+/// Two sets that each restate a fragment as deleting nothing merge to no
+/// deletions, which keeps every row of the fragment.
+#[tokio::test]
+async fn test_an_empty_merged_deletion_keeps_the_fragment() {
+    use lance_table::format::{DeletionFile, DeletionFileType};
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let mut encoded = Vec::new();
+    RoaringBitmap::new().serialize_into(&mut encoded).unwrap();
+    let no_deletions = |id| DeletionFile {
+        read_version: dataset.manifest.version,
+        id,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(0),
+        base_id: None,
+        path: None,
+        inline: Some(encoded.clone().into()),
+    };
+    let restate = |id| {
+        Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "delete nothing",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        ActionRef::Committed(0),
+                        no_deletions(id),
+                        None,
+                        false,
+                    )
+                    .unwrap(),
+                )],
+            )])),
+        )
+    };
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(restate(1))
+        .await
+        .unwrap();
+
+    let mut affected = RowAddrTreeMap::new();
+    affected.insert_bitmap(0, RoaringBitmap::new());
+    let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(affected)
+        .execute(restate(2))
+        .await
+        .unwrap();
+    assert_eq!(committed.fragments().len(), 1);
+    assert_eq!(committed.count_rows().await.unwrap(), 5);
+}
