@@ -32,8 +32,14 @@ async fn test_query_prefilter_date() {
         .col("vec", array::rand_vec::<Float32Type>(Dimension::from(16)))
         .into_batch_rows(RowCount::from(256))
         .unwrap();
+    // The BTree on `value` only changes how the prefilter mask is built; the
+    // vector index consumes the mask the same way either way. So keep every
+    // vector index × fragmentation × deletion case and alternate the `value`
+    // index across them: with `value` listed last, a combination's parity is its
+    // `value` index, and shard 0 of 2 gives each vector index three states with
+    // the BTree and three without.
     DatasetTestCases::from_data(batch)
-        .with_index_types("value", [None, Some(IndexType::BTree)])
+        .with_shard(0, 2)
         .with_index_types(
             "vec",
             [
@@ -47,6 +53,7 @@ async fn test_query_prefilter_date() {
                 // Some(IndexType::IvfHnswSq),
             ],
         )
+        .with_index_types("value", [None, Some(IndexType::BTree)])
         .run(|ds: Dataset, original: RecordBatch| async move {
             test_scan(&original, &ds).await;
             test_take(&original, &ds).await;

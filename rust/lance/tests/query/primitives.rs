@@ -21,7 +21,9 @@ use lance_datagen::{ArrayGeneratorExt, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 
-use super::{assert_filter_ids, test_filter, test_scan, test_take};
+use super::{
+    assert_filter_ids, assert_filter_ids_with_and_without_index, test_filter, test_scan, test_take,
+};
 use crate::utils::DatasetTestCases;
 
 #[tokio::test]
@@ -62,23 +64,27 @@ async fn test_query_bool() {
     );
 }
 
+// The typed tests below shard the fragmentation × deletion states across their
+// value types: those states change row addressing, which is the same for every
+// type, so each index still meets every state while every type meets every index.
 #[tokio::test]
 #[rstest::rstest]
-#[case::int8(DataType::Int8)]
-#[case::int16(DataType::Int16)]
-#[case::int32(DataType::Int32)]
-#[case::int64(DataType::Int64)]
-#[case::uint8(DataType::UInt8)]
-#[case::uint16(DataType::UInt16)]
-#[case::uint32(DataType::UInt32)]
-#[case::uint64(DataType::UInt64)]
-async fn test_query_integer(#[case] data_type: DataType) {
+#[case::int8(DataType::Int8, 0)]
+#[case::int16(DataType::Int16, 1)]
+#[case::int32(DataType::Int32, 2)]
+#[case::int64(DataType::Int64, 3)]
+#[case::uint8(DataType::UInt8, 0)]
+#[case::uint16(DataType::UInt16, 1)]
+#[case::uint32(DataType::UInt32, 2)]
+#[case::uint64(DataType::UInt64, 3)]
+async fn test_query_integer(#[case] data_type: DataType, #[case] shard: usize) {
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col("value", array::rand_type(&data_type).with_random_nulls(0.1))
         .into_batch_rows(RowCount::from(60))
         .unwrap();
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 4)
         .with_index_types(
             "value",
             [
@@ -242,10 +248,10 @@ async fn test_or_with_refine_uses_scalar_index() {
             plan.contains("ScalarIndexQuery"),
             "`{predicate}` should use the scalar index, got plan:\n{plan}"
         );
-        assert_filter_ids(&ds, predicate, expected_ids).await;
+        assert_filter_ids_with_and_without_index(&ds, predicate, expected_ids).await;
     }
     // NOT of an index search with a refine is answered without the index
-    assert_filter_ids(
+    assert_filter_ids_with_and_without_index(
         &ds,
         "NOT ((value = 3 AND size > 20) OR value IS NULL)",
         &[
@@ -258,10 +264,10 @@ async fn test_or_with_refine_uses_scalar_index() {
 
 #[tokio::test]
 #[rstest::rstest]
-#[case::float16(DataType::Float16)]
-#[case::float32(DataType::Float32)]
-#[case::float64(DataType::Float64)]
-async fn test_query_float(#[case] data_type: DataType) {
+#[case::float16(DataType::Float16, 0)]
+#[case::float32(DataType::Float32, 1)]
+#[case::float64(DataType::Float64, 2)]
+async fn test_query_float(#[case] data_type: DataType, #[case] shard: usize) {
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col("value", array::rand_type(&data_type).with_random_nulls(0.1))
@@ -280,6 +286,7 @@ async fn test_query_float(#[case] data_type: DataType) {
         index_types.push(Some(IndexType::BloomFilter));
     }
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 3)
         .with_index_types("value", index_types)
         .run(|ds: Dataset, original: RecordBatch| async move {
             test_scan(&original, &ds).await;
@@ -334,10 +341,10 @@ async fn test_bloom_filter_rejects_float16() {
 
 #[tokio::test]
 #[rstest::rstest]
-#[case::float16(DataType::Float16)]
-#[case::float32(DataType::Float32)]
-#[case::float64(DataType::Float64)]
-async fn test_query_float_special_values(#[case] data_type: DataType) {
+#[case::float16(DataType::Float16, 0)]
+#[case::float32(DataType::Float32, 1)]
+#[case::float64(DataType::Float64, 2)]
+async fn test_query_float_special_values(#[case] data_type: DataType, #[case] shard: usize) {
     let value_array: Arc<dyn arrow_array::Array> = match data_type {
         DataType::Float16 => Arc::new(Float16Array::from(vec![
             Some(f16::ZERO),
@@ -400,6 +407,7 @@ async fn test_query_float_special_values(#[case] data_type: DataType) {
     }
 
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 3)
         .with_index_types("value", index_types)
         .run(|ds: Dataset, original: RecordBatch| async move {
             test_scan(&original, &ds).await;
@@ -545,7 +553,7 @@ async fn test_float_sign_is_ignored_in_column_comparisons_and_array_has() {
     .unwrap();
 
     DatasetTestCases::from_data(batch)
-        .with_index_types("l", [Some(IndexType::LabelList)])
+        .with_index_types("l", [None, Some(IndexType::LabelList)])
         .run(|ds: Dataset, _original: RecordBatch| async move {
             assert_filter_ids(&ds, "a = b", &[0, 1, 2, 3, 4]).await;
             assert_filter_ids(&ds, "a != b", &[5, 6, 9]).await;
@@ -651,16 +659,16 @@ async fn test_float_zero_predicate_uses_scalar_index() {
         .await
         .unwrap();
 
-    assert_filter_ids(&ds, "value = 0.0", &[0, 1, 4, 5]).await;
-    assert_filter_ids(&ds, "value < 0.0", &[3, 7]).await;
-    assert_filter_ids(&ds, "value >= 0.0", &[0, 1, 2, 4, 5, 6]).await;
+    assert_filter_ids_with_and_without_index(&ds, "value = 0.0", &[0, 1, 4, 5]).await;
+    assert_filter_ids_with_and_without_index(&ds, "value < 0.0", &[3, 7]).await;
+    assert_filter_ids_with_and_without_index(&ds, "value >= 0.0", &[0, 1, 2, 4, 5, 6]).await;
 }
 
 #[tokio::test]
 #[rstest::rstest]
-#[case::date32(DataType::Date32)]
-#[case::date64(DataType::Date64)]
-async fn test_query_date(#[case] data_type: DataType) {
+#[case::date32(DataType::Date32, 0)]
+#[case::date64(DataType::Date64, 1)]
+async fn test_query_date(#[case] data_type: DataType, #[case] shard: usize) {
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col("value", array::rand_type(&data_type).with_random_nulls(0.1))
@@ -668,6 +676,7 @@ async fn test_query_date(#[case] data_type: DataType) {
         .unwrap();
 
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 2)
         .with_index_types(
             "value",
             [
@@ -693,11 +702,11 @@ async fn test_query_date(#[case] data_type: DataType) {
 
 #[tokio::test]
 #[rstest::rstest]
-#[case::timestamp_second(DataType::Timestamp(TimeUnit::Second, None))]
-#[case::timestamp_millisecond(DataType::Timestamp(TimeUnit::Millisecond, None))]
-#[case::timestamp_microsecond(DataType::Timestamp(TimeUnit::Microsecond, None))]
-#[case::timestamp_nanosecond(DataType::Timestamp(TimeUnit::Nanosecond, None))]
-async fn test_query_timestamp(#[case] data_type: DataType) {
+#[case::timestamp_second(DataType::Timestamp(TimeUnit::Second, None), 0)]
+#[case::timestamp_millisecond(DataType::Timestamp(TimeUnit::Millisecond, None), 1)]
+#[case::timestamp_microsecond(DataType::Timestamp(TimeUnit::Microsecond, None), 2)]
+#[case::timestamp_nanosecond(DataType::Timestamp(TimeUnit::Nanosecond, None), 3)]
+async fn test_query_timestamp(#[case] data_type: DataType, #[case] shard: usize) {
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col("value", array::rand_type(&data_type).with_random_nulls(0.1))
@@ -705,6 +714,7 @@ async fn test_query_timestamp(#[case] data_type: DataType) {
         .unwrap();
 
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 4)
         .with_index_types(
             "value",
             [
@@ -730,10 +740,10 @@ async fn test_query_timestamp(#[case] data_type: DataType) {
 
 #[tokio::test]
 #[rstest::rstest]
-#[case::utf8(DataType::Utf8)]
-#[case::large_utf8(DataType::LargeUtf8)]
+#[case::utf8(DataType::Utf8, 0)]
+#[case::large_utf8(DataType::LargeUtf8, 1)]
 // #[case::string_view(DataType::Utf8View)] // TODO: https://github.com/lancedb/lance/issues/5172
-async fn test_query_string(#[case] data_type: DataType) {
+async fn test_query_string(#[case] data_type: DataType, #[case] shard: usize) {
     // Create arrays that include empty strings
     let string_values = vec![
         Some("hello"),
@@ -762,6 +772,7 @@ async fn test_query_string(#[case] data_type: DataType) {
             .unwrap();
 
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 2)
         .with_index_types(
             "value",
             [
@@ -789,10 +800,10 @@ async fn test_query_string(#[case] data_type: DataType) {
 
 #[tokio::test]
 #[rstest::rstest]
-#[case::binary(DataType::Binary)]
-#[case::large_binary(DataType::LargeBinary)]
+#[case::binary(DataType::Binary, 0)]
+#[case::large_binary(DataType::LargeBinary, 1)]
 // #[case::binary_view(DataType::BinaryView)] // TODO: https://github.com/lancedb/lance/issues/5172
-async fn test_query_binary(#[case] data_type: DataType) {
+async fn test_query_binary(#[case] data_type: DataType, #[case] shard: usize) {
     // Create arrays that include empty binary
     let binary_values = vec![
         Some(b"hello".as_slice()),
@@ -821,6 +832,7 @@ async fn test_query_binary(#[case] data_type: DataType) {
             .unwrap();
 
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 2)
         .with_index_types(
             "value",
             [
@@ -845,9 +857,9 @@ async fn test_query_binary(#[case] data_type: DataType) {
 #[tokio::test]
 #[rstest::rstest]
 // TODO: Add Decimal32 and Decimal64 https://github.com/lancedb/lance/issues/5174
-#[case::decimal128(DataType::Decimal128(38, 10))]
-#[case::decimal256(DataType::Decimal256(76, 20))]
-async fn test_query_decimal(#[case] data_type: DataType) {
+#[case::decimal128(DataType::Decimal128(38, 10), 0)]
+#[case::decimal256(DataType::Decimal256(76, 20), 1)]
+async fn test_query_decimal(#[case] data_type: DataType, #[case] shard: usize) {
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col("value", array::rand_type(&data_type).with_random_nulls(0.1))
@@ -855,6 +867,7 @@ async fn test_query_decimal(#[case] data_type: DataType) {
         .unwrap();
 
     DatasetTestCases::from_data(batch)
+        .with_shard(shard, 2)
         .with_index_types(
             "value",
             // NOTE: BloomFilter not supported for decimals

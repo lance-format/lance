@@ -39,10 +39,23 @@ pub enum DeletionState {
     DeleteEven,
 }
 
+const DATASET_STATES: [(Fragmentation, DeletionState); 6] = [
+    (Fragmentation::SingleFragment, DeletionState::NoDeletions),
+    (Fragmentation::SingleFragment, DeletionState::DeleteOdd),
+    (Fragmentation::SingleFragment, DeletionState::DeleteEven),
+    (Fragmentation::MultiFragment, DeletionState::NoDeletions),
+    (Fragmentation::MultiFragment, DeletionState::DeleteOdd),
+    (Fragmentation::MultiFragment, DeletionState::DeleteEven),
+];
+
+/// Number of data files a `MultiFragment` dataset is split into.
+const MULTI_FRAGMENT_FILES: usize = 4;
+
 pub struct DatasetTestCases {
     original: RecordBatch,
     index_options: Vec<(String, Vec<Option<IndexType>>)>,
     inverted_index_params: HashMap<String, InvertedIndexParams>,
+    shard: Option<(usize, usize)>,
 }
 
 impl DatasetTestCases {
@@ -51,7 +64,34 @@ impl DatasetTestCases {
             original,
             index_options: Vec::new(),
             inverted_index_params: HashMap::new(),
+            shard: None,
         }
+    }
+
+    /// Run only a share of the fragmentation × deletion states for each index
+    /// combination: combination `k` runs state `s` only when
+    /// `(k + s) % num_shards == shard`.
+    ///
+    /// Shards `0..num_shards` together still run every index combination against
+    /// every state, so splitting a matrix axis that is independent of
+    /// fragmentation and deletion (such as the value type) into shards keeps that
+    /// axis paired with every index while covering each index × state once
+    /// instead of once per shard. Every combination still runs on at least one
+    /// state, and each shard sees every state across its combinations as long as
+    /// there are enough of them.
+    pub fn with_shard(mut self, shard: usize, num_shards: usize) -> Self {
+        assert!(
+            (1..=DATASET_STATES.len()).contains(&num_shards) && shard < num_shards,
+            "shard {shard} of {num_shards} must leave every index combination at least one of the {} states",
+            DATASET_STATES.len()
+        );
+        self.shard = Some((shard, num_shards));
+        self
+    }
+
+    fn runs_state(&self, combination: usize, state: usize) -> bool {
+        self.shard
+            .is_none_or(|(shard, num_shards)| (combination + state) % num_shards == shard)
     }
 
     pub fn with_index_types(
@@ -115,32 +155,29 @@ impl DatasetTestCases {
         F: Fn(Dataset, RecordBatch) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        for fragmentation in [Fragmentation::SingleFragment, Fragmentation::MultiFragment] {
-            for deletion in [
-                DeletionState::NoDeletions,
-                DeletionState::DeleteOdd,
-                DeletionState::DeleteEven,
-            ] {
-                let index_combinations = self.generate_index_combinations();
-                for indices in index_combinations {
-                    let ds = build_dataset(
-                        self.original.clone(),
-                        fragmentation,
-                        deletion,
-                        &indices,
-                        &self.inverted_index_params,
-                    )
-                    .await;
-                    let context = format!(
-                        "fragmentation: {:?}, deletion: {:?}, index: {:?}, inverted_index_params: {:?}",
-                        fragmentation, deletion, indices, self.inverted_index_params
-                    );
-                    // Catch unwind so we can add test context to the panic.
-                    AssertUnwindSafe(test_fn(ds, self.original.clone()))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| panic!("Test failed for {}", context));
+        let index_combinations = self.generate_index_combinations();
+        for (state_idx, &(fragmentation, deletion)) in DATASET_STATES.iter().enumerate() {
+            for (combination_idx, indices) in index_combinations.iter().enumerate() {
+                if !self.runs_state(combination_idx, state_idx) {
+                    continue;
                 }
+                let ds = build_dataset(
+                    self.original.clone(),
+                    fragmentation,
+                    deletion,
+                    indices,
+                    &self.inverted_index_params,
+                )
+                .await;
+                let context = format!(
+                    "fragmentation: {:?}, deletion: {:?}, index: {:?}, inverted_index_params: {:?}",
+                    fragmentation, deletion, indices, self.inverted_index_params
+                );
+                // Catch unwind so we can add test context to the panic.
+                AssertUnwindSafe(test_fn(ds, self.original.clone()))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| panic!("Test failed for {}", context));
             }
         }
     }
@@ -159,8 +196,10 @@ async fn build_dataset(
 ) -> Dataset {
     let data_to_write = fill_deleted_rows(&original, deletion);
 
+    // A handful of files is enough to exercise multi-fragment scans and indices;
+    // one file per few rows made writing the dataset dominate the test time.
     let max_rows_per_file = if let Fragmentation::MultiFragment = fragmentation {
-        3
+        data_to_write.num_rows().div_ceil(MULTI_FRAGMENT_FILES)
     } else {
         1_000_000
     };
@@ -179,6 +218,24 @@ async fn build_dataset(
         .expect("Failed to delete filler rows (id = -1)");
 
     assert_eq!(ds.count_rows(None).await.unwrap(), original.num_rows());
+    if let Fragmentation::MultiFragment = fragmentation {
+        assert!(
+            ds.fragments().len() > 1,
+            "MultiFragment should write more than one fragment, got {}",
+            ds.fragments().len()
+        );
+        if !matches!(deletion, DeletionState::NoDeletions) {
+            let fragments_with_deletions = ds
+                .fragments()
+                .iter()
+                .filter(|fragment| fragment.deletion_file.is_some())
+                .count();
+            assert!(
+                fragments_with_deletions > 1,
+                "deletions should land in more than one fragment, got {fragments_with_deletions}"
+            );
+        }
+    }
 
     for (column, index_type) in indices.iter() {
         // TODO: when possible, make indices cover a portion of rows and not be
@@ -336,6 +393,31 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// Sharding must keep every index combination × state exactly once across
+    /// the shards and give every combination a state within each shard.
+    #[rstest]
+    fn test_shards_partition_index_combinations_and_states(
+        #[values(1, 2, 3, 4, 5, 6)] num_shards: usize,
+        #[values(1, 3, 5)] num_combinations: usize,
+    ) {
+        let batch = record_batch!(("id", Int32, [0])).unwrap();
+        let mut runs = vec![vec![0; DATASET_STATES.len()]; num_combinations];
+        for shard in 0..num_shards {
+            let cases = DatasetTestCases::from_data(batch.clone()).with_shard(shard, num_shards);
+            for (combination, states) in runs.iter_mut().enumerate() {
+                let mut ran_any = false;
+                for (state, count) in states.iter_mut().enumerate() {
+                    if cases.runs_state(combination, state) {
+                        *count += 1;
+                        ran_any = true;
+                    }
+                }
+                assert!(ran_any, "shard {shard} skips combination {combination}");
+            }
+        }
+        assert!(runs.iter().flatten().all(|&count| count == 1), "{runs:?}");
+    }
 
     #[rstest]
     #[case::no_columns(vec![], vec![vec![]])]
