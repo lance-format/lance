@@ -7120,3 +7120,227 @@ async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: 
         assert_eq!(value.unwrap(), payload(row).as_slice());
     }
 }
+
+/// Adopting managed blobs across two independent `memory://` stores (distinct
+/// `Session` registries) must be rejected rather than silently rebinding the
+/// URI to the target store's unrelated object.
+#[tokio::test]
+async fn cross_dataset_adoption_rejects_distinct_memory_stores_with_same_uri() {
+    use crate::dataset::Session;
+    use lance_table_runtime::blob::prepared_blob_batch_to_descriptors;
+    use object_store::ObjectStoreExt;
+
+    let make_prepared = |with_row_addr: bool| {
+        let mut values = BlobDescriptorArrayBuilder::new("blob");
+        values
+            .push(BlobDescriptor::Managed {
+                base_id: None,
+                uri: "_blobs/same.blob".to_string(),
+                offset: 0,
+                size: 6,
+            })
+            .unwrap();
+        let (field, values) = values.finish().unwrap().into_parts();
+        let mut fields = vec![field];
+        let mut columns = vec![values];
+        if with_row_addr {
+            fields.push(Field::new(lance_core::ROW_ADDR, DataType::UInt64, false));
+            columns.push(Arc::new(UInt64Array::from(vec![0])) as ArrayRef);
+        }
+        RecordBatch::try_new(Arc::new(managed_blob_schema(fields)), columns).unwrap()
+    };
+
+    let create_mem_dataset = |payload: &'static [u8]| async move {
+        let batch = make_prepared(false);
+        let schema = batch.schema();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://table",
+            Some(WriteParams {
+                session: Some(Arc::new(Session::default())),
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.table_state
+            .object_store
+            .inner
+            .put(
+                &ds.table_state.base.clone().join("_blobs").join("same.blob"),
+                payload.into(),
+            )
+            .await
+            .unwrap();
+        ds
+    };
+
+    let source = Arc::new(create_mem_dataset(b"source").await);
+    let target = create_mem_dataset(b"TARGET").await;
+    let descriptors = prepared_blob_batch_to_descriptors(&make_prepared(true)).unwrap();
+    let err =
+        crate::dataset::prepare_blob_descriptors_for_target(&source, &target, descriptors, false)
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("not owned by or registered on"),
+        "expected distinct memory store rejection, got: {err}"
+    );
+}
+
+/// Adopting a primary-root managed blob and routing the write into a different
+/// registered `target_bases` must not silently redirect the URI to that base:
+/// - when primary root is not registered, writing `Managed(base_id=None)` into
+///   `target_bases=[9]` is rejected before commit;
+/// - when primary root IS registered, `prepare_blob_descriptors_for_target`
+///   binds it explicitly via `ManagedWithBase`, so writing into `target_bases=[9]`
+///   preserves the primary payload.
+#[rstest]
+#[case::unregistered_primary(false)]
+#[case::registered_primary(true)]
+#[tokio::test]
+async fn cross_dataset_adoption_into_registered_target_base_preserves_or_rejects(
+    #[case] register_primary: bool,
+) {
+    use lance_table_runtime::blob::prepared_blob_batch_to_descriptors;
+    use object_store::ObjectStoreExt;
+
+    let primary = TempStrDir::default();
+    let other = TempStrDir::default();
+
+    let make_prepared = |with_row_addr: bool| {
+        let mut values = BlobDescriptorArrayBuilder::new("blob");
+        values
+            .push(BlobDescriptor::Managed {
+                base_id: None,
+                uri: "_blobs/same.blob".to_string(),
+                offset: 0,
+                size: 6,
+            })
+            .unwrap();
+        let (field, values) = values.finish().unwrap().into_parts();
+        let mut fields = vec![field];
+        let mut columns = vec![values];
+        if with_row_addr {
+            fields.push(Field::new(lance_core::ROW_ADDR, DataType::UInt64, false));
+            columns.push(Arc::new(UInt64Array::from(vec![0])) as ArrayRef);
+        }
+        RecordBatch::try_new(Arc::new(managed_blob_schema(fields)), columns).unwrap()
+    };
+
+    let mut initial_bases = vec![BasePath::new(9, other.to_string(), None, false)];
+    if register_primary {
+        initial_bases.push(BasePath::new(1, primary.to_string(), None, true));
+    }
+    let batch = make_prepared(false);
+    let schema = batch.schema();
+    let table = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        primary.as_str(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(initial_bases),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    table
+        .table_state
+        .object_store
+        .inner
+        .put(
+            &table
+                .table_state
+                .base
+                .clone()
+                .join("_blobs")
+                .join("same.blob"),
+            b"source".as_slice().into(),
+        )
+        .await
+        .unwrap();
+    std::fs::create_dir_all(std::path::Path::new(other.as_str()).join("_blobs")).unwrap();
+    std::fs::write(
+        std::path::Path::new(other.as_str()).join("_blobs/same.blob"),
+        b"TARGET",
+    )
+    .unwrap();
+
+    let descriptors = prepared_blob_batch_to_descriptors(&make_prepared(true)).unwrap();
+    let table_arc = Arc::new(table.clone());
+    let adopted =
+        crate::dataset::prepare_blob_descriptors_for_target(&table_arc, &table, descriptors, false)
+            .await
+            .unwrap();
+    let adopted_schema = adopted.schema();
+    let write_res = Dataset::write(
+        RecordBatchIterator::new([Ok(adopted)], adopted_schema),
+        Arc::new(table.clone()),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            target_bases: Some(vec![9]),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    if register_primary {
+        let written = write_res.unwrap();
+        let blobs = Arc::new(written)
+            .take_blobs_by_indices(&[1], "blob")
+            .await
+            .unwrap();
+        assert_eq!(
+            blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+            b"source"
+        );
+    } else {
+        let err = write_res.unwrap_err();
+        assert!(
+            err.to_string().contains("no explicit base_id"),
+            "expected rejection when writing primary Managed blob into base 9, got: {err}"
+        );
+    }
+}
+
+/// `try_new_for_target` must reject writer-prepared batches instead of passing
+/// source-specific `ManagedWithBase` IDs through un-remapped.
+#[tokio::test]
+async fn cross_dataset_adoption_rejects_already_prepared_input() {
+    let dir = TempStrDir::default();
+    let table = seed_blob_table(&dir, false, BlobAt::Top, true, WriteParams::default()).await;
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    values
+        .push(BlobDescriptor::Managed {
+            base_id: None,
+            uri: "_blobs/foo.blob".to_string(),
+            offset: 0,
+            size: 3,
+        })
+        .unwrap();
+    let (field, values) = values.finish().unwrap().into_parts();
+    let prepared = RecordBatch::try_new(
+        Arc::new(managed_blob_schema(vec![
+            Field::new("id", DataType::Int32, false),
+            field,
+            Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            values,
+            Arc::new(UInt64Array::from(vec![0])),
+        ],
+    )
+    .unwrap();
+    let table_arc = Arc::new(table.clone());
+    let err =
+        crate::dataset::prepare_blob_descriptors_for_target(&table_arc, &table, prepared, false)
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("prepared input layout"),
+        "expected prepared input rejection, got: {err}"
+    );
+}

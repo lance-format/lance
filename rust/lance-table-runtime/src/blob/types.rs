@@ -310,6 +310,9 @@ fn prepared_to_logical_blob_lance_field(field: &LanceField) -> Result<LanceField
                     logical_child.parent_id = field.id;
                 }
                 normalized.children = logical_children;
+                normalized
+                    .metadata
+                    .remove(super::managed::ADOPTED_PRIMARY_BASE_META_KEY);
                 return Ok(normalized);
             }
             Some(BlobV2Layout::Logical) => return Ok(field.clone()),

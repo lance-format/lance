@@ -393,6 +393,7 @@ impl BlobV2FieldRewritePlan {
         field: &LanceField,
         input_field: &ArrowField,
         preserve_managed: bool,
+        reject_prepared: bool,
     ) -> Result<Self> {
         if !field_contains_blob_v2(field) {
             return Ok(Self::passthrough(input_field));
@@ -420,18 +421,39 @@ impl BlobV2FieldRewritePlan {
                 )));
             };
             let output_field = match BlobV2Layout::classify(input_children) {
+                // Prepared inputs carry source-specific base IDs that cannot be
+                // passed through un-remapped to another target dataset.
+                Some(BlobV2Layout::Prepared) if reject_prepared => {
+                    return Err(Error::invalid_input(format!(
+                        "Blob v2 field '{}' has prepared input layout; cross-dataset adoption \
+                         requires scanned descriptor layout so base IDs can be remapped to the \
+                         target dataset",
+                        field.name
+                    )));
+                }
                 // The writer takes both as they are.
                 Some(BlobV2Layout::Logical | BlobV2Layout::Prepared) => {
                     Arc::new(input_field.clone())
                 }
-                Some(BlobV2Layout::Descriptor) => transformed_arrow_field(
-                    field,
-                    if preserve_managed {
-                        lance_core::datatypes::BLOB_V2_PREPARED_TYPE.clone()
-                    } else {
-                        BLOB_V2_LOGICAL_TYPE.clone()
-                    },
-                ),
+                Some(BlobV2Layout::Descriptor) => {
+                    let mut out = transformed_arrow_field(
+                        field,
+                        if preserve_managed {
+                            lance_core::datatypes::BLOB_V2_PREPARED_TYPE.clone()
+                        } else {
+                            BLOB_V2_LOGICAL_TYPE.clone()
+                        },
+                    );
+                    if reject_prepared {
+                        let mut metadata = out.metadata().clone();
+                        metadata.insert(
+                            super::managed::ADOPTED_PRIMARY_BASE_META_KEY.to_string(),
+                            "true".to_string(),
+                        );
+                        out = Arc::new(out.as_ref().clone().with_metadata(metadata));
+                    }
+                    out
+                }
                 Some(actual) => {
                     return Err(Error::invalid_input(format!(
                         "Blob v2 field '{}' has {actual} input layout; expected logical, prepared or descriptor layout during rewrite",
@@ -478,7 +500,12 @@ impl BlobV2FieldRewritePlan {
                             field.name
                         ))
                     })?;
-                    children.push(Self::try_new(child, input_child, preserve_managed)?);
+                    children.push(Self::try_new(
+                        child,
+                        input_child,
+                        preserve_managed,
+                        reject_prepared,
+                    )?);
                 }
                 let output_children = children
                     .iter()
@@ -500,7 +527,12 @@ impl BlobV2FieldRewritePlan {
                         field.name
                     ))
                 })?;
-                let child = Box::new(Self::try_new(child, input_child, preserve_managed)?);
+                let child = Box::new(Self::try_new(
+                    child,
+                    input_child,
+                    preserve_managed,
+                    reject_prepared,
+                )?);
                 Ok(Self::List {
                     field_name: field.name.clone(),
                     output_field: arrow_field_with_data_type(
@@ -517,7 +549,12 @@ impl BlobV2FieldRewritePlan {
                         field.name
                     ))
                 })?;
-                let child = Box::new(Self::try_new(child, input_child, preserve_managed)?);
+                let child = Box::new(Self::try_new(
+                    child,
+                    input_child,
+                    preserve_managed,
+                    reject_prepared,
+                )?);
                 Ok(Self::LargeList {
                     field_name: field.name.clone(),
                     output_field: arrow_field_with_data_type(
@@ -563,6 +600,13 @@ impl BlobV2FieldRewritePlan {
                 } => {
                     let struct_arr = array.as_struct();
                     match BlobV2Layout::classify(struct_arr.fields()) {
+                        Some(BlobV2Layout::Prepared) if target_mapping.is_some() => {
+                            return Err(Error::invalid_input(format!(
+                                "Blob v2 field '{}' has prepared input layout; cross-dataset \
+                                 adoption requires scanned descriptor layout",
+                                field_name
+                            )));
+                        }
                         Some(BlobV2Layout::Logical | BlobV2Layout::Prepared) => Ok(array),
                         Some(BlobV2Layout::Descriptor) => {
                             if matches!(output_field.data_type(), ArrowDataType::Struct(fields) if BlobV2Layout::classify(fields) == Some(BlobV2Layout::Prepared)) {
@@ -794,6 +838,16 @@ impl BlobV2BatchRewritePlan {
         keep_row_addr: bool,
         preserve_managed: bool,
     ) -> Result<Self> {
+        Self::try_new_impl(schema, input_schema, keep_row_addr, preserve_managed, false)
+    }
+
+    fn try_new_impl(
+        schema: &lance_core::datatypes::Schema,
+        input_schema: &ArrowSchema,
+        keep_row_addr: bool,
+        preserve_managed: bool,
+        reject_prepared: bool,
+    ) -> Result<Self> {
         let row_addr_idx = input_schema
             .column_with_name(lance_core::ROW_ADDR)
             .ok_or_else(|| {
@@ -814,7 +868,12 @@ impl BlobV2BatchRewritePlan {
                 continue;
             }
             let field_plan = if let Some(field) = schema.field(input_field.name()) {
-                BlobV2FieldRewritePlan::try_new(field, input_field, preserve_managed)?
+                BlobV2FieldRewritePlan::try_new(
+                    field,
+                    input_field,
+                    preserve_managed,
+                    reject_prepared,
+                )?
             } else {
                 BlobV2FieldRewritePlan::passthrough(input_field)
             };
@@ -839,17 +898,19 @@ impl BlobV2BatchRewritePlan {
     /// writer-prepared batches targeting `target`.
     ///
     /// Managed references whose resolved storage root matches `target`'s
-    /// primary root are rebound to `BlobKind::Managed` (`base_id = None`) and
-    /// references matching a registered base of `target` are rebound to that
-    /// `base_id`, without reading out-of-line payloads. Only inline payloads
-    /// are read from `source`.
+    /// primary root are rebound to `target`'s registered primary base ID (if
+    /// registered) or `BlobKind::Managed` (`base_id = None`), and references
+    /// matching a registered base of `target` are rebound to that `base_id`,
+    /// without reading out-of-line payloads. Only inline payloads are read
+    /// from `source`.
     pub fn try_new_for_target(
         source: &Table,
         target: &Table,
         input_schema: &ArrowSchema,
         keep_row_addr: bool,
     ) -> Result<Self> {
-        let mut plan = Self::try_new(source.schema(), input_schema, keep_row_addr, true)?;
+        let mut plan =
+            Self::try_new_impl(source.schema(), input_schema, keep_row_addr, true, true)?;
         plan.target_mapping = Some(TargetBaseMapping::new(source, target)?);
         Ok(plan)
     }
@@ -973,8 +1034,9 @@ mod tests {
         input_schema.fields[0].unload_blobs_recursive();
         let input_field = Field::from(&input_schema.fields[0]);
 
-        let plan = BlobV2FieldRewritePlan::try_new(&logical_schema.fields[0], &input_field, false)
-            .unwrap();
+        let plan =
+            BlobV2FieldRewritePlan::try_new(&logical_schema.fields[0], &input_field, false, false)
+                .unwrap();
         let BlobV2FieldRewritePlan::Struct { children, .. } = &plan else {
             panic!("nested blob field should produce a struct rewrite plan");
         };

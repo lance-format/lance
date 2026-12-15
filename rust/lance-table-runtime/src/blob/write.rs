@@ -1077,6 +1077,27 @@ impl BlobPreprocessor {
                                 MANAGED_BLOBS_META_KEY,
                             )));
                         }
+                        BlobKind::Managed
+                            if matches!(self.managed_base, Some((Some(_), _)))
+                                && field
+                                    .metadata()
+                                    .contains_key(super::managed::ADOPTED_PRIMARY_BASE_META_KEY) =>
+                        {
+                            let dest_base_id = self
+                                .managed_base
+                                .as_ref()
+                                .and_then(|(id, _)| *id)
+                                .expect("matched Some((Some(_), _))");
+                            return Err(Error::invalid_input(format!(
+                                "Blob v2 field '{}' row {row} is a prepared Managed blob with no \
+                                 explicit base_id, which cannot be written into registered target \
+                                 base {dest_base_id} because the stored descriptor would resolve \
+                                 against base {dest_base_id} instead of primary storage; register \
+                                 the primary root as a base and pass ManagedWithBase, or write to \
+                                 primary storage",
+                                field.name(),
+                            )));
+                        }
                         BlobKind::ManagedWithBase => {
                             let id = ids.value(row);
                             if !self
@@ -1134,7 +1155,17 @@ impl BlobPreprocessor {
                         )
                         .await;
                 }
-                return Ok((array, field.clone()));
+                let cleaned_field = if field
+                    .metadata()
+                    .contains_key(super::managed::ADOPTED_PRIMARY_BASE_META_KEY)
+                {
+                    let mut metadata = field.metadata().clone();
+                    metadata.remove(super::managed::ADOPTED_PRIMARY_BASE_META_KEY);
+                    Arc::new(field.as_ref().clone().with_metadata(metadata))
+                } else {
+                    field.clone()
+                };
+                return Ok((array, cleaned_field));
             }
 
             match &processor.kind {

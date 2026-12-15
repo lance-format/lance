@@ -1606,7 +1606,17 @@ mod tests {
             vec![Arc::new(Int32Array::from(vec![1, 2, 3])), blobs],
         )
         .unwrap();
-        let mut memtable = MemTable::new(schema, 1, vec![]).unwrap();
+        let target = MemTableDataTarget::new(1, fixture.epoch, 8);
+        let mut memtable = MemTable::with_capacity_at_target(
+            schema,
+            1,
+            vec![],
+            crate::dataset::mem_wal::memtable::CacheConfig::default(),
+            8,
+            0,
+            Some(target),
+        )
+        .unwrap();
         let frag_id = memtable.insert(batch).await.unwrap();
         let rows = memtable.batch_store().row_bytes() as u64;
 
