@@ -384,9 +384,8 @@ struct ExpiredManifest {
 /// Information about the dataset that we learn by inspecting all of the manifests
 #[derive(Clone, Debug, Default)]
 struct CleanupInspection {
-    // Completed scans have already added their paths to the sets below. Keep
-    // only whether they found owner paths, not another copy of all references.
-    managed_scans: HashMap<ManagedScanKey, Arc<OnceCell<bool>>>,
+    // Cache unresolved references so each snapshot applies its own store bindings.
+    managed_scans: HashMap<ManagedScanKey, Arc<OnceCell<managed_blobs::ManagedReferences>>>,
     old_manifests: HashMap<Path, ExpiredManifest>,
     /// Store records to retire once their manifests are gone, by version;
     /// see `CommitHandler::forget_version`.
@@ -708,7 +707,18 @@ impl<'a> CleanupTask<'a> {
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
-        self.run_with_tags(Arc::new(tags)).await
+        let tags = Arc::new(tags);
+        if self.action.deletes_files() && self.policy.clean_referenced_branches {
+            // A cascade removes descendants first. Simulate those removals so
+            // every participating branch and the parent finish inspection before
+            // the first delete, without collecting a list of candidate files.
+            let mut preview = self.clone();
+            preview.action = CleanupAction::Explain {
+                max_candidate_files: 0,
+            };
+            preview.run_with_tags(tags.clone()).boxed().await?;
+        }
+        self.run_with_tags(tags).await
     }
 
     async fn run_with_tags(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {

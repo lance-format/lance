@@ -67,6 +67,8 @@ use lance_io::{
 };
 use lance_table::feature_flags::{FLAG_MANAGED_BLOBS, MANAGED_BLOBS_META_KEY};
 use lance_table::format::BasePath;
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+use lance_table::transaction::action::{Action, AddOverlays, CompositeOperation, Ref, UserStep};
 use rstest::rstest;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -995,6 +997,101 @@ async fn managed_flag_survives_removing_blob_columns(#[case] overwrite: bool) {
     assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 1);
 }
 
+#[tokio::test]
+async fn deep_clone_blanks_deleted_non_nullable_overlay_blobs() {
+    let source_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let mut blobs = BlobArrayBuilder::new(4);
+    for value in ["base", "old", "live", "deleted"] {
+        blobs.push_bytes(value.as_bytes()).unwrap();
+    }
+    let schema = Arc::new(managed_blob_schema(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field("blob", false).with_metadata(HashMap::from([
+            (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+            (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(), "0".into()),
+            (
+                BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                "1".into(),
+            ),
+        ])),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            blobs.finish().unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &source_dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Reuse the second file as a dense overlay on the first fragment.
+    let overlay = DataOverlayFile {
+        data_file: source.fragments()[1].files[0].clone(),
+        coverage: OverlayCoverage::dense([0, 1].into_iter().collect()),
+        committed_version: 0,
+    };
+    source.delete("id >= 2").await.unwrap();
+    let action = Action::AddOverlays(AddOverlays::new_unchecked(
+        Ref::Committed(source.fragments()[0].id),
+        vec![overlay],
+    ));
+    let transaction = Transaction::new(
+        source.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "overlay",
+            vec![action],
+        )])),
+        None,
+    );
+    let mut source = CommitBuilder::new(Arc::new(source))
+        .with_experimental_composite_operations(true)
+        .execute(transaction)
+        .await
+        .unwrap();
+    source.delete("id = 3").await.unwrap();
+    assert!(source.fragments()[0].deletion_file.is_some());
+    source
+        .deep_clone(&target_dir, source.version_id(), None)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(source_dir.as_ref()).unwrap();
+    let cloned = Dataset::open(target_dir.as_str()).await.unwrap();
+    assert!(!cloned.schema().field("blob").unwrap().nullable);
+    let mut scan = cloned.scan();
+    scan.with_row_id()
+        .include_deleted_rows()
+        .blob_handling(BlobHandling::BlobsDescriptions);
+    let rows = scan.try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_primitive::<Int32Type>().values(), &[2, 3]);
+    assert!(rows[ROW_ID].is_null(1));
+    let descriptors = rows["blob"].as_struct();
+    assert!(descriptors.is_valid(1));
+    assert_eq!(
+        descriptor_kinds(descriptors)[1],
+        Some(BlobKind::Inline as u8)
+    );
+    assert_eq!(descriptor_positions(descriptors)[1], Some(0));
+    assert_eq!(descriptor_sizes(descriptors)[1], Some(0));
+    let mut scan = cloned.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    assert_eq!(
+        scan.try_into_batch().await.unwrap()["blob"]
+            .as_binary::<i64>()
+            .value(0),
+        b"live"
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn managed_clone_preserves_existing_retention_contract(
@@ -1107,8 +1204,28 @@ async fn managed_clone_preserves_existing_retention_contract(
     assert!(cloned.manifest.has_managed_blobs());
     assert_eq!(cloned.schema().metadata, source.schema().metadata);
     if deep && !registered {
-        assert_eq!(source.manifest.fragments, cloned.manifest.fragments);
         for fragment in source.get_fragments() {
+            let target = cloned.get_fragment(fragment.id()).unwrap();
+            if fragment.metadata().deletion_file.is_some() {
+                assert_eq!(
+                    target.metadata().deletion_file,
+                    fragment.metadata().deletion_file
+                );
+                let mut scan = target.scan();
+                scan.with_row_id()
+                    .include_deleted_rows()
+                    .blob_handling(BlobHandling::AllBinary);
+                let rows = scan.try_into_batch().await.unwrap();
+                assert_eq!(rows.num_rows(), 3);
+                assert!(rows[ROW_ID].null_count() > 0);
+                for row in 0..rows.num_rows() {
+                    if rows[ROW_ID].is_null(row) {
+                        assert!(rows["blob"].as_binary::<i64>().value(row).is_empty());
+                    }
+                }
+                continue;
+            }
+            assert_eq!(target.metadata(), fragment.metadata());
             for file in &fragment.metadata().files {
                 let relative = format!("data/{}", file.path);
                 assert_eq!(
@@ -3419,6 +3536,62 @@ fn blob_list_batch(payload: &[u8], item: Field) -> RecordBatch {
         ("large_list_blobs", list::<i64>(item, values)),
     ])
     .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn managed_cleanup_keeps_nested_blob_lists(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    let lists = blob_list_batch(
+        b"nested",
+        blob_field_with_options(
+            "item",
+            true,
+            // Give each leaf its own object so scanning only one cannot protect both.
+            BlobFieldOptions::default()
+                .with_inline_size_threshold(0)
+                .with_dedicated_size_threshold(std::num::NonZeroUsize::MIN),
+        ),
+    );
+    let info = StructArray::from(lists);
+    let schema = Arc::new(managed_blob_schema(vec![Field::new(
+        "info",
+        info.data_type().clone(),
+        false,
+    )]));
+    let batch = prepend_int_columns(
+        RecordBatch::try_new(schema, vec![Arc::new(info)]).unwrap(),
+        8,
+    );
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let objects = std::path::Path::new(dir.as_ref()).join("_blobs");
+    assert_eq!(std::fs::read_dir(objects).unwrap().count(), 2);
+    dataset
+        .cleanup(crate::dataset::cleanup::CleanupPolicy {
+            before_version: Some(dataset.version_id()),
+            delete_unverified: true,
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    let batch = scan.try_into_batch().await.unwrap();
+    let info = batch["info"].as_struct();
+    check_blob_lists::<i32>(info.column(0).as_ref(), &[b"nested"]);
+    check_blob_lists::<i64>(info.column(1).as_ref(), &[b"nested"]);
 }
 
 fn check_blob_lists<O: OffsetSizeTrait>(column: &dyn Array, expected: &[&[u8]]) {

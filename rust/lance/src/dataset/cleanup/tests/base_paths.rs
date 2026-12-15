@@ -341,15 +341,15 @@ async fn cleanup_keeps_then_reclaims_a_branch_blob_on_a_nested_base(
     let uri = TempStrDir::default();
     let payload = b"receipt";
     let blob_dir = format!("{}/_blobs", uri.as_str());
-    std::fs::create_dir_all(&blob_dir).unwrap();
-    std::fs::write(format!("{blob_dir}/receipt.blob"), payload).unwrap();
+    std::fs::create_dir_all(format!("{blob_dir}/_blobs")).unwrap();
+    std::fs::write(format!("{blob_dir}/_blobs/receipt.blob"), payload).unwrap();
     let blob_base = base_uri(&blob_dir);
 
     let mut values = BlobDescriptorArrayBuilder::new("blob");
     values
         .push(BlobDescriptor::Managed {
             base_id: Some(7),
-            uri: "receipt.blob".to_string(),
+            uri: "_blobs/receipt.blob".to_string(),
             offset: 0,
             size: payload.len() as u64,
         })
@@ -402,6 +402,7 @@ async fn cleanup_keeps_then_reclaims_a_branch_blob_on_a_nested_base(
         .base
         .clone()
         .join("_blobs")
+        .join("_blobs")
         .join("receipt.blob");
     parent.delete_branch("branch").await.unwrap();
     clean_every_old_version_in(&parent).await;
@@ -453,8 +454,8 @@ async fn cleanup_keeps_nested_root_added_on_child(
             .unwrap(),
     );
     let blob_dir = format!("{}/_blobs", uri.as_str());
-    std::fs::create_dir_all(&blob_dir).unwrap();
-    std::fs::write(format!("{blob_dir}/receipt.blob"), b"receipt").unwrap();
+    std::fs::create_dir_all(format!("{blob_dir}/_blobs")).unwrap();
+    std::fs::write(format!("{blob_dir}/_blobs/receipt.blob"), b"receipt").unwrap();
     let child = child
         .add_bases(
             vec![BasePath::new(
@@ -471,7 +472,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
     values
         .push(BlobDescriptor::Managed {
             base_id: Some(7),
-            uri: "receipt.blob".to_string(),
+            uri: "_blobs/receipt.blob".to_string(),
             offset: 0,
             size: 7,
         })
@@ -498,11 +499,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
         blob[0].as_ref().unwrap().read().await.unwrap().as_ref(),
         b"receipt"
     );
-    child
-        .tags()
-        .create("receipt", child.version_id())
-        .await
-        .unwrap();
+
     parent.update_config([("revision", "2")]).await.unwrap();
     let unrelated_version = parent.version_id();
     parent.update_config([("revision", "3")]).await.unwrap();
@@ -527,18 +524,18 @@ async fn cleanup_keeps_nested_root_added_on_child(
     );
     let stats = operation.execute().await.unwrap();
     assert_eq!(stats.old_versions, 1);
-    let pinned = Arc::new(parent.checkout_version("receipt").await.unwrap());
-    let blob = pinned.take_blobs_by_indices(&[0], "blob").await.unwrap();
+    let blob = child.take_blobs_by_indices(&[0], "blob").await.unwrap();
     assert_eq!(
         blob[0].as_ref().unwrap().read().await.unwrap().as_ref(),
         b"receipt"
     );
-    parent.tags().delete("receipt").await.unwrap();
+
     clean_every_old_version_in(&parent).await;
     let receipt = parent
         .table_state
         .base
         .clone()
+        .join("_blobs")
         .join("_blobs")
         .join("receipt.blob");
     assert!(

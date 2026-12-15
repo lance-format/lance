@@ -55,6 +55,10 @@ impl ExternalBaseResolver {
         }
     }
 
+    pub(super) fn is_dataset_root(&self, id: u32) -> bool {
+        !self.candidates.iter().any(|base| base.base_id == id)
+    }
+
     pub(super) async fn resolve_external_uri(
         &self,
         uri: &str,

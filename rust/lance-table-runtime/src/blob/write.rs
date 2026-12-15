@@ -1052,19 +1052,36 @@ impl BlobPreprocessor {
                     .column_by_name("blob_id")
                     .expect("validated prepared base")
                     .as_primitive::<UInt32Type>();
+                let uris = values
+                    .column_by_name("uri")
+                    .expect("validated prepared URI")
+                    .as_string::<i32>();
                 for row in 0..values.len() {
                     if !values.is_null(row)
                         && matches!(
                             BlobKind::try_from(kinds.value(row))?,
                             BlobKind::Managed | BlobKind::ManagedWithBase
                         )
-                        && self.managed_base.is_none()
                     {
-                        return Err(Error::invalid_input(format!(
-                            "Managed blob field '{}' row {row} requires schema metadata {}=true",
-                            field.name(),
-                            MANAGED_BLOBS_META_KEY,
-                        )));
+                        let base_id = if kinds.value(row) == BlobKind::ManagedWithBase as u8 {
+                            Some(ids.value(row))
+                        } else {
+                            self.managed_base.as_ref().and_then(|(id, _)| *id)
+                        };
+                        let is_dataset_root = base_id.is_none_or(|id| {
+                            self.external_base_resolver.as_ref()
+                                .is_none_or(|resolver| resolver.is_dataset_root(id))
+                        });
+                        lance_core::utils::blob::validate_managed_payload_path(
+                            uris.value(row), Some(is_dataset_root),
+                        )?;
+                        if self.managed_base.is_none() {
+                            return Err(Error::invalid_input(format!(
+                                "Managed blob field '{}' row {row} requires schema metadata {}=true",
+                                field.name(),
+                                MANAGED_BLOBS_META_KEY,
+                            )));
+                        }
                     }
                     if !values.is_null(row)
                         && kinds.is_valid(row)

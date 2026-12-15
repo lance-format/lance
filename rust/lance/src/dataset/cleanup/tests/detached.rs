@@ -277,7 +277,7 @@ async fn managed_cleanup_with_missing_files(#[case] detached: bool, #[case] shar
 /// A detached version's fragment whose blob columns sit in two data files, after
 /// an earlier release removed some of its files: cleanup runs once both data files
 /// are gone, and fails naming the detached version while one of them can still be
-/// read, including when only the deletion file is gone.
+/// read. A missing deletion vector does not affect descriptor discovery.
 #[rstest]
 #[case::added_column(&[1], false)]
 #[case::first_column(&[0], false)]
@@ -362,7 +362,7 @@ async fn managed_cleanup_with_split_blob_files(
     // Every attached version but the latest expires.
     MockClock::set_system_time(TimeDelta::days(10).to_std().unwrap());
     let result = fixture.run_cleanup(utc_now()).await;
-    if removed.len() == files.len() {
+    if removed.len() == files.len() || removes_deletion_file {
         result.unwrap();
     } else {
         let error = result.unwrap_err();

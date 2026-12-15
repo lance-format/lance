@@ -8,29 +8,46 @@ use super::{CleanupInspection, CleanupTask, in_blob_deletion_scope};
 use crate::Dataset;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
+use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{Fragment, Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use object_store::path::Path;
-use prost::Message;
-use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::future;
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
-/// Cache identity includes the cleanup owner's base IDs.
-/// The same fragment can have different referenced paths for different owners.
+pub(super) type ManagedReferences = std::collections::HashSet<(Option<u32>, String)>;
+
+// A store prefix can identify several endpoints. Keep the opened store alive
+// so its address cannot be reused by another scan in this inspection.
+#[derive(Clone, Debug)]
+struct DescriptorStore(Arc<ObjectStore>);
+
+impl PartialEq for DescriptorStore {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.inner, &other.0.inner)
+    }
+}
+
+impl Eq for DescriptorStore {}
+
+impl std::hash::Hash for DescriptorStore {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0.inner).cast::<()>().hash(state);
+    }
+}
+
+/// Physical descriptors are independent of row visibility and retention.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ManagedScanKey {
-    store_prefix: String,
+    store: DescriptorStore,
     data_dir: Path,
-    bases: Vec<(u32, String, bool)>,
-    owner_base_ids: BTreeSet<Option<u32>>,
-    fragment: Vec<u8>,
-    fields: Vec<arrow_schema::Field>,
-    field_ids: Vec<i32>,
-    retained: bool,
+    bases: Arc<[(u32, String, bool)]>,
+    file: Path,
+    base_id: Option<u32>,
+    column: i32,
 }
 
 /// The data files of a fragment that hold its blob descriptors: every data file
@@ -42,8 +59,7 @@ pub(super) struct BlobDescriptorFiles {
 impl BlobDescriptorFiles {
     pub(super) fn new(dataset: &Dataset, fragment: &Fragment, blob_field_ids: &[i32]) -> Self {
         let data = fragment
-            .files
-            .iter()
+            .referenced_lance_files()
             .filter(|file| file.fields.iter().any(|id| blob_field_ids.contains(id)))
             .map(|file| {
                 file.base_id
@@ -98,9 +114,10 @@ impl std::error::Error for DetachedBlobScanError {
         Some(&self.source)
     }
 }
-/// Overlap fragment I/O even for a single manifest without queuing all its scans.
+
+/// Overlap column reads even for a single manifest without queuing all its scans.
 /// The operation's shared permits bound active scans across manifests and branches.
-const MANAGED_FRAGMENT_SCAN_CONCURRENCY: usize = 8;
+const MANAGED_COLUMN_SCAN_CONCURRENCY: usize = 8;
 
 impl<'a> CleanupTask<'a> {
     pub(super) async fn inspect_manifest_blobs(
@@ -136,23 +153,13 @@ impl<'a> CleanupTask<'a> {
         retained: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<bool> {
-        let names = dataset
-            .schema()
-            .fields
-            .iter()
-            .filter(|field| crate::dataset::blob::field_contains_blob(field))
-            .map(|field| field.name.as_str())
+        let field_ids = lance_table_runtime::blob::blob_leaf_paths(dataset.schema())
+            .into_iter()
+            .map(|(id, _)| id)
             .collect::<Vec<_>>();
-        if names.is_empty() {
+        if field_ids.is_empty() {
             return Ok(false);
         }
-        let projection = dataset.schema().project(&names)?;
-        let fields = projection
-            .fields
-            .iter()
-            .map(arrow_schema::Field::from)
-            .collect::<Vec<_>>();
-        let field_ids = projection.field_ids();
         let mut bases = dataset
             .manifest
             .base_paths
@@ -167,18 +174,53 @@ impl<'a> CleanupTask<'a> {
         // file fails cleanup naming the version.
         let detached_manifest = is_detached_version(dataset.manifest.version)
             .then(|| dataset.manifest_location().path.clone());
-        stream::iter(dataset.get_fragments())
-            .map(|fragment| {
+        let table = dataset.table_view().to_table();
+        let columns = table.get_fragments().into_iter().flat_map(|fragment| {
+            let fragment = Arc::new(fragment);
+            let mut columns = Vec::new();
+            for file in fragment.metadata().referenced_lance_files() {
+                for (slot, &id) in file.fields.iter().enumerate() {
+                    if field_ids.contains(&id) {
+                        columns.push((fragment.clone(), file.clone(), slot, id));
+                    }
+                }
+            }
+            columns
+        });
+        let bases = &Arc::from(bases.into_boxed_slice());
+        let owner_base_ids = &owner_base_ids;
+        let detached_manifest = &detached_manifest;
+        let field_ids = &field_ids;
+        stream::iter(columns)
+            .map(|(fragment, file, slot, id)| async move {
+                if !matches!(
+                    file.file_version()?,
+                    ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+                ) {
+                    return Ok(false);
+                }
+                let column = file
+                    .column_indices
+                    .get(slot)
+                    .copied()
+                    .filter(|&index| index >= 0)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Missing physical column mapping for Blob field {id} in {}",
+                            file.path
+                        ))
+                    })?;
+                let (store, path) = dataset
+                    .table_view()
+                    .resolve_data_file_location(&file)
+                    .await?;
                 let key = ManagedScanKey {
-                    store_prefix: dataset.table_state.object_store.store_prefix.clone(),
+                    store: DescriptorStore(store),
                     data_dir: dataset.data_dir(),
-                    bases: bases.clone(),
-                    owner_base_ids: owner_base_ids.clone(),
-                    fragment: lance_table::format::pb::DataFragment::from(fragment.metadata())
-                        .encode_to_vec(),
-                    fields: fields.clone(),
-                    field_ids: field_ids.clone(),
-                    retained,
+                    bases: Arc::clone(bases),
+                    file: path,
+                    base_id: file.base_id,
+                    column,
                 };
                 let cell = inspection
                     .lock()
@@ -187,99 +229,94 @@ impl<'a> CleanupTask<'a> {
                     .entry(key)
                     .or_default()
                     .clone();
-                let scan_owner_base_ids = owner_base_ids.clone();
-                let descriptor_files = detached_manifest
-                    .is_some()
-                    .then(|| BlobDescriptorFiles::new(dataset, fragment.metadata(), &field_ids));
-                let detached_manifest = detached_manifest.clone();
                 let version = dataset.manifest.version;
                 let fragment_id = fragment.id();
-                let store = dataset.table_state.object_store.clone();
-                async move {
-                    let scanned = cell
-                        .get_or_try_init(|| async {
-                            // Duplicate waiters must not consume the scan budget.
-                            let _permit =
-                                self.managed_scan_permits.acquire().await.map_err(|e| {
-                                    Error::internal(format!(
-                                        "cleanup managed scan semaphore closed: {e}"
-                                    ))
-                                })?;
-                            let paths = crate::dataset::blob::managed_paths(
-                                dataset,
-                                self.dataset,
-                                &scan_owner_base_ids,
-                                fragment.scan(),
-                            )
-                            .await?;
-                            let paths: Vec<_> = paths
-                                .into_iter()
-                                .filter(|path| {
-                                    in_blob_deletion_scope(&self.dataset.table_state.base, path)
-                                })
-                                .collect();
-                            let found = !paths.is_empty();
-                            let mut inspection = inspection.lock().unwrap();
-                            for path in paths {
-                                let relative = remove_prefix(&path, &self.dataset.table_state.base);
-                                if retained {
-                                    inspection
-                                        .verified_files
-                                        .managed_blob_paths
-                                        .remove(&relative);
-                                    inspection
-                                        .referenced_files
-                                        .managed_blob_paths
-                                        .insert(relative);
-                                } else if !inspection
+                let scanned = cell
+                    .get_or_try_init(|| async {
+                        // Duplicate waiters must not consume the scan budget.
+                        let _permit = self.managed_scan_permits.acquire().await.map_err(|e| {
+                            Error::internal(format!("cleanup managed scan semaphore closed: {e}"))
+                        })?;
+                        lance_table_runtime::blob::managed_column_references(&fragment, &file, id)
+                            .await
+                    })
+                    .await;
+                match scanned {
+                    Ok(references) => {
+                        // Resolve against the opened stores of this snapshot, never a
+                        // previous caller's interpretation of the same base IDs.
+                        let paths = crate::dataset::blob::managed_paths(
+                            dataset,
+                            self.dataset,
+                            owner_base_ids,
+                            references,
+                            retained,
+                        )
+                        .await?;
+                        let mut found = false;
+                        let mut inspection = inspection.lock().unwrap();
+                        for path in paths {
+                            if !in_blob_deletion_scope(&self.dataset.table_state.base, &path) {
+                                continue;
+                            }
+                            found = true;
+                            let relative = remove_prefix(&path, &self.dataset.table_state.base);
+                            if retained {
+                                inspection
+                                    .verified_files
+                                    .managed_blob_paths
+                                    .remove(&relative);
+                                inspection
                                     .referenced_files
                                     .managed_blob_paths
-                                    .contains(&relative)
-                                {
-                                    // Retained references win regardless of scan completion order.
-                                    inspection
-                                        .verified_files
-                                        .managed_blob_paths
-                                        .insert(relative);
-                                }
-                            }
-                            Ok::<_, Error>(found)
-                        })
-                        .await
-                        .copied();
-                    match scanned {
-                        Ok(has_paths) => Ok(has_paths),
-                        // An expired descriptor can disappear during concurrent cleanup.
-                        // Leave failed cells uninitialized so subsequent scans can retry.
-                        Err(error) if !retained && error.is_not_found() => Ok(false),
-                        Err(error) if error.is_not_found() => {
-                            match (descriptor_files, detached_manifest) {
-                                (Some(files), _) if files.removed(&store).await? => {
-                                    warn!(target: "lance::dataset::cleanup",
-                                        version,
-                                        fragment_id,
-                                        error = %error,
-                                        "Not protecting the managed blobs of a detached version's \
-                                         fragment whose blob data files are gone"
-                                    );
-                                    Ok(false)
-                                }
-                                (_, Some(manifest)) => {
-                                    Err(Error::io_source(Box::new(DetachedBlobScanError {
-                                        version,
-                                        fragment_id,
-                                        manifest,
-                                        source: error,
-                                    })))
-                                }
-                                _ => Err(error),
+                                    .insert(relative);
+                            } else if !inspection
+                                .referenced_files
+                                .managed_blob_paths
+                                .contains(&relative)
+                            {
+                                inspection
+                                    .verified_files
+                                    .managed_blob_paths
+                                    .insert(relative);
                             }
                         }
-                        Err(error) => Err(error),
+                        Ok(found)
                     }
+                    // An expired descriptor can disappear during concurrent cleanup.
+                    // Leave failed cells uninitialized so subsequent scans can retry.
+                    Err(error) if !retained && error.is_not_found() => Ok(false),
+                    Err(error) if error.is_not_found() => match detached_manifest {
+                        Some(_)
+                            if BlobDescriptorFiles::new(
+                                dataset,
+                                fragment.metadata(),
+                                field_ids,
+                            )
+                            .removed(&dataset.table_state.object_store)
+                            .await? =>
+                        {
+                            warn!(target: "lance::dataset::cleanup",
+                                version,
+                                fragment_id,
+                                error = %error,
+                                "Not protecting the managed blobs of a detached version's \
+                                 fragment whose blob data files are gone"
+                            );
+                            Ok(false)
+                        }
+                        Some(manifest) => Err(Error::io_source(Box::new(DetachedBlobScanError {
+                            version,
+                            fragment_id,
+                            manifest: manifest.clone(),
+                            source: error,
+                        }))),
+                        _ => Err(error),
+                    },
+                    Err(error) => Err(error),
                 }
             })
-            .buffer_unordered(MANAGED_FRAGMENT_SCAN_CONCURRENCY)
+            .buffer_unordered(MANAGED_COLUMN_SCAN_CONCURRENCY)
             .try_fold(false, |found, scanned| future::ready(Ok(found || scanned)))
             .await
     }

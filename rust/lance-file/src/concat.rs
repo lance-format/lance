@@ -389,6 +389,7 @@ fn validate_blob_field(
                         positions.value(row),
                         sizes.value(row),
                     )?;
+                    lance_core::utils::blob::validate_managed_payload_path(uris.value(row), None)?;
                 }
                 BlobKind::Inline | BlobKind::External => {}
             }

@@ -375,6 +375,10 @@ fn attribute_column_bytes(owners: &BTreeMap<u32, u32>, column_sizes: &[u64]) -> 
 }
 
 impl GenericFileReader for Reader {
+    fn is_legacy_blob(&self, field_id: i32) -> bool {
+        self.legacy_blobs.contains(&field_id)
+    }
+
     fn read_range_tasks(
         &self,
         range: Range<u64>,

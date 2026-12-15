@@ -29,8 +29,8 @@ pub use external::{
 pub use managed::preserve_managed_descriptors;
 #[doc(hidden)]
 pub use managed::{
-    blob_leaf_paths, field_contains_blob, managed_clone_references, managed_references,
-    stored_blob_rows,
+    blob_leaf_paths, field_contains_blob, managed_clone_references, managed_column_references,
+    managed_references, stored_blob_rows,
 };
 pub use materialize::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,

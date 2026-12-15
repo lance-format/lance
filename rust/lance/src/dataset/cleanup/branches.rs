@@ -311,7 +311,9 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
-        let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
+        // Even an untagged branch can register a new base inside the parent's
+        // _blobs directory after the fork, independently of source expiry.
+        let managed_referenced = if manifest.has_managed_blobs() {
             self.inspect_manifest_blobs(&manifest, &location, true, inspection)
                 .await?
         } else {

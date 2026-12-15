@@ -5,10 +5,10 @@ use std::collections::HashSet;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_core::{
     Error, ROW_ADDR, Result,
-    datatypes::{BlobV2Layout, Field as LanceField, Schema},
+    datatypes::{BlobHandling, BlobV2Layout, Field as LanceField, Schema},
 };
 use lance_io::stream::SendableRecordBatchStream;
 use roaring::RoaringBitmap;
@@ -16,8 +16,9 @@ use roaring::RoaringBitmap;
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
 use super::{BlobDescriptor, BlobDescriptorArrayBuilder};
-use crate::Table;
 use crate::optimize::budget::ActiveBatchReservation;
+use crate::{FileFragment, FragReadConfig, Table};
+use lance_table::format::DataFile;
 
 #[doc(hidden)]
 pub fn field_contains_blob(field: &LanceField) -> bool {
@@ -54,6 +55,18 @@ pub fn stored_blob_rows<'a>(
     batch: &'a RecordBatch,
     ancestry: &[&LanceField],
 ) -> Result<impl Iterator<Item = Result<(u64, StoredBlob<'a>)>> + Send + use<'a>> {
+    let addresses = batch
+        .column_by_name(ROW_ADDR)
+        .ok_or_else(|| Error::internal("Missing row addresses during Blob descriptor scan"))?
+        .as_primitive::<UInt64Type>();
+    stored_blob_slots(batch, ancestry, addresses.values().iter().copied())
+}
+
+fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
+    batch: &'a RecordBatch,
+    ancestry: &[&LanceField],
+    addresses: I,
+) -> Result<impl Iterator<Item = Result<(u64, StoredBlob<'a>)>> + Send + use<'a, I>> {
     let (root, children) = ancestry
         .split_first()
         .ok_or_else(|| Error::internal("Blob leaf has no field ancestry"))?;
@@ -61,12 +74,7 @@ pub fn stored_blob_rows<'a>(
         .column_by_name(&root.name)
         .ok_or_else(|| Error::internal(format!("Missing projected Blob field {}", root.name)))?
         .as_ref();
-    let addresses = batch
-        .column_by_name(ROW_ADDR)
-        .ok_or_else(|| Error::internal("Missing row addresses during Blob descriptor scan"))?
-        .as_primitive::<UInt64Type>();
-    let mut rows: Box<dyn Iterator<Item = (usize, u64)> + Send> =
-        Box::new(addresses.values().iter().copied().enumerate());
+    let mut rows: Box<dyn Iterator<Item = (usize, u64)> + Send> = Box::new(addresses.enumerate());
     for child in children {
         if values.null_count() > 0 {
             let parent = values;
@@ -113,6 +121,70 @@ pub fn stored_blob_rows<'a>(
             .transpose()
             .map(|value| value.map(|blob| (addr, blob)))
     }))
+}
+
+pub(super) fn validate_payload_path(table: &Table, base_id: Option<u32>, uri: &str) -> Result<()> {
+    let is_dataset_root = match base_id {
+        None => true,
+        Some(id) => {
+            table
+                .manifest
+                .base_paths
+                .get(&id)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!("Managed blob references unknown base_id {id}"))
+                })?
+                .is_dataset_root
+        }
+    };
+    lance_core::utils::blob::validate_managed_payload_path(uri, Some(is_dataset_root))
+}
+
+/// Read every physical slot in one descriptor column. Opening the file directly
+/// bypasses fragment deletion vectors and overlay merging. The implicit base
+/// belongs to this file, even when another file covers the same logical rows.
+#[doc(hidden)]
+pub async fn managed_column_references(
+    fragment: &FileFragment,
+    file: &DataFile,
+    field_id: i32,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    let mut projection = fragment.schema().project_by_ids(&[field_id], true);
+    projection.fields = projection
+        .fields
+        .into_iter()
+        .map(|field| BlobHandling::BlobsDescriptions.unload_if_needed(field))
+        .collect();
+    let reader = fragment
+        .open_reader(file, Some(&projection), &FragReadConfig::default(), None)
+        .await?
+        .ok_or_else(|| {
+            Error::invalid_input(format!("Missing Blob field {field_id} in {}", file.path))
+        })?;
+    if reader.is_legacy_blob(field_id) {
+        return Ok(HashSet::new());
+    }
+    let leaves = blob_leaf_paths(&projection);
+    let [(_, ancestry)] = leaves.as_slice() else {
+        return Err(Error::internal(format!(
+            "Expected one Blob leaf for field {field_id}"
+        )));
+    };
+    let mut tasks = reader
+        .read_all_tasks(1024, reader.projection().clone())
+        .await?;
+    let mut references = HashSet::new();
+    while let Some(task) = tasks.next().await {
+        let batch = task.task.await?;
+        for slot in stored_blob_slots(&batch, ancestry, 0..batch.num_rows() as u64)? {
+            if let (_, StoredBlob::Managed { base_id, uri, .. }) = slot? {
+                let base_id = base_id.or(file.base_id);
+                validate_payload_path(fragment.table(), base_id, uri)?;
+                references.insert((base_id, uri.to_owned()));
+            }
+        }
+    }
+    Ok(references)
 }
 
 /// Discover referenced objects from stored descriptors without reading payloads.
