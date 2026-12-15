@@ -4,11 +4,12 @@
 use super::*;
 use crate::{
     dataset::{
-        DeleteBuilder, WriteParams,
+        DeleteBuilder, ReadParams, WriteParams,
         blob::test_util::{managed_blob_schema, with_legacy_blob_reads},
+        builder::DatasetBuilder,
         cleanup::CleanupPolicy,
     },
-    utils::test::{AmbiguousCommitHandler, AmbiguousFailure},
+    utils::test::{AmbiguousCommitHandler, AmbiguousFailure, FailingProxyStore},
 };
 use arrow_array::{
     Array, ArrayRef, Int32Array, LargeListArray, ListArray, RecordBatch, RecordBatchIterator,
@@ -21,7 +22,7 @@ use lance_core::{ROW_ADDR, datatypes::BlobHandling, utils::tempfile::TempStrDir}
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
 use lance_table_runtime::{
@@ -440,6 +441,67 @@ async fn snapshot_pins(#[values("branch", "tag", "detached")] pin: &str) {
     );
 }
 
+fn data_files(dir: &TempStrDir) -> HashSet<std::path::PathBuf> {
+    fs::read_dir(std::path::Path::new(dir.as_ref()).join("data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lance"))
+        .collect()
+}
+
+#[tokio::test]
+async fn unchanged_retained_column_is_read_once() {
+    let dir = TempStrDir::default();
+    let mut ds = dense(&dir, false, None).await;
+    let mut pinned = PinnedObjects::default();
+    pinned_paths(&ds.table_view().to_table(), &mut pinned)
+        .await
+        .unwrap();
+    ds.delete("id = 0").await.unwrap();
+    // A second physical read of the same column would now fail.
+    let file = data_files(&dir).into_iter().next().unwrap();
+    fs::rename(&file, file.with_extension("hidden")).unwrap();
+    pinned_paths(&ds.table_view().to_table(), &mut pinned)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_second_rewrite_reclaims_staged_files() {
+    let dir = TempStrDir::default();
+    let columns = ["a", "b"].map(|name| {
+        let mut values = BlobDescriptorArrayBuilder::new(name);
+        values.push(reference(0, 1)).unwrap();
+        values.finish().unwrap().into_parts()
+    });
+    write_columns(&dir, columns.into(), WriteParams::default()).await;
+    let original = data_files(&dir);
+    let failing = Arc::new(FailingProxyStore::new());
+    for method in ["put", "put_multipart"] {
+        failing.fail_after_n(method, "/data/", 1, "second replacement failed");
+    }
+    let mut ds = DatasetBuilder::from_uri(dir.as_ref())
+        .with_read_params(ReadParams {
+            store_options: Some(ObjectStoreParams {
+                object_store_wrapper: Some(failing),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    let error = ds.evacuate_blob_packs(force()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("second replacement failed"),
+        "{error:?}"
+    );
+    assert_eq!(data_files(&dir), original);
+    let root = std::path::Path::new(dir.as_ref()).join("_blobs");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(fs::read(root.join("shared.blob")).unwrap(), b"0123456789");
+}
+
 #[rstest]
 #[case::unverified(AmbiguousFailure::LandAndErrorWithoutVerification)]
 #[case::verified(AmbiguousFailure::LandAndError)]
@@ -450,6 +512,7 @@ async fn commit_failure(#[case] failure: AmbiguousFailure) {
     let dir = TempStrDir::default();
     let handler = Arc::new(AmbiguousCommitHandler::default());
     let mut ds = dense(&dir, false, Some(handler.clone())).await;
+    let original = data_files(&dir);
     handler
         .propagate_error_after_success
         .store(true, Ordering::SeqCst);
@@ -481,6 +544,9 @@ async fn commit_failure(#[case] failure: AmbiguousFailure) {
         _ => unreachable!(),
     }
     // Even an absent manifest after an I/O error does not rule out a late PUT.
+    let files = data_files(&dir);
+    assert!(files.is_superset(&original));
+    assert_eq!(files.len(), original.len() + 1);
     let root = std::path::Path::new(dir.as_ref()).join("_blobs");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     let latest = Arc::new(Dataset::open(&dir).await.unwrap());
@@ -512,21 +578,23 @@ async fn commit_failure(#[case] failure: AmbiguousFailure) {
 async fn concurrent_delete_rejects_staged_replacements() {
     let dir = TempStrDir::default();
     let mut ds = dense(&dir, false, None).await;
-    let inventory = BlobPayloadInventory::default();
+    let original = data_files(&dir);
+    let mut artifacts = CommitArtifacts::new();
     let (replacements, _) = stage(
         &ds.table_view().to_table(),
         &force(),
         &PinnedObjects::default(),
-        &inventory,
+        &mut artifacts,
     )
     .await
     .unwrap();
     let root = std::path::Path::new(dir.as_ref()).join("_blobs");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(data_files(&dir).len(), original.len() + 1);
     let mut concurrent = Dataset::open(&dir).await.unwrap();
     concurrent.delete("id < 4").await.unwrap();
     let err = ds
-        .commit_evacuation(replacements, inventory)
+        .commit_evacuation(replacements, artifacts)
         .await
         .unwrap_err();
     assert!(
@@ -535,6 +603,7 @@ async fn concurrent_delete_rejects_staged_replacements() {
     );
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     let latest = Arc::new(Dataset::open(&dir).await.unwrap());
+    assert_eq!(data_files(&dir), original);
     assert_eq!(latest.version_id(), concurrent.version_id());
     assert_eq!(latest.count_rows(None).await.unwrap(), 5);
     let files = latest.take_blobs_by_indices(&[0], "blob").await.unwrap();
@@ -643,7 +712,7 @@ async fn write_columns(
         RecordBatchIterator::new([Ok(batch)], schema),
         dir,
         Some(WriteParams {
-            data_storage_version: Some(LanceFileVersion::V2_2),
+            data_storage_version: params.data_storage_version.or(Some(LanceFileVersion::V2_2)),
             ..params
         }),
     )
@@ -653,6 +722,115 @@ async fn write_columns(
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("shared.blob"), b"0123456789").unwrap();
     ds
+}
+
+#[rstest]
+#[tokio::test]
+async fn projected_siblings(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(false, true)] list: bool,
+) {
+    let dir = TempStrDir::default();
+    let blob = |name, start| {
+        let mut values = BlobDescriptorArrayBuilder::new(name);
+        values
+            .extend((start..start + 3).map(|i| reference(i, 1)))
+            .unwrap();
+        let (field, array) = values.finish().unwrap().into_parts();
+        (Arc::new(field), array)
+    };
+    let children = vec![
+        blob("a", 0),
+        blob("b", 3),
+        (
+            Arc::new(Field::new("other", DataType::Int32, false)),
+            Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+        ),
+    ];
+    let (fields, arrays): (Vec<_>, Vec<_>) = children.into_iter().unzip();
+    let parent = StructArray::new(fields.into(), arrays, Some(vec![true, false, true].into()));
+    let mut parent: ArrayRef = Arc::new(parent);
+    let prefix = if list {
+        parent = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", parent.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 2, 3].into()),
+            parent,
+            None,
+        ));
+        "parent.item"
+    } else {
+        "parent"
+    };
+    let mut ds = write_columns(
+        &dir,
+        vec![(
+            Field::new("parent", parent.data_type().clone(), true),
+            parent,
+        )],
+        WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        },
+    )
+    .await;
+    let metrics = ds
+        .evacuate_blob_packs(PackEvacuationOptions {
+            columns: vec![format!("{prefix}.a")],
+            ..force()
+        })
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_rewritten, 1);
+    let ds = Arc::new(Dataset::open(&dir).await.unwrap());
+    if !list {
+        for (name, expected) in [("parent.a", b"02"), ("parent.b", b"35")] {
+            let files = ds.take_blobs_by_indices(&[0, 2], name).await.unwrap();
+            assert_eq!(files.len(), 2);
+            for (file, byte) in files.iter().zip(expected) {
+                assert_eq!(
+                    file.as_ref().unwrap().read().await.unwrap().as_ref(),
+                    &[*byte]
+                );
+            }
+        }
+    }
+    for name in ["a", "b", "other"] {
+        let projection = ds.schema().project(&[format!("{prefix}.{name}")]).unwrap();
+        let batch = ds
+            .scan()
+            .project_with_schema(&projection)
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let parent = if list {
+            let lists = batch["parent"].as_list::<i32>();
+            assert_eq!(lists.value_offsets(), &[0, 2, 3]);
+            lists.values().as_struct()
+        } else {
+            batch["parent"].as_struct()
+        };
+        assert_eq!(
+            parent.nulls().unwrap().iter().collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert_eq!(parent.column_names(), [name]);
+        if name == "other" {
+            let values = parent
+                .column(0)
+                .as_primitive::<arrow_array::types::Int32Type>();
+            assert_eq!([values.value(0), values.value(2)], [10, 30]);
+        } else {
+            let values = parent.column(0).as_binary::<i64>();
+            let expected = if name == "a" {
+                [b"0", b"2"]
+            } else {
+                [b"3", b"5"]
+            };
+            assert_eq!([values.value(0), values.value(2)], expected);
+        }
+    }
 }
 
 #[tokio::test]
@@ -742,7 +920,7 @@ async fn nested_base_is_rejected_for_sources_and_pins() {
         &table,
         &force(),
         &PinnedObjects::default(),
-        &BlobPayloadInventory::default(),
+        &mut CommitArtifacts::new(),
     )
     .await
     .unwrap_err();

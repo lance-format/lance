@@ -6,11 +6,8 @@ use lance_table::io::manifest::read_manifest;
 use std::{collections::HashSet, sync::Arc};
 
 use lance_table::transaction::{Operation, Transaction};
-use lance_table_runtime::blob::{
-    BlobPayloadInventory,
-    evacuation::{
-        PackEvacuationMetrics, PackEvacuationOptions, PinnedObjects, pinned_paths, stage,
-    },
+use lance_table_runtime::blob::evacuation::{
+    PackEvacuationMetrics, PackEvacuationOptions, PinnedObjects, pinned_paths, stage,
 };
 
 use crate::{
@@ -105,23 +102,25 @@ impl Dataset {
         } else {
             retained_objects(self).await?
         };
-        let inventory = BlobPayloadInventory::default();
+        let mut artifacts = CommitArtifacts::new();
         let (replacements, metrics) = match Box::pin(stage(
             &self.table_view().to_table(),
             &options,
             &pinned,
-            &inventory,
+            &mut artifacts,
         ))
         .await
         {
             Ok(staged) => staged,
             Err(error) => {
-                inventory.delete_all().await;
+                artifacts
+                    .reclaim(&self.table_state.object_store, &self.table_state.base)
+                    .await;
                 return Err(error);
             }
         };
         if !replacements.is_empty() {
-            self.commit_evacuation(replacements, inventory).await?;
+            self.commit_evacuation(replacements, artifacts).await?;
         }
         tracing::info!(?metrics, force = options.force,
             reclaim_per_byte = ?(metrics.live_bytes_rewritten != 0).then(|| metrics.estimated_bytes_reclaimed as f64 / metrics.live_bytes_rewritten as f64),
@@ -132,7 +131,7 @@ impl Dataset {
     async fn commit_evacuation(
         &mut self,
         replacements: Vec<lance_table::transaction::DataReplacementGroup>,
-        inventory: BlobPayloadInventory,
+        artifacts: CommitArtifacts,
     ) -> Result<()> {
         let version = self.version_id();
         let transaction = Transaction::new(
@@ -146,7 +145,7 @@ impl Dataset {
         // Only the publisher can distinguish rejection from a delayed or successful write.
         *self = CommitBuilder::new(Arc::new(self.clone()))
             .with_expected_latest_version(version)
-            .with_artifacts(CommitArtifacts::new().with_blob_payloads(Some(inventory)))
+            .with_artifacts(artifacts)
             .execute(transaction)
             .await?;
         Ok(())

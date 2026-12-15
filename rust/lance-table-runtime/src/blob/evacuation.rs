@@ -29,6 +29,7 @@ use super::{
 };
 use crate::{
     Table, TableStorage,
+    commit::CommitArtifacts,
     fragment::{FileFragment, FragReadConfig, FragmentReader},
     write::{SeedCollector, WriteParams, write_fragments_direct},
 };
@@ -362,10 +363,26 @@ async fn descriptors(fragment: &FileFragment, schema: &Schema) -> Result<BatchSt
     Ok(reader.read_all(1024).await?.buffered(1).boxed())
 }
 
+#[derive(Eq, Hash, PartialEq)]
+struct SnapshotRoots {
+    primary: Request,
+    bases: Vec<(u32, String, bool)>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct RetainedColumn {
+    store: usize,
+    path: String,
+    base_id: Option<u32>,
+    field: i32,
+    column: Option<i32>,
+}
+
 /// Physical objects and sidecar directories retained by other snapshots.
 #[derive(Default)]
 pub struct PinnedObjects {
     stores: HashMap<usize, Arc<ObjectStore>>,
+    visited: HashMap<SnapshotRoots, HashSet<RetainedColumn>>,
     objects: BTreeSet<ObjectKey>,
     producers: BTreeSet<ObjectKey>,
 }
@@ -414,16 +431,40 @@ async fn physical_references(
 pub async fn pinned_paths(table: &Table, pinned: &mut PinnedObjects) -> Result<()> {
     let leaves = blob_leaf_paths(table.schema());
     let mut bases = Bases::default();
+    // Descriptors may reference any base, independently of the file's own base.
+    let mut bindings = table
+        .manifest
+        .base_paths
+        .iter()
+        .map(|(&id, base)| (id, base.path.clone(), base.is_dataset_root))
+        .collect::<Vec<_>>();
+    bindings.sort_unstable();
+    let roots = SnapshotRoots {
+        primary: bases.resolve(table, None).await?.clone(),
+        bases: bindings,
+    };
+    let visited = pinned.visited.entry(roots).or_default();
     for fragment in table.get_fragments() {
         for file in fragment.metadata().referenced_lance_files() {
             pinned
                 .producers
                 .insert(producer(table, &mut bases, file).await?);
-            for (field, _) in &leaves {
-                if file.fields.contains(field) {
+            for &(field, _) in &leaves {
+                let Some(slot) = file.fields.iter().position(|&id| id == field) else {
+                    continue;
+                };
+                let key = RetainedColumn {
+                    store: bases.resolve(table, file.base_id).await?.store,
+                    path: file.path.clone(),
+                    base_id: file.base_id,
+                    field,
+                    column: file.column_indices.get(slot).copied(),
+                };
+                if !visited.contains(&key) {
                     pinned.objects.extend(
-                        physical_references(table, &mut bases, &fragment, file, *field).await?,
+                        physical_references(table, &mut bases, &fragment, file, field).await?,
                     );
+                    visited.insert(key);
                 }
             }
         }
@@ -436,7 +477,7 @@ async fn rewrite_column(
     table: &Table,
     (id, field): Column,
     locations: Arc<Relocations>,
-    inventory: &BlobPayloadInventory,
+    artifacts: &mut CommitArtifacts,
 ) -> Result<DataReplacementGroup> {
     let fragment = table
         .get_fragment(id as usize)
@@ -476,7 +517,7 @@ async fn rewrite_column(
         max_bytes_per_file: usize::MAX,
         ..Default::default()
     };
-    let mut written = write_fragments_direct(
+    let written = write_fragments_direct(
         table.manifest.data_storage_format.lance_file_format(),
         Some(table),
         table.state.object_store.clone(),
@@ -488,12 +529,16 @@ async fn rewrite_column(
         SeedCollector::disabled(),
         Some(vec![rows]),
         None,
-        Some(inventory.clone()),
+        artifacts.blob_payloads.clone(),
         true,
         None,
     )
     .await?;
-    let [replacement] = written.as_mut_slice() else {
+    // Register only this writer's output, including files rejected by layout checks.
+    let staged = &mut artifacts.data_fragments;
+    let start = staged.len();
+    staged.extend(written);
+    let [replacement] = &staged[start..] else {
         return Err(Error::internal(format!(
             "Expected one replacement for fragment {id}"
         )));
@@ -503,7 +548,7 @@ async fn rewrite_column(
             "Invalid replacement layout for fragment {id}"
         )));
     }
-    Ok(DataReplacementGroup(id, replacement.files.remove(0)))
+    Ok(DataReplacementGroup(id, replacement.files[0].clone()))
 }
 
 /// Build one snapshot's replacements without publishing any references.
@@ -511,7 +556,7 @@ pub async fn stage(
     table: &Table,
     options: &PackEvacuationOptions,
     pinned: &PinnedObjects,
-    inventory: &BlobPayloadInventory,
+    artifacts: &mut CommitArtifacts,
 ) -> Result<(Vec<DataReplacementGroup>, PackEvacuationMetrics)> {
     if !table.manifest.has_managed_blobs() {
         return Err(Error::invalid_input(
@@ -530,6 +575,7 @@ pub async fn stage(
     let mut plan = candidates(table, options).await?;
     let mut metrics = PackEvacuationMetrics::default();
     let selected = select_objects(options, pinned, &mut plan).await?;
+    let inventory = artifacts.blob_payloads.get_or_insert_default();
     let locations = copy_selected(table, selected, &mut plan, &mut metrics, inventory).await?;
     let locations = Arc::new(locations);
     let mut replacements = Vec::with_capacity(plan.columns.len());
@@ -539,7 +585,7 @@ pub async fn stage(
             metrics.fragments_rewritten += 1;
             previous = Some(column.0);
         }
-        replacements.push(rewrite_column(table, column, locations.clone(), inventory).await?);
+        replacements.push(rewrite_column(table, column, locations.clone(), artifacts).await?);
     }
     Ok((replacements, metrics))
 }
