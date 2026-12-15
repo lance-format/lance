@@ -562,24 +562,10 @@ impl<'a> TransactionRebase<'a> {
             merged_by_id.entry(fragment.id).or_insert(fragment);
         }
         // Every field the post-image does not rebuild is what the update read.
-        // Data files are compared by identity, since a cached size can differ
-        // between two copies of one manifest, and overlays by value, since the
-        // update's post-image replaces the ones it read wholesale.
         self.initial_fragments.values().all(|(read, _)| {
-            merged_by_id.get(&read.id).is_some_and(|merged| {
-                merged.files.len() == read.files.len()
-                    && merged
-                        .files
-                        .iter()
-                        .zip(&read.files)
-                        .all(|(merged, read)| merged.is_same_file(read))
-                    && merged.overlays == read.overlays
-                    && merged.deletion_file == read.deletion_file
-                    && merged.physical_rows == read.physical_rows
-                    && merged.row_id_meta == read.row_id_meta
-                    && merged.last_updated_at_version_meta == read.last_updated_at_version_meta
-                    && merged.created_at_version_meta == read.created_at_version_meta
-            })
+            merged_by_id
+                .get(&read.id)
+                .is_some_and(|merged| merged.is_unchanged_from(read))
         })
     }
 

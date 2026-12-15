@@ -261,6 +261,8 @@ enum MergeChange {
     /// The merge delivers a new column only through an overlay, leaving the
     /// base data files alone.
     AddOverlay,
+    /// The same overlay file as the update read, with a cached size filled in.
+    RefreshOverlayFileSizes,
     ChangeDeletionFile,
     ChangeVersionMeta,
     OmitUpdatedFragment,
@@ -288,6 +290,7 @@ enum MergeChange {
 #[case::rewrite_data_files(MergeChange::RewriteDataFiles, false)]
 #[case::replace_data_file(MergeChange::ReplaceDataFile, false)]
 #[case::add_overlay(MergeChange::AddOverlay, false)]
+#[case::refresh_overlay_file_sizes(MergeChange::RefreshOverlayFileSizes, true)]
 #[case::change_deletion_file(MergeChange::ChangeDeletionFile, false)]
 #[case::change_version_meta(MergeChange::ChangeVersionMeta, false)]
 #[case::omit_updated_fragment(MergeChange::OmitUpdatedFragment, false)]
@@ -320,7 +323,7 @@ fn update_over_additive_merge(#[case] change: MergeChange, #[case] lands: bool) 
         lance_core::datatypes::Schema::try_from(&Schema::new(fields)).unwrap()
     };
 
-    let read_fragment = Fragment::new(0).with_file(
+    let mut read_fragment = Fragment::new(0).with_file(
         "data.lance",
         vec![0, 1, 2, 3],
         vec![0, 1, 2, 3],
@@ -362,6 +365,7 @@ fn update_over_additive_merge(#[case] change: MergeChange, #[case] lands: bool) 
         | MergeChange::RewriteDataFiles
         | MergeChange::ReplaceDataFile
         | MergeChange::AddOverlay
+        | MergeChange::RefreshOverlayFileSizes
         | MergeChange::ChangeDeletionFile
         | MergeChange::ChangeVersionMeta
         | MergeChange::OmitUpdatedFragment => {
@@ -397,6 +401,24 @@ fn update_over_additive_merge(#[case] change: MergeChange, #[case] lands: bool) 
                 coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
                 committed_version: 2,
             });
+        }
+        MergeChange::RefreshOverlayFileSizes => {
+            use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+            let mut overlay = DataOverlayFile {
+                data_file: DataFile::new_legacy_from_fields(
+                    "c-overlay.lance",
+                    vec![merge_schema.field("c").unwrap().id],
+                    Some(1),
+                ),
+                coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
+                committed_version: 2,
+            };
+            // Both sides describe one overlay file; only the merge carries a
+            // cached size, as a scan that read it would leave behind.
+            read_fragment.overlays.push(overlay.clone());
+            overlay.data_file.file_size_bytes = NonZero::new(20).into();
+            overlay.data_file.file_metadata_size_bytes = NonZero::new(5);
+            merge_fragments[0].overlays.push(overlay);
         }
         MergeChange::ChangeDeletionFile => {
             merge_fragments[0].deletion_file = Some(DeletionFile {
