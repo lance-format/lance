@@ -6660,20 +6660,32 @@ mod tests {
     }
 
     #[test]
-    #[serial(object_store_client_env)]
     fn test_explicit_storage_options_override_environment_defaults() {
-        const ENV_KEYS: [&str; 3] = [
-            "OBJECT_STORE_CLIENT_MAX_RETRIES",
-            "OBJECT_STORE_CLIENT_RETRY_TIMEOUT",
-            "AWS_ALLOW_HTTP",
-        ];
-        let previous: Vec<_> = ENV_KEYS.map(std::env::var_os).into();
-        // SAFETY: this serialized test is the only test that mutates these
-        // environment variables, and it restores them before returning.
-        unsafe {
-            std::env::set_var("OBJECT_STORE_CLIENT_MAX_RETRIES", "1");
-            std::env::set_var("OBJECT_STORE_CLIENT_RETRY_TIMEOUT", "5");
-            std::env::set_var("AWS_ALLOW_HTTP", "true");
+        // Other tests read the process environment, so instead of setting these variables here
+        // the test re-runs itself in a child process that starts with them. libtest names the
+        // thread after the running test, so the child's filter cannot drift from this test's name.
+        const CHILD_ENV: &str = "LANCE_TEST_STORAGE_OPTIONS_ENV_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("OBJECT_STORE_CLIENT_MAX_RETRIES", "1")
+                .env("OBJECT_STORE_CLIENT_RETRY_TIMEOUT", "5")
+                .env("AWS_ALLOW_HTTP", "true")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
         }
 
         let explicit = StorageOptions::new(HashMap::from([
@@ -6682,16 +6694,6 @@ mod tests {
             ("aws_allow_http".to_string(), "false".to_string()),
         ]));
         let defaulted = StorageOptions::new(HashMap::new());
-
-        // SAFETY: restore the process environment before asserting.
-        unsafe {
-            for (key, value) in ENV_KEYS.iter().zip(previous) {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
 
         assert_eq!(explicit.client_max_retries(), 10);
         assert_eq!(explicit.client_retry_timeout(), 60);
