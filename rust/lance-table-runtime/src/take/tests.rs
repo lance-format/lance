@@ -392,3 +392,413 @@ async fn test_legacy_untrusted_physical_rows_and_clean_offsets_io() {
     assert_eq!(offsets[&1].row_offset, 3);
     assert!(offsets[&1].deletion_vector.is_none());
 }
+
+#[tokio::test]
+async fn test_take_shares_scheduler_across_fragments_without_deadlock() {
+    use crate::FragReadConfig;
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+
+    // 16 fragments x 4 rows = 64 rows. Reading across all fragments via default
+    // `table.take` (io_parallelism: None) and via a tiny shared `io_buffer_size`
+    // must complete deadlock-free and preserve exact row values.
+    let (_dir, table) = number_table(None, &[&[][..]; 16]).await;
+    let indices: Vec<u64> = (0..16).map(|frag| frag * 4 + (frag % 4)).collect();
+    let expected: Vec<i32> = indices.iter().map(|&idx| idx as i32).collect();
+
+    let batch = table.take(&indices, table.schema()).await.unwrap();
+    assert_eq!(values(&batch), expected.as_slice());
+
+    // Exercise `take_fragment_groups` directly with a tiny 1-byte `io_buffer_size`
+    // to verify reader_priority ordering prevents head-of-line deadlock under
+    // extreme backpressure.
+    let tiny_scheduler =
+        ScanScheduler::new(table.state.object_store.clone(), SchedulerConfig::new(1));
+    let read_config = FragReadConfig::default().with_scan_scheduler(tiny_scheduler);
+    let row_addrs: Vec<u64> = (0..16u32)
+        .map(|frag| u64::from(RowAddress::new_from_parts(frag, frag % 4)))
+        .collect();
+    let view = table.view();
+    let batch = view
+        .take_fragment_groups(
+            &row_addrs,
+            Arc::new(table.schema().clone()),
+            read_config,
+            8,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(values(&batch), expected.as_slice());
+}
+
+#[rstest]
+#[case::io_1(1)]
+#[case::io_2(2)]
+#[case::io_4(4)]
+#[case::io_64_explicit(64)]
+#[tokio::test]
+async fn test_cloud_take_low_io_parallelism_does_not_exceed_store_cap(#[case] io_limit: usize) {
+    run_cloud_take_concurrency_test(Some(io_limit), None).await;
+}
+
+#[tokio::test]
+async fn test_cloud_take_default_64_caps_per_file_while_scaling_across_fragments() {
+    run_cloud_take_concurrency_test(None, None).await;
+}
+
+#[tokio::test]
+async fn test_cloud_take_explicit_option_cap_below_explicit_store_cap() {
+    run_cloud_take_concurrency_test(Some(256), NonZeroU32::new(128)).await;
+}
+
+async fn run_cloud_take_concurrency_test(
+    explicit_io_limit: Option<usize>,
+    take_io_parallelism: Option<NonZeroU32>,
+) {
+    use std::collections::HashMap;
+    use std::fmt;
+    use std::ops::Range;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use arrow_array::FixedSizeBinaryArray;
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
+    use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as OSStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+
+    #[derive(Debug, Default)]
+    struct FileReadStats {
+        active: usize,
+        peak: usize,
+        total: usize,
+    }
+
+    #[derive(Debug)]
+    struct DelayedCountingStore {
+        inner: Arc<dyn OSStore>,
+        delay: Duration,
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        total: Arc<AtomicUsize>,
+        per_file: Arc<Mutex<HashMap<Path, FileReadStats>>>,
+    }
+
+    impl DelayedCountingStore {
+        fn enter_read(&self, location: &Path) {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            self.total.fetch_add(1, Ordering::SeqCst);
+            let mut map = self.per_file.lock().unwrap();
+            let entry = map.entry(location.clone()).or_default();
+            entry.active += 1;
+            entry.peak = entry.peak.max(entry.active);
+            entry.total += 1;
+        }
+
+        fn exit_read(&self, location: &Path) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let mut map = self.per_file.lock().unwrap();
+            if let Some(entry) = map.get_mut(location) {
+                entry.active -= 1;
+            }
+        }
+    }
+
+    impl fmt::Display for DelayedCountingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "DelayedCountingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OSStore for DelayedCountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let track = location.as_ref().contains(".lance");
+            if track {
+                self.enter_read(location);
+                tokio::time::sleep(self.delay).await;
+            }
+            let res = self.inner.get_opts(location, options).await;
+            if track {
+                self.exit_read(location);
+            }
+            res
+        }
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            let track = location.as_ref().contains(".lance");
+            if track {
+                self.enter_read(location);
+                tokio::time::sleep(self.delay).await;
+            }
+            let res = self.inner.get_ranges(location, ranges).await;
+            if track {
+                self.exit_read(location);
+            }
+            res
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    const NUM_FRAGS: usize = 16;
+    const HEAVY_DISJOINT_READS: usize = 160;
+    const STRIDE: usize = 3; // 2 * 4 KiB = 8 KiB gap > 4 KiB explicit block_size -> independent GETs
+    const ROWS_PER_FRAG: usize = HEAVY_DISJOINT_READS * STRIDE;
+    const ROW_BYTES: usize = 4096;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = Path::from_absolute_path(dir.path()).unwrap();
+    let write_store = ObjectStore::local();
+    let version = ConcreteFileVersion::V2_1;
+    let mut fragments = Vec::with_capacity(NUM_FRAGS);
+    for slot in 0..NUM_FRAGS {
+        let payloads: Vec<Vec<u8>> = (0..ROWS_PER_FRAG)
+            .map(|row| {
+                // Non-compressible per-row bytes so Lance V2.1 keeps each 4 KiB
+                // row uncompressed and strided offsets exceed `block_size`.
+                let mut state =
+                    ((slot as u64 + 1) << 32) ^ (row as u64 + 1) ^ 0x9e37_79b9_7f4a_7c15;
+                let mut buf = vec![0u8; ROW_BYTES];
+                for chunk in buf.as_chunks_mut::<8>().0 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *chunk = state.to_le_bytes();
+                }
+                buf
+            })
+            .collect();
+        let arr =
+            FixedSizeBinaryArray::try_from_iter(payloads.iter().map(|v| v.as_slice())).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "payload",
+                arrow_schema::DataType::FixedSizeBinary(ROW_BYTES as i32),
+                false,
+            )])),
+            vec![Arc::new(arr)],
+        )
+        .unwrap();
+        let data_file = write_file(
+            &write_store,
+            &base,
+            &format!("{slot}.lance"),
+            &batch,
+            version,
+        )
+        .await;
+        fragments.push(Fragment {
+            files: vec![data_file],
+            physical_rows: Some(ROWS_PER_FRAG),
+            ..Fragment::new(slot as u64)
+        });
+    }
+    let schema = Schema::try_from(&arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "payload",
+        arrow_schema::DataType::FixedSizeBinary(ROW_BYTES as i32),
+        false,
+    )]))
+    .unwrap();
+    let mut manifest = Manifest::new(
+        schema,
+        Arc::new(fragments),
+        DataStorageFormat::new(version),
+        Default::default(),
+    );
+    publish_manifest(&write_store, &base, &mut manifest).await;
+    let local_table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
+
+    // Wrap the underlying store as a delayed `s3://` cloud ObjectStore whose
+    // provider default is `DEFAULT_CLOUD_IO_PARALLELISM` (64). Explicit
+    // `block_size = Some(4096)` keeps strided 4 KiB rows as independent GETs
+    // without requiring huge temp files.
+    let active_reads = Arc::new(AtomicUsize::new(0));
+    let peak_reads = Arc::new(AtomicUsize::new(0));
+    let total_reads = Arc::new(AtomicUsize::new(0));
+    let per_file = Arc::new(Mutex::new(HashMap::<Path, FileReadStats>::new()));
+    let delayed = Arc::new(DelayedCountingStore {
+        inner: local_table.state.object_store.inner.clone(),
+        delay: Duration::from_millis(if explicit_io_limit == Some(1) { 2 } else { 10 }),
+        active: active_reads.clone(),
+        peak: peak_reads.clone(),
+        total: total_reads.clone(),
+        per_file: per_file.clone(),
+    });
+    let base_store = ObjectStore::new(
+        delayed,
+        url::Url::parse("s3://test-bucket/").unwrap(),
+        Some(4096),
+        None,
+        false,
+        true,
+        DEFAULT_CLOUD_IO_PARALLELISM,
+        1,
+        None,
+    );
+    let tracked_store = Arc::new(match explicit_io_limit {
+        Some(limit) => base_store.with_io_parallelism(limit).unwrap(),
+        None => base_store,
+    });
+    let expected_store_io = explicit_io_limit.unwrap_or(DEFAULT_CLOUD_IO_PARALLELISM);
+    let expected_per_file_cap = take_io_parallelism
+        .map(|cap| cap.get() as usize)
+        .map_or(expected_store_io, |cap| cap.min(expected_store_io));
+    assert!(tracked_store.is_cloud());
+    assert_eq!(tracked_store.io_parallelism(), expected_store_io);
+
+    let mut state = local_table.state.clone();
+    state.object_store = tracked_store;
+    let table = Table::from_parts(
+        state,
+        local_table.manifest.clone(),
+        local_table.refs.clone(),
+    );
+
+    // Unbalanced multi-fragment workload: fragment 0 requests a single row and
+    // finishes immediately, fragment 1 requests more independent disjoint GETs
+    // than `expected_per_file_cap`, and remaining fragments request multiple
+    // disjoint ranges each.
+    let heavy_count = if expected_per_file_cap >= 128 {
+        HEAVY_DISJOINT_READS
+    } else if expected_per_file_cap >= 64 {
+        80
+    } else {
+        16
+    };
+    let light_count = if explicit_io_limit.is_none() { 8 } else { 2 };
+    let mut indices = Vec::new();
+    indices.push(0u64); // fragment 0: 1 row
+    for step in 0..heavy_count {
+        indices.push((ROWS_PER_FRAG + step * STRIDE) as u64); // fragment 1: heavy file
+    }
+    for frag in 2..NUM_FRAGS {
+        for step in 0..light_count {
+            indices.push((frag * ROWS_PER_FRAG + step * STRIDE) as u64);
+        }
+    }
+    let batch = match take_io_parallelism {
+        Some(cap) => {
+            let projection =
+                TakeProjection::try_new(Arc::new(table.clone()), table.schema()).unwrap();
+            table
+                .take_with_options(
+                    TakeSelection::Indices(&indices),
+                    &projection,
+                    TakeOptions {
+                        io_parallelism: Some(cap),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        }
+        None => table.take(&indices, table.schema()).await.unwrap(),
+    };
+    assert_eq!(batch.num_rows(), indices.len());
+    assert_eq!(active_reads.load(Ordering::SeqCst), 0);
+
+    let per_file_map = per_file.lock().unwrap();
+    let frag1_stats = per_file_map
+        .iter()
+        .find(|(path, _)| path.filename() == Some("1.lance"))
+        .map(|(_, stats)| stats)
+        .expect("expected reads against heavy fragment 1.lance");
+    let min_expected_heavy_reads = if expected_per_file_cap >= 128 {
+        130
+    } else if expected_per_file_cap >= 64 {
+        65
+    } else {
+        8
+    };
+    assert!(
+        frag1_stats.total >= min_expected_heavy_reads,
+        "expected heavy fragment 1.lance to issue >= {min_expected_heavy_reads} independent GETs, got {}",
+        frag1_stats.total
+    );
+    for (path, stats) in per_file_map.iter() {
+        assert_eq!(stats.active, 0, "leaked active read count for {path}");
+        assert!(
+            stats.peak <= expected_per_file_cap,
+            "per-file concurrent GETs {} on {path} exceeded cap {expected_per_file_cap}",
+            stats.peak
+        );
+    }
+    if let Some(cap) = take_io_parallelism {
+        let cap = cap.get() as usize;
+        assert!(
+            peak_reads.load(Ordering::SeqCst) <= cap,
+            "explicit take io_parallelism={cap} must not be amplified (observed global peak={})",
+            peak_reads.load(Ordering::SeqCst)
+        );
+    } else {
+        match explicit_io_limit {
+            Some(limit) => {
+                assert!(
+                    peak_reads.load(Ordering::SeqCst) <= limit,
+                    "explicit io_parallelism={limit} must not be amplified (observed global peak={})",
+                    peak_reads.load(Ordering::SeqCst)
+                );
+            }
+            None => {
+                assert!(
+                    peak_reads.load(Ordering::SeqCst) > DEFAULT_CLOUD_IO_PARALLELISM,
+                    "unmodified default cloud store should scale aggregate GETs across fragments (observed global peak={})",
+                    peak_reads.load(Ordering::SeqCst)
+                );
+            }
+        }
+    }
+}
