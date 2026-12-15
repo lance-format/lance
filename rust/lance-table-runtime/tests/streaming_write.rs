@@ -8,13 +8,17 @@ use std::sync::{
 };
 
 use arrow_array::types::{Int32Type, UInt64Type};
+use arrow_array::{Array, LargeListArray, ListArray, StructArray};
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, cast::AsArray, record_batch};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{Field, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::stream;
+use lance_core::datatypes::BlobHandling;
 use lance_core::{
     ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema, utils::address::RowAddress,
 };
+use lance_file::blob_ref_summary::{ManagedBlobObject, ManagedBlobRefSummary};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::ObjectStoreParams;
@@ -22,10 +26,15 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_io::utils::CachedFileSize;
 use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use lance_table::format::index_seed::IndexSeedWriter;
 use lance_table::transaction::{Operation, Transaction};
 use lance_table_runtime::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+use lance_table_runtime::blob::{
+    BlobDescriptor, BlobDescriptorArrayBuilder, blob_leaf_paths, locate::StoredBlob,
+    stored_blob_rows,
+};
 use lance_table_runtime::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
 use lance_table_runtime::{
     CommitBuilder, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams, WriteSeedHook,
@@ -115,6 +124,272 @@ async fn create_append_overwrite_and_reopen(#[case] version: LanceFileVersion) {
     assert_eq!(initial.count_rows().await.unwrap(), 5);
 }
 
+async fn check_blob_summaries(table: &Table, created: bool) -> Vec<ManagedBlobRefSummary> {
+    let store = table.object_store(None).await.unwrap();
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+    let mut names = table
+        .schema()
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect::<Vec<_>>();
+    names.push(ROW_ADDR);
+    let mut projection = table
+        .schema()
+        .project_preserve_system_columns(&names)
+        .unwrap();
+    projection.fields = projection
+        .fields
+        .into_iter()
+        .map(|f| BlobHandling::BlobsDescriptions.unload_if_needed(f))
+        .collect();
+    let mut summaries = Vec::new();
+    for fragment in table.get_fragments() {
+        let path = table
+            .data_dir()
+            .join(fragment.metadata().files[0].path.as_str());
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        store.io_stats_incremental();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Default::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let summary = reader
+            .read_managed_blob_ref_summary()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.io_stats_incremental().read_iops,
+            1,
+            "one footer GET including the summary"
+        );
+        let rows = (0..fragment.fast_physical_rows().unwrap() as u32).collect::<Vec<_>>();
+        let decoded = fragment.take(&rows, &projection).await.unwrap();
+        let mut expected = ManagedBlobRefSummary::new();
+        for (id, path) in blob_leaf_paths(table.schema()) {
+            let objects = expected.entry(id).or_default();
+            for row in stored_blob_rows(&decoded, &path).unwrap() {
+                if let (
+                    _,
+                    StoredBlob::Managed {
+                        base_id,
+                        uri,
+                        position,
+                        size,
+                    },
+                ) = row.unwrap()
+                {
+                    let object = ManagedBlobObject {
+                        base_id,
+                        blob_uri: uri.to_owned(),
+                    };
+                    let extent = objects.entry(object).or_default();
+                    extent.max_end = extent.max_end.max(position + size);
+                    if created {
+                        extent.object_size = Some(
+                            std::fs::metadata(std::path::Path::new(table.uri()).join(uri))
+                                .unwrap()
+                                .len(),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(summary, expected);
+        summaries.push(summary);
+    }
+    summaries
+}
+
+#[tokio::test]
+async fn managed_blob_summary_nested_packs_and_dedicated() {
+    let dir = tempfile::tempdir().unwrap();
+    let field = Arc::new(blob_field_with_options(
+        "item",
+        true,
+        BlobFieldOptions::default()
+            .with_inline_size_threshold(1)
+            .with_dedicated_size_threshold(NonZeroUsize::new(8).unwrap()),
+    ));
+    let mut builder = BlobArrayBuilder::new(4);
+    builder.push_bytes(b"pack").unwrap();
+    builder.push_bytes(b"dedicated").unwrap();
+    builder.push_empty().unwrap();
+    builder.push_null().unwrap();
+    let values = builder.finish().unwrap();
+    let list = ListArray::new(
+        field.clone(),
+        OffsetBuffer::from_lengths([2, 2]),
+        values.clone(),
+        None,
+    );
+    let large = LargeListArray::new(field, OffsetBuffer::from_lengths([2, 2]), values, None);
+    let nested = StructArray::from(vec![
+        (
+            Arc::new(Field::new("small", list.data_type().clone(), true)),
+            Arc::new(list) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("large", large.data_type().clone(), true)),
+            Arc::new(large) as ArrayRef,
+        ),
+    ]);
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        vec![Field::new("nested", nested.data_type().clone(), true)],
+        [(MANAGED_BLOBS_META_KEY.into(), "true".into())].into(),
+    ));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(nested)]).unwrap();
+    let table = InsertBuilder::new(dir.path().to_str().unwrap())
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_file: 4,
+            max_rows_per_group: 2,
+            ..Default::default()
+        })
+        .execute_stream(RecordBatchIterator::new(
+            [Ok(batch.clone()), Ok(batch.clone()), Ok(batch)],
+            schema,
+        ))
+        .await
+        .unwrap();
+    let summaries = check_blob_summaries(&table, true).await;
+    assert_eq!(summaries.len(), 2);
+    for summary in summaries {
+        assert_eq!(summary.len(), 2);
+        assert!(summary.values().all(|objects| objects.len() >= 2));
+        assert!(
+            summary
+                .values()
+                .flatten()
+                .any(|(_, extent)| extent.object_size.unwrap() > extent.max_end)
+        );
+    }
+}
+
+#[tokio::test]
+async fn managed_blob_summary_omits_only_overflowing_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut many = BlobDescriptorArrayBuilder::new("many");
+    let mut one = BlobDescriptorArrayBuilder::new("one");
+    for i in 0..4097 {
+        for (column, index) in [(&mut many, i), (&mut one, 0)] {
+            column
+                .push(BlobDescriptor::Managed {
+                    base_id: None,
+                    uri: format!("_blobs/{index}.blob"),
+                    offset: i,
+                    size: 1,
+                })
+                .unwrap();
+        }
+    }
+    let (many_field, many) = many.finish().unwrap().into_parts();
+    let (one_field, one) = one.finish().unwrap().into_parts();
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        vec![many_field, one_field],
+        [(MANAGED_BLOBS_META_KEY.into(), "true".into())].into(),
+    ));
+    let batch = RecordBatch::try_new(schema, vec![many, one]).unwrap();
+    let table = InsertBuilder::new(dir.path().to_str().unwrap())
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        })
+        .execute_stream(batch_stream(batch))
+        .await
+        .unwrap();
+    let store = table.object_store(None).await.unwrap();
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+    let data_file = &table.fragments()[0].files[0];
+    let path = table.data_dir().join(data_file.path.as_str());
+    let metadata_size = data_file.file_metadata_size_bytes.unwrap().get();
+    // Exclude both the summary and data pages from the opening tail read, and
+    // defeat the small-file cache so any descriptor read is observable.
+    assert!(data_file.file_size_bytes.get().unwrap().get() > store.block_size() as u64);
+    let file = scheduler
+        .open_file(&path, &data_file.file_size_bytes)
+        .await
+        .unwrap()
+        .with_metadata_read_size(metadata_size as usize)
+        .unwrap();
+    store.io_stats_incremental();
+    let reader = FileReader::try_open(
+        file,
+        None,
+        Default::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let summary = reader
+        .read_managed_blob_ref_summary()
+        .await
+        .unwrap()
+        .unwrap();
+    let stats = store.io_stats_incremental();
+    assert_eq!(stats.read_iops, 2);
+    assert_eq!(
+        stats.read_bytes,
+        metadata_size + reader.metadata().file_buffers[1].size
+    );
+    assert_eq!(summary.len(), 1);
+    let objects = &summary[&table.schema().field("one").unwrap().id];
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects.values().next().unwrap().max_end, 4097);
+}
+
+#[tokio::test]
+async fn managed_blob_summary_reused_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = BlobDescriptorArrayBuilder::new("blob");
+    for (base_id, offset, size) in [(None, 10, 4), (Some(u32::MAX), 0, 2), (None, 1, 3)] {
+        builder
+            .push(BlobDescriptor::Managed {
+                base_id,
+                uri: "_blobs/shared.blob".into(),
+                offset,
+                size,
+            })
+            .unwrap();
+    }
+    let (field, array) = builder.finish().unwrap().into_parts();
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        vec![field],
+        [(MANAGED_BLOBS_META_KEY.into(), "true".into())].into(),
+    ));
+    let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let table = InsertBuilder::new(uri)
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(vec![BasePath::new(u32::MAX, uri.into(), None, true)]),
+            ..Default::default()
+        })
+        .execute_stream(batch_stream(batch))
+        .await
+        .unwrap();
+    let summaries = check_blob_summaries(&table, false).await;
+    let objects = summaries[0].values().next().unwrap();
+    assert_eq!(objects.len(), 2);
+    assert_eq!(
+        objects
+            .values()
+            .map(|extent| extent.max_end)
+            .collect::<Vec<_>>(),
+        [14, 2]
+    );
+}
+
 #[tokio::test]
 async fn write_and_read_blob_storage_kinds() {
     let dir = tempfile::tempdir().unwrap();
@@ -176,6 +451,12 @@ async fn write_and_read_blob_storage_kinds() {
     }
     assert_eq!(handles.len(), 5);
     assert!(handles[4].is_none());
+    let summaries = check_blob_summaries(&table, false).await;
+    assert!(
+        summaries
+            .iter()
+            .all(|fields| fields.len() == 1 && fields.values().all(|objects| objects.is_empty()))
+    );
 }
 
 #[rstest]

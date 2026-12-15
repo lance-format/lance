@@ -655,11 +655,12 @@ fn check_compatibility(
         ));
     };
     let baseline_columns = &first.metadata.column_infos;
-    let expected_schema = if allow_blob_columns {
+    let mut expected_schema = if allow_blob_columns {
         descriptor_projection_schema(target.schema.as_ref())
     } else {
         target.schema.as_ref().clone()
     };
+    crate::blob_ref_summary::strip(&mut expected_schema);
     let baseline_encodings = baseline_columns
         .iter()
         .map(|column| encoded_column_encoding(column))
@@ -1596,6 +1597,10 @@ mod tests {
                 "fixture must interleave physical buffers from different columns"
             );
         }
+        let mut schema = schema;
+        Arc::make_mut(&mut schema)
+            .metadata
+            .insert(crate::blob_ref_summary::KEY.into(), "1".into());
         let result = concat_files(
             &FileConcatTarget::new(version, schema),
             &inputs,
@@ -1628,6 +1633,12 @@ mod tests {
         let metadata = FileReader::read_all_metadata(&output.scheduler)
             .await
             .unwrap();
+        assert!(
+            !metadata
+                .file_schema
+                .metadata
+                .contains_key(crate::blob_ref_summary::KEY)
+        );
         assert_eq!(
             metadata.file_schema.metadata.get("review-key"),
             Some(&"review-value".to_string())

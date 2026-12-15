@@ -787,6 +787,7 @@ impl EncodingPipeline {
         self.field_encoders = encoder.field_encoders;
         self.field_has_non_nullable = schema.fields.iter().map(field_has_non_nullable).collect();
         self.field_id_to_column_indices = encoder.field_id_to_column_index;
+        crate::blob_ref_summary::strip(&mut schema);
         self.schema_metadata
             .extend(std::mem::take(&mut schema.metadata));
         self.schema = Some(schema);
@@ -1217,10 +1218,19 @@ impl EncodingPipeline {
     }
 
     pub fn add_schema_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.schema_metadata.insert(key.into(), value.into());
+        let key = key.into();
+        if !key.starts_with(crate::blob_ref_summary::PREFIX) {
+            self.schema_metadata.insert(key, value.into());
+        }
+    }
+
+    pub(crate) fn set_blob_ref_summary_index(&mut self, index: u32) {
+        self.schema_metadata
+            .insert(crate::blob_ref_summary::KEY.into(), index.to_string());
     }
 
     pub fn initialize_with_external_metadata(&mut self, mut schema: Schema, rows_written: u64) {
+        crate::blob_ref_summary::strip(&mut schema);
         self.schema_metadata
             .extend(std::mem::take(&mut schema.metadata));
         self.schema = Some(schema);
@@ -1278,7 +1288,8 @@ pub fn encode_batch_body(batch: &EncodedBatch, write_schema: bool) -> Result<Enc
     data.extend_from_slice(&batch.data);
     let global_buffers = if write_schema {
         let schema_start = data.len() as u64;
-        let schema = Schema::try_from(batch.schema.as_ref())?;
+        let mut schema = Schema::try_from(batch.schema.as_ref())?;
+        crate::blob_ref_summary::strip(&mut schema);
         let descriptor = make_file_descriptor(&schema, batch.num_rows)?;
         let descriptor_bytes = descriptor.encode_to_vec();
         let descriptor_len = descriptor_bytes.len() as u64;
