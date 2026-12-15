@@ -654,6 +654,10 @@ impl MergeInsertBuilder {
                     value.set_item("strategy", "hash")?;
                     value.set_item("partition_mode", format!("{mode:?}"))?;
                 }
+                lance::dataset::MergeInsertJoinStrategy::Index => {
+                    value.set_item("strategy", "index")?;
+                    value.set_item("partition_mode", py.None())?;
+                }
                 lance::dataset::MergeInsertJoinStrategy::SortMerge => {
                     value.set_item("strategy", "sort_merge")?;
                     value.set_item("partition_mode", py.None())?;

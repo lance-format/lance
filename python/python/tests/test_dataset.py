@@ -8107,14 +8107,16 @@ def test_merge_insert_structured_analysis_empty_and_null(ids, indexed):
         ds.merge_insert("id").when_not_matched_insert_all().analyze_plan_report(source)
     )
     assert report["outcome"] == "complete"
-    if not indexed:
-        assert report["stats"]["num_inserted_rows"] == len(ids)
+    assert report["stats"]["num_inserted_rows"] == len(ids)
+    if indexed:
+        assert len(report["joins"]) == 1
+        assert report["joins"][0]["strategy"] == "index"
+        assert report["joins"][0]["partition_mode"] is None
     assert report["stats"]["num_updated_rows"] == 0
     assert report["fragments_touched"] == 0
     assert report["index_used"] == indexed
     assert ds.version == version
     assert ds.to_table() == data
-    # The current indexed writer discards null source keys. Report that same behavior.
     result = ds.merge_insert("id").when_not_matched_insert_all().execute(source)
     assert report["stats"]["num_inserted_rows"] == result["num_inserted_rows"]
 
@@ -9189,18 +9191,16 @@ def test_merge_insert_use_index():
     # Should use hash join, not index scan
     assert "HashJoinExec" in plan or "Join" in plan
 
-    # Test 2: use_index=True (default) should fail explain_plan with index present
+    # Test 2: use_index=True (default)
     builder_with_index = (
         dataset.merge_insert("id")
         .when_matched_update_all()
         .when_not_matched_insert_all()
         .use_index(True)  # Explicitly set to use index (though it's the default)
     )
-
-    # With use_index=True and an index present, explain_plan should fail
-    with pytest.raises(Exception) as exc_info:
-        builder_with_index.explain_plan()
-    assert "does not support explain_plan" in str(exc_info.value)
+    plan = builder_with_index.explain_plan()
+    assert "IndexJoin" in plan
+    assert "HashJoinExec" not in plan
 
     # Test 3: Verify actual execution works with no index
     result = builder_no_index.execute(source_data)

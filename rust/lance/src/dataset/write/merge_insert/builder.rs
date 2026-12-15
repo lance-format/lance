@@ -476,6 +476,7 @@ impl MergeInsertBuilder {
             write_params: self.write_params.clone(),
             transaction_properties: self.transaction_properties.clone(),
             uses_caller_runtime,
+            key_lookup_index: Default::default(),
         })
     }
 }
