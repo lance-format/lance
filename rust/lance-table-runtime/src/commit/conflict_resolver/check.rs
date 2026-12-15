@@ -116,6 +116,7 @@ impl<'a> TransactionRebase<'a> {
     /// pair, as [`Self::check_txn`] does, except that a stated one meets the
     /// action sets together, over the whole window, holding it to their facts.
     /// What the other commits changed then conflicts too, which fails safe.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub fn check_txns(
         &mut self,
         since: &Manifest,
@@ -175,6 +176,8 @@ impl<'a> TransactionRebase<'a> {
     /// Record `history` for the coverage repair. See
     /// [`Self::needs_committed_history`].
     pub fn record_history(&mut self, history: CommittedHistory) {
+        #[cfg(any(test, feature = "test-util"))]
+        super::probe::traced(history.traced_fragments());
         self.coverage_repair.history = Some(history);
     }
 
@@ -223,6 +226,8 @@ impl<'a> TransactionRebase<'a> {
         let Some(&(latest_version, _)) = committed.last() else {
             return Ok(Vec::new());
         };
+        #[cfg(any(test, feature = "test-util"))]
+        super::probe::checked_window();
         // Of a committed footprint only what it did is read. `since` stands
         // in for the manifest each one read; `Window::new` corrects the
         // removals that shows twice.
