@@ -99,7 +99,7 @@ use super::utils::{
     build_prefilter,
 };
 
-mod adaptive_probe;
+pub mod adaptive_probe;
 mod batch;
 mod batch_probe;
 mod batch_quantized;
