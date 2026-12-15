@@ -95,6 +95,16 @@ public class WriteFragmentBuilder {
    * Set a batch and the dictionaries referenced by its index vectors. The caller retains ownership
    * of both and must keep them valid until {@link #execute()} returns.
    *
+   * <p>Use Arrow's in-memory format for the batch. For example, a string dictionary with 16-bit
+   * indices uses a {@code SmallIntVector} in the root and a {@code VarCharVector} in the provider.
+   * The standalone schema returned by {@link Dataset#getSchema()} uses message format and describes
+   * the values. Passing it directly to {@link VectorSchemaRoot#create} would create a string vector
+   * for that column instead of an index vector.
+   *
+   * <p>Supply the dictionaries for the current batch, including any referenced by nested fields.
+   * Fields can share a dictionary ID within a batch. The same ID may refer to different values in
+   * the next batch, so finish {@link #execute()} before advancing the reader.
+   *
    * <p>An Arrow reader provides the dictionaries for its current batch:
    *
    * <pre>{@code

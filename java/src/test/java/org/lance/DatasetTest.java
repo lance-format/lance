@@ -75,6 +75,7 @@ import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.DictionaryUtility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -1879,18 +1880,167 @@ public class DatasetTest {
     }
   }
 
+  private static Field dictionaryIndexField(String name, long id) {
+    ArrowType.Int indexType = new ArrowType.Int(16, true);
+    DictionaryEncoding encoding = new DictionaryEncoding(id, false, indexType);
+    return new Field(name, new FieldType(true, indexType, encoding), null);
+  }
+
+  private static Dictionary stringDictionary(
+      BufferAllocator allocator, Field field, String... values) {
+    VarCharVector vector = new VarCharVector(field.getName(), allocator);
+    for (int i = 0; i < values.length; i++) {
+      vector.setSafe(i, values[i].getBytes(StandardCharsets.UTF_8));
+    }
+    vector.setValueCount(values.length);
+    return new Dictionary(vector, field.getDictionary());
+  }
+
+  // Replay the same indices with each batch's provider, then commit all fragments together.
+  private static Dataset writeDictionaryBatches(
+      BufferAllocator allocator, Path dir, VectorSchemaRoot root, DictionaryProvider... providers) {
+    String path = dir.resolve("dictionary").toString();
+    List<Field> fields = new ArrayList<>();
+    Set<Long> ids = new HashSet<>();
+    for (Field field : root.getSchema().getFields()) {
+      fields.add(DictionaryUtility.toMessageFormat(field, providers[0], ids));
+    }
+    try (Dataset empty =
+        Dataset.write()
+            .allocator(allocator)
+            .uri(path)
+            .schema(new Schema(fields))
+            .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+            .execute()) {
+      WriteFragmentBuilder writer =
+          Fragment.write()
+              .allocator(allocator)
+              .datasetUri(path)
+              .mode(WriteParams.WriteMode.APPEND)
+              .maxRowsPerFile(2);
+      List<FragmentMetadata> fragments = new ArrayList<>();
+      for (DictionaryProvider provider : providers) {
+        fragments.addAll(writer.data(root, provider).execute());
+      }
+      try (SourcedTransaction txn =
+          empty
+              .newTransactionBuilder()
+              .operation(Append.builder().fragments(fragments).build())
+              .build()) {
+        return txn.commit();
+      }
+    }
+  }
+
+  @ParameterizedTest(name = "shared dictionary = {0}")
+  @ValueSource(booleans = {false, true})
+  void testWriteMultipleDictionaryColumns(boolean shared, @TempDir Path dir) {
+    Field departure = dictionaryIndexField("departure", 42);
+    Field arrival = dictionaryIndexField("arrival", shared ? 42 : 73);
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider provider =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, departure, "Beijing", "Shanghai"));
+        VectorSchemaRoot root =
+            VectorSchemaRoot.create(new Schema(List.of(departure, arrival)), allocator)) {
+      if (!shared) {
+        provider.put(stringDictionary(allocator, arrival, "Paris", "London"));
+      }
+      SmallIntVector from = (SmallIntVector) root.getVector("departure");
+      SmallIntVector to = (SmallIntVector) root.getVector("arrival");
+      from.setSafe(0, 0);
+      from.setSafe(1, 1);
+      from.setSafe(2, 0);
+      to.setSafe(0, 1);
+      to.setSafe(1, 0);
+      to.setNull(2);
+      root.setRowCount(3);
+      try (Dataset written = writeDictionaryBatches(allocator, dir, root, provider)) {
+        assertEquals(2, written.getFragments().size());
+        assertEquals(3, written.countRows());
+        String first = shared ? "Shanghai" : "London";
+        String second = shared ? "Beijing" : "Paris";
+        assertEquals(1, written.countRows("departure = 'Beijing' AND arrival = '" + first + "'"));
+        assertEquals(1, written.countRows("departure = 'Shanghai' AND arrival = '" + second + "'"));
+        assertEquals(1, written.countRows("departure = 'Beijing' AND arrival IS NULL"));
+      }
+    }
+  }
+
+  @Test
+  void testWriteNestedDictionaryColumn(@TempDir Path dir) {
+    Field label = dictionaryIndexField("label", 17);
+    Field id = Field.notNullable("id", new ArrowType.Int(32, true));
+    Field info =
+        new Field("info", FieldType.nullable(ArrowType.Struct.INSTANCE), List.of(id, label));
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider provider =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, label, "red", "blue"));
+        VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(info)), allocator)) {
+      root.allocateNew();
+      StructVector parent = (StructVector) root.getVector("info");
+      IntVector ids = (IntVector) parent.getChild("id");
+      SmallIntVector child = (SmallIntVector) parent.getChild("label");
+      for (int i = 0; i < 3; i++) {
+        parent.setIndexDefined(i);
+        ids.setSafe(i, i);
+      }
+      child.setSafe(0, 1);
+      child.setNull(1);
+      child.setSafe(2, 0);
+      root.setRowCount(3);
+      try (Dataset written = writeDictionaryBatches(allocator, dir, root, provider)) {
+        assertEquals(3, written.countRows());
+        assertEquals(1, written.countRows("info.id = 0 AND info.label = 'blue'"));
+        assertEquals(1, written.countRows("info.id = 1 AND info.label IS NULL"));
+        assertEquals(1, written.countRows("info.id = 2 AND info.label = 'red'"));
+      }
+    }
+  }
+
+  @Test
+  void testDictionaryValuesChangeBetweenBatches(@TempDir Path dir) throws Exception {
+    Field category = dictionaryIndexField("category", 42);
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider first =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, category, "red", "blue"));
+        DictionaryProvider.MapDictionaryProvider second =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, category, "green", "red"));
+        VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(category)), allocator)) {
+      SmallIntVector indices = (SmallIntVector) root.getVector("category");
+      indices.setSafe(0, 0);
+      indices.setSafe(1, 1);
+      root.setRowCount(2);
+      try (Dataset written = writeDictionaryBatches(allocator, dir, root, first, second);
+          LanceScanner scanner = written.newScan();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(2, written.getFragments().size());
+        List<String> decoded = new ArrayList<>();
+        while (reader.loadNextBatch()) {
+          SmallIntVector keys = (SmallIntVector) reader.getVectorSchemaRoot().getVector("category");
+          Dictionary dictionary = reader.lookup(keys.getField().getDictionary().getId());
+          for (int i = 0; i < keys.getValueCount(); i++) {
+            decoded.add(dictionary.getVector().getObject(keys.get(i)).toString());
+          }
+        }
+        assertEquals(List.of("red", "blue", "green", "red"), decoded);
+      }
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void testFragmentRequiresDictionaryProvider(boolean supplyEmptyProvider, @TempDir Path tempDir) {
-    ArrowType.Int int16 = new ArrowType.Int(16, true);
-    DictionaryEncoding encoding = new DictionaryEncoding(42, false, int16);
+    Field plain = Field.nullable("plain", new ArrowType.Int(16, true));
+    Field category = dictionaryIndexField("category", 42);
     try (RootAllocator allocator = new RootAllocator();
         DictionaryProvider.MapDictionaryProvider empty =
             new DictionaryProvider.MapDictionaryProvider();
         VectorSchemaRoot root =
-            VectorSchemaRoot.of(
-                new SmallIntVector("plain", allocator),
-                new SmallIntVector("category", new FieldType(true, int16, encoding), allocator))) {
+            VectorSchemaRoot.create(new Schema(List.of(plain, category)), allocator)) {
       WriteFragmentBuilder writer =
           Fragment.write().datasetUri(tempDir.toString()).allocator(allocator);
       if (supplyEmptyProvider) {
