@@ -104,6 +104,125 @@ async fn update_text(dataset: Arc<Dataset>, value: Option<&str>) -> Arc<Dataset>
 }
 
 #[rstest::rstest]
+#[case::physical_delete(false, "delete")]
+#[case::stable_delete(true, "delete")]
+#[case::physical_repair(false, "repair")]
+#[case::stable_repair(true, "repair")]
+#[case::physical_combined(false, "combined")]
+#[case::stable_combined(true, "combined")]
+#[tokio::test]
+async fn reviewed_lifecycle_preserves_current_values(#[case] stable: bool, #[case] scenario: &str) {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        (
+            "text",
+            Utf8,
+            ["oldtoken", "oldtoken", "oldtoken", "oldtoken"]
+        ),
+        ("preserved", Int32, [0, 1, 2, 3])
+    )
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let uri = temp.path().join("review").to_string_lossy().into_owned();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("fts".into()),
+            &InvertedIndexParams::default().stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+    if scenario == "combined" {
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::BTree,
+        );
+        let segment = dataset
+            .create_index_builder(&["preserved"], IndexType::BTree, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("preserved_idx", "preserved", vec![segment])
+            .await
+            .unwrap();
+    }
+    let mut dataset = update_text_rows(Arc::new(dataset), vec![1, 3], Some("newtoken"))
+        .await
+        .as_ref()
+        .clone();
+    if scenario == "delete" {
+        dataset.delete("id < 2").await.unwrap();
+        let reopened = Dataset::open(&uri).await.unwrap();
+        assert_eq!(hits(&reopened, "newtoken", false).await, 1);
+        assert_eq!(
+            reopened.load_indices_by_name("fts").await.unwrap()[0]
+                .fts_invalidation()
+                .unwrap()
+                .len(),
+            1
+        );
+    } else if scenario == "combined" {
+        let predicate = "contains_tokens(text, 'newtoken') AND preserved >= 0";
+        for indexed in [true, false] {
+            let mut scan = dataset.scan();
+            scan.filter(predicate).unwrap();
+            scan.use_scalar_index(indexed);
+            assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 2);
+        }
+    } else {
+        // Model an already withdrawn fragment whose old file still has postings.
+        let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
+        let fts = indices
+            .iter_mut()
+            .find(|index| index.name == "fts")
+            .unwrap();
+        fts.fragment_bitmap.as_mut().unwrap().remove(0);
+        fts.retain_fts_invalidation_coverage().unwrap();
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.version += 1;
+        manifest.transaction_file = None;
+        manifest.transaction_section = None;
+        let (store, base) = lance_io::object_store::ObjectStore::from_uri(&uri)
+            .await
+            .unwrap();
+        ConditionalPutCommitHandler
+            .commit(
+                &mut manifest,
+                Some(indices),
+                &base,
+                &store,
+                lance_table::io::commit::write_manifest_file_to_path,
+                dataset.manifest_location().naming_scheme,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut dataset = Dataset::open(&uri).await.unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(hits(&dataset, "oldtoken", true).await, 2);
+        assert_eq!(hits(&dataset, "newtoken", true).await, 2);
+        assert_eq!(hits(&dataset, "newtoken", false).await, 2);
+    }
+}
+
+#[rstest::rstest]
 #[case::physical(false)]
 #[case::stable(true)]
 #[tokio::test]

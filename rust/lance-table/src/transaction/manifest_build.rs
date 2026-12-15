@@ -1941,9 +1941,10 @@ impl Transaction {
             .filter_map(|fragment| u32::try_from(fragment.id).ok())
             .collect();
         for index in &mut final_indices {
-            if has_fragment_reuse {
-                index.retain_fts_invalidation_live_rows(&live_mask_fragments)?;
-            } else {
+            // Coverage can retain retired provenance after deletion. Physical
+            // masks, however, may name only fragments in the new snapshot.
+            index.retain_fts_invalidation_live_rows(&live_mask_fragments)?;
+            if !has_fragment_reuse {
                 index.retain_fts_invalidation_coverage()?;
             }
             if !index.fts_invalidation()?.is_empty() {

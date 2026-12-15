@@ -7352,6 +7352,9 @@ impl Scanner {
         fragments: &[Fragment],
     ) -> Result<HashMap<u32, RoaringBitmap>> {
         let overlaid_frags = overlaid_fragments(fragments);
+        // Fragments missing any leaf of the full expression are scanned in
+        // full. Replaying their stale rows would return those rows twice.
+        let indexed_scope = self.fragments_covered_by_index_query(index_expr).await?;
 
         // Walk the (boolean) index expression tree to collect leaf searches.
         let mut searches = Vec::new();
@@ -7398,6 +7401,7 @@ impl Scanner {
                 }
             }
         }
+        stale.retain(|fragment, _| indexed_scope.contains(*fragment));
         Ok(stale)
     }
 

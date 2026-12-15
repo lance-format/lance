@@ -1147,9 +1147,13 @@ pub(crate) async fn repair_invalidated_rows<'a>(
         ));
     }
     let mut selected = stale.clone();
+    // Newly scanned fragments become covered only by the replacement segment.
+    // Their old postings may have been withdrawn and must not be trusted again.
+    let mut old_coverage = live_coverage.clone();
     let mut repair_coverage = live_coverage.clone();
     if let Some(scope) = repair_fragment_scope {
         repair_coverage &= scope;
+        old_coverage &= scope;
     }
     for fragment in unindexed {
         let id = u32::try_from(fragment.id)
@@ -1191,10 +1195,10 @@ pub(crate) async fn repair_invalidated_rows<'a>(
         stale
     };
     let mut valid_old = if dataset.manifest.uses_stable_row_ids() {
-        crate::index::append::build_stable_row_id_filter(dataset, &repair_coverage).await?
+        crate::index::append::build_stable_row_id_filter(dataset, &old_coverage).await?
     } else {
         let mut rows = RowAddrTreeMap::new();
-        for fragment in repair_coverage.iter() {
+        for fragment in old_coverage.iter() {
             rows.insert_fragment(fragment);
         }
         rows
