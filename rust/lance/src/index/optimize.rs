@@ -101,6 +101,9 @@
 //! fail the optimization.
 
 mod consolidate;
+mod zonemap;
+
+pub use zonemap::ZoneMapMaintenance;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -121,6 +124,7 @@ use lance_index::scalar::label_list::{
     LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
 };
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::io::commit::CommitConfig;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -171,7 +175,7 @@ use crate::{Error, Result};
 /// or externally maintained index named in `index_names` is refused instead.
 pub(crate) fn optimizable_indices<'a>(
     dataset: &Dataset,
-    indices: &'a [IndexMetadata],
+    indices: impl IntoIterator<Item = &'a IndexMetadata>,
     options: &OptimizeOptions,
 ) -> Result<Vec<(String, Vec<&'a IndexMetadata>)>> {
     let indices_to_optimize = options
@@ -179,7 +183,7 @@ pub(crate) fn optimizable_indices<'a>(
         .as_ref()
         .map(|names| names.iter().collect::<HashSet<_>>());
     let name_to_indices = indices
-        .iter()
+        .into_iter()
         .filter(|idx| {
             indices_to_optimize
                 .as_ref()
@@ -1879,6 +1883,15 @@ pub async fn commit_optimize_indices(
     results: Vec<IndexSegmentResult>,
     options: &OptimizeOptions,
 ) -> Result<()> {
+    commit_optimize_indices_with_config(dataset, results, options, &CommitConfig::default()).await
+}
+
+async fn commit_optimize_indices_with_config(
+    dataset: &mut Dataset,
+    results: Vec<IndexSegmentResult>,
+    options: &OptimizeOptions,
+    commit_config: &CommitConfig,
+) -> Result<()> {
     if results.is_empty() {
         let indices = load_all_indices(dataset).await?;
         if !dataset.mem_wal_catch_up_would_advance(&indices)?
@@ -1896,7 +1909,7 @@ pub async fn commit_optimize_indices(
         .transaction_properties(options.transaction_properties.clone())
         .build();
         return dataset
-            .apply_commit(transaction, &Default::default(), &Default::default())
+            .apply_commit(transaction, &Default::default(), commit_config)
             .await;
     }
     let read_version = results[0].read_version;
@@ -2024,7 +2037,7 @@ pub async fn commit_optimize_indices(
     .transaction_properties(options.transaction_properties.clone())
     .build();
     dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
+        .apply_commit(transaction, &Default::default(), commit_config)
         .await?;
     Ok(())
 }
@@ -2097,14 +2110,18 @@ mod tests {
     use lance_testing::datagen::generate_random_array;
     use prost::Message;
 
+    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::transaction::{UpdateMode, UpdatedFragmentOffsets};
-    use crate::dataset::{ColumnAlteration, NewColumnTransform, UpdateBuilder, WriteParams};
+    use crate::dataset::{
+        ColumnAlteration, InsertBuilder, NewColumnTransform, UpdateBuilder, WriteMode, WriteParams,
+    };
     use crate::index::CreateIndexBuilder;
     use crate::index::frag_reuse_reader::tests::{
         fixture_with_index, install, persist_fixture, prepare,
     };
     use crate::index::scalar::zonemap::SEED_REUSE_REPORTS;
+    use crate::session::Session;
 
     #[rstest::rstest]
     #[case::worker_merge(8)]
@@ -4724,6 +4741,474 @@ mod tests {
         assert!(done.tasks.is_empty() && done.merges.is_empty());
     }
 
+    #[rstest::rstest]
+    #[case::below(4, false)]
+    #[case::at(3, true)]
+    #[case::above(2, true)]
+    #[tokio::test]
+    async fn test_zonemap_maintenance_after_append(
+        #[case] threshold: usize,
+        #[case] expected: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let mut original = zonemap_refresh_dataset(dir.as_str(), false).await;
+        original
+            .update_config([
+                ("lance.auto_cleanup.interval", "1"),
+                ("lance.auto_cleanup.older_than", "0ms"),
+            ])
+            .await
+            .unwrap();
+        let policy = ZoneMapMaintenance::new(threshold, 8, 64).unwrap();
+        let session = Arc::new(Session::default().with_zone_map_maintenance(policy));
+        let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        let data = batch(16, 4);
+        SEED_REUSE_REPORTS
+            .scope(std::sync::Mutex::new(Vec::new()), async {
+                dataset
+                    .append(
+                        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+                        Some(WriteParams {
+                            skip_auto_cleanup: true,
+                            ..params(4)
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                SEED_REUSE_REPORTS.with(|reports| {
+                    let reports = reports.lock().unwrap();
+                    assert_eq!(reports.len(), usize::from(expected));
+                    if expected {
+                        assert_eq!(reports[0].scanned_fragments, [2]);
+                        assert_eq!(reports[0].reused_fragments, [3, 4]);
+                    }
+                });
+            })
+            .await;
+        // Appending still returns the data commit, even if a later index
+        // commit has already landed.
+        assert_eq!(dataset.version_id(), original.version_id() + 1);
+        read_paths(&dataset);
+        assert_eq!(
+            dataset
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            None
+        );
+        let reads = read_paths(&dataset);
+        assert!(!read_any(&reads, &data_files(&dataset, 0..5)), "{reads:?}");
+        let mut latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(
+            latest.version_id(),
+            dataset.version_id() + u64::from(expected)
+        );
+        // The implicit index commit must not clean up versions the caller
+        // asked to retain, including the snapshot just returned by append.
+        let versions = latest.versions().await.unwrap();
+        for retained in [original.version_id(), dataset.version_id()] {
+            assert!(versions.iter().any(|v| v.version == retained), "{retained}");
+        }
+        let covered = coverage(&segments(&latest, VALUE_ZONES).await);
+        assert_eq!(
+            covered,
+            RoaringBitmap::from_iter(0..if expected { 5 } else { 2 })
+        );
+        assert_scalar_query_matches_scan(&latest, "value >= 14").await;
+        if !expected {
+            assert!(policy.run(&mut latest).await.unwrap());
+            assert_eq!(
+                coverage(&segments(&latest, VALUE_ZONES).await),
+                RoaringBitmap::from_iter(0..5)
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::below(4, 64, 3, 4)]
+    #[case::at(3, 64, 1, 5)]
+    #[case::above(2, 64, 2, 5)]
+    #[case::only_merge_fits(3, 16, 1, 4)]
+    #[tokio::test]
+    async fn test_zonemap_maintenance_merge_threshold(
+        #[case] threshold: usize,
+        #[case] max_rows: u64,
+        #[case] count: usize,
+        #[case] covered: u32,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), true).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        // Three segments, but just one pending fragment. Only the merge
+        // threshold can trigger maintenance on this append.
+        let session =
+            Arc::new(Session::default().with_zone_map_maintenance(
+                ZoneMapMaintenance::new(8, threshold, max_rows).unwrap(),
+            ));
+        let opts = WriteParams {
+            mode: WriteMode::Append,
+            session: Some(session),
+            ..params(4)
+        };
+        let appended = InsertBuilder::new(Arc::new(dataset))
+            .with_params(&opts)
+            .execute(vec![batch(16, 4)])
+            .await
+            .unwrap();
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        let is_due = threshold <= 3;
+        assert_eq!(
+            latest.version_id(),
+            appended.version_id() + u64::from(is_due)
+        );
+        let committed = segments(&latest, VALUE_ZONES).await;
+        assert_eq!(committed.len(), count);
+        assert_eq!(coverage(&committed), RoaringBitmap::from_iter(0..covered));
+        assert_scalar_query_matches_scan(&latest, "value IS NULL").await;
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_maintenance_limits_work_across_columns() {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), false).await;
+        CreateIndexBuilder::new(
+            &mut dataset,
+            &["id"],
+            IndexType::ZoneMap,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+        )
+        .name(SCALAR_INDEX.to_string())
+        .fragments(vec![0])
+        .await
+        .unwrap();
+        let version = dataset.version_id();
+        let small = ZoneMapMaintenance::new(8, 4, 3).unwrap();
+        assert!(!small.run(&mut dataset).await.unwrap());
+        assert_eq!(dataset.version_id(), version);
+        let pass = ZoneMapMaintenance::new(8, 4, 16).unwrap();
+        assert!(pass.run(&mut dataset).await.unwrap());
+        // The larger backlog gets three fragments first. The fourth input
+        // is fragment 2 again, this time for the value column.
+        assert_eq!(
+            coverage(&segments(&dataset, SCALAR_INDEX).await),
+            RoaringBitmap::from_iter(0..4)
+        );
+        assert_eq!(
+            coverage(&segments(&dataset, VALUE_ZONES).await),
+            RoaringBitmap::from_iter(0..3)
+        );
+        assert_eq!(dataset.version_id(), version + 1);
+        assert!(pass.run(&mut dataset).await.unwrap());
+        for name in [SCALAR_INDEX, VALUE_ZONES] {
+            let committed = segments(&dataset, name).await;
+            assert_eq!(coverage(&committed), RoaringBitmap::from_iter(0..4));
+            assert_eq!(
+                committed
+                    .iter()
+                    .map(|s| s.fragment_bitmap.as_ref().unwrap().len())
+                    .sum::<u64>(),
+                4
+            );
+        }
+        assert_scalar_query_matches_scan(&dataset, "id >= 10").await;
+        assert_scalar_query_matches_scan(&dataset, "value IS NULL").await;
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_maintenance_replans_after_compaction() {
+        let dir = TempStrDir::default();
+        let mut stale = zonemap_refresh_dataset(dir.as_str(), false).await;
+        let mut writer = stale.clone();
+        compact_files(
+            &mut writer,
+            CompactionOptions {
+                target_rows_per_fragment: 8,
+                defer_index_remap: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(writer.get_fragment(2).is_none());
+        let policy = ZoneMapMaintenance::new(8, 8, 8).unwrap();
+        assert!(policy.run(&mut stale).await.unwrap());
+        assert_eq!(stale.version_id(), writer.version_id() + 1);
+        assert_eq!(
+            coverage(&segments(&stale, VALUE_ZONES).await),
+            *writer.fragment_bitmap().as_ref()
+        );
+        assert_scalar_query_matches_scan(&stale, "value IS NULL").await;
+    }
+
+    #[rstest::rstest]
+    #[case::dropped(false)]
+    #[case::recreated(true)]
+    #[tokio::test]
+    async fn test_zonemap_maintenance_does_not_retry_a_replaced_index(#[case] recreate: bool) {
+        let dir = TempStrDir::default();
+        let mut stale = zonemap_refresh_dataset(dir.as_str(), false).await;
+        let mut writer = stale.clone();
+        writer.drop_index(VALUE_ZONES).await.unwrap();
+        if recreate {
+            CreateIndexBuilder::new(
+                &mut writer,
+                &["value"],
+                IndexType::ZoneMap,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            )
+            .name(VALUE_ZONES.to_string())
+            .fragments(vec![0])
+            .await
+            .unwrap();
+        }
+        let err = ZoneMapMaintenance::default()
+            .run(&mut stale)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::RetryableCommitConflict { .. })
+                && err
+                    .to_string()
+                    .contains("concurrent transaction CreateIndex"),
+            "{err}"
+        );
+        let mut latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.version_id(), writer.version_id());
+        if !recreate {
+            assert!(
+                !ZoneMapMaintenance::default()
+                    .run(&mut latest)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            segments(&latest, VALUE_ZONES).await.len(),
+            usize::from(recreate)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::fragments(0, 2, 1, "min_fragments=0")]
+    #[case::segments(1, 1, 1, "merge_segments=1")]
+    #[case::rows(1, 2, 0, "max_rows=0")]
+    fn test_zonemap_maintenance_invalid_limits(
+        #[case] fragments: usize,
+        #[case] segments: usize,
+        #[case] rows: u64,
+        #[case] message: &str,
+    ) {
+        let err = ZoneMapMaintenance::new(fragments, segments, rows).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }) && err.to_string().contains(message),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_maintenance_skips_busy_session_and_unrelated_indices() {
+        let dir = TempStrDir::default();
+        let mut original = zonemap_refresh_dataset(dir.as_str(), false).await;
+        original
+            .create_index(
+                &["id"],
+                IndexType::Bitmap,
+                Some(SCALAR_INDEX.into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                false,
+            )
+            .await
+            .unwrap();
+        // A ZoneMap carrying extra fields is readable, but cannot be
+        // refreshed by the current writer. It must not block other columns.
+        let mut covered = CreateIndexBuilder::new(
+            &mut original,
+            &["id"],
+            IndexType::ZoneMap,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+        )
+        .name("covered".to_string())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        let field = original.schema().field("value").unwrap().id;
+        covered.fields.push(field);
+        covered.covering_fields = vec![field];
+        original
+            .commit_existing_index_segments("covered", "id", vec![covered])
+            .await
+            .unwrap();
+        let session = Arc::new(
+            Session::default()
+                .with_zone_map_maintenance(ZoneMapMaintenance::new(1, 8, 64).unwrap()),
+        );
+        let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(session.clone())
+            .load()
+            .await
+            .unwrap();
+        let before = segments(&dataset, SCALAR_INDEX).await;
+        let before_covered = segments(&dataset, "covered").await;
+        let version = dataset.version_id();
+        // Keep a pass active while the second writer commits its data.
+        let guard = session
+            .zone_map_maintenance
+            .as_ref()
+            .unwrap()
+            .try_lock()
+            .unwrap();
+        append(&mut dataset, 4, 4).await;
+        drop(guard);
+        dataset.checkout_latest().await.unwrap();
+        assert_eq!(dataset.version_id(), version + 1);
+        assert_eq!(
+            coverage(&segments(&dataset, VALUE_ZONES).await),
+            RoaringBitmap::from_iter(0..2)
+        );
+        append(&mut dataset, 4, 4).await;
+        dataset.checkout_latest().await.unwrap();
+        assert_eq!(dataset.version_id(), version + 3);
+        assert_eq!(
+            coverage(&segments(&dataset, VALUE_ZONES).await),
+            RoaringBitmap::from_iter(0..6)
+        );
+        assert_eq!(segments(&dataset, "covered").await, before_covered);
+        assert_eq!(segments(&dataset, SCALAR_INDEX).await, before);
+    }
+
+    #[rstest::rstest]
+    #[case::one_pending(false, 63)]
+    #[case::retired_segment(true, 62)]
+    #[tokio::test]
+    async fn test_zonemap_maintenance_bounds_tiny_fragments(
+        #[case] retire: bool,
+        #[case] appended: usize,
+    ) {
+        let mut dataset = zonemap_refresh_dataset("memory://", false).await;
+        if retire {
+            // Deletion keeps one empty definition. Build a second segment
+            // on fragment 2, leaving fragment 3 and 62 new ones pending.
+            dataset.delete("id < 8").await.unwrap();
+            let one = ZoneMapMaintenance::new(8, 8, 4).unwrap();
+            assert!(one.run(&mut dataset).await.unwrap());
+        }
+        assert_eq!(segments(&dataset, VALUE_ZONES).await.len(), 2);
+        append(&mut dataset, appended, 1).await;
+        let policy = ZoneMapMaintenance::default();
+        assert!(policy.run(&mut dataset).await.unwrap());
+        let first = segments(&dataset, VALUE_ZONES).await;
+        // Either 65 pending fragments or 63 plus two merge inputs.
+        // The first pass cannot also merge both old segments.
+        assert_eq!(first.len(), 3);
+        let live = dataset.fragment_bitmap().as_ref();
+        let remaining = live - &coverage(&first);
+        assert_eq!(remaining.len(), u64::from(!retire));
+        if !retire {
+            assert!(policy.run(&mut dataset).await.unwrap());
+            assert_eq!(
+                coverage(&segments(&dataset, VALUE_ZONES).await),
+                RoaringBitmap::from_iter(0..67)
+            );
+        }
+        assert_scalar_query_matches_scan(&dataset, "value IS NULL").await;
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_maintenance_defers_a_merge_outside_the_budget() {
+        let dir = TempStrDir::default();
+        let mut dataset = zonemap_refresh_dataset(dir.as_str(), false).await;
+        // The pending fragments exhaust the first pass. Retain both old
+        // segments until the entire merge fits.
+        let tight = ZoneMapMaintenance::new(1, 3, 8).unwrap();
+        assert!(tight.run(&mut dataset).await.unwrap());
+        assert_eq!(segments(&dataset, VALUE_ZONES).await.len(), 3);
+        let version = dataset.version_id();
+        assert!(!tight.run(&mut dataset).await.unwrap());
+        assert_eq!(dataset.version_id(), version);
+        let full = ZoneMapMaintenance::new(1, 3, 16).unwrap();
+        assert!(full.run(&mut dataset).await.unwrap());
+        assert_eq!(segments(&dataset, VALUE_ZONES).await.len(), 1);
+        assert!(!full.run(&mut dataset).await.unwrap());
+        assert_eq!(dataset.version_id(), version + 1);
+        assert_scalar_query_matches_scan(&dataset, "value IS NULL").await;
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_maintenance_does_not_create_an_index_from_seeds() {
+        let input = batch(0, 0);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let policy = ZoneMapMaintenance::default();
+        assert!(!policy.run(&mut dataset).await.unwrap());
+        dataset
+            .update_config([("lance.zone_write_seeds.enabled", "true")])
+            .await
+            .unwrap();
+        append(&mut dataset, 8, 4).await;
+        let version = dataset.version_id();
+        assert_eq!(
+            dataset
+                .statistics()
+                .column_value_range("value")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(!policy.run(&mut dataset).await.unwrap());
+        assert_eq!(dataset.version_id(), version);
+        assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_zonemap_maintenance_failure_preserves_append() {
+        let dir = TempStrDir::default();
+        let original = zonemap_refresh_dataset(dir.as_str(), false).await;
+        // Make the reference segment unavailable for the duration of the append.
+        let old = segments(&original, VALUE_ZONES).await;
+        let path = std::path::Path::new(dir.as_str())
+            .join("_indices")
+            .join(old.last().unwrap().uuid.to_string())
+            .join("zonemap.lance");
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        let policy = ZoneMapMaintenance::new(1, 8, 64).unwrap();
+        let session = Arc::new(Session::default().with_zone_map_maintenance(policy));
+        let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        append(&mut dataset, 4, 4).await;
+        dataset.checkout_latest().await.unwrap();
+        assert_eq!(dataset.version_id(), original.version_id() + 1);
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 20);
+        assert_eq!(
+            coverage(&segments(&dataset, VALUE_ZONES).await),
+            RoaringBitmap::from_iter(0..2)
+        );
+        std::fs::rename(&saved, &path).unwrap();
+        assert!(policy.run(&mut dataset).await.unwrap());
+        assert_eq!(
+            coverage(&segments(&dataset, VALUE_ZONES).await),
+            RoaringBitmap::from_iter(0..5)
+        );
+        assert_scalar_query_matches_scan(&dataset, "value >= 16").await;
+    }
+
     /// A column rewrite drops a fragment from index coverage but leaves its old
     /// zones in the index file. Once reindexed, the fragment must get statistics
     /// only from its new segment, even when both segments merge.
@@ -5122,6 +5607,26 @@ mod tests {
         assert!(
             error.to_string().contains("tagged fragment reuse history"),
             "{error}"
+        );
+
+        // The tagged history retains the old segment after its last live
+        // rows disappear. The query listing hides it, but it still defines
+        // the index for the next refresh.
+        dataset.delete("i < 8").await.unwrap();
+        assert!(segments(&dataset, "i_idx").await.is_empty());
+        assert!(
+            ZoneMapMaintenance::default()
+                .run(&mut dataset)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            coverage(&segments(&dataset, "i_idx").await),
+            *dataset.table_state.fragment_bitmap
+        );
+        assert_eq!(
+            dataset.statistics().column_value_range("i").await.unwrap(),
+            Some((ScalarValue::Int32(Some(8)), ScalarValue::Int32(Some(9))))
         );
     }
 
