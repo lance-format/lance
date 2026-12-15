@@ -1231,6 +1231,94 @@ async fn fragment_create_builder_explicit_schema_append_follows_committed_manage
 }
 
 #[rstest]
+#[tokio::test]
+async fn write_columns_follows_destination_managed_policy_across_cleanup(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(false, true)] copy_source_metadata: bool,
+) {
+    let dir = TempStrDir::default();
+    let source_dir = TempStrDir::default();
+    let field = blob_field_with_options(
+        "blob",
+        true,
+        BlobFieldOptions::default()
+            .with_inline_size_threshold(8)
+            .with_dedicated_size_threshold(std::num::NonZeroUsize::new(24).unwrap()),
+    );
+    let schema = Arc::new(Schema::new(vec![field.clone()]));
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(vec![b'x'; 32]).unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema),
+        &source_dir,
+        Some(params.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(source.manifest.has_managed_blobs());
+
+    let target_schema = Arc::new(unmanaged_blob_schema(vec![field]));
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], target_schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_schema_metadata(std::iter::empty::<(&str, &str)>())
+        .replace()
+        .await
+        .unwrap();
+    assert!(!dataset.manifest.has_managed_blobs());
+
+    let mut supplied = dataset.schema().clone();
+    if copy_source_metadata {
+        supplied.metadata.clone_from(&source.schema().metadata);
+    }
+    let replacement = dataset.get_fragments()[0]
+        .write_columns(futures::stream::iter([Ok(batch)]), &supplied)
+        .await
+        .unwrap();
+    let dataset = crate::dataset::CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(crate::dataset::transaction::Transaction::new(
+            dataset.version_id(),
+            crate::dataset::transaction::Operation::DataReplacement {
+                replacements: vec![replacement],
+                data_change: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!dataset.manifest.has_managed_blobs());
+
+    for phase in 0..2 {
+        let mut scan = dataset.scan();
+        scan.blob_handling(BlobHandling::AllBinary);
+        let values = scan.try_into_batch().await.unwrap();
+        assert_eq!(values["blob"].as_binary::<i64>().value(0), vec![b'x'; 32]);
+        if phase == 0 {
+            crate::dataset::cleanup::cleanup_old_versions(
+                &dataset,
+                crate::dataset::cleanup::CleanupPolicy {
+                    before_timestamp: Some(Utc::now() + chrono::TimeDelta::seconds(1)),
+                    delete_unverified: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[rstest]
 #[case::drop_column(false)]
 #[case::overwrite(true)]
 #[tokio::test]

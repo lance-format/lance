@@ -902,18 +902,18 @@ pub async fn open_update_writer_in_base_with_options(
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
-    // Also inherit the table's managed-blob setting when the projected update
-    // schema omits it so explicit opt-out (`lance.blob.managed = "false"`) is
-    // honored on update, merge, and add_columns paths.
+    // Always align `lance.blob.managed` with the destination dataset schema so
+    // update, merge, add_columns, and replacement-column writes follow the
+    // committed table policy and cannot stage Managed payloads on an unflagged
+    // destination.
     let needs_promotion = writes_blob_v2(version)
         && schema
             .fields_pre_order()
             .any(|field| field.is_blob() && !field.is_blob_v2());
-    let inherited_managed = (!schema.metadata.contains_key(MANAGED_BLOBS_META_KEY))
-        .then(|| dataset.schema().metadata.get(MANAGED_BLOBS_META_KEY))
-        .flatten();
+    let dataset_managed = dataset.schema().metadata.get(MANAGED_BLOBS_META_KEY);
+    let needs_managed_sync = schema.metadata.get(MANAGED_BLOBS_META_KEY) != dataset_managed;
     let adjusted;
-    let schema = if needs_promotion || inherited_managed.is_some() {
+    let schema = if needs_promotion || needs_managed_sync {
         let mut schema = schema.clone();
         if needs_promotion {
             for field in &mut schema.fields {
@@ -921,10 +921,15 @@ pub async fn open_update_writer_in_base_with_options(
             }
             schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
         }
-        if let Some(value) = inherited_managed {
-            schema
-                .metadata
-                .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
+        match dataset_managed {
+            Some(value) => {
+                schema
+                    .metadata
+                    .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
+            }
+            None => {
+                schema.metadata.remove(MANAGED_BLOBS_META_KEY);
+            }
         }
         adjusted = schema;
         &adjusted
