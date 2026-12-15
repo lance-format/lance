@@ -93,6 +93,7 @@ pub(crate) async fn commit_transaction(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn load_and_sort_new_transactions(
     dataset: &Dataset,
     source: TransactionReadSource,

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use lance_select::RowAddrTreeMap;
+use lance_table::transaction::coverage_repair::Tracer;
 use lance_table::transaction::{TaggedRewriteAssembly, Transaction};
 use lance_table_runtime::commit::conflict_resolver as runtime;
 
@@ -74,24 +75,17 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// Check `committed`, every transaction from the one after `since` up to
-    /// `latest` in version order, as a commit does. Unlike
-    /// [`Self::check_txn`], this can carry the rebase across an action set.
-    pub(crate) async fn check_txns(
+    /// `latest` in version order, as a commit does, with the history `tracer`
+    /// traced while loading them. Unlike [`Self::check_txn`], this can carry
+    /// the rebase across an action set.
+    pub(crate) fn check_txns(
         &mut self,
         since: &Dataset,
         latest: &Dataset,
         committed: &[(u64, &Transaction)],
+        tracer: Option<Tracer>,
     ) -> Result<()> {
-        if !committed.is_empty() && self.0.needs_committed_history(committed) {
-            let mut history = vec![since.manifest.clone()];
-            for &(version, _) in committed {
-                if version != latest.manifest.version {
-                    history.push(latest.checkout_version(version).await?.manifest.clone());
-                }
-            }
-            history.push(latest.manifest.clone());
-            self.0.record_history(history);
-        }
+        self.0.record_traced_history(tracer, committed);
         self.0
             .check_txns(&since.manifest, &latest.manifest, committed)
     }

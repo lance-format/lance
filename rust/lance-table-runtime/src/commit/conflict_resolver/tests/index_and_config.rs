@@ -1466,14 +1466,17 @@ async fn test_a_legacy_index_build_lands_over_an_action_compaction() {
 }
 
 /// Coverage of only the fragments the set adds has nothing committed to
-/// withdraw, so the manifests since the read are not worth loading.
+/// withdraw, and an empty window has nothing to withdraw it for, so neither
+/// records the traced history.
 #[rstest::rstest]
-#[case::new_fragments_only(ActionRef::Local(0), false)]
-#[case::a_committed_fragment(ActionRef::Committed(0), true)]
+#[case::new_fragments_only(ActionRef::Local(0), 1, false)]
+#[case::a_committed_fragment(ActionRef::Committed(0), 1, true)]
+#[case::an_empty_window(ActionRef::Committed(0), 0, false)]
 #[tokio::test]
-async fn test_history_is_needed_only_for_committed_coverage(
+async fn test_history_is_recorded_only_for_committed_coverage(
     #[case] covered: ActionRef,
-    #[case] needed: bool,
+    #[case] commits: usize,
+    #[case] recorded: bool,
 ) {
     let dataset = test_dataset(10, 2).await;
     let append_and_index = action_txn(vec![
@@ -1509,10 +1512,15 @@ async fn test_history_is_needed_only_for_committed_coverage(
         ),
     ]);
     let theirs = tombstone_txn(1, 1);
-    let rebase = TransactionRebase::try_new(&dataset, append_and_index, None)
+    let committed = [(2, &theirs)];
+    let mut rebase = TransactionRebase::try_new(&dataset, append_and_index, None)
         .await
         .unwrap();
-    assert_eq!(rebase.needs_committed_history(&[(2, &theirs)]), needed);
+    rebase.record_traced_history(
+        Some(Tracer::new(dataset.manifest.clone())),
+        &committed[..commits],
+    );
+    assert_eq!(rebase.coverage_repair.history.is_some(), recorded);
 }
 
 /// The coverage of `create_index`'s one index once it is checked against

@@ -30,7 +30,7 @@ use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
 use lance_table::transaction::action::{Action, CompositeOperation, Ref as ActionRef};
-use lance_table::transaction::coverage_repair::CommittedHistory;
+use lance_table::transaction::coverage_repair::{CommittedHistory, Tracer};
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
