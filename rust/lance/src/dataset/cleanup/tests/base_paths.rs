@@ -417,6 +417,128 @@ async fn cleanup_keeps_then_reclaims_a_branch_blob_on_a_nested_base(
     );
 }
 
+#[tokio::test]
+async fn cascade_rejects_bare_blob_uri_on_nested_base_in_expired_child_before_deletion() {
+    use lance_core::datatypes::BlobKind;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
+    let mut parent = Dataset::write(
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        &fixture.dataset_path,
+        Some(WriteParams {
+            store_params: Some(fixture.os_params()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let child = fixture
+        .create_branch_and_load(&mut parent, "child", (None, None))
+        .await
+        .unwrap();
+    let child = Arc::new(child)
+        .add_bases(
+            vec![BasePath::new(
+                7,
+                format!("{}/_blobs", fixture.dataset_path),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let store = &parent.table_state.object_store;
+    let receipt = parent
+        .table_state
+        .base
+        .clone()
+        .join("_blobs")
+        .join("receipt.blob");
+    store.put(&receipt, b"receipt").await.unwrap();
+
+    // A bare filename is valid for an External descriptor. Simulate an old
+    // Managed writer by changing only the kind in the single packed V2.2 row.
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    values
+        .push(BlobDescriptor::External {
+            base_id: 7,
+            uri: "receipt.blob".to_string(),
+            offset: 0,
+            size: 7,
+        })
+        .unwrap();
+    let (field, column) = values.finish().unwrap().into_parts();
+    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+    let child = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        Arc::new(child),
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(child.manifest.has_managed_blobs());
+    let path = child
+        .data_dir()
+        .join(child.fragments()[0].files[0].path.as_str());
+    let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
+    let kind = &mut bytes[size_of::<u32>()]; // Skip the packed row length.
+    assert_eq!(*kind, BlobKind::External as u8);
+    *kind = BlobKind::ManagedWithBase as u8;
+    store.put(&path, &bytes).await.unwrap();
+
+    let mut child = Dataset::write(
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        Arc::new(child),
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    child
+        .update_config([
+            ("lance.auto_cleanup.interval", "1"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await
+        .unwrap();
+    parent.update_config([("revision", "2")]).await.unwrap();
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let observed = deletes.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "count_deletes",
+        Arc::new(move |op, _| {
+            if op.contains("delete") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }),
+    );
+    let before = fixture.count_files().await.unwrap();
+    let error = parent
+        .cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..expire_below(parent.version_id(), true)
+        })
+        .execute()
+        .await
+        .unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Managed blob_uri \"receipt.blob\" is outside the allowed payload namespace"
+    );
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.count_files().await.unwrap(), before);
+}
+
 #[rstest]
 #[case::data_base(false, "file")]
 #[case::dataset_root(true, "file")]
