@@ -177,7 +177,10 @@ fn legacy_formats_refuse_transitions(#[case] format: HistoryFormat) {
         FragReuseHistory::decode(format, Bytes::from(content(HistoryFormat::Tagged))).unwrap_err();
     assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
     assert!(error.to_string().contains("index_version 1"), "{error}");
+}
 
+#[test]
+fn tagged_history_is_not_built_from_legacy_versions() {
     let error = FragReuseHistory::from_legacy_versions(HistoryFormat::Tagged, []).unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
 }
