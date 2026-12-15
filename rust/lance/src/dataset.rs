@@ -2506,7 +2506,7 @@ impl Dataset {
             file_field: &lance_core::datatypes::Field,
             path: &str,
         ) -> Result<()> {
-            use arrow_schema::DataType::{LargeList, List, Timestamp};
+            use arrow_schema::DataType::{LargeList, List};
 
             if dataset_field.name != file_field.name {
                 return Err(Error::invalid_input(format!(
@@ -2527,12 +2527,9 @@ impl Dataset {
             // file layout can legitimately differ from the dataset's type.
             let same_values = match (dataset_field.data_type(), file_field.data_type()) {
                 (List(_) | LargeList(_), List(_) | LargeList(_)) => true,
-                // A naive timestamp is a wall-clock time and one with a time
-                // zone is an instant, so only the zone's name may differ.
-                (Timestamp(dataset_unit, dataset_tz), Timestamp(file_unit, file_tz)) => {
-                    dataset_unit == file_unit && dataset_tz.is_some() == file_tz.is_some()
-                }
-                _ => dataset_field.logical_type == file_field.logical_type,
+                _ => dataset_field
+                    .logical_type
+                    .has_same_value_type(&file_field.logical_type),
             };
             if !same_values
                 && !field_contains_blob(dataset_field)

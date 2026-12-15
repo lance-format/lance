@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
+use crate::packed_struct;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{
@@ -1136,6 +1137,12 @@ async fn commit_transaction_inner(
             }
         };
 
+        Box::pin(packed_struct::record_replacements(
+            &read_version_dataset,
+            &attempt_transaction.operation,
+            &mut manifest,
+        ))
+        .await?;
         manifest.version = target_version;
 
         let previous_writer_version = &dataset.manifest.writer_version;

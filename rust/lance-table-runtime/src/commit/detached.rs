@@ -158,6 +158,12 @@ async fn do_commit_detached_transaction(
             }
         };
 
+        Box::pin(crate::packed_struct::record_replacements(
+            dataset,
+            &transaction.operation,
+            &mut manifest,
+        ))
+        .await?;
         manifest.version = random_version;
 
         // recompute_stats is always false so far because detached manifests are newer than

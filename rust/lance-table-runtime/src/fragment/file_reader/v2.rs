@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_array::types::UInt64Type;
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait, RecordBatch,
-    StructArray, UInt32Array, cast::AsArray,
+    StructArray, UInt32Array, cast::AsArray, make_array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::BoxFuture;
@@ -29,12 +29,13 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
 use lance_io::scheduler::FileScheduler;
+use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 use object_store::path::Path;
 
 use super::GenericFileReader;
 use super::decoded_width::FileWidths;
-use crate::packed_struct::{self, ChildLayout};
+use crate::packed_struct;
 use crate::read_budget::DecodedColumnWidths;
 
 /// Request the legacy descriptor layout for the blobs a file stores that way.
@@ -74,16 +75,17 @@ pub(super) type PackedStructLayouts = HashMap<i32, Vec<LanceField>>;
 /// The manifest maps packed parents to columns without describing their children.
 /// Validate their identity and keep layouts that differ from the requested shape.
 pub(super) fn packed_struct_layouts(
-    version: ConcreteFileVersion,
     projection: &Schema,
     field_id_to_column_idx: &BTreeMap<u32, u32>,
     stored_schema: Option<&Schema>,
     num_columns: usize,
+    data_file: &DataFile,
+    fragment: Option<&Fragment>,
     path: &Path,
 ) -> Result<PackedStructLayouts> {
     let mut layouts = HashMap::new();
     if !matches!(
-        version,
+        data_file.file_version()?,
         ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
     ) {
         return Ok(layouts);
@@ -127,24 +129,11 @@ pub(super) fn packed_struct_layouts(
                 .and_then(|fields| fields.get(index).copied()),
         }
         .ok_or_else(|| corrupt("stored parent is missing".into()))?;
-        let layout = packed_struct::validate_children(field, stored).map_err(corrupt)?;
-        if stored.children != field.children {
-            let mut children = stored.children.clone();
-            if layout == ChildLayout::Remapped {
-                // Keep the file's Arrow shape while restoring dataset identity
-                // for projection after decoding.
-                fn rebind_ids(stored: &mut [LanceField], requested: &[LanceField]) {
-                    for (source, child) in stored.iter_mut().zip(requested) {
-                        source.id = child.id;
-                        source.parent_id = child.parent_id;
-                        rebind_ids(&mut source.children, &child.children);
-                    }
-                }
-                rebind_ids(&mut children, &field.children);
-            }
-            if children != field.children {
-                layouts.insert(field.id, children);
-            }
+        let mapped_ids = packed_struct::mapped_child_ids(fragment, data_file, field.id)?;
+        let (children, _) = packed_struct::resolve_children(field, stored, mapped_ids.as_deref())
+            .map_err(corrupt)?;
+        if children.as_ref() != field.children.as_slice() {
+            layouts.insert(field.id, children.into_owned());
         }
     }
     Ok(layouts)
@@ -297,6 +286,17 @@ fn normalize_batch(
                     map.nulls().cloned(),
                     sorted,
                 )?))
+            }
+            data_type @ DataType::Timestamp(..) if array.data_type() != &data_type => {
+                // The validated timestamp has the same unit and epoch. Only
+                // its Arrow time zone annotation changes.
+                Ok(make_array(
+                    array
+                        .to_data()
+                        .into_builder()
+                        .data_type(data_type)
+                        .build()?,
+                ))
             }
             _ => Ok(array.clone()),
         }
@@ -765,11 +765,19 @@ mod tests {
 
         let path = Path::from("data/packed.lance");
         let error = packed_struct_layouts(
-            ConcreteFileVersion::V2_2,
             &requested,
             &BTreeMap::from([(0, 0)]),
             Some(&stored),
             1,
+            &DataFile::new(
+                "packed.lance",
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_2,
+                None,
+                None,
+            ),
+            None,
             &path,
         )
         .unwrap_err();

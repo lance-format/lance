@@ -269,6 +269,29 @@ impl LogicalType {
         &self.0
     }
 
+    /// Whether the same stored values can be interpreted as either logical type.
+    ///
+    /// Timestamp units and the presence of a time zone must agree. A time zone's
+    /// name does not change the stored instant.
+    ///
+    /// ```
+    /// use lance_core::datatypes::LogicalType;
+    ///
+    /// let utc = LogicalType::from("timestamp:us:UTC");
+    /// assert!(utc.has_same_value_type(&LogicalType::from("timestamp:us:+00:00")));
+    /// assert!(!utc.has_same_value_type(&LogicalType::from("timestamp:us:-")));
+    /// ```
+    pub fn has_same_value_type(&self, other: &Self) -> bool {
+        self == other
+            || (self.0.starts_with("timestamp:")
+                && other.0.starts_with("timestamp:")
+                && matches!(
+                    (DataType::try_from(self), DataType::try_from(other)),
+                    (Ok(DataType::Timestamp(unit, zone)), Ok(DataType::Timestamp(other_unit, other_zone)))
+                        if unit == other_unit && zone.is_some() == other_zone.is_some()
+                ))
+    }
+
     pub fn is_list(&self) -> bool {
         self.0 == "list" || self.0 == "list.struct"
     }

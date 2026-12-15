@@ -60,7 +60,17 @@ impl Writer {
         compression: CompressionParams,
     ) -> Result<Self> {
         let mut writer = Self::new_lazy_with_compression(object_writer, options, compression);
-        writer.initialize(schema)?;
+        writer.initialize(schema, false)?;
+        Ok(writer)
+    }
+
+    pub(in crate::versions) fn try_new_for_rewrite(
+        object_writer: Box<dyn ObjectWriter>,
+        schema: Schema,
+        options: FileWriterOptions,
+    ) -> Result<Self> {
+        let mut writer = Self::new_lazy(object_writer, options);
+        writer.initialize(schema, true)?;
         Ok(writer)
     }
 
@@ -84,10 +94,14 @@ impl Writer {
         }
     }
 
-    fn initialize(&mut self, schema: Schema) -> Result<()> {
+    fn initialize(&mut self, schema: Schema, is_rewrite: bool) -> Result<()> {
         self.encoding.validate_options()?;
         let encoding_options = self.encoding.encoding_options(&schema);
-        schema.validate_file_schema()?;
+        if is_rewrite {
+            schema.validate_file_schema()?;
+        } else {
+            schema.validate()?;
+        }
         let strategy = encoding_strategy(self.compression.clone());
         let encoder = BatchEncoder::try_new(&schema, strategy.as_ref(), &encoding_options)?;
         self.encoding.initialize(schema, encoder, &mut self.sink);
@@ -96,7 +110,7 @@ impl Writer {
 
     fn ensure_initialized(&mut self, batch: &RecordBatch) -> Result<()> {
         if !self.encoding.is_initialized() {
-            self.initialize(Schema::try_from(batch.schema().as_ref())?)?;
+            self.initialize(Schema::try_from(batch.schema().as_ref())?, false)?;
         }
         Ok(())
     }

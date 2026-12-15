@@ -675,11 +675,12 @@ impl FragmentReadContext {
         // manifest mapping and cached open state.
         let projection_for_file = |stored_schema: Option<&Schema>, num_columns| {
             let layouts = v2::packed_struct_layouts(
-                file_version,
                 &schema_per_file,
                 &field_id_to_column_idx,
                 stored_schema,
                 num_columns,
+                data_file,
+                fragment,
                 &path,
             )?;
             let projection = if layouts.is_empty() {

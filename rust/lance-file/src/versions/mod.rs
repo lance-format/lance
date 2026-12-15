@@ -360,6 +360,25 @@ pub fn create_writer(
     }
 }
 
+/// Open a writer for rewriting files with an existing table schema.
+#[doc(hidden)]
+pub fn create_writer_for_rewrite(
+    version: ConcreteFileVersion,
+    object_writer: Box<dyn Writer>,
+    schema: Schema,
+    options: FileWriterOptions,
+) -> Result<FileWriter> {
+    match version {
+        ConcreteFileVersion::V2_1 => {
+            v2_1::Writer::try_new_for_rewrite(object_writer, schema, options).map(Into::into)
+        }
+        ConcreteFileVersion::V2_2 => {
+            v2_2::Writer::try_new_for_rewrite(object_writer, schema, options).map(Into::into)
+        }
+        _ => create_writer(version, object_writer, schema, options),
+    }
+}
+
 /// Create a lazy current-format writer for an exact file version.
 pub fn create_lazy_writer(
     version: ConcreteFileVersion,

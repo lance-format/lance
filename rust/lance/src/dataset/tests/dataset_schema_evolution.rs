@@ -12,8 +12,8 @@ use crate::dataset::{
 };
 use arrow_array::{
     Array, ArrayRef, Decimal32Array, Decimal64Array, FixedSizeListArray, Int32Array, Int64Array,
-    ListArray, NullArray, RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt32Array,
-    cast::AsArray,
+    ListArray, NullArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    TimestampMicrosecondArray, UInt32Array, cast::AsArray,
 };
 use arrow_schema::{
     DataType, Field as ArrowField, Field, Fields as ArrowFields, Fields, Schema as ArrowSchema,
@@ -29,8 +29,10 @@ use lance_file::reader::FileReader;
 use lance_file::version::LanceFileVersion;
 use lance_file::versions::create_writer;
 use lance_io::ReadBatchParams;
+use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::ManifestBuildConfig;
+use object_store::path::Path;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -283,6 +285,18 @@ async fn test_packed_struct_after_drop_compaction(
         )
         .await?;
         dataset = Dataset::open(&dir).await?;
+        let store = ObjectStore::memory();
+        let object_writer = store.create(&Path::from("ordinary.lance")).await?;
+        let error = create_writer(
+            version.resolve(),
+            object_writer,
+            dataset.schema().clone(),
+            Default::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, crate::Error::Schema { .. }), "{error}");
+        assert!(error.to_string().contains("s.v cannot contain"), "{error}");
         RecordBatch::try_new(
             Arc::new(ArrowSchema::from(dataset.schema())),
             expected.columns().to_vec(),
@@ -493,46 +507,12 @@ async fn test_packed_struct_fixed_size_list_schema_evolution(
     Ok(())
 }
 
-#[rstest]
-#[tokio::test]
-async fn test_packed_struct_remapped_replacement_binary_copy(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
-) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let children = vec![ArrowField::new("value", DataType::Int32, false)].into();
-    let field = ArrowField::new("s", DataType::Struct(children), false)
-        .with_metadata(HashMap::from([("packed".into(), "true".into())]));
-    let batch = |values| {
-        let packed = StructArray::from(vec![(
-            Arc::new(ArrowField::new("value", DataType::Int32, false)),
-            Arc::new(Int32Array::from(values)) as ArrayRef,
-        )]);
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![
-                ArrowField::new("id", DataType::Int32, false),
-                field.clone(),
-            ])),
-            vec![
-                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
-                Arc::new(packed),
-            ],
-        )
-    };
-    let original = batch(vec![1, 2, 3, 4])?;
-    let dataset = write_two_fragments(&dir, &original, version).await?;
-    let expected = batch(vec![11, 22, 33, 44])?;
-
-    fn offset_ids(fields: &mut [lance_core::datatypes::Field]) {
-        for field in fields {
-            field.id += 100;
-            if field.parent_id >= 0 {
-                field.parent_id += 100;
-            }
-            offset_ids(&mut field.children);
-        }
-    }
-    let mut file_schema = dataset.schema().clone();
-    offset_ids(&mut file_schema.fields);
+async fn replace_packed_fragments(
+    dataset: Dataset,
+    version: LanceFileVersion,
+    file_schema: &lance_core::datatypes::Schema,
+    batch: &RecordBatch,
+) -> crate::Result<Dataset> {
     let mut replacements = Vec::with_capacity(2);
     for (index, fragment) in dataset.fragments().iter().enumerate() {
         let name = format!("replacement-{index}.lance");
@@ -547,15 +527,13 @@ async fn test_packed_struct_remapped_replacement_binary_copy(
             file_schema.clone(),
             Default::default(),
         )?;
-        writer.write_batch(&expected.slice(index * 2, 2)).await?;
+        writer.write_batch(&batch.slice(index * 2, 2)).await?;
         writer.finish().await?;
         let data_file = dataset.create_data_file(&name, None).await?;
-        assert_eq!(data_file.fields[1], dataset.schema().field_id("s")?);
-        assert_ne!(data_file.fields[1], file_schema.field_id("s")?);
         replacements.push(DataReplacementGroup(fragment.id, data_file));
     }
     let version = dataset.version().version;
-    let mut dataset = CommitBuilder::new(Arc::new(dataset))
+    CommitBuilder::new(Arc::new(dataset))
         .execute(Transaction::new(
             version,
             Operation::DataReplacement {
@@ -564,11 +542,111 @@ async fn test_packed_struct_remapped_replacement_binary_copy(
             },
             None,
         ))
-        .await?;
-    assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        .await
+}
 
+#[rstest]
+#[case::colliding_child_ids(false)]
+#[case::independent_ids(true)]
+#[tokio::test]
+async fn test_packed_struct_replacement_field_identity(
+    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[case] remap_parent: bool,
+    #[values(false, true)] evolve: bool,
+) -> crate::Result<()> {
+    let dir = TempStrDir::default();
+    let (dataset, original) = packed_struct_drop_fixture(&dir, version, false).await?;
+    let expected = original.take(&UInt32Array::from(vec![3, 2, 1, 0]))?;
+
+    fn offset_ids(fields: &mut [lance_core::datatypes::Field]) {
+        for field in fields {
+            field.id += 100;
+            if field.parent_id >= 0 {
+                field.parent_id += 100;
+            }
+            offset_ids(&mut field.children);
+        }
+    }
+    let mut file_schema = dataset.schema().clone();
+    if remap_parent {
+        offset_ids(&mut file_schema.fields);
+    } else {
+        let children = &mut file_schema.fields[0].children;
+        let first = children[0].id;
+        children[0].id = children[1].id;
+        children[1].id = first;
+    }
+    let dataset = replace_packed_fragments(dataset, version, &file_schema, &expected).await?;
+    let replacement_version = dataset.version().version;
+    let mut dataset = Dataset::open(&dir).await?;
+    assert_eq!(dataset.scan().try_into_batch().await?, expected);
+    if evolve {
+        dataset.drop_columns(&["s.a"]).await?;
+        let dropped = expected.project_by_schema(&ArrowSchema::from(dataset.schema()))?;
+        assert_eq!(dataset.scan().try_into_batch().await?, dropped);
+
+        dataset
+            .alter_columns(&[ColumnAlteration::new("s.b".into()).rename("a".into())])
+            .await?;
+        let dataset = Dataset::open(&dir).await?;
+        let schema = Arc::new(ArrowSchema::from(dataset.schema()));
+        let DataType::Struct(fields) = schema.field(0).data_type() else {
+            unreachable!("s must remain a struct");
+        };
+        let packed = dropped["s"].as_struct();
+        let mut columns = dropped.columns().to_vec();
+        columns[0] = Arc::new(StructArray::new(
+            fields.clone(),
+            packed.columns().to_vec(),
+            packed.nulls().cloned(),
+        ));
+        let renamed = RecordBatch::try_new(schema, columns)?;
+        assert_eq!(dataset.scan().try_into_batch().await?, renamed);
+        let historical = dataset.checkout_version(replacement_version).await?;
+        assert_eq!(historical.scan().try_into_batch().await?, expected);
+    } else {
+        assert_packed_binary_copy(&mut dataset, &expected).await?;
+    }
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_packed_struct_replacement_timestamp_time_zone(
+    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+) -> crate::Result<()> {
+    let dir = TempStrDir::default();
+    let batch = |values: Vec<i64>, zone| {
+        let time = TimestampMicrosecondArray::from(values).with_timezone(zone);
+        let packed = StructArray::from(vec![(
+            Arc::new(ArrowField::new("time", time.data_type().clone(), false)),
+            Arc::new(time) as ArrayRef,
+        )]);
+        let field = ArrowField::new("s", packed.data_type().clone(), false)
+            .with_metadata(HashMap::from([("packed".into(), "true".into())]));
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(packed)],
+        )
+    };
+    let original = batch(vec![0, 1, 2, 3], "UTC")?;
+    let dataset = write_two_fragments(&dir, &original, version).await?;
+    let values = vec![-61_000_001, 1_234_567, 5_555_555_555, 10_000_001];
+    let replacement = batch(values.clone(), "+00:00")?;
+    let file_schema = lance_core::datatypes::Schema::try_from(replacement.schema_ref().as_ref())?;
+    let mut dataset =
+        replace_packed_fragments(dataset, version, &file_schema, &replacement).await?;
+    let expected = batch(values, "UTC")?;
+    assert_eq!(dataset.scan().try_into_batch().await?, expected);
+    assert_packed_binary_copy(&mut dataset, &expected).await
+}
+
+async fn assert_packed_binary_copy(
+    dataset: &mut Dataset,
+    expected: &RecordBatch,
+) -> crate::Result<()> {
     let metrics = compact_files(
-        &mut dataset,
+        dataset,
         CompactionOptions {
             compaction_mode: Some(CompactionMode::ForceBinaryCopy),
             ..Default::default()
@@ -577,7 +655,7 @@ async fn test_packed_struct_remapped_replacement_binary_copy(
     )
     .await?;
     assert_eq!(metrics.fragments_removed, 2);
-    assert_eq!(read_compacted_file(&dataset).await?, expected);
+    assert_eq!(&read_compacted_file(dataset).await?, expected);
     Ok(())
 }
 

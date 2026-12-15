@@ -28,7 +28,7 @@ use crate::commit::migrate_fragments;
 use crate::frag_reuse::live_source_row_addrs;
 use crate::fragment::validate_write_version;
 use crate::io::deletion::read_table_deletion_file;
-use crate::packed_struct::{self, ChildLayout};
+use crate::packed_struct;
 use crate::rowids::{
     CapturedRowIds, RowLineage, RowLineagePlan, RowLineageSpill, RowVersionKind,
     inline_row_lineage_max_bytes, load_row_id_sequence, load_row_version_sequence,
@@ -248,11 +248,15 @@ async fn can_use_binary_copy_current(
             if !packed_fields.is_empty() {
                 let stored_fields = structural_fields_by_column(&file_meta.file_schema);
                 for &(index, field) in &packed_fields {
+                    let mapped_ids =
+                        packed_struct::mapped_child_ids(Some(fragment), data_file, field.id)?;
                     let matching_layout = stored_fields.len() == expected_column_count
-                        && matches!(
-                            packed_struct::validate_children(field, stored_fields[index]),
-                            Ok(ChildLayout::SameOrder | ChildLayout::Remapped)
-                        );
+                        && packed_struct::resolve_children(
+                            field,
+                            stored_fields[index],
+                            mapped_ids.as_deref(),
+                        )
+                        .is_ok_and(|(_, same_order)| same_order);
                     if !matching_layout {
                         return Err(Error::not_supported(format!(
                             "binary copy cannot describe the stored packed layout of field '{}' (field ID {}) in data file '{}' with the output footer",
@@ -1096,6 +1100,7 @@ pub(crate) async fn rewrite_files_with_policy(
                 ..Default::default()
             },
             v1_buffer_accounting,
+            true,
         )
         .await?;
         new_fragments = frags;
