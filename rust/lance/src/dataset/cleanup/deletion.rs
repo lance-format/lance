@@ -821,7 +821,10 @@ impl<'a> CleanupTask<'a> {
             return Ok(None);
         }
         if inspection.skip_managed_blob_gc
-            && matches!(file.reference, FileReference::ManagedBlob(_))
+            && matches!(
+                file.reference,
+                FileReference::ManagedBlob(_) | FileReference::BlobSidecar { .. }
+            )
         {
             return Ok(None);
         }
