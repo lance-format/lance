@@ -33,6 +33,7 @@ use crate::index::vector::utils::{
 use crate::index::vector::vector_segments_are_address_domain;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::{SegmentPreFilter, check_segment_contract, segment_ownership_mask};
+use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use crate::{Dataset, Error, Result};
 
 use super::{RowIdMode, VectorQueryContract};
@@ -251,10 +252,11 @@ impl ResolvedVectorTarget {
     /// The mask is built in whichever domain these segments store, because it
     /// is pushed into the index's own search and consulted against a
     /// partition's stored rows before anything translates them. A predicate
-    /// mask supplied in [`MaskDomain::RowAddress`] is therefore translated to
-    /// logical row IDs only for row-ID-domain segments on a stable-row-ID
-    /// dataset, and the stale overlay block likewise. Keep the original
-    /// predicate mask for flat replay.
+    /// mask arrives in the domain `domain` names, so it is translated into the
+    /// segments' domain whenever the two differ -- in either direction, since
+    /// a caller may hand either kind to either kind of segment. The stale
+    /// overlay block, which is always addresses, follows the same rule. Keep
+    /// the original predicate mask for flat replay.
     pub async fn query_prefilter(
         &self,
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -263,8 +265,9 @@ impl ResolvedVectorTarget {
         let dataset = &self.dataset;
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let translates_to_row_ids = !self.address_domain && stable_row_ids;
-        let filter = match (filter, domain, translates_to_row_ids) {
-            (Some(filter), MaskDomain::RowAddress, true) => {
+        let filter = match (filter, domain, stable_row_ids) {
+            // An address predicate against row-id-domain segments.
+            (Some(filter), MaskDomain::RowAddress, true) if !self.address_domain => {
                 let dataset = dataset.clone();
                 Some(
                     async move {
@@ -278,6 +281,20 @@ impl ResolvedVectorTarget {
                             ),
                         };
                         Ok(Arc::new(ids))
+                    }
+                    .boxed(),
+                )
+            }
+            // A row-id predicate against address-domain segments. Left
+            // untranslated it is compared with the addresses a partition
+            // stores and selects whatever happens to collide: nothing, for
+            // every row past the first fragment.
+            (Some(filter), MaskDomain::RowId, true) if self.address_domain => {
+                let dataset = dataset.clone();
+                Some(
+                    async move {
+                        let mask = filter.await?;
+                        row_id_mask_to_row_addr_domain(&dataset, mask).await
                     }
                     .boxed(),
                 )

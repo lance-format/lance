@@ -1885,3 +1885,65 @@ async fn vector_hits_cross_fragments_are_reported_as_row_ids() {
         hits.row_ids
     );
 }
+
+/// A predicate mask reaches the index's own search, where it is consulted
+/// against the identifiers a partition stores. It therefore has to arrive in
+/// the segment's domain whichever domain the caller supplied it in -- a row id
+/// compared with a stored address selects whatever happens to collide, which
+/// for every row past the first fragment is nothing.
+#[tokio::test]
+async fn vector_predicate_is_translated_into_the_segment_domain() {
+    let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        None,
+        &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+        true,
+    )
+    .await
+    .unwrap();
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".into(),
+            requested_metric: Some(DistanceType::L2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(target.address_domain);
+
+    let mut query = make_vector_query(
+        vec![40.0, 5.25, 6.25, 0.25, 1.25, 2.25, 3.25, 4.25],
+        5,
+        DistanceType::L2,
+    );
+    // Probe every partition, so the assertion is about the mask and not recall.
+    query.minimum_nprobes = 2;
+    // Row 39 lives in the last fragment, where its id and its address are
+    // furthest apart. Either spelling of "only row 39" must select it.
+    for (domain, selected) in [
+        (MaskDomain::RowAddress, (3u64 << 32) | 9),
+        (MaskDomain::RowId, 39u64),
+    ] {
+        let mask = Arc::new(RowAddrMask::from_allowed(
+            lance_select::RowAddrTreeMap::from_iter([selected]),
+        ));
+        let filter = target
+            .query_prefilter(Some(futures::future::ready(Ok(mask)).boxed()), domain)
+            .await
+            .unwrap();
+        let hits = search_vector_segment(
+            &target.segments()[0],
+            &query,
+            false,
+            1,
+            None,
+            &filter,
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.row_ids, vec![39], "predicate domain {domain:?}");
+    }
+}
