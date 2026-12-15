@@ -15,6 +15,7 @@ import pytest  # pyright: ignore[reportMissingImports]
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
+    FixedShapeImageTensorArray,
     FixedShapeImageTensorType,
     ImageArray,
     ImageURIArray,
@@ -445,6 +446,69 @@ def test_encoded_image_repr_empty_or_null(png_uris, storage_type, selection, pre
     images = ImageArray.from_array(pa.array([None, png], type=storage_type))
 
     assert repr(images[selection]).endswith(preview)
+
+
+@pytest.mark.parametrize("as_tensor_array", [False, True])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_image_to_tensor_keeps_decoded_pixels(png_uris, as_tensor_array, transposed):
+    encoded_image_array = ImageURIArray.from_uris(png_uris[:3]).read_uris()
+    pixels = np.arange(3 * 2 * 2 * 3, dtype=np.uint8).reshape((3, 2, 2, 3))
+    if transposed:
+        # A transposed array is not contiguous, so Arrow stores it with a permutation.
+        # The images are square, so only the pixel values show a wrong layout.
+        pixels = pixels.transpose(0, 2, 1, 3)
+
+    def decoder(images):
+        assert len(images) == 3
+        if as_tensor_array:
+            return pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+        return pixels
+
+    tensor_image_array = encoded_image_array.to_tensor(decoder)
+
+    assert isinstance(tensor_image_array, FixedShapeImageTensorArray)
+    assert list(tensor_image_array.type.shape) == [2, 2, 3]
+    assert tensor_image_array.type.arrow_type == pa.uint8()
+    assert np.array_equal(tensor_image_array.to_numpy(), pixels)
+
+
+def test_image_to_tensor_keeps_singleton_axis(png_uris):
+    encoded_image_array = ImageURIArray.from_uris(png_uris[:2]).read_uris()
+    # The stride of a singleton axis is never used, so these strides are
+    # C-contiguous, but Arrow can read them as a permuted layout.
+    pixels = np.lib.stride_tricks.as_strided(
+        np.arange(2 * 2 * 3, dtype=np.uint8), (2, 2, 3, 1), (6, 3, 1, 6)
+    )
+
+    tensor_image_array = encoded_image_array.to_tensor(lambda images: pixels)
+
+    assert list(tensor_image_array.type.shape) == [2, 3, 1]
+    assert np.array_equal(tensor_image_array.to_numpy(), pixels)
+
+
+def test_image_to_tensor_keeps_null_images(png_uris):
+    encoded_image_array = ImageURIArray.from_uris(png_uris[:3]).read_uris()
+    pixels = np.arange(3 * 2 * 3 * 4, dtype=np.uint8).reshape((3, 2, 3, 4))
+    # Arrow stores the transposed array permuted, so its values are reordered.
+    permuted = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels.transpose(0, 2, 1, 3))
+    null_storage = pa.Array.from_buffers(
+        permuted.storage.type,
+        3,
+        [pa.array([True, False, True]).buffers()[1]],
+        children=[permuted.storage.values],
+    )
+    with_null = pa.ExtensionArray.from_storage(permuted.type, null_storage)
+
+    tensor_image_array = encoded_image_array.to_tensor(lambda images: with_null)
+
+    assert list(tensor_image_array.type.shape) == [3, 2, 4]
+    assert tensor_image_array.is_null().to_pylist() == [False, True, False]
+    expected = pixels.transpose(0, 2, 1, 3)
+    for i in (0, 2):
+        assert np.array_equal(
+            np.asarray(tensor_image_array.storage[i].values).reshape(3, 2, 4),
+            expected[i],
+        )
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):
