@@ -95,7 +95,7 @@ use lance_table_runtime::write::representation::TableRepresentation;
 use roaring::RoaringTreemap;
 use snafu::ResultExt;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -594,6 +594,9 @@ pub struct MergeInsertJob {
     // The caller's parameters for the data files this job writes. Kept out of
     // `MergeInsertParams`, which the logical plan compares and hashes.
     write_params: Arc<WriteParams>,
+    // Transaction properties stored on the committed or staged merge-insert transaction.
+    // Kept out of `MergeInsertParams` so `MergeInsertParams` stays `PartialOrd + Hash`.
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
     // Shared by the replay and write stages, including across commit retries.
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
@@ -648,6 +651,7 @@ pub struct MergeInsertBuilder {
     dataset: Arc<Dataset>,
     params: MergeInsertParams,
     write_params: Arc<WriteParams>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
     runtime_env: Option<Arc<RuntimeEnv>>,
 }
 

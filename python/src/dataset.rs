@@ -137,7 +137,7 @@ pub(crate) mod sql;
 pub mod stats;
 pub(crate) mod write;
 
-const LANCE_COMMIT_MESSAGE_KEY: &str = "__lance_commit_message";
+pub(crate) const LANCE_COMMIT_MESSAGE_KEY: &str = "__lance_commit_message";
 const INDEX_PROGRESS_QUEUE_SIZE: usize = 1024;
 
 type PyBlobBytes = Option<Py<PyBytes>>;
