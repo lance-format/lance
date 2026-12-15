@@ -303,9 +303,8 @@ fn prepared_mask_keeps_large_domains_in_roaring() {
         assert_eq!(lookup.acceptance([u64::MAX].iter()), vec![false]);
     }
 
-    // The word budget keeps the domain in roaring, not MAX_TOTAL_DENSE_BYTES:
-    // the fragments that fit under the dense cap still stay in roaring, and
-    // are prepared once twice the rows are probed to pay for them.
+    // Isolates the word budget from MAX_TOTAL_DENSE_BYTES: a domain that fits
+    // under the dense cap stays in roaring until twice the rows are probed.
     let dense_fragment_bytes = u64::from(BROAD_FRAGMENT_ROWS).div_ceil(64) * 8;
     let capped = Arc::new(RowAddrMask::from_allowed(broad_rows(
         (MAX_TOTAL_DENSE_BYTES / dense_fragment_bytes) as u32,

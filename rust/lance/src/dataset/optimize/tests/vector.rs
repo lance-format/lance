@@ -1602,8 +1602,9 @@ async fn test_ivf_flat_defer_compaction_with_deletions() {
     ))
     .await;
 }
-/// A small HNSW graph keeps the defer-compaction tests fast; the overlap
-/// thresholds compare against the same index before compaction, not recall.
+/// A small HNSW graph keeps the defer-compaction tests fast. Their overlap
+/// thresholds compare with the same index before compaction, so graph quality
+/// doesn't affect them.
 fn small_hnsw() -> lance_index::vector::hnsw::builder::HnswBuildParams {
     lance_index::vector::hnsw::builder::HnswBuildParams::default()
         .num_edges(8)
