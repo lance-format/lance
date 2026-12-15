@@ -25,9 +25,11 @@ use roaring::{RoaringBitmap, RoaringTreemap};
 use super::{live_source_row_addrs, load_frag_reuse_index_details, normalize_source_fragments};
 use crate::Table;
 use crate::commit::load_all_indices;
+use lance_table::system_index::frag_reuse::history::{
+    FragReuseHistory, HistoryFormat, RetentionContext,
+};
 use lance_table::system_index::frag_reuse::retention::{
-    ReuseVersionReachIndex, compute_v0_retention, index_postdates_rewrite,
-    stable_v0_trimmable_versions,
+    ReuseVersionReachIndex, index_postdates_rewrite,
 };
 use lance_table::transaction::action::Action;
 use lance_table::transaction::{Operation, RewriteGroup};
@@ -420,7 +422,23 @@ fn first_needing_indices<'a>(
 /// versions stay a complete suffix of the history, so an address they map
 /// translates through every later move.
 pub fn trimmable_versions(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> usize {
-    stable_v0_trimmable_versions(versions, indices)
+    v0_retention(HistoryFormat::LegacyStableRowIds, versions, indices)
+        .expect("a history built from compaction versions holds only interpretable records")
+        .iter()
+        .take_while(|kept| !**kept)
+        .count()
+}
+
+/// Which `versions` some index of `indices` still needs under a legacy
+/// `format`. The legacy rules read neither live fragments nor usability.
+fn v0_retention(
+    format: HistoryFormat,
+    versions: &[FragReuseVersion],
+    indices: &[IndexMetadata],
+) -> Result<Vec<bool>> {
+    let no_fragments = RoaringBitmap::new();
+    FragReuseHistory::from_legacy_versions(format, versions)?
+        .retention(&RetentionContext::new(indices, &no_fragments))
 }
 
 fn find_version(
@@ -654,7 +672,7 @@ fn first_dropped_required_version_with_comparisons<'a>(
     published: &[FragReuseVersion],
     proposed_indices: &[IndexMetadata],
 ) -> Result<(Option<&'a FragReuseVersion>, usize)> {
-    let required = compute_v0_retention(recorded, proposed_indices);
+    let required = v0_retention(HistoryFormat::Legacy, recorded, proposed_indices)?;
     let mut published_by_stamp: HashMap<u64, Vec<&FragReuseVersion>> =
         HashMap::with_capacity(published.len());
     for candidate in published {
@@ -706,7 +724,7 @@ fn classify_non_stable_v0_trim_drop(
             .chain(supplied_indices.iter())
             .cloned()
             .collect();
-        let read_required = compute_v0_retention(read_versions, &known_indices);
+        let read_required = v0_retention(HistoryFormat::Legacy, read_versions, &known_indices)?;
         if read_required[read_pos] {
             return Err(Error::invalid_input(format!(
                 "Cannot remove the fragment reuse version stamped {stamp}: an index in the \
