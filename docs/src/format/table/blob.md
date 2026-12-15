@@ -118,9 +118,8 @@ payload kind.
 Positions and sizes count bytes from the beginning of the selected object.
 The exclusive end is `position + size`; arithmetic must not overflow.
 
-Packed and Dedicated remain the default out-of-line storage kinds without the
-[Managed opt-in](#capability-and-compatibility). They are not deprecated by this
-specification.
+Packed and Dedicated are valid out-of-line storage kinds and are not deprecated
+by this specification.
 
 | Kind | Object | `position` | `size` | `blob_id` | `blob_uri` |
 |---|---|---|---|---|---|
@@ -232,10 +231,11 @@ ID. Both sidecar kinds, like Managed objects, contain raw bytes without framing.
 
 ## Writer Policy
 
-Without the [Managed opt-in](#capability-and-compatibility), byte inputs use
-Inline, Packed, or Dedicated according to placement thresholds. With the opt-in,
-out-of-line payloads use Managed kinds instead; packing multiple values and
+Writers choose Inline, Packed, Dedicated, or Managed descriptors for byte inputs
+according to their storage and placement policy; packing multiple values and
 dedicating an object to one value do not require different Managed kinds.
+Writers that emit Managed descriptors or rely on Managed retention must activate
+`FLAG_MANAGED_BLOBS` (see [Capability and Compatibility](#capability-and-compatibility)).
 Readers always follow the recorded descriptor, independent of placement policy.
 
 In **reference mode**, URI input becomes External without copying bytes.
@@ -281,9 +281,9 @@ Packed and Dedicated cannot be copied unchanged into a different data-file
 namespace. Resolve the sidecar first, then record its relative path, including
 `data/` when appropriate. For any Managed rewrite, use kind 5 when retaining
 an explicit source base; kind 4 requires the destination file to resolve to
-the same implicit base. Ordinary row compaction does not repack Managed objects
-or reclaim their unused ranges. Without the opt-in, compaction uses byte-input
-placement for Lance-owned payloads.
+the same implicit base. Ordinary row compaction does not repack Managed objects or reclaim their unused
+ranges. Writers not using Managed storage rewrite Lance-owned payloads using
+their byte-input placement policy.
 
 ### Garbage Collection
 
@@ -320,18 +320,19 @@ references remain externally owned in both clone modes.
 
 ## Capability and Compatibility
 
-Schema metadata `lance.blob.managed = "true"` opts writes and compaction into
-Managed storage. Absent metadata or `"false"` selects the existing placement
-policy; other values are invalid. Prepared Managed references require the opt-in.
-Committing `"true"` activates `FLAG_MANAGED_BLOBS = 16384` (`1 << 14`) in both
-`reader_feature_flags` and `writer_feature_flags`, even without new blob files.
-A manifest with only one bit set is invalid.
+`FLAG_MANAGED_BLOBS = 16384` (`1 << 14`) in both `reader_feature_flags` and
+`writer_feature_flags` declares that a table may contain Managed descriptors or
+sidecars adopted across data-file rewrites. A manifest with only one bit set is
+invalid. Writers must set both bits before or when publishing Managed
+descriptors; writer defaults and configuration controls are implementation
+choices (see the
+[Blob Columns guide](../../guide/blob.md#managed-objects-and-client-compatibility)).
 
-Both bits remain set in subsequent versions, including after removing the
-opt-in, dropping blob fields, or restoring an older snapshot. Activation does
-not rewrite existing files: flagged snapshots can contain all six kinds, and
-supporting readers must understand Packed and Dedicated as well as Managed.
-Clients without the capability must reject flagged snapshots.
+Both bits remain set in subsequent versions, including after dropping blob
+fields or restoring an older snapshot. Activation does not rewrite existing
+files: flagged snapshots can contain all six kinds, and supporting readers must
+understand Packed and Dedicated as well as Managed. Clients without the
+capability must reject flagged snapshots.
 
 Before enabling Managed storage, upgrade or stop **all** maintenance clients.
 Older clients can run cleanup through cached handles or unflagged historical
