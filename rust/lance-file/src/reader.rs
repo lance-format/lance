@@ -276,6 +276,22 @@ pub struct FileMetadataIndex {
 }
 
 impl FileMetadataIndex {
+    /// Returns the schema read from the file descriptor, if it was loaded.
+    ///
+    /// An index built with a caller-supplied schema returns `None`.
+    /// The stored schema can be used to inspect the physical field layout.
+    ///
+    /// ```
+    /// use lance_file::reader::FileMetadataIndex;
+    ///
+    /// fn has_stored_field(index: &FileMetadataIndex, field_id: i32) -> bool {
+    ///     index.stored_schema().is_some_and(|schema| schema.field_by_id(field_id).is_some())
+    /// }
+    /// ```
+    pub fn stored_schema(&self) -> Option<&Schema> {
+        self.has_stored_schema.then_some(self.file_schema.as_ref())
+    }
+
     /// Returns the total size of the file in bytes.
     pub fn file_size(&self) -> u64 {
         self.file_size_bytes

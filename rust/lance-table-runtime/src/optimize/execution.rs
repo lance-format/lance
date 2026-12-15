@@ -37,10 +37,11 @@ use crate::write::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, cleanup_data_fragments,
     write_fragments_with_v1_buffer_accounting,
 };
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{ArrayRef, RecordBatch, make_array};
+use arrow_data::ArrayData;
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt};
-use lance_core::datatypes::Field as LanceField;
+use lance_core::datatypes::{Field as LanceField, Schema};
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -86,6 +87,7 @@ impl AddAssign for CompactionMetrics {
 /// - No fragment has data overlays
 /// - All data files use an identical schema mapping (`fields`, `column_indices`) in dataset schema
 ///   order, with the current schema's expected physical-column count
+/// - Packed struct columns use the same ordered child layout as the output schema
 /// - Input data files must not contain extra global buffers (beyond schema / file descriptor)
 #[doc(hidden)]
 pub async fn can_use_binary_copy(
@@ -93,9 +95,10 @@ pub async fn can_use_binary_copy(
     options: &CompactionOptions,
     fragments: &[Fragment],
 ) -> bool {
-    prepare_binary_copy(dataset, options, fragments, 0)
-        .await
-        .is_some()
+    matches!(
+        prepare_binary_copy(dataset, options, fragments, 0).await,
+        Ok(Some(_))
+    )
 }
 
 async fn prepare_binary_copy<'a>(
@@ -103,7 +106,7 @@ async fn prepare_binary_copy<'a>(
     options: &CompactionOptions,
     fragments: &'a [Fragment],
     budget: usize,
-) -> Option<BinaryCopyInputs<'a>> {
+) -> Result<Option<BinaryCopyInputs<'a>>> {
     let mut inputs = BinaryCopyInputs::new(fragments, budget);
     let version = options.write_version(dataset);
     let check = async {
@@ -114,13 +117,18 @@ async fn prepare_binary_copy<'a>(
         }
         can_use_binary_copy_current(dataset, options, &mut inputs).await
     };
-    check
-        .await
-        .unwrap_or_else(|err| {
+    match check.await {
+        Ok(eligible) => Ok(eligible.then_some(inputs)),
+        Err(err @ Error::NotSupported { .. })
+            if options.compaction_mode() == CompactionMode::ForceBinaryCopy =>
+        {
+            Err(err)
+        }
+        Err(err) => {
             log::warn!("Binary copy disabled due to error: {}", err);
-            false
-        })
-        .then_some(inputs)
+            Ok(None)
+        }
+    }
 }
 
 fn first_binary_copy_version_mismatch(
@@ -189,6 +197,18 @@ async fn can_use_binary_copy_current(
         .iter()
         .map(|field| lance_file::versions::physical_column_count(version, field))
         .sum();
+    let packed_fields = if matches!(
+        options.write_version(dataset),
+        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+    ) {
+        dataset
+            .schema()
+            .fields_pre_order()
+            .filter(|field| field.is_packed_struct() && !field.is_blob())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     for fragment in fragments {
         // Binary copy only reads base files; overlays must be materialized by the fragment reader.
         if !fragment.overlays.is_empty() {
@@ -223,6 +243,27 @@ async fn can_use_binary_copy_current(
                 );
                 return Ok(false);
             }
+            for field in &packed_fields {
+                let stored = file_meta.file_schema.field_by_id(field.id);
+                if !stored.is_some_and(|stored| {
+                    stored.is_packed_struct()
+                        && !stored.is_blob()
+                        && stored.children.len() == field.children.len()
+                        && stored
+                            .children
+                            .iter()
+                            .zip(&field.children)
+                            .all(|(stored, output)| {
+                                stored.id == output.id
+                                    && stored.data_type().equals_datatype(&output.data_type())
+                            })
+                }) {
+                    return Err(Error::not_supported(format!(
+                        "binary copy cannot describe the stored packed layout of field '{}' (field ID {}) in data file '{}' with the output footer",
+                        field.name, field.id, data_file.path
+                    )));
+                }
+            }
             // Binary copy only preserves page and column-buffer bytes; the
             // output footer (including global buffers) is re-generated. Extra
             // global buffers are allowed only when every one of them is a
@@ -249,6 +290,54 @@ async fn can_use_binary_copy_current(
     }
 
     Ok(true)
+}
+
+fn prepare_packed_rewrite_batch(batch: RecordBatch, schema: &Schema) -> Result<RecordBatch> {
+    fn clear_masked_nulls(field: &LanceField, data: &ArrayData) -> Result<Option<ArrayData>> {
+        if field.is_blob() || field.children.is_empty() {
+            return Ok(None);
+        }
+        let is_packed = field.is_packed_struct();
+        if is_packed && data.null_count() == 0 {
+            return Ok(None);
+        }
+
+        let mut children = None;
+        for (index, (child, field)) in data.child_data().iter().zip(&field.children).enumerate() {
+            let replacement = if is_packed {
+                // The decoder can mark child slots under null parents as null.
+                // The encoder extracts the parent validity before packing its children.
+                match (data.nulls(), child.nulls()) {
+                    (Some(parent), Some(mask)) if parent.contains(mask) => {
+                        Some(child.clone().into_builder().nulls(None).build()?)
+                    }
+                    _ => None,
+                }
+            } else {
+                clear_masked_nulls(field, child)?
+            };
+            if let Some(replacement) = replacement {
+                children.get_or_insert_with(|| data.child_data().to_vec())[index] = replacement;
+            }
+        }
+        children
+            .map(|children| Ok(data.clone().into_builder().child_data(children).build()?))
+            .transpose()
+    }
+
+    let mut columns = None;
+    for (index, field) in batch.schema_ref().fields().iter().enumerate() {
+        if let Some(field) = schema.field(field.name())
+            && !field.children.is_empty()
+            && let Some(data) = clear_masked_nulls(field, &batch.column(index).to_data())?
+        {
+            columns.get_or_insert_with(|| batch.columns().to_vec())[index] = make_array(data);
+        }
+    }
+    match columns {
+        Some(columns) => Ok(RecordBatch::try_new(batch.schema(), columns)?),
+        None => Ok(batch),
+    }
 }
 
 /// A standalone task that can be serialized and sent to another machine for
@@ -703,7 +792,7 @@ pub(crate) async fn rewrite_files_with_policy(
         } else {
             options.binary_copy_read_batch_bytes.unwrap_or(usize::MAX)
         };
-        prepare_binary_copy(dataset, options, &fragments, budget).await
+        prepare_binary_copy(dataset, options, &fragments, budget).await?
     } else {
         None
     };
@@ -748,7 +837,16 @@ pub(crate) async fn rewrite_files_with_policy(
 
         let mut rows_read = 0;
         let schema = batches.schema();
-        let reader_with_progress = batches.inspect_ok(move |batch| {
+        let packed_schema = (matches!(
+            write_version,
+            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+        ) && dataset
+            .schema()
+            .fields_pre_order()
+            .any(|field| field.is_packed_struct() && !field.is_blob() && field.nullable))
+        .then(|| dataset.schema().clone());
+        let reader_with_progress = batches.map(move |batch| {
+            let batch = batch?;
             rows_read += batch.num_rows();
             log::info!(
                 "Compaction task {}: Read progress {}/{}",
@@ -756,6 +854,10 @@ pub(crate) async fn rewrite_files_with_policy(
                 rows_read,
                 num_rows,
             );
+            match &packed_schema {
+                Some(schema) => prepare_packed_rewrite_batch(batch, schema),
+                None => Ok(batch),
+            }
         });
 
         if has_blob_v2 {
