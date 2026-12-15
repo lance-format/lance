@@ -997,50 +997,86 @@ async fn managed_flag_survives_removing_blob_columns(#[case] overwrite: bool) {
     assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 1);
 }
 
+#[rstest]
+#[case::inline(BlobKind::Inline, 8, 16)]
+#[case::packed(BlobKind::Packed, 0, 16)]
+#[case::dedicated(BlobKind::Dedicated, 0, 1)]
+#[case::managed_cross_base(BlobKind::Managed, 0, 1)]
 #[tokio::test]
-async fn deep_clone_blanks_deleted_non_nullable_overlay_blobs() {
+async fn deep_clone_blanks_deleted_non_nullable_overlay_blobs(
+    #[case] kind: BlobKind,
+    #[case] inline: usize,
+    #[case] dedicated: usize,
+) {
     let source_dir = TempStrDir::default();
     let target_dir = TempStrDir::default();
-    let mut blobs = BlobArrayBuilder::new(4);
-    for value in ["base", "old", "live", "deleted"] {
-        blobs.push_bytes(value.as_bytes()).unwrap();
-    }
-    let schema = Arc::new(managed_blob_schema(vec![
+    let base_dir = TempStrDir::default();
+    let schema = managed_blob_schema(vec![
         Field::new("id", DataType::Int32, false),
         blob_field("blob", false).with_metadata(HashMap::from([
             (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
-            (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(), "0".into()),
+            (
+                BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                inline.to_string(),
+            ),
             (
                 BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
-                "1".into(),
+                dedicated.to_string(),
             ),
         ])),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
-            blobs.finish().unwrap(),
-        ],
-    )
-    .unwrap();
+    ]);
+    let batch = |schema: Schema, ids: Vec<i32>, values: &[&str]| {
+        let mut blobs = BlobArrayBuilder::new(values.len());
+        for value in values {
+            blobs.push_bytes(value.as_bytes()).unwrap();
+        }
+        let schema = Arc::new(schema);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(ids)), blobs.finish().unwrap()],
+        )
+        .unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
     let mut source = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
+        batch(schema.clone(), vec![0, 1, 2], &["base", "old", "keep"]),
         &source_dir,
         Some(WriteParams {
-            max_rows_per_file: 2,
+            initial_bases: Some(vec![BasePath::new(7, base_dir.to_string(), None, true)]),
+            target_bases: Some(vec![7]),
             ..Default::default()
         }),
     )
     .await
     .unwrap();
+    let mut schema = schema;
+    if matches!(kind, BlobKind::Packed | BlobKind::Dedicated) {
+        source
+            .update_schema_metadata([(MANAGED_BLOBS_META_KEY, "false")])
+            .await
+            .unwrap();
+        schema.metadata = source.schema().metadata.clone();
+    }
+    source
+        .append(batch(schema, vec![3, 4], &["live", "deleted"]), None)
+        .await
+        .unwrap();
+    assert_eq!(source.fragments()[0].files[0].base_id, Some(7));
+    assert_eq!(source.fragments()[1].files[0].base_id, None);
+    let mut scan = source.scan();
+    scan.blob_handling(BlobHandling::BlobsDescriptions);
+    let rows = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        descriptor_kinds(rows["blob"].as_struct())[3],
+        Some(kind as u8)
+    );
     // Reuse the second file as a dense overlay on the first fragment.
     let overlay = DataOverlayFile {
         data_file: source.fragments()[1].files[0].clone(),
         coverage: OverlayCoverage::dense([0, 1].into_iter().collect()),
         committed_version: 0,
     };
-    source.delete("id >= 2").await.unwrap();
+    source.delete("id >= 3").await.unwrap();
     let action = Action::AddOverlays(AddOverlays::new_unchecked(
         Ref::Committed(source.fragments()[0].id),
         vec![overlay],
@@ -1058,13 +1094,14 @@ async fn deep_clone_blanks_deleted_non_nullable_overlay_blobs() {
         .execute(transaction)
         .await
         .unwrap();
-    source.delete("id = 3").await.unwrap();
+    source.delete("id = 4").await.unwrap();
     assert!(source.fragments()[0].deletion_file.is_some());
     source
         .deep_clone(&target_dir, source.version_id(), None)
         .await
         .unwrap();
     std::fs::remove_dir_all(source_dir.as_ref()).unwrap();
+    std::fs::remove_dir_all(base_dir.as_ref()).unwrap();
     let cloned = Dataset::open(target_dir.as_str()).await.unwrap();
     assert!(!cloned.schema().field("blob").unwrap().nullable);
     let mut scan = cloned.scan();
@@ -1072,7 +1109,7 @@ async fn deep_clone_blanks_deleted_non_nullable_overlay_blobs() {
         .include_deleted_rows()
         .blob_handling(BlobHandling::BlobsDescriptions);
     let rows = scan.try_into_batch().await.unwrap();
-    assert_eq!(rows["id"].as_primitive::<Int32Type>().values(), &[2, 3]);
+    assert_eq!(rows["id"].as_primitive::<Int32Type>().values(), &[3, 4, 2]);
     assert!(rows[ROW_ID].is_null(1));
     let descriptors = rows["blob"].as_struct();
     assert!(descriptors.is_valid(1));
@@ -1080,16 +1117,17 @@ async fn deep_clone_blanks_deleted_non_nullable_overlay_blobs() {
         descriptor_kinds(descriptors)[1],
         Some(BlobKind::Inline as u8)
     );
-    assert_eq!(descriptor_positions(descriptors)[1], Some(0));
+    // An empty inline buffer follows any live inline bytes already written.
+    if kind != BlobKind::Inline {
+        assert_eq!(descriptor_positions(descriptors)[1], Some(0));
+    }
     assert_eq!(descriptor_sizes(descriptors)[1], Some(0));
     let mut scan = cloned.scan();
     scan.blob_handling(BlobHandling::AllBinary);
-    assert_eq!(
-        scan.try_into_batch().await.unwrap()["blob"]
-            .as_binary::<i64>()
-            .value(0),
-        b"live"
-    );
+    let rows = scan.try_into_batch().await.unwrap();
+    let values = rows["blob"].as_binary::<i64>();
+    assert_eq!(values.value(0), b"live");
+    assert_eq!(values.value(1), b"keep");
 }
 
 #[rstest]

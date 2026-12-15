@@ -278,7 +278,7 @@ struct BlobReadLocation {
 pub struct BlobLocator<'a> {
     view: TableView<'a>,
     field_id: u32,
-    fragments: HashMap<u32, BlobReadLocation>,
+    locations: HashMap<(u32, Option<usize>), BlobReadLocation>,
     base_roots: HashMap<u32, Path>,
     stores: HashMap<u32, Arc<ObjectStore>>,
     external_stores: HashMap<u32, Arc<ObjectStore>>,
@@ -292,7 +292,7 @@ impl<'a> BlobLocator<'a> {
         Self {
             view: view.into(),
             field_id,
-            fragments: HashMap::new(),
+            locations: HashMap::new(),
             base_roots: HashMap::new(),
             stores: HashMap::new(),
             external_stores: HashMap::new(),
@@ -521,19 +521,41 @@ impl<'a> BlobLocator<'a> {
     }
 
     fn data_file(&mut self, row_addr: u64) -> Result<&BlobReadLocation> {
-        let frag_id = RowAddress::from(row_addr).fragment_id();
-        if !self.fragments.contains_key(&frag_id) {
-            let frag = self.view.find_fragment(u64::from(frag_id)).ok_or_else(|| {
-                Error::internal(format!(
-                    "Blob row address {row_addr} references missing fragment {frag_id}"
-                ))
-            })?;
-            let data_file = frag.data_file_for_field(self.field_id).ok_or_else(|| {
-                Error::internal(format!(
-                    "Blob field {} has no data file in fragment {frag_id}",
-                    self.field_id
-                ))
-            })?;
+        let address = RowAddress::from(row_addr);
+        let frag_id = address.fragment_id();
+        let frag = self.view.find_fragment(u64::from(frag_id)).ok_or_else(|| {
+            Error::internal(format!(
+                "Blob row address {row_addr} references missing fragment {frag_id}"
+            ))
+        })?;
+        // Merged descriptors retain the base row address. Match the overlay
+        // reader's newest-wins rule independently for each field and offset.
+        let mut provider = None;
+        for (index, overlay) in frag.overlays.iter().enumerate().rev() {
+            if let Some(slot) = overlay
+                .data_file
+                .fields
+                .iter()
+                .position(|&id| id == self.field_id as i32)
+                && overlay
+                    .coverage_for_field(slot)?
+                    .contains(address.row_offset())
+            {
+                provider = Some(index);
+                break;
+            }
+        }
+        let key = (frag_id, provider);
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.locations.entry(key) {
+            let data_file = match provider {
+                Some(index) => &frag.overlays[index].data_file,
+                None => frag.data_file_for_field(self.field_id).ok_or_else(|| {
+                    Error::internal(format!(
+                        "Blob field {} has no data file in fragment {frag_id}",
+                        self.field_id
+                    ))
+                })?,
+            };
             let data_file_dir = self.view.data_file_dir_for_base(data_file.base_id)?;
             let location = BlobReadLocation {
                 base_id: data_file.base_id,
@@ -541,9 +563,9 @@ impl<'a> BlobLocator<'a> {
                 data_file_key: data_file_key_from_path(data_file.path.as_str()).to_string(),
                 data_file_dir,
             };
-            self.fragments.insert(frag_id, location);
+            entry.insert(location);
         }
-        Ok(&self.fragments[&frag_id])
+        Ok(&self.locations[&key])
     }
 
     fn base_root(&mut self, base_id: Option<u32>) -> Result<Path> {
