@@ -5,5 +5,7 @@
 
 pub(crate) mod dataframe;
 pub(crate) mod logical_plan;
+#[cfg(test)]
+pub(crate) mod lookup_index;
 
 pub use dataframe::LanceTableProvider;
