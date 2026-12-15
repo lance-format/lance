@@ -1252,6 +1252,7 @@ async fn commit_transaction_inner(
             commit_handler,
             &dataset.state.base,
             &mut manifest,
+            Some(&dataset.manifest),
             if indices.is_empty() {
                 None
             } else {

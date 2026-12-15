@@ -230,6 +230,7 @@ async fn do_commit_detached_transaction(
             commit_handler,
             &dataset.state.base,
             &mut manifest,
+            Some(&dataset.manifest),
             if indices.is_empty() {
                 None
             } else {

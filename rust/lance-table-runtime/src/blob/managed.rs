@@ -200,48 +200,116 @@ pub async fn nested_base_error(
     }))
 }
 
-// Prepared data files bypass the writer. A kind 5 descriptor can select a
-// different base from its file, so only inspect columns when a binding is
-// nested. Ordinary data and External descriptors may still use that binding.
-pub async fn validate_commit_bases(storage: TableStorage, manifest: &Manifest) -> Result<()> {
+#[derive(Hash, PartialEq, Eq)]
+struct BlobColumn<'a> {
+    path: &'a str,
+    base_id: Option<u32>,
+    version: (u32, u32),
+    field_id: i32,
+    column_index: Option<i32>,
+}
+
+fn blob_columns(
+    manifest: &Manifest,
+) -> impl Iterator<Item = (&Fragment, &DataFile, BlobColumn<'_>)> {
+    let fields = manifest
+        .schema
+        .fields_pre_order()
+        .filter(|field| field.is_blob_v2())
+        .map(|field| field.id)
+        .collect::<HashSet<_>>();
+    manifest
+        .fragments
+        .iter()
+        .flat_map(|fragment| {
+            fragment
+                .referenced_lance_files()
+                .map(move |file| (fragment, file))
+        })
+        .flat_map(|(fragment, file)| {
+            file.fields
+                .iter()
+                .enumerate()
+                .map(move |(index, &field_id)| {
+                    (
+                        fragment,
+                        file,
+                        BlobColumn {
+                            path: &file.path,
+                            base_id: file.base_id,
+                            version: (file.file_major_version, file.file_minor_version),
+                            field_id,
+                            column_index: file.column_indices.get(index).copied(),
+                        },
+                    )
+                })
+        })
+        .filter(move |(_, _, column)| fields.contains(&column.field_id))
+}
+
+// Prepared files bypass the writer. A kind 5 descriptor can select a base
+// independently of its file, so a new nested binding invalidates every column.
+pub async fn validate_commit_bases(
+    storage: TableStorage,
+    manifest: &Manifest,
+    mut prev_manifest: Option<&Manifest>,
+) -> Result<()> {
     let mut nested = HashMap::new();
     for (&id, base) in &manifest.base_paths {
-        if let Some(reason) = storage.nested_managed_base_error(base).await? {
+        if let Some((path, reason)) = storage.nested_managed_base(base).await? {
+            if let Some(prev) = prev_manifest {
+                let unchanged = match prev.base_paths.get(&id) {
+                    Some(old) if old.path == base.path => true,
+                    Some(old) => storage
+                        .nested_managed_base(old)
+                        .await?
+                        .is_some_and(|(old_path, _)| old_path == path),
+                    None => false,
+                };
+                if !unchanged {
+                    prev_manifest = None;
+                }
+            }
             nested.insert(id, reason);
         }
     }
     if nested.is_empty() {
         return Ok(());
     }
-    let context = FragmentReadContext::from_manifest(Arc::new(storage), Arc::new(manifest.clone()));
-    let leaves = blob_leaf_paths(&manifest.schema);
-    for fragment in manifest.fragments.iter() {
-        for file in fragment.referenced_lance_files() {
-            if !matches!(
-                file.file_version()?,
-                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
-            ) {
+    let mut validated = HashSet::new();
+    if let Some(prev) = prev_manifest {
+        for (_, file, column) in blob_columns(prev) {
+            // Rebinding the file base can point the same relative path at another object.
+            if let Some(id) = file.base_id
+                && prev.base_paths.get(&id) != manifest.base_paths.get(&id)
+            {
                 continue;
             }
-            for (id, _) in &leaves {
-                if file.fields.contains(id) {
-                    visit_managed_column(&context, fragment, file, *id, |base_id, uri| {
-                        if let Some(reason) = base_id.and_then(|id| nested.get(&id)) {
-                            return Err(Error::invalid_input(format!(
-                                "{reason}, blob_uri {uri:?}"
-                            )));
-                        }
-                        if !manifest.has_managed_blobs() {
-                            return Err(Error::invalid_input(format!(
-                                "Managed blob_uri {uri:?} requires lance.blob.managed=true"
-                            )));
-                        }
-                        Ok(())
-                    })
-                    .await?;
-                }
-            }
+            validated.insert(column);
         }
+    }
+    let context = FragmentReadContext::from_manifest(Arc::new(storage), Arc::new(manifest.clone()));
+    for (fragment, file, column) in blob_columns(manifest) {
+        if validated.contains(&column)
+            || !matches!(
+                file.file_version()?,
+                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+            )
+        {
+            continue;
+        }
+        visit_managed_column(&context, fragment, file, column.field_id, |base_id, uri| {
+            if let Some(reason) = base_id.and_then(|id| nested.get(&id)) {
+                return Err(Error::invalid_input(format!("{reason}, blob_uri {uri:?}")));
+            }
+            if !manifest.has_managed_blobs() {
+                return Err(Error::invalid_input(format!(
+                    "Managed blob_uri {uri:?} requires lance.blob.managed=true"
+                )));
+            }
+            Ok(())
+        })
+        .await?;
     }
     Ok(())
 }

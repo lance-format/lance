@@ -396,6 +396,7 @@ pub(super) async fn commit_new_dataset_with_publication(
         commit_handler.as_ref(),
         base_path,
         &mut manifest,
+        None,
         if indices.is_empty() {
             None
         } else {

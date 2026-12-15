@@ -177,6 +177,17 @@ impl TableStorage {
         &self,
         base: &BasePath,
     ) -> Result<Option<String>> {
+        Ok(self
+            .nested_managed_base(base)
+            .await?
+            .map(|(_, reason)| reason))
+    }
+
+    // A nested base necessarily has the primary store's identity.
+    pub(crate) async fn nested_managed_base(
+        &self,
+        base: &BasePath,
+    ) -> Result<Option<(Path, String)>> {
         // An independent provider need not be installed when a base is registered.
         // Compare schemes before asking the registry to extract its path.
         let scheme = crate::blob::managed::storage_scheme(self.object_store.scheme());
@@ -226,6 +237,7 @@ impl TableStorage {
             &path,
         )
         .await
+        .map(|reason| reason.map(|reason| (path, reason)))
     }
 
     pub(crate) fn validate_base_paths(&self, base_paths: &HashMap<u32, BasePath>) -> Result<()> {

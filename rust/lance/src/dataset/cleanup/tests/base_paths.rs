@@ -368,6 +368,113 @@ async fn managed_write_rejects_nested_base(#[case] batch: RecordBatch, #[case] t
     assert_eq!(std::fs::read_dir(root.as_str()).unwrap().count(), 0);
 }
 
+#[tokio::test]
+async fn nested_base_commit_reads_only_new_blob_files() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let batch = managed_descriptor_batch(None);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(WriteParams {
+            initial_bases: Some(vec![BasePath::new(
+                7,
+                format!("{}/archive", fixture.dataset_path),
+                None,
+                false,
+            )]),
+            store_params: Some(fixture.os_params()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let reads = Arc::new(Mutex::new(BTreeSet::new()));
+    let observed = reads.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "descriptor_reads",
+        Arc::new(move |op, path| {
+            if op.starts_with("get") && path.extension() == Some("lance") {
+                observed.lock().unwrap().insert(path.clone());
+            }
+            Ok(())
+        }),
+    );
+    dataset.update_config([("version", "2")]).await.unwrap();
+    assert!(reads.lock().unwrap().is_empty());
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let appended = dataset
+        .data_dir()
+        .join(dataset.fragments()[1].files[0].path.as_str());
+    assert_eq!(*reads.lock().unwrap(), BTreeSet::from([appended]));
+}
+
+#[rstest]
+#[case::append_prepared_file(true)]
+#[case::add_nested_base(false)]
+#[tokio::test]
+async fn nested_base_commit_rejects_managed_reference(#[case] append: bool) {
+    let root = TempStrDir::default();
+    let sibling = TempStrDir::default();
+    let nested = BasePath::new(7, format!("{}/archive", root.as_str()), None, false);
+    // Prepare a descriptor under a valid binding, then publish it independently.
+    let mut txn = InsertBuilder::new(root.as_str())
+        .with_params(&WriteParams {
+            initial_bases: Some(vec![BasePath::new(7, sibling.to_string(), None, false)]),
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![managed_descriptor_batch(Some(7))])
+        .await
+        .unwrap();
+    let Operation::Overwrite {
+        fragments,
+        initial_bases,
+        ..
+    } = &mut txn.operation
+    else {
+        panic!("expected overwrite")
+    };
+    let error = if append {
+        let dataset = InsertBuilder::new(root.as_str())
+            .with_params(&WriteParams {
+                initial_bases: Some(vec![nested]),
+                ..Default::default()
+            })
+            .execute(vec![managed_descriptor_batch(None)])
+            .await
+            .unwrap();
+        let append = Transaction::new(
+            dataset.version_id(),
+            Operation::Append {
+                fragments: std::mem::take(fragments),
+            },
+            None,
+        );
+        CommitBuilder::new(Arc::new(dataset))
+            .execute(append)
+            .await
+            .unwrap_err()
+    } else {
+        // Simulate a stored descriptor whose base has not yet been registered.
+        *initial_bases = None;
+        let dataset = CommitBuilder::new(root.as_str())
+            .execute(txn)
+            .await
+            .unwrap();
+        Arc::new(dataset)
+            .add_bases(vec![nested], None)
+            .await
+            .unwrap_err()
+    };
+    assert_contains!(error.to_string(), "nested inside table root");
+    assert_contains!(error.to_string(), "receipt.blob");
+}
+
 #[rstest]
 #[case::implicit(None, false, false)]
 #[case::explicit(Some(7), false, false)]
@@ -595,19 +702,33 @@ fn external_descriptor_batch(uri: &str) -> RecordBatch {
 // Simulate a single packed V2.2 row written before blob reference summaries.
 async fn simulate_legacy_managed_reference(dataset: &Dataset) {
     use lance_core::datatypes::BlobKind;
+    let path = dataset
+        .data_dir()
+        .join(dataset.fragments()[0].files[0].path.as_str());
+    patch_legacy_blob_page(dataset, &path, 0, |buffer| {
+        let kind = &mut buffer[size_of::<u32>()];
+        assert_eq!(*kind, BlobKind::External as u8);
+        *kind = BlobKind::ManagedWithBase as u8;
+    })
+    .await;
+}
+
+pub(super) async fn patch_legacy_blob_page(
+    dataset: &Dataset,
+    path: &Path,
+    column: usize,
+    patch: impl FnOnce(&mut [u8]),
+) {
     use lance_file::reader::FileReader;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
     use lance_io::utils::CachedFileSize;
 
     assert!(dataset.manifest.has_managed_blobs());
     let store = &dataset.table_state.object_store;
-    let path = dataset
-        .data_dir()
-        .join(dataset.fragments()[0].files[0].path.as_str());
-    let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
+    let mut bytes = store.read_one_all(path).await.unwrap().to_vec();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
     let file = scheduler
-        .open_file(&path, &CachedFileSize::unknown())
+        .open_file(path, &CachedFileSize::unknown())
         .await
         .unwrap();
     let metadata = FileReader::read_all_metadata(&file).await.unwrap();
@@ -617,11 +738,10 @@ async fn simulate_legacy_managed_reference(dataset: &Dataset) {
             bytes[start] = 0;
         }
     }
-    let page = &metadata.column_metadatas[0].pages[0];
-    let kind = &mut bytes[page.buffer_offsets[0] as usize + size_of::<u32>()];
-    assert_eq!(*kind, BlobKind::External as u8);
-    *kind = BlobKind::ManagedWithBase as u8;
-    store.put(&path, &bytes).await.unwrap();
+    let page = &metadata.column_metadatas[column].pages[0];
+    let start = page.buffer_offsets[0] as usize;
+    patch(&mut bytes[start..start + page.buffer_sizes[0] as usize]);
+    store.put(path, &bytes).await.unwrap();
 }
 
 pub(super) fn count_deletes(fixture: &MockDatasetFixture) -> Arc<AtomicUsize> {

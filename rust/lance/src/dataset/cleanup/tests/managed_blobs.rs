@@ -553,11 +553,11 @@ async fn managed_cleanup_aborts_on_legacy_non_payload_path(
             .path
             .as_str(),
     );
-    let store = &dataset.table_state.object_store;
-    let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
-    let offset = bytes.windows(5).position(|w| w == b".blob").unwrap();
-    bytes[offset - 1..offset + 5].copy_from_slice(b".lance");
-    store.put(&path, &bytes).await.unwrap();
+    base_paths::patch_legacy_blob_page(&dataset, &path, 1, |buffer| {
+        let offset = buffer.windows(5).position(|w| w == b".blob").unwrap();
+        buffer[offset - 1..offset + 5].copy_from_slice(b".lance");
+    })
+    .await;
     if expired_only {
         dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),

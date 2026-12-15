@@ -365,6 +365,7 @@ pub async fn write_manifest_file(
         config,
         naming_scheme,
         transaction,
+        None,
         || {
             crate::TableStorage::simple(
                 std::sync::Arc::new(object_store.clone()),
@@ -391,6 +392,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
+    prev_manifest: Option<&Manifest>,
     indices: Option<Vec<IndexMetadata>>,
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
@@ -410,6 +412,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         config,
         naming_scheme,
         transaction,
+        prev_manifest,
         storage,
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
@@ -428,6 +431,7 @@ async fn publish_manifest(
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
+    prev_manifest: Option<&Manifest>,
     storage: impl FnOnce() -> crate::TableStorage,
     attempted: Option<(
         &Transaction,
@@ -530,6 +534,7 @@ async fn publish_manifest(
         Box::pin(crate::blob::managed::validate_commit_bases(
             storage(),
             manifest,
+            prev_manifest,
         ))
         .await?;
     }
