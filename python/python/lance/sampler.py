@@ -599,6 +599,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         accumulated_batches = []
         rows_accumulated = 0
         rows_to_skip = self._rank
+        indices = None
         for batch in dataset.scanner(
             columns=columns,
             batch_readahead=batch_readahead,
@@ -611,12 +612,14 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 rows_to_skip -= batch.num_rows
                 continue
             batch = batch.slice(rows_to_skip)
-            # Take every Nth row
-            indices = list(range(0, batch.num_rows, self._world_size))
+            # After slicing, each batch uses a prefix of the same strided indices.
+            positions = range(0, batch.num_rows, self._world_size)
+            if indices is None or len(indices) < len(positions):
+                indices = pa.array(list(positions), type=pa.int64())
             rows_to_skip = (
                 self._world_size - (batch.num_rows % self._world_size)
             ) % self._world_size
-            batch = batch.take(indices)
+            batch = batch.take(indices.slice(0, len(positions)))
 
             # Add to our collection
             rows_accumulated += batch.num_rows
