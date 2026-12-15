@@ -673,12 +673,13 @@ impl FragmentReadContext {
 
         // This layout belongs to the file, even when fragments share the same
         // manifest mapping and cached open state.
-        let projection_for_file = |stored_schema: Option<&Schema>| {
+        let projection_for_file = |stored_schema: Option<&Schema>, num_columns| {
             let layouts = v2::packed_struct_layouts(
                 file_version,
                 &schema_per_file,
                 &field_id_to_column_idx,
                 stored_schema,
+                num_columns,
                 &path,
             )?;
             let projection = if layouts.is_empty() {
@@ -695,7 +696,8 @@ impl FragmentReadContext {
             Ok::<_, Error>((projection, layouts))
         };
         let indexed_reader = if let Some(index) = metadata_index {
-            let (projection, layouts) = projection_for_file(index.stored_schema())?;
+            let (projection, layouts) =
+                projection_for_file(index.stored_schema(), index.num_columns() as usize)?;
             match ProjectedFileReader::try_open_with_metadata_index(
                 encodings_io.clone(),
                 path.clone(),
@@ -723,8 +725,10 @@ impl FragmentReadContext {
                     Some(metadata) => metadata,
                     None => self.get_file_metadata(&full_metadata_scheduler).await?,
                 };
-                let (projection, layouts) =
-                    projection_for_file(Some(file_metadata.file_schema.as_ref()))?;
+                let (projection, layouts) = projection_for_file(
+                    Some(file_metadata.file_schema.as_ref()),
+                    file_metadata.column_infos.len(),
+                )?;
                 let reader = ProjectedFileReader::try_open_with_file_metadata(
                     encodings_io,
                     path,

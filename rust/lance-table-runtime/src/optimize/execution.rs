@@ -28,6 +28,7 @@ use crate::commit::migrate_fragments;
 use crate::frag_reuse::live_source_row_addrs;
 use crate::fragment::validate_write_version;
 use crate::io::deletion::read_table_deletion_file;
+use crate::packed_struct::{self, ChildLayout};
 use crate::rowids::{
     CapturedRowIds, RowLineage, RowLineagePlan, RowLineageSpill, RowVersionKind,
     inline_row_lineage_max_bytes, load_row_id_sequence, load_row_version_sequence,
@@ -44,6 +45,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::{Field as LanceField, Schema};
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, Result};
+use lance_file::reader::structural_fields_by_column;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::feature_flags::managed_blobs_enabled;
@@ -201,10 +203,10 @@ async fn can_use_binary_copy_current(
         options.write_version(dataset),
         ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
     ) {
-        dataset
-            .schema()
-            .fields_pre_order()
-            .filter(|field| field.is_packed_struct() && !field.is_blob())
+        structural_fields_by_column(dataset.schema())
+            .into_iter()
+            .enumerate()
+            .filter(|(_, field)| field.is_packed_struct())
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -243,25 +245,20 @@ async fn can_use_binary_copy_current(
                 );
                 return Ok(false);
             }
-            for field in &packed_fields {
-                let stored = file_meta.file_schema.field_by_id(field.id);
-                if !stored.is_some_and(|stored| {
-                    stored.is_packed_struct()
-                        && !stored.is_blob()
-                        && stored.children.len() == field.children.len()
-                        && stored
-                            .children
-                            .iter()
-                            .zip(&field.children)
-                            .all(|(stored, output)| {
-                                stored.id == output.id
-                                    && stored.data_type().equals_datatype(&output.data_type())
-                            })
-                }) {
-                    return Err(Error::not_supported(format!(
-                        "binary copy cannot describe the stored packed layout of field '{}' (field ID {}) in data file '{}' with the output footer",
-                        field.name, field.id, data_file.path
-                    )));
+            if !packed_fields.is_empty() {
+                let stored_fields = structural_fields_by_column(&file_meta.file_schema);
+                for &(index, field) in &packed_fields {
+                    let matching_layout = stored_fields.len() == expected_column_count
+                        && matches!(
+                            packed_struct::validate_children(field, stored_fields[index]),
+                            Ok(ChildLayout::SameOrder | ChildLayout::Remapped)
+                        );
+                    if !matching_layout {
+                        return Err(Error::not_supported(format!(
+                            "binary copy cannot describe the stored packed layout of field '{}' (field ID {}) in data file '{}' with the output footer",
+                            field.name, field.id, data_file.path
+                        )));
+                    }
                 }
             }
             // Binary copy only preserves page and column-buffer bytes; the
@@ -326,9 +323,9 @@ fn prepare_packed_rewrite_batch(batch: RecordBatch, schema: &Schema) -> Result<R
     }
 
     let mut columns = None;
-    for (index, field) in batch.schema_ref().fields().iter().enumerate() {
-        if let Some(field) = schema.field(field.name())
-            && !field.children.is_empty()
+    for field in &schema.fields {
+        if !field.children.is_empty()
+            && let Ok(index) = batch.schema_ref().index_of(&field.name)
             && let Some(data) = clear_masked_nulls(field, &batch.column(index).to_data())?
         {
             columns.get_or_insert_with(|| batch.columns().to_vec())[index] = make_array(data);

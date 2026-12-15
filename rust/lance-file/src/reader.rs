@@ -68,6 +68,7 @@ pub(crate) mod structural;
 mod blocking_list_tests;
 
 pub use read_estimate::{ReadEstimate, ReadEstimates};
+pub use structural::structural_fields_by_column;
 
 /// Default chunk size for reading large pages (8MiB)
 /// Pages larger than this will be split into multiple chunks during read

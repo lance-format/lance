@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use arrow_array::types::UInt64Type;
 use arrow_array::{
-    Array, ArrayRef, GenericListArray, MapArray, OffsetSizeTrait, RecordBatch, StructArray,
-    UInt32Array, cast::AsArray,
+    Array, ArrayRef, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait, RecordBatch,
+    StructArray, UInt32Array, cast::AsArray,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::BoxFuture;
@@ -22,7 +22,9 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
-use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates, ReaderProjection};
+use lance_file::reader::{
+    ProjectedFileReader, ReadEstimate, ReadEstimates, ReaderProjection, structural_fields_by_column,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
@@ -32,6 +34,7 @@ use object_store::path::Path;
 
 use super::GenericFileReader;
 use super::decoded_width::FileWidths;
+use crate::packed_struct::{self, ChildLayout};
 use crate::read_budget::DecodedColumnWidths;
 
 /// Request the legacy descriptor layout for the blobs a file stores that way.
@@ -66,13 +69,7 @@ fn legacy_blob_read_schema<'a>(schema: &'a Schema, legacy_blobs: &HashSet<i32>) 
     Cow::Owned(schema)
 }
 
-#[derive(Debug)]
-pub(super) struct PackedStructLayout {
-    children: Vec<LanceField>,
-    child_indices: HashMap<i32, usize>,
-}
-
-pub(super) type PackedStructLayouts = HashMap<i32, PackedStructLayout>;
+pub(super) type PackedStructLayouts = HashMap<i32, Vec<LanceField>>;
 
 /// The manifest maps packed parents to columns without describing their children.
 /// Validate their identity and keep layouts that differ from the requested shape.
@@ -81,6 +78,7 @@ pub(super) fn packed_struct_layouts(
     projection: &Schema,
     field_id_to_column_idx: &BTreeMap<u32, u32>,
     stored_schema: Option<&Schema>,
+    num_columns: usize,
     path: &Path,
 ) -> Result<PackedStructLayouts> {
     let mut layouts = HashMap::new();
@@ -92,85 +90,61 @@ pub(super) fn packed_struct_layouts(
     }
     let mut packed_fields = projection
         .fields_pre_order()
-        .filter(|field| {
+        .filter_map(|field| {
             // Historical files with a packing flag but separate child columns have
             // no physical mapping for the parent.
-            field.is_packed_struct()
-                && !field.is_blob()
-                && field_id_to_column_idx.contains_key(&(field.id as u32))
+            if field.is_packed_struct() && !field.is_blob() {
+                field_id_to_column_idx
+                    .get(&(field.id as u32))
+                    .map(|&index| (field, index as usize))
+            } else {
+                None
+            }
         })
         .peekable();
     if packed_fields.peek().is_none() {
         return Ok(layouts);
     }
-    let mut stored_fields = HashMap::new();
-    for field in stored_schema.into_iter().flat_map(Schema::fields_pre_order) {
-        stored_fields
-            .entry(field.id)
-            .and_modify(|stored| *stored = None)
-            .or_insert(Some(field));
-    }
-    for field in packed_fields {
-        let corrupt = |detail: String| {
+    let stored_fields = stored_schema.map(structural_fields_by_column);
+    for (field, index) in packed_fields {
+        let corrupt = |detail| {
             Error::corrupt_file(
                 path.clone(),
                 format!(
-                    "packed struct '{}' (field ID {}): {detail}",
+                    "packed struct '{}' (field ID {}, physical column {index}): {detail}",
                     field.name, field.id
                 ),
             )
         };
-        let stored = stored_fields
-            .get(&field.id)
-            .ok_or_else(|| corrupt("parent field ID is missing from the stored schema".into()))?
-            .ok_or_else(|| corrupt("duplicate parent field ID in the stored schema".into()))?;
-        if !stored.is_packed_struct() || stored.is_blob() {
-            return Err(corrupt(
-                "stored parent is not an ordinary packed struct".into(),
-            ));
-        }
-
-        let mut child_indices = HashMap::with_capacity(stored.children.len());
-        for (index, child) in stored.children.iter().enumerate() {
-            if !matches!(stored_fields.get(&child.id), Some(Some(_))) {
-                return Err(corrupt(format!(
-                    "duplicate stored child field ID {}",
-                    child.id
-                )));
+        let stored = match &stored_fields {
+            Some(fields) if fields.len() != num_columns => {
+                // Historical packing flags can make footer-derived slots
+                // unreliable. Preserve the manifest ID lookup for those files.
+                stored_schema.and_then(|schema| schema.field_by_id(field.id))
             }
-            child_indices.insert(child.id, index);
+            fields => fields
+                .as_ref()
+                .and_then(|fields| fields.get(index).copied()),
         }
-        let mut requested_ids = HashSet::with_capacity(field.children.len());
-        for child in &field.children {
-            if !requested_ids.insert(child.id) {
-                return Err(corrupt(format!(
-                    "duplicate requested child field ID {}",
-                    child.id
-                )));
-            }
-            let &index = child_indices.get(&child.id).ok_or_else(|| {
-                corrupt(format!(
-                    "child field ID {} is missing from the stored parent",
-                    child.id
-                ))
-            })?;
-            let requested_type = child.data_type();
-            let stored_type = stored.children[index].data_type();
-            if !requested_type.equals_datatype(&stored_type) {
-                return Err(corrupt(format!(
-                    "child field ID {} has stored type {stored_type} but requested type {requested_type}",
-                    child.id
-                )));
-            }
-        }
+        .ok_or_else(|| corrupt("stored parent is missing".into()))?;
+        let layout = packed_struct::validate_children(field, stored).map_err(corrupt)?;
         if stored.children != field.children {
-            layouts.insert(
-                field.id,
-                PackedStructLayout {
-                    children: stored.children.clone(),
-                    child_indices,
-                },
-            );
+            let mut children = stored.children.clone();
+            if layout == ChildLayout::Remapped {
+                // Keep the file's Arrow shape while restoring dataset identity
+                // for projection after decoding.
+                fn rebind_ids(stored: &mut [LanceField], requested: &[LanceField]) {
+                    for (source, child) in stored.iter_mut().zip(requested) {
+                        source.id = child.id;
+                        source.parent_id = child.parent_id;
+                        rebind_ids(&mut source.children, &child.children);
+                    }
+                }
+                rebind_ids(&mut children, &field.children);
+            }
+            if children != field.children {
+                layouts.insert(field.id, children);
+            }
         }
     }
     Ok(layouts)
@@ -186,7 +160,7 @@ pub(super) fn read_projection(
     fn restore(fields: &mut [LanceField], packed_layouts: &PackedStructLayouts) {
         for field in fields {
             if let Some(layout) = packed_layouts.get(&field.id) {
-                field.children.clone_from(&layout.children);
+                field.children.clone_from(layout);
             } else {
                 restore(&mut field.children, packed_layouts);
             }
@@ -209,11 +183,17 @@ pub(super) fn read_projection(
 fn normalize_batch(
     batch: RecordBatch,
     schema: &Schema,
-    layouts: &FileLayouts,
+    decoded_schema: &Schema,
+    legacy_blobs: &HashSet<i32>,
 ) -> Result<RecordBatch> {
-    fn adapt(array: &ArrayRef, field: &LanceField, layouts: &FileLayouts) -> Result<ArrayRef> {
+    fn adapt(
+        array: &ArrayRef,
+        field: &LanceField,
+        decoded_field: &LanceField,
+        legacy_blobs: &HashSet<i32>,
+    ) -> Result<ArrayRef> {
         if field.is_blob_v2() {
-            if !layouts.legacy_blobs.contains(&field.id) {
+            if !legacy_blobs.contains(&field.id) {
                 return Ok(array.clone());
             }
             let descriptors = array.as_struct();
@@ -245,46 +225,71 @@ fn normalize_batch(
                 Some(arrow_buffer::NullBuffer::from(valid)),
             )?));
         }
+        if field == decoded_field {
+            return Ok(array.clone());
+        }
         match field.data_type() {
-            DataType::Struct(_) => {
+            DataType::Struct(fields) => {
                 let values = array.as_struct();
-                let layout = layouts.packed_structs.get(&field.id);
-                let columns = field
+                if fields.is_empty() {
+                    return Ok(Arc::new(StructArray::new_empty_fields(
+                        values.len(),
+                        values.nulls().cloned(),
+                    )));
+                }
+                let decoded_by_id: HashMap<_, _> = decoded_field
                     .children
                     .iter()
                     .enumerate()
-                    .map(|(index, child)| {
-                        let index =
-                            if let Some(layout) = layout {
-                                // The old name may now belong to a different child.
-                                layout.child_indices.get(&child.id).copied()
-                                .ok_or_else(|| Error::internal(format!(
-                                    "validated packed struct '{}' is missing child field ID {}",
-                                    field.name, child.id
-                                )))?
-                            } else {
-                                index
-                            };
-                        adapt(values.column(index), child, layouts)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let fields = field
+                    .map(|(index, field)| (field.id, (index, field)))
+                    .collect();
+                let columns = field
                     .children
                     .iter()
-                    .map(ArrowField::from)
-                    .collect::<Vec<_>>();
+                    .map(|child| {
+                        let &(index, decoded_child) =
+                            decoded_by_id.get(&child.id).ok_or_else(|| {
+                                Error::internal(format!(
+                                    "decoded struct '{}' is missing child field ID {}",
+                                    field.name, child.id
+                                ))
+                            })?;
+                        adapt(values.column(index), child, decoded_child, legacy_blobs)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(Arc::new(StructArray::try_new(
-                    fields.into(),
+                    fields,
                     columns,
                     values.nulls().cloned(),
                 )?))
             }
-            DataType::List(_) => adapt_list::<i32>(array, field, layouts),
-            DataType::LargeList(_) => adapt_list::<i64>(array, field, layouts),
-            DataType::Map(entries, sorted) if !layouts.packed_structs.is_empty() => {
+            DataType::List(_) => adapt_list::<i32>(array, field, decoded_field, legacy_blobs),
+            DataType::LargeList(_) => adapt_list::<i64>(array, field, decoded_field, legacy_blobs),
+            DataType::FixedSizeList(item, size) if !field.children.is_empty() => {
+                let list = array.as_fixed_size_list();
+                let values = adapt(
+                    list.values(),
+                    &field.children[0],
+                    &decoded_field.children[0],
+                    legacy_blobs,
+                )?;
+                Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                    item,
+                    size,
+                    values,
+                    list.nulls().cloned(),
+                    list.len(),
+                )?))
+            }
+            DataType::Map(entries, sorted) => {
                 let map = array.as_map();
                 let entries_array = Arc::new(map.entries().clone()) as ArrayRef;
-                let values = adapt(&entries_array, &field.children[0], layouts)?;
+                let values = adapt(
+                    &entries_array,
+                    &field.children[0],
+                    &decoded_field.children[0],
+                    legacy_blobs,
+                )?;
                 Ok(Arc::new(MapArray::try_new(
                     entries,
                     map.offsets().clone(),
@@ -299,22 +304,28 @@ fn normalize_batch(
     fn adapt_list<O: OffsetSizeTrait>(
         array: &ArrayRef,
         field: &LanceField,
-        layouts: &FileLayouts,
+        decoded_field: &LanceField,
+        legacy_blobs: &HashSet<i32>,
     ) -> Result<ArrayRef> {
         let list = array.as_list::<O>();
         let child = &field.children[0];
         Ok(Arc::new(GenericListArray::<O>::try_new(
             Arc::new(ArrowField::from(child)),
             list.offsets().clone(),
-            adapt(list.values(), child, layouts)?,
+            adapt(
+                list.values(),
+                child,
+                &decoded_field.children[0],
+                legacy_blobs,
+            )?,
             list.nulls().cloned(),
         )?))
     }
     let columns = batch
         .columns()
         .iter()
-        .zip(&schema.fields)
-        .map(|(array, field)| adapt(array, field, layouts))
+        .zip(schema.fields.iter().zip(&decoded_schema.fields))
+        .map(|(array, (field, decoded_field))| adapt(array, field, decoded_field, legacy_blobs))
         .collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new(
         Arc::new(ArrowSchema::from(schema)),
@@ -446,11 +457,11 @@ impl Reader {
             &self.layouts.legacy_blobs,
             &self.layouts.packed_structs,
         )?;
-        let needs_normalization = !self.layouts.packed_structs.is_empty()
-            || output_schema
-                .fields_pre_order()
-                .any(|field| field.is_blob_v2() && self.layouts.legacy_blobs.contains(&field.id));
-        let layouts = self.layouts.clone();
+        let decoded_schema = projection.schema.clone();
+        let legacy_blobs = self.layouts.legacy_blobs.clone();
+        let needs_normalization = (!self.layouts.packed_structs.is_empty()
+            || !legacy_blobs.is_empty())
+            && decoded_schema.as_ref() != output_schema.as_ref();
         let mut observation = self.decoded_widths.as_ref().and_then(|widths| {
             if needs_normalization || !Arc::ptr_eq(&output_schema, &self.projection) {
                 return None;
@@ -468,7 +479,8 @@ impl Reader {
             .await?
             .map(move |task| {
                 let output_schema = output_schema.clone();
-                let layouts = layouts.clone();
+                let decoded_schema = decoded_schema.clone();
+                let legacy_blobs = legacy_blobs.clone();
                 let measured_batch = observation.as_mut().map(|(widths, next_row)| {
                     let start = *next_row;
                     *next_row += u64::from(task.num_rows);
@@ -481,7 +493,7 @@ impl Reader {
                             widths.observe(range, &batch).await;
                         }
                         if needs_normalization {
-                            normalize_batch(batch, &output_schema, &layouts)
+                            normalize_batch(batch, &output_schema, &decoded_schema, &legacy_blobs)
                         } else {
                             Ok(batch)
                         }
@@ -720,7 +732,7 @@ mod tests {
     #[case::missing_child(0, [1, 3], DataType::Int32, "child field ID 2 is missing")]
     #[case::duplicate_child(0, [2, 2], DataType::Int32, "duplicate stored child field ID 2")]
     #[case::incompatible_type(0, [1, 2], DataType::Int64, "child field ID 2 has stored type Int64")]
-    #[case::missing_parent(4, [1, 2], DataType::Int32, "parent field ID is missing")]
+    #[case::wrong_parent(4, [1, 2], DataType::Int32, "replacement footer does not match")]
     fn test_packed_struct_layout_validation(
         #[case] stored_parent_id: i32,
         #[case] stored_child_ids: [i32; 2],
@@ -757,6 +769,7 @@ mod tests {
             &requested,
             &BTreeMap::from([(0, 0)]),
             Some(&stored),
+            1,
             &path,
         )
         .unwrap_err();
@@ -764,10 +777,43 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains(path.as_ref()), "{message}");
         assert!(
-            message.contains("packed struct 's' (field ID 0)"),
+            message.contains("packed struct 's' (field ID 0, physical column 0)"),
             "{message}"
         );
         assert!(message.contains(expected_message), "{message}");
+    }
+
+    #[test]
+    fn test_normalize_packed_struct_preserves_empty_struct_validity() {
+        let child = Arc::new(ArrowField::new("old", DataType::UInt32, false));
+        let packed = StructArray::from(vec![(
+            child,
+            Arc::new(UInt32Array::from(vec![11, 22])) as ArrayRef,
+        )]);
+        let empty = Arc::new(StructArray::new_empty_fields(
+            2,
+            Some(vec![true, false].into()),
+        )) as ArrayRef;
+        let packed_field = ArrowField::new("s", packed.data_type().clone(), false)
+            .with_metadata(HashMap::from([("packed".into(), "true".into())]));
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                packed_field,
+                ArrowField::new("empty", empty.data_type().clone(), true),
+            ])),
+            vec![Arc::new(packed), empty.clone()],
+        )
+        .unwrap();
+
+        let decoded = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let mut output = decoded.clone();
+        output.fields[0].children[0].name = "renamed".into();
+        let normalized = normalize_batch(batch, &output, &decoded, &HashSet::new()).unwrap();
+        assert_eq!(normalized["s"].as_struct().column_names(), ["renamed"]);
+        assert!(Arc::ptr_eq(normalized.column(1), &empty));
+        assert_eq!(normalized["empty"].len(), 2);
+        assert!(normalized["empty"].is_valid(0));
+        assert!(normalized["empty"].is_null(1));
     }
 
     #[test]

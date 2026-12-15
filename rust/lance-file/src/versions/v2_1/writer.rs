@@ -87,7 +87,7 @@ impl Writer {
     fn initialize(&mut self, schema: Schema) -> Result<()> {
         self.encoding.validate_options()?;
         let encoding_options = self.encoding.encoding_options(&schema);
-        schema.validate()?;
+        schema.validate_file_schema()?;
         let strategy = encoding_strategy(self.compression.clone());
         let encoder = BatchEncoder::try_new(&schema, strategy.as_ref(), &encoding_options)?;
         self.encoding.initialize(schema, encoder, &mut self.sink);

@@ -403,10 +403,29 @@ impl Schema {
     /// names (which cannot contain `.` to distinguish them from nested paths).
     // TODO: pub(crate)
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields(false)
+    }
+
+    /// Check field IDs, sibling names, and fixed-size-list dimensions before
+    /// writing a data file. Footer names are literal, so an existing table
+    /// column containing a dot can be preserved when its file is rewritten.
+    ///
+    /// ```
+    /// use lance_core::datatypes::Schema;
+    ///
+    /// fn validate_before_rewrite(schema: &Schema) -> lance_core::Result<()> {
+    ///     schema.validate_file_schema()
+    /// }
+    /// ```
+    pub fn validate_file_schema(&self) -> Result<()> {
+        self.validate_fields(true)
+    }
+
+    fn validate_fields(&self, allow_dotted_top_level_names: bool) -> Result<()> {
         let mut seen_names = HashSet::new();
 
         for field in self.fields.iter() {
-            if field.name.contains('.') {
+            if !allow_dotted_top_level_names && field.name.contains('.') {
                 return Err(Error::schema(format!(
                     "Top level field {} cannot contain `.`. Maybe you meant to create a struct field?",
                     field.name.clone()
@@ -693,17 +712,14 @@ impl Schema {
         let projection = projection.try_into()?;
         let mut new_fields = vec![];
         for field in projection.fields.iter() {
-            // Ensure the field is a top-level field (no dots in the name)
-            if field.name.contains('.') {
+            if let Some(self_field) = self.fields.iter().find(|f| f.name == field.name) {
+                new_fields.push(self_field.project_by_field(field, on_type_mismatch)?);
+            } else if field.name.contains('.') {
                 return Err(Error::schema(format!(
                     "Field '{}' contains dots. project_by_schema only accepts top-level fields. \
                      Use project() method for nested field paths.",
                     field.name
                 )));
-            }
-
-            if let Some(self_field) = self.fields.iter().find(|f| f.name == field.name) {
-                new_fields.push(self_field.project_by_field(field, on_type_mismatch)?);
             } else if matches!(on_missing, OnMissing::Error) {
                 return Err(Error::schema(format!("Field {} not found", field.name)));
             }
@@ -3014,6 +3030,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(ArrowSchema::from(&actual), arrow_schema);
+    }
+
+    #[test]
+    fn test_project_by_schema_preserves_existing_dotted_name() {
+        let source = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "value",
+            DataType::Int32,
+            false,
+        )]))
+        .unwrap();
+        let mut stored = source.clone();
+        stored.fields[0].name = "s.v".to_string();
+        stored.validate_file_schema().unwrap();
+        let error = stored.validate().unwrap_err();
+        assert!(matches!(error, Error::Schema { .. }), "{error}");
+        assert!(error.to_string().contains("s.v cannot contain"), "{error}");
+
+        let projected = stored
+            .project_by_schema(&stored, OnMissing::Error, OnTypeMismatch::Error)
+            .unwrap();
+        assert_eq!(projected, stored);
+
+        let error = source
+            .project_by_schema(&stored, OnMissing::Ignore, OnTypeMismatch::Error)
+            .unwrap_err();
+        assert!(matches!(error, Error::Schema { .. }), "{error}");
+        assert!(error.to_string().contains("Use project()"), "{error}");
     }
 
     #[test]
