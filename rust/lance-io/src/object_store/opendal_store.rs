@@ -5,8 +5,7 @@ use std::fmt;
 use std::ops::Range;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
-use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance_derive::async_trait;
 use object_store::path::Path;
 use object_store::{
@@ -15,7 +14,7 @@ use object_store::{
     RenameOptions,
 };
 use object_store_opendal::OpendalStore as InnerOpendalStore;
-use opendal::{ErrorKind, Operator};
+use opendal::{ErrorKind, Operator, raw::percent_decode_path};
 
 use crate::object_reader::ConditionalGetSupport;
 use crate::object_store::SnapshotGet;
@@ -30,7 +29,9 @@ use std::sync::{Arc, Mutex};
 ///
 /// The upstream bridge percent-encodes listed locations with [`Path::from`].
 /// Lance builds dataset base paths with [`Path::from_url_path`], so the
-/// request and the listing can spell the same directory differently.
+/// request and the listing can spell the same directory differently. The default
+/// [`OSObjectStore::list_with_offset`] filters after normalization because
+/// percent encoding can change a key's sort order.
 #[derive(Debug, Clone)]
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
@@ -53,79 +54,6 @@ impl OpendalStore {
             #[cfg(feature = "aws")]
             s3: None,
         }
-    }
-
-    fn list_files(
-        &self,
-        prefix: Option<&Path>,
-        offset: Option<&Path>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let path = prefix.map_or_else(String::new, |prefix| {
-            format!("{}/", opendal::raw::percent_decode_path(prefix.as_ref()))
-        });
-        let operator = self.operator.clone();
-        let offset = offset.cloned();
-        let listed_offset = offset.clone();
-        let listed = futures::stream::once(async move {
-            let needs_stat =
-                listed_offset.is_some() && operator.info().capability().list_with_start_after;
-            let mut listing = operator.lister_with(&path).recursive(true);
-            if let Some(offset) = listed_offset
-                .as_ref()
-                .filter(|_| operator.info().capability().list_with_start_after)
-            {
-                listing = listing.start_after(offset.as_ref());
-            }
-            let listed = listing.await.map_err(|error| opendal_error(error, &path))?;
-            Ok::<_, object_store::Error>(
-                listed
-                    .try_filter_map(move |entry| {
-                        let operator = operator.clone();
-                        async move {
-                            let metadata = entry.metadata();
-                            if metadata.is_dir() {
-                                return Ok(None);
-                            }
-                            let stat = if needs_stat && metadata.last_modified().is_none() {
-                                Some(operator.stat(entry.path()).await?)
-                            } else {
-                                None
-                            };
-                            let metadata = stat.as_ref().unwrap_or(metadata);
-                            Ok(Some(ObjectMeta {
-                                location: Path::from(entry.path()),
-                                last_modified: metadata
-                                    .last_modified()
-                                    .and_then(|timestamp| {
-                                        let timestamp = timestamp.into_inner();
-                                        DateTime::<Utc>::from_timestamp(
-                                            timestamp.as_second(),
-                                            timestamp.subsec_nanosecond() as u32,
-                                        )
-                                    })
-                                    .unwrap_or_default(),
-                                size: metadata.content_length(),
-                                e_tag: metadata.etag().map(str::to_owned),
-                                version: metadata.version().map(str::to_owned),
-                            }))
-                        }
-                    })
-                    .map_err(|error| opendal_error(error, "")),
-            )
-        })
-        .try_flatten();
-        let prefix = prefix.and_then(RecursiveListingPrefix::new);
-        let is_huggingface = self.is_huggingface;
-        listed
-            .map(move |result| {
-                result
-                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
-            })
-            .try_filter(move |meta| {
-                future::ready(offset.as_ref().is_none_or(|offset| meta.location > *offset))
-            })
-            .boxed()
     }
 
     pub(super) fn directory_view(&self) -> Self {
@@ -235,7 +163,7 @@ struct RecursiveListingPrefix {
 
 impl RecursiveListingPrefix {
     fn new(requested: &Path) -> Option<Self> {
-        let listed = Path::from(opendal::raw::percent_decode_path(requested.as_ref()));
+        let listed = Path::from(percent_decode_path(requested.as_ref()));
         (requested != &listed).then(|| Self {
             requested: requested.clone(),
             listed,
@@ -349,8 +277,8 @@ impl OSObjectStore for OpendalStore {
         // operations. Require support on both before using a guard to resume.
         let capability = inner.info().capability();
         result.extensions.insert(ConditionalGetSupport {
-            has_if_match: capability.read_with_if_match && capability.stat_with_if_match,
-            has_version: capability.read_with_version && capability.stat_with_version,
+            has_if_match: capability.read_with_if_match() && capability.stat_with_if_match(),
+            has_version: capability.read_with_version() && capability.stat_with_version(),
         });
         if snapshot && self.snapshot_reads.is_some() {
             result.extensions.insert(SnapshotGet);
@@ -381,7 +309,16 @@ impl OSObjectStore for OpendalStore {
             .and_then(move |location| {
                 let operator = operator.clone();
                 async move {
-                    let path = format!("{}/", opendal::raw::percent_decode_path(location.as_ref()));
+                    // This view bypasses the bridge to retain the trailing slash.
+                    // Apply its encoded-separator check before decoding the path.
+                    let raw = location.as_ref();
+                    if raw.contains("%2F") || raw.contains("%2f") {
+                        return Err(object_store::Error::NotSupported {
+                            source: "path parts containing `/` cannot be mapped to an OpenDAL path"
+                                .into(),
+                        });
+                    }
+                    let path = format!("{}/", percent_decode_path(raw));
                     operator
                         .delete(&path)
                         .await
@@ -393,15 +330,16 @@ impl OSObjectStore for OpendalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, None)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, Some(offset))
+        let listed = self.inner.list(prefix);
+        let prefix = prefix.and_then(RecursiveListingPrefix::new);
+        let is_huggingface = self.is_huggingface;
+        listed
+            .map(move |result| {
+                result
+                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
+            })
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -504,15 +442,16 @@ mod tests {
     use crate::object_store::ObjectStore;
 
     #[rstest]
-    #[case::plain("tables/plain")]
-    #[case::reserved("tables/run~1")]
-    #[case::mixed("tables/run~1/hash%2523/t.lance")]
-    #[case::encoded_separator("tables/run%252F%252Fone/t.lance")]
-    #[case::invalid_utf8_escape("tables/%25FF")]
-    #[case::root("")]
+    #[case::plain("tables/plain", None)]
+    #[case::reserved("tables/run~1", None)]
+    #[case::mixed("tables/run~1/hash%2523/t.lance", None)]
+    #[case::encoded_separator("tables/run%252F%252Fone/t.lance", Some("tables/run/one/t.lance"))]
+    #[case::invalid_utf8_escape("tables/%25FF", None)]
+    #[case::root("", None)]
     #[tokio::test]
     async fn test_delimited_location_reopens_listed_key(
         #[case] base_url: &str,
+        #[case] nested_base: Option<&str>,
         #[values(false, true)] native: bool,
         #[values(0, 1, 2)] mounts: u8,
     ) {
@@ -530,6 +469,57 @@ mod tests {
         };
         let base = Path::from_url_path(base_url).unwrap();
         let report = base.clone().join("July%20report.json");
+        if let Some(nested_base) = nested_base
+            && !native
+        {
+            let nested_report = Path::from_url_path(nested_base)
+                .unwrap()
+                .join("July%20report.json");
+            store.put(&nested_report, b"original totals").await.unwrap();
+            let errors = [
+                store
+                    .inner
+                    .put(&report, Bytes::from_static(b"monthly totals").into())
+                    .await
+                    .unwrap_err(),
+                store
+                    .inner
+                    .list_with_delimiter(Some(&base))
+                    .await
+                    .unwrap_err(),
+                store.inner.list(Some(&base)).try_next().await.unwrap_err(),
+                store
+                    .inner
+                    .list_with_offset(Some(&base), &report)
+                    .try_next()
+                    .await
+                    .unwrap_err(),
+                store.inner.get(&report).await.unwrap_err(),
+                store.inner.delete(&report).await.unwrap_err(),
+            ];
+            for error in errors {
+                assert!(
+                    matches!(error, object_store::Error::NotSupported { .. }),
+                    "{error}"
+                );
+                assert!(
+                    error.to_string().contains("path parts containing `/`"),
+                    "{error}"
+                );
+            }
+            assert_eq!(
+                store
+                    .inner
+                    .get(&nested_report)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+                &b"original totals"[..]
+            );
+            return;
+        }
         store.put(&report, b"monthly totals").await.unwrap();
 
         let prefix = (!base.as_ref().is_empty()).then_some(&base);
@@ -601,5 +591,40 @@ mod tests {
         assert_eq!(delimited.objects.len(), 1);
         assert_eq!(delimited.objects[0].location, direct_location);
         assert_eq!(delimited.common_prefixes, vec![base.clone().join("data")]);
+    }
+
+    #[tokio::test]
+    async fn test_list_with_offset_orders_encoded_file_paths() {
+        let operator = Operator::new(Memory::default()).unwrap();
+        operator.create_dir("dataset/empty/").await.unwrap();
+        for path in ["dataset/a#b", "dataset/a$b"] {
+            operator.write(path, "data").await.unwrap();
+        }
+        let store = OpendalStore::new(operator);
+        let prefix = Path::from("dataset");
+        let offset = prefix.clone().join("a$b");
+        let locations = store
+            .list_with_offset(Some(&prefix), &offset)
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(locations, [prefix.join("a#b")]);
+    }
+
+    #[rstest]
+    #[case::uppercase("dataset/run%2Fone")]
+    #[case::lowercase("dataset/run%2fone")]
+    #[tokio::test]
+    async fn test_directory_view_rejects_encoded_separator(#[case] location: &str) {
+        let operator = Operator::new(Memory::default()).unwrap();
+        let nested_directory = "dataset/run/one/";
+        operator.create_dir(nested_directory).await.unwrap();
+        let store = OpendalStore::new(operator.clone());
+        let location = Path::parse(location).unwrap();
+        let error = store.directory_view().delete(&location).await.unwrap_err();
+        assert!(matches!(error, object_store::Error::NotSupported { .. }));
+        assert!(error.to_string().contains("path parts containing `/`"));
+        assert!(operator.exists(nested_directory).await.unwrap());
     }
 }

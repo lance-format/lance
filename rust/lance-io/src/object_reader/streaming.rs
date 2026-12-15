@@ -560,7 +560,7 @@ mod tests {
                 request.starts_with("get /storage/v1/b/test-bucket/o/data.lance?"),
                 "{request}"
             );
-            assert!(request.contains("if-match: \"original\"\r\n"), "{request}");
+            assert!(request.contains("if-match: original\r\n"), "{request}");
             assert!(
                 request.contains(&format!(
                     "range: bytes={}-{}\r\n",
@@ -570,6 +570,60 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    #[rstest]
+    #[case::same_generation("123", true)]
+    #[case::different_generation("456", false)]
+    #[tokio::test]
+    async fn snapshot_resume_without_etag(
+        #[case] resumed_generation: &str,
+        #[case] is_same_generation: bool,
+    ) {
+        let response_without_etag = |range, is_partial| {
+            response(range, is_partial, "unused").replace("ETag: \"unused\"\r\n", "")
+        };
+        let server = PartialBodyServer::start(
+            vec![
+                response_without_etag(0..16, true),
+                response_without_etag(4..16, false).replace(
+                    "x-goog-generation: 123\r\n",
+                    &format!("x-goog-generation: {resumed_generation}\r\n"),
+                ),
+            ],
+            0,
+        )
+        .await;
+        let store = gcs_store(&server, 3, 1).await;
+        let (meta, _, mut body) = store
+            .read_snapshot_stream(&Path::from("data.lance"), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(meta.e_tag, None);
+        assert_eq!(meta.version.as_deref(), Some("123"));
+        assert_eq!(body.next().await.unwrap().unwrap(), &DATA[..4]);
+        server.close_body.notify_one();
+        let resumed = body.next().await.unwrap();
+        if is_same_generation {
+            assert_eq!(resumed.unwrap(), &DATA[4..]);
+        } else {
+            let error = resumed.unwrap_err();
+            assert!(matches!(error, object_store::Error::Precondition { .. }));
+            assert!(error.to_string().contains("object changed"), "{error}");
+        }
+        assert!(body.next().await.is_none());
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let request = &requests[1];
+        let target = request.split_whitespace().nth(1).unwrap();
+        let (_, query) = target.split_once('?').unwrap();
+        assert!(
+            query
+                .split('&')
+                .any(|parameter| parameter == "generation=123")
+        );
+        assert!(!request.contains("if-match:"), "{request}");
+        assert!(request.contains("range: bytes=4-15\r\n"), "{request}");
     }
 
     #[tokio::test]
@@ -616,27 +670,29 @@ mod tests {
 
     #[tokio::test]
     async fn expected_generation_does_not_resume_inside_opendal() {
-        let server = PartialBodyServer::start(
-            vec![
-                response(3..13, true, "original"),
-                response(3..13, false, "replacement"),
-            ],
-            0,
-        )
-        .await;
+        let partial = response(3..13, true, "listed-etag")
+            .replace("ETag: \"listed-etag\"\r\n", "ETag: listed-etag\r\n");
+        let server =
+            PartialBodyServer::start(vec![partial, response(3..13, false, "replacement")], 0).await;
         let store = gcs_store(&server, 3, 1).await;
         let reader = store
-            .open_with_expected_generation(&Path::from("data.lance"), 16, "\"original\"")
+            .open_with_expected_generation(&Path::from("data.lance"), 16, "listed-etag")
             .await
             .unwrap();
         server.close_body.notify_one();
         let error = reader.get_range_u64(3..13).await.unwrap_err();
         assert!(matches!(error, object_store::Error::Precondition { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("did not match its requested ETag"),
+            "{error}"
+        );
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         for request in requests.iter() {
             assert!(request.contains("range: bytes=3-12\r\n"), "{request}");
-            assert!(request.contains("if-match: \"original\"\r\n"), "{request}");
+            assert!(request.contains("if-match: listed-etag\r\n"), "{request}");
         }
     }
 

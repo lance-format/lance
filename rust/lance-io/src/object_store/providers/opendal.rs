@@ -12,7 +12,7 @@ use opendal::layers::RetryLayer;
 use opendal::raw::{SystemTime, Timestamp, parse_content_range, with_error_response_context};
 use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator};
 
-use crate::object_store::opendal_store::OpendalStore;
+use crate::object_store::{opendal_store::OpendalStore, strong_etag};
 
 /// Largest server-provided `Retry-After` delay this transport waits for.
 ///
@@ -70,6 +70,22 @@ struct IdentityEncodingTransport {
     inner: HttpTransporter,
     honor_retry_after: bool,
     validate_snapshot: bool,
+    is_gcs: bool,
+}
+
+impl IdentityEncodingTransport {
+    fn snapshot_etag_matches(&self, expected: &HeaderValue, observed: &HeaderValue) -> bool {
+        // OpenDAL uses the unquoted GCS JSON API ETag in read preconditions.
+        // GCS-compatible servers can still quote the ETag response header.
+        observed == expected
+            || (self.is_gcs
+                && expected.to_str().is_ok_and(strong_etag)
+                && observed
+                    .as_bytes()
+                    .strip_prefix(b"\"")
+                    .and_then(|etag| etag.strip_suffix(b"\""))
+                    == Some(expected.as_bytes()))
+    }
 }
 
 impl HttpTransport for IdentityEncodingTransport {
@@ -99,7 +115,10 @@ impl HttpTransport for IdentityEncodingTransport {
         let response = self.inner.fetch(req).await?;
         if validate_resp && response.status().is_success() {
             if let Some(etag) = if_match.as_ref()
-                && response.headers().get(ETAG) != Some(etag)
+                && !response
+                    .headers()
+                    .get(ETAG)
+                    .is_some_and(|observed| self.snapshot_etag_matches(etag, observed))
             {
                 return Err(snapshot_error(
                     "snapshot response did not match its requested ETag",
@@ -253,6 +272,7 @@ fn configure_transport(
             inner: base_context.http_transport().clone(),
             honor_retry_after,
             validate_snapshot,
+            is_gcs: operator.info().scheme() == "gcs",
         }));
     operator.with_context(context)
 }
@@ -284,7 +304,8 @@ mod tests {
     #[cfg(feature = "aws")]
     use opendal::services::S3;
     use opendal::{
-        Buffer, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext, Result,
+        Buffer, Capability, Error, ErrorKind, Hints, Metadata, MetadataBuilder, OperationContext,
+        Result,
     };
     use rstest::rstest;
     #[cfg(feature = "aws")]
@@ -405,12 +426,14 @@ mod tests {
         }
 
         fn capability(&self) -> Capability {
-            Capability {
-                stat: true,
-                write: true,
-                write_can_multi: true,
-                ..Default::default()
-            }
+            Capability::new()
+                .with_stat(true)
+                .with_write(true)
+                .with_write_can_multi(true)
+        }
+
+        fn hints(&self) -> Hints {
+            Hints::default()
         }
 
         async fn create_dir(
