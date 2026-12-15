@@ -2571,7 +2571,8 @@ mod tests {
     }
 
     /// The 2.0 array encoding ignores the structural encoding metadata, so it
-    /// is not crossed with it.
+    /// is not crossed with it. It uses Binary because 2.0 dictionary-encodes
+    /// all-null Utf8 pages, which would skip FSST.
     #[rstest]
     #[test_log::test(tokio::test)]
     async fn test_binary_fsst_array_encoding(
@@ -2579,7 +2580,7 @@ mod tests {
         #[values(false, true)] use_slicing: bool,
     ) {
         let field_metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), "fsst".into())]);
-        let field = Field::new("", DataType::Utf8, true).with_metadata(field_metadata);
+        let field = Field::new("", DataType::Binary, true).with_metadata(field_metadata);
         let test_cases = TestCases::default()
             .with_encoding(TestEncoding::Array)
             .with_page_sizes(vec![page_size])
