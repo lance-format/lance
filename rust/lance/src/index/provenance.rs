@@ -1373,8 +1373,18 @@ async fn unverified_coverage(
                     .then_some(segment.dataset_version),
             }
         };
-        let indexed =
-            indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+        let covering = if !merging
+            && segment.dataset_version >= dataset.manifest.version
+            && segment_has_inverted_details(segment)
+        {
+            // Query-time covering projection verifies COVERING_SOURCE in *_docs.lance
+            // independently of segment.dataset_version; staged publication reconciles
+            // covering_fields in replay_staged_segments before commit.
+            &[][..]
+        } else {
+            &segment.covering_fields
+        };
+        let indexed = indexed_field_ids(dataset.schema(), &segment.fields, covering)?;
         coverage -= check_staged_coverage_record(
             dataset,
             segment,
