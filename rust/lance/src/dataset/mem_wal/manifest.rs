@@ -913,12 +913,16 @@ mod tests {
         let relative_path = shard_manifest_path(&Path::default(), dir_id, &sneaked.shard_id)
             .join(sneaked_filename.as_str());
         let destination = store_root.join(relative_path.as_ref());
+        // The first PUT on this isolated store stages the claim under a random name.
+        let inject = std::sync::Once::new();
         policy.lock().unwrap().set_before_policy(
             "sneak-peer-manifest",
-            Arc::new(move |method: &str, path: &Path| {
-                if method == "put" && path.as_ref().contains(sneaked_filename.as_str()) {
-                    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-                    std::fs::write(&destination, sneaked_bytes.clone()).unwrap();
+            Arc::new(move |method: &str, _: &Path| {
+                if method == "put" {
+                    inject.call_once(|| {
+                        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                        std::fs::write(&destination, &sneaked_bytes).unwrap();
+                    });
                 }
                 Ok(())
             }),
@@ -1403,12 +1407,11 @@ mod tests {
     async fn test_claim_epoch_exhausts_retries_when_writes_keep_failing() {
         let (store, base_path, _temp_dir) = create_local_store().await;
         let shard_id = Uuid::new_v4();
-        let v1_filename = manifest_filename(1);
         let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
         policy.lock().unwrap().set_before_policy(
             "503",
-            Arc::new(move |method: &str, path: &Path| {
-                if method == "put" && path.as_ref().contains(v1_filename.as_str()) {
+            Arc::new(move |method: &str, _: &Path| {
+                if method == "put" {
                     return Err(object_store::Error::Generic {
                         store: "test",
                         source: "503 slow down".into(),
