@@ -36,7 +36,7 @@ use datafusion::common::DFSchema;
 use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::ExprSchemable;
-use datafusion::physical_plan::PhysicalExpr;
+use datafusion::physical_plan::{PhysicalExpr, SendableRecordBatchStream as DataFusionStream};
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::FieldExt;
@@ -397,6 +397,12 @@ pub struct UpdateJob {
     deletion_options: DeletionWriteOptions,
 }
 
+enum RowInput {
+    Filter,
+    Selection(RowAddrTreeMap),
+    Prepared(DataFusionStream),
+}
+
 /// An update planned against one dataset version, so a retry after a
 /// concurrent schema change reads and writes that version's columns.
 struct UpdatePlan {
@@ -736,7 +742,8 @@ impl UpdateJob {
 
     async fn execute_impl(self) -> Result<UncommittedUpdate> {
         let (plan, spill_budget) = self.plan_row_rewrite()?;
-        self.execute_rows(plan, spill_budget, None).await
+        self.execute_rows(plan, spill_budget, RowInput::Filter)
+            .await
     }
 
     fn plan_row_rewrite(&self) -> Result<(UpdatePlan, Option<usize>)> {
@@ -772,9 +779,8 @@ impl UpdateJob {
         self,
         plan: UpdatePlan,
         spill_budget: Option<usize>,
-        selected_rows: Option<RowAddrTreeMap>,
+        input: RowInput,
     ) -> Result<UncommittedUpdate> {
-        let mut scanner = self.scan();
         let use_row_addr_staging = self.dataset.manifest.uses_stable_row_ids()
             && self.dataset.supports_physical_row_selection();
         let has_blob_v2_columns = self
@@ -782,41 +788,40 @@ impl UpdateJob {
             .schema()
             .fields_pre_order()
             .any(|field| field.is_blob_v2());
-        let mut projection = plan.scan_schema.clone();
-        if use_row_addr_staging {
-            // Capture physical addresses directly from the matched scan so we
-            // avoid eager per-fragment lineage reads on unmatched fragments and
-            // skip the dataset-wide reverse row-ID index build for deletions.
-            scanner.with_row_address();
+        let stream = if let RowInput::Prepared(stream) = input {
+            stream
         } else {
-            if has_blob_v2_columns {
+            let mut scanner = self.scan();
+            let mut projection = plan.scan_schema.clone();
+            if use_row_addr_staging {
+                // Read physical addresses to avoid eager lineage reads on unmatched
+                // fragments and a dataset-wide reverse row-ID index for deletions.
                 scanner.with_row_address();
+            } else {
+                if has_blob_v2_columns {
+                    scanner.with_row_address();
+                }
+                scanner.with_row_id();
+                // Carry created-at versions while the source rows are in hand when
+                // lineage can spill or the caller is staging an uncommitted update.
+                if self.dataset.manifest.uses_stable_row_ids()
+                    && (spill_budget.is_some() || self.carry_created_at)
+                {
+                    projection
+                        .fields
+                        .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+                }
             }
-            scanner.with_row_id();
-            // The rewritten rows keep their created-at versions. On a table that
-            // may spill, read them here, where the source rows are in hand: once
-            // their row ids spill the commit can no longer look them up. Elsewhere
-            // the commit looks them up from the inline row ids, and reading them
-            // would only build a column for every scanned row.
-            if self.dataset.manifest.uses_stable_row_ids()
-                && (spill_budget.is_some() || self.carry_created_at)
-            {
-                projection
-                    .fields
-                    .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+            scanner.project_with_schema(&projection)?;
+            if let RowInput::Selection(selection) = input {
+                scanner.with_physical_row_addr_prefilter(selection);
+            } else if let Some(expr) = &self.condition {
+                scanner.filter_expr(expr.clone());
             }
-        }
-        scanner.project_with_schema(&projection)?;
-
-        if let Some(selection) = selected_rows {
-            scanner.with_physical_row_addr_prefilter(selection);
-        } else if let Some(expr) = &self.condition {
-            scanner.filter_expr(expr.clone());
-        }
-
-        let stream = scanner
-            .try_into_dfstream(scanner.execution_options())
-            .await?;
+            scanner
+                .try_into_dfstream(scanner.execution_options())
+                .await?
+        };
 
         // Track matched row identities/addresses so we can delete them from the
         // existing fragments and carry lineage onto the rewritten fragments.
