@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 const BLOB_FILE_CLASS: &str = "org/lance/BlobFile";
 const BLOB_FILE_CTOR_SIG: &str = "()V";
-const NATIVE_BLOB: &str = "nativeBlobHandle";
+pub(crate) const NATIVE_BLOB: &str = "nativeBlobHandle";
 
 fn as_jbytes(bytes: &[u8]) -> &[jbyte] {
     // SAFETY: jbyte is i8; u8 and i8 have identical size and alignment, and
@@ -22,7 +22,7 @@ fn as_jbytes(bytes: &[u8]) -> &[jbyte] {
 }
 
 pub struct BlockingBlobFile {
-    pub(crate) inner: BlobFile,
+    pub(crate) inner: Arc<BlobFile>,
 }
 
 impl IntoJava for BlockingBlobFile {
@@ -35,7 +35,7 @@ impl IntoJava for BlockingBlobFile {
 
 impl From<BlobFile> for BlockingBlobFile {
     fn from(b: BlobFile) -> Self {
-        Self { inner: b }
+        Self { inner: Arc::new(b) }
     }
 }
 
@@ -73,7 +73,7 @@ fn inner_take_blobs<'local>(
     transform_vec(env, j_blobs)
 }
 
-fn transform_vec<'local>(
+pub(crate) fn transform_vec<'local>(
     env: &mut JNIEnv<'local>,
     vec: Vec<Option<BlockingBlobFile>>,
 ) -> Result<JObject<'local>> {

@@ -4502,6 +4502,7 @@ dependencies = [
  "lance-namespace-impls",
  "lance-select",
  "lance-table",
+ "lance-table-runtime",
  "log",
  "metrics",
  "metrics-util",
@@ -4513,6 +4514,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 
@@ -8178,6 +8180,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
