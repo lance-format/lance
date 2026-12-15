@@ -127,6 +127,26 @@ def test_bf16_pandas(provide_pandas):
     pd.testing.assert_series_equal(arr_arrow.to_pandas(), arr_pandas)
 
 
+def test_bf16_pandas_dataframe_ops(provide_pandas):
+    table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
+    df = table.to_pandas()
+
+    assert df.head(2)["x"].tolist() == [BFloat16(1.0), BFloat16(2.5)]
+    assert df.copy()["x"].tolist() == [
+        BFloat16(1.0),
+        BFloat16(2.5),
+        None,
+        BFloat16(4.0),
+    ]
+    assert df[df["i"] > 2]["x"].tolist() == [None, BFloat16(4.0)]
+    assert df.iloc[[3, 0]]["x"].tolist() == [BFloat16(4.0), BFloat16(1.0)]
+    assert df["x"].reindex([1, 5]).tolist() == [BFloat16(2.5), None]
+    assert pd.concat([df, df])["x"].tolist() == df["x"].tolist() * 2
+
+    roundtrip = pa.Table.from_pandas(df[df["i"] > 1], preserve_index=False)
+    assert roundtrip.column("x").combine_chunks() == bfloat16_array([2.5, None, 4.0])
+
+
 def test_bf16_numpy():
     import numpy as np
     from ml_dtypes import bfloat16
