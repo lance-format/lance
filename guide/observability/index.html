@@ -579,6 +579,87 @@ second; in-flight intervals contribute only after they are recorded.</p>
 in dataset mode. Both counters use the primary dataset store's labels even when
 fragments are read through additional bases, so they cannot be joined
 one-for-one with secondary-base I/O metrics.</p>
+<h2 id="cleanup-metrics">Cleanup metrics<a class="headerlink" href="#cleanup-metrics" title="Permanent link">&para;</a></h2>
+<p>Cleanup publishes one timing sample per phase and counters for the work each
+phase produces. Every run emits <code>total</code>, <code>branch_discovery</code>, <code>branch_sources</code>,
+<code>manifest_sweep</code>, and <code>delete</code>. <code>branch_lineage</code> is emitted when the dataset has
+referenced branches, and <code>cascade</code> when it has referenced branches and
+<code>clean_referenced_branches</code> is set.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>lance_cleanup_phase_duration_seconds</code></td>
+<td>histogram</td>
+<td><code>phase</code></td>
+<td>Time spent in one phase, in seconds. A phase that returns early or fails is still recorded.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_manifests_total</code></td>
+<td>counter</td>
+<td><code>outcome</code></td>
+<td>Manifests handled by the sweep, with <code>outcome</code> <code>read</code> or <code>skipped</code>. A manifest removed by a concurrent cleanup counts as skipped.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_indexes_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Index metadata entries decoded while reading manifests.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_listed_objects_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Objects returned by the managed-subtree listings.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_candidates_total</code></td>
+<td>counter</td>
+<td><code>kind</code></td>
+<td>Files classified as cleanup candidates.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_delete_requests_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Delete requests cleanup issued: one per single-file delete and one per bulk batch. A backend may split a bulk batch further.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_delete_paths_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Paths handed to delete requests.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_files_removed_total</code></td>
+<td>counter</td>
+<td><code>kind</code></td>
+<td>Files removed. A dry run reports none.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_failed_deletes_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Files cleanup failed to delete. They are counted as neither removed nor bytes removed, and the next run finds them again by listing.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_bytes_removed_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Bytes removed, including files excluded from the per-kind counts.</td>
+</tr>
+</tbody>
+</table>
+<p><code>kind</code> is <code>manifest</code>, <code>data</code>, <code>transaction</code>, <code>index</code>, <code>deletion</code>, or
+<code>temporary_manifest</code>. There is no <code>dataset</code> label, so a caller that manages
+several datasets attributes runs itself.</p>
 <h2 id="cache-metrics">Cache metrics<a class="headerlink" href="#cache-metrics" title="Permanent link">&para;</a></h2>
 <p>Cache activity metrics use bounded labels. <code>cache</code> is <code>index</code>, <code>metadata</code>, or
 <code>other</code>; <code>backend</code> is <code>quick</code>, <code>moka</code>, or <code>custom</code>. Activity series always carry
@@ -1099,6 +1180,7 @@ the total count.</p>
       <a class="ld-toc__h2" href="#scratch-spills">Scratch spills</a>
       <a class="ld-toc__h2" href="#object-store-metrics">Object store metrics</a>
       <a class="ld-toc__h2" href="#scan-metrics">Scan metrics</a>
+      <a class="ld-toc__h2" href="#cleanup-metrics">Cleanup metrics</a>
       <a class="ld-toc__h2" href="#cache-metrics">Cache metrics</a>
       <a class="ld-toc__h2" href="#memory-metrics">Memory metrics</a>
       <a class="ld-toc__h3" href="#ivf-partition-backing">IVF partition backing</a>
