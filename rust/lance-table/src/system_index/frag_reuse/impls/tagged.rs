@@ -424,7 +424,17 @@ pub(in crate::system_index::frag_reuse) fn tagged_retention(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use uuid::Uuid;
+
     use super::*;
+    use crate::format::pb::fragment_reuse_index_details as pb_fri;
+    use crate::system_index::FRAG_REUSE_INDEX_NAME;
+    use crate::system_index::frag_reuse::history::{
+        FragReuseHistory, LEGACY_VERSION_FIELD, Record as HistoryRecord, TRANSITION_FIELD,
+    };
+    use crate::system_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseVersion};
 
     fn node(
         sources: impl IntoIterator<Item = u64>,
@@ -495,15 +505,6 @@ mod tests {
                 .all(|verdict| *verdict == Some(Verdict::Pinned))
         );
     }
-
-    use std::sync::Arc;
-
-    use uuid::Uuid;
-
-    use crate::format::pb::fragment_reuse_index_details as pb_fri;
-    use crate::system_index::FRAG_REUSE_INDEX_NAME;
-    use crate::system_index::frag_reuse::history::{FragReuseHistory, Record as HistoryRecord};
-    use crate::system_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseVersion};
 
     /// Stands in for the dataset's segment usability: these fixtures mark a
     /// segment unusable by giving it details of a type no build reads.
@@ -584,12 +585,12 @@ mod tests {
         for element in elements {
             match element {
                 HistoryRecord::LegacyVersion(version) => prost::encoding::message::encode(
-                    1,
+                    LEGACY_VERSION_FIELD,
                     &pb_fri::Version::from(version),
                     &mut content,
                 ),
                 HistoryRecord::Transition(transition) => {
-                    prost::encoding::message::encode(2, transition, &mut content)
+                    prost::encoding::message::encode(TRANSITION_FIELD, transition, &mut content)
                 }
                 HistoryRecord::Uninterpretable { .. } => {
                     unreachable!("test histories hold only interpretable records")
