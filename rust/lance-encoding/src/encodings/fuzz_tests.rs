@@ -16,6 +16,12 @@ use arrow_schema::{DataType, Field};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 
+use crate::constants::{
+    STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+};
+use crate::decoder::PageEncoding;
+use crate::encodings::physical::value::ValueEncoder;
+use crate::format::metadata::page_layout::Layout;
 use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
 use lance_core::Result;
 use lance_datagen::{ArrayGenerator, ByteCount, Dimension, RowCount, Seed, array, gen_batch};
@@ -73,10 +79,34 @@ enum VariableWidthType {
 }
 
 impl EncodingTestConfig {
+    fn is_supported(&self) -> bool {
+        match (&self.encoding_type, &self.data_structure, &self.data_width) {
+            // FSL value encoders require a fixed-width leaf.
+            (_, DataStructure::FixedSizeList(_), DataWidth::Variable(_)) => false,
+            (
+                EncodingType::Miniblock,
+                DataStructure::FixedSizeList(dimension),
+                DataWidth::Fixed(FixedWidthType::FixedBinary(byte_width)),
+            ) => {
+                // Default miniblock chunks must fit at least two complete rows.
+                ValueEncoder::default_values_per_chunk(*dimension as u64 * *byte_width as u64, 1)
+                    .is_ok()
+            }
+            _ => true,
+        }
+    }
+
     /// Create field based on configuration
     fn to_field(&self, name: &str) -> Field {
         let data_type = self.to_data_type();
-        Field::new(name, data_type, self.nullable)
+        let structural_encoding = match self.encoding_type {
+            EncodingType::Miniblock => STRUCTURAL_ENCODING_MINIBLOCK,
+            EncodingType::FullZip => STRUCTURAL_ENCODING_FULLZIP,
+        };
+        Field::new(name, data_type, self.nullable).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            structural_encoding.to_string(),
+        )]))
     }
 
     /// Get the Arrow data type for this configuration
@@ -114,7 +144,7 @@ impl EncodingTestConfig {
     }
 }
 
-/// Generate all valid test configurations (excluding FSL+List combinations)
+/// Generate configurations supported by the requested structural encoding.
 fn encoding_config_strategy() -> impl Strategy<Value = EncodingTestConfig> {
     (
         prop_oneof![Just(EncodingType::Miniblock), Just(EncodingType::FullZip)],
@@ -129,18 +159,6 @@ fn encoding_config_strategy() -> impl Strategy<Value = EncodingTestConfig> {
         ],
         any::<bool>(), // nullable
     )
-        .prop_filter(
-            "Skip unsupported combinations",
-            |(_, structure, width, _)| {
-                // FSL with Variable width types is not supported by the
-                // writer: FSL blocks are compressed by the value encoder, and
-                // all of its FSL paths assume a fixed-width leaf.
-                !matches!(
-                    (structure, width),
-                    (DataStructure::FixedSizeList(_), DataWidth::Variable(_))
-                )
-            },
-        )
         .prop_map(
             |(encoding, structure, width, nullable)| EncodingTestConfig {
                 encoding_type: encoding,
@@ -149,6 +167,30 @@ fn encoding_config_strategy() -> impl Strategy<Value = EncodingTestConfig> {
                 nullable,
             },
         )
+        .prop_filter(
+            "Skip unsupported combinations",
+            EncodingTestConfig::is_supported,
+        )
+}
+
+#[rstest::rstest]
+#[case::fits_miniblock(EncodingType::Miniblock, 33, 124, true)]
+#[case::exceeds_miniblock(EncodingType::Miniblock, 33, 125, false)]
+#[case::ci_failure(EncodingType::Miniblock, 52, 82, false)]
+#[case::wide_fullzip(EncodingType::FullZip, 52, 82, true)]
+fn test_fixed_size_binary_list_config_support(
+    #[case] encoding_type: EncodingType,
+    #[case] dimension: i32,
+    #[case] byte_width: i32,
+    #[case] expected: bool,
+) {
+    let config = EncodingTestConfig {
+        encoding_type,
+        data_structure: DataStructure::FixedSizeList(dimension),
+        data_width: DataWidth::Fixed(FixedWidthType::FixedBinary(byte_width)),
+        nullable: true,
+    };
+    assert_eq!(config.is_supported(), expected);
 }
 
 fn fixed_width_strategy() -> impl Strategy<Value = FixedWidthType> {
@@ -284,12 +326,7 @@ fn test_encoding_round_trip(
                 let test_data = generate_test_data_for_config(&config, num_rows, seed)
                     .expect("Failed to generate test data");
 
-                let _field = config.to_field("test");
-
-                let mut metadata = HashMap::new();
-                if config.encoding_type == EncodingType::Miniblock {
-                    metadata.insert("encoding_hint".to_string(), "miniblock".to_string());
-                }
+                let field = config.to_field("test");
 
                 let test_cases = TestCases::default()
                     .with_encoding(encoding)
@@ -297,7 +334,12 @@ fn test_encoding_round_trip(
                     .with_range(0..num_rows.min(500) as u64)
                     .with_indices(vec![0, num_rows as u64 / 2, (num_rows - 1) as u64]);
 
-                check_round_trip_encoding_of_data(vec![test_data], &test_cases, metadata).await;
+                check_round_trip_encoding_of_data(
+                    vec![test_data],
+                    &test_cases,
+                    field.metadata().clone(),
+                )
+                .await;
             });
             Ok(())
         })
@@ -446,7 +488,7 @@ async fn test_list_dict_empty_batch() {
     check_round_trip_encoding_of_data(vec![list_array], &test_cases, HashMap::new()).await;
 }
 
-// Test all valid combinations systematically (14 combinations)
+// Test all valid combinations systematically
 // Excludes FSL with Variable width types which are not supported
 #[tokio::test]
 async fn test_all_valid_combinations() {
@@ -501,7 +543,7 @@ async fn test_all_valid_combinations() {
             DataWidth::Variable(VariableWidthType::Binary),
             false,
         ),
-        // Fixed size list types (2 combinations - only with Fixed width types)
+        // Fixed size list types (only with Fixed width types)
         // Note: FSL with Variable width types is not supported
         (
             EncodingType::Miniblock,
@@ -514,6 +556,20 @@ async fn test_all_valid_combinations() {
             DataStructure::FixedSizeList(10),
             DataWidth::Fixed(FixedWidthType::Float64),
             false,
+        ),
+        // Two rows of the first shape just fit the default miniblock budget.
+        // The wider shape from the CI failure remains supported by FullZip.
+        (
+            EncodingType::Miniblock,
+            DataStructure::FixedSizeList(33),
+            DataWidth::Fixed(FixedWidthType::FixedBinary(124)),
+            true,
+        ),
+        (
+            EncodingType::FullZip,
+            DataStructure::FixedSizeList(52),
+            DataWidth::Fixed(FixedWidthType::FixedBinary(82)),
+            true,
         ),
         // Nullable variants (4 combinations)
         (
@@ -553,9 +609,31 @@ async fn test_all_valid_combinations() {
         let test_data =
             generate_test_data_for_config(&config, 100, 42).expect("Failed to generate test data");
 
-        let test_cases = TestCases::default().with_structural_encodings();
+        let field = config.to_field("test");
+        let encoding_type = config.encoding_type;
+        let test_cases = TestCases::default()
+            .with_structural_encodings()
+            .with_verify_column_pages(Arc::new(move |columns| {
+                assert_eq!(columns.len(), 1);
+                for page in columns[0].page_infos.iter() {
+                    let layout = match &page.encoding {
+                        PageEncoding::Structural(layout) => layout.as_ref().clone(),
+                        PageEncoding::Planar(layout) => layout.dense_execution_layout().unwrap(),
+                        PageEncoding::Legacy(_) => panic!("Expected structural encoding"),
+                    };
+                    assert!(
+                        matches!(
+                            (&encoding_type, &layout.layout),
+                            (EncodingType::Miniblock, Some(Layout::MiniBlockLayout(_)))
+                                | (EncodingType::FullZip, Some(Layout::FullZipLayout(_)))
+                        ),
+                        "Expected {encoding_type:?}, got {layout:?}"
+                    );
+                }
+            }));
 
-        check_round_trip_encoding_of_data(vec![test_data], &test_cases, HashMap::new()).await;
+        check_round_trip_encoding_of_data(vec![test_data], &test_cases, field.metadata().clone())
+            .await;
     }
 }
 

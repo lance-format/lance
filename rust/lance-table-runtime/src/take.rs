@@ -27,10 +27,12 @@ use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
 use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
+use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
 
+use crate::fragment::FragmentReadContext;
 use crate::rowids::resolve_take_row_ids;
-use crate::{FileFragment, FragReadConfig, FragmentReader, Table, TableView};
+use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
 pub use offsets::row_offsets_to_row_addresses;
@@ -420,10 +422,10 @@ impl<'a> TableView<'a> {
             if let Some(io_stats) = io_stats.as_ref() {
                 io_stats.record_fragments_selected(1);
             }
-            let fragment = FileFragment::new(Arc::new(self.to_table()), metadata.clone());
-            let reader = fragment
-                .open_with_io_stats(&schema, config, io_stats)
-                .await?;
+            let read_ctx = self.read_context();
+            let reader =
+                FragmentReader::open_with_io_stats(&read_ctx, metadata, &schema, config, io_stats)
+                    .await?;
             let range = first.row_offset() as u64..last.row_offset() as u64 + 1;
             let _charge = charge_read(self.state.session.read_budget(), &reader, || {
                 vec![range.clone()]
@@ -486,8 +488,8 @@ impl<'a> TableView<'a> {
         reorder: bool,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
-        // Own each fragment for the lifetime of its buffered read.
-        let table = Arc::new(self.to_table());
+        // Share a single commit-free read context across every fragment read.
+        let read_ctx = Arc::new(self.read_context());
         let mut groups = Vec::new();
         for addresses in sorted_addrs.chunk_by(|a, b| {
             RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
@@ -504,12 +506,11 @@ impl<'a> TableView<'a> {
                     ))
                 }
             })?;
-            let fragment = FileFragment::new(table.clone(), metadata.clone());
             let offsets = addresses
                 .iter()
                 .map(|&address| RowAddress::from(address).row_offset())
                 .collect();
-            groups.push((fragment, offsets));
+            groups.push((metadata.clone(), offsets));
         }
         if let Some(io_stats) = io_stats.as_ref() {
             io_stats.record_fragments_selected(groups.len());
@@ -520,6 +521,7 @@ impl<'a> TableView<'a> {
             futures::stream::iter(groups)
                 .map(|(fragment, offsets)| {
                     read_fragment(
+                        read_ctx.clone(),
                         fragment,
                         offsets,
                         schema.clone(),
@@ -565,7 +567,8 @@ async fn charge_read(
 // Spell out the Send bound for callers buffering reads across fragments.
 #[allow(clippy::manual_async_fn)]
 fn read_fragment(
-    fragment: FileFragment,
+    read_ctx: Arc<FragmentReadContext>,
+    fragment: Fragment,
     offsets: Vec<u32>,
     schema: Arc<Schema>,
     config: FragReadConfig,
@@ -573,9 +576,9 @@ fn read_fragment(
     read_budget: Option<Arc<ReadMemoryBudget>>,
 ) -> impl Future<Output = Result<(RecordBatch, Option<Reservation>)>> + Send {
     async move {
-        let reader = fragment
-            .open_with_io_stats(&schema, config, io_stats)
-            .await?;
+        let reader =
+            FragmentReader::open_with_io_stats(&read_ctx, &fragment, &schema, config, io_stats)
+                .await?;
         let charge = charge_read(read_budget.as_ref(), &reader, || {
             bitmap_to_ranges(&offsets.iter().copied().collect())
         })

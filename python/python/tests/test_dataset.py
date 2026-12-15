@@ -11453,6 +11453,23 @@ def test_sharded_iterator_batches(tmp_path: Path):
     )
 
 
+def test_sharded_iterator_batches_with_column_expressions(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"a": range(10)}), tmp_path, max_rows_per_file=4)
+
+    shard_datast = ShardedBatchIterator(
+        ds,
+        0,
+        2,
+        columns={"a2": "a * 2"},
+        batch_size=3,
+        granularity="batch",
+    )
+    batches = list(shard_datast)
+    assert all(b.schema.names == ["a2"] for b in batches)
+    values = pa.concat_arrays([b["a2"] for b in batches]).to_pylist()
+    assert values == [2 * a for a in [0, 1, 2, 6, 7, 8]]
+
+
 def test_sharded_iterator_non_full_batch(tmp_path: Path):
     arr = pa.array(range(1186))
     tbl = pa.table({"a": arr})

@@ -565,28 +565,42 @@ impl ExternalManifestCommitHandler {
         Ok(())
     }
 
-    async fn verify_finalized_manifest_location(
-        &self,
+    fn with_verified_metadata(
+        location: ManifestLocation,
+        meta: ObjectMeta,
+    ) -> Result<ManifestLocation> {
+        if let Some(expected) = location.size {
+            Self::check_manifest_size(&location, expected, meta.size)?;
+        }
+        // A registry ETag can predate an equivalent COPY. Only the live
+        // object's generation is useful for separating cache entries.
+        Ok(ManifestLocation {
+            size: Some(meta.size),
+            e_tag: meta.e_tag,
+            last_modified: None,
+            ..location
+        })
+    }
+
+    // Only canonical keys can move between the V1 and V2 naming schemes.
+    // A different key can hold unrelated bytes of the same length.
+    async fn resolve_migrated_manifest(
         base_path: &Path,
         location: ManifestLocation,
         object_store: &dyn OSObjectStore,
     ) -> Result<ManifestLocation> {
-        let expected_size = location.size;
-        let observed = match object_store.head(&location.path).await {
-            // A registry ETag can predate an equivalent COPY. Only the live
-            // object's generation is useful for separating cache entries.
-            Ok(meta) => ManifestLocation {
-                size: Some(meta.size),
-                e_tag: meta.e_tag,
-                last_modified: None,
-                ..location
-            },
-            Err(ObjectStoreError::NotFound { .. }) => {
-                default_resolve_version(base_path, location.version, object_store).await?
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if let Some(expected) = expected_size {
+        let version = location.version;
+        if location.path != ManifestNamingScheme::V1.manifest_path(base_path, version)
+            && location.path != ManifestNamingScheme::V2.manifest_path(base_path, version)
+        {
+            return Err(Error::corrupt_file(
+                location.path,
+                format!("Registered manifest for version {version} is missing"),
+            ));
+        }
+
+        let observed = default_resolve_version(base_path, version, object_store).await?;
+        if let Some(expected) = location.size {
             // V1 fallback can return a path without size or generation. Probe it
             // for validation, retaining its uncached read semantics.
             let actual = match observed.size {
@@ -604,6 +618,21 @@ impl ExternalManifestCommitHandler {
         Ok(observed)
     }
 
+    async fn verify_finalized_manifest_location(
+        &self,
+        base_path: &Path,
+        location: ManifestLocation,
+        object_store: &dyn OSObjectStore,
+    ) -> Result<ManifestLocation> {
+        match object_store.head(&location.path).await {
+            Ok(meta) => Self::with_verified_metadata(location, meta),
+            Err(ObjectStoreError::NotFound { .. }) => {
+                Self::resolve_migrated_manifest(base_path, location, object_store).await
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn verify_finalized_manifest_location_with_tail(
         &self,
         base_path: &Path,
@@ -612,44 +641,20 @@ impl ExternalManifestCommitHandler {
     ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let expected_size = location.size;
         match read_manifest_suffix(object_store, &location.path).await? {
-            ManifestSuffixRead::Ok { meta, bytes } => {
-                let observed = ManifestLocation {
-                    size: Some(meta.size),
-                    e_tag: meta.e_tag,
-                    last_modified: None,
-                    ..location
-                };
-                if let Some(expected) = expected_size {
-                    Self::check_manifest_size(&observed, expected, meta.size)?;
-                }
-                Ok((
-                    observed,
-                    Some(PrefetchedManifestTail {
-                        bytes,
-                        expected_size,
-                    }),
-                ))
-            }
+            ManifestSuffixRead::Ok { meta, bytes } => Ok((
+                Self::with_verified_metadata(location, meta)?,
+                Some(PrefetchedManifestTail {
+                    bytes,
+                    expected_size,
+                }),
+            )),
             ManifestSuffixRead::NotFound { .. } => {
-                let observed = default_resolve_version(
+                let observed = Self::resolve_migrated_manifest(
                     base_path,
-                    location.version,
+                    location,
                     object_store.inner.as_ref(),
                 )
                 .await?;
-                if let Some(expected) = expected_size {
-                    let actual = match observed.size {
-                        Some(size) => size,
-                        None => match object_store.inner.head(&observed.path).await {
-                            Ok(meta) => meta.size,
-                            Err(ObjectStoreError::NotFound { .. }) => {
-                                return Ok((observed, None));
-                            }
-                            Err(e) => return Err(e.into()),
-                        },
-                    };
-                    Self::check_manifest_size(&observed, expected, actual)?;
-                }
                 Ok((observed, None))
             }
             ManifestSuffixRead::Fallback => {
@@ -1550,6 +1555,76 @@ mod tests {
             DataStorageFormat::new(LanceFileVersion::Stable.resolve()),
             HashMap::new(),
         )
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn missing_registered_manifest_cannot_use_a_same_named_object(
+        #[values(true, false)] latest: bool,
+        #[values(true, false)] fetch_tail: bool,
+    ) {
+        let base = Path::from("dataset");
+        let canonical = ManifestNamingScheme::V2.manifest_path(&base, 1);
+        let registered = ManifestNamingScheme::V2.manifest_path(&base.clone().join("catalog"), 1);
+        let registry = Arc::new(TestExternalManifestStore::new(false));
+        registry
+            .put_if_not_exists(base.as_ref(), 1, registered.as_ref(), 4, None)
+            .await
+            .unwrap();
+        let handler = ExternalManifestCommitHandler {
+            external_manifest_store: registry,
+        };
+        let mut objects = ObjectStore::memory();
+        objects
+            .put_payload(&canonical, b"old!".as_slice().into())
+            .await
+            .unwrap();
+        let mut policy = ProxyObjectStorePolicy::new();
+        let expected = registered.clone();
+        policy.set_before_policy(
+            "only the registered key",
+            Arc::new(move |_, path| {
+                assert_eq!(path, &expected);
+                Ok(())
+            }),
+        );
+        objects.inner = Arc::new(ProxyObjectStore::new(
+            objects.inner.clone(),
+            Arc::new(Mutex::new(policy)),
+        ));
+        let resolve = || async {
+            if latest {
+                handler
+                    .resolve_latest_location_with_tail(&base, &objects, &|_| fetch_tail)
+                    .await
+            } else {
+                handler
+                    .resolve_version_location_with_tail(&base, 1, &objects, fetch_tail)
+                    .await
+            }
+        };
+        let err = resolve().await.unwrap_err();
+        assert!(
+            matches!(&err, Error::CorruptFile { path, .. } if path == &registered),
+            "{err}"
+        );
+        assert!(err.to_string().contains("version 1"), "{err}");
+
+        objects
+            .put_payload(&registered, b"new!".as_slice().into())
+            .await
+            .unwrap();
+        let (location, tail) = resolve().await.unwrap();
+        assert_eq!(location.path, registered);
+        assert_eq!(location.size, Some(4));
+        assert_eq!(
+            location.e_tag,
+            objects.stat(&registered).await.unwrap().e_tag
+        );
+        assert_eq!(
+            tail.as_ref().map(|t| t.bytes.as_ref()),
+            fetch_tail.then_some(b"new!".as_slice())
+        );
     }
 
     #[tokio::test]

@@ -42,8 +42,8 @@ use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::frag_reuse::FragReuseActionInputs;
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
-    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, advance_compacted_sstables,
-    check_distinct_compacted_shards, load_mem_wal_index_details,
+    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, UnsupportedSchemaChange,
+    advance_compacted_sstables, check_distinct_compacted_shards, load_mem_wal_index_details,
     mem_wal_index_position_for_progress, new_mem_wal_index_meta,
 };
 use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
@@ -126,6 +126,12 @@ impl Transaction {
             state
                 .apply_step(user_step)
                 .map_err(|error| error.in_step(step))?;
+        }
+        if state.mem_wal_segments_before.is_some()
+            && let Some(change) =
+                UnsupportedSchemaChange::between(&current_manifest.schema, &state.schema)
+        {
+            return Err(ApplyError::rejected(change.message()));
         }
 
         state.finish(

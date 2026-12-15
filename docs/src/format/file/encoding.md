@@ -1337,30 +1337,34 @@ length is invalid. With `t = 0` the buffer ends after the complete groups.
 
 ### Pcodec
 
-Pcodec (pco) is a lossless compressor for numerical sequences. It is used in the mini-block context of the
-unstable Lance 2.3 format for float16, float32 and float64 values and for fixed-size lists of them, such as
-vectors sampled over time. It is not transparent, so it cannot be used in the full zip context.
+Pcodec (pco) compresses numeric sequences losslessly in unstable Lance 2.3 MiniBlock pages.
+It accepts signed and unsigned integers of 8, 16, 32 or 64 bits, float16, float32, float64,
+dates, times, timestamps, durations, Decimal128, Decimal256 and fixed-size lists of these types.
 
-The `Pcodec` message wraps the uncompressed layout of the values: a `Flat` leaf of 16 (float16), 32 (float32) or
-64 (float64) bits without buffer compression, optionally inside one or more `FixedSizeList` layers without item
-validity. Let `d` be the product of the list dimensions, or 1 for a bare `Flat` leaf. Each chunk has a single
-buffer. For a chunk of `n` values (`n * d` items), the writer:
+The `Pcodec` message describes the uncompressed layout with a plain `Flat` leaf of the item's
+uncompressed bit width, optionally inside one or more `FixedSizeList` layers without item validity.
+Each MiniBlock chunk contains one buffer. The writer converts each item to words as follows.
 
-1. Transposes the items to item-major order: item `j` of value `i` moves to position `j * n + i`. Each list
-   position then forms one contiguous sequence of `n` numbers, which compresses far better than the interleaved
-   row-major order.
-2. Compresses the `n * d` numbers as one pco standalone file (standalone version 3, format version 4.1, as
-   written by pco 1.0), following the [pco format specification](https://github.com/pcodec/pcodec/blob/v1.0.4/docs/format.md).
-   The file records its own number type, mode, delta encoding and bins, so the chunk is self-describing.
+- Integers and floats retain their width and number type.
+- Dates, times, timestamps and durations use their stored signed 32-bit or 64-bit counts.
+- Decimal128 and Decimal256 use two and four signed 64-bit words respectively, in order from
+  least to most significant. The split preserves each bit. Scale, precision, time unit and
+  time zone remain in the field schema.
 
-The reader decompresses the buffer into exactly `n * d` numbers, fails if the file holds any other count, and
-reverses the transpose. Decoding is bit-exact, including NaN payloads and signed zeros.
+Let `d` be the number of words per item multiplied by all list dimensions. For a chunk of `n`
+values, the writer transposes the words from position `i * d + j` to `j * n + i`. It compresses the
+`n * d` words as one [pco standalone file](https://github.com/pcodec/pcodec/blob/v1.0.4/docs/format.md)
+(standalone version 3, format version 4.1) with a uniform number type. For decimals, each sequence
+of `n` words at a given position forms a separate pco chunk with its own bins and delta model.
 
-The writer sizes chunks by uncompressed bytes rather than the usual compressed mini-block budget: each chunk
-holds the largest power of two number of values whose uncompressed size is at most 32KiB, capped at the
-maximum number of mini-block values, and never fewer than two values: only the final chunk of a page may
-hold a single value. pco stores bins and delta state per chunk, so it needs a few hundred
-numbers per list position to amortize that metadata. A random read of one value decodes one chunk.
+The reader checks the uniform type against the leaf width, requiring signed 64-bit words for
+128-bit and 256-bit leaves. It decodes exactly `n * d` words and reverses the transpose. This
+preserves every bit, including NaN payloads and signed zeros.
+
+By default, the writer chooses the largest power-of-two count of complete values that fits
+32 KiB uncompressed, capped at the MiniBlock value limit (default 4,096) with a minimum of two
+values per non-final chunk. An explicit `lance-encoding:minichunk-size` uses the
+[MiniBlock chunk size](#miniblock-chunk-size) rules below. A random read decodes one chunk.
 
 Pcodec is selected only when a field requests it with `lance-encoding:compression=pcodec`. Such a field is not
 dictionary encoded, since pcodec stores repeated values cheaply. Values wider than the mini-block threshold and
@@ -1452,7 +1456,7 @@ The `lance-encoding:compression` setting enables general-purpose compression alg
 - **`zstd`**: High compression ratios with configurable levels (0-22). Better compression than LZ4 but slower.
 - **`none`**: No general compression applied (default).
 - **`fsst`**: Fast Static Symbol Table compression for string data.
-- **`pcodec`**: Pcodec for float16/float32/float64 values and fixed-size lists of them (unstable 2.3 format only). See
+- **`pcodec`**: Pcodec for numeric and temporal values and fixed-size lists of them (unstable 2.3 only). See
   the Pcodec section above. It accepts `lance-encoding:compression-level` from 0 to 12 (default 8).
 
 General compression is applied on top of other encoding techniques (RLE, BSS, bitpacking, etc.) to further reduce
@@ -1474,8 +1478,9 @@ is typically less affected by the compression level.
 #### MiniBlock Chunk Size
 
 Lance 2.2 and later apply `lance-encoding:minichunk-size` to flat fixed-width,
-plain fixed-size-list, and byte-stream-split MiniBlock values. Set it on the
-field that owns the value buffers. For a variable-length list, this is the
+plain fixed-size-list, and byte-stream-split MiniBlock values. Unstable 2.3 also
+applies it to Pcodec. Set it on the field that owns the value buffers.
+For a variable-length list, this is the
 leaf item field, such as the `int64` item of `struct<value: list<int64>>`.
 A fixed-size list stored as one value takes the option on the fixed-size-list
 field.
@@ -1491,7 +1496,7 @@ to fit repetition and definition levels. The 32,768-value cap limits flat
 
 For an explicit `zstd` or `lz4` request, the writer gives an incompatible
 automatic inline bitpacking or ALP chunk size lower priority. Explicit ALP
-and Pcodec requests retain their codec-specific chunk sizing. Automatic RLE
+requests retain their codec-specific chunk sizing. Automatic RLE
 with only singleton runs also yields when its chunk size conflicts with the
 target. RLE with repeated values, dictionaries, and FullZip keep their own
 sizing policies. An unset target uses the selected codec's default.

@@ -11,9 +11,8 @@
 //!
 //! The wire format and the reasoning behind it live in
 //! `protos/transaction/actions.proto`; the two definitions must stay in step.
-//! Every action the specification defines is implemented here, so the two
-//! vocabularies coincide -- an action a newer Lance writes is rejected on
-//! load rather than skipped.
+//! Actions without runtime support, including ones written by a newer Lance,
+//! are rejected on load rather than skipped.
 //!
 //! Each action lives in its own module and owns everything about itself: its
 //! definition, how it is applied, which parts it touches, and its wire
@@ -151,7 +150,7 @@ pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
 pub use footprint::{
-    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict, Window,
 };
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
@@ -168,6 +167,7 @@ pub use update_compacted_sstables::UpdateCompactedSsTables;
 use apply::ApplyResult;
 use lance_core::FieldId;
 use lance_core::deepsize::DeepSizeOf;
+use std::collections::HashSet;
 
 /// A reference to a counter-allocated fragment id or base id that may not have
 /// been assigned yet. Field ids use [`FieldRef`].
@@ -355,6 +355,32 @@ impl CompositeOperation {
     /// Every action in every step, in application order.
     pub fn iter_actions(&self) -> impl Iterator<Item = &Action> {
         self.steps.iter().flat_map(|step| step.actions.iter())
+    }
+
+    /// Unbind `dropped_fields`, those a compatible check found removed since
+    /// this operation read (see [`Rebase`]), from the files of fragments it
+    /// mints, removing any file left binding nothing.
+    ///
+    /// A drop tombstones the field out of every fragment it finds, so the new
+    /// fragments end up as the drop would have left them, and as a legacy
+    /// `Append` landing over a `Project` leaves them. The column written for
+    /// the field stays in the file, unread. Fields dropped from committed
+    /// fragments are no concern of this: writing one conflicts.
+    pub fn forget_dropped_fields(&mut self, dropped_fields: &HashSet<i32>) {
+        if dropped_fields.is_empty() {
+            return;
+        }
+        let dropped = |field: &FieldRef| {
+            field
+                .committed()
+                .is_some_and(|id| dropped_fields.contains(&id))
+        };
+        for step in &mut self.steps {
+            step.actions.retain_mut(|action| match action {
+                Action::AddDataFile(file) => file.forget_dropped(dropped),
+                _ => true,
+            });
+        }
     }
 }
 

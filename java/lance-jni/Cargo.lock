@@ -4055,6 +4055,7 @@ dependencies = [
  "lance-table-runtime",
  "lance-tokenizer",
  "log",
+ "metrics",
  "moka",
  "num-traits",
  "object_store 0.14.2",

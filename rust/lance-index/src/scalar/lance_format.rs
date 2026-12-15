@@ -171,6 +171,18 @@ impl LanceIndexStore {
         ))
     }
 
+    /// Lifetime-safe storage binding identity for independently cached index payloads:
+    /// matches `is_same_storage_binding` (`Arc::ptr_eq(&object_store) && index_dir == index_dir`)
+    /// while returning a `Weak<ObjectStore>` guard that reserves the `ArcInner` address against
+    /// allocator reuse (ABA) for as long as the cached value remains resident.
+    pub(crate) fn cache_binding_identity(&self) -> (usize, std::sync::Weak<ObjectStore>, String) {
+        (
+            Arc::as_ptr(&self.object_store) as usize,
+            Arc::downgrade(&self.object_store),
+            self.index_dir.to_string(),
+        )
+    }
+
     /// Create a new index store at the given directory
     pub fn new(
         object_store: Arc<ObjectStore>,
