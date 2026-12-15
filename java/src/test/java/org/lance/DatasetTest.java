@@ -1842,6 +1842,69 @@ public class DatasetTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testWriteDictionaryFragments(boolean supplySchema, @TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("dictionary").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      writeDictionaryDataset(allocator, path);
+      try (Dataset original = Dataset.open(path, allocator)) {
+        List<FragmentMetadata> fragments = new ArrayList<>();
+        try (LanceScanner scanner = original.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          WriteFragmentBuilder writer =
+              Fragment.write()
+                  .datasetUri(path)
+                  .allocator(allocator)
+                  .mode(WriteParams.WriteMode.APPEND);
+          if (supplySchema) {
+            writer.schema(original.getLanceSchema());
+          }
+          while (reader.loadNextBatch()) {
+            fragments.addAll(writer.data(reader.getVectorSchemaRoot(), reader).execute());
+          }
+        }
+        try (SourcedTransaction txn =
+                original
+                    .newTransactionBuilder()
+                    .operation(Append.builder().fragments(fragments).build())
+                    .build();
+            Dataset appended = txn.commit()) {
+          assertEquals(8, appended.countRows());
+          assertEquals(4, appended.countRows("category = 'red'"));
+          assertEquals(2, appended.countRows("plain = 2 AND category = 'blue'"));
+          assertEquals(2, appended.countRows("plain = 4 AND category IS NULL"));
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testFragmentRequiresDictionaryProvider(boolean supplyEmptyProvider, @TempDir Path tempDir) {
+    ArrowType.Int int16 = new ArrowType.Int(16, true);
+    DictionaryEncoding encoding = new DictionaryEncoding(42, false, int16);
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider empty =
+            new DictionaryProvider.MapDictionaryProvider();
+        VectorSchemaRoot root =
+            VectorSchemaRoot.of(
+                new SmallIntVector("plain", allocator),
+                new SmallIntVector("category", new FieldType(true, int16, encoding), allocator))) {
+      WriteFragmentBuilder writer =
+          Fragment.write().datasetUri(tempDir.toString()).allocator(allocator);
+      if (supplyEmptyProvider) {
+        writer.data(root, empty);
+      } else {
+        writer.data(root);
+      }
+      IllegalArgumentException error =
+          assertThrows(IllegalArgumentException.class, writer::execute);
+      assertTrue(error.getMessage().contains("dictionary ID 42"));
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
   @Test
   void testDictionarySchemaOverride(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("source").toString();
