@@ -9,11 +9,13 @@
 //! must be set together. Every non-null row must set exactly one of `data` and `uri`. File-level
 //! blob preparation produces a kind-aware writer intermediate with `blob_id` and range fields.
 //!
-//! Managed blob writes and compaction reuse are opt-in. Set Arrow schema metadata
-//! `lance.blob.managed` to `true` to enable them. Committing this opt-in
-//! permanently requires Managed-aware readers and maintenance clients. Without
-//! this metadata, logical writes use Inline, Packed, and Dedicated descriptors;
-//! prepared Managed descriptors are rejected.
+//! Managed blob writes and compaction reuse are enabled by default for file
+//! versions 2.2 and later. Publishing a new Blob v2 data file activates
+//! `FLAG_MANAGED_BLOBS`, which permanently requires Managed-aware readers and
+//! maintenance clients. Set Arrow schema metadata `lance.blob.managed` to
+//! `false` to opt out and keep Inline, Packed, and Dedicated sidecars (prepared
+//! Managed descriptors are rejected while opted out); setting `true` explicitly
+//! activates the table flag immediately even without new blob files.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -1286,13 +1288,14 @@ impl ManagedBlobWriter {
     ///
     /// [`Self::finish`] returns [`BlobDescriptor::Managed`] values. Reuse each
     /// descriptor in a [`BlobDescriptorArrayBuilder`] for as many rows as needed,
-    /// including across file splits. Commit with schema metadata
-    /// `lance.blob.managed=true`. Finish the upload before committing references;
-    /// retain a referencing snapshot if concurrent cleanup can retire them.
-    /// Uncommitted objects follow the normal unverified-object cleanup policy.
+    /// including across file splits. Managed blobs are enabled by default (do not
+    /// set schema metadata `lance.blob.managed=false`). Finish the upload before
+    /// committing references; retain a referencing snapshot if concurrent cleanup
+    /// can retire them. Uncommitted objects follow the normal unverified-object
+    /// cleanup policy.
     ///
     /// ```
-    /// # use std::{collections::HashMap, sync::Arc};
+    /// # use std::sync::Arc;
     /// # use arrow_array::{RecordBatch, RecordBatchIterator};
     /// # use arrow_schema::Schema;
     /// # use lance_core::Result;
@@ -1312,9 +1315,7 @@ impl ManagedBlobWriter {
     /// let mut builder = BlobDescriptorArrayBuilder::new("blob");
     /// builder.extend(vec![references[0].clone(); 4])?;
     /// let (field, array) = builder.finish()?.into_parts();
-    /// let schema = Arc::new(Schema::new_with_metadata(
-    ///     vec![field], HashMap::from([("lance.blob.managed".into(), "true".into())]),
-    /// ));
+    /// let schema = Arc::new(Schema::new(vec![field]));
     /// let batch = RecordBatch::try_new(schema.clone(), vec![array])?;
     /// let table = InsertBuilder::new(uri)
     ///     .with_params(&WriteParams {

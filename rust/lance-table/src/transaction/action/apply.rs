@@ -25,12 +25,11 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_paired_feature_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions, apply_index_object_metadata_flag,
+    apply_managed_blobs_feature_flag, apply_zone_write_seeds_version_config,
+    inherit_sticky_feature_flags, settings_with_prefix, validate_auto_cleanup_config,
+    validate_non_reusable_field_id_flags, validate_paired_feature_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
@@ -923,10 +922,8 @@ impl WorkingManifest {
         apply_range_segments(&mut manifest, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
         // A value the set wrote was checked when its ConfigUpdate applied.
-        if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Internal)? {
-            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
-        }
+        apply_managed_blobs_feature_flag(&mut manifest, Some(current_manifest), true)
+            .map_err(ApplyError::Internal)?;
         apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
             .map_err(ApplyError::rejection)?;
 
@@ -2234,8 +2231,8 @@ fn load_mem_wal_details(
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS,
-        FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
+        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MANAGED_BLOBS, FLAG_MIXED_DATA_FILE_VERSIONS,
+        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::format::{DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
@@ -3380,6 +3377,15 @@ mod tests {
 
         assert_ne!(manifest.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
         assert_ne!(manifest.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+
+        // Non-Blob tables do not activate FLAG_MANAGED_BLOBS on unrelated metadata edits.
+        let untouched = apply(
+            &backed_manifest(),
+            vec![set_schema_metadata("note", "unrelated")],
+        )
+        .unwrap();
+        assert_eq!(untouched.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        assert_eq!(untouched.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
 
         let error = apply(
             &backed_manifest(),

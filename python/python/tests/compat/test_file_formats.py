@@ -179,16 +179,21 @@ class ManagedBlobCompatibility:
     def __init__(self, path: Path):
         self.path = path
 
-    def create(self):
+    def create(self, *, managed: bool | None = None):
         field = lance.blob_field("blob").with_metadata(
             {
                 "lance-encoding:blob-inline-size-threshold": "8",
                 "lance-encoding:blob-dedicated-size-threshold": "24",
             }
         )
+        metadata = (
+            None
+            if managed is None
+            else {"lance.blob.managed": "true" if managed else "false"}
+        )
         table = pa.Table.from_arrays(
             [lance.blob_array([b"p" * 16, b"d" * 32, None, b""])],
-            schema=pa.schema([field]),
+            schema=pa.schema([field], metadata=metadata),
         )
         lance.write_dataset(
             table,
@@ -205,6 +210,20 @@ class ManagedBlobCompatibility:
             row["blob"]["kind"] if row["blob"] else None
             for row in dataset.to_table().to_pylist()
         ] == [1, 2, None, 0]
+
+    def check_managed(self):
+        dataset = lance.dataset(self.path)
+        assert dataset.count_rows() == 4
+        assert [
+            row["blob"]["kind"] if row["blob"] else None
+            for row in dataset.to_table().to_pylist()
+        ] == [4, 4, None, 0]
+        assert dataset.to_table(blob_handling="all_binary")["blob"].to_pylist() == [
+            b"p" * 16,
+            b"d" * 32,
+            None,
+            b"",
+        ]
 
     def check_fenced(self):
         with pytest.raises(ValueError, match="cannot be read by this version"):
@@ -229,11 +248,11 @@ class ManagedBlobCompatibility:
 
 @pytest.mark.compat
 @pytest.mark.parametrize("version", ["11.0.0", "13.0.0"])
-def test_default_blob_writes_and_compaction_remain_compatible(
+def test_opted_out_blob_writes_and_compaction_remain_compatible(
     venv_factory, tmp_path, version
 ):
     case = ManagedBlobCompatibility(tmp_path / "blobs.lance")
-    case.create()
+    case.create(managed=False)
     released = venv_factory.get_venv(version)
     released.execute_method(case, "check_unflagged")
     dataset = lance.dataset(case.path)
@@ -241,6 +260,24 @@ def test_default_blob_writes_and_compaction_remain_compatible(
         target_rows_per_fragment=100, data_storage_version="2.2"
     )
     released.execute_method(case, "check_unflagged")
+    released.execute_method(case, "write_config")
+    assert lance.dataset(case.path).count_rows() == 4
+
+
+@pytest.mark.compat
+@pytest.mark.parametrize("version", ["14.0.0", "15.0.0"])
+def test_default_managed_blob_writes_and_compaction_remain_compatible(
+    venv_factory, tmp_path, version
+):
+    case = ManagedBlobCompatibility(tmp_path / "blobs.lance")
+    case.create()
+    released = venv_factory.get_venv(version)
+    released.execute_method(case, "check_managed")
+    dataset = lance.dataset(case.path)
+    dataset.optimize.compact_files(
+        target_rows_per_fragment=100, data_storage_version="2.2"
+    )
+    released.execute_method(case, "check_managed")
     released.execute_method(case, "write_config")
     assert lance.dataset(case.path).count_rows() == 4
 
@@ -254,8 +291,6 @@ def test_managed_blob_activation_and_restore_fence(venv_factory, tmp_path, versi
     dataset = lance.dataset(case.path)
     dataset.update_config({"test": "metadata-only"})
     released.execute_method(case, "check_unflagged")
-    dataset.update_schema_metadata({"lance.blob.managed": "true"})
-    released.execute_method(case, "check_fenced")
     dataset.optimize.compact_files(
         target_rows_per_fragment=100, data_storage_version="2.2"
     )

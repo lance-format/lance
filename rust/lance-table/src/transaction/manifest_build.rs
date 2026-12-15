@@ -12,15 +12,14 @@
 
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS,
+    INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
+    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
+    apply_local_fragment_alias_flag, apply_managed_blobs_feature_flag,
     apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
     ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
-    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
-    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    settings_with_prefix, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -2265,10 +2264,11 @@ impl Transaction {
             manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
         }
 
-        if managed_blobs_enabled(&manifest.schema)? {
-            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
-        }
+        apply_managed_blobs_feature_flag(
+            &mut manifest,
+            current_manifest,
+            !matches!(self.operation, Operation::Restore { .. }),
+        )?;
 
         apply_zone_write_seeds_version_config(
             &mut manifest,

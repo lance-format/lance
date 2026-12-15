@@ -257,7 +257,7 @@ pub async fn preserve_managed_descriptors(
 mod tests {
     use super::*;
 
-    use crate::dataset::blob::test_util::managed_blob_schema;
+    use crate::dataset::blob::test_util::{managed_blob_schema, unmanaged_blob_schema};
     use crate::{
         Dataset,
         blob::{BlobArrayBuilder, blob_field},
@@ -313,9 +313,9 @@ mod tests {
             ),
         ]));
         let schema = Arc::new(if enabled {
-            managed_blob_schema(vec![field])
-        } else {
             Schema::new(vec![field])
+        } else {
+            unmanaged_blob_schema(vec![field])
         });
         let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
         let dataset = Arc::new(

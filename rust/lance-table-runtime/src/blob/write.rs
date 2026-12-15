@@ -1061,7 +1061,7 @@ impl BlobPreprocessor {
                         && self.managed_base.is_none()
                     {
                         return Err(Error::invalid_input(format!(
-                            "Managed blob field '{}' row {row} requires schema metadata {}=true",
+                            "Managed blob field '{}' row {row} requires managed blobs to be enabled (schema metadata {} must not be false)",
                             field.name(),
                             MANAGED_BLOBS_META_KEY,
                         )));

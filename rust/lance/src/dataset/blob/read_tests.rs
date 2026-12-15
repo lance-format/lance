@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::test_util::managed_blob_schema;
+use super::test_util::{managed_blob_schema, unmanaged_blob_schema};
 use crate::{
     Dataset,
     blob::{BlobArrayBuilder, BlobDescriptorArrayBuilder, ManagedBlobWriter, blob_field},
@@ -244,6 +244,7 @@ async fn test_blob_v1_files_read_source_base_after_shallow_clone() {
 #[case::inline(BlobKind::Inline, 1024 * 1024, 1024 * 1024)]
 #[case::packed(BlobKind::Packed, 0, 1024 * 1024)]
 #[case::dedicated(BlobKind::Dedicated, 0, 1)]
+#[case::managed(BlobKind::Managed, 0, 1024 * 1024)]
 #[tokio::test]
 async fn test_read_blob_ranges_avoids_whole_value_read_amplification_end_to_end(
     #[case] kind: BlobKind,
@@ -270,7 +271,11 @@ async fn test_read_blob_ranges_avoids_whole_value_read_amplification_end_to_end(
         inline_threshold.to_string(),
     );
     blob_field = blob_field.with_metadata(metadata);
-    let schema = Arc::new(Schema::new(vec![blob_field]));
+    let schema = Arc::new(if kind == BlobKind::Managed {
+        Schema::new(vec![blob_field])
+    } else {
+        unmanaged_blob_schema(vec![blob_field])
+    });
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![Arc::new(blob_builder.finish().unwrap())],

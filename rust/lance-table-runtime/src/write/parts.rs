@@ -71,10 +71,10 @@ impl Table {
 
     /// Encode one managed part and return its serializable description.
     ///
-    /// Lance generates a unique staging name in the target's base. With schema
-    /// metadata `lance.blob.managed=true`, Managed Blob payloads use independent
-    /// `_blobs/<uuid>.blob` objects in that base. Otherwise payloads use sidecars
-    /// addressed relative to the final data file. Every
+    /// Lance generates a unique staging name in the target's base. By default
+    /// (unless schema metadata sets `lance.blob.managed=false`), Managed Blob
+    /// payloads use independent `_blobs/<uuid>.blob` objects in that base.
+    /// Otherwise payloads use sidecars addressed relative to the final data file. Every
     /// non-empty logical Inline value is spilled so final concatenation never
     /// copies Blob payload bytes. Managed parts accept `blob_ids=None`; only
     /// file-relative sidecars require disjoint reservations. Supplied ranges

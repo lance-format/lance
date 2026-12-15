@@ -3432,11 +3432,17 @@ mod tests {
         let options = BlobFieldOptions::default()
             .with_inline_size_threshold(4)
             .with_dedicated_size_threshold(NonZeroUsize::new(16).unwrap());
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("src", DataType::LargeBinary, true),
-            blob_field_with_options("payload", true, options),
-        ]));
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("src", DataType::LargeBinary, true),
+                blob_field_with_options("payload", true, options),
+            ],
+            std::collections::HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        ));
         let original = |id: i64| format!("orig-{id}").into_bytes();
         let mut blobs = BlobArrayBuilder::new(4);
         for id in 0..4 {

@@ -574,8 +574,8 @@ impl LanceFileSession {
     ///
     /// Open the session at the table root, or at a registered base's root and
     /// pass its ``base_id``. Finish the upload before writing its descriptors
-    /// with ``lance.write_dataset`` and schema metadata
-    /// ``lance.blob.managed=true``. Reuse descriptors with
+    /// with ``lance.write_dataset`` (unless the table opted out with
+    /// ``lance.blob.managed=false``). Reuse descriptors with
     /// ``BlobDescriptorArrayBuilder.append`` to share payloads across rows and
     /// fragments. This does not register bases or commit a dataset version.
     #[pyo3(signature=(*, base_id=None))]

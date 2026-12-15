@@ -4,7 +4,7 @@
 use crate::dataset::blob::test_util::{
     BlobTestFixture, TrackedExternalBlob, complete_blob_v2_array, complete_blob_v2_field,
     create_multi_base_blob_v2_fixture, managed_blob_schema, nested_blob_v2_batch,
-    nested_blob_v2_batch_with_field,
+    nested_blob_v2_batch_with_field, unmanaged_blob_schema,
 };
 use crate::dataset::blob::{BlobFile, BlobRangeRequest, BlobReadRange};
 use crate::utils::test::AmbiguousCommitHandler;
@@ -584,9 +584,9 @@ async fn managed_prepared_write_validates_registered_base(
         (field, values)
     };
     let schema = Arc::new(if enabled {
-        managed_blob_schema(vec![field])
-    } else {
         Schema::new(vec![field])
+    } else {
+        unmanaged_blob_schema(vec![field])
     });
     let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
     let result = Dataset::write(
@@ -607,7 +607,7 @@ async fn managed_prepared_write_validates_registered_base(
         let message = if enabled {
             "unknown base_id"
         } else {
-            "lance.blob.managed=true"
+            "requires managed blobs to be enabled"
         };
         assert!(error.to_string().contains(message), "{error}");
     } else {
@@ -663,7 +663,7 @@ async fn managed_compaction_preserves_sidecars_after_source_gc(
         ),
     ]));
     field = field.with_metadata(metadata);
-    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let schema = Arc::new(Schema::new(vec![field]));
     let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
     let old_data = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
     let mut dataset = if released {
@@ -674,10 +674,6 @@ async fn managed_compaction_preserves_sidecars_after_source_gc(
             .await
             .unwrap();
         assert!(!dataset.manifest.has_managed_blobs());
-        dataset
-            .update_schema_metadata([(MANAGED_BLOBS_META_KEY, "true")])
-            .await
-            .unwrap();
         dataset
     } else {
         Dataset::write(
@@ -852,9 +848,9 @@ async fn managed_flag_survives_restore_of_unflagged_snapshot() {
 #[case::append(WriteMode::Append)]
 #[case::overwrite(WriteMode::Overwrite)]
 #[tokio::test]
-async fn managed_flag_activates_only_on_opted_in_blob_write(
+async fn managed_flag_activates_on_default_or_opted_in_blob_write(
     #[case] mode: WriteMode,
-    #[values(false, true)] enabled: bool,
+    #[values(None, Some("false"), Some("true"))] setting: Option<&str>,
     #[values(6, 16, 32)] size: usize,
 ) {
     let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
@@ -865,14 +861,16 @@ async fn managed_flag_activates_only_on_opted_in_blob_write(
     assert_eq!(dataset.manifest.fragments[0].files, files);
     assert!(dataset.manifest.fragments[0].deletion_file.is_some());
 
-    dataset
-        .update_schema_metadata([(
-            MANAGED_BLOBS_META_KEY,
-            if enabled { "true" } else { "false" },
-        )])
-        .await
-        .unwrap();
-    assert_eq!(dataset.manifest.has_managed_blobs(), enabled);
+    if let Some(value) = setting {
+        dataset
+            .update_schema_metadata([(MANAGED_BLOBS_META_KEY, value)])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        dataset.manifest.has_managed_blobs(),
+        setting == Some("true")
+    );
     let metadata = dataset.schema().field("blob").unwrap().metadata.clone();
     let schema = Arc::new(Schema::new_with_metadata(
         vec![blob_field("blob", true).with_metadata(metadata)],
@@ -894,7 +892,7 @@ async fn managed_flag_activates_only_on_opted_in_blob_write(
     .await
     .unwrap();
     let flag = FLAG_MANAGED_BLOBS;
-    let expected_flags = if enabled { flag } else { 0 };
+    let expected_flags = if setting != Some("false") { flag } else { 0 };
     assert_eq!(dataset.manifest.reader_feature_flags & flag, expected_flags);
     assert_eq!(dataset.manifest.writer_feature_flags & flag, expected_flags);
     let mut scan = dataset.scan();
@@ -908,11 +906,15 @@ async fn managed_flag_activates_only_on_opted_in_blob_write(
 
 #[rstest]
 #[tokio::test]
-async fn blob_compaction_does_not_enable_managed_by_default(
+async fn blob_compaction_respects_managed_opt_out(
     #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
 ) {
     let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset
+        .update_schema_metadata([(MANAGED_BLOBS_META_KEY, "false")])
+        .await
+        .unwrap();
     crate::dataset::optimize::compact_files(
         &mut dataset,
         crate::dataset::optimize::CompactionOptions {
@@ -1153,9 +1155,10 @@ async fn managed_clone_preserves_existing_retention_contract(
         .take_blobs_by_indices(&(0..num_rows as u64).collect::<Vec<_>>(), "blob")
         .await
         .unwrap();
+    let managed_enabled = opt_in != Some("false");
     let mut expected = vec![
         (
-            if deep || opt_in == Some("true") {
+            if deep || managed_enabled {
                 BlobKind::Managed
             } else {
                 BlobKind::Packed
@@ -1168,7 +1171,7 @@ async fn managed_clone_preserves_existing_retention_contract(
     if opt_in != Some("true") {
         expected.extend([
             (
-                if deep && registered {
+                if managed_enabled || (deep && registered) {
                     BlobKind::Managed
                 } else {
                     BlobKind::Packed
@@ -1176,7 +1179,7 @@ async fn managed_clone_preserves_existing_retention_contract(
                 payload.as_slice(),
             ),
             (
-                if deep && registered {
+                if managed_enabled || (deep && registered) {
                     BlobKind::Managed
                 } else {
                     BlobKind::Dedicated
@@ -3974,7 +3977,7 @@ async fn write_blob_v2_payloads(
         BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
         dedicated_threshold.to_string(),
     );
-    let schema = Arc::new(Schema::new(vec![field.with_metadata(metadata)]));
+    let schema = Arc::new(unmanaged_blob_schema(vec![field.with_metadata(metadata)]));
     let batch = RecordBatch::try_new(schema.clone(), vec![blob_builder.finish().unwrap()]).unwrap();
     let dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
@@ -5012,6 +5015,14 @@ async fn test_deep_clone_preserves_registered_external_blob_bases() {
     );
     let (schema, batch) =
         nested_blob_v2_batch_with_field(complete_blob_v2_field("blob", true), values);
+    let schema = Arc::new(unmanaged_blob_schema(
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect(),
+    ));
+    let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec()).unwrap();
     let mut source = Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
         &source_uri,
@@ -5448,7 +5459,7 @@ async fn test_blob_v2_external_ingest_respects_inline_threshold() {
         "1024".to_string(),
     );
     field = field.with_metadata(metadata);
-    let schema = Arc::new(Schema::new(vec![field]));
+    let schema = Arc::new(unmanaged_blob_schema(vec![field]));
     let batch = RecordBatch::try_new(schema.clone(), vec![blob_array]).unwrap();
     let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
 
@@ -6284,9 +6295,9 @@ async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: 
         .filter(|row| kind(*row) == BlobKind::Inline)
         .count();
     let metadata = if managed {
-        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())])
-    } else {
         HashMap::new()
+    } else {
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())])
     };
     let field = blob_field("blob", true);
     let mut field_metadata = field.metadata().clone();

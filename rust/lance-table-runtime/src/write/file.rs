@@ -26,7 +26,9 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Writer;
 use lance_io::utils::CachedFileSize;
 use lance_table::{
-    feature_flags::managed_blobs_enabled, format::DataFile, io::manifest::ManifestDescribing,
+    feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled},
+    format::DataFile,
+    io::manifest::ManifestDescribing,
 };
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
@@ -900,19 +902,32 @@ pub async fn open_update_writer_in_base_with_options(
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
-    let promoted;
-    let schema = if writes_blob_v2(version)
+    // Also inherit the table's managed-blob setting when the projected update
+    // schema omits it so explicit opt-out (`lance.blob.managed = "false"`) is
+    // honored on update, merge, and add_columns paths.
+    let needs_promotion = writes_blob_v2(version)
         && schema
             .fields_pre_order()
-            .any(|field| field.is_blob() && !field.is_blob_v2())
-    {
+            .any(|field| field.is_blob() && !field.is_blob_v2());
+    let inherited_managed = (!schema.metadata.contains_key(MANAGED_BLOBS_META_KEY))
+        .then(|| dataset.schema().metadata.get(MANAGED_BLOBS_META_KEY))
+        .flatten();
+    let adjusted;
+    let schema = if needs_promotion || inherited_managed.is_some() {
         let mut schema = schema.clone();
-        for field in &mut schema.fields {
-            field.promote_blob_v2()?;
+        if needs_promotion {
+            for field in &mut schema.fields {
+                field.promote_blob_v2()?;
+            }
+            schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
         }
-        schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
-        promoted = schema;
-        &promoted
+        if let Some(value) = inherited_managed {
+            schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
+        }
+        adjusted = schema;
+        &adjusted
     } else {
         schema
     };

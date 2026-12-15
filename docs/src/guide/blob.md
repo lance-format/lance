@@ -183,19 +183,27 @@ to enable new Blob v2 writes.
 
 ### Managed objects and client compatibility
 
-Set schema metadata `lance.blob.managed` to `"true"` to store out-of-line Blob v2
-payloads in independently named `_blobs/<uuid>.blob` objects. Without this
-opt-in, writes and compaction keep Inline/Packed/Dedicated placement, and
-prepared Managed references are rejected. This works with file formats 2.2
-and 2.3; it does not require choosing 2.3.
+By default, out-of-line Blob v2 payloads in file formats 2.2 and 2.3 are stored
+in independently named `_blobs/<uuid>.blob` objects (Managed Blobs), and
+compaction preserves them without copying. Set schema metadata
+`lance.blob.managed` to `"false"` to opt out and keep Inline/Packed/Dedicated
+file-relative sidecars (prepared Managed references are rejected while opted
+out). Setting `lance.blob.managed` to `"true"` explicitly activates the Managed
+Blob table capability immediately, even without new blob files. This works with
+file formats 2.2 and 2.3; it does not require choosing 2.3.
 
-Committing the opt-in immediately publishes the Managed Blob reader and writer
-capability, even without new blob files. Clients that do not understand the
-capability must refuse to open a flagged snapshot. The capability remains set
-across later writes and restores, including after removing the opt-in.
+Publishing a new v2.2+ Blob v2 data file (or explicitly setting
+`lance.blob.managed = "true"`) sets the Managed Blob reader and writer
+capability flags (`FLAG_MANAGED_BLOBS`). Tables without Blob v2 columns and
+metadata-only or deletion updates on unflagged legacy Blob v2 tables do not
+activate it. Clients that do not understand the capability (Lance v13.0.0 and
+earlier) must refuse to open a flagged snapshot. Once activated, the capability
+remains set across later writes and restores, including after opting out with
+`"false"` or removing Blob columns.
 
-With the opt-in, compaction preserves Managed payload objects and can adopt
-existing Packed or Dedicated sidecars in place. For example, it can replace
+With Managed storage enabled (the default), compaction preserves Managed payload
+objects and adopts existing Packed or Dedicated sidecars in place. For example,
+it can replace
 `data/A.lance` with `data/B.lance` while B's Managed descriptor records the base and path of
 the existing `data/A/0001.blob`. Cleanup can then delete `data/A.lance` without
 copying or deleting the blob that B still references. The blob's path may retain
@@ -249,9 +257,7 @@ for _ in range(4):
     builder.append(shared)
 references = pa.Table.from_arrays(
     [builder.finish()],
-    schema=pa.schema(
-        [builder.field], metadata={"lance.blob.managed": "true"}
-    ),
+    schema=pa.schema([builder.field]),
 )
 ds = lance.write_dataset(
     references, uri, data_storage_version="2.2", max_rows_per_file=2
