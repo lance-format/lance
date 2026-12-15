@@ -155,13 +155,13 @@ impl StoredRecord {
 pub struct RetentionContext<'a> {
     /// Every index entry of the manifest. System indices, the FRI entry among
     /// them, need nothing.
-    pub indices: &'a [IndexMetadata],
+    pub(crate) indices: &'a [IndexMetadata],
     /// The manifest's fragments.
-    pub live_fragments: &'a RoaringBitmap,
+    pub(crate) live_fragments: &'a RoaringBitmap,
     /// Whether this build can serve a segment. A tagged history counts only
     /// usable segments as covering their fragments directly, since a segment
     /// no query can use answers for nothing. Legacy formats ignore it.
-    pub is_usable: &'a (dyn Fn(&IndexMetadata) -> bool + Send + Sync),
+    pub(crate) is_usable: &'a (dyn Fn(&IndexMetadata) -> bool + Send + Sync),
 }
 
 impl<'a> RetentionContext<'a> {
