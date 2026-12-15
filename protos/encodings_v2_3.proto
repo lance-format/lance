@@ -66,8 +66,10 @@ message ChunkedValues {
   // Number of value buffers per chunk, excluding repetition and definition.
   uint64 num_buffers = 4;
   /* Number of dense value-plane slots, including visible nulls. A fixed-size
-   * list in the value plane occupies one slot. Must be zero for sparse
-   * structure, which supplies the terminal slot count including nulls.
+   * list in the value plane occupies one slot. For sparse structure, zero
+   * selects the full terminal slot domain (including nulls), and a positive
+   * count must equal the number of materialized leaf positions and be strictly
+   * smaller than the terminal slot count.
    */
   uint64 num_items = 5;
 }

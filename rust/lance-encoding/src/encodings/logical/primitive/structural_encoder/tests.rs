@@ -3521,7 +3521,7 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
         }
     }
 
-    // Narrow FSL<Float32, 8> with sparse nulls: 280_000 * 8 * 4 = 8.96 MiB (> PARALLEL_MIN_BYTES).
+    // Even after omitting nulls, 262,500 vectors occupy more than 8 MiB.
     let rows = 280_000usize;
     let dim = 8usize;
     let values: Vec<f32> = (0..rows * dim)
@@ -3599,10 +3599,12 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
         Some(Compression::General(_))
     ));
 
-    // Confirm deferred_bss_config triggered and async output matches sync FixedSizeListPage bit-for-bit.
-    let data_block =
-        DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64)
-            .remove_outer_validity();
+    // Compare with synchronous encoding of just the materialized rows.
+    let valid = arrow_array::BooleanArray::new(array.nulls().unwrap().inner().clone(), None);
+    let compact = arrow_select::filter::filter(array.as_ref(), &valid).unwrap();
+    assert_eq!(chunked.num_items, compact.len() as u64);
+    let data_block = DataBlock::from_arrays_with_deferred_bit_width(&[compact], chunked.num_items)
+        .remove_outer_validity();
     let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
     let list_page = FixedSizeListPage {
         column_idx: 0,

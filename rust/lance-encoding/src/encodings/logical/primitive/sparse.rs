@@ -164,6 +164,7 @@ impl SparsePositionPlan {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn materialize(&self) -> Result<Vec<u64>> {
         match self {
             Self::Empty => Ok(Vec::new()),
@@ -181,6 +182,7 @@ impl SparsePositionPlan {
         }
     }
 
+    #[cfg(test)]
     fn materialize_range(start: u64, len: u64) -> Result<Vec<u64>> {
         let len_usize = usize::try_from(len).map_err(|_| {
             Error::invalid_input_source(

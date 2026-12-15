@@ -306,7 +306,7 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
     let pages = &reader.metadata().column_infos[0].page_infos;
     assert_eq!(pages.len(), 3);
     let max_chunk_values = (*MAX_MINIBLOCK_VALUES).min(1024);
-    for page in pages.iter() {
+    for (index, page) in pages.iter().enumerate() {
         let PageEncoding::Planar(layout) = &page.encoding else {
             panic!("expected planar pages")
         };
@@ -326,7 +326,16 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
         let (words, remainder) = file[offset as usize..(offset + size) as usize].as_chunks::<4>();
         assert!(remainder.is_empty());
         let (last, nonfinal) = words.split_last().unwrap();
-        let mut remaining = BATCH_ROWS as u64;
+        let nulls = if sparse {
+            expected
+                .column(0)
+                .slice(index * BATCH_ROWS, BATCH_ROWS)
+                .null_count()
+        } else {
+            0
+        };
+        let mut remaining = (BATCH_ROWS - nulls) as u64;
+        assert_eq!(values.num_items, remaining);
         for word in nonfinal {
             let count = 1_u64 << (u32::from_le_bytes(*word) & 15);
             assert!(

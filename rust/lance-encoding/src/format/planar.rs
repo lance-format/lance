@@ -243,7 +243,6 @@ pub(crate) fn sparse_values_from_execution(
     {
         Some(Codec::Chunked(mut values)) => {
             values.levels = None;
-            values.num_items = 0;
             Ok(Codec::Chunked(values))
         }
         Some(Codec::Zipped(mut values)) => {
