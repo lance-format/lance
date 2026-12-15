@@ -470,6 +470,7 @@ pub struct CommitTransactionOptions<'a> {
     /// maintenance path against the current manifest entry (`FragReuseUpdate::Trim`).
     pub tagged_frag_reuse_trim: bool,
     reclaim_on_loss: ReclaimOnLoss,
+    allow_overwrite_rebase: bool,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -490,6 +491,7 @@ impl<'a> CommitTransactionOptions<'a> {
             expected_latest_version: None,
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
+            allow_overwrite_rebase: false,
             publication: None,
         }
     }
@@ -525,6 +527,11 @@ impl<'a> CommitTransactionOptions<'a> {
     /// Set the ownership policy for index directories on a verified commit loss.
     pub fn with_reclaim_on_loss(mut self, reclaim_on_loss: ReclaimOnLoss) -> Self {
         self.reclaim_on_loss = reclaim_on_loss;
+        self
+    }
+
+    pub(super) fn with_allow_overwrite_rebase(mut self, allow_overwrite_rebase: bool) -> Self {
+        self.allow_overwrite_rebase = allow_overwrite_rebase;
         self
     }
 
@@ -816,6 +823,7 @@ async fn commit_transaction_inner(
         append_idempotency_key,
         expected_latest_version,
         tagged_frag_reuse_trim,
+        allow_overwrite_rebase,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -859,10 +867,12 @@ async fn commit_transaction_inner(
     }
 
     // read_version sometimes defaults to zero for overwrite.
-    // If num_retries is zero, we are in "strict overwrite" mode.
+    // If num_retries is zero, we are in "strict overwrite" mode unless a
+    // decision loop narrowed a non-zero caller budget down to its last attempt.
     // Strict overwrites are not subject to any sort of automatic conflict resolution.
     let strict_overwrite = matches!(transaction.operation, Operation::Overwrite { .. })
-        && commit_config.num_retries == 0;
+        && commit_config.num_retries == 0
+        && !allow_overwrite_rebase;
     let mut dataset =
         if dataset.manifest.version != read_version && (read_version != 0 || strict_overwrite) {
             // If the dataset version is not the same as the read version, we need to

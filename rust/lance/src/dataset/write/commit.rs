@@ -502,7 +502,7 @@ impl<'a> CommitBuilder<'a> {
             move |table, prepared, max_retries, expected_latest_version| {
                 let mut builder = template.for_dataset(Arc::new(table));
                 if let Some(max_retries) = max_retries {
-                    builder = builder.with_max_retries(max_retries);
+                    builder = builder.with_remaining_retries(max_retries);
                 }
                 if !prepared.artifacts.is_empty() {
                     builder = builder.with_artifacts(prepared.artifacts);
@@ -528,6 +528,11 @@ impl<'a> CommitBuilder<'a> {
             session: self.session.clone(),
             local_built_indices: self.local_built_indices.clone(),
         }
+    }
+
+    fn with_remaining_retries(mut self, remaining_retries: u32) -> Self {
+        self.inner = self.inner.with_remaining_retries(remaining_retries);
+        self
     }
 
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {

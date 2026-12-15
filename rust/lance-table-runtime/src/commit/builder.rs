@@ -155,6 +155,7 @@ pub struct CommitBuilder<'a> {
     session: Option<Arc<TableSession>>,
     detached: bool,
     commit_config: CommitConfig,
+    allow_overwrite_rebase: bool,
     retry_timeout: Duration,
     affected_rows: Option<RowAddrTreeMap>,
     inserted_row_count: Option<u64>,
@@ -193,6 +194,7 @@ impl<'a> CommitBuilder<'a> {
             session: None,
             detached: false,
             commit_config: Default::default(),
+            allow_overwrite_rebase: false,
             retry_timeout: default_commit_retry_timeout(),
             affected_rows: None,
             inserted_row_count: None,
@@ -395,6 +397,17 @@ impl<'a> CommitBuilder<'a> {
     /// If a commit operation fails, it will be retried up to `max_retries` times.
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.commit_config.num_retries = max_retries;
+        self.allow_overwrite_rebase = false;
+        self
+    }
+
+    /// Narrow the retry budget to the attempts remaining after earlier
+    /// decision attempts, preserving whether the caller configured non-strict
+    /// overwrite semantics.
+    #[doc(hidden)]
+    pub fn with_remaining_retries(mut self, remaining_retries: u32) -> Self {
+        self.allow_overwrite_rebase |= self.commit_config.num_retries > 0;
+        self.commit_config.num_retries = remaining_retries;
         self
     }
 
@@ -677,7 +690,7 @@ impl<'a> CommitBuilder<'a> {
             |table, prepared, max_retries, expected_latest_version| {
                 let mut builder = self.for_table(Arc::new(table));
                 if let Some(max_retries) = max_retries {
-                    builder = builder.with_max_retries(max_retries);
+                    builder = builder.with_remaining_retries(max_retries);
                 }
                 if !prepared.artifacts.is_empty() {
                     builder = builder.with_artifacts(prepared.artifacts);
@@ -1133,6 +1146,7 @@ impl<'a> CommitBuilder<'a> {
                 )
                 .with_retry_timeout(self.retry_timeout)
                 .with_reclaim_on_loss(self.reclaim_on_loss)
+                .with_allow_overwrite_rebase(self.allow_overwrite_rebase)
                 .with_affected_rows(self.affected_rows.as_ref())
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
