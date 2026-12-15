@@ -321,17 +321,29 @@ explicitly when writing Blob v2 structs or compacting the mixed column into
 Blob v2 files. Compaction rewrites the selected fragments; it is not required
 to enable new Blob v2 writes.</p>
 <h3 id="managed-objects-and-client-compatibility">Managed objects and client compatibility<a class="headerlink" href="#managed-objects-and-client-compatibility" title="Permanent link">&para;</a></h3>
-<p>Set schema metadata <code>lance.blob.managed</code> to <code>"true"</code> to store out-of-line Blob v2
-payloads in independently named <code>_blobs/&lt;uuid&gt;.blob</code> objects. Without this
-opt-in, writes and compaction keep Inline/Packed/Dedicated placement, and
-prepared Managed references are rejected. This works with file formats 2.2
-and 2.3; it does not require choosing 2.3.</p>
-<p>Committing the opt-in immediately publishes the Managed Blob reader and writer
-capability, even without new blob files. Clients that do not understand the
-capability must refuse to open a flagged snapshot. The capability remains set
-across later writes and restores, including after removing the opt-in.</p>
-<p>With the opt-in, compaction preserves Managed payload objects and can adopt
-existing Packed or Dedicated sidecars in place. For example, it can replace
+<p>Newly created Blob v2 tables in file formats 2.2 and 2.3 enable Managed Blobs
+by default: Lance records schema metadata <code>lance.blob.managed = "true"</code>,
+stores out-of-line Blob v2 payloads in independently named
+<code>_blobs/&lt;uuid&gt;.blob</code> objects, and preserves them across compaction without
+copying. Set schema metadata <code>lance.blob.managed</code> to <code>"false"</code> when creating a
+table to opt out and keep Inline/Packed/Dedicated file-relative sidecars
+(prepared Managed references are rejected while <code>lance.blob.managed</code> is not
+<code>"true"</code>). This works with file formats 2.2 and 2.3; it does not require
+choosing 2.3.</p>
+<p>Existing unflagged Blob v2 tables remain conservative: when
+<code>lance.blob.managed</code> is absent, appends, overwrites, and compactions keep
+file-relative Packed and Dedicated sidecars until the table explicitly opts in
+by committing schema metadata <code>lance.blob.managed = "true"</code>.</p>
+<p>Enabling <code>lance.blob.managed = "true"</code> (automatically on new v2.2+ Blob v2
+tables, or explicitly on an existing table) sets the Managed Blob reader and
+writer capability flags (<code>FLAG_MANAGED_BLOBS</code>). Clients that do not understand
+the capability (Lance v13.0.0 and earlier) must refuse to open a flagged
+snapshot. Once activated, the capability remains set across later writes and
+restores, including after setting <code>lance.blob.managed</code> to <code>"false"</code>, removing
+it, or dropping Blob columns.</p>
+<p>With Managed storage enabled, compaction preserves Managed payload
+objects and adopts existing Packed or Dedicated sidecars in place. For example,
+it can replace
 <code>data/A.lance</code> with <code>data/B.lance</code> while B's Managed descriptor records the base and path of
 the existing <code>data/A/0001.blob</code>. Cleanup can then delete <code>data/A.lance</code> without
 copying or deleting the blob that B still references. The blob's path may retain
@@ -340,6 +352,10 @@ Cleanup retains objects referenced by protected snapshots; a partially live
 packed object is retained as a whole. Blob reads continue to return the same
 bytes. Raw descriptor scans report <code>kind = 4</code> for a Managed object relative to
 the data file's table base, or <code>kind = 5</code> with an explicit registered base ID.
+Python, Java, and Rust callers that inspect raw descriptor <code>kind</code> values
+directly (rather than using <code>take_blobs</code>, <code>read_blobs</code>, or
+<code>blob_handling="all_binary"</code>) should accept kinds <code>4</code> and <code>5</code> alongside <code>0</code>–<code>3</code>
+for newly created tables, or opt out with <code>lance.blob.managed = "false"</code>.
 The default table base is implicit: moving the complete dataset moves its local
 Managed objects without retaining a URI to the old location. Explicit base IDs
 must already be registered before writing references to them. A shallow clone
@@ -379,19 +395,17 @@ reuse each descriptor any number of times. No content comparison is performed.</
 </span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a>    <span class="n">builder</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">shared</span><span class="p">)</span>
 </span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a><span class="n">references</span> <span class="o">=</span> <span class="n">pa</span><span class="o">.</span><span class="n">Table</span><span class="o">.</span><span class="n">from_arrays</span><span class="p">(</span>
 </span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>    <span class="p">[</span><span class="n">builder</span><span class="o">.</span><span class="n">finish</span><span class="p">()],</span>
-</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>    <span class="n">schema</span><span class="o">=</span><span class="n">pa</span><span class="o">.</span><span class="n">schema</span><span class="p">(</span>
-</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>        <span class="p">[</span><span class="n">builder</span><span class="o">.</span><span class="n">field</span><span class="p">],</span> <span class="n">metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">"lance.blob.managed"</span><span class="p">:</span> <span class="s2">"true"</span><span class="p">}</span>
-</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a>    <span class="p">),</span>
-</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="p">)</span>
-</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="n">ds</span> <span class="o">=</span> <span class="n">lance</span><span class="o">.</span><span class="n">write_dataset</span><span class="p">(</span>
-</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a>    <span class="n">references</span><span class="p">,</span> <span class="n">uri</span><span class="p">,</span> <span class="n">data_storage_version</span><span class="o">=</span><span class="s2">"2.2"</span><span class="p">,</span> <span class="n">max_rows_per_file</span><span class="o">=</span><span class="mi">2</span>
-</span><span id="__span-3-21"><a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a><span class="p">)</span>
-</span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a><span class="k">assert</span> <span class="nb">len</span><span class="p">(</span><span class="n">ds</span><span class="o">.</span><span class="n">get_fragments</span><span class="p">())</span> <span class="o">==</span> <span class="mi">2</span>
-</span><span id="__span-3-23"><a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a><span class="k">assert</span> <span class="p">[</span><span class="n">data</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">data</span> <span class="ow">in</span> <span class="n">ds</span><span class="o">.</span><span class="n">read_blobs</span><span class="p">(</span><span class="s2">"blob"</span><span class="p">,</span> <span class="n">indices</span><span class="o">=</span><span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">))]</span> <span class="o">==</span> <span class="p">[</span><span class="sa">b</span><span class="s2">"shared"</span><span class="p">]</span> <span class="o">*</span> <span class="mi">4</span>
-</span><span id="__span-3-24"><a id="__codelineno-3-24" name="__codelineno-3-24" href="#__codelineno-3-24"></a>
-</span><span id="__span-3-25"><a id="__codelineno-3-25" name="__codelineno-3-25" href="#__codelineno-3-25"></a><span class="n">ds</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">compact_files</span><span class="p">()</span>
-</span><span id="__span-3-26"><a id="__codelineno-3-26" name="__codelineno-3-26" href="#__codelineno-3-26"></a><span class="k">assert</span> <span class="nb">len</span><span class="p">(</span><span class="n">ds</span><span class="o">.</span><span class="n">get_fragments</span><span class="p">())</span> <span class="o">==</span> <span class="mi">1</span>
-</span><span id="__span-3-27"><a id="__codelineno-3-27" name="__codelineno-3-27" href="#__codelineno-3-27"></a><span class="k">assert</span> <span class="p">[</span><span class="n">data</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">data</span> <span class="ow">in</span> <span class="n">ds</span><span class="o">.</span><span class="n">read_blobs</span><span class="p">(</span><span class="s2">"blob"</span><span class="p">,</span> <span class="n">indices</span><span class="o">=</span><span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">))]</span> <span class="o">==</span> <span class="p">[</span><span class="sa">b</span><span class="s2">"shared"</span><span class="p">]</span> <span class="o">*</span> <span class="mi">4</span>
+</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>    <span class="n">schema</span><span class="o">=</span><span class="n">pa</span><span class="o">.</span><span class="n">schema</span><span class="p">([</span><span class="n">builder</span><span class="o">.</span><span class="n">field</span><span class="p">]),</span>
+</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a><span class="p">)</span>
+</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="n">ds</span> <span class="o">=</span> <span class="n">lance</span><span class="o">.</span><span class="n">write_dataset</span><span class="p">(</span>
+</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a>    <span class="n">references</span><span class="p">,</span> <span class="n">uri</span><span class="p">,</span> <span class="n">data_storage_version</span><span class="o">=</span><span class="s2">"2.2"</span><span class="p">,</span> <span class="n">max_rows_per_file</span><span class="o">=</span><span class="mi">2</span>
+</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="p">)</span>
+</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a><span class="k">assert</span> <span class="nb">len</span><span class="p">(</span><span class="n">ds</span><span class="o">.</span><span class="n">get_fragments</span><span class="p">())</span> <span class="o">==</span> <span class="mi">2</span>
+</span><span id="__span-3-21"><a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a><span class="k">assert</span> <span class="p">[</span><span class="n">data</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">data</span> <span class="ow">in</span> <span class="n">ds</span><span class="o">.</span><span class="n">read_blobs</span><span class="p">(</span><span class="s2">"blob"</span><span class="p">,</span> <span class="n">indices</span><span class="o">=</span><span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">))]</span> <span class="o">==</span> <span class="p">[</span><span class="sa">b</span><span class="s2">"shared"</span><span class="p">]</span> <span class="o">*</span> <span class="mi">4</span>
+</span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a>
+</span><span id="__span-3-23"><a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a><span class="n">ds</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">compact_files</span><span class="p">()</span>
+</span><span id="__span-3-24"><a id="__codelineno-3-24" name="__codelineno-3-24" href="#__codelineno-3-24"></a><span class="k">assert</span> <span class="nb">len</span><span class="p">(</span><span class="n">ds</span><span class="o">.</span><span class="n">get_fragments</span><span class="p">())</span> <span class="o">==</span> <span class="mi">1</span>
+</span><span id="__span-3-25"><a id="__codelineno-3-25" name="__codelineno-3-25" href="#__codelineno-3-25"></a><span class="k">assert</span> <span class="p">[</span><span class="n">data</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">data</span> <span class="ow">in</span> <span class="n">ds</span><span class="o">.</span><span class="n">read_blobs</span><span class="p">(</span><span class="s2">"blob"</span><span class="p">,</span> <span class="n">indices</span><span class="o">=</span><span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">))]</span> <span class="o">==</span> <span class="p">[</span><span class="sa">b</span><span class="s2">"shared"</span><span class="p">]</span> <span class="o">*</span> <span class="mi">4</span>
 </span></code></pre></div>
 <p>The four rows share one immutable payload object, including after compaction.
 Cleanup retains the whole object while any retained snapshot references it.
@@ -433,8 +447,11 @@ Cleanup retains the entire packed object while any protected reference remains,
 including unused byte ranges within the same object.</p>
 <p>Rust callers use <code>ManagedBlobWriter::try_new(store, base_path, base_id)</code>,
 then <code>write_blob</code>, <code>finish</code>, and <code>BlobDescriptorArrayBuilder::push</code> / <code>extend</code>.
-Write the resulting record batches through <code>Dataset::write</code> with the same
-schema opt-in. The method's Rustdoc includes a complete write, commit, compaction
+Write the resulting record batches through <code>Dataset::write</code> (newly created
+v2.2+ Blob v2 tables enable <code>lance.blob.managed = "true"</code> automatically unless
+opted out with <code>"false"</code>; existing unflagged tables must commit
+<code>lance.blob.managed = "true"</code> first). The method's Rustdoc includes a complete
+write, commit, compaction
 and read example. These APIs preserve the existing Packed/Dedicated sidecar
 preparation APIs for callers preparing a specific data file.</p>
 <h2 id="blob-v2-write-patterns">Blob v2: Write Patterns<a class="headerlink" href="#blob-v2-write-patterns" title="Permanent link">&para;</a></h2>
