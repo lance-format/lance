@@ -629,9 +629,9 @@ mod tests {
         );
     }
 
-    /// Enough rows to split across rayon jobs, each reusing its rotation and
-    /// ex-code scratch across rows. Value type and metric are handled per row,
-    /// so the small cases cover them.
+    /// Enough rows that each rayon job quantizes several, reusing its rotation
+    /// and ex-code scratch across them. Value type and metric are handled per
+    /// row, so the small cases cover them.
     #[rstest]
     fn test_fused_quantization_matches_split_pipeline_in_parallel(#[values(1, 9)] bits: u8) {
         assert_fused_quantization_matches_split_pipeline(
