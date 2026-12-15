@@ -80,19 +80,11 @@ public class Utils {
    * @return the C Data schema to pass to the native consumer
    */
   public static ArrowSchema toFfi(Schema schema, BufferAllocator allocator) {
-    if (!hasDictionary(schema.getFields())) {
+    // Arrow checks for dictionary encodings recursively, which works in both directions.
+    if (schema.getFields().stream().noneMatch(DictionaryUtility::needConvertToMessageFormat)) {
       return exportSchema(schema, allocator, null);
     }
     return exportSchemaWithDictionaries(schema, allocator);
-  }
-
-  private static boolean hasDictionary(List<Field> fields) {
-    for (Field field : fields) {
-      if (field.getDictionary() != null || hasDictionary(field.getChildren())) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private static ArrowSchema exportSchemaWithDictionaries(
