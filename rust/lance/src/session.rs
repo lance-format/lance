@@ -88,6 +88,7 @@ pub struct Session {
     /// that is also in the key prefix. This prevents collisions between different
     /// datasets and indices.
     pub(crate) index_cache: GlobalIndexCache,
+    pub(crate) vector_index_opens: Arc<crate::index::loading::VectorIndexOpens>,
 
     /// Speculative document column reads across all FTS queries sharing this session.
     /// Resident payloads are charged separately to the existing index cache.
@@ -552,6 +553,7 @@ impl Session {
         }
         Self {
             index_cache,
+            vector_index_opens: Default::default(),
             fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
             row_id_fragment_registry: Default::default(),
