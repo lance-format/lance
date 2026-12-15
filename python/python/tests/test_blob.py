@@ -290,6 +290,15 @@ def test_blob_read_from_binary():
             assert f.read() in values[i]
 
 
+def test_blob_read_from_binary_with_nulls():
+    for blob_type in [pa.binary(), pa.large_binary()]:
+        values = pa.array([b"foo", None, b""], type=blob_type)
+        files = list(BlobColumn(values))
+        assert files[1] is None
+        assert files[0].read() == b"foo"
+        assert files[2].read() == b""
+
+
 def test_blob_reject_invalid_col():
     values = pa.array([1, 2, 3])
     with pytest.raises(ValueError, match="Expected a binary array"):
