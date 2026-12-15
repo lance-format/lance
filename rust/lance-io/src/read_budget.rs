@@ -33,6 +33,16 @@ use tokio::sync::Notify;
 /// Identifies the query a reader belongs to. It holds the object that
 /// identifies the query, so no other query can take its place while a reader
 /// of it is alive. Internal to Lance's readers; not part of the stable API.
+///
+/// DataFusion plan executions may attach an `Arc<QueryId>` to a per-query
+/// `TaskContext`'s `SessionConfig` extensions so derived `TaskContext`s
+/// constructed during execution inherit the same overdraft identity. Prefer
+/// [`QueryId::unique`] on root `TaskContext`s so derived contexts and
+/// reservations do not retain parent `TaskContext` allocations unnecessarily.
+/// Attach a `QueryId` only to a single query's context, never to a
+/// `SessionContext` shared across concurrent or independent queries. When no
+/// extension is set, Lance's DataFusion readers fall back to
+/// `QueryId::of(task_context)`.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct QueryId(Arc<dyn Any + Send + Sync>);
@@ -739,6 +749,14 @@ pub struct Reservation {
     // Only changed under the budget's state lock.
     bytes: AtomicU64,
     overdraft: bool,
+}
+
+impl std::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("bytes", &self.bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Reservation {

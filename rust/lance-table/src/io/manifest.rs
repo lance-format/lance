@@ -344,10 +344,19 @@ async fn do_write_manifest(
     // Write indices if presented.
     if let Some(indices) = indices.as_ref() {
         let contract = CoveringContract::of(manifest);
+        // Without the writer flag older writers are not fenced, so no minor
+        // version is recorded, whichever path built the manifest.
+        let minor_versions = crate::feature_flags::tracks_index_minor_versions(manifest);
         let section = pb::IndexSection {
             indices: indices
                 .iter()
-                .map(|index| index.to_manifest_proto(contract))
+                .map(|index| {
+                    let mut proto = index.to_manifest_proto(contract)?;
+                    if !minor_versions {
+                        proto.minor_version = None;
+                    }
+                    Ok(proto)
+                })
                 .collect::<Result<_>>()?,
         };
         let pos = writer.write_protobuf(&section).await?;
@@ -932,6 +941,28 @@ mod test {
             .await
             .expect_err("a keys-only entry must not be written without the flag");
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    }
+
+    #[rstest]
+    #[case::untracked(0, 0)]
+    #[case::tracked(crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS, 7)]
+    #[tokio::test]
+    async fn test_index_minor_versions_persist_only_with_the_flag(
+        #[case] writer_flags: u64,
+        #[case] expected: u32,
+    ) {
+        let store = ObjectStore::memory();
+        let index = IndexMetadata {
+            minor_version: 7,
+            ..crate::transaction::test_support::sample_index_metadata("idx")
+        };
+        let (location, manifest) = write_index_section(&store, writer_flags, vec![index])
+            .await
+            .unwrap();
+        let read = read_manifest_indexes(&store, &location, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(read[0].minor_version, expected);
     }
 
     #[tokio::test]

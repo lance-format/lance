@@ -27,15 +27,17 @@
 //! A part is found by id in each manifest rather than by diffing them, so the
 //! cost grows with what the pending transaction touches, not with the table.
 //!
-//! Each action states its parts in its own module; the comparison is in
-//! `window`.
+//! Each action states its parts in its own module. The named operations, which
+//! have no actions to ask, are in `legacy`; the comparison is in `window`.
 
+mod legacy;
 mod window;
 
 pub use window::Window;
 
 use super::{Action, CompositeOperation, FieldRef, Ref};
 use crate::format::BasePath;
+use crate::format::Manifest;
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
@@ -92,6 +94,10 @@ pub enum Part {
     /// becomes required, or a child is added under a committed field, which a
     /// stale writer may write packed without the child.
     NewRowSchema,
+    /// The whole schema: every field and all its metadata.
+    Schema,
+    /// Every fragment.
+    Fragments,
     /// One key of one of the manifest's string maps.
     MapEntry { map: ConfigMap, key: String },
     /// One of the manifest's string maps, every key included.
@@ -144,6 +150,21 @@ struct Did {
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
     superseded_overlays: HashSet<(u64, i32)>,
+    /// Committed fields it removed from the schema.
+    removed_fields: HashSet<i32>,
+    /// Added a field. Every field it removed then counts as replaced, as by a
+    /// cast, renaming or not: a writer that bound the old id in a fragment of
+    /// its own wrote values the new field would read back as null.
+    adds_field: bool,
+    /// The ids of the fields it added, when it names them (a legacy schema
+    /// change does; an action-set add mints its id as it lands).
+    added_fields: HashSet<i32>,
+    /// Removed or redefined a committed field. A MemWAL write holds rows
+    /// written against the fields as it read them, so it cannot land over
+    /// this (see [`Self::write_index`]). The other way round, the manifest
+    /// build refuses the changes a MemWAL cannot take
+    /// ([`check_schema_change`](crate::system_index::mem_wal::check_schema_change)).
+    redefines_fields: bool,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
     /// itself, so it wins over what landed since it read.
@@ -174,6 +195,10 @@ enum Forbid {
     /// No rows were moved out of this fragment, whose files the transaction
     /// writes: in either order, the moved rows lose the write.
     RelocationFrom(u64),
+    /// No index coverage was added over these fragments, whose rows the
+    /// transaction moves and remaps the indices for as of its read version.
+    /// Dropping an index adds no coverage, so the remap misses nothing.
+    IndexOver(HashSet<u64>),
     /// No new fragment carries any of these row ids: one id names one row.
     RowIds(RoaringTreemap),
     /// No write into the same index that this one cannot coexist with; see
@@ -181,6 +206,13 @@ enum Forbid {
     IndexWrite(IndexWrite),
     /// No edit of this index segment.
     SegmentEdit(Uuid),
+    /// No cast replaced this field, which the transaction binds in a fragment
+    /// it mints: the new field would read those values back as null.
+    /// A plain drop is adapted to after the check instead.
+    FieldReplaced(i32),
+    /// No committed field was removed or redefined: a MemWAL write holds rows
+    /// written against the fields as they were.
+    FieldsRedefined,
     /// No new base values were written for this field in this fragment: they
     /// tombstone every overlay on it as they land, this transaction's
     /// included, so its values would be lost without a trace.
@@ -221,6 +253,12 @@ impl Forbid {
                 wrote_a_key_column || may_collide
             }
             Self::RelocationFrom(fragment) => theirs.relocated_rows_from.contains(fragment),
+            Self::IndexOver(fragments) => theirs.index_writes.iter().any(|write| {
+                write
+                    .adds
+                    .as_ref()
+                    .is_none_or(|added| !added.is_disjoint(fragments))
+            }),
             Self::RowIds(ours) => !ours.is_disjoint(&theirs.supplied_row_ids),
             Self::IndexWrite(ours) => theirs
                 .index_writes
@@ -230,6 +268,10 @@ impl Forbid {
             Self::OverlaySuperseded { fragment, field } => {
                 theirs.superseded_overlays.contains(&(*fragment, *field))
             }
+            Self::FieldReplaced(field) => {
+                theirs.adds_field && theirs.removed_fields.contains(field)
+            }
+            Self::FieldsRedefined => theirs.redefines_fields,
         }
     }
 
@@ -247,6 +289,7 @@ impl Forbid {
                     .collect(),
             ),
             Self::RelocationFrom(fragment) => Collision::RowsMoved(*fragment),
+            Self::IndexOver(_) => Collision::IndexCoverageAdded,
             Self::RowIds(_) => Collision::RowIdsReused,
             Self::IndexWrite(write) => Collision::IndexWritten(write.name.clone()),
             Self::SegmentEdit(segment) => Collision::IndexSegmentEdited(*segment),
@@ -254,6 +297,8 @@ impl Forbid {
                 fragment: *fragment,
                 field: *field,
             },
+            Self::FieldReplaced(field) => Collision::FieldReplaced(*field),
+            Self::FieldsRedefined => Collision::FieldsRedefined,
         }
     }
 }
@@ -276,11 +321,12 @@ pub struct Footprint {
     did: Did,
     /// What the committed transactions must not have done, each with the step
     /// that forbade it.
-    forbids: Vec<(Forbid, usize)>,
+    forbids: Vec<(Forbid, Option<usize>)>,
     /// The step that made the footprint opaque, if one did.
     opaque_step: Option<usize>,
-    /// The step the actions being recorded belong to.
-    step: usize,
+    /// The step the actions being recorded belong to. `None` for a named
+    /// operation, which has no steps: its conflicts are the whole operation's.
+    step: Option<usize>,
 }
 
 /// A claim about which keys a transaction inserts, and over which columns.
@@ -294,7 +340,8 @@ struct KeyAssertion {
 ///
 /// An index is the set of segments sharing a name, and the query path unions
 /// them, so two writers may extend one index at the same time -- what they may
-/// not do is describe the same rows twice, or disagree about what the index is.
+/// not do is describe the same rows twice, disagree about what the index is,
+/// or have one of them replace what the other adds to.
 #[derive(Debug, Clone, PartialEq)]
 struct IndexWrite {
     name: String,
@@ -302,9 +349,11 @@ struct IndexWrite {
     /// edits a segment without restating the index's definition.
     identity: Option<IndexIdentity>,
     /// The committed fragments it brings under the index, or `None` when that
-    /// is not stated -- what the system indices carry, and what a rewrite of
-    /// the whole index reaches.
+    /// is not stated -- what the system indices carry.
     adds: Option<HashSet<u64>>,
+    /// Whether it replaces or drops whatever segments the index holds, rather
+    /// than only adding one.
+    replaces: bool,
 }
 
 /// What an index is, for the purpose of deciding whether two writers are
@@ -334,6 +383,9 @@ impl IndexWrite {
         {
             return true;
         }
+        if self.replaces || other.replaces {
+            return true;
+        }
         match (&self.adds, &other.adds) {
             (Some(ours), Some(theirs)) => !ours.is_disjoint(theirs),
             // An unstated reach could be any fragment, including one the other
@@ -349,10 +401,23 @@ impl IndexWrite {
 /// failure of the check.
 #[derive(Debug)]
 pub enum Verdict {
-    /// Nothing it depends on changed; it lands as it is.
-    Compatible,
+    /// Nothing it depends on changed; it lands once adapted as the
+    /// [`Rebase`] says.
+    Compatible(Rebase),
     /// It has to be planned again. Says what changed.
     Conflict(Conflict),
+}
+
+/// How a compatible pending transaction is adapted to land on the latest
+/// version.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Rebase {
+    /// Committed fields removed since it read. Files written into fragments
+    /// it mints leave them out (see
+    /// [`CompositeOperation::forget_dropped_fields`]). Taken from the commits
+    /// that removed them, not from the ids the latest schema has, since a
+    /// field added since may reuse a removed field's id.
+    pub dropped_fields: HashSet<i32>,
 }
 
 /// Why a pending transaction cannot land, in terms a user can be told: which
@@ -402,6 +467,9 @@ pub enum Collision {
     KeysInserted(Vec<i32>),
     /// Rows were moved out of this fragment.
     RowsMoved(u64),
+    /// An index was written that covers, or may cover, rows the pending
+    /// transaction moves.
+    IndexCoverageAdded,
     /// A new fragment carries some of the same row ids.
     RowIdsReused,
     /// The index by this name was written.
@@ -411,25 +479,35 @@ pub enum Collision {
     /// New base values for this field in this fragment tombstone the
     /// pending transaction's overlay.
     OverlaySuperseded { fragment: u64, field: i32 },
+    /// This field, which the pending transaction writes into a fragment of
+    /// its own, was replaced by a new field.
+    FieldReplaced(i32),
+    /// A committed field was removed or redefined.
+    FieldsRedefined,
 }
 
 impl Footprint {
-    /// What `transaction` reads and writes. A named operation's cannot be
-    /// stated, so it is opaque.
-    pub fn of(transaction: &Transaction) -> Self {
+    /// What `transaction` reads and writes. `read` is the manifest it read,
+    /// whose field metadata a `Restore` puts back.
+    pub fn of(transaction: &Transaction, read: &Manifest) -> Self {
         match &transaction.operation {
             Operation::CompositeOperation(composite_operation) => Self::from(composite_operation),
-            _ => {
-                let mut footprint = Self::default();
-                footprint.mark_opaque();
-                footprint
-            }
+            operation => Self::of_named(operation, read),
         }
+    }
+
+    /// Whether what this transaction touches cannot be stated, so it
+    /// conflicts with everything.
+    pub fn is_opaque(&self) -> bool {
+        self.did.opaque
     }
 
     /// Record that this transaction needs `part` unchanged since it read.
     pub(super) fn touch(&mut self, part: Part) {
-        self.parts.entry(part).or_default().insert(self.step);
+        let steps = self.parts.entry(part).or_default();
+        if let Some(step) = self.step {
+            steps.insert(step);
+        }
     }
 
     fn forbid(&mut self, forbid: Forbid) {
@@ -450,20 +528,31 @@ impl Footprint {
         }
     }
 
+    /// Record that this transaction removes `field` from the schema.
+    pub(super) fn remove_field(&mut self, field: FieldRef) {
+        self.write_field_definition(field);
+        if let Some(field) = committed_field(field) {
+            self.did.removed_fields.insert(field);
+        }
+    }
+
     /// Record that this transaction changes `field`'s definition, so any
     /// concurrent change to it, a child added included, collides.
     pub(super) fn write_field_definition(&mut self, field: FieldRef) {
         if let Some(field) = committed_field(field) {
             self.touch(Part::FieldDefinition(field));
+            self.did.redefines_fields = true;
         }
     }
 
     /// Record that this transaction writes `fields`' data in `fragment`.
     ///
-    /// Each committed field must still exist, even in a minted fragment, since
-    /// apply rejects a file naming a field the schema no longer has. A
-    /// committed fragment must stay, or the cells of minted fields are lost
-    /// with it. New values are prepared against the read schema, so they need
+    /// In a committed fragment, each committed field must still exist: a drop
+    /// landing first tombstoned it out of the fragment, and a file written for
+    /// it now would put the column back. The fragment must stay too, or the
+    /// cells of minted fields are lost with it. In a minted fragment, a drop is
+    /// adapted to after the check instead, but a replacement is forbidden. New
+    /// values are prepared against the read schema, so they need
     /// [`Part::NewRowSchema`].
     pub(super) fn write_field_data(
         &mut self,
@@ -475,15 +564,16 @@ impl Footprint {
         if data_change && !fields.is_empty() {
             self.touch(Part::NewRowSchema);
         }
-        for field in fields.iter().copied() {
-            self.touch(Part::FieldExists(field));
-        }
         let Some(fragment) = fragment.committed() else {
+            for field in fields {
+                self.forbid(Forbid::FieldReplaced(field));
+            }
             return;
         };
         self.require_fragment(fragment);
         self.forbid(Forbid::RelocationFrom(fragment));
         for field in fields.iter().copied() {
+            self.touch(Part::FieldExists(field));
             self.touch(Part::FieldData { fragment, field });
         }
         if data_change {
@@ -609,16 +699,19 @@ impl Footprint {
             name,
             identity: Some(identity),
             adds: coverage.map(committed_fragments),
+            replaces: false,
         });
     }
 
     /// Record that this transaction replaces or drops the index `name`
-    /// wholesale, reaching whatever segments it holds when it applies.
+    /// wholesale, reaching whatever segments it holds when it applies, and
+    /// brings no committed fragment under it.
     pub(super) fn rewrite_index(&mut self, name: String) {
         self.write_index(IndexWrite {
             name,
             identity: None,
-            adds: None,
+            adds: Some(HashSet::new()),
+            replaces: true,
         });
     }
 
@@ -633,6 +726,7 @@ impl Footprint {
             name,
             identity: None,
             adds: Some(committed_fragments(fragments)),
+            replaces: false,
         });
     }
 
@@ -718,7 +812,7 @@ impl Footprint {
     /// Mark this transaction as one whose footprint cannot be stated.
     pub(super) fn mark_opaque(&mut self) {
         self.did.opaque = true;
-        self.opaque_step.get_or_insert(self.step);
+        self.opaque_step = self.opaque_step.or(self.step);
     }
 
     /// Mark this transaction as rewriting the whole table.
@@ -739,9 +833,22 @@ impl Footprint {
         self.touch(Part::Overlays(fragment));
     }
 
+    /// Record that this transaction moves the rows of `fragments` while
+    /// carrying the indices over them along. See [`Forbid::IndexOver`].
+    fn remap_indices_over(&mut self, fragments: HashSet<u64>) {
+        if !fragments.is_empty() {
+            self.forbid(Forbid::IndexOver(fragments));
+        }
+    }
+
     /// Record a write into a logical index, which no concurrent write it
     /// conflicts with may have landed before.
     fn write_index(&mut self, write: IndexWrite) {
+        // A reset wins over any schema change, so only a MemWAL write that
+        // keeps the rows it holds is held to the fields it read.
+        if write.name == MEM_WAL_INDEX_NAME && !self.did.reset_table {
+            self.forbid(Forbid::FieldsRedefined);
+        }
         self.did.index_writes.push(write.clone());
         self.forbid(Forbid::IndexWrite(write));
     }
@@ -772,6 +879,15 @@ fn related_fields(schema: &Schema, field: i32) -> Vec<i32> {
     related
 }
 
+/// The committed fields among `fields`. A negative id is a tombstone, which
+/// names no field.
+fn field_refs(fields: &[i32]) -> impl Iterator<Item = FieldRef> + '_ {
+    fields
+        .iter()
+        .filter(|field| **field >= 0)
+        .map(|field| FieldRef::Committed(*field))
+}
+
 fn committed_fragments(fragments: impl IntoIterator<Item = Ref>) -> HashSet<u64> {
     fragments
         .into_iter()
@@ -792,21 +908,23 @@ impl From<&CompositeOperation> for Footprint {
                 })
         };
         for (step, action) in actions() {
-            footprint.step = step;
+            footprint.step = Some(step);
             action.footprint(&mut footprint);
         }
 
         // A cast is spelled as a drop plus an add of the same name, rewriting
         // the data from the values read, so values written since would be
         // lost. Names are not matched, so an unrelated drop and add in one set
-        // conflicts spuriously.
+        // conflicts spuriously. Committed, the drop counts as a replacement;
+        // see `Did::adds_field`.
         let adds_field = composite_operation
             .iter_actions()
             .any(|action| matches!(action, Action::AddField(_)));
+        footprint.did.adds_field = adds_field;
         if adds_field {
             for (step, action) in actions() {
                 if let Action::DropField(drop) = action {
-                    footprint.step = step;
+                    footprint.step = Some(step);
                     footprint.require_no_values_written(drop.field());
                 }
             }
@@ -832,7 +950,7 @@ impl From<&CompositeOperation> for Footprint {
                 })
                 .collect();
             for (step, fragment) in deleted_from {
-                footprint.step = step;
+                footprint.step = Some(step);
                 footprint.relocate_rows_out_of(fragment);
             }
         }

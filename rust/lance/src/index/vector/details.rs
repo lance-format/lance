@@ -493,7 +493,8 @@ pub fn vector_index_distance_scales<'a>(
             | IndexType::IvfPq
             | IndexType::IvfSq
             | IndexType::IvfHnswPq
-            | IndexType::IvfHnswSq => return (2.0, 0.5),
+            | IndexType::IvfHnswSq
+            | IndexType::IvfHnswRq => return (2.0, 0.5),
             IndexType::IvfFlat | IndexType::IvfHnswFlat => has_flat = true,
             _ => {}
         }
@@ -1032,6 +1033,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1057,6 +1060,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1080,6 +1085,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1120,6 +1127,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -1130,6 +1139,7 @@ mod tests {
     #[case::physical_sq(DistanceType::Cosine, &[IndexType::IvfSq], true, (2.0, 0.5))]
     #[case::physical_hnsw_pq(DistanceType::Cosine, &[IndexType::IvfHnswPq], false, (2.0, 0.5))]
     #[case::physical_hnsw_sq(DistanceType::Cosine, &[IndexType::IvfHnswSq], true, (2.0, 0.5))]
+    #[case::physical_hnsw_rq(DistanceType::Cosine, &[IndexType::IvfHnswRq], false, (2.0, 0.5))]
     #[case::l2(DistanceType::L2, &[IndexType::IvfRq], false, (1.0, 1.0))]
     fn test_vector_index_distance_scales(
         #[case] metric: DistanceType,
@@ -1245,6 +1255,8 @@ mod tests {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
+                minor_version: 0,
             };
 
             let metric = metric_type_from_index_metadata(&index);

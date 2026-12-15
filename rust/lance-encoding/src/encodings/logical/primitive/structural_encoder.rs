@@ -296,7 +296,10 @@ fn fixed_width_chunk_size_is_configurable(encoding: &metadata::CompressiveEncodi
     use metadata::compressive_encoding::Compression;
     match encoding.compression.as_ref() {
         Some(
-            Compression::Flat(_) | Compression::FixedSizeList(_) | Compression::ByteStreamSplit(_),
+            Compression::Flat(_)
+            | Compression::FixedSizeList(_)
+            | Compression::ByteStreamSplit(_)
+            | Compression::Pcodec(_),
         ) => true,
         Some(Compression::General(general)) => general
             .values
@@ -423,7 +426,7 @@ pub(super) struct DictProbePermit(&'static AtomicUsize);
 impl DictProbePermit {
     fn acquire(counter: &'static AtomicUsize) -> Option<Self> {
         counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                 (active < MAX_ACTIVE_DICT_PROBES).then_some(active + 1)
             })
             .ok()?;

@@ -9,5 +9,6 @@
 pub mod logical;
 pub mod physical;
 mod strategy;
+pub mod v20_budget;
 
 pub use strategy::ArrayFieldEncodingStrategy;

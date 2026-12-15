@@ -35,7 +35,7 @@ use crate::index::scalar::inverted::{
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
 use crate::io::exec::utils::{
-    FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter, is_prefilter_union,
+    FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter,
     row_id_mask_to_row_addr_domain,
 };
 use lance_index::prefilter::FilterLoader;
@@ -1109,7 +1109,10 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let shared_scorer_producer = self.shared_scorer.clone().map(SharedFtsScorerProducer::new);
         let preset_segments = self.preset_segments.clone();
         let index_name = self.index_name.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let metrics_clone = metrics.clone();
         let target_batch_size = context.session_config().batch_size();
         let document_granularity = self.document_granularity;
@@ -1294,14 +1297,12 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             .await?
                         }
                         PreFilterSource::ScalarIndexQuery(input) => {
-                            let already_row_id_domain = is_prefilter_union(&input);
-                            Box::new(
-                                SelectionVectorToPrefilter::new(
-                                    input.execute(partition, context)?,
-                                    ds.clone(),
-                                )
-                                .with_already_row_id_domain(already_row_id_domain),
-                            )
+                            Box::new(SelectionVectorToPrefilter::try_new(
+                                &input,
+                                partition,
+                                context,
+                                ds.clone(),
+                            )?)
                             .load()
                             .await?
                         }

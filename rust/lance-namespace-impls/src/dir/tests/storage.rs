@@ -685,6 +685,24 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         ..Default::default()
     };
     let before = entries_listed.load(Ordering::SeqCst);
+    let describe = |version| {
+        ns.describe_table_version(lance_namespace::models::DescribeTableVersionRequest {
+            id: request.id.clone(),
+            version: Some(version),
+            ..Default::default()
+        })
+    };
+    for v in [37, interleaved as i64] {
+        let record = describe(v).await.unwrap().version;
+        assert_eq!(record.version, v);
+        assert_eq!(record.manifest_size, Some(1));
+    }
+    assert_eq!(
+        entries_listed.load(Ordering::SeqCst),
+        before,
+        "resolving individual retention targets must not enumerate version history"
+    );
+    let before = entries_listed.load(Ordering::SeqCst);
     let page = ns.list_table_versions(request.clone()).await.unwrap();
     assert_eq!(
         page.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
@@ -723,6 +741,14 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     // An apparently complete V2 window still has to account for V1 aliases.
     let alias = ManifestNamingScheme::V1.manifest_path(&table_path, 37);
     ns.object_store.put(&alias, b"m").await.unwrap();
+    let expected = ns
+        .list_versions_under(&table_path, true, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| record.version == 37)
+        .unwrap();
+    assert_eq!(*describe(37).await.unwrap().version, expected);
     let err = ns.list_table_versions(request.clone()).await.unwrap_err();
     assert!(
         err.to_string()
@@ -1151,21 +1177,15 @@ async fn create_named_dir_table(namespace: &DirectoryNamespace, name: &str) {
 async fn test_describe_table_snapshot_selectors_recreated_branch() {
     use lance::dataset::ColumnAlteration;
 
-    let temp = TempStdDir::default();
-    let root_uri = file_object_store_uri(temp.to_str().unwrap());
-    let writer = DirectoryNamespaceBuilder::new(root_uri.clone())
-        .manifest_enabled(false)
-        .build()
-        .await
-        .unwrap();
+    let (writer, temp) = create_test_namespace().await;
     create_scalar_table(&writer, "users").await;
     let mut main = open_dataset(&writer, "users").await;
     let registry =
         build_failing_list_session(Arc::new(Mutex::new(Some(ListBehavior::WithoutEtags))))
             .store_registry();
     let session = Arc::new(Session::new(0, 1024 * 1024, registry));
-    let reader = DirectoryNamespaceBuilder::new(root_uri)
-        .session(session)
+    let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(temp.to_str().unwrap()))
+        .session(session.clone())
         .manifest_enabled(false)
         .build()
         .await
@@ -1197,16 +1217,38 @@ async fn test_describe_table_snapshot_selectors_recreated_branch() {
             field,
             "DescribeTable must resolve the selected snapshot after a same-name branch recreation"
         );
-        let tagged = reader
-            .describe_table(DescribeTableRequest {
-                tag: Some("release".into()),
-                branch: None,
-                version: None,
-                ..request.clone()
-            })
-            .await
-            .unwrap();
-        assert_eq!(tagged.schema.unwrap().fields[0].name, field);
+        let listing = DirectoryNamespaceBuilder::new(file_object_store_uri(
+            temp.as_ref().join("users.lance/tree").to_str().unwrap(),
+        ))
+        .session(session.clone())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+        for (namespace, table) in [(&reader, "users"), (&listing, "dev")] {
+            let tagged = namespace
+                .describe_table(DescribeTableRequest {
+                    id: Some(vec![table.into()]),
+                    tag: Some("release".into()),
+                    branch: None,
+                    version: None,
+                    ..request.clone()
+                })
+                .await
+                .unwrap();
+            assert_eq!(tagged.schema.unwrap().fields[0].name, field);
+        }
+        for branch in [None, request.branch.clone()] {
+            let alias = listing
+                .describe_table(DescribeTableRequest {
+                    id: Some(vec!["dev".into()]),
+                    branch: branch.clone(),
+                    ..request.clone()
+                })
+                .await
+                .unwrap();
+            assert_eq!(alias.schema.unwrap().fields[0].name, field, "{branch:?}");
+        }
         dev.tags().delete("release").await.unwrap();
         main.delete_branch("dev.lance").await.unwrap();
     }
@@ -1220,19 +1262,13 @@ async fn test_describe_republished_branch_version(#[case] behavior: Option<ListB
     use lance::dataset::ColumnAlteration;
     use lance_namespace::models::{BatchDeleteTableVersionsRequest, VersionRange};
 
-    let temp = TempStdDir::default();
-    let root_uri = file_object_store_uri(temp.to_str().unwrap());
-    let writer = DirectoryNamespaceBuilder::new(root_uri.clone())
-        .manifest_enabled(false)
-        .build()
-        .await
-        .unwrap();
+    let (writer, temp) = create_test_namespace().await;
     create_scalar_table(&writer, "users").await;
     let mut main = open_dataset(&writer, "users").await;
     let mut dev = main.create_branch("dev", 1, None).await.unwrap();
     dev.migrate_manifest_paths_v2().await.unwrap();
     let registry = build_failing_list_session(Arc::new(Mutex::new(behavior))).store_registry();
-    let reader = DirectoryNamespaceBuilder::new(root_uri)
+    let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(temp.to_str().unwrap()))
         .session(Arc::new(Session::new(0, 1024 * 1024, registry)))
         .manifest_enabled(false)
         .build()
@@ -1264,7 +1300,7 @@ async fn test_describe_republished_branch_version(#[case] behavior: Option<ListB
         .await
         .unwrap();
     assert_eq!(deleted.deleted_count, Some(1));
-    let mut reopened = main.checkout_branch("dev").await.unwrap();
+    let mut reopened = Dataset::open(dev.uri()).await.unwrap();
     assert_eq!(reopened.version().version, 1);
     publish_and_describe(&mut reopened, "new_id").await;
 }
@@ -1284,8 +1320,8 @@ async fn test_describe_table_snapshot_selectors_racing_tag(
     #[case] event: ListBehavior,
     #[case] expected: ErrorCode,
 ) {
-    let (reader, _temp, toggle) = failing_list_namespace().await;
-    let writer = DirectoryNamespaceBuilder::new(reader.root.clone())
+    let (reader, temp, toggle) = failing_list_namespace().await;
+    let writer = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
         .manifest_enabled(false)
         .build()
         .await
@@ -1310,10 +1346,13 @@ async fn test_describe_table_snapshot_selectors_racing_tag(
     assert_eq!(mutation_error_code(error), expected, "{event:?}");
 }
 
+#[rstest]
+#[case::table_root(false)]
+#[case::direct_branch(true)]
 #[tokio::test]
-async fn test_branch_tag_deleted_during_snapshot_open() {
-    let (reader, _temp, toggle) = failing_list_namespace().await;
-    let writer = DirectoryNamespaceBuilder::new(reader.root.clone())
+async fn test_branch_tag_deleted_during_snapshot_open(#[case] direct: bool) {
+    let (reader, temp, toggle) = failing_list_namespace().await;
+    let writer = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
         .manifest_enabled(false)
         .build()
         .await
@@ -1322,10 +1361,22 @@ async fn test_branch_tag_deleted_during_snapshot_open() {
     let mut main = open_dataset(&writer, "users").await;
     let dev = main.create_branch("dev.lance", 1, None).await.unwrap();
     dev.tags().create("release", 1).await.unwrap();
+    let (namespace, table) = if direct {
+        let tree = temp.as_ref().join("users.lance/tree");
+        let listed = DirectoryNamespaceBuilder::new(file_object_store_uri(tree.to_str().unwrap()))
+            .session(reader.session.clone().unwrap())
+            .manifest_enabled(false)
+            .build()
+            .await
+            .unwrap();
+        (listed, "dev")
+    } else {
+        (reader, "users")
+    };
     *toggle.lock().unwrap() = Some(ListBehavior::DeleteBranchTagAfterLookup);
-    let error = reader
+    let error = namespace
         .describe_table(DescribeTableRequest {
-            id: Some(vec!["users".into()]),
+            id: Some(vec![table.into()]),
             tag: Some("release".into()),
             load_detailed_metadata: Some(true),
             ..Default::default()
@@ -1431,19 +1482,13 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
     use lance::dataset::ColumnAlteration;
     use lance_namespace::models::DropTableRequest;
 
-    let temp = TempStdDir::default();
-    let root_uri = file_object_store_uri(temp.to_str().unwrap());
-    let writer = DirectoryNamespaceBuilder::new(root_uri.clone())
-        .manifest_enabled(false)
-        .build()
-        .await
-        .unwrap();
+    let (writer, temp) = create_test_namespace().await;
     create_scalar_table(&writer, "users").await;
     let mut main = open_dataset(&writer, "users").await;
-    let alias_root = temp.as_ref().join("users.lance/tree/feature");
-    std::fs::create_dir_all(&alias_root).unwrap();
-    let alias_uri = file_object_store_uri(alias_root.to_str().unwrap());
-    let alias_writer = DirectoryNamespaceBuilder::new(alias_uri.clone())
+    let root = temp.as_ref().join("users.lance/tree/feature");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.to_str().unwrap();
+    let alias_writer = DirectoryNamespaceBuilder::new(root)
         .manifest_enabled(false)
         .build()
         .await
@@ -1451,15 +1496,8 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
     let registry =
         build_failing_list_session(Arc::new(Mutex::new(Some(ListBehavior::WithoutEtags))))
             .store_registry();
-    let session = Arc::new(Session::new(0, 1024 * 1024, registry));
-    let reader = DirectoryNamespaceBuilder::new(alias_uri)
-        .session(session.clone())
-        .manifest_enabled(false)
-        .build()
-        .await
-        .unwrap();
-    let table_reader = DirectoryNamespaceBuilder::new(root_uri)
-        .session(session)
+    let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(root))
+        .session(Arc::new(Session::new(0, 1024 * 1024, registry)))
         .manifest_enabled(false)
         .build()
         .await
@@ -1488,28 +1526,11 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
             .await
             .unwrap();
         dataset.migrate_manifest_paths_v2().await.unwrap();
+        let described = reader.describe_table(request.clone()).await.unwrap();
+        assert_eq!(described.schema.unwrap().fields[0].name, field);
         if branch {
-            let described = table_reader
-                .describe_table(DescribeTableRequest {
-                    id: Some(vec!["users".into()]),
-                    branch: Some("feature/dev.lance".into()),
-                    ..request.clone()
-                })
-                .await
-                .unwrap();
-            assert_eq!(described.schema.unwrap().fields[0].name, field);
-            let error = reader.describe_table(request.clone()).await.unwrap_err();
-            let message = error.to_string();
-            assert_eq!(
-                mutation_error_code(error),
-                ErrorCode::InvalidInput,
-                "{message}"
-            );
-            assert!(message.contains("base_store_params"), "{message}");
             main.delete_branch("feature/dev.lance").await.unwrap();
         } else {
-            let described = reader.describe_table(request.clone()).await.unwrap();
-            assert_eq!(described.schema.unwrap().fields[0].name, field);
             alias_writer
                 .drop_table(DropTableRequest {
                     id: request.id.clone(),

@@ -22,12 +22,13 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
-use std::fmt::Debug;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::{fmt::Debug, fs::DirEntry};
 
 use super::manifest::write_manifest;
 use bytes::{Bytes, BytesMut};
@@ -57,7 +58,9 @@ mod local_initial;
 pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
+use lance_io::object_store::{
+    CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
+};
 use lance_io::traits::{WriteExt, Writer};
 
 use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
@@ -246,6 +249,10 @@ pub fn write_manifest_file_to_path<'a>(
     })
 }
 
+/// Tag names grouped by branch and version. The same name can protect
+/// different snapshots in storage and in the catalog.
+pub type VersionTags = HashMap<String, HashMap<u64, HashSet<String>>>;
+
 #[derive(Debug, Clone)]
 pub struct ManifestLocation {
     /// The version the manifest corresponds to.
@@ -355,30 +362,6 @@ async fn current_manifest_path(
     if object_store.has_direct_local_paths() {
         if let Ok(Some(location)) = current_manifest_local(base) {
             return Ok(location);
-        }
-    } else if let Some(filenames) = object_store
-        .scoped_local_file_names(&base.clone().join(VERSIONS_DIR))
-        .await?
-    {
-        if let Ok(Some((version, _, naming_scheme))) =
-            latest_local_manifest(filenames.into_iter().map(Ok))
-        {
-            let path = naming_scheme.manifest_path(base, version);
-            match object_store.stat(&path).await {
-                Ok(meta) => {
-                    return Ok(ManifestLocation {
-                        version,
-                        path,
-                        size: Some(meta.size),
-                        naming_scheme,
-                        e_tag: meta.e_tag,
-                        identity: None,
-                        last_modified: None,
-                    });
-                }
-                Err(ObjectStoreError::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
         }
     } else if uses_version_hint(object_store)
         && let Some(location) = read_version_hint_and_probe(object_store, base).await
@@ -710,30 +693,17 @@ async fn resolve_version_from_listing(
 // method only gets the metadata for the found latest manifest.
 fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocation>> {
     let path = lance_io::local::to_local_path(&base.clone().join(VERSIONS_DIR));
-    let filenames = std::fs::read_dir(&path)?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()));
-    let Some((version, filename, naming_scheme)) = latest_local_manifest(filenames)? else {
-        return Ok(None);
-    };
-    let metadata = std::fs::symlink_metadata(std::path::Path::new(&path).join(filename))?;
-    Ok(Some(ManifestLocation {
-        version,
-        path: naming_scheme.manifest_path(base, version),
-        size: Some(metadata.len()),
-        naming_scheme,
-        e_tag: Some(get_etag(&metadata)),
-        identity: None,
-        last_modified: None,
-    }))
-}
+    let entries = std::fs::read_dir(path)?;
 
-fn latest_local_manifest(
-    filenames: impl Iterator<Item = io::Result<String>>,
-) -> io::Result<Option<(u64, String, ManifestNamingScheme)>> {
-    let mut latest: Option<(u64, String, ManifestNamingScheme)> = None;
-    let mut scheme = None;
-    for filename in filenames {
-        let filename = filename?;
+    let mut latest_entry: Option<(u64, DirEntry, ManifestNamingScheme)> = None;
+
+    let mut scheme: Option<ManifestNamingScheme> = None;
+
+    for entry in entries {
+        let entry = entry?;
+        let filename_raw = entry.file_name();
+        let filename = filename_raw.to_string_lossy();
+
         let Some(entry_scheme) = ManifestNamingScheme::detect_scheme(&filename) else {
             // Need to ignore temporary files, such as
             // .tmp_7.manifest_9c100374-3298-4537-afc6-f5ee7913666d
@@ -758,14 +728,29 @@ fn latest_local_manifest(
             continue;
         };
 
-        if latest
-            .as_ref()
-            .is_none_or(|(latest, _, _)| version > *latest)
-        {
-            latest = Some((version, filename, entry_scheme));
+        if let Some((latest_version, _, _)) = &latest_entry {
+            if version > *latest_version {
+                latest_entry = Some((version, entry, entry_scheme));
+            }
+        } else {
+            latest_entry = Some((version, entry, entry_scheme));
         }
     }
-    Ok(latest)
+
+    if let Some((version, entry, naming_scheme)) = latest_entry {
+        let metadata = entry.metadata()?;
+        Ok(Some(ManifestLocation {
+            version,
+            path: naming_scheme.manifest_path(base, version),
+            size: Some(metadata.len()),
+            naming_scheme,
+            e_tag: Some(get_etag(&metadata)),
+            identity: None,
+            last_modified: None,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 fn list_manifests<'a>(
@@ -969,6 +954,24 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Catalog responsible for protecting a table's tagged snapshots.
+#[lance_derive::async_trait]
+pub trait VersionTagResolver: Send + Sync {
+    /// Namespace identity, table identifier and storage root used for commits.
+    fn table_identity(&self) -> (String, &[String], &Path);
+
+    /// Merge catalog tags into the storage inventory and resolve each pinned
+    /// snapshot once. An incomplete inventory must fail maintenance.
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        tags: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>>;
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -980,6 +983,17 @@ pub enum InitialManifestPublication {
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// Catalog that manages tagged versions, if any. Commit decorators must
+    /// forward this method so a write cannot bypass the table's catalog.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.version_tag_resolver().is_none());
+    /// ```
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        None
+    }
+
     /// A successful commit returns the generation from the final-path write.
     #[doc(hidden)]
     fn returns_written_manifest_etag(&self) -> bool {

@@ -152,6 +152,17 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Returns a version of this I/O service that allows guarded secondary
+    /// coalescing for multi-wave cloud bursts.
+    ///
+    /// Intended only for decoded tabular page-data reads whose returned buffers
+    /// are decoded and dropped immediately, not for cached page initialization
+    /// or raw slice APIs that retain `Bytes::slice` handles.
+    #[doc(hidden)]
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        None
+    }
+
     /// How many bytes the scan behind this I/O service reads ahead of the
     /// decoder before it waits for the decoder to consume them (the scan's
     /// `io_buffer_size`): `Some(0)` if it never waits, and `None` if this

@@ -13,15 +13,17 @@ use lance_core::datatypes::{OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_file::versions::v1::reader::{FileReader as V1FileReader, read_batch as v1_read_batch};
+use lance_file::versions::v1::reader::{
+    FileReader as V1FileReader, V1RowGroupEstimate, read_batch as v1_read_batch,
+};
 use lance_io::ReadBatchParams;
-use lance_table::format::DataFile;
+use lance_table::format::{DataFile, Fragment};
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream, RowIdAndDeletesConfig};
 
 use super::GenericFileReader;
-use crate::fragment::{FileFragment, FragReadConfig};
-use crate::rowids::load_row_id_sequence;
+use crate::fragment::{FileFragment, FragReadConfig, FragmentReadContext};
+use crate::rowids::load_row_id_sequence_from_context;
 
 impl FileFragment {
     /// Open the row-group reader for a fragment containing only legacy V1 files.
@@ -31,7 +33,22 @@ impl FileFragment {
         projection: &Schema,
         read_config: &FragReadConfig,
     ) -> Result<V1FragmentReader> {
-        for data_file in &self.metadata.files {
+        self.read_context()
+            .open_v1_fragment_reader(&self.metadata, projection, read_config)
+            .await
+    }
+}
+
+impl FragmentReadContext {
+    /// Open the row-group reader for a fragment containing only legacy V1 files.
+    #[doc(hidden)]
+    pub async fn open_v1_fragment_reader(
+        &self,
+        fragment: &Fragment,
+        projection: &Schema,
+        read_config: &FragReadConfig,
+    ) -> Result<V1FragmentReader> {
+        for data_file in &fragment.files {
             let actual = data_file.file_version()?;
             if actual != ConcreteFileVersion::V1 {
                 return Err(Error::invalid_input(format!(
@@ -42,25 +59,32 @@ impl FileFragment {
         }
         let open_readers = async {
             let mut readers = Vec::new();
-            for data_file in &self.metadata.files {
-                if let Some(reader) = self.open_v1_reader(data_file, Some(projection)).await? {
+            for data_file in &fragment.files {
+                if let Some(reader) = self
+                    .open_v1_reader(fragment.id as u32, data_file, Some(projection))
+                    .await?
+                {
                     readers.push(reader);
                 }
             }
             Result::Ok(readers)
         };
-        let deletion_vec_load = self.get_deletion_vector();
-        let row_id_load = if self.table.manifest.uses_stable_row_ids() {
+        let deletion_vec_load = self.get_deletion_vector(fragment);
+        let row_id_load = if self.uses_stable_row_ids() {
             futures::future::Either::Left(
-                load_row_id_sequence(&self.table, &self.metadata).map_ok(Some),
+                load_row_id_sequence_from_context(self, fragment).map_ok(Some),
             )
         } else {
             futures::future::Either::Right(futures::future::ready(Ok(None)))
         };
         let (readers, deletion_vec, row_id_sequence) =
             join!(open_readers, deletion_vec_load, row_id_load);
-        let mut reader =
-            V1FragmentReader::try_new(readers?, deletion_vec?, row_id_sequence?, self.id())?;
+        let mut reader = V1FragmentReader::try_new(
+            readers?,
+            deletion_vec?,
+            row_id_sequence?,
+            fragment.id as usize,
+        )?;
         if read_config.with_row_id {
             reader.with_row_id();
         }
@@ -76,10 +100,11 @@ impl FileFragment {
 
     pub(super) async fn open_v1_reader(
         &self,
+        fragment_id: u32,
         data_file: &DataFile,
         projection: Option<&Schema>,
     ) -> Result<Option<V1Reader>> {
-        let full_schema = self.table.schema();
+        let full_schema = self.schema();
         let data_file_schema = Arc::new(data_file.schema(full_schema));
         let projection = projection.unwrap_or(full_schema);
         let schema_per_file =
@@ -95,19 +120,18 @@ impl FileFragment {
             ))
         })?;
         let (object_store, path) = self
-            .table
-            .view()
-            .resolve_data_file_location(data_file)
+            .storage()
+            .resolve_data_file_location(data_file, self.base_paths())
             .await?;
         let field_id_offset = Self::get_field_id_offset(data_file);
         let reader = V1FileReader::try_new_with_fragment_id(
             &object_store,
             &path,
-            self.schema().clone(),
-            self.id() as u32,
+            full_schema.clone(),
+            fragment_id,
             field_id_offset as i32,
             *max_field_id,
-            Some(&self.table.state.metadata_cache.file_metadata_cache(&path)),
+            Some(&self.storage().metadata_cache.file_metadata_cache(&path)),
         )
         .await?;
         let initialized_schema = reader.schema().project_by_schema(
@@ -513,6 +537,25 @@ impl V1FragmentReader {
             output_schema = output_schema.try_with_column(ROW_ADDR_FIELD.clone())?;
         }
         Ok(result.project_by_schema(&output_schema)?)
+    }
+
+    /// Estimate the decoded Arrow byte size of legacy V1 row group `batch_id` across
+    /// all projected data files without reading any variable-width payload bytes.
+    #[doc(hidden)]
+    pub async fn estimate_row_group_decoded_bytes(
+        &self,
+        batch_id: i32,
+    ) -> Result<V1RowGroupEstimate> {
+        let mut total = V1RowGroupEstimate::default();
+        for reader in &self.readers {
+            let est = reader
+                .reader
+                .estimate_row_group_decoded_bytes(batch_id, reader.projection.as_ref())
+                .await?;
+            total.decoded_bytes = total.decoded_bytes.saturating_add(est.decoded_bytes);
+            total.max_32bit_col_bytes = total.max_32bit_col_bytes.max(est.max_32bit_col_bytes);
+        }
+        Ok(total)
     }
 }
 

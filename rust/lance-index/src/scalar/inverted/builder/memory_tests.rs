@@ -2,11 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use arrow_array::{RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
@@ -16,7 +13,6 @@ use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempDir;
-use lance_core::utils::tokio::with_compute_concurrency;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
@@ -32,62 +28,6 @@ use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::registry::VALUE_COLUMN_NAME;
 use crate::scalar::{IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter};
-
-#[derive(Default)]
-pub(super) struct FinalizeTaskObserver {
-    live_merges: AtomicUsize,
-    peak_live_merges: AtomicUsize,
-    live_copies: AtomicUsize,
-    peak_live_copies: AtomicUsize,
-    observed_copy_merge_overlap: AtomicBool,
-}
-
-pub(super) struct FinalizeTaskGuard {
-    observer: Arc<FinalizeTaskObserver>,
-    is_merge: bool,
-}
-
-impl Drop for FinalizeTaskGuard {
-    fn drop(&mut self) {
-        if self.is_merge {
-            self.observer.live_merges.fetch_sub(1, Ordering::SeqCst);
-        } else {
-            self.observer.live_copies.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-}
-
-impl FinalizeTaskObserver {
-    pub(super) fn enter_merge(self: &Arc<Self>) -> FinalizeTaskGuard {
-        let now = self.live_merges.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak_live_merges.fetch_max(now, Ordering::SeqCst);
-        if self.live_copies.load(Ordering::SeqCst) > 0 {
-            self.observed_copy_merge_overlap
-                .store(true, Ordering::SeqCst);
-        }
-        FinalizeTaskGuard {
-            observer: Arc::clone(self),
-            is_merge: true,
-        }
-    }
-
-    pub(super) fn enter_copy(self: &Arc<Self>) -> FinalizeTaskGuard {
-        let now = self.live_copies.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak_live_copies.fetch_max(now, Ordering::SeqCst);
-        if self.live_merges.load(Ordering::SeqCst) > 0 {
-            self.observed_copy_merge_overlap
-                .store(true, Ordering::SeqCst);
-        }
-        FinalizeTaskGuard {
-            observer: Arc::clone(self),
-            is_merge: false,
-        }
-    }
-}
-
-tokio::task_local! {
-    pub(super) static FINALIZE_TASK_OBSERVER: Arc<FinalizeTaskObserver>;
-}
 
 fn make_text_batch(rows: &[(u64, String)]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
@@ -308,11 +248,7 @@ async fn test_v2_posting_write_flushes_by_payload_bytes() -> Result<()> {
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
-    let store = Arc::new(SlowStore::new(
-        raw_store.clone(),
-        Duration::ZERO,
-        Duration::ZERO,
-    ));
+    let store = Arc::new(SlowStore::new(raw_store.clone()));
 
     let mut inner = InnerBuilder::new_with_format_version_and_block_size(
         0,
@@ -349,7 +285,7 @@ async fn test_v2_posting_write_flushes_by_payload_bytes() -> Result<()> {
         sequential_writes: true,
     };
     let files = inner
-        .write_to_with_options(store.as_ref(), PartitionWriteTarget::Final, write_options)
+        .write_with_options(store.as_ref(), write_options)
         .await?;
     assert_eq!(files.len(), 3);
     assert!(
@@ -702,7 +638,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 
     // Wrap source 0 with SlowStore (disabling renames) to exercise non-local
     // streaming copy and count the files copied from the oversized partition.
-    let src0_store = Arc::new(SlowStore::new(src0_raw, Duration::ZERO, Duration::ZERO));
+    let src0_store = Arc::new(SlowStore::new(src0_raw));
     let idx0 = InvertedIndex::load(src0_store.clone(), None, &LanceCache::no_cache()).await?;
     assert_eq!(idx0.partition_count(), 1);
     let idx1 = InvertedIndex::load(src1_raw.clone(), None, &LanceCache::no_cache()).await?;
@@ -725,11 +661,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     let dest_store: Arc<dyn IndexStore> = if covering {
         dest_raw.clone()
     } else {
-        Arc::new(SlowStore::new(
-            dest_raw.clone(),
-            Duration::ZERO,
-            Duration::ZERO,
-        ))
+        Arc::new(SlowStore::new(dest_raw.clone()))
     };
     let est = estimate_partition_decoded_bytes(&idx0.partitions[0]);
     assert!(
@@ -860,7 +792,7 @@ async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> 
         .num_workers(1)
         .format_version(InvertedListFormatVersion::V2);
 
-    // Stage 2 non-empty partitions (ids 0, 1) and 1 empty trailing partition (id 2).
+    // Write 2 non-empty partitions (ids 0, 1) and 1 empty trailing partition (id 2).
     let mut members = Vec::new();
     for (part_id, docs) in [
         (0u64, vec![(0u64, "alpha beta gamma".to_string())]),
@@ -893,15 +825,11 @@ async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> 
                     .add(doc_id, PositionRecorder::Position(vec![pos as u32].into()));
             }
         }
-        let files = inner
-            .write_to(store.as_ref(), PartitionWriteTarget::Staged)
-            .await?;
+        let files = inner.write(store.as_ref()).await?;
         let stored_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
-        let max_file_bytes = files.iter().map(|f| f.size_bytes).max().unwrap_or(0);
         members.push(StagedPartition {
             old_id: part_id,
             stored_bytes,
-            max_file_bytes,
         });
     }
 
@@ -909,9 +837,9 @@ async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> 
         members,
         reserved_ids: 20..23,
     };
-    let budget = FinalizeBudget::new(1 << 30, 1 << 20);
-    let file_progress = FileProgress {
-        completed: tokio::sync::Mutex::new(0),
+    let budget = FinalizeBudget::new(1 << 30);
+    let mut file_progress = FileProgress {
+        completed: 0,
         progress: noop_progress(),
     };
     // 1-byte limit forces pre-decode flush before member 1, and member 2 is empty.
@@ -923,8 +851,8 @@ async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> 
         TokenSetFormat::default(),
         InvertedListFormatVersion::V2,
         PartitionWriteOptions::default(),
-        &file_progress,
-        ConsolidationSource::Stored(&store_dyn, PartitionWriteTarget::Staged),
+        &mut file_progress,
+        ConsolidationSource::Stored(&store_dyn),
     )
     .await?;
 
@@ -985,32 +913,19 @@ impl IndexWriter for CountingWriter {
 #[derive(Debug, Clone)]
 struct SlowStore {
     inner: Arc<dyn IndexStore>,
-    open_delay: Duration,
-    copy_delay: Duration,
-    fail_on_path_contains: Option<String>,
-    failed_once: Arc<AtomicBool>,
     copy_count: Arc<AtomicUsize>,
     posting_batches_written: Arc<AtomicUsize>,
     opened_paths: Arc<Mutex<Vec<String>>>,
 }
 
 impl SlowStore {
-    fn new(inner: Arc<dyn IndexStore>, open_delay: Duration, copy_delay: Duration) -> Self {
+    fn new(inner: Arc<dyn IndexStore>) -> Self {
         Self {
             inner,
-            open_delay,
-            copy_delay,
-            fail_on_path_contains: None,
-            failed_once: Arc::new(AtomicBool::new(false)),
             copy_count: Arc::new(AtomicUsize::new(0)),
             posting_batches_written: Arc::new(AtomicUsize::new(0)),
             opened_paths: Arc::new(Mutex::new(Vec::new())),
         }
-    }
-
-    fn fail_once_on(mut self, needle: &str) -> Self {
-        self.fail_on_path_contains = Some(needle.to_string());
-        self
     }
 
     fn unwrap_dest(dest: &dyn IndexStore) -> &dyn IndexStore {
@@ -1060,12 +975,6 @@ impl IndexStore for SlowStore {
         name: &str,
         schema: Arc<Schema>,
     ) -> Result<Box<dyn IndexWriter>> {
-        if let Some(needle) = &self.fail_on_path_contains
-            && name.contains(needle)
-            && !self.failed_once.swap(true, Ordering::SeqCst)
-        {
-            return Err(Error::io(format!("injected pre-root failure on {name}")));
-        }
         let inner = self.inner.new_index_file(name, schema).await?;
         let batch_counter = name
             .ends_with(INVERT_LIST_FILE)
@@ -1078,17 +987,11 @@ impl IndexStore for SlowStore {
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
         self.opened_paths.lock().unwrap().push(name.to_string());
-        if !self.open_delay.is_zero() && name.starts_with(STAGED_PARTITION_DIR) {
-            tokio::time::sleep(self.open_delay).await;
-        }
         self.inner.open_index_file(name).await
     }
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
         self.copy_count.fetch_add(1, Ordering::SeqCst);
-        if !self.copy_delay.is_zero() {
-            tokio::time::sleep(self.copy_delay).await;
-        }
         self.inner
             .copy_index_file(name, Self::unwrap_dest(dest_store))
             .await
@@ -1101,9 +1004,6 @@ impl IndexStore for SlowStore {
         dest_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
         self.copy_count.fetch_add(1, Ordering::SeqCst);
-        if !self.copy_delay.is_zero() {
-            tokio::time::sleep(self.copy_delay).await;
-        }
         self.inner
             .copy_index_file_to(name, new_name, Self::unwrap_dest(dest_store))
             .await
@@ -1125,228 +1025,6 @@ impl IndexStore for SlowStore {
 }
 
 /// Gate 2 Mandatory Item #1:
-/// `finalize_staged_partitions` must cap spawned live merge tasks by
-/// `get_num_compute_intensive_cpus()` independently of `plan.groups.len()`,
-/// while overlapping copies with merges, and handle pre-root failure + retry
-/// returning complete published files.
-#[tokio::test]
-async fn test_finalize_staged_partitions_caps_merge_tasks_and_overlaps_copies() -> Result<()> {
-    let src_dir = TempDir::default();
-    let dst_dir = TempDir::default();
-    let object_store = Arc::new(ObjectStore::local());
-    let src_raw = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
-        src_dir.obj_path(),
-        Arc::new(LanceCache::no_cache()),
-    ));
-    let dst_raw = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
-        dst_dir.obj_path(),
-        Arc::new(LanceCache::no_cache()),
-    ));
-
-    // memory_limit_mb(8) => total_budget = 8 MiB (8 units),
-    // group_max_decoded = 2 MiB, candidate_max_stored = ~1.33 MiB.
-    let params = InvertedIndexParams::default()
-        .with_position(true)
-        .num_workers(1)
-        .memory_limit_mb(8)
-        .format_version(InvertedListFormatVersion::V2);
-
-    // Stage 10 medium partitions (~450 KiB stored each => 2 per group => 5 merge groups)
-    // plus 2 large partitions (>= 1.4 MiB stored each => 2 copy tasks).
-    let make_staged = |store: Arc<LanceIndexStore>,
-                       frag: u32,
-                       num_docs: u32,
-                       words_per_doc: usize,
-                       params: InvertedIndexParams| async move {
-        let mut rows = Vec::with_capacity(num_docs as usize);
-        for off in 0..num_docs {
-            let addr = u64::from(RowAddress::new_from_parts(frag, off));
-            let mut text = String::with_capacity(words_per_doc * 12);
-            text.push_str("finalizeanchor");
-            for w in 0..words_per_doc {
-                text.push(' ');
-                text.push_str(&format!("f{frag}w{}", (off as usize * 17 + w * 31) % 3000));
-            }
-            rows.push((addr, text));
-        }
-        let mask = u64::from(RowAddress::new_from_parts(frag, 0));
-        let mut builder = InvertedIndexBuilder::new_with_fragment_mask(params, Some(mask));
-        builder
-            .update(batch_stream(make_text_batch(&rows)), store.as_ref(), None)
-            .await
-    };
-
-    for frag in 0..10u32 {
-        make_staged(src_raw.clone(), frag, 550, 28, params.clone()).await?;
-    }
-    for frag in 10..12u32 {
-        make_staged(src_raw.clone(), frag, 4_500, 40, params.clone()).await?;
-    }
-
-    // Verify the staged layout actually plans > 2 merge groups AND >= 2 copies.
-    let staged_files = src_raw.list_files_with_sizes().await?;
-    let mut part_sizes: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-    for f in &staged_files {
-        if let Some(rest) = f
-            .path
-            .strip_prefix(&format!("{STAGED_PARTITION_DIR}/part_"))
-            && let Some((id_str, suffix)) = rest.split_once('_')
-            && PARTITION_FILE_SUFFIXES.contains(&suffix)
-            && let Ok(id) = id_str.parse::<u64>()
-        {
-            let entry = part_sizes.entry(id).or_default();
-            entry.0 += f.size_bytes;
-            entry.1 = entry.1.max(f.size_bytes);
-        }
-    }
-    let staged_parts: Vec<StagedPartition> = part_sizes
-        .into_iter()
-        .map(|(old_id, (stored_bytes, max_file_bytes))| StagedPartition {
-            old_id,
-            stored_bytes,
-            max_file_bytes,
-        })
-        .collect();
-    let (cand_max, group_max) = consolidation_limits(8 * 1024 * 1024, 8 * 1024 * 1024);
-    let plan = plan_finalize(staged_parts, cand_max, group_max);
-    assert!(
-        plan.groups.len() > 2,
-        "expected > 2 merge groups to test CPU cap, got {} groups and {} copies",
-        plan.groups.len(),
-        plan.copies.len()
-    );
-    assert!(
-        plan.copies.len() >= 2,
-        "expected >= 2 copy tasks to test overlap, got {}",
-        plan.copies.len()
-    );
-
-    let observer = Arc::new(FinalizeTaskObserver::default());
-    let slow_src = Arc::new(SlowStore::new(
-        src_raw.clone(),
-        Duration::from_millis(25),
-        Duration::from_millis(25),
-    ));
-
-    let (scoped_cpus, published) = with_compute_concurrency(
-        NonZeroUsize::new(2).unwrap(),
-        FINALIZE_TASK_OBSERVER.scope(observer.clone(), async {
-            let scoped_cpus = get_num_compute_intensive_cpus().max(1);
-            let files = finalize_staged_index_to(
-                object_store.as_ref(),
-                slow_src.clone(),
-                dst_raw.clone(),
-                FinalizeOptions::default(),
-                noop_progress(),
-            )
-            .await?;
-            Result::Ok((scoped_cpus, files))
-        }),
-    )
-    .await?;
-
-    let constrained = lance_core::memory::constrained_cgroup_limit_bytes(
-        lance_core::memory::cgroup_memory_limit_bytes(),
-    )
-    .is_some();
-    let expected_cap = if constrained { 1 } else { scoped_cpus };
-    let peak_merges = observer.peak_live_merges.load(Ordering::SeqCst);
-    assert!(
-        peak_merges <= expected_cap,
-        "live merge tasks ({peak_merges}) must never exceed cap {expected_cap} (plan had {} groups)",
-        plan.groups.len()
-    );
-    assert_eq!(
-        peak_merges, expected_cap,
-        "expected merge tasks to utilize available compute slots ({expected_cap})"
-    );
-    if !constrained {
-        assert!(
-            observer.observed_copy_merge_overlap.load(Ordering::SeqCst),
-            "copies must overlap with merge tasks on unconstrained hosts"
-        );
-    }
-    assert!(published.iter().any(|f| f.path == METADATA_FILE));
-
-    let loaded = InvertedIndex::load(dst_raw.clone(), None, &LanceCache::no_cache()).await?;
-    let hits = run_fts_query(&loaded, &["finalizeanchor"], Operator::Or, false).await;
-    assert_eq!(hits.len(), 10 * 550 + 2 * 4_500);
-
-    // Pre-root failure + retry must succeed and return complete published files.
-    let retry_dir = TempDir::default();
-    let retry_raw = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
-        retry_dir.obj_path(),
-        Arc::new(LanceCache::no_cache()),
-    ));
-    let flaky_dst = Arc::new(
-        SlowStore::new(retry_raw.clone(), Duration::ZERO, Duration::ZERO)
-            .fail_once_on(METADATA_FILE),
-    );
-    let first_err = finalize_staged_index_to(
-        object_store.as_ref(),
-        src_raw.clone(),
-        flaky_dst.clone(),
-        FinalizeOptions::default(),
-        noop_progress(),
-    )
-    .await
-    .unwrap_err();
-    assert!(first_err.to_string().contains("injected pre-root failure"));
-    let retried = finalize_staged_index_to(
-        object_store.as_ref(),
-        src_raw.clone(),
-        flaky_dst,
-        FinalizeOptions::default(),
-        noop_progress(),
-    )
-    .await?;
-    assert!(retried.iter().any(|f| f.path == METADATA_FILE));
-
-    // In-place post-root retry via `merge_index_files_with_options` must detect
-    // the already-published root metadata, clear any staging leftover, return
-    // the exact published file set, and perform zero partition rewrites.
-    let leftover = staged_partition_file_path(999, TOKENS_FILE);
-    let mut leftover_writer = retry_raw
-        .new_index_file(&leftover, Arc::new(Schema::empty()))
-        .await?;
-    leftover_writer.finish().await?;
-    let post_root_store = Arc::new(SlowStore::new(
-        retry_raw.clone(),
-        Duration::ZERO,
-        Duration::ZERO,
-    ));
-    let post_root = merge_index_files_with_options(
-        object_store.as_ref(),
-        &retry_dir.obj_path(),
-        post_root_store.clone(),
-        FinalizeOptions::default(),
-        noop_progress(),
-    )
-    .await?;
-    let retried_paths: BTreeSet<String> = retried.into_iter().map(|f| f.path).collect();
-    let post_root_paths: BTreeSet<String> = post_root.into_iter().map(|f| f.path).collect();
-    assert_eq!(retried_paths, post_root_paths);
-    assert_eq!(
-        post_root_store
-            .posting_batches_written
-            .load(Ordering::SeqCst),
-        0,
-        "post-root retry must not rewrite any partition files"
-    );
-    assert!(
-        retry_raw.open_index_file(&leftover).await.is_err(),
-        "post-root retry must clear staging leftovers"
-    );
-    drop(src_raw);
-    Ok(())
-}
-
-/// `InvertedIndex::merge_source_stream` must not pin the first source segment
-/// across subsequent sources once its lightweight compatibility metadata has
-/// been extracted.
 #[tokio::test]
 async fn test_merge_source_stream_drops_first_before_following_sources() -> Result<()> {
     let params = InvertedIndexParams::default()
@@ -1477,11 +1155,7 @@ async fn test_update_from_source_stream_skips_reconsolidating_packed_partitions(
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
-    let dest_counting = Arc::new(SlowStore::new(
-        dest_raw.clone(),
-        Duration::ZERO,
-        Duration::ZERO,
-    ));
+    let dest_counting = Arc::new(SlowStore::new(dest_raw.clone()));
 
     let mut sources_vec = Vec::new();
     for store in &src_stores {
@@ -1572,18 +1246,12 @@ async fn test_consolidate_group_adapts_decoded_ratio_and_flushes_cleanly() -> Re
         inner.docs = docs;
         inner.posting_lists = postings;
         let files = inner
-            .write_to_with_options(
-                store.as_ref(),
-                PartitionWriteTarget::Staged,
-                PartitionWriteOptions::default(),
-            )
+            .write_with_options(store.as_ref(), PartitionWriteOptions::default())
             .await?;
         let stored_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
-        let max_file_bytes = files.iter().map(|f| f.size_bytes).max().unwrap_or(0);
         members.push(StagedPartition {
             old_id: part_id,
             stored_bytes,
-            max_file_bytes,
         });
     }
 
@@ -1591,9 +1259,9 @@ async fn test_consolidate_group_adapts_decoded_ratio_and_flushes_cleanly() -> Re
         members,
         reserved_ids: 10..13,
     };
-    let budget = FinalizeBudget::new(8 << 20, 0);
-    let progress = FileProgress {
-        completed: tokio::sync::Mutex::new(0),
+    let budget = FinalizeBudget::new(8 << 20);
+    let mut progress = FileProgress {
+        completed: 0,
         progress: noop_progress(),
     };
     let store_dyn: Arc<dyn IndexStore> = store.clone();
@@ -1611,8 +1279,8 @@ async fn test_consolidate_group_adapts_decoded_ratio_and_flushes_cleanly() -> Re
             write_queue_size: 1,
             sequential_writes: true,
         },
-        &progress,
-        ConsolidationSource::Stored(&store_dyn, PartitionWriteTarget::Staged),
+        &mut progress,
+        ConsolidationSource::Stored(&store_dyn),
     )
     .await?;
 

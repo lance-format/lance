@@ -179,6 +179,7 @@ impl ObjectStoreProvider for FileStoreProvider {
             *DEFAULT_MAX_IOP_SIZE
         };
         Ok(ObjectStore {
+            directory_store: None,
             mutation_backend: Some((
                 MutationBackend::Local {
                     external_tag_coordination,
@@ -186,17 +187,17 @@ impl ObjectStoreProvider for FileStoreProvider {
                 Arc::downgrade(&inner),
             )),
             opendal_path_encoding: None,
+            native_s3_lister_backend: None,
             commit_handler_type: cfg!(windows)
                 .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations,
-            table_scope: None,
-            hf_revision_can_change: false,
             local_fsync,
             scheme: base_path.scheme().to_owned(),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: false,

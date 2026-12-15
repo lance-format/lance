@@ -28,7 +28,7 @@ use super::publish::{
 };
 use super::retry::{maybe_timeout, timeout_error};
 use super::transaction::{build_config_for_attempt, finish_built_manifest, prepare_attempt};
-use super::{CommitHooks, CommitTransactionOptions};
+use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
 async fn do_commit_detached_transaction(
     dataset: &Table,
@@ -42,8 +42,12 @@ async fn do_commit_detached_transaction(
         build_config,
         commit_config,
         retry_timeout,
+        publication,
         ..
     } = options;
+    let mut local_publication = ManifestPublication::NotPublished;
+    let publication = publication.unwrap_or(&mut local_publication);
+    *publication = ManifestPublication::NotPublished;
     commit_handler.check_can_commit()?;
     ensure_can_write_manifest(&dataset.manifest)?;
     // Definitions are allocated against the version chain: a detached
@@ -100,6 +104,18 @@ async fn do_commit_detached_transaction(
     // We still do a loop since we may have conflicts in the random version we pick
     let mut backoff = Backoff::default();
     let start = Instant::now();
+    // Whether verification ever observed CommitOutcome::Absent for an attempt:
+    // an outstanding manifest write may still complete after that observation,
+    // so the transaction file cannot be reclaimed — a landed manifest
+    // references it by path, and deleting it would corrupt that version.
+    // Sticky: a later attempt's definitive outcome says nothing about an
+    // earlier attempt whose write is still outstanding.
+    let mut may_still_land = false;
+    let cleanup_if_unpublished = async |may_still_land: bool| {
+        if !may_still_land {
+            cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+        }
+    };
     while backoff.attempt() < commit_config.num_retries {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
@@ -197,8 +213,7 @@ async fn do_commit_detached_transaction(
             }
             .await;
             if checked.is_err() {
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                cleanup_if_unpublished(may_still_land).await;
             }
             checked
         })
@@ -206,6 +221,8 @@ async fn do_commit_detached_transaction(
 
         // Try to commit the manifest
         dataset.view().ensure_branch_exists().await?;
+        let prior_publication = *publication;
+        *publication = ManifestPublication::Unknown;
         let mut submitted = false;
         let result = write_manifest_file_for_transaction(
             object_store,
@@ -230,11 +247,16 @@ async fn do_commit_detached_transaction(
 
         match result {
             Ok(location) => {
+                *publication = ManifestPublication::Published(manifest.version);
                 return Ok((manifest, location));
             }
             Err(error) if !submitted => {
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                *publication = if may_still_land {
+                    ManifestPublication::Unknown
+                } else {
+                    prior_publication
+                };
+                cleanup_if_unpublished(may_still_land).await;
                 return Err(error.into());
             }
             Err(CommitError::CommitConflict) => {
@@ -256,10 +278,17 @@ async fn do_commit_detached_transaction(
                         manifest: committed_manifest,
                         location,
                     } => {
+                        *publication = ManifestPublication::Published(committed_manifest.version);
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
-                    CommitOutcome::Absent => {}
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
+                        if !may_still_land {
+                            *publication = prior_publication;
+                        }
+                    }
+                    CommitOutcome::Absent => {
+                        may_still_land = true;
+                    }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
@@ -271,16 +300,14 @@ async fn do_commit_detached_transaction(
                     }
                 }
                 if start.elapsed() > retry_timeout {
-                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                        .await;
+                    cleanup_if_unpublished(may_still_land).await;
                     return Err(timeout_error(retry_timeout, backoff.attempt() + 1));
                 }
                 let sleep_fut = tokio::time::sleep(backoff.next_backoff());
                 if let Err(error) =
                     maybe_timeout(backoff.attempt(), start, retry_timeout, sleep_fut).await
                 {
-                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                        .await;
+                    cleanup_if_unpublished(may_still_land).await;
                     return Err(error);
                 }
                 // The inline copy was moved into the failed attempt; rebuild
@@ -307,13 +334,20 @@ async fn do_commit_detached_transaction(
                         manifest: committed_manifest,
                         location,
                     } => {
+                        *publication = ManifestPublication::Published(committed_manifest.version);
                         if commit_handler.propagate_commit_error_after_success() {
                             return Err(err);
                         }
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
-                    CommitOutcome::Absent => {}
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
+                        if !may_still_land {
+                            *publication = prior_publication;
+                        }
+                    }
+                    CommitOutcome::Absent => {
+                        may_still_land = true;
+                    }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
@@ -321,8 +355,7 @@ async fn do_commit_detached_transaction(
                         ));
                     }
                 }
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                cleanup_if_unpublished(may_still_land).await;
                 return Err(err);
             }
         }
@@ -330,7 +363,10 @@ async fn do_commit_detached_transaction(
 
     // This should be extremely unlikely.  There should not be *that* many detached commits.  If
     // this happens then it seems more likely there is a bug in our random u64 generation.
-    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+    if !may_still_land {
+        *publication = ManifestPublication::NotPublished;
+    }
+    cleanup_if_unpublished(may_still_land).await;
     Err(Error::commit_conflict_source(
         0,
         format!(

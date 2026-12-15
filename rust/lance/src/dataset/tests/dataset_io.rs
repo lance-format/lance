@@ -16,6 +16,7 @@ use super::dataset_versioning::FixedMemoryStoreProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
+use crate::dataset::blob::data_file_key_from_path;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
@@ -25,8 +26,8 @@ use crate::dataset::{
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
-use crate::session::Session;
 use crate::session::caches::ManifestKey;
+use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use crate::utils::test::copy_test_data_to_tmp;
 use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_field_with_options};
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
@@ -61,7 +62,7 @@ use lance_file::{
 };
 use lance_io::assert_io_eq;
 use lance_table::feature_flags;
-use lance_table::format::{BasePath, Fragment, pb};
+use lance_table::format::{BasePath, DataFile, DeletionFile, DeletionFileType, Fragment, pb};
 use lance_table::io::deletion::DELETIONS_DIR;
 use prost::Message;
 
@@ -84,6 +85,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
 };
 use rand::{SeedableRng, rngs::StdRng};
+use roaring::RoaringBitmap;
 use rstest::rstest;
 
 fn file_object_store_uri(path: &std::path::Path) -> String {
@@ -383,31 +385,22 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
     let base = BasePath::new(1, base_uri, Some("base".to_string()), true);
     dataset.add_bases(vec![base.clone()], None).await.unwrap();
 
-    // External bases receive the caller's independently scoped options.
-    let scoped_params = ObjectStoreParams {
-        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-            HashMap::from([
-                ("shared_option".to_string(), "shared".to_string()),
-                (
-                    "base_1.scoped_option".to_string(),
-                    "base1-value".to_string(),
-                ),
-            ]),
-        ))),
-        ..Default::default()
-    };
+    // Reopen with a single flat storage options map carrying base-scoped
+    // entries (`base_<id>.<key>`) next to shared defaults.
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_storage_options(HashMap::from([(
-            "shared_option".to_string(),
-            "shared".to_string(),
-        )]))
-        .with_base_store_params(
-            &base.path,
-            scoped_params.scoped_to_base(Some(1)).into_owned(),
-        )
+        .with_storage_options(HashMap::from([
+            ("shared_option".to_string(), "shared".to_string()),
+            (
+                "base_1.scoped_option".to_string(),
+                "base1-value".to_string(),
+            ),
+        ]))
         .load()
         .await
         .unwrap();
+
+    // Scoped options resolve for reads without creating an explicit binding.
+    assert!(dataset.base_storage_options().is_empty());
 
     // The registered base resolves the scoped entry on top of shared defaults.
     let base_path = dataset.manifest.base_paths.get(&1).unwrap().clone();
@@ -1247,7 +1240,6 @@ async fn test_shallow_clone_reuses_base_object_store() {
 
     let fresh = DatasetBuilder::from_uri(&clone_uri)
         .with_session(Arc::new(Session::default()))
-        .with_base_store_params(&source_uri, Default::default())
         .load()
         .await
         .unwrap();
@@ -1262,7 +1254,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
     assert_eq!(
         registry_attempts(&fresh) - attempts_before,
         1,
-        "concurrent resolutions must resolve the scoped store exactly once"
+        "concurrent resolutions must resolve the store exactly once"
     );
 
     // A caller can derive wrapper-scoped datasets by applying the same shared
@@ -1366,7 +1358,7 @@ async fn test_base_files_share_one_scheduler_per_scan() {
 }
 
 #[rstest]
-#[case::legacy_opt_in(false)]
+#[case::dataset_defaults(false)]
 #[case::source_bindings(true)]
 #[tokio::test]
 async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: bool) {
@@ -1378,13 +1370,12 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
 
     let mut source = write_multi_fragment_source(&source_uri).await;
     let cloned = tag_and_shallow_clone(&mut source, &clone_uri).await;
-    // Compatibility reads without an explicit source binding use independent options.
+    // Reopening without runtime source bindings exercises dataset-level fallback params.
     let mut cloned = if has_source_bindings {
         cloned
     } else {
         DatasetBuilder::from_uri(&clone_uri)
             .with_session(cloned.session.clone())
-            .with_allow_external_blob_outside_bases(true)
             .load()
             .await
             .unwrap()
@@ -1404,9 +1395,21 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
     assert_eq!(
         registry_attempts(&rebound) - attempts_before,
         1,
-        "rebinding must revalidate and resolve the base store"
+        "changed store params must invalidate the dataset's base store cache"
     );
-    assert_eq!(rebound_store.block_size(), store.block_size());
+    assert_eq!(
+        Arc::ptr_eq(&store, &rebound_store),
+        has_source_bindings,
+        "explicit source bindings must take precedence over changed dataset defaults"
+    );
+    assert_eq!(
+        rebound_store.block_size(),
+        if has_source_bindings {
+            store.block_size()
+        } else {
+            32 * 1024
+        }
+    );
 
     cloned.delete("id = 0").await.unwrap();
     let attempts_before = registry_attempts(&cloned);
@@ -1438,7 +1441,7 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
     assert_eq!(
         registry_attempts(&with_extra) - attempts_before,
         1,
-        "base changes must re-resolve the store"
+        "base_paths changes must reset the cache and re-resolve the store"
     );
 }
 
@@ -2786,17 +2789,16 @@ async fn test_deep_clone(
     let branch_root = branch.table_state.base.clone();
     let dst_root = cloned_dataset.table_state.base.clone();
 
-    let destination_store = &cloned_dataset.table_state.object_store;
     let src_data = count_files(store, &src_root, "data").await;
-    let dst_data = count_files(destination_store, &dst_root, "data").await;
+    let dst_data = count_files(store, &dst_root, "data").await;
     assert_eq!(src_data, dst_data);
 
     let src_idx = count_files(store, &branch_root, "_indices").await;
-    let dst_idx = count_files(destination_store, &dst_root, "_indices").await;
+    let dst_idx = count_files(store, &dst_root, "_indices").await;
     assert_eq!(src_idx, dst_idx);
 
     let src_del = count_files(store, &branch_root, "_deletions").await;
-    let dst_del = count_files(destination_store, &dst_root, "_deletions").await;
+    let dst_del = count_files(store, &dst_root, "_deletions").await;
     assert_eq!(src_del, dst_del);
 
     // Validate index exists in cloned dataset
@@ -2838,7 +2840,7 @@ async fn test_deep_clone(
         )
         .await
         .unwrap();
-    let store = cloned_dataset.table_state.object_store.as_ref();
+    let store = branch.table_state.object_store.as_ref();
     let dst_root = cloned_dataset.table_state.base.clone();
 
     // Validate target dataset rows
@@ -2948,6 +2950,195 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
         let actual = blob.unwrap().read().await.unwrap();
         assert_eq!(actual.as_ref(), expected);
     }
+}
+
+#[rstest]
+#[case::data_file("shared.lance", None)]
+#[case::blob_sidecar("nested/shared.lance", None)]
+#[case::deletion_file("other.lance", Some("_deletions/shared.bin"))]
+#[tokio::test]
+async fn test_deep_clone_rejects_path_collisions_before_copying(
+    #[case] second_filename: &str,
+    #[case] deletion_path: Option<&str>,
+) {
+    let test_dir = TempStdDir::default();
+    let source_dir = test_dir.join("source");
+    let target_dir = test_dir.join("target");
+    let bases = [source_dir.join("a"), source_dir.join("b")];
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        blob_field_with_options(
+            "blob",
+            false,
+            BlobFieldOptions::default().with_inline_size_threshold(1),
+        ),
+    ]));
+    let reader = |start| {
+        let mut blobs = BlobArrayBuilder::new(3);
+        for _ in 0..3 {
+            blobs
+                .push_bytes(if start == 0 {
+                    b"payload-a"
+                } else {
+                    b"payload-b"
+                })
+                .unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![start, start + 1, start + 2])),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema.clone())
+    };
+    let source = Dataset::write(
+        reader(0),
+        source_dir.to_str().unwrap(),
+        Some(WriteParams {
+            initial_bases: Some(
+                bases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, base)| {
+                        BasePath::new(i as u32 + 1, base.to_str().unwrap().to_string(), None, true)
+                    })
+                    .collect(),
+            ),
+            target_bases: Some(vec![1]),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut source = Dataset::write(
+        reader(100),
+        Arc::new(source),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            target_bases: Some(vec![2]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Model externally named files in two bases, including distinct data names
+    // whose Blob V2 sidecars share the same derived directory.
+    let mut manifest = source.manifest.as_ref().clone();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    assert_eq!(fragments.len(), 2);
+    for (i, (fragment, filename)) in fragments
+        .iter_mut()
+        .zip(["shared.lance", second_filename])
+        .enumerate()
+    {
+        let file = &mut fragment.files[0];
+        let original = file.path.clone();
+        let store = source.object_store(file.base_id).await.unwrap();
+        let data_dir = bases[i].join("data");
+        let data_path = Path::from_absolute_path(&data_dir).unwrap();
+        store
+            .copy(
+                &file.path_in(data_path.clone(), &store),
+                &DataFile::resolve_path(data_path, filename, &store),
+            )
+            .await
+            .unwrap();
+        std::fs::rename(
+            data_dir.join(data_file_key_from_path(&original)),
+            data_dir.join(data_file_key_from_path(filename)),
+        )
+        .unwrap();
+        file.path = filename.to_string();
+        if let Some(path) = deletion_path {
+            let mut encoded = Vec::new();
+            RoaringBitmap::from_iter([i as u32])
+                .serialize_into(&mut encoded)
+                .unwrap();
+            let stored = bases[i].join(path);
+            std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+            std::fs::write(stored, encoded).unwrap();
+            fragment.deletion_file = Some(DeletionFile {
+                read_version: manifest.version,
+                id: 0,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: Some(i as u32 + 1),
+                path: Some(path.to_string()),
+                inline: None,
+            });
+        }
+    }
+    manifest.version += 1;
+    write_manifest_file(
+        source.table_state.object_store.as_ref(),
+        source.table_state.commit_handler.as_ref(),
+        &source.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default(),
+        source.table_state.manifest_location.naming_scheme,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    source = source.checkout_version(manifest.version).await.unwrap();
+    let expected = if deletion_path.is_some() {
+        vec![1, 2, 100, 102]
+    } else {
+        vec![0, 1, 2, 100, 101, 102]
+    };
+    let batch = source.scan().try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &expected);
+
+    let error = source
+        .deep_clone(target_dir.to_str().unwrap(), manifest.version, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("conflicting sources"), "{message}");
+    assert!(
+        message.contains(deletion_path.unwrap_or("data/shared")),
+        "{message}"
+    );
+    for base in &bases {
+        assert!(
+            message.contains(Path::from_absolute_path(base).unwrap().as_ref()),
+            "{message}"
+        );
+    }
+    assert!(!target_dir.exists());
+}
+
+#[tokio::test]
+async fn test_deep_clone_allows_repeated_source_paths() {
+    let mut source = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(3), BatchCount::from(1)),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let manifest = Arc::make_mut(&mut source.manifest);
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    let mut repeated = fragments[0].clone();
+    repeated.id = 1;
+    fragments.push(repeated);
+
+    let paths = source
+        .collect_paths(&source.table_state.object_store)
+        .await
+        .unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0], paths[1]);
 }
 
 #[tokio::test]
@@ -3331,6 +3522,61 @@ async fn test_shallow_clone_cross_store(
     assert_eq!(chained.scan().try_into_batch().await.unwrap(), expected);
 }
 
+#[rstest]
+#[case::index_cache(Some(0), None, None)]
+#[case::metadata_cache(None, Some(0), None)]
+#[case::replacement_session(Some(0), Some(0), Some(UnregisteredExternalBlobPolicy::Allow))]
+#[tokio::test]
+async fn test_reconfigure_keeps_selected_session_blob_policy(
+    #[case] index_cache_size_bytes: Option<usize>,
+    #[case] metadata_cache_size_bytes: Option<usize>,
+    #[case] replacement_policy: Option<UnregisteredExternalBlobPolicy>,
+) {
+    let initial_policy = UnregisteredExternalBlobPolicy::Deny;
+    let initial_session =
+        Arc::new(Session::default().with_unregistered_external_blob_policy(initial_policy));
+    let dataset = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(1), BatchCount::from(1)),
+        "memory://",
+        Some(WriteParams {
+            session: Some(initial_session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let replacement_session = replacement_policy
+        .map(|policy| Arc::new(Session::default().with_unregistered_external_blob_policy(policy)));
+    let configured = dataset
+        .reconfigure(DatasetRuntimeConfig {
+            index_cache_size_bytes,
+            metadata_cache_size_bytes,
+            session: replacement_session.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let session = configured.session();
+    assert!(!Arc::ptr_eq(&session, &initial_session));
+    if let Some(replacement_session) = replacement_session {
+        assert!(Arc::ptr_eq(&session, &replacement_session));
+    }
+    let expected_policy = replacement_policy.unwrap_or(initial_policy);
+    assert_eq!(session.unregistered_external_blob_policy(), expected_policy);
+    assert_eq!(
+        configured
+            .table_view()
+            .to_table()
+            .session()
+            .unregistered_external_blob_policy(),
+        expected_policy
+    );
+}
+
 #[tokio::test]
 async fn test_reconfigure_preserves_clone_bindings_and_read_options() {
     let source_store: Arc<dyn object_store::ObjectStore> =
@@ -3423,6 +3669,59 @@ impl StorageOptionsProvider for RotatingStorageOptionsProvider {
     fn provider_id(&self) -> String {
         "shallow-clone-rotating-credentials".to_string()
     }
+}
+
+#[tokio::test]
+async fn test_base_storage_options_follow_handle_bindings() {
+    let test_dir = TempStdDir::default();
+    create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
+    let base = "memory:///source";
+    let options = HashMap::from([("region".to_string(), "us-west-2".to_string())]);
+    let dataset = DatasetBuilder::from_uri(test_dir.to_str().unwrap())
+        .with_base_store_params(
+            base,
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options.clone()),
+                )),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(RotatingStorageOptionsProvider {
+        fetches: fetches.clone(),
+    });
+    let dynamic = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(provider))),
+        ..Default::default()
+    };
+    let configured = dataset
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([
+                (base.to_string(), ObjectStoreParams::default()),
+                ("memory:///dynamic".to_string(), dynamic),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dataset.base_storage_options(),
+        HashMap::from([(base.to_string(), options)])
+    );
+    assert_eq!(
+        configured.base_storage_options(),
+        HashMap::from([
+            (base.to_string(), HashMap::new()),
+            ("memory:///dynamic".to_string(), HashMap::new()),
+        ])
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
 }
 
 /// Serves a shared in-memory backend through stores that reject I/O once the
@@ -3729,7 +4028,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Reusable dataset writer with configurable mode
     async fn write_dataset(
-        dest: impl Into<WriteDestination<'_>>,
+        uri: &str,
         data_reader: impl RecordBatchReader + Send + 'static,
         mode: WriteMode,
         version: LanceFileVersion,
@@ -3741,7 +4040,7 @@ async fn test_shallow_clone_with_hybrid_paths(
             mode,
             ..Default::default()
         };
-        Dataset::write(data_reader, dest, Some(params))
+        Dataset::write(data_reader, uri, Some(params))
             .await
             .unwrap()
     }
@@ -3790,7 +4089,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Append data to cloned dataset
     let updated_cloned = write_dataset(
-        Arc::new(cloned_dataset),
+        cloned_uri,
         generate_data("cloned_new", 50, 30),
         WriteMode::Append,
         data_storage_version,
@@ -3818,11 +4117,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Final validations
     // Verify cloned dataset isolation
-    let final_cloned = DatasetBuilder::from_uri(cloned_uri)
-        .with_base_store_params(test_uri, Default::default())
-        .load()
-        .await
-        .unwrap();
+    let final_cloned = Dataset::open(cloned_uri).await.unwrap();
     let (final_cloned_rows, _) = collect_rows(&final_cloned).await;
 
     // Data integrity check

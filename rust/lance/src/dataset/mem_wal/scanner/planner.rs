@@ -16,6 +16,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_datafusion::planner::Planner;
+use tokio::sync::watch;
 use tracing::instrument;
 
 use crate::dataset::mem_wal::TOMBSTONE;
@@ -90,7 +91,7 @@ pub(super) fn sort_top_k(
 /// Combine the user filter (if any) with `NOT _tombstone` so tombstone rows are
 /// dropped from a WAL-arm scan. Used only for sources whose schema carries the
 /// column (active / SSTables written since deletes existed).
-fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
+pub(super) fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
     let live = !col(TOMBSTONE);
     match filter {
         Some(expr) => expr.clone().and(live),
@@ -121,6 +122,7 @@ pub struct LsmScanPlanner {
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
     is_prefix_count: bool,
+    count_caller: Option<watch::Receiver<()>>,
     nested_btree: Option<NestedBTree>,
 }
 
@@ -149,6 +151,7 @@ impl LsmScanPlanner {
             warmer: None,
             memtable_filter_indexes: false,
             is_prefix_count: false,
+            count_caller: None,
             nested_btree: None,
         }
     }
@@ -167,6 +170,11 @@ impl LsmScanPlanner {
     pub(super) fn with_prefix_count(mut self, is_prefix_count: bool) -> Self {
         self.is_prefix_count = is_prefix_count;
         self
+    }
+
+    pub(super) fn with_count_caller(mut self, caller: watch::Receiver<()>) -> Self {
+        self.count_caller = Some(caller);
+        self.with_prefix_count(true)
     }
 
     /// Set the session used to open SSTables.
@@ -241,7 +249,7 @@ impl LsmScanPlanner {
         validate_projection_names(projection, &self.base_schema, &[])?;
 
         // 1. Collect all data sources
-        let sources = self.collector.collect()?;
+        let sources = self.collector.collect_uncompacted().await?;
 
         if sources.is_empty() {
             // Return empty plan
@@ -476,8 +484,19 @@ impl LsmScanPlanner {
         Ok(Arc::new(Schema::new(fields)))
     }
 
+    pub(super) fn memtable_generation(
+        &self,
+        schema: &Schema,
+        columns: Vec<String>,
+    ) -> Option<GenerationRead> {
+        // Only memtables created before a schema change need reconciliation.
+        (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
+            GenerationRead::for_memtable(schema, &self.identity_schema, &self.pk_columns, columns)
+        })
+    }
+
     /// Build scan plan for a single data source.
-    async fn build_source_scan(
+    pub(super) async fn build_source_scan(
         &self,
         source: &LsmDataSource,
         projection: Option<&[String]>,
@@ -660,17 +679,7 @@ impl LsmScanPlanner {
                 let cols =
                     build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
 
-                // `Some` only for a memtable created before a schema change;
-                // it resolves like a flushed generation.
-                let mut generation =
-                    (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
-                        GenerationRead::for_memtable(
-                            schema,
-                            &self.identity_schema,
-                            &self.pk_columns,
-                            cols.clone(),
-                        )
-                    });
+                let mut generation = self.memtable_generation(schema, cols.clone());
                 let (stored_filter, above) = match &mut generation {
                     Some(generation) => generation.split_filter(filter),
                     None => (filter.cloned(), None),
@@ -712,7 +721,10 @@ impl LsmScanPlanner {
                     None
                 };
                 let deduped = if self.is_prefix_count {
-                    Box::pin(scanner.create_count_dedup_plan(&pk_columns)).await?
+                    Box::pin(
+                        scanner.create_count_dedup_plan(&pk_columns, self.count_caller.as_ref()),
+                    )
+                    .await?
                 } else {
                     Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref())).await?
                 };
@@ -815,18 +827,29 @@ mod integration_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+    };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::common::ScalarValue;
     use futures::TryStreamExt;
+    use lance_index::mem_wal::CompactedSsTable;
     use uuid::Uuid;
 
+    use crate::dataset::mem_wal::DatasetMemWalExt;
     use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
     use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
-    use crate::dataset::mem_wal::scanner::LsmScanner;
-    use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
+    use crate::dataset::mem_wal::scanner::collector::{
+        InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceCollector,
+    };
     use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
     use crate::dataset::mem_wal::scanner::sstable_cache::RunOnOpen;
+    use crate::dataset::mem_wal::scanner::{LsmPointLookupPlanner, LsmScanner};
+    use crate::dataset::mem_wal::util::sstable_uri;
     use crate::dataset::scanner::ColumnOrdering;
+    use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
     use crate::dataset::{Dataset, WriteParams};
     use crate::utils::test::assert_plan_node_equals;
     use lance_core::datatypes::Schema as LanceSchema;
@@ -3399,6 +3422,113 @@ mod integration_tests {
             collect_sorted_ids(&batches),
             vec![1, 2],
             "each key must be returned once"
+        );
+    }
+
+    /// What a scan, a count, a fresh-tier membership check and a point lookup
+    /// over `base` and `snapshot` return for keys 1, 2 and 3.
+    async fn read_lsm(
+        base: Arc<Dataset>,
+        snapshot: &ShardSnapshot,
+        dir_id: &str,
+    ) -> (Vec<(i32, String)>, u64, Vec<bool>, Option<String>) {
+        let pk_columns = vec!["id".to_string()];
+        let scanner = LsmScanner::new(base.clone(), vec![snapshot.clone()], pk_columns.clone())
+            .with_mem_wal_dir_id(dir_id);
+        let batch = scanner.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let names = batch["name"].as_string::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|i| (ids.value(i), names.value(i).to_string()))
+            .collect();
+        rows.sort();
+        let count = scanner.count_rows().await.unwrap();
+        let shadowed = scanner
+            .contains_pks(&record_batch!(("id", Int32, [1, 2, 3])).unwrap())
+            .await
+            .unwrap();
+
+        let collector = LsmDataSourceCollector::new(base.clone(), vec![snapshot.clone()])
+            .with_mem_wal_dir_id(dir_id);
+        let planner =
+            LsmPointLookupPlanner::new(collector, pk_columns, create_pk_schema()).unwrap();
+        let looked_up = planner
+            .lookup(&[ScalarValue::Int32(Some(1))], None)
+            .await
+            .unwrap()
+            .map(|batch| batch["name"].as_string::<i32>().value(0).to_string());
+        (rows, count, shadowed, looked_up)
+    }
+
+    /// A compactor records in the base table's MemWAL index the newest
+    /// generation it merged from each shard. The shard manifest keeps listing
+    /// that SSTable until it is garbage collected, but reads must skip it: its
+    /// rows are in the base table, and its positive generation would let them
+    /// outrank later base-table changes to the same keys.
+    #[tokio::test]
+    async fn test_lsm_reads_skip_compacted_sstables() {
+        let schema = create_pk_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+        let mut base = create_dataset(
+            &base_uri,
+            vec![create_test_batch(&schema, &[1, 2, 3], "base")],
+        )
+        .await;
+        base.initialize_mem_wal().execute().await.unwrap();
+        let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+        let before_compaction = Arc::new(base);
+
+        let shard_id = Uuid::new_v4();
+        let gen1 = create_test_batch(&schema, &[1, 2], "gen1");
+        let gen1_uri = sstable_uri(&base_uri, &dir_id, &shard_id, "gen_1");
+        create_dataset(&gen1_uri, vec![gen1.clone()]).await;
+        let gen2_uri = sstable_uri(&base_uri, &dir_id, &shard_id, "gen_2");
+        create_dataset(&gen2_uri, vec![create_test_batch(&schema, &[2], "gen2")]).await;
+        let snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(3)
+            .with_sstable(1, "gen_1".to_string())
+            .with_sstable(2, "gen_2".to_string());
+
+        // Compact generation 1, then delete one of its keys in the base table.
+        MergeInsertBuilder::try_new(before_compaction.clone(), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .mark_sstables_as_compacted(dir_id.clone(), vec![CompactedSsTable::new(shard_id, 1)])
+            .try_build()
+            .unwrap()
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                vec![Ok(gen1)],
+                schema.clone(),
+            )))
+            .await
+            .unwrap();
+        let mut after_compaction = Dataset::open(&base_uri).await.unwrap();
+        after_compaction.delete("id = 1").await.unwrap();
+
+        // The base version read before compaction still needs generation 1.
+        assert_eq!(
+            Box::pin(read_lsm(before_compaction, &snapshot, &dir_id)).await,
+            (
+                vec![
+                    (1, "gen1_1".to_string()),
+                    (2, "gen2_2".to_string()),
+                    (3, "base_3".to_string()),
+                ],
+                3,
+                vec![true, true, false],
+                Some("gen1_1".to_string()),
+            )
+        );
+        assert_eq!(
+            Box::pin(read_lsm(Arc::new(after_compaction), &snapshot, &dir_id)).await,
+            (
+                vec![(2, "gen2_2".to_string()), (3, "base_3".to_string())],
+                2,
+                vec![false, true, false],
+                None,
+            )
         );
     }
 }

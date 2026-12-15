@@ -190,10 +190,8 @@ async fn controlled_native_strategy_preserves_partition_batches(
     };
     let mut outputs = Vec::new();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
-    let memory = SegmentSearchMemory::new(
-        PartitionSearchMemory::for_pool(&pool).unwrap(),
-        selected.as_ref(),
-    );
+    let memory =
+        SegmentSearchMemory::new(PartitionSearchMemory::for_pool(&pool).unwrap(), &selected);
     for (index, memory) in [
         (ordinary, None),
         (selected.clone(), None),
@@ -636,7 +634,6 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
     // Shallow cloning creates a new session. Reopen in the same cache pool
     // before checking whether physical file entries are shared.
     let mut cloned = crate::DatasetBuilder::from_uri(clone_dir.as_str())
-        .with_base_store_params(source.uri(), Default::default())
         .with_session(source.session.clone())
         .load()
         .await
@@ -671,11 +668,7 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
             );
         }
     }
-    let eager_clone = crate::DatasetBuilder::from_uri(clone_dir.as_str())
-        .with_base_store_params(source.uri(), Default::default())
-        .load()
-        .await
-        .unwrap();
+    let eager_clone = open_with_session(clone_dir.as_str(), Session::default()).await;
     let eager_clone_index = eager_clone
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
@@ -1418,10 +1411,7 @@ async fn governed_rabit_search_preserves_scoring_mode_and_plane_cache(#[case] mo
     query.approx_mode = mode;
     query.refine_factor = Some(3);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
-    let memory = SegmentSearchMemory::new(
-        PartitionSearchMemory::for_pool(&pool).unwrap(),
-        index.as_ref(),
-    );
+    let memory = SegmentSearchMemory::new(PartitionSearchMemory::for_pool(&pool).unwrap(), &index);
     let governed = with_search_memory(
         Some(memory),
         search_global(&index, &query, Arc::new(NoFilter)),

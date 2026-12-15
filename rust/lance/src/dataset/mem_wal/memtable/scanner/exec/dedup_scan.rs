@@ -40,6 +40,7 @@ use datafusion::physical_plan::{
 use datafusion::prelude::Expr;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExprRef};
 use futures::stream::{self, StreamExt, TryStreamExt};
+use tokio::sync::watch;
 
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -64,6 +65,7 @@ pub struct MemTableDedupScanExec {
     /// Original filter expression, for display only.
     filter_expr: Option<Expr>,
     count_pk_index: Option<Arc<IndexStore>>,
+    count_caller: Option<watch::Receiver<()>>,
 }
 
 impl Debug for MemTableDedupScanExec {
@@ -112,11 +114,17 @@ impl MemTableDedupScanExec {
             filter_predicate,
             filter_expr,
             count_pk_index: None,
+            count_caller: None,
         }
     }
 
-    pub(crate) fn with_count_pk_index(mut self, index: Arc<IndexStore>) -> Self {
+    pub(crate) fn with_count_pk_index(
+        mut self,
+        index: Arc<IndexStore>,
+        caller: Option<watch::Receiver<()>>,
+    ) -> Self {
         self.count_pk_index = Some(index);
+        self.count_caller = caller;
         self
     }
 
@@ -126,9 +134,18 @@ impl MemTableDedupScanExec {
         let batches = (0..self.readable_count).rev();
         let pk_indices = self.pk_indices.clone();
         let output = DedupOutput::from(self);
+        let caller = self.count_caller.clone();
         let stream = stream::iter(batches)
             .then(move |batch_position| {
                 let result = (|| {
+                    // A filtered-out batch never reaches the count consumer.
+                    // Check the caller before reading and probing each input batch.
+                    if caller
+                        .as_ref()
+                        .is_some_and(|caller| caller.has_changed().is_err())
+                    {
+                        return Err(DataFusionError::Execution("WAL count stream closed".into()));
+                    }
                     let stored = store.get(batch_position).ok_or_else(|| {
                         DataFusionError::Internal(format!(
                             "MemTable count prefix is missing batch {batch_position}"

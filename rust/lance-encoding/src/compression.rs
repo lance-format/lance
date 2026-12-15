@@ -68,8 +68,8 @@ use crate::{
             delta::DeltaDecompressor,
             dictionary::BlockDictionaryDecompressor,
             fsst::{
-                FsstMiniBlockDecompressor, FsstMiniBlockEncoder, FsstPerValueDecompressor,
-                FsstPerValueEncoder, fsst_beats_per_value_compression,
+                FsstBlockEncoder, FsstMiniBlockDecompressor, FsstMiniBlockEncoder,
+                FsstPerValueDecompressor, FsstPerValueEncoder, fsst_beats_per_value_compression,
             },
             general::{
                 FixedWidthGeneralBlockDecompressor, FixedWidthGeneralPerValueDecompressor,
@@ -1056,7 +1056,8 @@ pub fn try_alp_miniblock(
 
 /// Select Pcodec compression when the field requests `compression=pcodec`.
 ///
-/// Pcodec applies to float16/float32/float64 values and fixed-size lists of them.
+/// Pcodec applies to integers, floats, dates, times, timestamps, durations,
+/// Decimal128, Decimal256 and fixed-size lists of these types.
 /// Requests for other types return an error. Lists with null items fall back to
 /// another encoding. For an eligible page, a build that omits the `pcodec` Cargo
 /// feature returns [`Error::NotSupported`].
@@ -1072,12 +1073,22 @@ pub fn try_pcodec_miniblock(
     while let DataType::FixedSizeList(item, _) = item_type {
         item_type = item.data_type().clone();
     }
-    if !matches!(
-        item_type,
-        DataType::Float16 | DataType::Float32 | DataType::Float64
-    ) {
+    if !item_type.is_integer()
+        && !item_type.is_floating()
+        && !matches!(
+            item_type,
+            DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(..)
+                | DataType::Duration(_)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        )
+    {
         return Err(Error::invalid_input(format!(
-            "pcodec compression requires float16, float32 or float64 values or fixed-size lists of them, \
+            "pcodec compression requires supported numeric or temporal values or fixed-size lists of them, \
              but field '{}' has type {}",
             field.name,
             field.data_type()
@@ -1094,9 +1105,9 @@ pub fn try_pcodec_miniblock(
     }
     #[cfg(feature = "pcodec")]
     {
-        Ok(Some(Box::new(PcodecMiniBlockEncoder::try_new(
-            params.compression_level,
-        )?)))
+        Ok(Some(Box::new(
+            PcodecMiniBlockEncoder::try_new(params.compression_level)?.with_item_type(&item_type),
+        )))
     }
     #[cfg(not(feature = "pcodec"))]
     {
@@ -1827,6 +1838,19 @@ pub fn try_general_block(
     Ok(Some(compressor))
 }
 
+/// Select FSST for explicitly requested variable-width dictionary blocks in Lance 2.3.
+pub fn try_fsst_block(
+    data: &DataBlock,
+    params: &CompressionFieldParams,
+) -> Option<Box<dyn BlockCompressor>> {
+    if matches!(data, DataBlock::VariableWidth(_)) && params.compression.as_deref() == Some("fsst")
+    {
+        Some(Box::new(FsstBlockEncoder))
+    } else {
+        None
+    }
+}
+
 /// Store fixed- and variable-width block values without block compression.
 pub fn try_raw_block(data: &DataBlock) -> Option<Box<dyn BlockCompressor>> {
     match data {
@@ -1867,6 +1891,12 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// Estimated inline + owned heap memory footprint of this decompressor.
     fn estimated_size_bytes(&self) -> usize {
         std::mem::size_of_val(self)
+    }
+
+    /// Offset width for a single buffer containing absolute offsets followed by raw bytes.
+    /// Only codecs with independently materialized output offsets may opt in.
+    fn interleaved_binary_offset_bits(&self) -> Option<u8> {
+        None
     }
 
     /// Decompress only `range` (`0 <= range.start <= range.end <= num_values`) from a mini-block
@@ -1959,17 +1989,18 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// `chunk_buffers` is the raw buffer data for this chunk (as stored in the file).
     /// `offset_in_chunk` is the number of rows already consumed from the start of the chunk.
     ///
-    /// The default implementation returns `None`, indicating no reliable bound is
-    /// available without decompression. Implementations for variable-width types
+    /// The default implementation delegates to [`Self::decoded_size_bytes`], which
+    /// returns `Some` for fixed-width codecs whose output size depends solely on
+    /// `num_rows` and `None` otherwise. Implementations for variable-width types
     /// (e.g. binary) should override this to read the offset table from
     /// `chunk_buffers` directly.
     fn decoded_bytes_from_chunk(
         &self,
         _chunk_buffers: &[crate::buffer::LanceBuffer],
         _offset_in_chunk: u64,
-        _num_rows: u64,
+        num_rows: u64,
     ) -> Option<u64> {
-        None
+        self.decoded_size_bytes(num_rows)
     }
 
     /// Estimates decoded bytes for a selected range in a chunk containing `num_values` items.
@@ -2059,6 +2090,19 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
 pub trait FixedPerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// Decompress one or more values
     fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock>;
+
+    /// Whether every decoded value is explicitly all-null, independent of input.
+    /// This lets field planning account for schema-based null materialization.
+    fn is_all_null(&self) -> bool {
+        false
+    }
+
+    /// A conservative bound on decoded DataBlock buffers. Unlike
+    /// `decoded_size_bytes`, this need not describe an exact builder reservation.
+    /// Logical field restoration accounts for Arrow offsets and validity separately.
+    fn decoded_size_bound(&self, num_values: u64) -> Option<u64> {
+        self.decoded_size_bytes(num_values)
+    }
 
     /// Estimated inline + owned heap memory footprint of this decompressor.
     fn estimated_size_bytes(&self) -> usize {
@@ -2158,16 +2202,6 @@ pub trait VariablePerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// size headers (LZ4, Zstd), or apply a fixed multiplier (FSST, plain).
     ///
     /// Returns `None` when no exact count or reliable upper bound is available.
-    ///
-    /// # Known gaps (byte-budget planning accuracy)
-    ///
-    /// The following cases currently return `None`:
-    ///
-    /// - **`PackedStructVariablePerValueDecompressor`** (full-zip path): packed struct
-    ///   layout is a column-to-row transformation rather than compression, so the
-    ///   decompressed size equals the sum of per-field decoded sizes.  We do not yet
-    ///   walk the field descriptors to compute this; the decompressor currently
-    ///   returns `None`.
     fn decompressed_size(
         &self,
         _data: &[u8],

@@ -25,7 +25,7 @@ use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Projectable, Schema};
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 use lance_io::utils::read_struct;
@@ -125,6 +125,12 @@ pub struct Manifest {
     /// Encoded bytes of `fragments`, reused when this manifest, or one derived
     /// from it, is written. Ignored by equality.
     encoded_fragments: EncodedFragmentCache,
+}
+
+impl Projectable for Manifest {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
 }
 
 // We use the most significant bit to indicate that a transaction is detached

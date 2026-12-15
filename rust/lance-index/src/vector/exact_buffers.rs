@@ -155,7 +155,7 @@ pub fn exact_partition_batch(schema: &SchemaRef, batches: &[RecordBatch]) -> Res
         static NEXT_SECOND: AtomicU64 = AtomicU64::new(0);
         let now = START.elapsed().as_secs();
         if NEXT_SECOND
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 (now >= next).then_some(now + 60)
             })
             .is_ok()

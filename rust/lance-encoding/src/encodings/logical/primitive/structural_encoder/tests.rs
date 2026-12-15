@@ -21,10 +21,12 @@ use prost::Message;
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
-#[cfg(feature = "bitpacking")]
-use crate::compression::try_bitpacking_block;
 use crate::compression::{
     BlockCompressor, CompressionStrategy, DefaultDecompressionStrategy, PlanarDecompressionStrategy,
+};
+#[cfg(feature = "bitpacking")]
+use crate::compression::{
+    DecompressionStrategy, field_metadata_params, try_bitpacking_block, try_pcodec_miniblock,
 };
 use crate::compression_config::{BssMode, CompressionFieldParams};
 use crate::constants::{
@@ -43,6 +45,10 @@ use crate::encodings::logical::primitive::dict::dictionary_encode;
 use crate::encodings::logical::primitive::fullzip::PerValueCompressor;
 use crate::encodings::logical::primitive::miniblock::{
     MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressor,
+};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::logical::primitive::miniblock_decode::{
+    MiniBlockBuffers, inspect_miniblock_frames,
 };
 use crate::encodings::logical::primitive::{MiniBlockScheduler, StructuralPageScheduler};
 #[cfg(feature = "bitpacking")]
@@ -1405,11 +1411,13 @@ fn test_v2_1_miniblock_serializes_log_num_values_15() {
 
 #[cfg(feature = "bitpacking")]
 #[rstest::rstest]
-#[case::level_count(true, 49_150)]
-#[case::level_buffer_bytes(false, 16_384)]
+#[case::level_count(true, 49_150, None)]
+#[case::level_buffer_bytes(false, 16_384, None)]
+#[cfg_attr(feature = "pcodec", case::pcodec(false, 16_384, Some("pcodec")))]
 fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
     #[case] compressed_levels: bool,
     #[case] first_chunk_levels: u16,
+    #[case] compression: Option<&str>,
 ) {
     // The raw case overflows only the level buffer length. The bitpacked case
     // has small buffers but more levels than the count field can hold.
@@ -1442,10 +1450,13 @@ fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
 
         fn create_miniblock_compressor(
             &self,
-            _field: &Field,
-            _data: &DataBlock,
+            field: &Field,
+            data: &DataBlock,
         ) -> Result<Box<dyn MiniBlockCompressor>> {
-            Ok(Box::new(ValueEncoder::default()))
+            Ok(
+                try_pcodec_miniblock(field, data, &field_metadata_params(field))?
+                    .unwrap_or_else(|| Box::new(ValueEncoder::default())),
+            )
         }
     }
 
@@ -1476,7 +1487,12 @@ fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
     };
     let num_rows = def.len() as u64;
     let repdef = SerializedRepDefs::new(rep, Some(def), layers);
-    let field = Field::new_arrow("value", DataType::UInt64, true).unwrap();
+    let mut field = Field::new_arrow("value", DataType::UInt64, true).unwrap();
+    if let Some(codec) = compression {
+        field
+            .metadata
+            .insert(COMPRESSION_META_KEY.into(), codec.into());
+    }
     let encoded = PrimitiveStructuralEncoder::encode_miniblock(
         0,
         &field,
@@ -1498,6 +1514,50 @@ fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
         u16::from_le_bytes(encoded.data[1][..2].try_into().unwrap()),
         first_chunk_levels
     );
+
+    if compression == Some("pcodec") {
+        // The first attempt needs 65,536 bytes for raw definition levels.
+        // Verify that the retry kept Pcodec and rewrote all three frames.
+        let layout = miniblock_layout(&encoded);
+        let encoding = layout.value_compression.as_ref().unwrap();
+        assert!(matches!(encoding.compression, Some(Compression::Pcodec(_))));
+        let strategy = DefaultDecompressionStrategy::default();
+        let decoder = strategy
+            .create_miniblock_decompressor(encoding, &strategy)
+            .unwrap();
+        let metadata_size = encoded.data[0].len() as u64;
+        let offsets = [
+            (0, metadata_size),
+            (metadata_size, encoded.data[1].len() as u64),
+        ];
+        let bytes = Bytes::from([encoded.data[0].as_ref(), encoded.data[1].as_ref()].concat());
+        let mut start = 0;
+        inspect_miniblock_frames(
+            &layout,
+            MiniBlockBuffers::try_new(&offsets, &layout).unwrap(),
+            0..num_values,
+            &|range| Ok(bytes.slice(range.start as usize..range.end as usize)),
+            |frame| {
+                let rows = (num_values - start).min(16_384);
+                let block = decoder
+                    .decompress(vec![LanceBuffer::from(frame.to_vec())], rows)?
+                    .as_fixed_width()
+                    .unwrap();
+                assert!(
+                    block
+                        .data
+                        .borrow_to_typed_slice::<u64>()
+                        .iter()
+                        .copied()
+                        .eq(start..start + rows)
+                );
+                start += rows;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(start, num_values);
+    }
 }
 
 async fn encode_first_page(

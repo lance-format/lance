@@ -136,6 +136,13 @@ impl EncodingsIo for LanceEncodingsIo {
         }))
     }
 
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            scheduler: self.scheduler.clone().with_cloud_burst_coalescing(),
+            read_chunk_size: self.read_chunk_size,
+        }))
+    }
+
     fn submit_request_or_sync(
         &self,
         ranges: Vec<std::ops::Range<u64>>,
@@ -629,5 +636,75 @@ mod tests {
             }
             _ => panic!("expected full-budget sync hit after releasing all guards"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_lance_encodings_io_enables_cloud_burst_coalescing() {
+        use lance_io::object_store::{ObjectStore, uri_to_url};
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use object_store::path::Path;
+        use std::ops::Range;
+
+        let num_ranges = 24usize;
+        let range_len = 32 * 1024u64;
+        let gap = 96 * 1024u64;
+        let stride = range_len + gap;
+        let file_len = (num_ranges as u64) * stride;
+        let payload: Vec<u8> = (0..file_len).map(|i| (i % 251) as u8).collect();
+        let ranges: Vec<Range<u64>> = (0..num_ranges as u64)
+            .map(|i| i * stride..i * stride + range_len)
+            .collect();
+        let path = Path::from("encodings_burst_test.bin");
+
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let cloud_store = Arc::new(
+            ObjectStore::new(
+                mem,
+                uri_to_url("s3://test-bucket/").unwrap(),
+                None,
+                None,
+                false,
+                true,
+                4,
+                1,
+                None,
+            )
+            .with_io_parallelism(4)
+            .unwrap(),
+        );
+        cloud_store.put(&path, &payload).await.unwrap();
+
+        let scheduler = ScanScheduler::new(
+            cloud_store,
+            SchedulerConfig {
+                io_buffer_size_bytes: 256 << 20,
+                use_lite_scheduler: Some(false),
+            },
+        );
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap();
+        let io = LanceEncodingsIo::new(file);
+
+        // Plain LanceEncodingsIo (used for page metadata initialization and
+        // PreparedBinaryValue::read_slices) keeps baseline coalescing so cached
+        // or caller-retained Bytes::slice buffers never pin bridged gap bytes.
+        let baseline_bytes = (num_ranges as u64) * range_len;
+        let baseline_out = io.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(baseline_out.len(), ranges.len());
+        assert_eq!(scheduler.stats().iops, num_ranges as u64);
+        assert_eq!(scheduler.stats().bytes_read, baseline_bytes);
+
+        // Opting in via EncodingsIo::with_cloud_burst_coalescing (used by
+        // structural data scheduling) enables guarded burst coalescing.
+        let burst_io = io.with_cloud_burst_coalescing().unwrap();
+        let iops_before = scheduler.stats().iops;
+        let out = burst_io.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(out.len(), ranges.len());
+        for (r, b) in ranges.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
+        }
+        assert_eq!(scheduler.stats().iops - iops_before, 16);
     }
 }

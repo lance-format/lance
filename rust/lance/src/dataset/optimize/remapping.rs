@@ -268,6 +268,8 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             files: curr_index_meta.files.clone(),
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
+            minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -283,6 +285,8 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             files: remapped_index.files,
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: Default::default(),
+            minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
         },
     };
 
@@ -835,7 +839,9 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     // unreadable marker for the segment it visits. Without this, a readable
     // older segment would be replaced while an unreadable newer sibling of the
     // same logical index is still unaccounted for.
-    let listing = dataset.derived_index_listing().await?;
+    let listing = dataset
+        .derived_index_listing(Some(&curr_index_meta.name))
+        .await?;
     if listing.unverifiable.contains(&curr_index_meta.name) {
         return Err(Error::index(format!(
             "could not verify the coverage of index {} (segment {}): a segment's index \
@@ -953,7 +959,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         }
     };
 
-    let new_index_meta = match remap_result {
+    let mut new_index_meta = match remap_result {
         // The index type cannot be remapped (or the segment is otherwise
         // withdrawn by `remap_index`). On a tagged table that is not a drop:
         // the segment is kept as it is and queries keep translating through
@@ -987,6 +993,8 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             files: curr_index_meta.files.clone(),
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
+            minor_version: 0,
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -1002,8 +1010,11 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             files: remapped_index.files,
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         },
     };
+    new_index_meta.minor_version = crate::index::segment::merged_minor_version([&curr_index_meta]);
 
     let transaction = Transaction::new(
         dataset.manifest.version,
@@ -5302,10 +5313,7 @@ mod tests {
             .await
             .unwrap();
 
-        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&clone_uri).await.unwrap();
         let kept = reopened.load_index_by_name("i_idx").await.unwrap().unwrap();
         assert_eq!(kept.uuid, cloned_index.uuid);
         assert!(kept.dataset_version > cloned_index.dataset_version);

@@ -737,6 +737,14 @@ pub fn create_fixed_size_list_per_value_decompressor(
 }
 
 impl FixedPerValueDecompressor for BitpackedFixedSizeListDecompressor {
+    fn decoded_size_bound(&self, num_rows: u64) -> Option<u64> {
+        self.shape
+            .leaf_items(num_rows)
+            .ok()?
+            .checked_mul(self.leaf.decoded_bits_per_item() / 8)?
+            .checked_add(num_rows.checked_mul(self.validity_bytes_per_row)?)
+    }
+
     fn bits_per_value(&self) -> u64 {
         self.bits_per_row
     }

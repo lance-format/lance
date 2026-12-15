@@ -15,11 +15,11 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions, Result as OSResult,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
@@ -31,7 +31,26 @@ pub enum ShardManifestRenameFailure {
     AfterPublish,
 }
 
-/// Knobs controlling injected write failures, shared with the test.
+#[derive(Debug)]
+struct HeadBarrier {
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct GetBarrier {
+    request: HeldGet,
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<bool>,
+}
+
+#[derive(Debug)]
+enum HeldGet {
+    RangeStart(u64),
+    FullObject(Path),
+}
+
+/// Knobs controlling injected failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
     /// Hold generation writes while later flushes are queued, then fail a
@@ -58,16 +77,31 @@ pub struct FailControls {
     put_paths: StdMutex<Vec<String>>,
     /// Every location read through this store.
     get_paths: StdMutex<Vec<String>>,
+    next_head: StdMutex<Option<HeadBarrier>>,
+    get_barriers: StdMutex<Vec<GetBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
     /// Hold only writes to the selected object path until released.
     hold_write_path: StdMutex<Option<Path>>,
+    held_put: StdMutex<Option<HeldPut>>,
     /// Fail the atomic rename to this exact shard manifest destination.
     manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
     manifest_rename_failures: AtomicUsize,
 }
 
 impl FailControls {
+    /// Pause just the next PUT to a path, so a competing writer can publish first.
+    pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_put.lock().unwrap() = Some(HeldPut {
+            path,
+            entered,
+            release,
+        });
+        (wait_for_put, release_put)
+    }
+
     pub fn fail_sstable_puts(&self, n: usize) {
         self.sstable_put_failures.store(n, Ordering::SeqCst);
     }
@@ -100,7 +134,7 @@ impl FailControls {
         }
         if self
             .sstable_put_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
             return Err(object_store::Error::Generic {
@@ -171,11 +205,48 @@ impl FailControls {
 
     /// Did any read land on a path containing `needle`? See [`Self::wrote_under`].
     pub fn read_under(&self, needle: &str) -> bool {
+        self.read_count_under(needle) != 0
+    }
+
+    pub(crate) fn read_count_under(&self, needle: &str) -> usize {
         self.get_paths
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.contains(needle))
+            .filter(|p| p.contains(needle))
+            .count()
+    }
+
+    pub(crate) fn hold_next_head(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.next_head.lock().unwrap() = Some(HeadBarrier { started, resume });
+        (entered, release)
+    }
+
+    pub(crate) fn hold_range_at(
+        &self,
+        start: u64,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::RangeStart(start))
+    }
+
+    pub(crate) fn hold_next_full_get(
+        &self,
+        path: Path,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::FullObject(path))
+    }
+
+    fn hold_get(&self, request: HeldGet) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.get_barriers.lock().unwrap().push(GetBarrier {
+            request,
+            started,
+            resume,
+        });
+        (entered, release)
     }
 }
 
@@ -201,6 +272,13 @@ impl WrappingObjectStore for FailingWrapper {
     ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
         None
     }
+}
+
+#[derive(Debug)]
+struct HeldPut {
+    path: Path,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 /// Delegates everything to `inner`, failing WAL-entry PUTs per [`FailControls`].
@@ -239,6 +317,18 @@ impl OSObjectStore for FailingObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
+        let held = {
+            let mut held = self.controls.held_put.lock().unwrap();
+            if held.as_ref().is_some_and(|hold| hold.path == *location) {
+                held.take()
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            let _ = held.entered.send(());
+            let _ = held.release.await;
+        }
         self.controls
             .put_paths
             .lock()
@@ -304,6 +394,34 @@ impl OSObjectStore for FailingObjectStore {
             .lock()
             .unwrap()
             .push(location.to_string());
+        if options.head {
+            let barrier = self.controls.next_head.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                let _ = barrier.resume.await;
+            }
+        }
+        if !options.head {
+            let barrier = {
+                let mut barriers = self.controls.get_barriers.lock().unwrap();
+                barriers
+                    .iter()
+                    .position(|barrier| match (&barrier.request, &options.range) {
+                        (HeldGet::RangeStart(start), Some(GetRange::Bounded(range))) => {
+                            *start == range.start
+                        }
+                        (HeldGet::FullObject(path), None) => path == location,
+                        _ => false,
+                    })
+                    .map(|position| barriers.swap_remove(position))
+            };
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                if barrier.resume.await.unwrap_or(false) {
+                    return Err(Self::injected_error());
+                }
+            }
+        }
         self.inner.get_opts(location, options).await
     }
 

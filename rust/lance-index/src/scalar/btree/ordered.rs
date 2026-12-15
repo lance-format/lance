@@ -47,6 +47,8 @@ use lance_index_core::remapping::remap_record_batch_async;
 use lance_index_core::scalar::OrderedScalarIndex;
 use tracing::info;
 
+use crate::metrics::reserve_index_load;
+
 use super::{
     BTreeIndex, BTreeLookup, LazyIndexReader, Matches, OrderableScalarValue, PageQuery,
     partition_point,
@@ -353,9 +355,11 @@ impl BTreeIndex {
         schema: SchemaRef,
         metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
+        let reader = reader.get().await?;
+        // The walk reads past the cache; each page is reserved until sorted.
+        let rows = [self.page_rows(visit.page)];
+        let _reservation = reserve_index_load(metrics, || reader.estimate_read(&rows, None)).await;
         let page = reader
-            .get()
-            .await?
             .read_record_batch(visit.page as u64, self.batch_size)
             .await?;
         metrics.record_single_page_read();

@@ -295,6 +295,24 @@ impl FixedWidthGeneralPerValueDecompressor {
 }
 
 impl VariablePerValueDecompressor for FixedWidthGeneralPerValueDecompressor {
+    fn allocates_output(&self) -> bool {
+        // The child only sees freshly decoded rows, even when it returns a view of them.
+        true
+    }
+
+    fn decompressed_size(&self, _data: &[u8], offsets: &[u8], bits_per_offset: u8) -> Option<u64> {
+        let width = match bits_per_offset {
+            32 => 4,
+            64 => 8,
+            _ => return None,
+        };
+        if offsets.len() < width || !offsets.len().is_multiple_of(width) {
+            return None;
+        }
+        self.child
+            .decoded_size_bound((offsets.len() / width - 1) as u64)
+    }
+
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         match data.bits_per_offset {
             32 => self.decompress_rows::<u32>(data),

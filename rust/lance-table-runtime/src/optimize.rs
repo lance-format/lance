@@ -23,6 +23,9 @@ use crate::blob::BlobPayloadInventory;
 use crate::write::cleanup_data_fragments;
 
 mod binary_copy;
+pub(crate) mod budget;
+#[cfg(test)]
+mod budget_tests;
 mod column_layout;
 #[doc(hidden)]
 pub mod commit;

@@ -1103,7 +1103,7 @@ mod tests {
             let mut res = self.inner.get_opts(location, options).await?;
             if self
                 .truncate_next_range
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                     if v > 0 { Some(v - 1) } else { None }
                 })
                 .is_ok()

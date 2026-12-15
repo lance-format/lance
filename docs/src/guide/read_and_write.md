@@ -581,6 +581,27 @@ with TemporaryDirectory() as directory:
     # {'quality_score': [90, None, 70]}
 ```
 
+#### Slice array values
+
+SQL projections and filters accept `items[start:stop]` and
+`items[start:stop:stride]`, including slices of nested fields such as
+`metadata.items[1:3]`. Bounds are **1-based and inclusive**; negative bounds
+count from the end (`-1` is the last element). Both bounds are required.
+The stride defaults to `1`; a negative stride traverses in reverse order.
+These expressions use the same semantics as DataFusion's `array_slice`.
+
+```python
+dataset.to_table(columns={"prefix": "items[1:3]"})
+dataset.to_table(columns={"reversed": "items[-1:1:-1]"})
+dataset.to_table(filter="array_length(items[2:4]) >= 2")
+```
+
+Bounds and strides can also be column expressions, for example
+`items[start_pos:end_pos:step]`. NULL inputs or bounds produce NULL; empty
+arrays remain empty. List, large-list and fixed-size-list inputs are supported.
+Slices return list values, so a slice of a fixed-size list is variable-length.
+Out-of-range bounds follow `array_slice` rules, and zero strides are invalid.
+
 ### Read fragment slices
 
 To split a large fragment across workers, give each scan a range of physical
@@ -639,7 +660,9 @@ slices. Consecutive fragments share a split while they fit the caps, and a
 larger fragment is cut into ranges. `max_rows` counts physical rows,
 deleted ones included. `max_bytes` caps each split's share, prorated by
 physical rows, of the sizes of the base data files that hold a column the
-scan projects or filters on. Overlay and deletion files are not counted.
+scan projects or filters on. The estimate excludes overlay files, deletion
+files and separately stored Blob V2 payloads. A scan that reads such
+payloads as binary should be capped with `max_rows`.
 Sizes come from the manifest without file IO, and a file with no known
 size is an error. A split holds at least one row, so its estimate can
 exceed the cap.
@@ -670,6 +693,26 @@ filter and columns. Bind values such as `now()` as literals first.
         max_bytes: Some(256 << 20),
     };
     let splits = planner.plan_splits(&options).await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.SplitOptions;
+
+    ScanOptions scan =
+        new ScanOptions.Builder()
+            .columns(Collections.singletonList("image"))
+            .filter("label = 2")
+            .build();
+    SplitOptions caps =
+        SplitOptions.builder().maxRows(1_000_000).maxBytes(256L << 20).build();
+    List<List<FragmentSlice>> splits;
+    try (LanceScanner planner = dataset.newScan(scan)) {
+        splits = planner.planSplits(caps);
+    }
+    // On a worker, with the dataset opened at the same version:
+    ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
     ```
 
 Searches, limits, offsets, pagination, ordering, aggregates, row
@@ -775,6 +818,10 @@ and timestamp_col = timestamp '2021-01-01 00:00:00'
 and decimal_col = decimal(8,3) '1.000'
 ```
 
+A plain string compared with a date or timestamp column, such as
+`timestamp_col > '2021-01-01'`, is read as a date or a timestamp to match the
+column.
+
 A plain number in a comparison, `BETWEEN` or `IN` with a decimal column, such as
 `decimal_col < 0.055`, is compared exactly with the digits as written; it is not
 rounded to the column's scale or converted to a float. A number whose digits as
@@ -848,7 +895,8 @@ array_any_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)
 Lance rewrites it to the `any_element` call above, so the two behave the same.
 `any_match` is an alias, and fields can also be written `d['label']`. The lambda
 has one parameter, and its body may only refer to that parameter's fields.
-Other lambdas, such as in `array_filter`, are not supported in filters.
+`array_filter` also accepts an element predicate, as described below. Other
+lambda functions and lambdas nested inside a predicate body are not supported.
 
 A `listelement` scalar index on the list column answers `any_element` filters
 from the index. Its `keys` name the element fields it indexes, in order:
@@ -877,6 +925,55 @@ and recreate it.
     The `listelement` index is an experimental format feature. Its files may
     change incompatibly; after such a change the index must be rebuilt, but the
     data itself is never rewritten.
+
+### Filtering elements within a list
+
+!!! warning "Experimental API"
+
+    `filter_elements` and the `array_filter` lambda syntax are experimental
+    and may change incompatibly in future releases.
+
+Use `filter_elements` to keep matching elements inside each `list<struct>` row:
+
+```python
+cars = "filter_elements(detections, 'label = ''car'' AND confidence > 0.9')"
+table = dataset.to_table(columns={"cars": cars})
+```
+
+In row filters, the equivalent lambda form needs no nested quoting:
+
+```sql
+array_length(array_filter(detections, d -> d.label = 'car' AND d.confidence > 0.9)) > 0
+```
+
+Only TRUE keeps an element; FALSE and NULL discard it. Element order and
+duplicates are preserved. A NULL list stays NULL; an empty list or a list
+without matches returns an empty list. A NULL struct element reads as NULL in
+every field, so `d.label IS NULL` can retain it. Nested struct fields are
+supported, including fields below NULL structs.
+
+The predicate follows the same field-scope and immutable-function rules as
+`any_element`. List and LargeList retain their type and item metadata.
+FixedSizeList returns a variable-length List because filtering changes row
+lengths. Primitive element types are not supported.
+
+Filtered lists can be composed and used in row filters or updates:
+
+```python
+table = dataset.to_table(filter=f"array_length({cars}) > 0")
+dataset.update({"detections": cars}, where="width >= 1920")
+```
+
+```sql
+filter_elements(filter_elements(detections, 'label = ''car'''), 'confidence > 0.9')
+```
+
+Filtering elements evaluates the list values; it does not use a `listelement`
+index to construct the returned list.
+
+The lambda rewrite described here applies to row filters. Projection expressions
+using DataFusion's native lambda functions retain their existing behavior; use
+`filter_elements` in projections and updates for the semantics described above.
 
 ### Random read
 

@@ -11,12 +11,13 @@ use crate::traits::{FromJObjectWithEnv, import_vec_from_method, import_vec_to_ru
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
 use arrow::{ffi::FFI_ArrowSchema, ffi_stream::FFI_ArrowArrayStream};
 use arrow_schema::{DataType, Field, SchemaRef};
-use jni::objects::{JClass, JObject, JString, JValueGen};
+use jni::objects::{JClass, JLongArray, JObject, JString, JValueGen};
 use jni::sys::{JNI_TRUE, jboolean, jint};
 use jni::{JNIEnv, sys::jlong};
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback,
     ExecutionSummaryCounts, FragmentSlice, MaterializationStyle, OrderedIndexMode, Scanner,
+    SplitOptions,
 };
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
@@ -354,11 +355,8 @@ fn parse_fragment_slices(
             .call_method(java_slice, "getRowCount", "()J", &[])?
             .j()?;
         Ok(FragmentSlice {
-            fragment_id: u32::try_from(fragment_id).map_err(|_| {
-                Error::input_error(format!(
-                    "fragmentId must be non-negative, got {fragment_id}"
-                ))
-            })?,
+            // Java ints carry u32 fragment IDs by bit pattern.
+            fragment_id: fragment_id as u32,
             row_offset: u64::try_from(row_offset).map_err(|_| {
                 Error::input_error(format!("rowOffset must be non-negative, got {row_offset}"))
             })?,
@@ -980,6 +978,83 @@ fn inner_count_rows(env: &mut JNIEnv, j_scanner: JObject) -> Result<u64> {
     let scanner_guard =
         unsafe { env.get_rust_field::<_, _, BlockingScanner>(j_scanner, NATIVE_SCANNER) }?;
     scanner_guard.count_rows()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanSplits<'local>(
+    mut env: JNIEnv<'local>,
+    j_scanner: JObject<'local>,
+    max_rows: JObject<'local>,
+    max_bytes: JObject<'local>,
+) -> JLongArray<'local> {
+    ok_or_throw_with_return!(
+        env,
+        inner_plan_splits(&mut env, j_scanner, max_rows, max_bytes),
+        JLongArray::default()
+    )
+}
+
+/// Each split crosses as its slice count followed by one (fragment ID, row
+/// offset, row count) triple per slice, so a plan of many slices costs one
+/// JNI call.
+fn inner_plan_splits<'local>(
+    env: &mut JNIEnv<'local>,
+    j_scanner: JObject,
+    max_rows: JObject,
+    max_bytes: JObject,
+) -> Result<JLongArray<'local>> {
+    let mut cap = |name: &str, obj: &JObject| -> Result<Option<u64>> {
+        env.get_long_opt(obj)?
+            .map(|value| {
+                u64::try_from(value).map_err(|_| {
+                    Error::input_error(format!(
+                        "cannot plan splits with {name}={value}; a cap must be positive"
+                    ))
+                })
+            })
+            .transpose()
+    };
+    let options = SplitOptions {
+        max_rows: cap("maxRows", &max_rows)?,
+        max_bytes: cap("maxBytes", &max_bytes)?,
+    };
+    let scanner = {
+        // SAFETY: createScanner stores a BlockingScanner in this field, and planSplits holds
+        // the scanner's read lock after checking the handle, so close() cannot free it here.
+        let scanner_guard =
+            unsafe { env.get_rust_field::<_, _, BlockingScanner>(j_scanner, NATIVE_SCANNER) }?;
+        scanner_guard.inner.clone()
+    };
+    let splits = block_on(scanner.plan_splits(&options))?;
+
+    let slice_count: usize = splits.iter().map(Vec::len).sum();
+    let len = slice_count
+        .checked_mul(3)
+        .and_then(|len| len.checked_add(splits.len()))
+        .and_then(|len| i32::try_from(len).ok())
+        .ok_or_else(|| {
+            Error::runtime_error(format!(
+                "A plan of {} splits holding {slice_count} fragment slices exceeds the Java \
+                 array limit of {}",
+                splits.len(),
+                i32::MAX
+            ))
+        })?;
+    let mut plan = Vec::with_capacity(len as usize);
+    for split in &splits {
+        plan.push(split.len() as i64);
+        for slice in split {
+            // Offsets and counts stay within a fragment's u32 row address space.
+            plan.extend([
+                i64::from(slice.fragment_id),
+                slice.row_offset as i64,
+                slice.row_count as i64,
+            ]);
+        }
+    }
+    let array = env.new_long_array(len)?;
+    env.set_long_array_region(&array, 0, &plan)?;
+    Ok(array)
 }
 
 const SCAN_STATS_CLASS: &str = "org/lance/ipc/ScanStats";
