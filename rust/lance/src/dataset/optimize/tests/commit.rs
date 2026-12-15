@@ -2162,6 +2162,7 @@ async fn install_external_tagged_history(dataset: &mut Dataset) {
     use crate::utils::test::{inline_padding_capacity, padding_reuse_versions};
     use lance_index::frag_reuse::{FragReuseIndexDetails, FragReuseVersion};
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+    use lance_table::system_index::frag_reuse::history::HistoryFormat;
     use lance_table_runtime::frag_reuse::{
         FRAG_REUSE_INLINE_DETAILS_LIMIT, build_frag_reuse_entry,
     };
@@ -2184,7 +2185,7 @@ async fn install_external_tagged_history(dataset: &mut Dataset) {
     assert!(content.len() > FRAG_REUSE_INLINE_DETAILS_LIMIT);
     let tagged = build_frag_reuse_entry(
         &dataset.table_view().to_table(),
-        1,
+        HistoryFormat::Tagged,
         &content,
         details.new_frag_bitmap(),
     )

@@ -94,6 +94,14 @@ impl HistoryFormat {
             ))),
         }
     }
+
+    /// The `index_version` an FRI entry in this format is stamped with.
+    pub fn index_version(self) -> i32 {
+        match self {
+            Self::Legacy | Self::LegacyStableRowIds => 0,
+            Self::Tagged => 1,
+        }
+    }
 }
 
 /// One record of a history, decoded.

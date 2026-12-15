@@ -13,7 +13,7 @@ use lance_table::format::pb::fragment_reuse_index_details::{
 use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_DETAILS_FILE_NAME, FRAG_REUSE_INDEX_NAME, FragReuseGroup, FragReuseIndexDetails,
-    FragReuseVersion, PreloadedFragReuseHistory,
+    FragReuseVersion, PreloadedFragReuseHistory, history::HistoryFormat,
 };
 use object_store::path::Path;
 use prost::Message;
@@ -486,13 +486,13 @@ pub(super) fn decode_records(content: &[u8]) -> lance_core::Result<InlineContent
     })
 }
 
-/// Package assembled FRI content bytes into a fresh manifest entry stamped
-/// `index_version`, spilling to an external details file above the inline
-/// threshold. The content must already be validated for that version; this
+/// Package assembled FRI content bytes into a fresh manifest entry in
+/// `format`, spilling to an external details file above the inline
+/// threshold. The content must already be validated for that format; this
 /// only encodes.
 pub async fn build_frag_reuse_entry(
     dataset: &Table,
-    index_version: i32,
+    format: HistoryFormat,
     content: &[u8],
     fragment_bitmap: RoaringBitmap,
 ) -> lance_core::Result<IndexMetadata> {
@@ -516,7 +516,7 @@ pub async fn build_frag_reuse_entry(
             type_url: "/lance.table.FragmentReuseIndexDetails".into(),
             value: details_value,
         })),
-        index_version,
+        index_version: format.index_version(),
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         // The row-map files live in their own directories referenced from the

@@ -156,7 +156,7 @@ pub async fn derive_tagged_trim(
     decode_frag_reuse_ledger_from_content(entry.index_version, &new_content).await?;
     let new_entry = build_frag_reuse_entry(
         dataset,
-        entry.index_version,
+        HistoryFormat::Tagged,
         &new_content,
         trimmed.lineage_fragments(),
     )

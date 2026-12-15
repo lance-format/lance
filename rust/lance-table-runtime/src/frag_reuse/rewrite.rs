@@ -8,6 +8,7 @@ use lance_table::format::pb::fragment_reuse_index_details::{self as pb_fri, Inli
 use lance_table::format::{Fragment, IndexMetadata};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::system_index::frag_reuse::gate::{BareRewriteRefusal, covered_bare_rewrite};
+use lance_table::system_index::frag_reuse::history::HistoryFormat;
 use lance_table::transaction::RewriteGroup;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -588,6 +589,7 @@ pub async fn build_frag_reuse_rewrite_entry(
         }
     }
 
-    let entry = build_frag_reuse_entry(dataset, 1, &content, fragment_bitmap).await?;
+    let entry =
+        build_frag_reuse_entry(dataset, HistoryFormat::Tagged, &content, fragment_bitmap).await?;
     Ok((entry, base_entry_version))
 }
