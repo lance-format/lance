@@ -144,6 +144,11 @@ mod windows {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for FileStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Local,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
@@ -188,6 +193,10 @@ impl ObjectStoreProvider for FileStoreProvider {
             )),
             opendal_path_encoding: None,
             native_s3_lister_backend: None,
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Local,
+                Arc::downgrade(&inner),
+            )),
             commit_handler_type: cfg!(windows)
                 .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,

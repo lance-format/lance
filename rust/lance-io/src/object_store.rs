@@ -401,6 +401,14 @@ pub struct ObjectStore {
     // Preserve provenance through known store layers. A custom provider can
     // replace `inner` directly without clearing the native S3 lister.
     native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
+    // Bound to `inner` when constructed by a built-in non-instance-local
+    // provider (local filesystem or built-in cloud provider). Custom providers,
+    // `MemoryStoreProvider`, `SharedMemoryStoreProvider`, deprecated injected
+    // stores, or callers replacing `inner` leave this unset or invalidated.
+    builtin_physical_store: Option<(
+        providers::BuiltinPhysicalStoreKind,
+        std::sync::Weak<dyn OSObjectStore>,
+    )>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     // A delete-only view of marker keys, bound to the selected physical store.
@@ -1428,6 +1436,7 @@ impl ObjectStore {
                 opendal_path_encoding: None,
                 commit_handler_type: None,
                 native_s3_lister_backend: None,
+                builtin_physical_store: None,
                 local_dir_operations: None,
                 directory_store: None,
                 local_fsync: false,
@@ -2048,6 +2057,26 @@ impl ObjectStore {
             native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
     }
 
+    /// Returns the built-in physical backend kind when this store's current
+    /// `inner` backend has proven provenance from a built-in physical provider
+    /// (local filesystem or built-in cloud store), rather than an
+    /// instance-local, custom, or overridden provider.
+    #[doc(hidden)]
+    pub fn builtin_physical_store_kind(&self) -> Option<providers::BuiltinPhysicalStoreKind> {
+        self.builtin_physical_store
+            .as_ref()
+            .filter(|(_, inner)| inner.ptr_eq(&Arc::downgrade(&self.inner)))
+            .map(|(kind, _)| *kind)
+    }
+
+    pub(crate) fn set_builtin_physical_store(
+        &mut self,
+        builtin_physical_store: Option<providers::BuiltinPhysicalStoreKind>,
+    ) {
+        self.builtin_physical_store =
+            builtin_physical_store.map(|kind| (kind, Arc::downgrade(&self.inner)));
+    }
+
     /// Apply a [`WrappingObjectStore`] to the file, external-blob, directory-removal,
     /// and paginated listing views.
     ///
@@ -2057,6 +2086,7 @@ impl ObjectStore {
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
         let native_s3_lister_backend = self.has_native_s3_lister();
+        let builtin_physical_store = self.builtin_physical_store_kind();
         let external = self
             .external_blob_inner
             .as_ref()
@@ -2079,6 +2109,7 @@ impl ObjectStore {
             .take()
             .and_then(|lister| wrapper.wrap_paginated(&self.store_prefix, lister));
         self.set_native_s3_lister(native_s3_lister_backend && self.paginated_lister.is_some());
+        self.set_builtin_physical_store(builtin_physical_store);
     }
 
     /// Derive an external-blob read view without reopening the provider.
@@ -4143,6 +4174,7 @@ impl ObjectStore {
             opendal_path_encoding: None,
             commit_handler_type: None,
             native_s3_lister_backend: None,
+            builtin_physical_store: None,
             local_dir_operations: None,
             directory_store: None,
             local_fsync: false,

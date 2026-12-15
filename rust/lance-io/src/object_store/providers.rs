@@ -69,6 +69,35 @@ pub enum CommitHandlerType {
     Unsafe,
 }
 
+/// Provenance tag identifying the built-in physical backend behind an
+/// [`ObjectStore`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinPhysicalStoreKind {
+    Local,
+    Aws,
+    Azure,
+    Gcp,
+    GooseFs,
+    Oss,
+    Tencent,
+    Tos,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinPhysicalProviderToken(BuiltinPhysicalStoreKind);
+
+impl BuiltinPhysicalProviderToken {
+    pub(crate) const fn new(kind: BuiltinPhysicalStoreKind) -> Self {
+        Self(kind)
+    }
+
+    pub(crate) const fn kind(self) -> BuiltinPhysicalStoreKind {
+        self.0
+    }
+}
+
 #[lance_derive::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
@@ -149,6 +178,11 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     ) -> Result<Option<String>> {
         self.calculate_object_store_prefix(url, storage_options)
             .map(Some)
+    }
+
+    #[doc(hidden)]
+    fn builtin_physical_provider_token(&self) -> Option<BuiltinPhysicalProviderToken> {
+        None
     }
 }
 
@@ -433,6 +467,10 @@ impl ObjectStoreRegistry {
         let mutation_backend = store.selected_mutation_backend();
         let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
         let native_s3_lister_backend = store.has_native_s3_lister();
+        let builtin_physical_store = provider
+            .builtin_physical_provider_token()
+            .map(BuiltinPhysicalProviderToken::kind)
+            .filter(|kind| store.builtin_physical_store_kind() == Some(*kind));
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
@@ -485,6 +523,7 @@ impl ObjectStoreRegistry {
         store.set_opendal_path_encoding(uses_opendal_path_encoding);
         store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
         store.set_native_s3_lister(native_s3_lister_backend && store.paginated_lister.is_some());
+        store.set_builtin_physical_store(builtin_physical_store);
         if let Some(kind) = mutation_backend
             && !store.has_wrapper()
         {

@@ -240,6 +240,11 @@ impl AzureBlobStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AzureBlobStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Azure,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let scheme = base_path.scheme().to_string();
         if scheme != "az" && scheme != "abfss" {
@@ -313,6 +318,10 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
                 )
             }),
             opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Azure,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

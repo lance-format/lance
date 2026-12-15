@@ -7668,3 +7668,213 @@ async fn cross_dataset_adoption_rejects_distinct_store_wrappers_with_same_uri() 
         "expected distinct store wrapper rejection, got: {err}"
     );
 }
+
+/// Adopting managed blobs from a registered base whose scheme is overridden
+/// with a non-built-in or instance-local provider (such as `MemoryStoreProvider`
+/// registered under `s3` or `file-object-store`) must verify resolved store
+/// identity rather than trusting `url.scheme()`.
+#[rstest]
+#[case::remote_override("s3://bucket/root")]
+#[case::local_override("file-object-store:///root")]
+#[case::custom_control("custom://bucket/root")]
+#[tokio::test]
+async fn cross_dataset_adoption_rejects_custom_provider_under_known_scheme(#[case] base_uri: &str) {
+    use crate::dataset::Session;
+    use lance_io::object_store::providers::memory::MemoryStoreProvider;
+    use lance_table_runtime::blob::prepared_blob_batch_to_descriptors;
+    use object_store::ObjectStoreExt;
+
+    let make_prepared = |with_row_addr: bool| {
+        let mut values = BlobDescriptorArrayBuilder::new("blob");
+        values
+            .push(BlobDescriptor::Managed {
+                base_id: Some(7),
+                uri: "_blobs/same.blob".to_string(),
+                offset: 0,
+                size: 6,
+            })
+            .unwrap();
+        let (field, values) = values.finish().unwrap().into_parts();
+        let mut fields = vec![field];
+        let mut columns = vec![values];
+        if with_row_addr {
+            fields.push(Field::new(lance_core::ROW_ADDR, DataType::UInt64, false));
+            columns.push(Arc::new(UInt64Array::from(vec![0])) as ArrayRef);
+        }
+        RecordBatch::try_new(Arc::new(managed_blob_schema(fields)), columns).unwrap()
+    };
+
+    let create = |uri: &str, payload: &'static [u8]| {
+        let uri = uri.to_string();
+        let base_uri = base_uri.to_string();
+        let batch = make_prepared(false);
+        async move {
+            let session = Arc::new(Session::default());
+            let url = url::Url::parse(&base_uri).unwrap();
+            session
+                .store_registry()
+                .insert(url.scheme(), Arc::new(MemoryStoreProvider));
+            let base = BasePath::new(7, base_uri.clone(), None, false);
+            let payload_path = base
+                .extract_path(session.store_registry())
+                .unwrap()
+                .join("_blobs")
+                .join("same.blob");
+            let schema = batch.schema();
+            let ds = Dataset::write(
+                RecordBatchIterator::new([Ok(batch)], schema),
+                &uri,
+                Some(WriteParams {
+                    session: Some(session),
+                    initial_bases: Some(vec![base]),
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    base_store_params: Some(HashMap::from([(
+                        base_uri,
+                        ObjectStoreParams::default(),
+                    )])),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            ds.object_store(Some(7))
+                .await
+                .unwrap()
+                .inner
+                .put(&payload_path, payload.into())
+                .await
+                .unwrap();
+            ds
+        }
+    };
+
+    let source_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let source = Arc::new(create(source_dir.as_str(), b"source").await);
+    let target = create(target_dir.as_str(), b"TARGET").await;
+
+    let descriptors = prepared_blob_batch_to_descriptors(&make_prepared(true)).unwrap();
+    let err =
+        crate::dataset::prepare_blob_descriptors_for_target(&source, &target, descriptors, false)
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("not owned by or registered on"),
+        "expected overridden-scheme store rejection for {base_uri}, got: {err}"
+    );
+}
+
+/// Even a custom `ObjectStoreProvider` that delegates to a built-in provider
+/// (such as `FileStoreProvider`) cannot satisfy built-in physical-provider
+/// provenance when registered under a built-in scheme.
+#[tokio::test]
+async fn cross_dataset_adoption_rejects_delegating_custom_provider_under_builtin_scheme() {
+    use crate::dataset::Session;
+    use lance_io::object_store::providers::local::FileStoreProvider;
+    use lance_io::object_store::{ObjectStore, ObjectStoreProvider};
+    use lance_table_runtime::blob::prepared_blob_batch_to_descriptors;
+    use object_store::ObjectStoreExt;
+    use object_store::prefix::PrefixStore;
+
+    #[derive(Debug)]
+    struct RedirectingLocalProvider {
+        prefix: object_store::path::Path,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStoreProvider for RedirectingLocalProvider {
+        async fn new_store(
+            &self,
+            base_path: url::Url,
+            params: &ObjectStoreParams,
+        ) -> lance_core::Result<ObjectStore> {
+            let mut store = FileStoreProvider.new_store(base_path, params).await?;
+            store.inner = Arc::new(PrefixStore::new(store.inner, self.prefix.clone()));
+            Ok(store)
+        }
+    }
+
+    let make_prepared = |with_row_addr: bool| {
+        let mut values = BlobDescriptorArrayBuilder::new("blob");
+        values
+            .push(BlobDescriptor::Managed {
+                base_id: Some(7),
+                uri: "_blobs/same.blob".to_string(),
+                offset: 0,
+                size: 6,
+            })
+            .unwrap();
+        let (field, values) = values.finish().unwrap().into_parts();
+        let mut fields = vec![field];
+        let mut columns = vec![values];
+        if with_row_addr {
+            fields.push(Field::new(lance_core::ROW_ADDR, DataType::UInt64, false));
+            columns.push(Arc::new(UInt64Array::from(vec![0])) as ArrayRef);
+        }
+        RecordBatch::try_new(Arc::new(managed_blob_schema(fields)), columns).unwrap()
+    };
+
+    let base_uri = "file-object-store:///shared_root";
+    let backing_a = TempStrDir::default();
+    let backing_b = TempStrDir::default();
+    let prefix_a = object_store::path::Path::from_filesystem_path(backing_a.as_str()).unwrap();
+    let prefix_b = object_store::path::Path::from_filesystem_path(backing_b.as_str()).unwrap();
+
+    let create = |uri: &str, prefix: object_store::path::Path, payload: &'static [u8]| {
+        let uri = uri.to_string();
+        let batch = make_prepared(false);
+        async move {
+            let session = Arc::new(Session::default());
+            session.store_registry().insert(
+                "file-object-store",
+                Arc::new(RedirectingLocalProvider { prefix }),
+            );
+            let base = BasePath::new(7, base_uri.to_string(), None, false);
+            let payload_path = base
+                .extract_path(session.store_registry())
+                .unwrap()
+                .join("_blobs")
+                .join("same.blob");
+            let schema = batch.schema();
+            let ds = Dataset::write(
+                RecordBatchIterator::new([Ok(batch)], schema),
+                &uri,
+                Some(WriteParams {
+                    session: Some(session),
+                    initial_bases: Some(vec![base]),
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    base_store_params: Some(HashMap::from([(
+                        base_uri.to_string(),
+                        ObjectStoreParams::default(),
+                    )])),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            ds.object_store(Some(7))
+                .await
+                .unwrap()
+                .inner
+                .put(&payload_path, payload.into())
+                .await
+                .unwrap();
+            ds
+        }
+    };
+
+    let source_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let source = Arc::new(create(source_dir.as_str(), prefix_a, b"source").await);
+    let target = create(target_dir.as_str(), prefix_b, b"TARGET").await;
+
+    let descriptors = prepared_blob_batch_to_descriptors(&make_prepared(true)).unwrap();
+    let err =
+        crate::dataset::prepare_blob_descriptors_for_target(&source, &target, descriptors, false)
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("not owned by or registered on"),
+        "expected delegating custom provider rejection, got: {err}"
+    );
+}

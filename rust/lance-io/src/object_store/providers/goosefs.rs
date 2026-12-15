@@ -414,6 +414,11 @@ impl GooseFsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for GooseFsStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::GooseFs,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
@@ -488,6 +493,10 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
             scheme: "goosefs".to_string(),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
             directory_store: Some((directory_store, Arc::downgrade(&inner))),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::GooseFs,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             mutation_backend: None,

@@ -11,7 +11,8 @@ use lance_core::{
     Error, ROW_ADDR, Result,
     datatypes::{BlobV2Layout, Field as LanceField, Schema},
 };
-use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
+use lance_io::object_store::providers::BuiltinPhysicalStoreKind;
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table::feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled};
 use lance_table::format::BasePath;
@@ -234,20 +235,52 @@ enum StoreIdentity {
     /// sessions, distinct cache-slot params, or replaced providers can never
     /// silently rebind payloads.
     InstanceLocal { scheme: String },
-    /// Known remote store (S3, GCS, Azure, OSS, HF, HTTP/HTTPS) matched by
-    /// canonical scheme, provider prefix, location-defining storage options
-    /// (endpoint, region, virtual-hosted style, etc.), and dynamic provider ID.
+    /// Known remote store (S3, GCS, Azure, OSS, COS, GooseFS, TOS) matched by
+    /// built-in backend kind, provider prefix, location-defining storage
+    /// options (endpoint, region, virtual-hosted style, etc.), and dynamic
+    /// provider ID.
     Remote {
-        canonical_scheme: String,
+        kind: BuiltinPhysicalStoreKind,
         store_prefix: String,
         location_options: Vec<(String, String)>,
         dynamic_accessor_id: Option<String>,
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CandidateVerification {
+    /// Deprecated `params.object_store`: exact injected `Arc` pointer and
+    /// wrapper identity already verified by `BaseLocationKey`.
+    ExactCustomStore,
+    /// Local filesystem match requires either shared resolved `ObjectStore`
+    /// handles (`Arc::ptr_eq`) or proven built-in local-provider provenance on
+    /// both resolved stores with compatible local store prefixes.
+    BuiltinLocal,
+    /// Known remote match requires either shared resolved `ObjectStore` handles
+    /// (`Arc::ptr_eq`) or proven provenance from the expected built-in remote
+    /// provider with matching resolved `store_prefix`.
+    BuiltinRemote {
+        kind: BuiltinPhysicalStoreKind,
+        store_prefix: String,
+    },
+    /// Instance-local or unrecognized scheme: requires exact `Arc::ptr_eq` on
+    /// the resolved `ObjectStore`s or their inner backends.
+    StorePtrEq,
+}
+
 impl StoreIdentity {
-    fn requires_runtime_store_ptr_eq(&self) -> bool {
-        matches!(self, Self::InstanceLocal { .. })
+    fn verification(&self) -> CandidateVerification {
+        match self {
+            Self::CustomStore { .. } => CandidateVerification::ExactCustomStore,
+            Self::Local => CandidateVerification::BuiltinLocal,
+            Self::Remote {
+                kind, store_prefix, ..
+            } => CandidateVerification::BuiltinRemote {
+                kind: *kind,
+                store_prefix: store_prefix.clone(),
+            },
+            Self::InstanceLocal { .. } => CandidateVerification::StorePtrEq,
+        }
     }
 }
 
@@ -274,17 +307,21 @@ fn is_local_scheme(scheme: &str) -> bool {
     )
 }
 
-fn canonical_known_remote_scheme(scheme: &str) -> Option<&'static str> {
+fn canonical_known_remote_kind(scheme: &str) -> Option<BuiltinPhysicalStoreKind> {
     match scheme {
-        "s3" | "s3+ddb" => Some("s3"),
-        "gs" | "gcs" => Some("gs"),
-        "az" | "abfs" | "abfss" => Some("az"),
-        "oss" => Some("oss"),
-        "hf" => Some("hf"),
-        "http" => Some("http"),
-        "https" => Some("https"),
+        "s3" | "s3+ddb" => Some(BuiltinPhysicalStoreKind::Aws),
+        "gs" | "gcs" => Some(BuiltinPhysicalStoreKind::Gcp),
+        "az" | "abfs" | "abfss" => Some(BuiltinPhysicalStoreKind::Azure),
+        "oss" => Some(BuiltinPhysicalStoreKind::Oss),
+        "cos" | "cosn" => Some(BuiltinPhysicalStoreKind::Tencent),
+        "goosefs" => Some(BuiltinPhysicalStoreKind::GooseFs),
+        "tos" => Some(BuiltinPhysicalStoreKind::Tos),
         _ => None,
     }
+}
+
+fn local_store_prefixes_compatible(src_prefix: &str, tgt_prefix: &str) -> bool {
+    (is_local_scheme(src_prefix) && is_local_scheme(tgt_prefix)) || src_prefix == tgt_prefix
 }
 
 /// Normalize storage options that can influence which physical store/endpoint
@@ -350,7 +387,7 @@ fn store_identity_for_uri(
     let params = scoped.as_ref();
     let options = params.storage_options();
 
-    let Some(canonical_scheme) = canonical_known_remote_scheme(scheme) else {
+    let Some(kind) = canonical_known_remote_kind(scheme) else {
         return Some(StoreIdentity::InstanceLocal {
             scheme: scheme.to_string(),
         });
@@ -365,7 +402,7 @@ fn store_identity_for_uri(
         .map(|a| a.accessor_id());
 
     Some(StoreIdentity::Remote {
-        canonical_scheme: canonical_scheme.to_string(),
+        kind,
         store_prefix,
         location_options,
         dynamic_accessor_id,
@@ -435,10 +472,10 @@ fn registered_base_location_key(
     build_location_key(registry, &base.path, url.scheme(), &params, path)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TargetBaseCandidate {
     target_base_id: Option<u32>,
-    verify_store_ptr_eq: bool,
+    verification: CandidateVerification,
 }
 
 /// Maps a source table's storage bases (`None` for source primary, `Some(id)`
@@ -466,24 +503,24 @@ impl TargetBaseMapping {
         target_bases.sort_by_key(|(id, _)| **id);
         for (&id, base) in target_bases {
             if let Some(key) = registered_base_location_key(target, &target_registry, base) {
-                let verify_store_ptr_eq = key.store.requires_runtime_store_ptr_eq();
+                let verification = key.store.verification();
                 target_by_location
                     .entry(key)
                     .or_default()
                     .push(TargetBaseCandidate {
                         target_base_id: Some(id),
-                        verify_store_ptr_eq,
+                        verification,
                     });
             }
         }
         if let Some(primary_key) = table_primary_location_key(target, &target_registry) {
-            let verify_store_ptr_eq = primary_key.store.requires_runtime_store_ptr_eq();
+            let verification = primary_key.store.verification();
             target_by_location
                 .entry(primary_key)
                 .or_default()
                 .push(TargetBaseCandidate {
                     target_base_id: None,
-                    verify_store_ptr_eq,
+                    verification,
                 });
         }
 
@@ -526,16 +563,39 @@ impl TargetBaseMapping {
                 self.target.uri(),
             ))
         })?;
+        let mut src_store: Option<Arc<ObjectStore>> = None;
         for candidate in candidates {
-            if !candidate.verify_store_ptr_eq {
+            if candidate.verification == CandidateVerification::ExactCustomStore {
                 verified_cache.insert(source_base_id, candidate.target_base_id);
                 return Ok(candidate.target_base_id);
             }
-            let src_store = source.object_store(source_base_id).await?;
-            let tgt_store = self.target.object_store(candidate.target_base_id).await?;
-            if Arc::ptr_eq(&src_store, &tgt_store)
-                || Arc::ptr_eq(&src_store.inner, &tgt_store.inner)
-            {
+            let src = match &src_store {
+                Some(store) => store,
+                None => src_store.insert(source.object_store(source_base_id).await?),
+            };
+            let tgt = self.target.object_store(candidate.target_base_id).await?;
+            if Arc::ptr_eq(src, &tgt) || Arc::ptr_eq(&src.inner, &tgt.inner) {
+                verified_cache.insert(source_base_id, candidate.target_base_id);
+                return Ok(candidate.target_base_id);
+            }
+            let matches_builtin = match &candidate.verification {
+                CandidateVerification::BuiltinLocal => {
+                    src.builtin_physical_store_kind() == Some(BuiltinPhysicalStoreKind::Local)
+                        && tgt.builtin_physical_store_kind()
+                            == Some(BuiltinPhysicalStoreKind::Local)
+                        && local_store_prefixes_compatible(&src.store_prefix, &tgt.store_prefix)
+                }
+                CandidateVerification::BuiltinRemote { kind, store_prefix } => {
+                    src.builtin_physical_store_kind() == Some(*kind)
+                        && tgt.builtin_physical_store_kind() == Some(*kind)
+                        && src.store_prefix == *store_prefix
+                        && tgt.store_prefix == *store_prefix
+                }
+                CandidateVerification::StorePtrEq | CandidateVerification::ExactCustomStore => {
+                    false
+                }
+            };
+            if matches_builtin {
                 verified_cache.insert(source_base_id, candidate.target_base_id);
                 return Ok(candidate.target_base_id);
             }
@@ -821,13 +881,13 @@ mod tests {
         // verification against the resolved `ObjectStore`s rather than trusting
         // URI/scheme equality alone.
         let mem = store_identity_for_uri(&reg, "memory://table", "memory", &params).unwrap();
-        assert!(mem.requires_runtime_store_ptr_eq());
+        assert_eq!(mem.verification(), CandidateVerification::StorePtrEq);
         let custom = store_identity_for_uri(&reg, "custom://table", "custom", &params).unwrap();
-        assert!(custom.requires_runtime_store_ptr_eq());
+        assert_eq!(custom.verification(), CandidateVerification::StorePtrEq);
         assert_ne!(mem, custom);
 
         let local = store_identity_for_uri(&reg, "file:///tmp/table", "file", &params).unwrap();
-        assert!(!local.requires_runtime_store_ptr_eq());
+        assert_eq!(local.verification(), CandidateVerification::BuiltinLocal);
 
         // Different object_store_wrappers, wrapped vs unwrapped, and same wrapper
         // on different store prefixes must produce distinct location keys.
@@ -950,7 +1010,13 @@ mod tests {
             store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_b),
             store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_a_rotated_token),
         ) {
-            assert!(!s3_a.requires_runtime_store_ptr_eq());
+            assert_eq!(
+                s3_a.verification(),
+                CandidateVerification::BuiltinRemote {
+                    kind: BuiltinPhysicalStoreKind::Aws,
+                    store_prefix: "s3$bucket".to_string(),
+                }
+            );
             assert_ne!(s3_a, s3_b);
             assert_eq!(s3_a, s3_a_tok);
         }
