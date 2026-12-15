@@ -33,7 +33,7 @@ impl RefSummaryBuilder {
     pub(super) fn observe(
         &mut self,
         id: i32,
-        input: &StructArray,
+        input: Option<&StructArray>,
         output: &StructArray,
     ) -> Result<()> {
         let field = self
@@ -54,7 +54,7 @@ impl RefSummaryBuilder {
         let sizes = column("blob_size")?.as_primitive::<UInt64Type>();
         let uris = column("uri")?.as_string::<i32>();
         let input_kinds = input
-            .column_by_name("kind")
+            .and_then(|values| values.column_by_name("kind"))
             .map(|array| array.as_primitive::<UInt8Type>());
         for row in 0..output.len() {
             if output.is_null(row) {

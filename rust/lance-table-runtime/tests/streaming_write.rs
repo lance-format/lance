@@ -13,7 +13,7 @@ use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, cast::AsArray, rec
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{Field, Schema as ArrowSchema};
 use bytes::Bytes;
-use futures::stream;
+use futures::{TryStreamExt, stream};
 use lance_core::datatypes::BlobHandling;
 use lance_core::{
     ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema, utils::address::RowAddress,
@@ -36,6 +36,7 @@ use lance_table_runtime::blob::{
     stored_blob_rows,
 };
 use lance_table_runtime::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
+use lance_table_runtime::write::open_update_writer;
 use lance_table_runtime::{
     CommitBuilder, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams, WriteSeedHook,
 };
@@ -275,13 +276,120 @@ async fn managed_blob_summary_nested_packs_and_dedicated() {
     }
 }
 
+#[rstest]
+#[case::single(1)]
+#[case::multi(2)]
+#[tokio::test]
+async fn managed_blob_summary_reordered_update(#[case] batches: usize) -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = BlobDescriptorArrayBuilder::new("a");
+    let mut b = BlobDescriptorArrayBuilder::new("b");
+    for i in 0..batches {
+        a.push(BlobDescriptor::Managed {
+            base_id: None,
+            uri: format!("_blobs/{i}.blob"),
+            offset: 2,
+            size: 5,
+        })?;
+        b.push(BlobDescriptor::Inline {
+            data: "inline".into(),
+        })?;
+    }
+    let (a_field, a) = a.finish()?.into_parts();
+    let (b_field, b) = b.finish()?.into_parts();
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        vec![a_field, b_field],
+        [(MANAGED_BLOBS_META_KEY.into(), "true".into())].into(),
+    ));
+    let batch = RecordBatch::try_new(schema, vec![a, b])?;
+    let table = InsertBuilder::new(dir.path().to_str().unwrap())
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        })
+        .execute_stream(batch_stream(batch.clone()))
+        .await?;
+    let mut writer =
+        open_update_writer(ConcreteFileVersion::V2_3, &table, table.schema(), false).await?;
+    let swapped = batch.project(&[1, 0])?;
+    for i in 0..batches {
+        writer.write(&[swapped.slice(i, 1)]).await?;
+    }
+    let (_, mut data_file) = writer.finish().await?;
+    let store = table.object_store(None).await?;
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+    let path = table.data_dir().join(data_file.path.as_str());
+    let reader = FileReader::try_open(
+        scheduler
+            .open_file(&path, &data_file.file_size_bytes)
+            .await?,
+        None,
+        Default::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        Default::default(),
+    )
+    .await?;
+    let mut stream = reader
+        .read_stream(
+            lance_io::ReadBatchParams::RangeFull,
+            1,
+            1,
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await?;
+    let mut expected = ManagedBlobRefSummary::new();
+    while let Some(decoded) = stream.try_next().await? {
+        for field in &reader.schema().fields {
+            let objects = expected.entry(field.id).or_default();
+            let descriptors = decoded[field.name.as_str()].as_struct();
+            for row in 0..decoded.num_rows() {
+                if let Some(StoredBlob::Managed {
+                    base_id,
+                    uri,
+                    position,
+                    size,
+                }) = StoredBlob::parse(descriptors, row)?
+                {
+                    let extent = objects
+                        .entry(ManagedBlobObject {
+                            base_id,
+                            blob_uri: uri.into(),
+                        })
+                        .or_default();
+                    extent.max_end = extent.max_end.max(position + size);
+                }
+            }
+        }
+    }
+    let a = reader.schema().field("a").unwrap().id;
+    let b = reader.schema().field("b").unwrap().id;
+    assert_eq!(expected[&a].len(), batches);
+    assert!(expected[&b].is_empty());
+    // Simulate an import swapping manifest IDs, leaving physical columns intact.
+    let a_index = data_file.fields.iter().position(|id| *id == a).unwrap();
+    let b_index = data_file.fields.iter().position(|id| *id == b).unwrap();
+    Arc::make_mut(&mut data_file.fields).swap(a_index, b_index);
+    let manifest_a = data_file.fields[a_index];
+    let column = data_file.column_indices[a_index];
+    let (file_ids, file_columns) =
+        lance_file::versions::data_file_columns(ConcreteFileVersion::V2_3, reader.schema());
+    let local_id = file_ids[file_columns.iter().position(|c| *c == column).unwrap()];
+    let summary = reader.read_managed_blob_ref_summary().await?.unwrap();
+    assert_eq!(summary, expected);
+    assert_eq!(local_id, a);
+    assert!(summary[&manifest_a].is_empty());
+    assert_eq!(summary[&local_id].len(), batches);
+    Ok(())
+}
+
 #[tokio::test]
 async fn managed_blob_summary_omits_only_overflowing_fields() {
     let dir = tempfile::tempdir().unwrap();
     let mut many = BlobDescriptorArrayBuilder::new("many");
+    let mut exact = BlobDescriptorArrayBuilder::new("exact");
     let mut one = BlobDescriptorArrayBuilder::new("one");
-    for i in 0..4097 {
-        for (column, index) in [(&mut many, i), (&mut one, 0)] {
+    for i in 0..4098 {
+        for (column, index) in [(&mut many, i % 4097), (&mut exact, i % 4096), (&mut one, 0)] {
             column
                 .push(BlobDescriptor::Managed {
                     base_id: None,
@@ -293,23 +401,31 @@ async fn managed_blob_summary_omits_only_overflowing_fields() {
         }
     }
     let (many_field, many) = many.finish().unwrap().into_parts();
+    let (exact_field, exact) = exact.finish().unwrap().into_parts();
     let (one_field, one) = one.finish().unwrap().into_parts();
     let schema = Arc::new(ArrowSchema::new_with_metadata(
-        vec![many_field, one_field],
+        vec![many_field, exact_field, one_field],
         [(MANAGED_BLOBS_META_KEY.into(), "true".into())].into(),
     ));
-    let batch = RecordBatch::try_new(schema, vec![many, one]).unwrap();
+    let batch = RecordBatch::try_new(schema, vec![many, exact, one]).unwrap();
     let table = InsertBuilder::new(dir.path().to_str().unwrap())
         .with_params(&WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_3),
             ..Default::default()
         })
-        .execute_stream(batch_stream(batch))
+        .execute_stream(batch_stream(batch.slice(0, 1)))
         .await
         .unwrap();
+    let mut writer = open_update_writer(ConcreteFileVersion::V2_3, &table, table.schema(), false)
+        .await
+        .unwrap();
+    // Cross the limit in a separate batch, then revisit an existing object.
+    for (start, len) in [(0, 2048), (2048, 2048), (4096, 1), (4097, 1)] {
+        writer.write(&[batch.slice(start, len)]).await.unwrap();
+    }
+    let (_, data_file) = writer.finish().await.unwrap();
     let store = table.object_store(None).await.unwrap();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
-    let data_file = &table.fragments()[0].files[0];
     let path = table.data_dir().join(data_file.path.as_str());
     let metadata_size = data_file.file_metadata_size_bytes.unwrap().get();
     // Exclude both the summary and data pages from the opening tail read, and
@@ -342,10 +458,15 @@ async fn managed_blob_summary_omits_only_overflowing_fields() {
         stats.read_bytes,
         metadata_size + reader.metadata().file_buffers[1].size
     );
-    assert_eq!(summary.len(), 1);
+    assert_eq!(summary.len(), 2);
+    assert!(!summary.contains_key(&table.schema().field("many").unwrap().id));
+    assert_eq!(
+        summary[&table.schema().field("exact").unwrap().id].len(),
+        4096
+    );
     let objects = &summary[&table.schema().field("one").unwrap().id];
     assert_eq!(objects.len(), 1);
-    assert_eq!(objects.values().next().unwrap().max_end, 4097);
+    assert_eq!(objects.values().next().unwrap().max_end, 4098);
 }
 
 #[tokio::test]

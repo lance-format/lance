@@ -194,7 +194,7 @@ pub struct BlobPreprocessor {
     /// precedence over each field's `blob-pack-file-size-threshold` metadata for
     /// this write job only; it is not persisted into the dataset schema.
     pack_file_size_override: Option<usize>,
-    field_processors: Vec<BlobPreprocessField>,
+    field_processors: Arc<[(String, BlobPreprocessField)]>,
     external_base_resolver: Option<Arc<ExternalBaseResolver>>,
     allow_external_blob_outside_bases: bool,
     external_blob_mode: ExternalBlobMode,
@@ -389,7 +389,12 @@ impl BlobPreprocessor {
             .fields()
             .iter()
             .zip(&schema.fields)
-            .map(|(field, lance_field)| BlobPreprocessField::new(field.as_ref(), lance_field))
+            .map(|(field, lance_field)| {
+                Ok((
+                    field.name().clone(),
+                    BlobPreprocessField::new(field, lance_field)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             summary: Some(RefSummaryBuilder::new(4096)),
@@ -404,7 +409,7 @@ impl BlobPreprocessor {
             is_part: false,
             current_pack: None,
             pack_file_size_override,
-            field_processors,
+            field_processors: field_processors.into(),
             external_base_resolver,
             allow_external_blob_outside_bases,
             external_blob_mode,
@@ -443,7 +448,7 @@ impl BlobPreprocessor {
         // Concat accepts only the schema global buffer in intermediate parts.
         self.summary = None;
         self.is_part = true;
-        for processor in &mut self.field_processors {
+        for (_, processor) in Arc::make_mut(&mut self.field_processors) {
             processor.force_non_empty_inline_to_sidecar();
         }
         Ok(self)
@@ -1023,11 +1028,16 @@ impl BlobPreprocessor {
         let mut new_columns = Vec::with_capacity(batch.num_columns());
         let mut new_fields = Vec::with_capacity(batch.num_columns());
 
-        for ((processor, array), field) in field_processors
-            .iter()
-            .zip(batch.columns().iter())
-            .zip(batch_fields.iter())
-        {
+        // Match the encoder's first occurrence by name at the top level.
+        // Struct children are positional in both paths.
+        let mut by_name = HashMap::with_capacity(batch.num_columns());
+        for (field, array) in batch_fields.iter().zip(batch.columns()) {
+            by_name.entry(field.name()).or_insert((field, array));
+        }
+        for (name, processor) in field_processors.iter() {
+            let &(field, array) = by_name
+                .get(name)
+                .ok_or_else(|| Error::invalid_input(format!("Missing writer column '{name}'")))?;
             let (new_column, new_field) = self
                 .preprocess_field(processor, array.clone(), field, write_sources)
                 .await?;
@@ -1066,7 +1076,11 @@ impl BlobPreprocessor {
             .preprocess_field_inner(processor, array, field, write_sources)
             .await?;
         if let (Some(summary), Some(input)) = (&mut self.summary, input) {
-            summary.observe(processor.field_id, input.as_struct(), result.0.as_struct())?;
+            summary.observe(
+                processor.field_id,
+                input.as_struct_opt(),
+                result.0.as_struct(),
+            )?;
         }
         Ok(result)
     }
@@ -1742,6 +1756,58 @@ mod tests {
         };
 
         assert!(source.read_all().await.unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[case::binary(ArrowDataType::Binary)]
+    #[case::large_binary(ArrowDataType::LargeBinary)]
+    #[tokio::test]
+    async fn managed_blob_summary_promotes_legacy_binary(
+        #[case] data_type: ArrowDataType,
+    ) -> Result<()> {
+        let field = blob_field("blob", true);
+        let mut metadata = field.metadata().clone();
+        metadata.insert(BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "1".into());
+        let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+            field.with_metadata(metadata),
+        ]))?;
+        let mut preprocessor = BlobPreprocessor::new(
+            ObjectStore::memory(),
+            Path::from("data"),
+            "file".into(),
+            &schema,
+            None,
+            false,
+            ExternalBlobMode::Reference,
+            Arc::new(ObjectStoreRegistry::default()),
+            Default::default(),
+            None,
+        )?
+        .with_managed_base(None, Path::from("root"));
+        let bytes = arrow_array::BinaryArray::from(vec![Some(b"pack".as_slice()), None]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "blob",
+                data_type.clone(),
+                true,
+            )])),
+            vec![arrow_cast::cast(&bytes, &data_type)?],
+        )?;
+        let output = preprocessor.preprocess_batch(&batch).await?;
+        preprocessor.finish().await?;
+        let summary = preprocessor.take_ref_summary().unwrap();
+        let objects = &summary[&schema.fields[0].id];
+        assert_eq!(objects.len(), 1);
+        let (object, extent) = objects.first_key_value().unwrap();
+        let uris = output["blob"]
+            .as_struct()
+            .column_by_name("uri")
+            .unwrap()
+            .as_string::<i32>();
+        assert_eq!(object.blob_uri, uris.value(0));
+        assert_eq!(extent.object_size, Some(4));
+        assert_eq!(extent.max_end, 4);
+        Ok(())
     }
 
     async fn try_preprocess_blobs_with_blob_metadata(

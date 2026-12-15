@@ -1670,6 +1670,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concat_rejects_summary_inputs_without_creating_output() {
+        let store = Arc::new(ObjectStore::memory());
+        let version = ConcreteFileVersion::V2_3;
+        let batch = arrow_array::record_batch!(("value", Int32, [1])).unwrap();
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let mut inputs = Vec::new();
+        for name in ["first.lance", "second.lance"] {
+            let path = Path::from(name);
+            let mut writer = versions::create_writer(
+                version,
+                store.create(&path).await.unwrap(),
+                schema.clone(),
+                Default::default(),
+            )
+            .unwrap();
+            writer.write_batch(&batch).await.unwrap();
+            writer
+                .finish_with_managed_blob_ref_summary(&[(0, Default::default())].into())
+                .await
+                .unwrap();
+            inputs.push(input(store.clone(), &path, 1).await);
+        }
+        let output = Path::from("out.lance");
+        let result = concat_files(
+            &FileConcatTarget::new(version, Arc::new(schema)),
+            &inputs,
+            || store.create(&output),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            FileConcatResult::Unsupported(
+                FileConcatReason::SchemaMismatch { input_index: 0 }
+                    | FileConcatReason::ExtraGlobalBuffers { input_index: 0, .. }
+            )
+        ));
+        assert!(!store.exists(&output).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn unsupported_does_not_create_output() {
         let store = Arc::new(ObjectStore::local());
         let first_path = TempObjFile::default();

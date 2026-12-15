@@ -15,7 +15,7 @@ use lance_core::datatypes::{BlobKind, Schema};
 use crate::raw_section::crc32c_bytes;
 use crate::reader::FileReader;
 
-pub(crate) const PREFIX: &str = "lance:blob_v2_ref_summary_";
+pub(crate) const PREFIX: &str = "lance:blob_v2_ref_summary";
 pub(crate) const KEY: &str = "lance:blob_v2_ref_summary_v1";
 const HEADER: &[u8] = b"LBRS\x01\x00\x00\x00";
 
@@ -23,8 +23,10 @@ pub(crate) fn strip(schema: &mut Schema) {
     schema.metadata.retain(|key, _| !key.starts_with(PREFIX));
 }
 
-/// Complete references per Lance field ID. A missing field requires a scan,
-/// while an empty map proves the field contains no Managed references.
+/// Complete references keyed by file-local field IDs from the file's footer schema.
+/// Merge, overwrite or import may remap manifest IDs in `DataFile.fields`. Translate
+/// them through physical column indices before lookup, or scan if unmappable.
+/// A missing field requires a scan. An empty map proves absence of Managed references.
 pub type ManagedBlobRefSummary = BTreeMap<i32, BTreeMap<ManagedBlobObject, ManagedBlobExtent>>;
 
 /// Physical descriptor identity, before resolving the file's table base.
@@ -47,12 +49,16 @@ pub struct ManagedBlobExtent {
 
 impl FileReader {
     /// Read the optional Managed Blob index without reading column pages.
-    /// Missing or invalid summaries return None. Scan any field absent from the index.
+    /// Keys are file-local field IDs from this reader's footer schema. After a
+    /// merge, overwrite or import remaps `DataFile.fields`, translate manifest IDs
+    /// via physical column indices. Scan if the mapping is ambiguous or missing,
+    /// even if a manifest ID happens to match a key. Missing or invalid summaries
+    /// return None. Scan any field absent from the index.
     ///
     /// ```
-    /// # async fn example(reader: &lance_file::reader::FileReader, field_id: i32) -> lance_core::Result<()> {
+    /// # async fn example(reader: &lance_file::reader::FileReader, file_field_id: i32) -> lance_core::Result<()> {
     /// let summary = reader.read_managed_blob_ref_summary().await?;
-    /// let needs_scan = summary.as_ref().is_none_or(|fields| !fields.contains_key(&field_id));
+    /// let needs_scan = summary.as_ref().is_none_or(|fields| !fields.contains_key(&file_field_id));
     /// # Ok(()) }
     /// ```
     pub async fn read_managed_blob_ref_summary(
@@ -199,6 +205,38 @@ mod tests {
     }
 
     #[rstest]
+    #[case::duplicate_field(0, 2, &[7, 0, 0, 0, 0, 0, 0, 0])]
+    #[case::duplicate_object(8, 2, OBJECT)]
+    #[case::invalid_kind(12, 255, &[])]
+    #[case::implicit_nonzero_id(13, 1, &[])]
+    #[case::invalid_utf8(21, 255, &[])]
+    #[case::invalid_has_size(22, 2, &[])]
+    #[case::huge_field_count(3, 255, &[])]
+    #[case::huge_object_count(11, 255, &[])]
+    #[case::huge_uri_length(20, 255, &[])]
+    #[case::trailing_bytes(0, 1, &[0])]
+    #[case::short_object(23, 8, &[])]
+    fn malformed_summary_payload(#[case] offset: usize, #[case] value: u8, #[case] suffix: &[u8]) {
+        // One field (7), one implicit object ("a"), size 16, end 9.
+        let mut bytes = HEADER.to_vec();
+        bytes.put_u32_le(0);
+        bytes.put_u32_le(1);
+        bytes.put_i32_le(7);
+        bytes.put_u32_le(1);
+        bytes.extend_from_slice(OBJECT);
+        let crc = crc32c_bytes(&bytes[12..]);
+        bytes[8..12].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode(&bytes).is_some());
+        bytes[12 + offset] = value;
+        bytes.extend_from_slice(suffix);
+        let crc = crc32c_bytes(&bytes[12..]);
+        bytes[8..12].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(decode(&bytes), None);
+    }
+
+    const OBJECT: &[u8] = b"\x04\0\0\0\0\x01\0\0\0a\x01\x10\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\0";
+
+    #[rstest]
     #[case::magic(Some(0), 1)]
     #[case::version(Some(4), 1)]
     #[case::flags(Some(6), 1)]
@@ -243,6 +281,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_read_propagates_io_error() {
+        use lance_core::{Error, Result};
+        use std::{ops::Range, sync::Arc};
+
+        #[derive(Debug)]
+        struct FailSummaryRead(Range<u64>);
+        impl lance_encoding::EncodingsIo for FailSummaryRead {
+            fn submit_request(
+                &self,
+                ranges: Vec<Range<u64>>,
+                _: u64,
+            ) -> futures::future::BoxFuture<'static, Result<Vec<Bytes>>> {
+                assert_eq!(ranges, std::slice::from_ref(&self.0));
+                Box::pin(async { Err(Error::io("summary read failed".to_string())) })
+            }
+        }
+        let fs = FsFixture::default();
+        let batch = record_batch!(("value", Int32, [1])).unwrap();
+        let mut writer = create_writer(
+            ConcreteFileVersion::V2_3,
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            Schema::try_from(batch.schema_ref().as_ref()).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer
+            .finish_with_managed_blob_ref_summary(&BTreeMap::from([(0, BTreeMap::new())]))
+            .await
+            .unwrap();
+        let reader = open_lance_file(&fs, Default::default(), Default::default()).await;
+        let metadata = reader.metadata().without_retained_global_buffers();
+        let buffer = &metadata.file_buffers[1];
+        let reader = FileReader::try_open_with_file_metadata(
+            Arc::new(FailSummaryRead(
+                buffer.position..buffer.position + buffer.size,
+            )),
+            (*fs.tmp_path).clone(),
+            None,
+            Default::default(),
+            metadata,
+            &crate::testing::test_cache(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let error = reader.read_managed_blob_ref_summary().await.unwrap_err();
+        assert!(error.to_string().contains("summary read failed"));
+    }
+
+    #[tokio::test]
     async fn rewrite_drops_inherited_summary_locators() {
         let fs = FsFixture::default();
         let batch = record_batch!(("value", Int32, [1])).unwrap();
@@ -266,9 +355,10 @@ mod tests {
         let reader = open_lance_file(&fs, Default::default(), Default::default()).await;
         let mut inherited = reader.schema().as_ref().clone();
         assert_eq!(inherited.metadata[KEY], "2");
-        inherited
-            .metadata
-            .insert("lance:blob_v2_ref_summary_v9".into(), "3".into());
+        let reserved = ["lance:blob_v2_ref_summary", "lance:blob_v2_ref_summary_v99"];
+        for key in reserved {
+            inherited.metadata.insert(key.into(), "3".into());
+        }
         let out = FsFixture::default();
         let mut writer = create_writer(
             ConcreteFileVersion::V2_3,
@@ -278,7 +368,9 @@ mod tests {
         )
         .unwrap();
         writer.write_batch(&batch).await.unwrap();
-        writer.add_schema_metadata(KEY, "1");
+        for key in reserved.into_iter().chain([KEY]) {
+            writer.add_schema_metadata(key, "1");
+        }
         writer
             .finish_with_managed_blob_ref_summary(&BTreeMap::new())
             .await
