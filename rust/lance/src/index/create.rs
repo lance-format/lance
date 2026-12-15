@@ -2510,6 +2510,7 @@ mod tests {
         #[case] column: &str,
         #[case] expect_conflict: bool,
         #[case] caller_index_uuid: bool,
+        #[values(IndexType::Bitmap, IndexType::ZoneMap)] index_type: IndexType,
     ) {
         let batch = arrow_array::record_batch!(
             ("id", Int32, [1, 2, 3]),
@@ -2551,12 +2552,12 @@ mod tests {
             .await
             .unwrap();
 
-        let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap);
+        let params =
+            ScalarIndexParams::for_builtin(BuiltinIndexType::try_from(index_type).unwrap());
         let caller_uuid = caller_index_uuid.then(Uuid::new_v4);
         let dirs_before = index_dir_names(&writer).await;
-        let mut builder =
-            CreateIndexBuilder::new(&mut writer, &["value"], IndexType::Bitmap, &params)
-                .name("value_idx".to_string());
+        let mut builder = CreateIndexBuilder::new(&mut writer, &["value"], index_type, &params)
+            .name("value_idx".to_string());
         if let Some(uuid) = caller_uuid {
             builder = builder.index_uuid(uuid);
         }
@@ -2617,13 +2618,11 @@ mod tests {
                 "value"
             };
             let filter = format!("{indexed_column} = 10 OR {indexed_column} IS NULL");
-            let indexed = concurrent
-                .scan()
-                .filter(&filter)
-                .unwrap()
-                .try_into_batch()
-                .await
-                .unwrap();
+            let mut indexed_scan = concurrent.scan();
+            indexed_scan.filter(&filter).unwrap();
+            let plan = indexed_scan.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            let indexed = indexed_scan.try_into_batch().await.unwrap();
             let mut scanner = concurrent.scan();
             scanner.use_scalar_index(false);
             scanner.filter(&filter).unwrap();
