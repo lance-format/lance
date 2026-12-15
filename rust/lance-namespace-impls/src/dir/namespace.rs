@@ -2361,15 +2361,16 @@ impl LanceNamespace for DirectoryNamespace {
         }
 
         // Apply limit if specified (k is the number of results to return)
-        // k == 0 means no limit
+        // k == 0 means no limit, but an offset still applies
         // Note: For vector search, limit is already applied via nearest()
-        if !has_vector_query && request.k > 0 {
+        if !has_vector_query && (request.k > 0 || request.offset.is_some()) {
+            let limit = (request.k > 0).then_some(request.k as i64);
             let offset = request.offset.map(|o| o as i64);
-            scanner.limit(Some(request.k as i64), offset).map_err(|e| {
-                NamespaceError::InvalidInput {
+            scanner
+                .limit(limit, offset)
+                .map_err(|e| NamespaceError::InvalidInput {
                     message: format!("Invalid limit/offset: {:?}", e),
-                }
-            })?;
+                })?;
         } else if has_vector_query && request.offset.is_some() {
             // For vector search, offset is handled separately
             let offset = request.offset.map(|o| o as i64);
