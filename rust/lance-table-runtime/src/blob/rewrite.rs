@@ -601,11 +601,11 @@ impl BlobV2FieldRewritePlan {
                     let struct_arr = array.as_struct();
                     match BlobV2Layout::classify(struct_arr.fields()) {
                         Some(BlobV2Layout::Prepared) if target_mapping.is_some() => {
-                            return Err(Error::invalid_input(format!(
+                            Err(Error::invalid_input(format!(
                                 "Blob v2 field '{}' has prepared input layout; cross-dataset \
                                  adoption requires scanned descriptor layout",
                                 field_name
-                            )));
+                            )))
                         }
                         Some(BlobV2Layout::Logical | BlobV2Layout::Prepared) => Ok(array),
                         Some(BlobV2Layout::Descriptor) => {

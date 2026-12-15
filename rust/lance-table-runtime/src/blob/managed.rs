@@ -228,15 +228,13 @@ enum StoreIdentity {
     /// matched strictly by underlying `Arc` pointer identity.
     CustomStore { store_ptr: usize },
     /// Instance-local `memory://` store. Two tables share the same in-memory
-    /// backend only when they share the same `ObjectStoreRegistry` and resolve
-    /// to the same cache slot (matching `params` + `accessor_id`).
+    /// backend only when they share the same `ObjectStoreRegistry`, provider,
+    /// prefix, and full `ObjectStoreParams` cache key.
     Memory {
         registry_ptr: usize,
-        block_size: Option<usize>,
-        io_parallelism: Option<usize>,
-        wrapper_ptr: Option<usize>,
-        accessor_id: Option<String>,
-        options: Vec<(String, String)>,
+        provider_ptr: usize,
+        store_prefix: String,
+        params: Box<ObjectStoreParams>,
     },
     /// Known remote store (S3, GCS, Azure, OSS, HF, HTTP/HTTPS) matched by
     /// canonical scheme, provider prefix, location-defining storage options
@@ -345,28 +343,17 @@ fn store_identity_for_uri(
     let scoped = params.scoped_to_base(None);
     let params = scoped.as_ref();
     let options = params.storage_options();
+    let store_prefix = registry.calculate_object_store_prefix(uri, options).ok()?;
     if scheme == "memory" {
-        let mut sorted_options: Vec<(String, String)> = options
-            .map(|opts| opts.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
-        sorted_options.sort();
+        let provider = registry.get_provider(scheme)?;
         return Some(StoreIdentity::Memory {
             registry_ptr: Arc::as_ptr(registry) as usize,
-            block_size: params.block_size,
-            io_parallelism: params.io_parallelism,
-            wrapper_ptr: params
-                .object_store_wrapper
-                .as_ref()
-                .map(|w| Arc::as_ptr(w) as *const () as usize),
-            accessor_id: params
-                .storage_options_accessor
-                .as_ref()
-                .map(|a| a.accessor_id()),
-            options: sorted_options,
+            provider_ptr: Arc::as_ptr(&provider) as *const () as usize,
+            store_prefix,
+            params: Box::new(params.clone()),
         });
     }
 
-    let store_prefix = registry.calculate_object_store_prefix(uri, options).ok()?;
     let location_options = normalize_location_options(options);
     let dynamic_accessor_id = params
         .storage_options_accessor
@@ -705,6 +692,16 @@ mod tests {
         // Same registry + same params resolves to the same cached InMemory store.
         let mem_a2 = store_identity_for_uri(&reg_a, "memory://table", "memory", &params).unwrap();
         assert_eq!(mem_a, mem_a2);
+
+        // Same registry with different ObjectStoreParams (e.g. list_is_lexically_ordered)
+        // selects a distinct InMemory cache entry and must not match.
+        let lex_params = ObjectStoreParams {
+            list_is_lexically_ordered: Some(true),
+            ..Default::default()
+        };
+        let mem_a_lex =
+            store_identity_for_uri(&reg_a, "memory://table", "memory", &lex_params).unwrap();
+        assert_ne!(mem_a, mem_a_lex);
 
         // Different S3 endpoints for the same bucket must not match.
         let params_ep_a = ObjectStoreParams {

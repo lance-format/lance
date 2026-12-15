@@ -7122,10 +7122,16 @@ async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: 
 }
 
 /// Adopting managed blobs across two independent `memory://` stores (distinct
-/// `Session` registries) must be rejected rather than silently rebinding the
-/// URI to the target store's unrelated object.
+/// `Session` registries or distinct `ObjectStoreParams` within one shared
+/// session) must be rejected rather than silently rebinding the URI to the
+/// target store's unrelated object.
+#[rstest]
+#[case::distinct_sessions(false)]
+#[case::shared_session_distinct_params(true)]
 #[tokio::test]
-async fn cross_dataset_adoption_rejects_distinct_memory_stores_with_same_uri() {
+async fn cross_dataset_adoption_rejects_distinct_memory_stores_with_same_uri(
+    #[case] shared_session: bool,
+) {
     use crate::dataset::Session;
     use lance_table_runtime::blob::prepared_blob_batch_to_descriptors;
     use object_store::ObjectStoreExt;
@@ -7150,14 +7156,17 @@ async fn cross_dataset_adoption_rejects_distinct_memory_stores_with_same_uri() {
         RecordBatch::try_new(Arc::new(managed_blob_schema(fields)), columns).unwrap()
     };
 
-    let create_mem_dataset = |payload: &'static [u8]| async move {
+    let create_mem_dataset = |payload: &'static [u8],
+                              session: Arc<Session>,
+                              store_params: ObjectStoreParams| async move {
         let batch = make_prepared(false);
         let schema = batch.schema();
         let ds = Dataset::write(
             RecordBatchIterator::new([Ok(batch)], schema),
             "memory://table",
             Some(WriteParams {
-                session: Some(Arc::new(Session::default())),
+                session: Some(session),
+                store_params: Some(store_params),
                 data_storage_version: Some(LanceFileVersion::V2_2),
                 ..Default::default()
             }),
@@ -7176,8 +7185,21 @@ async fn cross_dataset_adoption_rejects_distinct_memory_stores_with_same_uri() {
         ds
     };
 
-    let source = Arc::new(create_mem_dataset(b"source").await);
-    let target = create_mem_dataset(b"TARGET").await;
+    let source_session = Arc::new(Session::default());
+    let (target_session, target_params) = if shared_session {
+        (
+            source_session.clone(),
+            ObjectStoreParams {
+                list_is_lexically_ordered: Some(true),
+                ..Default::default()
+            },
+        )
+    } else {
+        (Arc::new(Session::default()), ObjectStoreParams::default())
+    };
+    let source =
+        Arc::new(create_mem_dataset(b"source", source_session, ObjectStoreParams::default()).await);
+    let target = create_mem_dataset(b"TARGET", target_session, target_params).await;
     let descriptors = prepared_blob_batch_to_descriptors(&make_prepared(true)).unwrap();
     let err =
         crate::dataset::prepare_blob_descriptors_for_target(&source, &target, descriptors, false)
