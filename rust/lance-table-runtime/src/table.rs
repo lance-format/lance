@@ -118,8 +118,17 @@ pub struct TableState {
     pub(crate) base_object_stores: BaseObjectStores,
 }
 
+pub enum SnapshotTransaction {
+    Loaded(Arc<Transaction>),
+    Inline {
+        reader: Box<dyn lance_io::traits::Reader>,
+        position: usize,
+    },
+    Sidecar(Option<String>),
+}
+
 pub struct CatchUpSnapshot {
-    pub transaction: Arc<Transaction>,
+    pub transaction: SnapshotTransaction,
     /// Raw index metadata from this publication, if it has an index section.
     pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
@@ -286,8 +295,12 @@ impl TableState {
             .snapshot_manifest
             .as_ref()
             .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest));
+        // A managed catch-up can replace the physical manifest with a
+        // different registered key. An ETag is only unique within its key.
         if is_same_manifest
             && !self.is_manifest_view
+            && (self.catch_up_snapshot.is_none()
+                || self.commit_handler.version_tag_resolver().is_none())
             && let Some(e_tag) = self.manifest_location.e_tag.as_deref()
         {
             return (Cow::Borrowed(cache), Some(e_tag));

@@ -140,7 +140,7 @@ impl ListGeneralEncoder {
 
     fn encoding(&self, config: CompressionConfig) -> Result<CompressiveEncoding> {
         let leaf = match self {
-            Self::Flat8 => EncodingUtils::flat(8, None),
+            Self::Flat8 => EncodingUtils::flat(8),
             Self::Split(encoder) => EncodingUtils::byte_stream_split(encoder.bits_per_value as u64),
         };
         EncodingUtils::wrapped(config, leaf)
@@ -1759,10 +1759,7 @@ mod tests {
         }
 
         let inner: Box<dyn MiniBlockDecompressor> = if bits_per_value == 8 {
-            Box::new(ValueDecompressor::from_flat(&Flat {
-                bits_per_value: 8,
-                data: None,
-            }))
+            Box::new(ValueDecompressor::from_flat(&Flat { bits_per_value: 8 }))
         } else {
             Box::new(ByteStreamSplitDecompressor::new(bits_per_value))
         };

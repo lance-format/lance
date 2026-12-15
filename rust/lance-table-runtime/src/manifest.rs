@@ -1122,7 +1122,18 @@ impl TableView<'_> {
             return Box::pin(snapshot.read_transaction(self.state, self.manifest.version)).await;
         }
         if let Some(snapshot) = self.state.catch_up_snapshot(self.manifest) {
-            return Ok(Some((*snapshot.transaction).clone()));
+            use crate::table::SnapshotTransaction;
+            return match &snapshot.transaction {
+                SnapshotTransaction::Loaded(tx) => Ok(Some((**tx).clone())),
+                SnapshotTransaction::Inline { reader, position } => {
+                    let tx: pb::Transaction = read_message(reader.as_ref(), *position).await?;
+                    Transaction::try_from(tx).map(Some)
+                }
+                SnapshotTransaction::Sidecar(Some(file)) => {
+                    self.state.read_transaction_file(file).await.map(Some)
+                }
+                SnapshotTransaction::Sidecar(None) => Ok(None),
+            };
         }
         let state = self.state;
         if state.manifest_location.version == self.manifest.version

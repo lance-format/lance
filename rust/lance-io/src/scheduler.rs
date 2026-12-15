@@ -862,6 +862,10 @@ impl StatsCollector {
 }
 
 impl IoStatsRecorder for StatsCollector {
+    fn reserve_intermediate(&self, bytes: u64) -> Option<Box<dyn std::fmt::Debug + Send + Sync>> {
+        self.secondary.as_ref()?.reserve_intermediate(bytes)
+    }
+
     fn record_fragments_selected(&self, count: usize) {
         if let Some(sink) = &self.secondary {
             sink.record_fragments_selected(count);
@@ -2408,6 +2412,11 @@ impl FileScheduler {
     pub fn metadata_read_size(&self) -> usize {
         self.metadata_read_size
             .map_or_else(|| self.reader.block_size(), NonZero::get)
+    }
+
+    /// The per-read recorder, if one was attached with [`Self::with_io_stats`].
+    pub fn scoped_io_stats(&self) -> Option<Arc<dyn IoStatsRecorder>> {
+        self.extra_stats.clone()
     }
 
     /// Returns a copy of this scheduler that additionally records the I/O it

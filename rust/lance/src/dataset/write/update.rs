@@ -19,7 +19,7 @@ use crate::dataset::rowids::{
 };
 use crate::dataset::scanner::Scanner;
 use crate::dataset::transaction::UpdateMode::RewriteRows;
-use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
 use crate::dataset::utils::make_rowid_capture_stream;
 use crate::{Dataset, io::exec::Planner};
 use crate::{Error, Result};
@@ -108,6 +108,7 @@ pub struct UpdateBuilder {
     /// Total timeout for retries.
     retry_timeout: Duration,
     data_storage_version: Option<LanceFileVersion>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 impl UpdateBuilder {
@@ -119,6 +120,7 @@ impl UpdateBuilder {
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
             data_storage_version: None,
+            transaction_properties: None,
         }
     }
 
@@ -269,6 +271,12 @@ impl UpdateBuilder {
         self
     }
 
+    /// Set the properties stored on the committed update transaction.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
+
     // TODO: set write params
     // pub fn with_write_params(mut self, params: WriteParams) -> Self { ... }
 
@@ -298,6 +306,7 @@ impl UpdateBuilder {
             write_version,
             carry_created_at: false,
             deletion_options: DeletionWriteOptions::default(),
+            transaction_properties: self.transaction_properties,
         })
     }
 }
@@ -343,6 +352,7 @@ impl UncommittedUpdate {
 fn build_update_transaction(
     uncommitted: UncommittedUpdate,
     view: lance_table_runtime::TableView<'_>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 ) -> Result<Option<Transaction>> {
     if uncommitted.is_noop() {
         return Ok(None);
@@ -373,11 +383,11 @@ fn build_update_transaction(
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
     };
-    Ok(Some(Transaction::new(
-        uncommitted.read_version,
-        operation,
-        None,
-    )))
+    Ok(Some(
+        TransactionBuilder::new(uncommitted.read_version, operation)
+            .transaction_properties(transaction_properties)
+            .build(),
+    ))
 }
 
 fn encode_created_at_meta(created_at: &RowDatasetVersionSequence) -> Result<RowDatasetVersionMeta> {
@@ -395,6 +405,7 @@ pub struct UpdateJob {
     write_version: ConcreteFileVersion,
     carry_created_at: bool,
     deletion_options: DeletionWriteOptions,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 enum RowInput {
@@ -1200,7 +1211,12 @@ impl UpdateJob {
         let rows_updated = uncommitted.rows_updated;
         let affected_rows = uncommitted.affected_rows.clone();
         let cleanup_fragments = uncommitted.new_fragments.clone();
-        let Some(transaction) = build_update_transaction(uncommitted, dataset.table_view())? else {
+        let Some(transaction) = build_update_transaction(
+            uncommitted,
+            dataset.table_view(),
+            self.transaction_properties.clone(),
+        )?
+        else {
             return Ok(UpdateResult {
                 new_dataset: dataset,
                 rows_updated: 0,
@@ -5466,7 +5482,7 @@ mod tests {
         );
 
         let affected_rows = uncommitted.affected_rows.clone();
-        let tx = build_update_transaction(uncommitted, ds.table_view())
+        let tx = build_update_transaction(uncommitted, ds.table_view(), None)
             .unwrap()
             .expect("matching rows must produce a transaction");
 
@@ -5512,7 +5528,7 @@ mod tests {
         assert!(uncommitted.is_noop());
         assert_eq!(uncommitted.rows_updated, 0);
         assert!(
-            build_update_transaction(uncommitted, ds_ref.table_view())
+            build_update_transaction(uncommitted, ds_ref.table_view(), None)
                 .unwrap()
                 .is_none()
         );
@@ -5734,7 +5750,7 @@ mod tests {
         assert_eq!(del_file.read_version, 1);
 
         let affected_rows = uncommitted.affected_rows.clone();
-        let tx = build_update_transaction(uncommitted, ds_v2.table_view())
+        let tx = build_update_transaction(uncommitted, ds_v2.table_view(), None)
             .unwrap()
             .expect("matching rows must produce a transaction");
         assert_eq!(tx.read_version, 2);
@@ -5771,5 +5787,37 @@ mod tests {
             actual,
             record_batch!(("a", Int32, [2, 3, 1]), ("b", Utf8, ["y", "z", "v"])).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn update_with_transaction_properties() {
+        let batch = record_batch!(("id", Int32, [1, 2, 3]), ("val", Int32, [10, 20, 30])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let props = HashMap::from([("reason".to_string(), "backfill".to_string())]);
+        let result = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id > 1")
+            .unwrap()
+            .set("val", "val + 1")
+            .unwrap()
+            .with_transaction_properties(props.clone())
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 2);
+        let txn = result
+            .new_dataset
+            .read_transaction()
+            .await
+            .unwrap()
+            .expect("expected update transaction");
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
     }
 }

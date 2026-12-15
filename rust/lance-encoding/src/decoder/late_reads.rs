@@ -125,6 +125,10 @@ impl Drop for LateReadGuard {
 }
 
 impl EncodingsIo for LateReadGuard {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.batch.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,
@@ -303,6 +307,10 @@ impl RequestBatch {
 struct NestedSteps(RequestBatch);
 
 impl EncodingsIo for NestedSteps {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.0.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

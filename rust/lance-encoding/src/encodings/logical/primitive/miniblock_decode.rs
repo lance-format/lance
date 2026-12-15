@@ -229,7 +229,6 @@ impl DecodeMiniBlockTask {
         }
         let mut output = Vec::<T>::with_capacity(capacity);
         let mut scratch = Vec::<T>::new();
-        let mut cached_chunk_idx = None;
         let mut defbuf: Option<LevelBuffer> = None;
 
         if let Some(def_decompressor) = &self.def_decompressor {
@@ -237,7 +236,6 @@ impl DecodeMiniBlockTask {
                 def_decompressor.as_ref(),
                 &mut output,
                 &mut scratch,
-                &mut cached_chunk_idx,
                 &mut defbuf,
             )?;
         } else {
@@ -282,28 +280,14 @@ impl DecodeMiniBlockTask {
                 let group_rows = group
                     .iter()
                     .fold(0_u64, |acc, inst| acc.saturating_add(inst.rows_to_take));
-                let cache_chunk = InlineBitpacking::should_cache_chunk(group.len(), group_rows);
-                for inst in group {
-                    let start = inst
-                        .rows_to_skip
-                        .checked_add(inst.chunk_instructions.rows_to_skip)
-                        .ok_or_else(|| {
-                            Error::corrupt_file_named("mini-block", "selection start overflow")
-                        })?;
-                    let end = start.checked_add(inst.rows_to_take).ok_or_else(|| {
-                        Error::corrupt_file_named("mini-block", "selection end overflow")
-                    })?;
-                    InlineBitpacking::append_selected::<T>(
-                        payload,
-                        chunk.items_in_chunk,
-                        start..end,
-                        chunk.chunk_idx,
-                        cache_chunk,
-                        &mut output,
-                        &mut scratch,
-                        &mut cached_chunk_idx,
-                    )?;
-                }
+                InlineBitpacking::append_selected_ranges(
+                    payload,
+                    chunk.items_in_chunk,
+                    group.iter().map(Self::bitpacked_selection),
+                    group_rows,
+                    &mut output,
+                    &mut scratch,
+                )?;
             }
         }
 
@@ -323,6 +307,18 @@ impl DecodeMiniBlockTask {
             DataBlock::FixedWidth(fixed)
         };
         Ok(DecodedPage { data, repdef })
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn bitpacked_selection(instruction: &ChunkDrainInstructions) -> Result<Range<u64>> {
+        let start = instruction
+            .rows_to_skip
+            .checked_add(instruction.chunk_instructions.rows_to_skip)
+            .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection start overflow"))?;
+        let end = start
+            .checked_add(instruction.rows_to_take)
+            .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection end overflow"))?;
+        Ok(start..end)
     }
 
     #[cfg(feature = "bitpacking")]
@@ -353,7 +349,6 @@ impl DecodeMiniBlockTask {
         def_decompressor: &dyn BlockDecompressor,
         output: &mut Vec<T>,
         scratch: &mut Vec<T>,
-        cached_chunk_idx: &mut Option<usize>,
         defbuf: &mut Option<LevelBuffer>,
     ) -> Result<()> {
         let has_large_chunk = self.has_large_chunk;
@@ -403,15 +398,13 @@ impl DecodeMiniBlockTask {
                     let payload = sections.value_buffers.into_iter().next().ok_or_else(|| {
                         Error::corrupt_file_named("mini-block", "missing inline bitpacking buffer")
                     })?;
-                    InlineBitpacking::append_selected::<T>(
+                    InlineBitpacking::append_selected_ranges(
                         &payload,
                         chunk.items_in_chunk,
-                        start..start + 1,
-                        chunk.chunk_idx,
-                        false,
+                        std::iter::once(Ok(start..start + 1)),
+                        1,
                         output,
                         scratch,
-                        cached_chunk_idx,
                     )?;
                     continue;
                 }
@@ -428,18 +421,8 @@ impl DecodeMiniBlockTask {
             let group_rows = group
                 .iter()
                 .fold(0_u64, |acc, inst| acc.saturating_add(inst.rows_to_take));
-            let cache_chunk = InlineBitpacking::should_cache_chunk(group.len(), group_rows);
-
-            for instruction in group {
-                let start = instruction
-                    .rows_to_skip
-                    .checked_add(instruction.chunk_instructions.rows_to_skip)
-                    .ok_or_else(|| {
-                        Error::corrupt_file_named("mini-block", "selection start overflow")
-                    })?;
-                let end = start.checked_add(instruction.rows_to_take).ok_or_else(|| {
-                    Error::corrupt_file_named("mini-block", "selection end overflow")
-                })?;
+            let selections = group.iter().map(|instruction| {
+                let Range { start, end } = Self::bitpacked_selection(instruction)?;
                 if let Some(def_buf) = &def
                     && (end as usize) > def_buf.len()
                 {
@@ -455,17 +438,16 @@ impl DecodeMiniBlockTask {
                 }
                 Self::extend_levels(start..end, defbuf, &def, level_offset);
                 level_offset += (end - start) as usize;
-                InlineBitpacking::append_selected::<T>(
-                    &payload,
-                    chunk.items_in_chunk,
-                    start..end,
-                    chunk.chunk_idx,
-                    cache_chunk,
-                    output,
-                    scratch,
-                    cached_chunk_idx,
-                )?;
-            }
+                Ok(start..end)
+            });
+            InlineBitpacking::append_selected_ranges(
+                &payload,
+                chunk.items_in_chunk,
+                selections,
+                group_rows,
+                output,
+                scratch,
+            )?;
         }
         Ok(())
     }
@@ -3447,7 +3429,7 @@ mod tests {
         BinaryMiniBlockDecompressor, BinaryMiniBlockEncoder, VariableEncoder,
     };
     #[cfg(feature = "bitpacking")]
-    use crate::encodings::physical::bitpacking::InlineBitpacking;
+    use crate::encodings::physical::bitpacking::{CHUNK_PARSES, InlineBitpacking};
     use crate::encodings::physical::block::{
         CompressionConfig, CompressionScheme, GeneralBufferCompressor,
     };
@@ -3898,7 +3880,6 @@ mod tests {
         let flat = |bits_per_value| {
             Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                 bits_per_value,
-                data: None,
             }))
         };
         let mut chunk = Vec::new();
@@ -4113,12 +4094,7 @@ mod tests {
             }
         }
 
-        let flat = || {
-            ValueDecompressor::from_flat(&metadata::Flat {
-                bits_per_value: 32,
-                data: None,
-            })
-        };
+        let flat = || ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 32 });
         let values = Arc::new(Counted {
             inner: if dictionary {
                 Box::new(flat()) as Box<dyn MiniBlockDecompressor>
@@ -4719,13 +4695,12 @@ mod tests {
                         .map(|pair| &values[pair[0] as usize..pair[1] as usize])
                         .collect::<Vec<_>>();
                     values = binary_value_buffer(&slices, bits_per_offset as u8);
-                    (None, EncodingUtils::flat(bits_per_offset, None))
+                    (None, EncodingUtils::flat(bits_per_offset))
                 } else {
                     (None, EncodingUtils::range(bits_per_offset, 0, 3))
                 };
                 value_encoding = Some(metadata::Variable {
                     offsets: Some(Box::new(encoding)),
-                    values: None,
                 });
                 let mut sections = Vec::new();
                 if nullable {
@@ -4754,7 +4729,6 @@ mod tests {
                 def_decompressor: nullable.then(|| {
                     Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                         bits_per_value: 16,
-                        data: None,
                     })) as Arc<dyn BlockDecompressor>
                 }),
                 value_decompressor: Arc::new(
@@ -4890,9 +4864,8 @@ mod tests {
                     } else if generic {
                         EncodingUtils::range(bits_per_offset, 0, value_length as u64)
                     } else {
-                        EncodingUtils::flat(bits_per_offset, None)
+                        EncodingUtils::flat(bits_per_offset)
                     })),
-                    values: None,
                 })
                 .unwrap(),
             ),
@@ -5047,7 +5020,7 @@ mod tests {
         let data = miniblock_chunk(&bound.to_le_bytes(), false);
         let encoding = EncodingUtils::wrapped(
             CompressionConfig::new(CompressionScheme::Zstd, None),
-            EncodingUtils::variable(EncodingUtils::flat(u64::from(bits_per_offset), None), None),
+            EncodingUtils::variable(EncodingUtils::flat(u64::from(bits_per_offset))),
         )
         .unwrap();
         let strategy = DefaultDecompressionStrategy::default();
@@ -5288,7 +5261,7 @@ mod tests {
             .iter()
             .map(|chunk| chunk.data.len() as u64)
             .collect::<Vec<_>>();
-        let encoding = EncodingUtils::packed_struct(EncodingUtils::flat(96, None), vec![32, 64]);
+        let encoding = EncodingUtils::packed_struct(EncodingUtils::flat(96), vec![32, 64]);
         let strategy = DefaultDecompressionStrategy::default();
         let mut decoder = MiniBlockDecoder {
             structural_projection: None,
@@ -5395,12 +5368,10 @@ mod tests {
             def_decompressor: is_nullable.then(|| {
                 Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                     bits_per_value: 16,
-                    data: None,
                 })) as Arc<dyn BlockDecompressor>
             }),
             value_decompressor: Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                 bits_per_value: 32,
-                data: None,
             })),
             def_meaning: Arc::from([if is_nullable {
                 DefinitionInterpretation::NullableItem
@@ -6228,9 +6199,11 @@ mod tests {
             ],
             has_large_chunk,
         };
+        CHUNK_PARSES.set(0);
         let direct = Box::new(make_task(Arc::new(InlineBitpacking::new(32))))
             .decode()
             .unwrap();
+        assert_eq!(CHUNK_PARSES.get(), 2, "one header per touched chunk");
         let generic = Box::new(make_task(Arc::new(GenericBitpacking(
             InlineBitpacking::new(32),
         ))))
@@ -6334,10 +6307,7 @@ mod tests {
             block_info: BlockInfo::new(),
         }));
         let def_decomp: Arc<dyn crate::compression::BlockDecompressor> = Arc::new(
-            ValueDecompressor::from_flat(&crate::format::metadata::Flat {
-                bits_per_value: 16,
-                data: None,
-            }),
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 16 }),
         );
 
         let make_task = |decompressor: Arc<dyn MiniBlockDecompressor>| DecodeMiniBlockTask {
@@ -6360,9 +6330,11 @@ mod tests {
             has_large_chunk: false,
         };
 
+        CHUNK_PARSES.set(0);
         let direct = Box::new(make_task(Arc::new(InlineBitpacking::new(32))))
             .decode()
             .unwrap();
+        assert_eq!(CHUNK_PARSES.get(), 2, "one header per touched chunk");
         let generic = Box::new(make_task(Arc::new(GenericBitpacking(
             InlineBitpacking::new(32),
         ))))
@@ -6483,10 +6455,8 @@ mod tests {
         });
         let val_enc = ValueEncoder::default();
         let (val_comp, _) = MiniBlockCompressor::compress(&val_enc, ctx, val_block).unwrap();
-        let val_dec = ValueDecompressor::from_flat(&crate::format::metadata::Flat {
-            bits_per_value: 64,
-            data: None,
-        });
+        let val_dec =
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 64 });
         for range in [0..0, 5..6, 60..75, 0..128] {
             let sub = val_dec
                 .decompress_range(val_comp.data.clone(), 128, range.clone())
@@ -7434,7 +7404,7 @@ mod tests {
             .compress(DataBlock::from_array(values))
             .unwrap();
         let layout = metadata::MiniBlockLayout {
-            value_compression: Some(EncodingUtils::flat(32, None)),
+            value_compression: Some(EncodingUtils::flat(32)),
             dictionary: Some(encoding),
             num_dictionary_items: 2,
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
@@ -7468,7 +7438,7 @@ mod tests {
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
-            value_compression: Some(EncodingUtils::flat(64, None)),
+            value_compression: Some(EncodingUtils::flat(64)),
             dictionary: Some(dictionary_encoding),
             num_dictionary_items: unique_values,
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
@@ -7506,11 +7476,11 @@ mod tests {
         // contributing the same single dictionary value into one page).  The
         // reader must accept the same encoding the writer emits.
         let dictionary_encoding =
-            EncodingUtils::rle(EncodingUtils::flat(64, None), EncodingUtils::flat(8, None));
+            EncodingUtils::rle(EncodingUtils::flat(64), EncodingUtils::flat(8));
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
-            value_compression: Some(EncodingUtils::flat(64, None)),
+            value_compression: Some(EncodingUtils::flat(64)),
             dictionary: Some(dictionary_encoding),
             num_dictionary_items: 1,
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
@@ -7551,7 +7521,7 @@ mod tests {
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
-            value_compression: Some(EncodingUtils::flat(64, None)),
+            value_compression: Some(EncodingUtils::flat(64)),
             dictionary: Some(dictionary_encoding),
             num_dictionary_items: 3,
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
@@ -7603,10 +7573,7 @@ mod tests {
         let rep_frame = encoded_u16_frame(&levels, RunLengthWidth::U8);
         let rep_decompressor = RleDecompressor::new(16);
         let def_frame = LanceBuffer::reinterpret_slice(Arc::from(levels.clone()));
-        let def_decompressor = ValueDecompressor::from_flat(&metadata::Flat {
-            bits_per_value: 16,
-            data: None,
-        });
+        let def_decompressor = ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 16 });
 
         let num_levels = DecodeMiniBlockTask::resolve_num_levels(
             Some(&rep_decompressor),
@@ -7732,7 +7699,6 @@ mod tests {
                 def_decompressor: Some(codec),
                 value_decompressor: Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                     bits_per_value: 16,
-                    data: None,
                 })),
                 dictionary_data: None,
                 def_meaning: Arc::from([

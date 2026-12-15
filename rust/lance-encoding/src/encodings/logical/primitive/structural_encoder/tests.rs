@@ -328,10 +328,8 @@ async fn test_large_dictionary_general_compression() {
                         // Verify it's using LZ4 or Zstd
                         let compression = general.compression.as_ref().unwrap();
                         assert!(
-                            compression.scheme()
-                                == metadata::CompressionScheme::CompressionAlgorithmLz4
-                                || compression.scheme()
-                                    == metadata::CompressionScheme::CompressionAlgorithmZstd,
+                            compression.scheme() == metadata::CompressionScheme::Lz4
+                                || compression.scheme() == metadata::CompressionScheme::Zstd,
                             "Expected LZ4 or Zstd compression for large dictionary"
                         );
                     }
@@ -422,10 +420,7 @@ async fn test_dict_values_general_compression_default_lz4_for_variable_dict_valu
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmLz4
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Lz4);
 }
 
 #[tokio::test]
@@ -436,10 +431,7 @@ async fn test_dict_values_general_compression_default_lz4_for_fixed_dict_values(
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmLz4
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Lz4);
 }
 
 #[tokio::test]
@@ -455,10 +447,7 @@ async fn test_dict_values_general_compression_zstd() {
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmZstd
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Zstd);
 }
 
 #[tokio::test]
@@ -3402,9 +3391,9 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
         Some(Compression::ByteStreamSplit(_))
     ));
     let expected_scheme = if compression == "zstd" {
-        metadata::CompressionScheme::CompressionAlgorithmZstd
+        metadata::CompressionScheme::Zstd
     } else {
-        metadata::CompressionScheme::CompressionAlgorithmLz4
+        metadata::CompressionScheme::Lz4
     };
     assert_eq!(
         general.compression.as_ref().unwrap().scheme,
@@ -3532,7 +3521,7 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
         }
     }
 
-    // Narrow FSL<Float32, 8> with sparse nulls: 280_000 * 8 * 4 = 8.96 MiB (> PARALLEL_MIN_BYTES).
+    // Even after omitting nulls, 262,500 vectors occupy more than 8 MiB.
     let rows = 280_000usize;
     let dim = 8usize;
     let values: Vec<f32> = (0..rows * dim)
@@ -3610,10 +3599,12 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
         Some(Compression::General(_))
     ));
 
-    // Confirm deferred_bss_config triggered and async output matches sync FixedSizeListPage bit-for-bit.
-    let data_block =
-        DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64)
-            .remove_outer_validity();
+    // Compare with synchronous encoding of just the materialized rows.
+    let valid = arrow_array::BooleanArray::new(array.nulls().unwrap().inner().clone(), None);
+    let compact = arrow_select::filter::filter(array.as_ref(), &valid).unwrap();
+    assert_eq!(chunked.num_items, compact.len() as u64);
+    let data_block = DataBlock::from_arrays_with_deferred_bit_width(&[compact], chunked.num_items)
+        .remove_outer_validity();
     let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
     let list_page = FixedSizeListPage {
         column_idx: 0,

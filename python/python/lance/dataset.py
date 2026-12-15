@@ -3087,6 +3087,8 @@ class LanceDataset(pa.dataset.Dataset):
         conflict_retries: int = 10,
         retry_timeout: timedelta = timedelta(seconds=30),
         data_storage_version: Optional[str] = None,
+        *,
+        commit_message: Optional[str] = None,
     ) -> UpdateResult:
         """
         Update column values for rows matching where.
@@ -3113,6 +3115,9 @@ class LanceDataset(pa.dataset.Dataset):
             Output data file version, such as "2.2", "stable", or "next". If
             omitted, use the dataset's default write version without changing it.
             V1/V2 cross-family targets are rejected.
+        commit_message : str, optional
+            Message to store on the update transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Returns
         -------
@@ -3145,6 +3150,7 @@ class LanceDataset(pa.dataset.Dataset):
             conflict_retries,
             retry_timeout,
             data_storage_version,
+            commit_message,
         )
 
     def versions(

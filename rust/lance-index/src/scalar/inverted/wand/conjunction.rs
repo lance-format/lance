@@ -18,6 +18,23 @@ use super::doc_source::WandDocuments;
 use super::posting::PostingIterator;
 use super::{TERMINATED_DOC_ID, Wand};
 
+/// A group may be split only if its shortest member holds at most two thirds
+/// of the postings of the conjunction's shortest clause: in measured queries,
+/// splits at shares up to 0.66 saved work and those from 0.89 cost 6% to 17%.
+const MEMBER_SPLIT_MAX_SHARE_NUMERATOR: usize = 2;
+/// See `MEMBER_SPLIT_MAX_SHARE_NUMERATOR`.
+const MEMBER_SPLIT_MAX_SHARE_DENOMINATOR: usize = 3;
+
+/// Whether a group whose shortest member holds `least_member_cost` postings
+/// may be split beside a shortest clause of `shortest_clause_cost`.
+pub(super) fn member_split_may_shorten(
+    least_member_cost: usize,
+    shortest_clause_cost: usize,
+) -> bool {
+    MEMBER_SPLIT_MAX_SHARE_DENOMINATOR.saturating_mul(least_member_cost)
+        <= MEMBER_SPLIT_MAX_SHARE_NUMERATOR.saturating_mul(shortest_clause_cost)
+}
+
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn and_candidate_cannot_beat_threshold(&self, doc_length: u32) -> bool {
         if self.operator != Operator::And
@@ -303,9 +320,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
 
+            if self.is_member_split_active {
+                self.catch_up_split_members(is_vectorized_search_enabled);
+            }
             let lead_doc = self.lead.first().and_then(|posting| posting.doc())?;
             let doc_length = self.documents.doc_length(&lead_doc);
             if !is_score_first && self.and_candidate_cannot_beat_threshold(doc_length) {
+                #[cfg(test)]
+                {
+                    self.and_window_stats.per_document_rejections += 1;
+                }
                 let next_target = self.and_advance_target(self.and_next_target_after(doc)?);
                 if next_target == TERMINATED_DOC_ID {
                     return None;
@@ -332,6 +356,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
     pub(super) fn and_move_to_next_block(&mut self, target: u64) {
         self.invalidate_score_first_and_window();
+        if self.is_member_split_active {
+            self.end_member_splits();
+        }
         if self.threshold <= 0.0 {
             // Eligible conjunctions need no bounds until a positive floor.
             // Their posting cursors advance blocks independently, and every
@@ -361,16 +388,23 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .map(|posting| Self::posting_block_up_to(posting, target))
             .min()
             .unwrap_or(TERMINATED_DOC_ID);
-        let narrow_max_score = conservative_score_sum(
-            self.lead
-                .iter()
-                .map(|posting| posting.block_max_score(&self.scorer)),
-        );
+        let narrow_max_score = if self.has_splittable_groups {
+            self.sum_and_keep_clause_bounds()
+        } else {
+            conservative_score_sum(
+                self.lead
+                    .iter()
+                    .map(|posting| posting.block_max_score(&self.scorer)),
+            )
+        };
 
         if narrow_max_score >= self.threshold {
             self.up_to = Some(narrow_up_to);
             self.and_max_score = narrow_max_score;
             self.prepare_score_first_and_window();
+            if self.has_splittable_groups {
+                self.split_group_members(narrow_up_to);
+            }
             #[cfg(test)]
             {
                 self.and_window_stats.windows_narrow += 1;
@@ -416,12 +450,121 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
 
+        // Below the floor: `and_advance_target` skips this window unvisited, so
+        // no group is split.
         self.up_to = Some(narrow_up_to);
         self.and_max_score = narrow_max_score;
         self.prepare_score_first_and_window();
         #[cfg(test)]
         {
             self.and_window_stats.windows_narrow += 1;
+        }
+    }
+
+    /// The window's narrow bound, keeping each clause's block bound for the
+    /// split; summed in clause order as without a split, so the same bits.
+    /// Out of line, like the split's other helpers.
+    #[inline(never)]
+    fn sum_and_keep_clause_bounds(&mut self) -> f32 {
+        let scorer = &self.scorer;
+        conservative_score_sum(self.and_clause_bounds.iter_mut().zip(&self.lead).map(
+            |(bound, posting)| {
+                *bound = posting.block_max_score(scorer);
+                *bound
+            },
+        ))
+    }
+
+    /// Bring the non-essential members of every split group up to the
+    /// candidate.
+    #[inline(never)]
+    fn catch_up_split_members(&mut self, is_vectorized_search_enabled: bool) {
+        #[cfg(test)]
+        {
+            self.and_window_stats.member_catch_ups += 1;
+        }
+        for posting in &mut self.lead {
+            posting.catch_up_members(is_vectorized_search_enabled);
+        }
+    }
+
+    /// End the window's splits, so the next window's bounds and a `seek` see
+    /// where every member is.
+    #[inline(never)]
+    pub(super) fn end_member_splits(&mut self) {
+        self.is_member_split_active = false;
+        let is_vectorized_search_enabled = matches!(self.lead.len(), 4 | 5);
+        for posting in &mut self.lead {
+            posting.end_member_split(is_vectorized_search_enabled);
+        }
+    }
+
+    /// MaxScore's essential / non-essential split (`maxscore.rs`), applied to
+    /// each group's members in an entered window. A member set is non-essential
+    /// when `and_candidate_cannot_beat_threshold` rejects every document on
+    /// which only those members of the group are present: the rule is monotone
+    /// in its sums, and a document's group bound sums a subset of their bounds.
+    /// It holds for the whole window: the floor never falls, and its mode turns
+    /// inclusive only with a higher floor.
+    #[inline(never)]
+    fn split_group_members(&mut self, up_to: u64) {
+        // One bound slot per clause, as `new` built them.
+        if self.lead.len() != self.and_clause_bounds.len() {
+            debug_assert!(false, "a conjunction keeps every clause in `lead`");
+            return;
+        }
+        debug_assert!(
+            self.operator == Operator::And
+                && self.threshold > 0.0
+                && self.num_terms >= 2
+                && self.lead.len() == self.num_terms,
+            "a group may be split only in a window of a conjunction of two or more clauses \
+             entered under a positive floor"
+        );
+        let bounds = &self.and_clause_bounds;
+        let threshold = self.threshold;
+        let upper_bound_factor = score_sum_upper_bound_factor(self.num_terms);
+        let floor_mode = self.floor_mode;
+        for index in 0..self.lead.len() {
+            if !self.lead[index].may_split_members() {
+                continue;
+            }
+            // The per-document rule, with this clause's bound replaced by the
+            // non-essential members' sum.
+            let cannot_compete = |non_essential_bound: f32| {
+                let bound_of = |clause: usize| {
+                    if clause == index {
+                        non_essential_bound
+                    } else {
+                        bounds[clause]
+                    }
+                };
+                score_sum_cannot_compete(
+                    bound_of(0),
+                    (1..bounds.len())
+                        .map(|clause| f64::from(bound_of(clause)))
+                        .sum::<f64>(),
+                    threshold,
+                    upper_bound_factor,
+                    floor_mode,
+                )
+            };
+            // The rule is monotone in its sums: where a zero bound can compete,
+            // no member set is non-essential, so no member is read.
+            if !cannot_compete(0.0) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.and_window_stats.groups_read_for_a_split += 1;
+            }
+            self.is_member_split_active |=
+                self.lead[index].split_members(&self.scorer, up_to, cannot_compete);
+        }
+        #[cfg(test)]
+        {
+            self.and_window_stats.windows_with_non_essential_members +=
+                usize::from(self.is_member_split_active);
         }
     }
 

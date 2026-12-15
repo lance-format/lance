@@ -280,12 +280,12 @@ fn admit(bytes: u64, budget: u64, work: &str) -> Result<()> {
 }
 
 fn simple_variable(encoding: &CompressiveEncoding) -> bool {
-    matches!(&encoding.compression, Some(Compression::Variable(layout)) if layout.values.is_none())
+    matches!(&encoding.compression, Some(Compression::Variable(_)))
 }
 
 fn variable_bytes(encoding: Option<&CompressiveEncoding>, encoded: u64) -> Result<u64> {
     match encoding.and_then(|value| value.compression.as_ref()) {
-        Some(Compression::Variable(layout)) if layout.values.is_none() => Ok(encoded),
+        Some(Compression::Variable(_)) => Ok(encoded),
         Some(Compression::Fsst(_)) => Ok(encoded.saturating_mul(8)),
         _ => Err(Error::backpressure(
             "cannot bound this variable-width page codec",
@@ -541,7 +541,7 @@ mod tests {
         let layout = EncodingUtils::miniblock_layout(
             None,
             None,
-            EncodingUtils::flat(32, None),
+            EncodingUtils::flat(32),
             0,
             1,
             Some((encoding, 2)),

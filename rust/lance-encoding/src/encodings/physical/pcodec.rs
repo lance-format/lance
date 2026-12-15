@@ -119,7 +119,7 @@ impl MiniBlockCompressor for PcodecMiniBlockEncoder {
             ));
         }
         let (values, data) = match page {
-            DataBlock::FixedWidth(data) => (EncodingUtils::flat(data.bits_per_value, None), data),
+            DataBlock::FixedWidth(data) => (EncodingUtils::flat(data.bits_per_value), data),
             DataBlock::FixedSizeList(fsl) => {
                 let values = ValueEncoder::fsl_to_encoding(&fsl);
                 let data = fsl.try_into_flat().ok_or_else(|| {
@@ -266,17 +266,10 @@ impl ValueShape {
         loop {
             match encoding.compression.as_ref() {
                 Some(Compression::Flat(flat)) => {
-                    if !matches!(flat.bits_per_value, 8 | 16 | 32 | 64 | 128 | 256)
-                        || flat.data.is_some()
-                    {
+                    if !matches!(flat.bits_per_value, 8 | 16 | 32 | 64 | 128 | 256) {
                         return Err(Error::invalid_input(format!(
-                            "pcodec requires plain 8, 16, 32, 64, 128 or 256-bit Flat items, got {} bits{}",
+                            "pcodec requires plain 8, 16, 32, 64, 128 or 256-bit Flat items, got {} bits",
                             flat.bits_per_value,
-                            if flat.data.is_some() {
-                                " with buffer compression"
-                            } else {
-                                ""
-                            }
                         )));
                     }
                     return Ok(Self {
@@ -772,9 +765,9 @@ mod tests {
     #[test]
     fn test_rejects_unsupported_descriptors() {
         let nullable_items =
-            EncodingUtils::pcodec(EncodingUtils::fsl(3, true, EncodingUtils::flat(32, None)));
-        let bit_items = EncodingUtils::pcodec(EncodingUtils::flat(1, None));
-        let invalid_width = EncodingUtils::pcodec(EncodingUtils::flat(12, None));
+            EncodingUtils::pcodec(EncodingUtils::fsl(3, true, EncodingUtils::flat(32)));
+        let bit_items = EncodingUtils::pcodec(EncodingUtils::flat(1));
+        let invalid_width = EncodingUtils::pcodec(EncodingUtils::flat(12));
         for encoding in [nullable_items, bit_items, invalid_width] {
             let Some(Compression::Pcodec(description)) = encoding.compression.as_ref() else {
                 unreachable!()

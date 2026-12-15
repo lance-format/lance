@@ -10,17 +10,19 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
+use lance_file::datatypes::Fields;
+use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::strong_etag;
 use lance_io::traits::Reader;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{IndexMetadata, Manifest, pb};
+use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
 use crate::manifest::{ManifestSections, decode_index_metadata};
-use crate::table::CatchUpSnapshot;
+use crate::table::{CatchUpSnapshot, SnapshotTransaction};
 
 struct NewTransactionResult<'a> {
     dataset: BoxFuture<'a, Result<(Table, Option<ManifestLocation>)>>,
@@ -189,7 +191,10 @@ async fn read_catch_up_manifest(
 
 /// Read a historical parent from the active commit store, without using the
 /// ordinary manifest cache, which can alias across independent stores.
-pub(super) async fn read_rebase_parent_manifest(dataset: &Table, version: u64) -> Result<Manifest> {
+pub(super) async fn read_rebase_parent_manifest(
+    dataset: &Table,
+    version: u64,
+) -> Result<(Manifest, ManifestLocation)> {
     let state = &dataset.state;
     let location = state
         .commit_handler
@@ -207,16 +212,13 @@ pub(super) async fn read_rebase_parent_manifest(dataset: &Table, version: u64) -
     if let TransactionInput::Verified { sections, .. } =
         load_transaction_input(dataset, &location, TransactionReadSource::Storage, false).await?
     {
-        return Ok(sections.manifest);
+        return Ok((sections.manifest, location));
     }
 
     let (location, reader) =
         Table::open_catch_up_snapshot(&state.object_store, &location, &state.session).await?;
-    Ok(
-        read_catch_up_manifest(dataset, &location, reader.as_ref(), false)
-            .await?
-            .manifest,
-    )
+    let sections = read_catch_up_manifest(dataset, &location, reader.as_ref(), false).await?;
+    Ok((sections.manifest, location))
 }
 
 async fn load_transaction_input(
@@ -290,21 +292,22 @@ async fn read_bound_transaction(
     location: &ManifestLocation,
     sections: &mut ManifestSections,
     reader: &dyn Reader,
-) -> Result<Arc<Transaction>> {
-    if let Some(transaction) = sections.transaction.take() {
-        return Ok(transaction);
+) -> Result<Option<Arc<Transaction>>> {
+    // Only successors participate in conflict detection. Keep a transaction
+    // already decoded from the tail, but do not fetch one for the read base.
+    if location.version == dataset.manifest.version || sections.transaction.is_some() {
+        return Ok(sections.transaction.take());
     }
     let manifest = &sections.manifest;
     if let Some(position) = manifest.transaction_section {
         let transaction: pb::Transaction = read_message(reader, position).await?;
-        return Transaction::try_from(transaction).map(Arc::new);
+        return Transaction::try_from(transaction).map(Arc::new).map(Some);
     }
     dataset
         .state
         .read_transaction_from_storage(manifest, location)
-        .await?
-        .map(Arc::new)
-        .ok_or_else(|| missing_transaction(manifest.version))
+        .await
+        .map(|tx| tx.map(Arc::new))
 }
 
 async fn read_bound_indices(
@@ -334,7 +337,7 @@ async fn finish_transaction(
     input: TransactionInput,
     source: TransactionReadSource,
     is_latest: bool,
-) -> Result<(u64, Arc<Transaction>, Option<LatestSnapshot>)> {
+) -> Result<(u64, Option<Arc<Transaction>>, Option<LatestSnapshot>)> {
     let state = &dataset.state;
     let verified = match input {
         TransactionInput::Cached {
@@ -346,11 +349,11 @@ async fn finish_transaction(
                 manifest,
                 location: location.clone(),
                 binding: Arc::new(CatchUpSnapshot {
-                    transaction: transaction.clone(),
+                    transaction: SnapshotTransaction::Loaded(transaction.clone()),
                     indices,
                 }),
             });
-            return Ok((location.version, transaction, latest));
+            return Ok((location.version, Some(transaction), latest));
         }
         TransactionInput::Verified {
             mut sections,
@@ -361,17 +364,21 @@ async fn finish_transaction(
                     read_bound_transaction(dataset, location, &mut sections, reader.as_ref())
                         .await?;
                 let indices = read_bound_indices(&mut sections, reader.as_ref(), is_latest).await?;
-                Ok::<_, Error>((sections, transaction, indices))
+                Ok::<_, Error>((sections, transaction, indices, reader))
             };
             read.await.ok()
         }
         TransactionInput::GenerationFallback => None,
     };
     let is_verified = verified.is_some();
-    let (sections, transaction, location, indices) = match verified {
-        Some((sections, transaction, indices)) => {
-            (sections, transaction, Cow::Borrowed(location), indices)
-        }
+    let (sections, transaction, location, indices, reader) = match verified {
+        Some((sections, transaction, indices, reader)) => (
+            sections,
+            transaction,
+            Cow::Borrowed(location),
+            indices,
+            reader,
+        ),
         None => {
             // A later conditional range can fail even if the manifest tail
             // matched. Restart both reads from one coherent storage response.
@@ -388,6 +395,7 @@ async fn finish_transaction(
                 transaction,
                 Cow::Owned(location),
                 indices,
+                reader,
             )
         }
     };
@@ -398,7 +406,10 @@ async fn finish_transaction(
             .observe_index_metadata(&sections.manifest, indices);
     }
     let manifest = is_latest.then(|| Arc::new(sections.manifest));
-    if is_verified && matches!(source, TransactionReadSource::SessionCache) {
+    if is_verified
+        && matches!(source, TransactionReadSource::SessionCache)
+        && let Some(transaction) = &transaction
+    {
         // Ordinary cache keys can coincide across independent backing stores.
         // Keep read results under the key tied to this store allocation.
         cache_catch_up_transaction(
@@ -410,20 +421,119 @@ async fn finish_transaction(
         )
         .await;
     }
-    let latest = manifest.map(|manifest| LatestSnapshot {
-        manifest,
-        binding: Arc::new(CatchUpSnapshot {
-            transaction: transaction.clone(),
-            indices,
-        }),
-        location: location.into_owned(),
+    let latest = manifest.map(|manifest| {
+        // A callback may explicitly ask for the read version's transaction.
+        // Keep the generation-bound reader only for an unread inline section.
+        let transaction = match (&transaction, manifest.transaction_section) {
+            (Some(tx), _) => SnapshotTransaction::Loaded(tx.clone()),
+            (None, Some(position)) => SnapshotTransaction::Inline { reader, position },
+            (None, None) => SnapshotTransaction::Sidecar(manifest.transaction_file.clone()),
+        };
+        LatestSnapshot {
+            manifest,
+            binding: Arc::new(CatchUpSnapshot {
+                transaction,
+                indices,
+            }),
+            location: location.into_owned(),
+        }
     });
     Ok((version, transaction, latest))
+}
+
+// Schema equality omits schema metadata. File sizes, on the other hand,
+// can be learned by a read without changing the published snapshot.
+fn same_read_snapshot(held: &Manifest, registered: &Manifest) -> bool {
+    if held.schema.metadata != registered.schema.metadata {
+        return false;
+    }
+    if held == registered {
+        return true;
+    }
+
+    // Compare one changed fragment at a time instead of copying both tables.
+    fn without_sizes(fragment: &Fragment) -> Fragment {
+        let mut copy = fragment.clone();
+        let overlays = copy
+            .overlays
+            .iter_mut()
+            .map(|overlay| &mut overlay.data_file);
+        for file in copy.files.iter_mut().chain(overlays) {
+            file.file_size_bytes = Default::default();
+        }
+        copy
+    }
+    let mut header = held.clone();
+    // The V2 writer can still hold dictionary values inferred from its first
+    // batch. Only the field descriptors are persisted in the manifest. V1
+    // loads dictionary values separately and must compare their contents.
+    if held.data_storage_format.version != ConcreteFileVersion::V1
+        && held.schema != registered.schema
+        && Fields::from(&held.schema).0 == Fields::from(&registered.schema).0
+    {
+        header.schema = registered.schema.clone();
+    }
+    header.fragments = registered.fragments.clone();
+    header == *registered
+        && held.fragments.len() == registered.fragments.len()
+        && held
+            .fragments
+            .iter()
+            .zip(registered.fragments.iter())
+            .all(|(a, b)| a == b || without_sizes(a) == without_sizes(b))
+}
+
+// Freeze the registered window before any callback or index lookup. Ordinary
+// manifest and index caches can collide across keys with the same version and
+// ETag. Use the same generation-bound reader as the latest successor.
+pub(super) async fn prepare_managed_history(
+    dataset: &mut Table,
+) -> Result<Option<Vec<ManifestLocation>>> {
+    let state = &dataset.state;
+    if state.commit_handler.version_tag_resolver().is_none() {
+        return Ok(None);
+    }
+    dataset.view().ensure_branch_exists().await?;
+    let version = dataset.manifest.version;
+    let locations = state
+        .commit_handler
+        .list_manifest_locations_since(&state.base, &state.object_store, version.saturating_sub(1))
+        .try_collect::<Vec<_>>()
+        .await?;
+    let base = locations
+        .last()
+        .filter(|base| base.version == version)
+        .ok_or_else(|| {
+            Error::commit_conflict_source(
+                version,
+                format!("Missing registered version {version} of {}", state.base).into(),
+            )
+        })?;
+    let source = TransactionReadSource::SessionCache;
+    let input = load_transaction_input(dataset, base, source, true).await?;
+    let (_, _, snapshot) = finish_transaction(dataset, base, input, source, true).await?;
+    let snapshot = snapshot.ok_or_else(|| Error::internal("Missing managed base snapshot"))?;
+    if !Arc::ptr_eq(&snapshot.manifest, &dataset.manifest)
+        && !same_read_snapshot(&dataset.manifest, &snapshot.manifest)
+    {
+        return Err(Error::commit_conflict_source(
+            version,
+            format!(
+                "Read manifest {} differs from registered version {version} at {}",
+                state.manifest_location.path, base.path
+            )
+            .into(),
+        ));
+    }
+    dataset.set_manifest(snapshot.manifest, snapshot.location);
+    dataset.state.catch_up_snapshot = Some(snapshot.binding);
+    Ok(Some(locations))
 }
 
 fn load_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
+    registered: Option<Vec<ManifestLocation>>,
 ) -> NewTransactionResult<'_> {
     // Include the current V1 version so even an up-to-date writer can observe
     // migration without a second listing. Only newer transactions are loaded.
@@ -439,20 +549,20 @@ fn load_new_transactions(
     };
     let (location_tx, location_rx) = tokio::sync::oneshot::channel();
     let mut location_tx = Some(location_tx);
-    let locations = dataset
-        .state
-        .commit_handler
-        .list_manifest_locations_since(
+    let locations = match registered {
+        Some(locations) => futures::stream::iter(locations.into_iter().map(Ok)).boxed(),
+        None => dataset.state.commit_handler.list_manifest_locations_since(
             &dataset.state.base,
             dataset.state.object_store.as_ref(),
             since_version,
-        )
-        .inspect_ok(move |location| {
-            if let Some(tx) = location_tx.take() {
-                let _ = tx.send(location.clone());
-            }
-        })
-        .try_filter(|location| futures::future::ready(location.version > dataset.manifest.version));
+        ),
+    }
+    .inspect_ok(move |location| {
+        if let Some(tx) = location_tx.take() {
+            let _ = tx.send(location.clone());
+        }
+    })
+    .try_filter(|location| futures::future::ready(location.version > dataset.manifest.version));
 
     // Will send the latest manifest via a channel.
     let (latest_tx, latest_rx) = tokio::sync::oneshot::channel();
@@ -475,7 +585,11 @@ fn load_new_transactions(
             if let (Some(latest_tx), Some(latest)) = (latest_tx, latest) {
                 let _ = latest_tx.send(latest);
             }
-            Ok((version, transaction))
+            // The read base can omit its transaction. Every successor needs one for rebase.
+            Ok((
+                version,
+                transaction.ok_or_else(|| missing_transaction(version))?,
+            ))
         })
         .try_buffer_unordered(stage_parallelism);
 
@@ -508,8 +622,10 @@ pub async fn load_and_sort_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
 ) -> Result<(Table, Vec<(u64, Arc<Transaction>)>)> {
+    let mut dataset = dataset.clone();
+    let history = prepare_managed_history(&mut dataset).await?;
     let (dataset, transactions, _) =
-        load_and_sort_new_transactions_with_location(dataset, source).await?;
+        load_and_sort_new_transactions_with_location(&dataset, source, history).await?;
     Ok((dataset, transactions))
 }
 
@@ -519,6 +635,7 @@ pub async fn load_and_sort_new_transactions(
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
+    registered: Option<Vec<ManifestLocation>>,
 ) -> Result<(
     Table,
     Vec<(u64, Arc<Transaction>)>,
@@ -527,7 +644,7 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     let NewTransactionResult {
         dataset: new_ds,
         new_transactions,
-    } = load_new_transactions(dataset, source);
+    } = load_new_transactions(dataset, source, registered);
     let new_transactions = new_transactions.try_collect::<Vec<_>>();
     let ((new_ds, location), mut txns) =
         futures::future::try_join(new_ds, new_transactions).await?;
