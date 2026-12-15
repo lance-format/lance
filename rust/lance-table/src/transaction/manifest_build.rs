@@ -1970,7 +1970,13 @@ impl Transaction {
         }
 
         let blob_v2_fields = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
-        Self::promote_blobs_to_v2(&mut schema, blob_v2_fields, current_manifest)?;
+        if !blob_v2_fields.is_empty() {
+            Self::promote_blobs_to_v2(
+                &mut schema,
+                blob_v2_fields,
+                current_manifest.map(Manifest::max_field_id).unwrap_or(-1),
+            )?;
+        }
         let mut manifest = Self::assemble_manifest(
             self.tag.as_deref(),
             current_manifest,
@@ -2385,26 +2391,23 @@ impl Transaction {
 
     /// Promotes each field to blob v2. Blob children are not independent
     /// physical columns, so the root keeps its id and the logical children get
-    /// fresh ids above every id the current manifest has used.
+    /// fresh ids above the schema and the supplied allocation watermark.
     ///
-    /// Fails only on converting the static blob v2 field definitions.
+    /// Returns an error if there are not enough field ids for the children.
     pub(super) fn promote_blobs_to_v2(
         schema: &mut lance_core::datatypes::Schema,
         field_ids: std::collections::BTreeSet<i32>,
-        current_manifest: Option<&Manifest>,
+        field_high_water: i32,
     ) -> Result<()> {
         if field_ids.is_empty() {
             return Ok(());
         }
-        let mut next_field_id = current_manifest
-            .map(|manifest| manifest.max_field_id())
-            .unwrap_or(-1)
-            .max(schema.max_field_id().unwrap_or(-1))
-            + 1;
+        let mut next_field_id =
+            i64::from(field_high_water.max(schema.max_field_id().unwrap_or(-1))) + 1;
         for id in field_ids {
             if let Some(field) = schema.mut_field_by_id(id) {
                 field.promote_blob_v2()?;
-                field.set_id(field.parent_id, &mut next_field_id);
+                field.try_set_id(field.parent_id, &mut next_field_id)?;
             }
         }
         Ok(())

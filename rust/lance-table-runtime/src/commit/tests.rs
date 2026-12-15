@@ -1368,6 +1368,82 @@ fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn clustering_allocation_rejects_detached_commits(
+    #[values(false, true)] is_already_active: bool,
+) {
+    let mut read = Arc::new(test_commit_table(4, 2).await);
+    if is_already_active {
+        let activate = action_set(
+            &read,
+            vec![Action::AddClustering(
+                AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1)
+                    .unwrap(),
+            )],
+        );
+        read = Arc::new(
+            CommitBuilder::new(read)
+                .with_experimental_composite_operations(true)
+                .execute(activate)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        read.manifest.uses_non_reusable_field_ids(),
+        is_already_active
+    );
+    let pending = action_set(
+        &read,
+        vec![Action::AddClustering(
+            AddClustering::try_new(0, vec![FieldRef::Committed(1)], "provider".into(), 1).unwrap(),
+        )],
+    );
+    let files_before = read
+        .state
+        .object_store
+        .inner
+        .list(None)
+        .map_ok(|object| object.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let error = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .with_detached(true)
+        .execute(pending.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("AddClustering cannot be committed detached"),
+        "{error}"
+    );
+    assert_eq!(read.latest_version_id().await.unwrap(), read.version_id());
+    let files_after = read
+        .state
+        .object_store
+        .inner
+        .list(None)
+        .map_ok(|object| object.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(files_after, files_before);
+
+    let committed = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(pending)
+        .await
+        .unwrap();
+    let definition = committed.manifest.clustering.last().unwrap();
+    assert_eq!(definition.id, read.manifest.max_clustering_id + 1);
+    assert_eq!(definition.columns, vec![1]);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn clustering_rejects_legacy_id_reuse_with_equal_endpoint_schemas(
     #[values(false, true)] named_operations: bool,
 ) {

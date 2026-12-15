@@ -927,8 +927,10 @@ impl WorkingManifest {
         // An unknown data file version is a capability gap, as in DropField.
         let blob_v2_fields = Transaction::legacy_blobs_written_as_v2(&schema, &fragments)
             .map_err(ApplyError::Unsupported)?;
-        Transaction::promote_blobs_to_v2(&mut schema, blob_v2_fields, Some(current_manifest))
-            .map_err(ApplyError::Internal)?;
+        // Dropped fields still own their ids, including clustering keys minted
+        // in this operation. Promotion must allocate above those ids too.
+        Transaction::promote_blobs_to_v2(&mut schema, blob_v2_fields, field_high_water)
+            .map_err(ApplyError::rejection)?;
         // With the committed flags checked above, only what the set produced
         // can fail here.
         let mut manifest = Transaction::assemble_manifest(
@@ -5705,6 +5707,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -5730,6 +5734,8 @@ mod tests {
                         base: None,
                         created_at: None,
                         dataset_version: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                         minor_version: 0,
                     })

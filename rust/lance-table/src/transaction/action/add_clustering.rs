@@ -13,6 +13,9 @@ use std::collections::HashSet;
 /// Mint a clustering definition that later actions can name with a local
 /// [`Ref`](super::Ref). Replay allocates a fresh id against the target manifest.
 ///
+/// Definitions must be allocated on the main version chain. Detached commits
+/// reject this action because their allocations are invisible to that chain.
+///
 /// ```
 /// use lance_table::transaction::action::{AddClustering, FieldRef};
 /// let clustering = AddClustering::try_new(
@@ -429,18 +432,92 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_legacy_clustering_rejects_implicit_blob_schema_promotion() {
+    fn manifest_with_legacy_blob() -> crate::format::Manifest {
         let blob = Field::try_from(
             ArrowField::new("blob", DataType::LargeBinary, true)
                 .with_metadata(HashMap::from([(BLOB_META_KEY.into(), "true".into())])),
         )
         .unwrap();
-        let read = apply(
+        apply(
             &unbacked_manifest(),
             vec![Action::AddField(AddField::new(0, blob))],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::legacy(None, true)]
+    #[case::active(Some(1), true)]
+    #[case::last_two_ids(Some(i32::MAX - 3), true)]
+    #[case::one_id_left(Some(i32::MAX - 2), false)]
+    #[case::exhausted(Some(i32::MAX - 1), false)]
+    fn test_blob_promotion_does_not_reuse_dropped_clustering_key(
+        #[case] field_high_water: Option<i32>,
+        #[case] has_room_for_children: bool,
+        #[values(false, true)] is_staged: bool,
+    ) {
+        let mut read = manifest_with_legacy_blob();
+        if let Some(high_water) = field_high_water {
+            read = apply(&read, vec![add(0, vec![FieldRef::Committed(0)])]).unwrap();
+            read.max_allocated_field_id = Some(high_water);
+        }
+        let key_id = read.max_field_id() + 1;
+        let actions = vec![
+            Action::AddField(AddField::new(0, added_field("temporary"))),
+            add(0, vec![FieldRef::Local(0)]),
+            Action::DropField(DropField::new(FieldRef::Local(0))),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(0),
+                    DataFile {
+                        column_indices: Arc::from([0]),
+                        ..DataFile::new_unstarted("blob.lance", ConcreteFileVersion::V2_2)
+                    },
+                    vec![FieldRef::Committed(1)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
+        ];
+        let result = if is_staged {
+            let state =
+                WorkingManifest::at_read_version(Arc::new(read), vec![], &default_build_config())
+                    .unwrap();
+            actions
+                .into_iter()
+                .try_fold(state, |state, action| {
+                    state.apply_step_checked(&UserStep::new("step", vec![action]))
+                })
+                .and_then(WorkingManifest::into_manifest)
+                .map(|(manifest, _)| manifest)
+        } else {
+            apply(&read, actions)
+        };
+        if !has_room_for_children {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains("IDs are exhausted"), "{error}");
+            return;
+        }
+        let next = result.unwrap();
+        assert_eq!(next.clustering.last().unwrap().columns, vec![key_id]);
+        assert!(next.schema.field_by_id(key_id).is_none());
+        let blob = next.schema.field_by_id(1).unwrap();
+        assert!(blob.is_blob_v2());
+        assert_eq!(
+            blob.children
+                .iter()
+                .map(|child| child.id)
+                .collect::<Vec<_>>(),
+            vec![key_id + 1, key_id + 2]
+        );
+        assert_eq!(next.max_allocated_field_id, next.schema.max_field_id());
+    }
+
+    #[test]
+    fn test_legacy_clustering_rejects_implicit_blob_schema_promotion() {
+        let read = manifest_with_legacy_blob();
         let concurrent = vec![Action::AddDataFile(
             AddDataFile::try_new_unchecked(
                 Ref::Committed(0),
