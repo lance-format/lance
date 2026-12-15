@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use lance::dataset::refs::{check_valid_branch, tag_name_from_selector};
 use lance::dataset::statistics::DatasetStatisticsExt;
 use lance::dataset::{
     Dataset, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched,
@@ -49,7 +50,7 @@ use lance_namespace::models::{
     UpdateTableTagResponse,
 };
 use lance_table::io::commit::ManifestNamingScheme;
-use object_store::path::Path;
+use object_store::path::{Path, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
 use super::marker::{MarkerFileError, put_marker_file_atomic};
@@ -60,6 +61,34 @@ use super::{
     manifest_feature_flags,
 };
 use crate::merge_insert_on_columns;
+
+fn check_branch_cursor(token: &str) -> Result<()> {
+    // OpenDAL lists a native flat branch key with its escaping intact.
+    // Accept that spelling as a cursor without allowing it in mutations.
+    if token.contains('%')
+        && let Ok(name) = Path::from_url_path(token)
+        && PathPart::from(name.as_ref()).as_ref() == token
+    {
+        return check_valid_branch(name.as_ref());
+    }
+    check_valid_branch(token)
+}
+
+// Match directory table and version pagination. A token need not still
+// exist, and an escaped tag selector must keep its original spelling.
+fn reference_page(
+    token: Option<&str>,
+    limit: Option<i32>,
+    validate: impl FnOnce(&str) -> Result<()>,
+) -> Result<(Option<&str>, Option<usize>)> {
+    let after = token.filter(|t| !t.is_empty());
+    if let Some(value) = after {
+        validate(value).map_err(|e| NamespaceError::InvalidInput {
+            message: format!("Invalid reference page_token '{value}': {e}"),
+        })?;
+    }
+    Ok((after, limit.and_then(|n| usize::try_from(n).ok())))
+}
 
 #[async_trait]
 impl LanceNamespace for DirectoryNamespace {
@@ -2419,11 +2448,16 @@ impl LanceNamespace for DirectoryNamespace {
             .load_dataset(&table_uri, None, "list_table_tags")
             .await?;
 
-        let raw_tags = dataset.tags().list().await.map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to list tags for table at '{}': {}", table_uri, e),
-            })
-        })?;
+        let (after, limit) =
+            reference_page(request.page_token.as_deref(), request.limit, |name| {
+                tag_name_from_selector(name).map(drop)
+            })?;
+        let (raw_tags, page_token) =
+            dataset.tags().fetch_page(after, limit).await.map_err(|e| {
+                lance_core::Error::from(NamespaceError::Internal {
+                    message: format!("Failed to list tags for table at '{}': {}", table_uri, e),
+                })
+            })?;
 
         let tags = raw_tags
             .into_iter()
@@ -2437,7 +2471,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         Ok(ListTableTagsResponse {
             tags,
-            page_token: None,
+            page_token,
             ..Default::default()
         })
     }
@@ -2658,14 +2692,23 @@ impl LanceNamespace for DirectoryNamespace {
             .load_dataset(&table_uri, None, "list_table_branches")
             .await?;
 
-        let raw_branches = dataset.list_branches().await.map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!(
-                    "Failed to list branches for table at '{}': {}",
-                    table_uri, e
-                ),
-            })
-        })?;
+        let (after, limit) = reference_page(
+            request.page_token.as_deref(),
+            request.limit,
+            check_branch_cursor,
+        )?;
+        let (raw_branches, page_token) = dataset
+            .branches()
+            .fetch_page(after, limit)
+            .await
+            .map_err(|e| {
+                lance_core::Error::from(NamespaceError::Internal {
+                    message: format!(
+                        "Failed to list branches for table at '{}': {}",
+                        table_uri, e
+                    ),
+                })
+            })?;
 
         let branches = raw_branches
             .into_iter()
@@ -2689,7 +2732,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         Ok(ListTableBranchesResponse {
             branches,
-            page_token: None,
+            page_token,
             ..Default::default()
         })
     }
