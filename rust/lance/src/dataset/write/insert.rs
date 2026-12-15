@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use futures::FutureExt;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_table_runtime::{InsertBuilder as RuntimeInsertBuilder, WrittenFragments};
+use lance_table_runtime::{InsertBuilder as RuntimeInsertBuilder, Table, WrittenFragments};
 
 use crate::dataset::transaction::Transaction;
+use crate::index::optimize::ZoneMapMaintenance;
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -103,7 +105,7 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute(&self, data: Vec<RecordBatch>) -> Result<Dataset> {
         let (params, session) = self.runtime_params();
         let table = Box::pin(self.runtime_builder(&params, &session).execute(data)).await?;
-        Ok(Dataset::from_committed_table(table, session))
+        Ok(Self::finish_insert(table, session, &params).await)
     }
 
     /// Write the data fragments from a stream and commit them into the dataset.
@@ -114,7 +116,25 @@ impl<'a> InsertBuilder<'a> {
                 .execute_stream(DataFusionWriteSource(source)),
         )
         .await?;
-        Ok(Dataset::from_committed_table(table, session))
+        Ok(Self::finish_insert(table, session, &params).await)
+    }
+
+    async fn finish_insert(
+        table: Table,
+        session: Arc<Session>,
+        params: &lance_table_runtime::WriteParams,
+    ) -> Dataset {
+        let dataset = Dataset::from_committed_table(table, session);
+        // Keep maintenance outside the commit hook: it must neither depend
+        // on auto-cleanup nor trigger itself when publishing an index.
+        if params.mode == super::WriteMode::Append && dataset.session.zone_map_maintenance.is_some()
+        {
+            // Keep the optimize future out of the writer's Send bounds.
+            ZoneMapMaintenance::after_append(&dataset, params.skip_auto_cleanup)
+                .boxed()
+                .await;
+        }
+        dataset
     }
 
     /// Write data files and return the physical [`WrittenFragments`] without
