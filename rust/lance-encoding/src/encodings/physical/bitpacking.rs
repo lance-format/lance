@@ -152,6 +152,11 @@ pub struct InlineBitpacking {
     uncompressed_bit_width: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHUNK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl InlineBitpacking {
     pub fn new(uncompressed_bit_width: u64) -> Self {
         Self {
@@ -394,6 +399,8 @@ impl InlineBitpacking {
         data: &[u8],
         num_values: u64,
     ) -> Result<(usize, Cow<'_, [T]>)> {
+        #[cfg(test)]
+        CHUNK_PARSES.set(CHUNK_PARSES.get() + 1);
         let uncompressed_bit_width = std::mem::size_of::<T>() * 8;
         let word_size = std::mem::size_of::<T>();
 
@@ -696,16 +703,6 @@ impl InlineBitpacking {
     /// before falling back to a full 1024-element SIMD unpack.
     pub(crate) const SPARSE_UNPACK_THRESHOLD: u64 = 32;
 
-    /// Returns true when multiple instructions target the same chunk and their
-    /// combined row count exceeds [`Self::SPARSE_UNPACK_THRESHOLD`], making it
-    /// cheaper to unpack the chunk once into `scratch` and slice across the group.
-    /// Singleton groups always return `false` so full-chunk scans unpack directly
-    /// into `output` without allocating `scratch`.
-    #[inline]
-    pub(crate) const fn should_cache_chunk(group_len: usize, group_rows: u64) -> bool {
-        group_len > 1 && group_rows > Self::SPARSE_UNPACK_THRESHOLD
-    }
-
     fn unchunk_range<T: ArrowNativeType + BitPackingUninit + Pod>(
         data: LanceBuffer,
         num_values: u64,
@@ -775,38 +772,36 @@ impl InlineBitpacking {
         }
     }
 
-    /// Append a selected range from one inline bitpacked mini-block. The caller
-    /// owns `output` and keeps `scratch` across chunks in the same decode task.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn append_selected<T: ArrowNativeType + BitPackingUninit + Pod + Default>(
+    /// Parse one chunk for the entire group. The iterator lets the caller gather
+    /// definition levels in lockstep without staging a second list of ranges.
+    pub(crate) fn append_selected_ranges<T: ArrowNativeType + BitPackingUninit + Pod>(
         data: &[u8],
         num_values: u64,
-        selection: Range<u64>,
-        chunk_idx: usize,
-        cache_chunk: bool,
+        selections: impl ExactSizeIterator<Item = Result<Range<u64>>>,
+        selected_rows: u64,
         output: &mut Vec<T>,
         scratch: &mut Vec<T>,
-        cached_chunk_idx: &mut Option<usize>,
     ) -> Result<()> {
-        if selection.start > selection.end || selection.end > num_values {
-            return Err(Error::corrupt_file_named(
-                "inline_bitpacking",
-                format!(
-                    "selection {:?} exceeds {} decoded values",
-                    selection, num_values
-                ),
-            ));
-        }
+        let mut selections = selections
+            .map(|selection| {
+                let selection = selection?;
+                if selection.start > selection.end || selection.end > num_values {
+                    return Err(Error::corrupt_file_named(
+                        "inline_bitpacking",
+                        format!("selection {selection:?} exceeds {num_values} decoded values"),
+                    ));
+                }
+                Ok(selection.start as usize..selection.end as usize)
+            })
+            .peekable();
         if num_values == 0 {
-            return Ok(());
+            return selections.try_for_each(|range| range.map(|_| ()));
         }
         let (width, words) = Self::parse_chunk::<T>(data, num_values)?;
-        if selection.is_empty() {
-            return Ok(());
-        }
-
-        if num_values == ELEMS_PER_CHUNK && selection == (0..ELEMS_PER_CHUNK) && !cache_chunk {
+        if selections.len() == 1
+            && num_values == ELEMS_PER_CHUNK
+            && matches!(selections.peek(), Some(Ok(range)) if range == &(0..ELEMS_PER_CHUNK as usize))
+        {
             let previous_len = output.len();
             let next_len = previous_len
                 .checked_add(ELEMS_PER_CHUNK as usize)
@@ -827,41 +822,36 @@ impl InlineBitpacking {
                 T::unchecked_unpack_uninit(width, &words[1..], destination);
                 output.set_len(next_len);
             }
-            *cached_chunk_idx = None;
             return Ok(());
         }
 
-        if *cached_chunk_idx != Some(chunk_idx)
-            && !cache_chunk
-            && (selection.end - selection.start) <= Self::SPARSE_UNPACK_THRESHOLD
-        {
+        if selected_rows <= Self::SPARSE_UNPACK_THRESHOLD {
             let packed = &words[1..];
-            for idx in selection.start as usize..selection.end as usize {
-                // SAFETY: parse_chunk validated width and packed word length, and
-                // selection.end <= num_values <= ELEMS_PER_CHUNK (1024).
-                output.push(unsafe { T::unchecked_unpack_single(width, packed, idx) });
+            for selection in selections {
+                for idx in selection? {
+                    // SAFETY: parse_chunk validated the packed input and the
+                    // iterator checks each range against num_values <= 1024.
+                    output.push(unsafe { T::unchecked_unpack_single(width, packed, idx) });
+                }
             }
             return Ok(());
         }
 
-        if *cached_chunk_idx != Some(chunk_idx) {
-            scratch.clear();
-            if scratch.capacity() < ELEMS_PER_CHUNK as usize {
-                scratch.reserve(ELEMS_PER_CHUNK as usize);
-            }
-            unsafe {
-                // SAFETY: parse_chunk checked width and packed length; scratch has
-                // capacity >= 1024 and unchecked_unpack_uninit writes all 1024 slots.
-                T::unchecked_unpack_uninit(
-                    width,
-                    &words[1..],
-                    &mut scratch.spare_capacity_mut()[..ELEMS_PER_CHUNK as usize],
-                );
-                scratch.set_len(ELEMS_PER_CHUNK as usize);
-            }
-            *cached_chunk_idx = Some(chunk_idx);
+        scratch.clear();
+        scratch.reserve(ELEMS_PER_CHUNK as usize);
+        unsafe {
+            // SAFETY: parse_chunk checked width and packed length. The kernel
+            // initializes all 1024 slots before set_len exposes them.
+            T::unchecked_unpack_uninit(
+                width,
+                &words[1..],
+                &mut scratch.spare_capacity_mut()[..ELEMS_PER_CHUNK as usize],
+            );
+            scratch.set_len(ELEMS_PER_CHUNK as usize);
         }
-        output.extend_from_slice(&scratch[selection.start as usize..selection.end as usize]);
+        for selection in selections {
+            output.extend_from_slice(&scratch[selection?]);
+        }
         Ok(())
     }
 
@@ -2356,17 +2346,13 @@ mod test {
         };
         let mut output = Vec::<T>::with_capacity(num_values + 50);
         let mut scratch = Vec::<T>::new();
-        let mut cached_chunk_idx = None;
-        let singleton_cache = InlineBitpacking::should_cache_chunk(1, num_values as u64);
-        InlineBitpacking::append_selected(
+        InlineBitpacking::append_selected_ranges(
             &data,
             num_values as u64,
-            0..num_values as u64,
-            7,
-            singleton_cache,
+            std::iter::once(Ok(0..num_values as u64)),
+            num_values as u64,
             &mut output,
             &mut scratch,
-            &mut cached_chunk_idx,
         )
         .unwrap();
         assert_eq!(output, values[..num_values]);
@@ -2375,7 +2361,6 @@ mod test {
                 scratch.is_empty() && scratch.capacity() == 0,
                 "singleton full-chunk decode must write directly to output without allocating scratch"
             );
-            assert_eq!(cached_chunk_idx, None);
         } else {
             assert_eq!(scratch.len(), ELEMS_PER_CHUNK as usize);
         }
@@ -2384,61 +2369,29 @@ mod test {
         // when multiple sparse instructions stay within SPARSE_UNPACK_THRESHOLD.
         let mut sparse_out = Vec::<T>::with_capacity(20);
         let mut sparse_scratch = Vec::<T>::new();
-        let mut sparse_cached = None;
-        let sparse_group_cache = InlineBitpacking::should_cache_chunk(2, 20);
-        assert!(!sparse_group_cache);
-        InlineBitpacking::append_selected(
+        InlineBitpacking::append_selected_ranges(
             &data,
             num_values as u64,
-            10..20,
-            7,
-            sparse_group_cache,
+            [Ok(10..20), Ok(25..35)].into_iter(),
+            20,
             &mut sparse_out,
             &mut sparse_scratch,
-            &mut sparse_cached,
-        )
-        .unwrap();
-        InlineBitpacking::append_selected(
-            &data,
-            num_values as u64,
-            25..35,
-            7,
-            sparse_group_cache,
-            &mut sparse_out,
-            &mut sparse_scratch,
-            &mut sparse_cached,
         )
         .unwrap();
         assert_eq!(sparse_out, [&values[10..20], &values[25..35]].concat());
         assert!(sparse_scratch.is_empty() && sparse_scratch.capacity() == 0);
-        assert_eq!(sparse_cached, None);
 
         // Multi-instruction groups exceeding SPARSE_UNPACK_THRESHOLD unpack once into
         // scratch even when each individual range is <= SPARSE_UNPACK_THRESHOLD.
-        let dense_group_cache = InlineBitpacking::should_cache_chunk(2, 40);
-        assert!(dense_group_cache);
         let prev_len = output.len();
         output.reserve(40);
-        InlineBitpacking::append_selected(
+        InlineBitpacking::append_selected_ranges(
             &data,
             num_values as u64,
-            10..30,
-            7,
-            dense_group_cache,
+            [Ok(10..30), Ok(15..35)].into_iter(),
+            40,
             &mut output,
             &mut scratch,
-            &mut cached_chunk_idx,
-        )
-        .unwrap();
-        InlineBitpacking::append_selected(
-            &data,
-            num_values as u64,
-            15..35,
-            7,
-            dense_group_cache,
-            &mut output,
-            &mut scratch,
-            &mut cached_chunk_idx,
         )
         .unwrap();
         assert_eq!(
@@ -2446,7 +2399,6 @@ mod test {
             [&values[10..30], &values[15..35]].concat()
         );
         assert_eq!(scratch.len(), ELEMS_PER_CHUNK as usize);
-        assert_eq!(cached_chunk_idx, Some(7));
     }
 
     #[rstest]
@@ -2478,30 +2430,24 @@ mod test {
     fn direct_selection_rejects_invalid_range_and_payload() {
         let mut output = Vec::<u32>::with_capacity(1024);
         let mut scratch = Vec::new();
-        let mut cached = None;
-        let data = LanceBuffer::reinterpret_vec(vec![33_u32]);
-        let error = InlineBitpacking::append_selected(
-            &data,
+        let error = InlineBitpacking::append_selected_ranges(
+            &0_u32.to_le_bytes(),
             1,
-            0..2,
-            0,
-            false,
+            [Ok(0..1), Ok(0..2)].into_iter(),
+            3,
             &mut output,
             &mut scratch,
-            &mut cached,
         )
         .unwrap_err();
         assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
         assert!(error.to_string().contains("selection"));
-        let error = InlineBitpacking::append_selected(
-            &data,
+        let error = InlineBitpacking::append_selected_ranges(
+            &33_u32.to_le_bytes(),
             1,
-            0..1,
-            0,
-            false,
+            std::iter::once(Ok(0..1)),
+            1,
             &mut output,
             &mut scratch,
-            &mut cached,
         )
         .unwrap_err();
         assert!(matches!(error, lance_core::Error::CorruptFile { .. }));

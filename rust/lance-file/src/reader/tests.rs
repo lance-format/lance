@@ -11,11 +11,11 @@ use crate::version::{ConcreteFileVersion, LanceFileVersion};
 use crate::versions;
 use crate::writer::FileWriterOptions;
 use arrow_array::{
-    Array, ArrayRef, Date32Array, Date64Array, DictionaryArray, DurationNanosecondArray,
-    FixedSizeListArray, Float32Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, Time32SecondArray,
-    Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, Date32Array, Date64Array, DictionaryArray,
+    DurationNanosecondArray, FixedSizeListArray, Float32Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StringArray,
+    Time32SecondArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{ListBuilder, StringBuilder},
     cast::AsArray,
     types::{Float32Type, Float64Type, Int8Type, Int32Type, UInt32Type},
@@ -376,6 +376,77 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
         concat_batches(&all.schema(), &batches).unwrap(),
         arrow_select::take::take_record_batch(&all, &indices).unwrap()
     );
+}
+
+#[rstest]
+#[case::single_page(ConcreteFileVersion::V2_2, 1)]
+#[case::multiple_pages(ConcreteFileVersion::V2_3, 4)]
+#[tokio::test]
+async fn scattered_take_matches_arrow(#[case] version: ConcreteFileVersion, #[case] pages: usize) {
+    const ROWS: usize = 65_536;
+    const BATCH_SIZE: u32 = 4096;
+    let rows = 0..ROWS as u32;
+    let keys = Int8Array::from_iter_values(rows.clone().map(|i| (i % 3) as i8));
+    let dictionary = DictionaryArray::<Int8Type>::new(
+        keys,
+        Arc::new(StringArray::from(vec!["one", "two", "three"])),
+    );
+    let packed = UInt32Array::from_iter_values(rows.clone());
+    let nullable = UInt32Array::from_iter(rows.clone().map(|i| (i % 7 != 0).then_some(i)));
+    let binary = BinaryArray::from_iter(rows.map(|i| (i % 13 != 0).then_some(i.to_le_bytes())));
+    let batch = RecordBatch::try_from_iter([
+        ("packed", Arc::new(packed) as ArrayRef),
+        ("nullable", Arc::new(nullable) as ArrayRef),
+        ("dictionary", Arc::new(dictionary) as ArrayRef),
+        ("binary", Arc::new(binary) as ArrayRef),
+    ])
+    .unwrap();
+    let fs = FsFixture::default();
+    let page_rows = ROWS / pages;
+    let batches = (0..pages).map(|i| Ok(batch.slice(i * page_rows, page_rows)));
+    write_lance_file(
+        RecordBatchIterator::new(batches, batch.schema()),
+        &fs,
+        version,
+        FileWriterOptions {
+            data_cache_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+    let packed_pages = &reader.metadata().column_infos[0].page_infos;
+    assert_eq!(packed_pages.len(), pages);
+    assert!(matches!(
+        chunked_file_value_compression(&packed_pages[0].encoding),
+        metadata::compressive_encoding::Compression::InlineBitpacking(_)
+            | metadata::compressive_encoding::Compression::IntegerBitpacking(_)
+    ));
+    let all = read_integer_bitpacking_file(&reader, ReadBatchParams::RangeFull).await;
+    assert_eq!(all.columns(), batch.columns());
+    for stride in [100, 10] {
+        let indices = UInt32Array::from_iter_values((0..ROWS as u32).step_by(stride));
+        let tasks = reader
+            .read_tasks(
+                ReadBatchParams::Indices(indices.clone()),
+                BATCH_SIZE,
+                None,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let batches = collect_read_tasks(tasks, 4).await;
+        if stride == 100 {
+            assert_eq!(batches.len(), 1);
+        } else {
+            assert!(batches.len() > indices.len().div_ceil(BATCH_SIZE as usize));
+        }
+        assert!(batches.iter().all(|b| b.num_rows() <= BATCH_SIZE as usize));
+        assert_eq!(
+            concat_batches(&all.schema(), &batches).unwrap(),
+            arrow_select::take::take_record_batch(&all, &indices).unwrap()
+        );
+    }
 }
 
 #[tokio::test]
