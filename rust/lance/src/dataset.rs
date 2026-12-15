@@ -557,6 +557,7 @@ impl Dataset {
         session: Arc<Session>,
         index_cache: Arc<DSIndexCache>,
     ) -> Self {
+        lance_index::registry::ensure_table_details_capabilities_registered();
         let (table_state, manifest, refs) = table.into_parts();
         Self {
             table_state,

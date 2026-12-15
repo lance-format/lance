@@ -23,7 +23,6 @@ use lance_index::{
         inverted::{InvertedIndex, METADATA_FILE},
         json,
         lance_format::LanceIndexStore,
-        list_element::ListElementIndex,
         registry::{TrainingCriteria, TrainingOrdering},
         seed::{FragmentSeed, SEED_META_KEY_PREFIX},
         zonemap::ZoneMapIndexVersion,
@@ -45,7 +44,7 @@ use super::vector::ivf::{
     trailing_shared_model_segments, vector_segment_compatibility,
 };
 use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
-use super::{CreateIndexBuilder, loading::DatasetIndexInternalExt};
+use super::{IndexSegmentBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
@@ -527,27 +526,21 @@ async fn overlay_rescan(
 
 /// Whether a merge's old-data filters, and so the stale rows subtracted from them, key rows by
 /// physical address rather than by stable row id (see [`build_old_data_filter`] and
-/// [`overlay_rescan`]). This is the domain the merged index stores, not whether its type
-/// migrated from row ids: BTree, Bitmap, NGram, RTree and MinHash LSH merge as address-domain
-/// segments (a row-id-domain one under stable row ids is rebuilt instead). BloomFilter and
-/// FMIndex store addresses. LabelList reports its own domain. A JSON index over an
-/// address-domain target and a list-element index also store addresses.
-fn old_data_address_domain(index_type: IndexType, reference_index: &dyn ScalarIndex) -> bool {
-    match index_type {
-        IndexType::BTree
-        | IndexType::Bitmap
-        | IndexType::Fm
-        | IndexType::NGram
-        | IndexType::RTree
-        | IndexType::MinHashLsh
-        | IndexType::BloomFilter => true,
-        IndexType::LabelList => reference_index.results_are_row_addresses(),
-        _ => {
-            let index = reference_index.as_any();
-            reference_index.results_are_row_addresses()
-                && (index.is::<json::JsonIndex>() || index.is::<ListElementIndex>())
-        }
-    }
+/// [`overlay_rescan`]). Delegated to [`ScalarIndexPlugin::old_data_address_domain`].
+fn old_data_address_domain(
+    reference_details: Option<&prost_types::Any>,
+    reference_index: &dyn ScalarIndex,
+) -> bool {
+    reference_details
+        .and_then(|details| {
+            super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
+                .get_plugin_by_details(details)
+                .ok()
+        })
+        .map_or_else(
+            || reference_index.results_are_row_addresses(),
+            |plugin| plugin.old_data_address_domain(reference_index),
+        )
 }
 
 /// Remove `stale_rows` from a segment's old-data filter ([`OldIndexDataFilter`]): the rows
@@ -1200,7 +1193,10 @@ async fn merge_scalar_indices<'a>(
     // under stable row ids, so a merged BTree or Bitmap segment is
     // address-domain (or the dataset lacks stable row ids and the two domains
     // coincide).
-    let address_domain = old_data_address_domain(index_type, reference_index.as_ref());
+    let address_domain = old_data_address_domain(
+        reference_idx.index_details.as_deref(),
+        reference_index.as_ref(),
+    );
     let (stale_rows, scan_selection) = if is_remappable {
         overlay_rescan(
             dataset.as_ref(),
@@ -1709,15 +1705,14 @@ async fn rebuild_vector_segment(
     fragment_bitmap: &RoaringBitmap,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
-    let mut build_dataset = dataset.clone();
-    CreateIndexBuilder::new(&mut build_dataset, &[field_path], IndexType::Vector, params)
-        .name(name.to_string())
-        .replace(true)
+    let segment = IndexSegmentBuilder::new(dataset, &[field_path], IndexType::Vector, params)
+        .name_hint(name.to_string())
         .fragments(fragment_bitmap.iter().collect())
         .progress(progress)
         .without_memory_observation()
-        .execute_uncommitted()
-        .await
+        .execute()
+        .await?;
+    Ok(segment.into_metadata(name))
 }
 
 /// True when a segment carries only its definition: nothing to open, nothing

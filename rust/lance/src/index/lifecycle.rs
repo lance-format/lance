@@ -41,7 +41,7 @@ use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use crate::index::append;
-use crate::index::create::CreateIndexBuilder;
+use crate::index::create::{CreateIndexBuilder, IndexSegmentBuilder};
 use crate::index::frag_reuse;
 use crate::index::frag_reuse::{CoverageExclusion, MissingCoverageReason};
 use crate::index::frag_reuse_reader;
@@ -1657,6 +1657,7 @@ pub(in crate::index) async fn decide_segment_commit(
 #[async_trait]
 impl DatasetIndexExt for Dataset {
     type IndexBuilder<'a> = CreateIndexBuilder<'a>;
+    type SegmentBuilder<'a> = IndexSegmentBuilder<'a>;
     /// Create a builder for creating an index on columns.
     ///
     /// This returns a builder that can be configured with additional options
@@ -1701,6 +1702,15 @@ impl DatasetIndexExt for Dataset {
         params: &'a dyn IndexParams,
     ) -> CreateIndexBuilder<'a> {
         CreateIndexBuilder::new(self, columns, index_type, params)
+    }
+
+    fn index_segment_builder<'a>(
+        &'a self,
+        columns: &[&str],
+        index_type: IndexType,
+        params: &'a dyn IndexParams,
+    ) -> IndexSegmentBuilder<'a> {
+        IndexSegmentBuilder::new(self, columns, index_type, params)
     }
 
     #[instrument(skip_all)]
