@@ -371,7 +371,9 @@ mod tests {
     use lance_datafusion_exec::datagen::DatafusionDatagenExt;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_file::reader::CachedFileMetadata;
+    use lance_index_core::Index;
     use lance_io::object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     use object_store::path::Path;
 
     use crate::metrics::NoOpMetricsCollector;
@@ -1223,5 +1225,1023 @@ mod tests {
             "legacy v1 page reader must stay query scoped and not be retained in index_cache"
         );
         assert_eq!(index_cache.size_bytes().await, 0);
+    }
+
+    #[derive(Debug)]
+    struct ControlledDelayStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        delay_lookup_head_until_page_get: bool,
+        stall_page_gets: Arc<std::sync::atomic::AtomicBool>,
+        page_get_started: Arc<tokio::sync::Notify>,
+        page_get_started_count: Arc<AtomicUsize>,
+        page_get_release: Arc<tokio::sync::Notify>,
+        lookup_head_seen: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Display for ControlledDelayStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ControlledDelayStore")
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl object_store::ObjectStore for ControlledDelayStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let is_lookup = location.filename() == Some("page_lookup.lance");
+            let is_page = location.filename() == Some(BTREE_PAGES_NAME);
+            if is_lookup && options.head {
+                self.lookup_head_seen.fetch_add(1, Ordering::SeqCst);
+                if self.delay_lookup_head_until_page_get
+                    && self.stall_page_gets.load(Ordering::SeqCst)
+                    && self.page_get_started_count.load(Ordering::SeqCst) == 0
+                {
+                    // Wait until the speculative `page_data.lance` GET has started and
+                    // grabbed its `LimitStore` permit before returning lookup HEAD.
+                    let notified = self.page_get_started.notified();
+                    if self.page_get_started_count.load(Ordering::SeqCst) == 0 {
+                        notified.await;
+                    }
+                }
+            }
+            if is_page && !options.head {
+                self.page_get_started_count.fetch_add(1, Ordering::SeqCst);
+                self.page_get_started.notify_waiters();
+                if self.stall_page_gets.load(Ordering::SeqCst) {
+                    let notified = self.page_get_release.notified();
+                    if self.stall_page_gets.load(Ordering::SeqCst) {
+                        notified.await;
+                    }
+                }
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, opts).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct LimitControlledWrapper {
+        delay_lookup_head_until_page_get: bool,
+        stall_page_gets: Arc<std::sync::atomic::AtomicBool>,
+        page_get_started: Arc<tokio::sync::Notify>,
+        page_get_started_count: Arc<AtomicUsize>,
+        page_get_release: Arc<tokio::sync::Notify>,
+        lookup_head_seen: Arc<AtomicUsize>,
+        max_permits: usize,
+    }
+
+    impl lance_io::object_store::WrappingObjectStore for LimitControlledWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            let controlled = Arc::new(ControlledDelayStore {
+                inner: original,
+                delay_lookup_head_until_page_get: self.delay_lookup_head_until_page_get,
+                stall_page_gets: self.stall_page_gets.clone(),
+                page_get_started: self.page_get_started.clone(),
+                page_get_started_count: self.page_get_started_count.clone(),
+                page_get_release: self.page_get_release.clone(),
+                lookup_head_seen: self.lookup_head_seen.clone(),
+            });
+            Arc::new(object_store::limit::LimitStore::new(
+                controlled,
+                self.max_permits,
+            ))
+        }
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            _original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingObjectStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        page_gets: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Display for CountingObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingObjectStore")
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl object_store::ObjectStore for CountingObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if location.filename() == Some(BTREE_PAGES_NAME) && !options.head {
+                self.page_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, opts).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct PageGetCountingWrapper(Arc<AtomicUsize>);
+
+    impl lance_io::object_store::WrappingObjectStore for PageGetCountingWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(CountingObjectStore {
+                inner: original,
+                page_gets: self.0.clone(),
+            })
+        }
+
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            _original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            None
+        }
+    }
+
+    fn wrap_counting(mut os: ObjectStore) -> (Arc<ObjectStore>, Arc<AtomicUsize>) {
+        let counter = Arc::new(AtomicUsize::new(0));
+        os.apply_wrapper(&PageGetCountingWrapper(counter.clone()));
+        (Arc::new(os), counter)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_btree_prefetch_limit_store_stalled_chunked_tail_and_v1() {
+        // Build a > 2 MiB `page_data.lance` so `block_size = 2 MiB` triggers parallel
+        // chunked `read_tail` (two 1 MiB chunks) when `file_sizes` is empty.
+        let backing_os = Arc::new(ObjectStore::memory());
+        let valid_dir = Path::from("limit_store_valid");
+        let build_store = LanceIndexStore::new(
+            backing_os.clone(),
+            valid_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let values: Vec<String> = (0..18_000u32)
+            .map(|i| format!("key-{i:08}-{}", "x".repeat(120)))
+            .collect();
+        let ids: Vec<u64> = (0..18_000u64).collect();
+        let batch = arrow_array::RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, false),
+                arrow_schema::Field::new("_rowaddr", arrow_schema::DataType::UInt64, false),
+            ])),
+            vec![
+                Arc::new(arrow_array::StringArray::from(values)),
+                Arc::new(arrow_array::UInt64Array::from(ids)),
+            ],
+        )
+        .unwrap();
+        let input = Box::pin(
+            datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(
+                batch.schema(),
+                futures::stream::iter([Ok(batch)]),
+            ),
+        );
+        train_btree_index(input, &build_store, 1024, None, None)
+            .await
+            .unwrap();
+        let page_size = backing_os
+            .size(&valid_dir.clone().join(BTREE_PAGES_NAME))
+            .await
+            .unwrap();
+        assert!(
+            page_size > 2 * 1024 * 1024,
+            "fixture page_data.lance must exceed 2 MiB to exercise chunked read_tail, got {page_size}"
+        );
+
+        // Also build an invalid lookup (`batch_size = 0`) paired with the same > 2 MiB page_data.lance.
+        let invalid_dir = Path::from("limit_store_invalid");
+        let invalid_schema = Arc::new(
+            arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("min", arrow_schema::DataType::Int32, true),
+                arrow_schema::Field::new("max", arrow_schema::DataType::Int32, true),
+                arrow_schema::Field::new("null_count", arrow_schema::DataType::UInt32, false),
+                arrow_schema::Field::new("page_idx", arrow_schema::DataType::UInt32, false),
+            ])
+            .with_metadata(std::collections::HashMap::from([(
+                "batch_size".to_string(),
+                "0".to_string(),
+            )])),
+        );
+        let invalid_store = LanceIndexStore::new(
+            backing_os.clone(),
+            invalid_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let mut bad_writer = invalid_store
+            .new_index_file("page_lookup.lance", invalid_schema.clone())
+            .await
+            .unwrap();
+        bad_writer
+            .write_record_batch(
+                arrow_array::RecordBatch::try_new(
+                    invalid_schema,
+                    vec![
+                        Arc::new(arrow_array::Int32Array::from(vec![Some(1)])),
+                        Arc::new(arrow_array::Int32Array::from(vec![Some(10)])),
+                        Arc::new(arrow_array::UInt32Array::from(vec![0u32])),
+                        Arc::new(arrow_array::UInt32Array::from(vec![0u32])),
+                    ],
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        bad_writer.finish().await.unwrap();
+        let page_bytes = backing_os
+            .inner
+            .get(&valid_dir.clone().join(BTREE_PAGES_NAME))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        backing_os
+            .put(&invalid_dir.clone().join(BTREE_PAGES_NAME), &page_bytes)
+            .await
+            .unwrap();
+
+        // Also stage the legacy V1 fixture.
+        let v1_dir = Path::from("limit_store_v1");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../test_data/v0.18.2/index_no_details.lance/_indices/f1fc279b-59f2-4617-a3e7-057af5fee009",
+        );
+        for name in ["page_lookup.lance", BTREE_PAGES_NAME] {
+            let bytes = std::fs::read(fixture.join(name)).unwrap();
+            backing_os
+                .put(&v1_dir.clone().join(name), &bytes)
+                .await
+                .unwrap();
+        }
+
+        let make_limited_os = |io_parallelism: usize, delay_lookup_head: bool| {
+            let stall_page_gets = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let page_get_started = Arc::new(tokio::sync::Notify::new());
+            let page_get_started_count = Arc::new(AtomicUsize::new(0));
+            let page_get_release = Arc::new(tokio::sync::Notify::new());
+            let lookup_head_seen = Arc::new(AtomicUsize::new(0));
+            let wrapper = LimitControlledWrapper {
+                delay_lookup_head_until_page_get: delay_lookup_head,
+                stall_page_gets: stall_page_gets.clone(),
+                page_get_started,
+                page_get_started_count: page_get_started_count.clone(),
+                page_get_release: page_get_release.clone(),
+                lookup_head_seen,
+                max_permits: 2,
+            };
+            let mut os = ObjectStore::memory()
+                .with_block_size(2 * 1024 * 1024)
+                .with_io_parallelism(io_parallelism)
+                .unwrap();
+            os.inner = backing_os.inner.clone();
+            os.apply_wrapper(&wrapper);
+            (
+                Arc::new(os),
+                stall_page_gets,
+                page_get_started_count,
+                page_get_release,
+            )
+        };
+
+        // (a) `io_parallelism = 2` + `LimitStore(2)` + `block_size = 2 MiB` + empty `file_sizes`:
+        //     delayed lookup HEAD lets page_data.lance HEAD finish first and stall its chunked GET.
+        //     Single-slot prefetch_scheduler + PermitGuardedReader keeps the 2nd LimitStore permit
+        //     free so valid lookup, 4 concurrent opens, and back-to-back opens ALL return BEFORE unblock.
+        let (os2, stall2, started2, release2) = make_limited_os(2, true);
+        let store2 = Arc::new(LanceIndexStore::new(
+            os2.clone(),
+            valid_dir.clone(),
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        ));
+        let index_cache = LanceCache::with_capacity(64 << 20);
+        let idx = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BTreeIndex::load(store2.clone(), None, &index_cache, true),
+        )
+        .await
+        .expect("valid lookup must not deadlock on LimitStore(2) with stalled chunked page GET")
+        .unwrap();
+        assert_eq!(
+            started2.load(Ordering::SeqCst),
+            1,
+            "isolated 1-slot prefetch must submit at most 1 stalled physical GET"
+        );
+        // `statistics()` and zero-page `eq_miss` succeed while page GET is still stalled!
+        assert!(idx.statistics().is_ok());
+        let miss = idx
+            .search(
+                &SargableQuery::Equals(ScalarValue::Utf8(Some("zzz-nonexistent".into()))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss.row_addrs().len(), Some(0));
+
+        // 4 concurrent opens sharing `store2` while the 1st speculative GET is still stalled must
+        // skip speculation (PermitGuardedReader still holds the single permit) and all finish!
+        let conc_futs = (0..4).map(|_| {
+            let s = store2.clone();
+            let c = index_cache.clone();
+            async move { BTreeIndex::load(s, None, &c, true).await.unwrap() }
+        });
+        let conc_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures::future::join_all(conc_futs),
+        )
+        .await
+        .expect("4 concurrent loads sharing store2 must complete while 1st prefetch is stalled");
+        assert_eq!(conc_res.len(), 4);
+        assert_eq!(
+            started2.load(Ordering::SeqCst),
+            1,
+            "PermitGuardedReader must prevent additional speculative GETs while 1st GET is stalled"
+        );
+
+        // While the 1st speculative GET is still stalled, a direct `prefetch_index_file` on
+        // `store2` must return `Ok(None)` immediately (permit held by `PermitGuardedReader`).
+        assert!(
+            store2
+                .prefetch_index_file(BTREE_PAGES_NAME)
+                .await
+                .unwrap()
+                .is_none(),
+            "prefetch_permits semaphore must stay held while stalled GET is in flight"
+        );
+
+        // Unblock the stalled GET -> verify the single `prefetch_permits` semaphore permit
+        // recovers cleanly and allows a subsequent speculative prefetch on the same `store2`
+        // (issuing a new `page_data.lance` GET), then verify lazy search and cache seeding succeed!
+        stall2.store(false, Ordering::SeqCst);
+        release2.notify_waiters();
+        let mut recovered_reader = None;
+        for _ in 0..200 {
+            if let Some(reader) = store2.prefetch_index_file(BTREE_PAGES_NAME).await.unwrap() {
+                recovered_reader = Some(reader);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            recovered_reader.is_some(),
+            "prefetch_permits semaphore must recover and allow a new speculative prefetch after stalled GET completes"
+        );
+        assert!(
+            started2.load(Ordering::SeqCst) > 1,
+            "recovered prefetch must execute a new physical page_data.lance GET, got {}",
+            started2.load(Ordering::SeqCst)
+        );
+        let recovery_cache = LanceCache::with_capacity(64 << 20);
+        let _ = BTreeIndex::load(store2.clone(), None, &recovery_cache, true)
+            .await
+            .unwrap();
+        assert!(
+            crate::scalar::btree::get_cached_page_reader(&recovery_cache, BTREE_PAGES_NAME)
+                .await
+                .is_some(),
+            "post-recovery BTreeIndex::load must seed the prefetched page reader into index_cache"
+        );
+
+        let hit = idx
+            .search(
+                &SargableQuery::Equals(ScalarValue::Utf8(Some(format!(
+                    "key-00000042-{}",
+                    "x".repeat(120)
+                )))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit.row_addrs().len(), Some(1));
+
+        // (b) Invalid `batch_size = 0` lookup on `LimitStore(2)` with stalled chunked page GET
+        //     must return `Err` BEFORE unblocking the stalled page GET.
+        let (os_bad, stall_bad, started_bad, release_bad) = make_limited_os(2, true);
+        let store_bad: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os_bad,
+            invalid_dir,
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        ));
+        let bad_err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BTreeIndex::load(store_bad, None, &LanceCache::with_capacity(64 << 20), true),
+        )
+        .await
+        .expect("invalid batch_size lookup must return Err before stalled page GET unblocks")
+        .unwrap_err();
+        assert!(bad_err.to_string().contains("batch_size"), "{bad_err}");
+        assert_eq!(started_bad.load(Ordering::SeqCst), 1);
+        stall_bad.store(false, Ordering::SeqCst);
+        release_bad.notify_waiters();
+
+        // (c) `io_parallelism = 1` disables speculation completely (0 page_data.lance GETs).
+        let (os1, _stall1, started1, _release1) = make_limited_os(1, false);
+        let store1: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os1,
+            valid_dir.clone(),
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        ));
+        let _idx1 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BTreeIndex::load(store1, None, &LanceCache::with_capacity(64 << 20), true),
+        )
+        .await
+        .expect("io_parallelism = 1 must skip speculation and never stall")
+        .unwrap();
+        assert_eq!(started1.load(Ordering::SeqCst), 0);
+
+        // (d) Legacy V1 fixture under `LimitStore(2)`: lookup completes while page GET is stalled,
+        //     V1 is never cached in `index_cache`, and after unblock lazy search succeeds.
+        let (os_v1, stall_v1, started_v1, release_v1) = make_limited_os(2, true);
+        let store_v1: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os_v1,
+            v1_dir,
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let v1_cache = LanceCache::with_capacity(64 << 20);
+        let v1_idx = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BTreeIndex::load(store_v1, None, &v1_cache, true),
+        )
+        .await
+        .expect("legacy V1 load must not stall on LimitStore(2)")
+        .unwrap();
+        assert_eq!(started_v1.load(Ordering::SeqCst), 1);
+        assert_eq!(v1_cache.size_bytes().await, 0);
+        stall_v1.store(false, Ordering::SeqCst);
+        release_v1.notify_waiters();
+        let v1_reader = v1_idx.page_reader().get().await.unwrap();
+        assert!(v1_reader.retained_size_bytes().is_none());
+        assert!(
+            v1_reader
+                .read_record_batch(0, v1_idx.batch_size)
+                .await
+                .unwrap()
+                .num_rows()
+                > 0
+        );
+        assert_eq!(v1_cache.size_bytes().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_btree_prefetch_small_reader_single_get_and_retained_bytes() {
+        let (os, page_gets) = wrap_counting(
+            ObjectStore::memory()
+                .with_block_size(256 * 1024)
+                .with_io_parallelism(4)
+                .unwrap(),
+        );
+        let dir = Path::from("small_reader_single_get");
+        let build_store =
+            LanceIndexStore::new(os.clone(), dir.clone(), Arc::new(LanceCache::no_cache()));
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(100), BatchCount::from(2));
+        train_btree_index(stream, &build_store, 100, None, None)
+            .await
+            .unwrap();
+        let page_size = os.size(&dir.clone().join(BTREE_PAGES_NAME)).await.unwrap();
+        assert!(page_size < 256 * 1024, "fixture must be a SmallReader file");
+
+        let file_sizes = std::collections::HashMap::from([
+            (
+                "page_lookup.lance".to_string(),
+                os.size(&dir.clone().join("page_lookup.lance"))
+                    .await
+                    .unwrap(),
+            ),
+            (BTREE_PAGES_NAME.to_string(), page_size),
+        ]);
+
+        // 1. Enabled cache via `single_flight_open`: 1 physical GET across load + first search,
+        //    and `retained_size_bytes()` accounts for `SmallReader`'s whole-file buffer.
+        let cache = LanceCache::with_capacity(64 << 20);
+        let store_enabled: Arc<dyn IndexStore> = Arc::new(
+            LanceIndexStore::new(
+                os.clone(),
+                dir.clone(),
+                Arc::new(LanceCache::with_capacity(64 << 20)),
+            )
+            .with_file_sizes(file_sizes.clone()),
+        );
+        page_gets.store(0, Ordering::SeqCst);
+        let s1 = store_enabled.clone();
+        let c1 = cache.clone();
+        let opened = BTreeIndexPlugin
+            .get_or_insert_in_cache(
+                store_enabled,
+                None,
+                &cache,
+                Box::pin(async move {
+                    Ok(BTreeIndex::load(s1, None, &c1, true).await? as Arc<dyn ScalarIndex>)
+                }),
+            )
+            .await
+            .unwrap();
+        let cached_reader =
+            super::super::page_reader::get_cached_page_reader(&cache, BTREE_PAGES_NAME)
+                .await
+                .expect("small page_data.lance prefetch must seed BTreePageReaderKey");
+        assert!(
+            cached_reader.retained_size_bytes().unwrap() >= page_size as usize,
+            "retained_size_bytes must include SmallReader buffer"
+        );
+        assert!(cache.size_bytes().await >= page_size as usize);
+        let res = opened
+            .search(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(42))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.row_addrs().len(), Some(1));
+        assert_eq!(
+            page_gets.load(Ordering::SeqCst),
+            1,
+            "retained SmallReader prefetch must serve load + first search in exactly 1 physical GET"
+        );
+
+        // 2. Disabled cache (`no_cache()`): request-scoped prefetched SmallReader also serves
+        //    load + first search in exactly 1 physical GET.
+        let no_cache = LanceCache::no_cache();
+        let store_nocache: Arc<dyn IndexStore> = Arc::new(
+            LanceIndexStore::new(os.clone(), dir, Arc::new(LanceCache::no_cache()))
+                .with_file_sizes(file_sizes),
+        );
+        page_gets.store(0, Ordering::SeqCst);
+        let s2 = store_nocache.clone();
+        let c2 = no_cache.clone();
+        let opened_nc = BTreeIndexPlugin
+            .get_or_insert_in_cache(
+                store_nocache,
+                None,
+                &no_cache,
+                Box::pin(async move {
+                    Ok(BTreeIndex::load(s2, None, &c2, true).await? as Arc<dyn ScalarIndex>)
+                }),
+            )
+            .await
+            .unwrap();
+        let res_nc = opened_nc
+            .search(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(42))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_nc.row_addrs().len(), Some(1));
+        assert_eq!(
+            page_gets.load(Ordering::SeqCst),
+            1,
+            "no_cache SmallReader prefetch must serve load + first search in exactly 1 physical GET"
+        );
+    }
+
+    #[test]
+    fn test_btree_prefetch_runtime_without_time_driver() {
+        // Explicitly omit `.enable_time()` to prove BTreeIndex::load never calls `tokio::time`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let os = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
+            let dir = Path::from("no_time_driver");
+            let store = Arc::new(LanceIndexStore::new(
+                os.clone(),
+                dir.clone(),
+                Arc::new(LanceCache::with_capacity(64 << 20)),
+            ));
+            let stream = gen_batch()
+                .col("value", array::step::<Int32Type>())
+                .col("_rowaddr", array::step::<UInt64Type>())
+                .into_df_stream(RowCount::from(64), BatchCount::from(2));
+            train_btree_index(stream, store.as_ref(), 64, None, None)
+                .await
+                .unwrap();
+
+            for cache in [LanceCache::with_capacity(64 << 20), LanceCache::no_cache()] {
+                let idx = BTreeIndex::load(store.clone(), None, &cache, true)
+                    .await
+                    .unwrap();
+                let res = idx
+                    .search(
+                        &SargableQuery::Equals(ScalarValue::Int32(Some(10))),
+                        &NoOpMetricsCollector,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.row_addrs().len(), Some(1));
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn test_btree_prefetch_batch_remapping_eviction_and_v1_non_retention() {
+        let (os, page_gets) = wrap_counting(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        let dir = Path::from("batch_remapping_eviction");
+        let build_store =
+            LanceIndexStore::new(os.clone(), dir.clone(), Arc::new(LanceCache::no_cache()));
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(100), BatchCount::from(2));
+        train_btree_index(stream, &build_store, 100, None, None)
+            .await
+            .unwrap();
+
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os.clone(),
+            dir,
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        ));
+        let cache = LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(64 << 20)));
+        let details =
+            prost_types::Any::from_msg(&crate::pbold::BTreeIndexDetails::default()).unwrap();
+
+        // Load through the real batch-remapping `single_flight_store_bound_open_with_snapshot` path.
+        let load_store = store.clone();
+        let load_cache = cache.clone();
+        let load_details = details.clone();
+        let opened = crate::scalar::registry::single_flight_store_bound_open_with_snapshot(
+            store.clone(),
+            &cache,
+            Box::pin(async move {
+                BTreeIndexPlugin
+                    .load_index_with_remapping(
+                        load_store,
+                        &load_details,
+                        crate::scalar::btree::BTREE_INDEX_VERSION,
+                        None,
+                        &load_cache,
+                    )
+                    .await
+            }),
+            |_| async { Ok(None) },
+            |index| BTreeIndexPlugin.cache_snapshot(index),
+        )
+        .await
+        .unwrap();
+
+        let btree = opened.as_any().downcast_ref::<BTreeIndex>().unwrap();
+        assert!(
+            !btree.page_reader.is_initialized(),
+            "enabled-cache BTreeIndex::load must NOT pre-populate index.page_reader on live-cached paths"
+        );
+        let seeded = super::super::page_reader::get_cached_page_reader(&cache, BTREE_PAGES_NAME)
+            .await
+            .expect("BTreePageReaderKey must be seeded");
+        let weak_seeded = Arc::downgrade(&seeded);
+        drop(seeded);
+
+        // Evicting `index_cache` must drop the prefetched reader even while `opened` stays alive!
+        cache.clear().await;
+        assert!(
+            weak_seeded.upgrade().is_none(),
+            "evicting BTreePageReaderKey must drop prefetched reader while live BTreeIndex stays alive"
+        );
+        drop(opened);
+
+        // Non-evicted path reuses the seeded reader on first search with 0 additional opens.
+        let load_store2 = store.clone();
+        let load_cache2 = cache.clone();
+        page_gets.store(0, Ordering::SeqCst);
+        let opened2 = crate::scalar::registry::single_flight_store_bound_open_with_snapshot(
+            store.clone(),
+            &cache,
+            Box::pin(async move {
+                BTreeIndexPlugin
+                    .load_index_with_remapping(
+                        load_store2,
+                        &details,
+                        crate::scalar::btree::BTREE_INDEX_VERSION,
+                        None,
+                        &load_cache2,
+                    )
+                    .await
+            }),
+            |_| async { Ok(None) },
+            |index| BTreeIndexPlugin.cache_snapshot(index),
+        )
+        .await
+        .unwrap();
+        let res = opened2
+            .search(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(10))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.row_addrs().len(), Some(1));
+        assert_eq!(
+            page_gets.load(Ordering::SeqCst),
+            1,
+            "batch-remapping path must reuse seeded reader without reopening page_data.lance"
+        );
+
+        // Legacy V1 fixture on the batch-remapping path must NEVER be retained in `index_cache`
+        // or pre-populated into `index.page_reader`.
+        let v1_dir = Path::from("batch_remapping_v1");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../test_data/v0.18.2/index_no_details.lance/_indices/f1fc279b-59f2-4617-a3e7-057af5fee009",
+        );
+        for name in ["page_lookup.lance", BTREE_PAGES_NAME] {
+            let bytes = std::fs::read(fixture.join(name)).unwrap();
+            os.put(&v1_dir.clone().join(name), &bytes).await.unwrap();
+        }
+        let v1_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os,
+            v1_dir,
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let v1_cache = LanceCache::with_capacity(64 << 20);
+        let v1_load_store = v1_store.clone();
+        let v1_load_cache = v1_cache.clone();
+        let v1_details =
+            prost_types::Any::from_msg(&crate::pbold::BTreeIndexDetails::default()).unwrap();
+        let v1_opened = crate::scalar::registry::single_flight_store_bound_open_with_snapshot(
+            v1_store,
+            &v1_cache,
+            Box::pin(async move {
+                BTreeIndexPlugin
+                    .load_index_with_remapping(
+                        v1_load_store,
+                        &v1_details,
+                        crate::scalar::btree::BTREE_INDEX_VERSION,
+                        None,
+                        &v1_load_cache,
+                    )
+                    .await
+            }),
+            |_| async { Ok(None) },
+            |index| BTreeIndexPlugin.cache_snapshot(index),
+        )
+        .await
+        .unwrap();
+        let v1_btree = v1_opened.as_any().downcast_ref::<BTreeIndex>().unwrap();
+        assert!(!v1_btree.page_reader.is_initialized());
+        assert!(
+            super::super::page_reader::get_cached_page_reader(&v1_cache, BTREE_PAGES_NAME)
+                .await
+                .is_none(),
+            "legacy V1 page reader must never be retained in index_cache on batch-remapping path"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_btree_prefetch_eligibility_matrix() {
+        let (os, page_gets) = wrap_counting(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        let dir = Path::from("eligibility_matrix");
+        let base = LanceIndexStore::new(
+            os.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        );
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(100), BatchCount::from(2));
+        train_btree_index(stream, &base, 100, None, None)
+            .await
+            .unwrap();
+
+        let enabled = LanceCache::with_capacity(64 << 20);
+        let no_cache = LanceCache::no_cache();
+
+        // 1. Excluded stores under BOTH enabled cache and `no_cache()`: 0 page_data.lance GETs on load.
+        let budgeted: Arc<dyn IndexStore> = base.with_io_buffer_size(64 * 1024);
+        let prioritized: Arc<dyn IndexStore> = base.with_io_priority(7);
+        let shared_cache = Arc::new(LanceCache::with_capacity(64 << 20));
+        let shared_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os.clone(),
+            dir.clone(),
+            shared_cache.clone(),
+        ));
+        let wrapper_opens = Arc::new(AtomicUsize::new(0));
+        let custom_wrapper: Arc<dyn IndexStore> = BindingCountingStore::new(
+            Arc::new(base.clone()),
+            Some(99),
+            false,
+            wrapper_opens.clone(),
+        );
+        let omitted_files: Arc<dyn IndexStore> = Arc::new(base.clone().with_file_sizes(
+            std::collections::HashMap::from([("page_lookup.lance".to_string(), 1024)]),
+        ));
+
+        for (label, store, cache) in [
+            ("budgeted+enabled", budgeted.clone(), &enabled),
+            ("budgeted+nocache", budgeted, &no_cache),
+            ("prioritized+enabled", prioritized.clone(), &enabled),
+            ("prioritized+nocache", prioritized, &no_cache),
+            ("shared_backend", shared_store, shared_cache.as_ref()),
+            ("custom_wrapper+enabled", custom_wrapper.clone(), &enabled),
+            ("custom_wrapper+nocache", custom_wrapper, &no_cache),
+            (
+                "file_sizes_omits_pages+enabled",
+                omitted_files.clone(),
+                &enabled,
+            ),
+            ("file_sizes_omits_pages+nocache", omitted_files, &no_cache),
+        ] {
+            page_gets.store(0, Ordering::SeqCst);
+            let _ = BTreeIndex::load(store, None, cache, true).await.unwrap();
+            assert_eq!(
+                page_gets.load(Ordering::SeqCst),
+                0,
+                "{label} must NOT speculatively read page_data.lance during load"
+            );
+        }
+        assert_eq!(wrapper_opens.load(Ordering::SeqCst), 0);
+
+        // 2. Local ObjectStore::local() under both enabled cache and `no_cache()`: 0 prefetch opens.
+        let tmp = lance_core::utils::tempfile::TempObjDir::default();
+        let (local_os, local_page_gets) = wrap_counting(ObjectStore::local());
+        let local_store = Arc::new(LanceIndexStore::new(
+            local_os,
+            tmp.as_ref().clone(),
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        ));
+        let local_stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(100), BatchCount::from(2));
+        train_btree_index(local_stream, local_store.as_ref(), 100, None, None)
+            .await
+            .unwrap();
+        for cache in [&enabled, &no_cache] {
+            local_page_gets.store(0, Ordering::SeqCst);
+            let _ = BTreeIndex::load(local_store.clone(), None, cache, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                local_page_gets.load(Ordering::SeqCst),
+                0,
+                "local store must never prefetch page_data.lance"
+            );
+        }
+
+        // 3. Direct `BTreeIndex::load` when `BTreePageReaderKey` is already warm does 0 extra GETs.
+        let fresh_cache = LanceCache::with_capacity(64 << 20);
+        let remote_store: Arc<dyn IndexStore> = Arc::new(base);
+        let _first = BTreeIndex::load(remote_store.clone(), None, &fresh_cache, true)
+            .await
+            .unwrap();
+        assert!(
+            super::super::page_reader::get_cached_page_reader(&fresh_cache, BTREE_PAGES_NAME)
+                .await
+                .is_some()
+        );
+        page_gets.store(0, Ordering::SeqCst);
+        let _second = BTreeIndex::load(remote_store, None, &fresh_cache, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            page_gets.load(Ordering::SeqCst),
+            0,
+            "warm BTreePageReaderKey must skip speculative page_data.lance GET"
+        );
     }
 }
