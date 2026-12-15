@@ -685,6 +685,24 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         ..Default::default()
     };
     let before = entries_listed.load(Ordering::SeqCst);
+    let describe = |version| {
+        ns.describe_table_version(lance_namespace::models::DescribeTableVersionRequest {
+            id: request.id.clone(),
+            version: Some(version),
+            ..Default::default()
+        })
+    };
+    for v in [37, interleaved as i64] {
+        let record = describe(v).await.unwrap().version;
+        assert_eq!(record.version, v);
+        assert_eq!(record.manifest_size, Some(1));
+    }
+    assert_eq!(
+        entries_listed.load(Ordering::SeqCst),
+        before,
+        "resolving individual retention targets must not enumerate version history"
+    );
+    let before = entries_listed.load(Ordering::SeqCst);
     let page = ns.list_table_versions(request.clone()).await.unwrap();
     assert_eq!(
         page.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
@@ -723,6 +741,14 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     // An apparently complete V2 window still has to account for V1 aliases.
     let alias = ManifestNamingScheme::V1.manifest_path(&table_path, 37);
     ns.object_store.put(&alias, b"m").await.unwrap();
+    let expected = ns
+        .list_versions_under(&table_path, true, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| record.version == 37)
+        .unwrap();
+    assert_eq!(*describe(37).await.unwrap().version, expected);
     let err = ns.list_table_versions(request.clone()).await.unwrap_err();
     assert!(
         err.to_string()
@@ -741,6 +767,38 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         [37, 38, 39]
     );
     assert_eq!(page.page_token.as_deref(), Some("39"));
+
+    // Each continuation starts listing at the beginning of _versions.
+    // Bound the full catch-up to one head probe and one history scan.
+    use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+    use lance_table::io::commit::external_manifest::ExternalManifestStore;
+    let mut ns = Arc::new(ns);
+    for (name, scheme, ordered) in [("v1", V1, true), ("v2", V2, true), ("unordered", V2, false)] {
+        Arc::make_mut(&mut Arc::get_mut(&mut ns).unwrap().object_store).list_is_lexically_ordered =
+            ordered;
+        let base = ns.base_path.clone().join(format!("{name}.lance"));
+        for version in 1..=205 {
+            ns.object_store
+                .put(&scheme.manifest_path(&base, version), b"m")
+                .await
+                .unwrap();
+        }
+        let history = LanceNamespaceExternalManifestStore::new(
+            ns.clone(),
+            vec![name.to_string()],
+            base.clone(),
+        );
+        let before = entries_listed.load(Ordering::SeqCst);
+        let versions = history
+            .list_versions(base.as_ref(), Some(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(versions.iter().map(|v| v.version).eq((1..=205).rev()));
+        let consumed = entries_listed.load(Ordering::SeqCst) - before;
+        let bound = if scheme == V2 && ordered { 207 } else { 410 };
+        assert!(consumed <= bound, "{name} consumed {consumed} entries");
+    }
 }
 
 #[derive(Debug)]
@@ -811,6 +869,7 @@ enum ListBehavior {
     Internal,
     NotFound,
     EmptyListing,
+    RejectEncodedSlash,
     WithoutEtags,
     RetargetTagOnBranchRead,
     DeleteTagOnRead,
@@ -935,11 +994,19 @@ impl OSObjectStore for FailingListStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        let behavior = *self.behavior.lock().unwrap();
+        if matches!(behavior, Some(ListBehavior::RejectEncodedSlash))
+            && prefix.is_some_and(|path| path.as_ref().contains("%2F"))
+        {
+            return futures::stream::once(async {
+                Err(ObjectStoreError::NotSupported {
+                    source: "path parts containing an encoded slash are unsupported".into(),
+                })
+            })
+            .boxed();
+        }
         let entries = self.target.list(prefix);
-        if matches!(
-            *self.behavior.lock().unwrap(),
-            Some(ListBehavior::WithoutEtags)
-        ) {
+        if matches!(behavior, Some(ListBehavior::WithoutEtags)) {
             entries
                 .map_ok(|mut meta| {
                     meta.e_tag = None;
@@ -962,7 +1029,8 @@ impl OSObjectStore for FailingListStore {
                 | ListBehavior::DeleteTagOnManifestRead
                 | ListBehavior::DeleteBranchTagAfterLookup
                 | ListBehavior::DeleteBranchTagOnManifestRead
-                | ListBehavior::ReadUntaggedManifestOnce,
+                | ListBehavior::ReadUntaggedManifestOnce
+                | ListBehavior::RejectEncodedSlash,
             ) => self.target.list_with_delimiter(prefix).await,
             Some(ListBehavior::EmptyListing) => Ok(ListResult {
                 common_prefixes: Vec::new(),
@@ -1056,6 +1124,74 @@ async fn failing_list_namespace() -> (
         .await
         .unwrap();
     (namespace, temp_dir, behavior)
+}
+
+#[tokio::test]
+async fn test_drop_keeps_registration_for_unsupported_path() {
+    let temp_dir = TempStdDir::default();
+    let root_uri = file_object_store_uri(temp_dir.to_str().unwrap());
+    let behavior = Arc::new(Mutex::new(None));
+    let session = build_failing_list_session(behavior.clone());
+    let namespace = DirectoryNamespaceBuilder::new(root_uri.clone())
+        .session(session.clone())
+        .dir_listing_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let table_id = vec!["events".to_owned()];
+    let location = "a%2Fb";
+    let directory = temp_dir.join(location);
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("data"), b"keep this object").unwrap();
+    let mut register = lance_namespace::models::RegisterTableRequest::new(location.into());
+    register.id = Some(table_id.clone());
+    namespace.register_table(register).await.unwrap();
+    let describe = DescribeTableRequest {
+        id: Some(table_id.clone()),
+        ..Default::default()
+    };
+    let expected_location = namespace
+        .describe_table(describe.clone())
+        .await
+        .unwrap()
+        .location;
+    assert!(expected_location.is_some());
+
+    *behavior.lock().unwrap() = Some(ListBehavior::RejectEncodedSlash);
+    let error = namespace
+        .drop_table(DropTableRequest {
+            id: Some(table_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::NotSupported { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("encoded slash"));
+    assert_eq!(
+        std::fs::read(directory.join("data")).unwrap(),
+        b"keep this object"
+    );
+
+    let reopened = DirectoryNamespaceBuilder::new(root_uri)
+        .session(session)
+        .dir_listing_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let described = reopened.describe_table(describe).await.unwrap();
+    assert_eq!(described.location, expected_location);
+    *behavior.lock().unwrap() = None;
+    reopened
+        .drop_table(DropTableRequest {
+            id: Some(table_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!directory.exists());
 }
 
 async fn create_named_dir_table(namespace: &DirectoryNamespace, name: &str) {

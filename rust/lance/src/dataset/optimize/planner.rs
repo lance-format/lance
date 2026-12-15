@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 use lance_table_runtime::optimize as runtime;
 use serde::{Deserialize, Serialize};
 
@@ -171,6 +171,29 @@ impl DefaultCompactionPlanner {
     pub fn new(options: CompactionOptions) -> Result<Self> {
         Ok(Self {
             inner: runtime::DefaultCompactionPlanner::new(options)?,
+        })
+    }
+
+    /// Repack one eligible V2 file per fragment to reclaim dead columns.
+    /// Whole-fragment rewrites take precedence. Reclamation requires a scope
+    /// that allows repacks and a mode that allows re-encoding.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// use lance::dataset::optimize::{
+    ///     CompactionOptions, CompactionScope, DefaultCompactionPlanner, compact_files_with_planner,
+    /// };
+    /// # async fn reclaim(dataset: &mut Dataset) -> Result<()> {
+    /// let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+    ///     scope: CompactionScope::RepackColumns,
+    ///     ..Default::default()
+    /// })?;
+    /// compact_files_with_planner(dataset, None, &planner).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn new_with_reclaim_dead_columns(options: CompactionOptions) -> Result<Self> {
+        Ok(Self {
+            inner: runtime::DefaultCompactionPlanner::new_with_reclaim_dead_columns(options)?,
         })
     }
 

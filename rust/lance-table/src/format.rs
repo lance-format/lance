@@ -13,6 +13,7 @@ pub mod key_existence;
 mod manifest;
 pub mod overlay;
 mod row_ids;
+mod schema_evolution;
 pub mod storage_contract;
 mod transaction;
 
@@ -25,20 +26,24 @@ pub use clustering::{
 };
 pub use fragment::*;
 pub use index::{
-    IndexDetailsType, IndexFile, IndexMetadata, index_details_are_row_addrs,
-    index_details_type_name, index_metadata_codec, list_index_files_with_sizes,
+    IndexDetailsCapabilities, IndexDetailsType, IndexFile, IndexMetadata,
+    index_details_are_row_addrs, index_details_type_name, index_metadata_codec,
+    list_index_files_with_sizes, register_plugin_details_capabilities_lookup,
 };
 
 pub(crate) use manifest::pb_manifest_without_fragments;
 pub use manifest::{
     BasePath, DETACHED_VERSION_MASK, DataStorageFormat, Manifest, ManifestBuildConfig,
-    SelfDescribingFileReader, WriterVersion, is_detached_version,
+    STAGED_VERSION, SelfDescribingFileReader, WriterVersion, is_detached_version,
     populate_manifest_schema_dictionaries,
 };
 pub use row_ids::{
     ExternalFile, InlineRowIds, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowIdMeta,
 };
+#[doc(hidden)]
+pub use schema_evolution::apply_column_metadata_alteration;
+pub use schema_evolution::{ColumnAlteration, plan_drop_columns, plan_metadata_alter_columns};
 pub use transaction::{Transaction, operation_may_change_schema};
 
 use lance_core::{Error, Result};

@@ -4,6 +4,7 @@
 import gc
 import importlib
 import io
+import pickle
 import queue
 import random
 import shutil
@@ -289,6 +290,15 @@ def test_blob_read_from_binary():
             assert f.read() in values[i]
 
 
+def test_blob_read_from_binary_with_nulls():
+    for blob_type in [pa.binary(), pa.large_binary()]:
+        values = pa.array([b"foo", None, b""], type=blob_type)
+        files = list(BlobColumn(values))
+        assert files[1] is None
+        assert files[0].read() == b"foo"
+        assert files[2].read() == b""
+
+
 def test_blob_reject_invalid_col():
     values = pa.array([1, 2, 3])
     with pytest.raises(ValueError, match="Expected a binary array"):
@@ -506,7 +516,53 @@ def dataset_with_mixed_blob_v2(tmp_path):
         max_rows_per_group=2,
     )
     assert len(dataset.get_fragments()) == 3
+    with pytest.raises(
+        (ValueError, OSError), match="allow_external_blob_outside_bases"
+    ):
+        lance.dataset(dataset.uri).to_table(blob_handling="all_binary")
+    dataset = lance.dataset(
+        dataset.uri, read_params={"allow_external_blob_outside_bases": True}
+    )
     return dataset, payloads
+
+
+@pytest.mark.parametrize("namespace", [False, True], ids=["uri", "namespace"])
+def test_external_blob_read_opt_in_survives_reopen(tmp_path, namespace):
+    source = tmp_path / "sample.bin"
+    source.write_bytes(b"shared")
+    uri = tmp_path / "dataset.lance"
+    table = pa.table({"blob": lance.blob_array([source.as_uri()])})
+    written = lance.write_dataset(
+        table, uri, data_storage_version="2.2", allow_external_blob_outside_bases=True
+    )
+    with pytest.raises(
+        (ValueError, OSError), match="allow_external_blob_outside_bases"
+    ):
+        written.to_table(blob_handling="all_binary")
+    read_params = {"allow_external_blob_outside_bases": True}
+    if namespace:
+        from lance_namespace import DescribeTableResponse, LanceNamespace
+
+        class FixtureNamespace(LanceNamespace):
+            def namespace_id(self):
+                return "blob-read-fixture"
+
+            def describe_table(self, request):
+                return DescribeTableResponse(location=str(uri))
+
+        opened = lance.dataset(
+            namespace_client=FixtureNamespace(),
+            table_id=["sample"],
+            read_params=read_params,
+        )
+        state = opened.checkout_version(1).__getstate__()
+        restored = type(opened).__deserialize__(*state)
+    else:
+        opened = lance.dataset(uri, read_params=read_params)
+        restored = pickle.loads(pickle.dumps(opened.checkout_version(1)))
+    assert restored.to_table(blob_handling="all_binary")["blob"].to_pylist() == [
+        b"shared"
+    ]
 
 
 def test_blob_files(dataset_with_blobs):
@@ -1676,6 +1732,10 @@ def test_empty_external_object_without_range(tmp_path, mode):
         allow_external_blob_outside_bases=mode == "reference",
     )
 
+    if mode == "reference":
+        dataset = lance.dataset(
+            dataset.uri, read_params={"allow_external_blob_outside_bases": True}
+        )
     with dataset.take_blobs("blob", indices=[0])[0] as blob:
         assert blob.read() == b""
 
@@ -2071,6 +2131,7 @@ def test_blob_extension_write_external(tmp_path):
         data_storage_version="2.2",
         allow_external_blob_outside_bases=True,
     )
+    ds = lance.dataset(ds.uri, read_params={"allow_external_blob_outside_bases": True})
 
     blob = ds.take_blobs("blob", indices=[0])[0]
     assert blob.size() == 5
@@ -2981,7 +3042,10 @@ def test_blob_extension_write_fragments_external_outside_base_allowed(tmp_path):
         external_blob_mode="reference",
         allow_external_blob_outside_bases=True,
     )
-    ds = _commit_blob_fragments(dataset_uri, table.schema, fragments)
+    _commit_blob_fragments(dataset_uri, table.schema, fragments)
+    ds = lance.dataset(
+        dataset_uri, read_params={"allow_external_blob_outside_bases": True}
+    )
 
     blob = ds.take_blobs("blob", indices=[0])[0]
     assert blob.size() == 5
@@ -3005,7 +3069,10 @@ def test_blob_extension_write_fragments_transaction_external_outside_base_allowe
         external_blob_mode="reference",
         allow_external_blob_outside_bases=True,
     )
-    ds = lance.LanceDataset.commit(dataset_uri, transaction)
+    lance.LanceDataset.commit(dataset_uri, transaction)
+    ds = lance.dataset(
+        dataset_uri, read_params={"allow_external_blob_outside_bases": True}
+    )
 
     blob = ds.take_blobs("blob", indices=[0])[0]
     assert blob.size() == 5
@@ -3140,6 +3207,7 @@ def test_blob_extension_write_external_slice(tmp_path):
         data_storage_version="2.2",
         allow_external_blob_outside_bases=True,
     )
+    ds = lance.dataset(ds.uri, read_params={"allow_external_blob_outside_bases": True})
 
     blobs = ds.take_blobs("blob", indices=[0, 1, 2])
     assert len(blobs) == len(payloads)

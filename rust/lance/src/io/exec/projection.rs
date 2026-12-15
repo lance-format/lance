@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema};
 use datafusion::config::ConfigOptions;
@@ -14,6 +17,8 @@ use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_functions::core::named_struct::NamedStructFunc;
 use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+use lance_core::datatypes::BlobV2Layout;
 
 fn get_field_func() -> Arc<ScalarUDF> {
     static GET_FIELD_FUNC: OnceLock<Arc<ScalarUDF>> = OnceLock::new();
@@ -53,6 +58,146 @@ pub fn project(input: Arc<dyn ExecutionPlan>, projection: &ArrowSchema) -> Resul
     // schema is the one asked for. `UnionExec` relabels any input whose schema,
     // metadata included, differs from the union's.
     ProjectionExec::try_new_with_schema_metadata(exprs, input, projection)
+}
+
+// Only allocate a new Fields when at least one child changes.
+fn map_fields(
+    fields: &Fields,
+    mut update: impl FnMut(&FieldRef) -> Option<FieldRef>,
+) -> Option<Fields> {
+    let mut changed = None;
+    for (index, field) in fields.iter().enumerate() {
+        if let Some(output) = update(field) {
+            changed.get_or_insert_with(|| fields.to_vec())[index] = output;
+        }
+    }
+    changed.map(Fields::from)
+}
+
+fn item_field(data_type: &DataType) -> Option<&FieldRef> {
+    match data_type {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => Some(f),
+        _ => None,
+    }
+}
+
+fn map_item(
+    data_type: &DataType,
+    update: impl FnOnce(&FieldRef) -> Option<FieldRef>,
+) -> Option<DataType> {
+    match data_type {
+        DataType::List(f) => Some(DataType::List(update(f)?)),
+        DataType::LargeList(f) => Some(DataType::LargeList(update(f)?)),
+        DataType::ListView(f) => Some(DataType::ListView(update(f)?)),
+        DataType::LargeListView(f) => Some(DataType::LargeListView(update(f)?)),
+        DataType::FixedSizeList(f, n) => Some(DataType::FixedSizeList(update(f)?, *n)),
+        DataType::Map(f, sorted) => Some(DataType::Map(update(f)?, *sorted)),
+        _ => None,
+    }
+}
+
+/// Restore annotations on the fields still present after a scan or an optimizer
+/// rewrite, including fields inside structs and lists. Keep the input column order.
+pub fn with_field_metadata(
+    input: Arc<dyn ExecutionPlan>,
+    original: &ArrowSchema,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    fn align_fields(fields: &Fields, original: &Fields) -> Option<Fields> {
+        let mut by_name = HashMap::with_capacity(original.len());
+        for field in original {
+            by_name.entry(field.name()).or_insert(field);
+        }
+        map_fields(fields, |field| {
+            align_field(field, by_name.get(field.name())?)
+        })
+    }
+    fn align_field(field: &FieldRef, original: &FieldRef) -> Option<FieldRef> {
+        let nested = match (field.data_type(), original.data_type()) {
+            (DataType::Struct(fields), DataType::Struct(source)) => {
+                align_fields(fields, source).map(DataType::Struct)
+            }
+            (input, source) => map_item(input, |child| align_field(child, item_field(source)?)),
+        };
+        if nested.is_none() && field.metadata() == original.metadata() {
+            return None;
+        }
+        let mut output = field
+            .as_ref()
+            .clone()
+            .with_metadata(original.metadata().clone());
+        if let Some(nested) = nested {
+            output = output.with_data_type(nested);
+        }
+        Some(Arc::new(output))
+    }
+    match align_fields(input.schema().fields(), original.fields()) {
+        Some(fields) => project_field_layout(input, fields),
+        None => Ok(input),
+    }
+}
+
+/// Remove write-side Blob extension annotations from descriptors presented to Arrow consumers.
+pub fn arrow_descriptor_fields(fields: &Fields) -> Option<Fields> {
+    fn output_field(field: &FieldRef) -> Option<FieldRef> {
+        let data_type = match field.data_type() {
+            DataType::Struct(children)
+                if field.extension_type_name() == Some(BLOB_V2_EXT_NAME)
+                    && BlobV2Layout::classify(children) == Some(BlobV2Layout::Descriptor) =>
+            {
+                let mut output = field.as_ref().clone();
+                output.metadata_mut().remove(ARROW_EXT_NAME_KEY);
+                output.metadata_mut().remove(ARROW_EXT_META_KEY);
+                return Some(Arc::new(output));
+            }
+            DataType::Struct(fields) => DataType::Struct(arrow_descriptor_fields(fields)?),
+            data_type => map_item(data_type, output_field)?,
+        };
+        Some(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+    }
+
+    map_fields(fields, output_field)
+}
+
+/// Strip planning-only extension metadata after evaluating the SQL expressions.
+pub fn export_blob_descriptors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    match arrow_descriptor_fields(input.schema().fields()) {
+        Some(fields) => project_field_layout(input, fields),
+        None => Ok(input),
+    }
+}
+
+// Top-level metadata is carried by the projection schema. Nested metadata is
+// part of the Arrow data type, so the projected arrays must be retyped too.
+fn project_field_layout(
+    input: Arc<dyn ExecutionPlan>,
+    fields: Fields,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let output = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
+    let columns = output
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let mut column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+            if field.data_type() != schema.field(index).data_type() {
+                column = datafusion_physical_expr::expressions::cast(
+                    column,
+                    &schema,
+                    field.data_type().clone(),
+                )?;
+            }
+            Ok((column, field.name().clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        columns, input, &output,
+    )?))
 }
 
 fn selection_as_expr(

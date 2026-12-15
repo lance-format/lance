@@ -12,7 +12,6 @@ use arrow_array::{
     cast::AsArray, types::Int64Type,
 };
 use arrow_schema::{DataType, Field, Schema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use lance::Dataset;
@@ -25,6 +24,7 @@ use lance::dataset::optimize::{
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_core::Error as LanceError;
+use lance_derive::async_trait;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_io::object_store::{
     ObjectStore as LanceObjectStore, ObjectStoreParams, WrappingObjectStore,

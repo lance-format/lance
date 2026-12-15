@@ -16,9 +16,10 @@ use lance::dataset::{
     index::DatasetIndexRemapperOptions,
     optimize::{
         CompactionCommitError, CompactionMetrics, CompactionMode, CompactionOptions,
-        CompactionPhaseOutcome, CompactionPlan, CompactionScope, CompactionTask,
-        CompactionTaskKind, RewriteResult, SourceBudgetMode, commit_compaction_with_outcome,
-        compact_files, plan_compaction,
+        CompactionPhaseOutcome, CompactionPlan, CompactionPlanningResult, CompactionScope,
+        CompactionTask, CompactionTaskKind, DefaultCompactionPlanner, RewriteResult,
+        SourceBudgetMode, commit_compaction_with_outcome, compact_files,
+        compact_files_with_planner,
     },
 };
 use pyo3::{exceptions::PyNotImplementedError, pyclass::CompareOp, types::PyTuple};
@@ -28,9 +29,10 @@ use super::*;
 fn parse_compaction_options(
     options: &Bound<'_, PyDict>,
     config: &std::collections::HashMap<String, String>,
-) -> PyResult<CompactionOptions> {
+) -> PyResult<(CompactionOptions, bool)> {
     let mut opts = CompactionOptions::from_dataset_config(config)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let mut reclaim_dead_columns = false;
 
     for (key, value) in options.into_iter() {
         let key: String = key.extract()?;
@@ -112,6 +114,9 @@ fn parse_compaction_options(
             "max_data_files_per_fragment" => {
                 opts.max_data_files_per_fragment = extract_in_range(&key, &value)?;
             }
+            "reclaim_dead_columns" => {
+                reclaim_dead_columns = extract_in_range(&key, &value)?;
+            }
             "scope" => {
                 let scope: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(scope) = scope {
@@ -128,7 +133,7 @@ fn parse_compaction_options(
         }
     }
 
-    Ok(opts)
+    Ok((opts, reclaim_dead_columns))
 }
 
 pub(crate) fn unwrap_dataset(dataset: Bound<PyAny>) -> PyResult<Bound<Dataset>> {
@@ -581,6 +586,22 @@ impl PyRewriteResult {
     }
 }
 
+fn plan_compaction(
+    dataset: Bound<PyAny>,
+    options: Bound<PyAny>,
+) -> PyResult<CompactionPlanningResult> {
+    let dataset = Arc::clone(&unwrap_dataset(dataset)?.borrow().ds);
+    let (opts, reclaim_dead_columns) =
+        parse_compaction_options(options.cast::<PyDict>()?, &dataset.manifest.config)?;
+    let planner = if reclaim_dead_columns {
+        DefaultCompactionPlanner::new_with_reclaim_dead_columns(opts).infer_error()?
+    } else {
+        DefaultCompactionPlanner::new(opts).map_err(|err| PyIOError::new_err(err.to_string()))?
+    };
+    rt().block_on(None, planner.plan_with_budget(&dataset))?
+        .map_err(|err| PyIOError::new_err(err.to_string()))
+}
+
 /// File compaction operation.
 ///
 /// To run with multiple threads in a single process, just use :py:meth:`execute()`.
@@ -621,10 +642,20 @@ impl PyCompaction {
         // aren't holding the GIL while blocking the thread on the operation.
         let options = options.cast::<PyDict>()?;
         let config = dataset.ds.manifest.config.clone();
-        let opts = parse_compaction_options(options, &config)?;
+        let (opts, reclaim_dead_columns) = parse_compaction_options(options, &config)?;
         let mut new_ds = dataset.ds.as_ref().clone();
-        let fut = compact_files(&mut new_ds, opts, None);
-        let result = rt().block_on(None, fut);
+        let result = if reclaim_dead_columns {
+            let remapper = Arc::new(DatasetIndexRemapperOptions::default());
+            let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(opts)
+                .infer_error()?
+                .with_index_remapper(remapper.as_ref());
+            rt().block_on(
+                None,
+                compact_files_with_planner(&mut new_ds, Some(remapper), &planner),
+            )
+        } else {
+            rt().block_on(None, compact_files(&mut new_ds, opts, None))
+        };
         // A run that rewrites and repacks commits them separately. If the
         // repack commit fails or is interrupted, `new_ds` is at the rewrite's
         // version, which has landed.
@@ -653,19 +684,47 @@ impl PyCompaction {
     /// CompactionPlan
     #[staticmethod]
     pub fn plan(dataset: Bound<PyAny>, options: Bound<PyAny>) -> PyResult<PyCompactionPlan> {
-        let dataset = unwrap_dataset(dataset)?;
-        let dataset = dataset.borrow().clone();
-        // Make sure we parse the options within a scoped GIL context, so we
-        // aren't holding the GIL while blocking the thread on the operation.
-        let options = options.cast::<PyDict>()?;
-        let config = dataset.ds.manifest.config.clone();
-        let opts = parse_compaction_options(options, &config)?;
-        let plan = rt()
-            .block_on(None, async move {
-                plan_compaction(dataset.ds.as_ref(), &opts).await
-            })?
-            .map_err(|err| PyIOError::new_err(err.to_string()))?;
-        Ok(PyCompactionPlan(plan))
+        Ok(PyCompactionPlan(plan_compaction(dataset, options)?.plan))
+    }
+
+    /// Plan compaction and report which tasks fit the source budgets.
+    ///
+    /// Returns a :py:class:`lance.optimize.CompactionPlanningResult` containing
+    /// the usual worker plan and a source-budget summary from the same pass.
+    /// A scheduler can read the minimum row budget for a blocked first task:
+    ///
+    /// .. code-block:: python
+    ///
+    ///     result = Compaction.plan_with_budget(ds, {"max_source_rows": 500_000})
+    ///     budget = result.source_budget
+    ///     if budget.is_blocked and "rows" in budget.limiting_budgets:
+    ///         print(budget.next_task_source_rows)
+    #[staticmethod]
+    pub fn plan_with_budget<'py>(
+        py: Python<'py>,
+        dataset: Bound<PyAny>,
+        options: Bound<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let result = plan_compaction(dataset, options)?;
+        let summary = result.source_budget;
+        let module = py.import("lance.optimize")?;
+        let limits = pythonize::pythonize(py, &summary.limiting_budgets)?;
+        let budget = module.getattr("SourceBudgetSummary")?.call1((
+            summary.candidate_tasks,
+            summary.selected_tasks,
+            summary.selected_source_rows,
+            summary.selected_source_fragments,
+            summary.selected_source_bytes,
+            summary.next_task_source_rows,
+            summary.next_task_source_fragments,
+            summary.next_task_source_bytes,
+            limits.cast::<PyList>()?.to_tuple(),
+            summary.is_blocked(),
+            summary.budget_exhausted(),
+        ))?;
+        module
+            .getattr("CompactionPlanningResult")?
+            .call1((PyCompactionPlan(result.plan), budget))
     }
 
     /// Commit a compaction operation.
@@ -711,7 +770,7 @@ impl PyCompaction {
         let dataset = dataset_ref.borrow().clone();
         let config = dataset.ds.manifest.config.clone();
         let opts = match options {
-            Some(ref dict) => parse_compaction_options(dict, &config)?,
+            Some(ref dict) => parse_compaction_options(dict, &config)?.0,
             None => CompactionOptions::default(),
         };
         let rewrites: Vec<RewriteResult> = rewrites.into_iter().map(|r| r.0).collect();

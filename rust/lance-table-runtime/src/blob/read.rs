@@ -41,7 +41,7 @@ impl Table {
     /// ```
     pub fn read_blobs(&self, column: impl AsRef<str>) -> Result<ReadBlobsBuilder> {
         let column = column.as_ref();
-        let field_id = validate_blob_column(self, column)?;
+        let field_id = validate_blob_column(self.schema(), column)?;
         Ok(ReadBlobsBuilder::new(
             Arc::new(self.clone()),
             column.to_string(),

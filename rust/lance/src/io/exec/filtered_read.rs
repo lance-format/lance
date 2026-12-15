@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 mod budgeted;
+mod filter;
 mod opened_fragment;
 mod read_schemas;
 mod row_stream;
 
 use budgeted::SharedUnits;
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
+#[cfg(test)]
+pub(crate) use row_stream::GatherProbe;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -53,10 +56,11 @@ use lance_arrow::{DataTypeExt, RecordBatchExt};
 use lance_core::datatypes::{Field, OnMissing, Schema as LanceSchema, format_field_path_minimal};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::futures::FinallyStreamExt;
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
-    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
+    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection, is_system_column,
 };
 use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::planner::Planner;
@@ -65,12 +69,12 @@ use lance_datafusion::utils::{
     RANGES_SCANNED_METRIC, READ_BUDGET_WAIT_TIME_METRIC, ROWS_SCANNED_METRIC,
     TASK_WAIT_TIME_METRIC,
 };
-use lance_file::reader::{FileReaderOptions, ReadEstimate};
+use lance_file::reader::{FileReaderOptions, ReadEstimates};
 use lance_index::scalar::expression::FilterPlan;
 use lance_io::object_store::{
     METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter,
 };
-use lance_io::read_budget::{BudgetReader, QueryId};
+use lance_io::read_budget::BudgetReader;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::{
     IndexExprResult, RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps, bitmap_to_ranges,
@@ -88,7 +92,7 @@ use tracing::{Instrument, instrument};
 use crate::Dataset;
 use crate::dataset::blob::{BlobMaterializationContext, MaterializedBlobBatch};
 use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
-use crate::dataset::fragment_slice::validate_physical_rows;
+use crate::dataset::fragment_slice::{has_repeated_fragment_ids, validate_physical_rows};
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size,
 };
@@ -98,16 +102,20 @@ use read_schemas::FragmentReadSchemas;
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
 use super::read_budget::{
-    self, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
+    self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
+    UnitSplitter,
 };
-use super::scalar_index::ScalarIndexExec;
+use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::{
-    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
+    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, query_read_budget,
+    schema_fixes_width,
 };
 
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
     futures::future::BoxFuture<'static, Result<Vec<MaterializedBlobBatch>>>;
+
+const INLINE_FILTER_MAX_ROWS: usize = 4096;
 fn public_blob_v2_binary_projection_schema(projection: &Projection) -> SchemaRef {
     let schema = projection.to_schema();
     let schema = crate::dataset::blob::public_blob_v2_binary_output_schema(&schema);
@@ -322,6 +330,7 @@ pub struct FilteredReadGlobalMetrics {
     ranges_scanned: Count,
     rows_scanned: Count,
     io_metrics: IoMetrics,
+    scoped_io_stats: Option<Arc<dyn IoStatsRecorder>>,
 }
 
 impl FilteredReadGlobalMetrics {
@@ -331,6 +340,7 @@ impl FilteredReadGlobalMetrics {
             ranges_scanned: metrics.new_count(RANGES_SCANNED_METRIC, 0),
             rows_scanned: metrics.new_count(ROWS_SCANNED_METRIC, 0),
             io_metrics: IoMetrics::new(metrics, 0),
+            scoped_io_stats: None,
         }
     }
 }
@@ -1852,31 +1862,6 @@ impl FilteredReadStream {
         }
     }
 
-    fn wrap_with_filter(
-        batch_fut: MaterializedReadBatchFut,
-        filter: Option<Arc<dyn PhysicalExpr>>,
-        output_schema: SchemaRef,
-    ) -> Result<MaterializedReadBatchFut> {
-        if let Some(filter) = filter {
-            Ok(batch_fut
-                .map(move |batch| {
-                    let batch = batch?;
-                    let filtered =
-                        datafusion_physical_plan::filter::batch_filter(batch.batch(), &filter)
-                            .map_err(|e| {
-                                Error::execution(format!(
-                                    "Error applying filter expression to batch: {e}"
-                                ))
-                            })?;
-                    // Drop any fields loaded purely for the purpose of applying the filter
-                    Ok(batch.with_batch(filtered.project_by_schema(output_schema.as_ref())?))
-                })
-                .boxed())
-        } else {
-            Ok(batch_fut)
-        }
-    }
-
     fn apply_soft_limit<S>(
         stream: S,
         limit: u64,
@@ -2039,12 +2024,15 @@ fn projected_column_names(projection: &Projection) -> Vec<String> {
 /// Options for a filtered read.
 #[derive(Debug, Clone)]
 pub struct FilteredReadOptions {
+    scoped_io_stats: Option<Arc<dyn IoStatsRecorder>>,
     /// A terminal ranked page may attach columns in storage or completion order.
     pub(crate) unordered_row_stream: bool,
     /// Upper bound on already selected, reorderable search hits, when known.
     pub(crate) selected_page_rows: Option<usize>,
     #[cfg(test)]
     decode_probe: Option<Arc<row_stream::DecodeProbe>>,
+    #[cfg(test)]
+    gather_probe: Option<Arc<row_stream::GatherProbe>>,
     /// The range of rows to read before applying the filter.
     pub scan_range_before_filter: Option<Range<u64>>,
     /// The range of rows to read after applying the filter.
@@ -2146,10 +2134,13 @@ impl FilteredReadOptions {
 
     pub fn new(projection: Projection) -> Self {
         Self {
+            scoped_io_stats: None,
             unordered_row_stream: false,
             selected_page_rows: None,
             #[cfg(test)]
             decode_probe: None,
+            #[cfg(test)]
+            gather_probe: None,
             scan_range_before_filter: None,
             scan_range_after_filter: None,
             with_deleted_rows: false,
@@ -2171,6 +2162,12 @@ impl FilteredReadOptions {
                 get_num_compute_intensive_cpus(),
             ),
         }
+    }
+
+    /// Attribute row-stream file reads to the enclosing operation.
+    pub(crate) fn with_row_stream_io_stats(mut self, io_stats: Arc<dyn IoStatsRecorder>) -> Self {
+        self.scoped_io_stats = Some(io_stats);
+        self
     }
 
     fn with_fragment_id_schema(&self, schema: SchemaRef) -> SchemaRef {
@@ -2508,6 +2505,7 @@ impl FilteredReadOptions {
 pub struct FilteredReadExec {
     dataset: Arc<Dataset>,
     options: FilteredReadOptions,
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     /// Cached from the output schema and dataset blob metadata at construction.
     bytes_per_row: Option<f64>,
     materialization_context: Arc<BlobMaterializationContext>,
@@ -2622,14 +2620,10 @@ impl FilteredReadInternalPlan {
 }
 
 impl FilteredReadExec {
-    /// Create a new filtered read
-    /// Carries this node's width onto `rebuilt`, when the two report the same
-    /// schema.
-    ///
-    /// `try_new` seeds the width from the schema alone, so every rebuild -- a
-    /// limit pushed down, a child rewritten -- would otherwise discard what an
-    /// earlier scan measured and fall back to no byte size at all.
-    fn carry_measured_width(&self, mut rebuilt: Self) -> Self {
+    // Rebuilt execution nodes keep read hints even when their new projection
+    // differs. Each hint is resolved against the fields actually read.
+    fn carry_read_estimates(&self, mut rebuilt: Self) -> Self {
+        rebuilt.decoded_column_widths = self.decoded_column_widths.clone();
         if rebuilt.schema() == self.schema() {
             rebuilt.bytes_per_row = self.bytes_per_row;
         }
@@ -2644,6 +2638,7 @@ impl FilteredReadExec {
         Self {
             dataset: self.dataset.clone(),
             options: self.options.clone(),
+            decoded_column_widths: self.decoded_column_widths.clone(),
             bytes_per_row: estimated_bytes_per_row(
                 self.schema().as_ref(),
                 self.dataset.schema(),
@@ -2656,6 +2651,30 @@ impl FilteredReadExec {
             plan: self.plan.clone(),
             running_stream: self.running_stream.clone(),
         }
+    }
+
+    /// Supply decoded column widths for this read's initial memory reservations.
+    /// The session read budget prefers measured file widths when available and
+    /// later uses decode feedback. A distributed caller sets the widths on the
+    /// executor before execution.
+    ///
+    /// ```
+    /// # use lance::dataset::scanner::DecodedColumnWidths;
+    /// # use lance::io::exec::filtered_read::FilteredReadExec;
+    /// # fn example(read: FilteredReadExec) -> lance::Result<FilteredReadExec> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// if let Some(field) = read.dataset().schema().field("payload") {
+    ///     widths.insert(field, 2048.0)?;
+    /// }
+    /// Ok(read.with_decoded_column_widths(widths))
+    /// # }
+    /// ```
+    pub fn with_decoded_column_widths(
+        mut self,
+        widths: impl Into<Arc<DecodedColumnWidths>>,
+    ) -> Self {
+        self.decoded_column_widths = Some(widths.into());
+        self
     }
 
     pub fn try_new(
@@ -2693,7 +2712,7 @@ impl FilteredReadExec {
             IndexExprResultWireFormat::ThreeVariant,
         ]
         .iter()
-        .any(|format| schema.fields() == format.schema().fields())
+        .any(|format| format.matches_schema(schema))
     }
 
     /// The input columns that carry through to the output: identity columns
@@ -2884,6 +2903,7 @@ impl FilteredReadExec {
             ),
             dataset,
             options,
+            decoded_column_widths: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             bytes_per_row,
@@ -2987,6 +3007,7 @@ impl FilteredReadExec {
             ),
             dataset,
             options,
+            decoded_column_widths: None,
             bytes_per_row,
             properties,
             running_stream: Arc::new(AsyncMutex::new(None)),
@@ -3055,6 +3076,7 @@ impl FilteredReadExec {
                         Error::internal("Index search did not yield any results".to_string())
                     })??;
                     let mut idx = EvaluatedIndex::try_from_arrow(&index_search_result)?;
+                    idx.index_result = finalize_to_row_addrs(&dataset, idx.index_result).await?;
                     // `overlay_block` is always constructed as a block list (see
                     // `Scanner::stale_rows_block_mask`), so `block_list()` is always `Some`.
                     if let Some(block_list) =
@@ -3160,6 +3182,7 @@ impl FilteredReadExec {
             .and_then(|o| o.batch_size_bytes);
         let metrics = self.metrics.clone();
         let index_input = self.input.row_set_plan().cloned();
+        let decoded_column_widths = self.decoded_column_widths.clone();
         let plan_cell = self.plan.clone();
         let materialization_context = self.materialization_context.clone();
         let single_partition = matches!(
@@ -3182,13 +3205,14 @@ impl FilteredReadExec {
                 )
                 .await
                 .map_err(|e| DataFusionError::External(e.into()))?;
-                let scan_budget = dataset.session.read_budget().map(|budget| {
+                let scan_budget = query_read_budget(&dataset.session, &context).map(|reader| {
                     ScanBudget::new(
-                        budget.reader(QueryId::of(&context)),
+                        reader,
                         super::budget_wait_time(
                             metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                         ),
                     )
+                    .with_decoded_column_widths(decoded_column_widths)
                 });
                 let new_running_stream = FilteredReadStream::try_new(
                     dataset,
@@ -3288,24 +3312,17 @@ impl FilteredReadExec {
             || options.physical_row_addr_prefilter.is_some()
             || options.overlay_block.is_some()
             || options.with_deleted_rows
+            || options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
         {
             return Ok(None);
-        }
-        // Ranges are keyed by fragment ID. Two occurrences of the same fragment
-        // can require different slices, so leave that page to the outer limit.
-        if let Some(fragments) = &options.fragments {
-            let mut ids = HashSet::with_capacity(fragments.len());
-            if !fragments
-                .iter()
-                .all(|fragment| ids.insert(fragment.id as u32))
-            {
-                return Ok(None);
-            }
         }
 
         let options = options.clone().with_scan_range_after_filter(range)?;
         let read = Self::try_new(self.dataset.clone(), options, self.index_input().cloned())?;
-        Ok(Some(self.carry_measured_width(read)))
+        Ok(Some(self.carry_read_estimates(read)))
     }
 
     pub fn row_stream_input(&self) -> Option<&Arc<dyn ExecutionPlan>> {
@@ -3326,7 +3343,7 @@ impl FilteredReadExec {
         if let Some(plan) = self.plan.get() {
             let _ = read.plan.set(plan.clone());
         }
-        Ok(read)
+        Ok(self.carry_read_estimates(read))
     }
 
     /// Return the pre-computed plan if one exists, without triggering initialization.
@@ -3340,7 +3357,7 @@ impl FilteredReadExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let query = QueryId::of(&context);
+        let budget_reader = query_read_budget(&self.dataset.session, &context);
         let input_stream = source.plan.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let source = source.clone();
@@ -3366,6 +3383,7 @@ impl FilteredReadExec {
         let materialization_context = self.materialization_context.clone();
 
         let options = self.options.clone();
+        let decoded_column_widths = self.decoded_column_widths.clone();
         let lazy_stream = futures::stream::once(async move {
             if let Some(rows) = &options.physical_row_addr_prefilter {
                 validate_physical_rows(&dataset, rows).await?;
@@ -3378,7 +3396,8 @@ impl FilteredReadExec {
                 &metrics,
                 partition,
                 materialization_context,
-                query,
+                budget_reader,
+                decoded_column_widths,
             ));
             Ok::<_, DataFusionError>(row_stream_read.apply(input_stream, fixed_row_limit))
         })
@@ -3441,13 +3460,15 @@ impl RowStreamRead {
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
         materialization_context: Arc<BlobMaterializationContext>,
-        query: QueryId,
+        budget_reader: Option<BudgetReader>,
+        decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     ) -> Self {
         let scan_scheduler =
             FilteredReadStream::make_scan_scheduler(&dataset, &source.read_options);
         let base_schedulers =
             FilteredReadStream::make_base_schedulers(&dataset, &source.read_options);
-        let dataset_budget = dataset.session.read_budget().cloned();
+        let mut global_metrics = FilteredReadGlobalMetrics::new(metrics);
+        global_metrics.scoped_io_stats = source.read_options.scoped_io_stats.clone();
         Self {
             dataset,
             source,
@@ -3457,16 +3478,17 @@ impl RowStreamRead {
             base_schedulers,
             materialization_context,
             stable_row_id_fragments: OnceCell::new(),
-            global_metrics: Arc::new(FilteredReadGlobalMetrics::new(metrics)),
+            global_metrics: Arc::new(global_metrics),
             baseline_metrics: BaselineMetrics::new(metrics, partition),
             // `collect_all` gathers each batch's whole read before returning it.
-            scan_budget: dataset_budget.map(|budget| {
+            scan_budget: budget_reader.map(|reader| {
                 ScanBudget::whole_read(
-                    budget.reader(query),
+                    reader,
                     super::budget_wait_time(
                         metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                     ),
                 )
+                .with_decoded_column_widths(decoded_column_widths)
             }),
         }
     }
@@ -3925,53 +3947,6 @@ impl RowStreamRead {
             None => attached,
         })
     }
-
-    async fn execute_batch(
-        self: Arc<Self>,
-        batch: RecordBatch,
-        batch_index: u32,
-        admission: crate::dataset::blob::BlobMaterializationAdmission,
-        decode_parallelism: usize,
-    ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
-        if batch.num_rows() == 0 {
-            return Ok(vec![MaterializedBlobBatch::unreserved(
-                RecordBatch::new_empty(self.output_schema.clone()),
-            )]);
-        }
-        let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
-        let read = self.planned_read(internal_plan, options, batch_index)?;
-        let read_batches = read.collect_all(decode_parallelism).await?;
-        let read_data = MaterializedBlobBatch::concat(&read.output_schema, read_batches)?;
-        let attached = self.attach_columns(batch, read_data)?;
-        let batch_size_bytes = self
-            .source
-            .read_options
-            .file_reader_options
-            .as_ref()
-            .and_then(|o| o.batch_size_bytes);
-        let result = if let Some(output_schema) = &self.source.materialization_output_schema {
-            let (batch, reservations) = attached.into_parts();
-            reservations.into_iter().fold(
-                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                    &self.dataset,
-                    output_schema,
-                    batch,
-                    &self.materialization_context,
-                    admission,
-                )
-                .await?,
-                MaterializedBlobBatch::with_reservation,
-            )
-        } else {
-            drop(admission);
-            attached
-        };
-        if let Some(budget) = batch_size_bytes {
-            Ok(result.split_by_bytes((budget * 2) as usize)?)
-        } else {
-            Ok(vec![result])
-        }
-    }
 }
 
 /// Align `read_data` rows back to a keyed batch's row order and merge the
@@ -4040,13 +4015,18 @@ pub fn attach_read_columns(
 impl DisplayAs for FilteredReadExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if let RowSelector::RowStream(source) = &self.input {
-            let columns = source
-                .new_fields_schema
-                .fields
-                .iter()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut columns = projected_column_names(&source.read_options.projection);
+            // The internal projection can include the input key for row alignment.
+            // Show the system columns from the schema of newly read fields.
+            columns.extend(
+                source
+                    .new_fields_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| is_system_column(field.name()))
+                    .map(|field| field.name().clone()),
+            );
+            let columns = columns.join(", ");
             let order = if self.options.unordered_row_stream {
                 ", output_order=unspecified"
             } else {
@@ -4376,7 +4356,7 @@ impl ExecutionPlan for FilteredReadExec {
             let child = children.into_iter().next();
             let rebuilt = Self::try_new(self.dataset.clone(), self.options.clone(), child)
                 .map_err(|e| DataFusionError::External(e.into()))?;
-            Ok(Arc::new(self.carry_measured_width(rebuilt)))
+            Ok(Arc::new(self.carry_read_estimates(rebuilt)))
         }
     }
 
@@ -4479,39 +4459,45 @@ impl ExecutionPlan for FilteredReadExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let options = &self.options;
         if self.row_stream_input().is_some() {
             return None;
         }
         // TODO: Support multiple partitions in the future by coordinating limits across partitions
         if matches!(
-            self.options.threading_mode,
+            options.threading_mode,
             FilteredReadThreadingMode::MultiplePartitions(_)
         ) {
             return None;
         }
         let limit = limit?;
 
-        if self.dataset.manifest.uses_stable_row_ids() {
+        if self.dataset.manifest.uses_stable_row_ids()
+            || options
+                .fragments
+                .as_ref()
+                .is_some_and(|fragments| has_repeated_fragment_ids(fragments))
+        {
             return None;
         }
 
-        let mut updated_options = self.options.clone();
+        let mut updated_options = options.clone();
 
-        if self.options.full_filter.is_none() && self.options.refine_filter.is_none() {
+        if options.full_filter.is_none() && options.refine_filter.is_none() {
             // A before-filter range trims raw scan positions, which is only valid for
             // an unindexed full scan. With an index_input (e.g. an external row mask or
             // a scalar-index result) the rows are selected by that input, so a pre-range
             // would apply before selection and keep the wrong rows; leave the limit to a
             // node above the read instead.
-            if self.options.scan_range_before_filter.is_some()
-                || self.options.physical_row_addr_prefilter.is_some()
+            if options.scan_range_before_filter.is_some()
+                || options.physical_row_addr_prefilter.is_some()
                 || self.index_input().is_some()
             {
                 return None;
             }
             updated_options.scan_range_before_filter = Some(0..(limit as u64));
         } else {
-            if self.options.scan_range_after_filter.is_some() {
+            if options.scan_range_after_filter.is_some() {
                 return None;
             }
             updated_options.scan_range_after_filter = Some(0..(limit as u64));
@@ -4522,7 +4508,7 @@ impl ExecutionPlan for FilteredReadExec {
             updated_options,
             self.input.row_set_plan().cloned(),
         ) {
-            Ok(exec) => Some(Arc::new(self.carry_measured_width(exec))),
+            Ok(exec) => Some(Arc::new(self.carry_read_estimates(exec))),
             Err(e) => {
                 log::warn!(
                     "Failed to create FilteredReadExec for {} with fetch limit: {}",
@@ -4569,7 +4555,7 @@ mod tests {
         scalar::{ScalarIndexParams, expression::create_filter_plan},
     };
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
     use tracing_subscriber::{
         Layer,
@@ -5277,10 +5263,14 @@ mod tests {
     /// Pruning must use the upper bound of an inexact result. The lower bound alone contains row
     /// 3, while row 13 is only a possible match in the upper bound and must still be read.
     #[rstest]
-    #[case::address(false)]
-    #[case::stable(true)]
+    #[case::address(false, MaskDomain::RowAddress)]
+    #[case::stable(true, MaskDomain::RowAddress)]
+    #[case::stable_ids(true, MaskDomain::RowId)]
     #[tokio::test]
-    async fn test_refined_index_prunes_from_upper_bound(#[case] uses_stable_row_ids: bool) {
+    async fn test_refined_index_prunes_from_upper_bound(
+        #[case] uses_stable_row_ids: bool,
+        #[case] domain: MaskDomain,
+    ) {
         let (_tmp_path, dataset) = metadata_pruning_dataset(uses_stable_row_ids).await;
 
         let mut fragments = dataset.fragments().as_ref().clone();
@@ -5288,17 +5278,16 @@ mod tests {
             fragment.physical_rows = None;
             fragment.files[0].path = "must-not-open.lance".to_string();
         }
-        // The index mask is always address-domain, regardless of whether the
-        // dataset uses stable row ids — only the physical read underneath cares
-        // about that distinction.
-        let candidate =
-            |fragment_id, offset| -> u64 { RowAddress::new_from_parts(fragment_id, offset).into() };
-        let definite_row = candidate(0, 3);
-        let possible_row = candidate(1, 3);
+        // Row 13 is at offset 3 in fragment 1.
+        let possible_row = match domain {
+            MaskDomain::RowAddress => RowAddress::new_from_parts(1, 3).into(),
+            MaskDomain::RowId => 13,
+        };
         let result = IndexExprResult::new(
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row])),
-            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([definite_row, possible_row])),
-        );
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3])),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3, possible_row])),
+        )
+        .with_domain(domain);
         let index_input = index_result_input(result, &fragments);
 
         let options =
@@ -9705,5 +9694,6 @@ mod tests {
     }
 
     mod deletion_scan;
+    mod filter_eval;
     mod open_cache;
 }

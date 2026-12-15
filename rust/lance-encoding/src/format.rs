@@ -318,16 +318,10 @@ impl ProtobufUtils {
 pub struct EncodingUtils {}
 
 impl EncodingUtils {
-    pub fn flat(
-        bits_per_value: u64,
-        values_compression: Option<metadata::BufferCompression>,
-    ) -> metadata::CompressiveEncoding {
+    pub fn flat(bits_per_value: u64) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
             compression: Some(metadata::compressive_encoding::Compression::Flat(
-                metadata::Flat {
-                    bits_per_value,
-                    data: values_compression,
-                },
+                metadata::Flat { bits_per_value },
             )),
         }
     }
@@ -356,30 +350,22 @@ impl EncodingUtils {
         }
     }
 
-    pub fn variable(
-        offsets_desc: metadata::CompressiveEncoding,
-        values_compression: Option<metadata::BufferCompression>,
-    ) -> metadata::CompressiveEncoding {
+    pub fn variable(offsets_desc: metadata::CompressiveEncoding) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
             compression: Some(metadata::compressive_encoding::Compression::Variable(
                 Box::new(metadata::Variable {
                     offsets: Some(Box::new(offsets_desc)),
-                    values: values_compression,
                 }),
             )),
         }
     }
 
-    pub fn inline_bitpacking(
-        uncompressed_bits_per_value: u64,
-        values_compression: Option<metadata::BufferCompression>,
-    ) -> metadata::CompressiveEncoding {
+    pub fn inline_bitpacking(uncompressed_bits_per_value: u64) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
             compression: Some(
                 metadata::compressive_encoding::Compression::InlineBitpacking(
                     metadata::InlineBitpacking {
                         uncompressed_bits_per_value,
-                        values: values_compression,
                     },
                 ),
             ),
@@ -396,6 +382,26 @@ impl EncodingUtils {
                     metadata::OutOfLineBitpacking {
                         uncompressed_bits_per_value,
                         compressed_bits_per_value: Some(compressed_bits_per_value),
+                    },
+                ),
+            ),
+        }
+    }
+
+    /// Describes an unstable Lance 2.3 fixed-size-list leaf that packs bits
+    /// `trailing_zero_bits..trailing_zero_bits + compressed_bits_per_value` of each word.
+    pub fn shifted_bitpacking(
+        uncompressed_bits_per_value: u64,
+        compressed_bits_per_value: u64,
+        trailing_zero_bits: u64,
+    ) -> metadata::CompressiveEncoding {
+        metadata::CompressiveEncoding {
+            compression: Some(
+                metadata::compressive_encoding::Compression::ShiftedBitpacking(
+                    metadata::ShiftedBitpacking {
+                        uncompressed_bits_per_value,
+                        compressed_bits_per_value,
+                        trailing_zero_bits,
                     },
                 ),
             ),

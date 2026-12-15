@@ -749,6 +749,26 @@ impl ShardManifestStore {
         Self::check_fenced_against(&current, local_epoch, self.shard_id)
     }
 
+    /// Require positive evidence of epoch ownership before recovering a WAL append.
+    pub(super) async fn verify_writer_epoch(&self, local_epoch: u64) -> Result<()> {
+        let current = self.refresh_latest().await.map_err(|error| {
+            Error::writer_poisoned(format!(
+                "could not verify writer epoch {local_epoch} for shard {}: {error}; reopen to replay",
+                self.shard_id
+            ))
+        })?;
+        Self::check_fenced_against(&current, local_epoch, self.shard_id)?;
+        let stored_epoch = current.map(|manifest| manifest.writer_epoch);
+        if stored_epoch != Some(local_epoch) {
+            return Err(Error::writer_poisoned(format!(
+                "could not verify writer epoch {local_epoch} for shard {} from manifest epoch \
+                 {stored_epoch:?}; reopen to replay",
+                self.shard_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Check fencing against a pre-read manifest (avoids redundant read).
     fn check_fenced_against(
         manifest: &Option<ShardManifest>,

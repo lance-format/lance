@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::blob::{BlobFieldOptions, blob_field_with_options};
+use std::num::NonZeroUsize;
 
 #[derive(Debug)]
 struct RootedLocalProvider {
     roots: HashMap<String, PathBuf>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_io::object_store::ObjectStoreProvider for RootedLocalProvider {
     async fn new_store(&self, uri: url::Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let root = self
@@ -169,4 +171,112 @@ async fn cleanup_keeps_compacted_output_mapped_through_rooted_stores(#[case] out
         reopened
     };
     assert_eq!(reopened.scan().try_into_batch().await.unwrap(), rows);
+}
+
+#[rstest]
+#[case::primary_listing_alias(true)]
+#[case::external_base_alias(false)]
+#[tokio::test]
+async fn cleanup_keeps_blob_sidecar_directory_aliases(#[case] primary_listing_alias: bool) {
+    let temp = TempStrDir::default();
+    let primary = PathBuf::from(temp.as_str()).join("primary");
+    let secondary = PathBuf::from(temp.as_str()).join("secondary");
+    let primary_data = primary.join("events.lance/data");
+    let external_data = secondary.join("archive");
+    std::fs::create_dir_all(&primary_data).unwrap();
+    std::fs::create_dir_all(&external_data).unwrap();
+
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert(
+        "file",
+        Arc::new(RootedLocalProvider {
+            roots: HashMap::from([
+                ("primary".to_string(), primary),
+                ("secondary".to_string(), secondary),
+            ]),
+        }),
+    );
+    let session = Arc::new(Session::new(0, 0, registry));
+    let payload = b"live blob payload";
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(payload.as_slice()).unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![blob_field_with_options(
+        "blob",
+        true,
+        BlobFieldOptions::default()
+            .with_inline_size_threshold(1)
+            .with_dedicated_size_threshold(NonZeroUsize::new(2).unwrap()),
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let uri = "file://primary/events.lance";
+    let base_uri = "file://secondary/archive";
+    let base_id = 7;
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            initial_bases: Some(vec![BasePath::new(base_id, base_uri.into(), None, false)]),
+            target_bases: Some(vec![base_id]),
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            session: Some(session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let file = &dataset.fragments()[0].files[0];
+    assert_eq!(file.base_id, Some(base_id));
+    let stem = file.path.strip_suffix(".lance").unwrap();
+    let external_sidecars = external_data.join(stem);
+    let primary_sidecars = primary_data.join(stem);
+    let live_sidecar = std::fs::read_dir(&external_sidecars)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    assert!(external_sidecars.join(&live_sidecar).is_file());
+
+    let physical_dir = if primary_listing_alias {
+        std::os::unix::fs::symlink(&external_sidecars, &primary_sidecars).unwrap();
+        &external_sidecars
+    } else {
+        std::fs::rename(&external_sidecars, &primary_sidecars).unwrap();
+        std::os::unix::fs::symlink(&primary_sidecars, &external_sidecars).unwrap();
+        &primary_sidecars
+    };
+    let orphan_dir = primary_data.join("orphan");
+    std::fs::create_dir(&orphan_dir).unwrap();
+    let orphan = orphan_dir.join("00000000000000000000000000000000.blob");
+    std::fs::write(&orphan, b"unreferenced").unwrap();
+
+    let stats = cleanup_old_versions(&dataset, expire_below(dataset.version_id(), true))
+        .await
+        .unwrap();
+    assert!(physical_dir.join(live_sidecar).is_file());
+    assert!(!orphan.exists());
+    assert_eq!(stats.data_files_removed, 1);
+    assert_eq!(stats.failed_deletes, 0);
+
+    // Restore the original layout before reading through the confined store.
+    if primary_listing_alias {
+        std::fs::remove_file(&primary_sidecars).unwrap();
+    } else {
+        std::fs::remove_file(&external_sidecars).unwrap();
+        std::fs::rename(&primary_sidecars, &external_sidecars).unwrap();
+    }
+    let reopened = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .with_base_store_params(base_uri, Default::default())
+        .load()
+        .await
+        .unwrap();
+    let blobs = Arc::new(reopened)
+        .take_blobs_by_indices(&[0], "blob")
+        .await
+        .unwrap();
+    assert_eq!(
+        blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        payload
+    );
 }

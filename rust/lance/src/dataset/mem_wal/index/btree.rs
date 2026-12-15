@@ -23,6 +23,7 @@
 //! - [`ScalarBackend`] for everything else: the original `OrderableScalarValue`
 //!   key (fat node, but handles arbitrary scalar types).
 
+use std::any::Any;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,6 +47,7 @@ use super::plugin::{
     MemIndexSpec, PrimaryKeyIndex,
 };
 use super::query::{MemMatches, MemQuery, MemSearchResult, PositionSet, SearchContext};
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 
 /// Composite key for the scalar (fallback) backend.
 ///
@@ -1117,6 +1119,7 @@ pub struct BTreeMemIndex {
     backend: OnceLock<Backend>,
     field_id: i32,
     column: String,
+    nested: Option<Box<NestedBTree>>,
 }
 
 impl std::fmt::Debug for BTreeMemIndex {
@@ -1136,6 +1139,7 @@ impl BTreeMemIndex {
             backend: OnceLock::new(),
             field_id,
             column: column_name,
+            nested: None,
         }
     }
 
@@ -1171,18 +1175,20 @@ impl BTreeMemIndex {
         batch: &RecordBatch,
         row_offset: RowPosition,
     ) -> Result<bool> {
-        let col_idx = batch
-            .schema()
-            .column_with_name(self.column_name())
-            .map(|(idx, _)| idx)
+        let nested = self
+            .nested
+            .as_ref()
+            .map(|field| field.values(batch))
+            .transpose()?;
+        let column = nested
+            .as_ref()
+            .or_else(|| batch.column_by_name(self.column_name()))
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Column '{}' not found in batch",
                     self.column_name()
                 ))
             })?;
-
-        let column = batch.column(col_idx);
         let backend = self
             .backend
             .get_or_init(|| Backend::for_type(column.data_type()));
@@ -1330,7 +1336,7 @@ fn build_training_batch(
 }
 
 /// Answers filter comparisons exactly from the sorted values.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for BTreeMemIndex {
     fn columns(&self) -> &[String] {
         std::slice::from_ref(&self.column)
@@ -1513,7 +1519,7 @@ impl BTreeMemIndex {
 #[derive(Debug, Default)]
 pub struct BTreeMemIndexPlugin;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for BTreeMemIndexPlugin {
     fn name(&self) -> &str {
         "BTree"
@@ -1544,15 +1550,23 @@ impl MemIndexPlugin for BTreeMemIndexPlugin {
         )))
     }
 
-    /// One top-level column, of any type.
+    /// A top-level column, or a nested leaf selected on an existing MemWAL.
     fn validate(&self, ctx: &MemIndexBuildContext<'_>) -> Result<()> {
         ctx.single_column()?;
-        ctx.check_top_level_columns()
+        if (ctx.params as &dyn Any).is::<NestedBTree>() {
+            ctx.check_columns_resolve()
+        } else {
+            ctx.check_top_level_columns()
+        }
     }
 
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
         let (column, field_id) = ctx.single_column()?;
-        Ok(Arc::new(BTreeMemIndex::new(field_id, column.to_string())))
+        let mut index = BTreeMemIndex::new(field_id, column.to_string());
+        index.nested = (ctx.params as &dyn Any)
+            .downcast_ref::<NestedBTree>()
+            .map(|nested| Box::new(nested.clone()));
+        Ok(Arc::new(index))
     }
 }
 

@@ -39,6 +39,7 @@ from .._dataset.refs import Branch, Tag, Version, VersionRef
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
+    DeleteResult,
     ExecuteResult,
     LanceOperation,
     Transaction,
@@ -50,7 +51,6 @@ from ..fragment import (
     FragmentMetadata,
 )
 from ..progress import FragmentWriteProgress as FragmentWriteProgress
-from ..progress import IndexProgress as IndexProgress
 from ..types import ReaderLike as ReaderLike
 from ..udf import BatchUDF as BatchUDF
 from .bitmap import Bitmap as Bitmap
@@ -402,6 +402,38 @@ class LanceColumnStatistics:
     num_pages: int
     size_bytes: int
 
+class _ObjectStoreRegistry:
+    """Resolves dataset URIs to object stores, exported as
+    ``lance.ObjectStoreRegistry``.
+
+    A new registry knows the built-in schemes. Pass it as
+    ``Session(store_registry=...)`` to open URIs whose scheme is registered
+    on it with ``lance.dataset(uri, session=...)``.
+    """
+
+    def __init__(self) -> None: ...
+    def register_provider(self, scheme: str, provider: Any) -> None:
+        """Register ``provider`` under ``scheme``.
+
+        Registering a scheme again replaces its provider. Registering a
+        built-in scheme such as ``"memory"`` overrides the built-in one.
+
+        ``provider`` is an ``_ObjectStoreProvider`` or any object that
+        implements the versioned provider protocol: a method
+        ``__lance_object_store_provider__()`` that returns a ``PyCapsule``
+        named ``lance_object_store_provider_abi_v1``, carrying a provider that
+        follows version 1 of the ``lance-io-ffi`` interface. Version 1 is
+        read-only, so writes through such a provider fail.
+
+        Registration calls the protocol method once and keeps its own
+        reference to the provider, so the capsule and the object that returned
+        it may be dropped afterwards. The same capsule may be registered on
+        several registries, for example through objects whose protocol method
+        returns that capsule. Each registration holds its own reference, and
+        all of them share one provider instance.
+        """
+        ...
+
 class _Session:
     def __init__(
         self,
@@ -409,6 +441,7 @@ class _Session:
         metadata_cache_size_bytes: Optional[int] = None,
         index_cache_backend: Optional[str | Dict[str, Any]] = None,
         metadata_cache_backend: Optional[str | Dict[str, Any]] = None,
+        store_registry: Optional[_ObjectStoreRegistry] = None,
     ) -> None:
         """Create a Lance session.
 
@@ -418,6 +451,10 @@ class _Session:
         ``index_cache_backend`` is mutually exclusive with
         ``index_cache_size_bytes``. ``metadata_cache_backend`` is mutually
         exclusive with ``metadata_cache_size_bytes``.
+
+        ``store_registry`` is a ``lance.ObjectStoreRegistry`` that resolves
+        the URIs of datasets opened with this session. It defaults to a registry
+        with only the built-in schemes.
         """
         ...
     def size_bytes(self) -> int: ...
@@ -466,6 +503,14 @@ class LanceBlobFile:
     def read_into(self, b: bytearray) -> int: ...
     def set_buffer_size(self, buffer_size: int) -> None: ...
     def _range_submission_count(self) -> int: ...
+
+class TagSnapshot:
+    @property
+    def contents(self) -> Tag: ...
+    def update(
+        self, reference: int | str | Tuple[Optional[str], Optional[int]]
+    ) -> None: ...
+    def close(self) -> None: ...
 
 class _Dataset:
     @property
@@ -586,6 +631,7 @@ class _Dataset:
         minhash_query: Optional[Dict[str, str]] = None,
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
+        fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -597,9 +643,11 @@ class _Dataset:
     ) -> pa.RecordBatch: ...
     def take_rows(
         self,
-        row_indices: List[int],
+        row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.RecordBatch: ...
     def take_blobs(
         self,
@@ -653,7 +701,13 @@ class _Dataset:
     ) -> pa.RecordBatchReader: ...
     def alter_columns(self, alterations: List[AlterColumn]): ...
     def merge(self, reader: pa.RecordBatchReader, left_on: str, right_on: str): ...
-    def delete(self, predicate: str | bytes): ...
+    def delete(
+        self,
+        predicate: str | bytes,
+        conflict_retries: int | None = None,
+        retry_timeout: timedelta | None = None,
+        commit_message: str | None = None,
+    ) -> DeleteResult: ...
     def update(
         self,
         updates: Dict[str, str],
@@ -661,6 +715,7 @@ class _Dataset:
         conflict_retries: Optional[int] = None,
         retry_timeout: Optional[timedelta] = None,
         data_storage_version: Optional[str] = None,
+        commit_message: Optional[str] = None,
     ) -> UpdateResult: ...
     def count_deleted_rows(self) -> int: ...
     def column_layout_stats(self) -> List[Dict[str, Any]]: ...
@@ -670,6 +725,9 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
+    def _version_as_of(
+        self, matches_timestamp: Callable[[int], bool]
+    ) -> int | None: ...
     def count_versions(self) -> int: ...
     def version_refs(self) -> List[VersionRef]: ...
     def version(self) -> int: ...
@@ -714,6 +772,7 @@ class _Dataset:
     ) -> CleanupExplanation: ...
     def get_version(self, tag: str) -> int: ...
     # Tag operations
+    def observe_tag(self, tag: str) -> TagSnapshot: ...
     def get_tag(self, tag: str) -> Tag: ...
     def tags(self) -> Dict[str, Tag]: ...
     def tags_ordered(self, order: Optional[str]) -> List[Tuple[str, Tag]]: ...
@@ -753,6 +812,7 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
+    def start_tracking_index_minor_versions(self) -> None: ...
     def cleanup_frag_reuse_index(self) -> None: ...
     def create_index(
         self,
@@ -770,13 +830,6 @@ class _Dataset:
         *,
         with_position: bool = False,
         index_segments: Optional[List[str]] = None,
-    ): ...
-    def merge_index_metadata(
-        self,
-        index_uuid: str,
-        index_type: str,
-        batch_readhead: Optional[int] = None,
-        progress_callback: Optional[Callable[[IndexProgress], None]] = None,
     ): ...
     def merge_existing_index_segments(self, segments: List[Index]) -> Index: ...
     def commit_existing_index_segments(
@@ -811,7 +864,25 @@ class _Dataset:
         max_retries: Optional[int] = None,
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
+    ) -> _Dataset: ...
+    @staticmethod
+    def commit_transaction(
+        dest: str | _Dataset,
+        transaction: Transaction,
+        commit_lock: Optional[CommitLock] = None,
+        storage_options: Optional[Dict[str, str]] = None,
+        enable_v2_manifest_paths: Optional[bool] = None,
+        detached: Optional[bool] = None,
+        max_retries: Optional[int] = None,
+        enable_stable_row_ids: Optional[bool] = None,
+        namespace_client: Optional[LanceNamespace] = None,
+        table_id: Optional[List[str]] = None,
+        namespace_client_managed_versioning: bool = False,
+        commit_timeout: Optional[timedelta] = None,
+        append_idempotency_property: Optional[str] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
@@ -823,6 +894,7 @@ class _Dataset:
         detached: Optional[bool] = None,
         max_retries: Optional[int] = None,
         commit_timeout: Optional[timedelta] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Tuple[_Dataset, Transaction]: ...
     def validate(self): ...
     def migrate_manifest_paths_v2(self): ...
@@ -938,6 +1010,9 @@ class _Scanner:
         self, positions: list[int]
     ) -> tuple[list[pa.RecordBatch], int]: ...
     def _with_fragment_id(self) -> tuple[_Scanner, str]: ...
+    def plan_splits(
+        self, max_rows: int | None = None, max_bytes: int | None = None
+    ) -> list[list[tuple[int, int, int]]]: ...
     def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
@@ -1209,12 +1284,15 @@ def bfloat16_array(values: Sequence[float | None]) -> BFloat16Array: ...
 class PyFullTextQuery:
     @staticmethod
     def match_query(
-        column: str,
         query: str,
+        column: str,
         boost: float = 1.0,
         fuzziness: Optional[int] = 0,
         max_expansions: int = 50,
         operator: str = "OR",
+        prefix_length: int = 0,
+        document_granularity: Optional[str] = None,
+        json_path: Optional[str] = None,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def phrase_query(

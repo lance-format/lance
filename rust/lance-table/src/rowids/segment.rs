@@ -227,20 +227,28 @@ impl U64Segment {
                     }
                     Self::RangeWithBitmap { range, bitmap }
                 } else {
-                    Self::SortedArray(EncodedU64Array::from_iter(sequence))
+                    Self::SortedArray(EncodedU64Array::from_nonempty_with_bounds(
+                        sequence, stats.min, stats.max,
+                    ))
                 }
             } else {
                 // max == u64::MAX: exclusive end is unrepresentable in Range<u64>,
                 // so no range-backed encoding can be used.
-                Self::SortedArray(EncodedU64Array::from_iter(sequence))
+                Self::SortedArray(EncodedU64Array::from_nonempty_with_bounds(
+                    sequence, stats.min, stats.max,
+                ))
             }
         } else {
-            Self::Array(EncodedU64Array::from_iter(sequence))
+            Self::Array(EncodedU64Array::from_nonempty_with_bounds(
+                sequence, stats.min, stats.max,
+            ))
         }
     }
 
     pub fn from_slice(slice: &[u64]) -> Self {
-        Self::from_iter(slice.iter().copied())
+        let values = slice.iter().copied();
+        let stats = Self::compute_stats(values.clone());
+        Self::from_stats_and_sequence(stats, values)
     }
 
     /// Two or more sorted, disjoint, non-adjacent ranges as one [`Self::Ranges`]
@@ -796,19 +804,103 @@ impl U64Segment {
         if positions.is_empty() {
             return;
         }
-        if positions.len() == self.len() {
+        let len = self.len();
+        if positions.len() == len {
             *self = Self::Range(0..0);
             return;
         }
-        let count = (self.len() - positions.len()) as u64;
-        let sorted = match self {
-            Self::Range(_) => true,
-            Self::RangeWithHoles { .. } => true,
-            Self::RangeWithBitmap { .. } => true,
-            Self::Ranges { .. } => true,
-            Self::SortedArray(_) => true,
-            Self::Array(_) => false,
-        };
+        // Direct fast path for masking a contiguous `Range` with sorted unique
+        // in-bounds positions: constructs the optimal target segment without
+        // double-iterating every surviving value through a boxed iterator.
+        if let Self::Range(range) = self
+            && positions.len() < len
+            && (*positions.last().unwrap() as usize) < len
+            && positions.windows(2).all(|w| w[0] < w[1])
+        {
+            let mut lead = 0usize;
+            while lead < positions.len() && positions[lead] as usize == lead {
+                lead += 1;
+            }
+            let mut trail = 0usize;
+            while trail < positions.len() - lead
+                && positions[positions.len() - 1 - trail] as usize == len - 1 - trail
+            {
+                trail += 1;
+            }
+            let min = range.start + lead as u64;
+            let max = range.start + (len - 1 - trail) as u64;
+            let interior = &positions[lead..positions.len() - trail];
+            let exclusive_end = max.checked_add(1);
+            if interior.is_empty()
+                && let Some(end) = exclusive_end
+            {
+                *self = Self::Range(min..end);
+                return;
+            }
+            let stats = SegmentStats {
+                min,
+                max,
+                count: (len - positions.len()) as u64,
+                sorted: true,
+            };
+            if let Some(end) = exclusive_end {
+                let sizes = Self::sorted_sequence_sizes(&stats);
+                let min_size = sizes.iter().min().unwrap();
+                if min_size == &sizes[0] {
+                    let holes: Vec<u64> =
+                        interior.iter().map(|&p| range.start + p as u64).collect();
+                    *self = Self::RangeWithHoles {
+                        range: min..end,
+                        holes: EncodedU64Array::from(holes),
+                    };
+                } else if min_size == &sizes[1] {
+                    let mut bitmap = Bitmap::new_full((max - min) as usize + 1);
+                    for &p in interior {
+                        bitmap.clear(p as usize - lead);
+                    }
+                    *self = Self::RangeWithBitmap {
+                        range: min..end,
+                        bitmap,
+                    };
+                } else {
+                    let mut values = Vec::with_capacity(stats.count as usize);
+                    let mut hole_idx = 0usize;
+                    for offset in lead..=(len - 1 - trail) {
+                        if hole_idx < interior.len() && interior[hole_idx] as usize == offset {
+                            hole_idx += 1;
+                        } else {
+                            values.push(range.start + offset as u64);
+                        }
+                    }
+                    *self = Self::SortedArray(EncodedU64Array::from(values));
+                }
+            } else {
+                let mut values = Vec::with_capacity(stats.count as usize);
+                let mut hole_idx = 0usize;
+                for offset in lead..=(len - 1 - trail) {
+                    if hole_idx < interior.len() && interior[hole_idx] as usize == offset {
+                        hole_idx += 1;
+                    } else {
+                        values.push(range.start + offset as u64);
+                    }
+                }
+                *self = Self::SortedArray(EncodedU64Array::from(values));
+            }
+            return;
+        }
+        let mut masked = positions.iter().copied().peekable();
+        let sequence = self.iter().enumerate().filter_map(move |(i, val)| {
+            if masked.next_if_eq(&(i as u32)).is_some() {
+                return None;
+            }
+            Some(val)
+        });
+        // An unordered segment can have extrema inside the surviving rows.
+        if matches!(self, Self::Array(_)) {
+            *self = Self::Array(EncodedU64Array::from_iter(sequence));
+            return;
+        }
+
         // To get minimum, need to find the first value that is not masked.
         let first_unmasked = (0..self.len())
             .zip(positions.iter().cycle())
@@ -829,20 +921,9 @@ impl U64Segment {
         let stats = SegmentStats {
             min,
             max,
-            count,
-            sorted,
+            count: (len - positions.len()) as u64,
+            sorted: true,
         };
-
-        let mut positions = positions.iter().copied().peekable();
-        let sequence = self.iter().enumerate().filter_map(move |(i, val)| {
-            if let Some(next_pos) = positions.peek()
-                && *next_pos == i as u32
-            {
-                positions.next();
-                return None;
-            }
-            Some(val)
-        });
         *self = Self::from_stats_and_sequence(stats, sequence)
     }
 }
@@ -1058,6 +1139,35 @@ impl SegmentCursorState {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn borrowed_row_ids_keep_the_same_segment_encoding() {
+        const ROWS: u64 = 3 * 65_536;
+        let dense_with_gaps: Vec<_> = (0..ROWS).filter(|value| value % 7 != 0).collect();
+        let shuffled: Vec<_> = (0..ROWS).map(|value| (value * 7) % ROWS).collect();
+        let ordered_sparse = [0, 1 << 24, 1 << 48, u64::MAX];
+        for ids in [
+            dense_with_gaps.as_slice(),
+            shuffled.as_slice(),
+            &ordered_sparse,
+            &[],
+        ] {
+            let owned = U64Segment::from_iter(ids.iter().copied());
+            let borrowed = U64Segment::from_slice(ids);
+            assert_eq!(borrowed, owned);
+            assert!(borrowed.iter().eq(ids.iter().copied()));
+        }
+        assert!(matches!(
+            U64Segment::from_slice(&dense_with_gaps),
+            U64Segment::RangeWithBitmap { .. }
+        ));
+        for ids in [[65_535, 0, 2], [65_536, 0, 2], [u64::MAX, 0, 2]] {
+            assert_eq!(
+                U64Segment::from_slice(&ids),
+                U64Segment::Array(EncodedU64Array::from(ids.to_vec()))
+            );
+        }
+    }
 
     #[test]
     fn test_range_slice_matches_generic_path() {
@@ -1747,5 +1857,58 @@ mod test {
         let higher = runs.clone().with_new_high(2500).unwrap();
         assert_eq!(higher.iter().last(), Some(2500));
         assert_eq!(higher.len(), values.len() + 1);
+    }
+
+    #[test]
+    fn mask_unsorted_determines_width_from_surviving_values() {
+        for outlier in [70_000, u64::from(u32::MAX) + 11] {
+            let mut segment = U64Segment::from_slice(&[10, outlier, 12, 11]);
+            segment.mask(&[2]);
+            assert_eq!(segment.iter().collect::<Vec<_>>(), [10, outlier, 11]);
+        }
+
+        let mut segment = U64Segment::from_slice(&[20, 2, 12, 21]);
+        segment.mask(&[2]);
+        assert_eq!(segment.iter().collect::<Vec<_>>(), [20, 2, 21]);
+    }
+
+    #[test]
+    fn test_range_mask_fast_path_variants_and_boundaries() {
+        // Leading + trailing trim leaves a pure Range.
+        let mut seg = U64Segment::Range(100..200);
+        seg.mask(&[0, 1, 2, 98, 99]);
+        assert_eq!(seg, U64Segment::Range(103..198));
+
+        // Sparse interior holes choose RangeWithHoles.
+        let mut seg = U64Segment::Range(1000..2000);
+        seg.mask(&[0, 10, 500, 999]);
+        assert!(matches!(seg, U64Segment::RangeWithHoles { .. }));
+        assert_eq!(
+            seg.iter().collect::<Vec<_>>(),
+            (1001..1999)
+                .filter(|&v| v != 1010 && v != 1500)
+                .collect::<Vec<_>>()
+        );
+
+        // Dense scattered deletions (10%) choose RangeWithBitmap.
+        let mut seg = U64Segment::Range(0..10_000);
+        let dels: Vec<u32> = (0..10_000u32).filter(|i| i % 100 < 10).collect();
+        seg.mask(&dels);
+        assert!(matches!(seg, U64Segment::RangeWithBitmap { .. }));
+        assert_eq!(seg.len(), 9_000);
+        assert_eq!(
+            seg.iter().collect::<Vec<_>>(),
+            (0..10_000u64).filter(|i| i % 100 >= 10).collect::<Vec<_>>()
+        );
+
+        // Extremely sparse survivors (1% remaining) choose SortedArray.
+        let mut seg = U64Segment::Range(0..10_000);
+        let dels: Vec<u32> = (0..10_000u32).filter(|i| i % 100 != 50).collect();
+        seg.mask(&dels);
+        assert!(matches!(seg, U64Segment::SortedArray(_)));
+        assert_eq!(
+            seg.iter().collect::<Vec<_>>(),
+            (0..10_000u64).filter(|i| i % 100 == 50).collect::<Vec<_>>()
+        );
     }
 }

@@ -1760,3 +1760,116 @@ async fn test_atomic_table_status_check() {
     assert!(!status.is_deregistered);
     assert!(!status.has_reserved_file);
 }
+
+/// The namespace root as a filesystem path or as a `file://` URI.
+fn root_location(dir: &std::path::Path, as_uri: bool) -> String {
+    if as_uri {
+        Url::from_directory_path(dir).unwrap().to_string()
+    } else {
+        dir.to_str().unwrap().to_string()
+    }
+}
+
+/// A root table lives at `{name}.lance`, so a name that is not one path segment
+/// must be refused before it can reach another table's directory or leave the root.
+/// Manifest mode encodes the URI segment, so it keeps names with URI delimiters.
+#[rstest]
+#[tokio::test]
+async fn test_root_table_name_must_be_one_path_segment(
+    #[values(false, true)] manifest_enabled: bool,
+    #[values(false, true)] root_as_uri: bool,
+    #[values(
+        "../escape",
+        "./v",
+        "x/../v",
+        "a/b",
+        "a\\b",
+        "v\n",
+        "\tv",
+        "v.lance#",
+        "v.lance?x",
+        "a%2Fb"
+    )]
+    name: &str,
+) {
+    let temp = TempStdDir::default();
+    let root = temp.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let namespace = DirectoryNamespaceBuilder::new(root_location(&root, root_as_uri))
+        .manifest_enabled(manifest_enabled)
+        .dir_listing_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    create_scalar_table(&namespace, "v").await;
+    let mut expected_tables = vec!["v.lance".to_string()];
+    if manifest_enabled && name.contains(['?', '#', '%']) {
+        create_scalar_table(&namespace, name).await;
+        expected_tables.push(format!("{name}.lance"));
+    } else {
+        assert_refused(&namespace, name).await;
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(&temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["root"]);
+    let mut tables: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "__manifest")
+        .collect();
+    tables.sort();
+    expected_tables.sort();
+    assert_eq!(tables, expected_tables);
+    assert_eq!(open_dataset(&namespace, "v").await.version().version, 1);
+}
+
+async fn assert_refused(namespace: &DirectoryNamespace, name: &str) {
+    let id = Some(vec![name.to_string()]);
+    let create = namespace
+        .create_table(
+            CreateTableRequest {
+                id: id.clone(),
+                ..Default::default()
+            },
+            Bytes::from(create_scalar_table_ipc_data()),
+        )
+        .await;
+    let declare = namespace
+        .declare_table(DeclareTableRequest {
+            id,
+            ..Default::default()
+        })
+        .await;
+    for (op, result) in [("create", create.err()), ("declare", declare.err())] {
+        let err = result.unwrap_or_else(|| panic!("{op} accepted {name:?}"));
+        assert_eq!(mutation_error_code(err), ErrorCode::InvalidInput, "{op}");
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_root_table_name_keeps_spaces_and_dots(
+    #[values(false, true)] manifest_enabled: bool,
+    #[values(false, true)] root_as_uri: bool,
+    #[values("my table", "..", "v.2")] name: &str,
+) {
+    let temp = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(root_location(&temp, root_as_uri))
+        .manifest_enabled(manifest_enabled)
+        .dir_listing_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    create_scalar_table(&namespace, name).await;
+    assert_eq!(
+        open_dataset(&namespace, name)
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        3
+    );
+}

@@ -59,6 +59,7 @@ public class CompactionOptions implements Serializable {
   private Optional<Long> maxDataFilesPerFragment;
   private Optional<CompactionScope> scope;
   private Optional<Long> dataCacheBytes;
+  private Optional<Long> ioBufferSize;
 
   // Also called from the native layer.
   private CompactionOptions(
@@ -81,7 +82,8 @@ public class CompactionOptions implements Serializable {
       Optional<SourceBudgetMode> sourceBudgetMode,
       Optional<Long> maxDataFilesPerFragment,
       Optional<String> scope,
-      Optional<Long> dataCacheBytes) {
+      Optional<Long> dataCacheBytes,
+      Optional<Long> ioBufferSize) {
     this.targetRowsPerFragment = targetRowsPerFragment;
     this.maxRowsPerGroup = maxRowsPerGroup;
     this.maxBytesPerFile = maxBytesPerFile;
@@ -102,6 +104,7 @@ public class CompactionOptions implements Serializable {
     this.maxDataFilesPerFragment = maxDataFilesPerFragment;
     this.scope = scope.map(CompactionOptions::scopeFromValue);
     this.dataCacheBytes = dataCacheBytes;
+    this.ioBufferSize = ioBufferSize;
   }
 
   /**
@@ -112,6 +115,15 @@ public class CompactionOptions implements Serializable {
    */
   public Optional<Long> getDataCacheBytes() {
     return dataCacheBytes;
+  }
+
+  /**
+   * Returns the input scanner I/O buffer size in bytes. Unset uses the Rust default.
+   *
+   * @see Builder#withIoBufferSize(long)
+   */
+  public Optional<Long> getIoBufferSize() {
+    return ioBufferSize;
   }
 
   public Optional<Long> getMaxDataFilesPerFragment() {
@@ -222,6 +234,7 @@ public class CompactionOptions implements Serializable {
         .add("maxDataFilesPerFragment", maxDataFilesPerFragment.orElse(null))
         .add("scope", scope.orElse(null))
         .add("dataCacheBytes", dataCacheBytes.orElse(null))
+        .add("ioBufferSize", ioBufferSize.orElse(null))
         .toString();
   }
 
@@ -246,6 +259,7 @@ public class CompactionOptions implements Serializable {
     output.writeObject(maxDataFilesPerFragment.orElse(null));
     output.writeObject(getScope().orElse(null));
     output.writeObject(dataCacheBytes.orElse(null));
+    output.writeObject(ioBufferSize.orElse(null));
   }
 
   private void readObject(ObjectInputStream input) throws IOException, ClassNotFoundException {
@@ -278,6 +292,7 @@ public class CompactionOptions implements Serializable {
     this.maxDataFilesPerFragment = readTrailingLong(input);
     this.scope = readTrailingString(input).map(CompactionOptions::scopeFromValue);
     this.dataCacheBytes = readTrailingLong(input);
+    this.ioBufferSize = readTrailingLong(input);
   }
 
   private static CompactionScope scopeFromValue(String value) {
@@ -368,6 +383,7 @@ public class CompactionOptions implements Serializable {
     private Optional<Long> maxDataFilesPerFragment = Optional.empty();
     private Optional<CompactionScope> scope = Optional.empty();
     private Optional<Long> dataCacheBytes = Optional.empty();
+    private Optional<Long> ioBufferSize = Optional.empty();
 
     private Builder() {}
 
@@ -435,6 +451,18 @@ public class CompactionOptions implements Serializable {
      */
     public Builder withDataCacheBytes(long dataCacheBytes) {
       this.dataCacheBytes = Optional.of(dataCacheBytes);
+      return this;
+    }
+
+    /**
+     * Sets the I/O buffer size in bytes for the scanner that reads source fragments. A single batch
+     * larger than this size can stall the scan, so raise it when {@link #withBatchSize(long)} is
+     * large. Unset uses the Rust default. Must be non-negative; checked by the native layer.
+     *
+     * <p>Example: {@code CompactionOptions.builder().withIoBufferSize(256L * 1024 * 1024).build()}.
+     */
+    public Builder withIoBufferSize(long ioBufferSize) {
+      this.ioBufferSize = Optional.of(ioBufferSize);
       return this;
     }
 
@@ -594,7 +622,8 @@ public class CompactionOptions implements Serializable {
           sourceBudgetMode,
           maxDataFilesPerFragment,
           scope.map(CompactionScope::getValue),
-          dataCacheBytes);
+          dataCacheBytes,
+          ioBufferSize);
     }
   }
 }

@@ -58,13 +58,12 @@ use crate::{
 };
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Column as DFColumn, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::{
     catalog::{Session, TableProvider, streaming::StreamingTable},
-    execution::{TaskContext, context::SessionContext},
+    execution::{TaskContext, context::SessionContext, runtime_env::RuntimeEnv},
     logical_expr::{self, Expr, JoinType, TableType},
     physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
@@ -86,12 +85,14 @@ use lance_core::{
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use lance_table_runtime::blob::blob_v2_layout;
 use lance_table_runtime::write::representation::TableRepresentation;
+use roaring::RoaringTreemap;
 use snafu::ResultExt;
 use std::{
     collections::HashSet,
@@ -104,6 +105,7 @@ use std::{
 
 use uuid::Uuid;
 
+mod adaptive;
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
@@ -298,13 +300,15 @@ pub enum MergeInsertWriteMode {
     /// Let the engine choose.
     ///
     /// Currently always rewrites whole rows, except on the one path that
-    /// predates this enum: a partial-schema update whose join key carries a
-    /// scalar index patches columns, as it has since before there was a way to
-    /// ask for either.
-    // TODO: choose per fragment inside the write sink, where the matched row
-    // count for that fragment is known. That needs a transaction-format change,
-    // because `UpdateMode` is per-commit and the conflict resolver treats
-    // `RewriteColumns` as proof that no row moved.
+    /// predates this enum: a partial-schema update. That path prices both ways
+    /// from the stored column sizes of the matched fragments and uses whichever
+    /// writes fewer bytes in total: patching columns, as it always has, or
+    /// rewriting the matched rows. Ties, merges that insert rows, tables with
+    /// stable row ids or blob columns, partially supplied structs, and V1 files
+    /// patch.
+    ///
+    /// Rewriting the matched rows gives up index coverage of them, as
+    /// [`MergeInsertWriteMode::RewriteRows`] does.
     #[default]
     Auto,
     /// Delete the matched rows and write whole rows into new fragments.
@@ -573,6 +577,11 @@ pub(super) struct PatchedFragments {
     /// got. Empty when the dataset does not use stable row ids, since nothing
     /// reads the metadata then.
     pub matched_offsets: UpdatedFragmentOffsets,
+    /// Ids of the fragments whose rows were all moved to new fragments.
+    pub removed_fragment_ids: Vec<u64>,
+    /// Physical addresses of the rows moved to new fragments, or `None` when
+    /// columns were patched in place.
+    pub moved_rows: Option<RoaringTreemap>,
 }
 
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
@@ -585,10 +594,10 @@ pub struct MergeInsertJob {
     // The caller's parameters for the data files this job writes. Kept out of
     // `MergeInsertParams`, which the logical plan compares and hashes.
     write_params: Arc<WriteParams>,
-    // A job-local context shared by retry replay, indexed execution, and
-    // partial-update sorting, including across commit retries.
+    // Shared by the replay and write stages, including across commit retries.
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
+    uses_caller_runtime: bool,
 }
 
 /// Build a merge insert operation.
@@ -639,6 +648,7 @@ pub struct MergeInsertBuilder {
     dataset: Arc<Dataset>,
     params: MergeInsertParams,
     write_params: Arc<WriteParams>,
+    runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
 /// Resolve the merge insert target bases against the base paths registered in

@@ -19,7 +19,7 @@ mod write;
 mod write_sources;
 
 #[doc(hidden)]
-pub use clone::copy_blob_columns;
+pub use clone::{copy_blob_columns, copy_blob_columns_with_initial_lock};
 pub(crate) use external::ExternalBaseCandidate;
 #[doc(hidden)]
 pub use external::{
@@ -28,12 +28,19 @@ pub use external::{
 };
 pub use managed::preserve_managed_descriptors;
 #[doc(hidden)]
-pub use managed::{blob_leaf_paths, field_contains_blob, managed_references, stored_blob_rows};
+pub use managed::{
+    blob_leaf_paths, field_contains_blob, managed_clone_references, managed_references,
+    stored_blob_rows,
+};
 pub use materialize::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,
     blob_v2_descriptor_schema, materialize_blob_v2_binary_batch,
     materialize_blob_v2_binary_batch_with_admission, materialize_blob_v2_binary_batch_with_context,
     public_blob_v2_binary_output_schema, schema_has_blob_v2_binary_view, split_batch_by_bytes,
+};
+pub(crate) use materialize::{
+    collect_batch_buffers, split_and_dictionary_memory_size, split_batch_by_bytes_with_observer,
+    unique_batch_memory_size,
 };
 pub use prepared::{prepared_blob_batch_to_descriptors, prepared_blob_ids, prepared_sidecar_bytes};
 pub use rewrite::{BlobV2BatchRewritePlan, field_contains_blob_v2, transform_blob_v2_batch};

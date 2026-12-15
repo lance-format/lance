@@ -7,10 +7,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use object_store::{
     Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,

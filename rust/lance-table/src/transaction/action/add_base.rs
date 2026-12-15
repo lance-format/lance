@@ -3,9 +3,9 @@
 
 //! Mint a new base path.
 
-use super::apply::ApplyState;
+use super::Footprint;
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
-use super::{Coordinate, Footprint};
 use crate::format::{BasePath, pb, pb_actions};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -35,7 +35,7 @@ impl AddBase {
         &self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let id = state.mint_base(self.local)?;
 
         // Two separate uniqueness rules, reported separately: a caller that
@@ -44,7 +44,7 @@ impl AddBase {
             // Only a name that is actually set: the name is an optional alias,
             // and the format puts no uniqueness rule on its absence.
             if let Some(conflicting) = state.bases().find(|base| base.name.as_ref() == Some(name)) {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "a base path named {:?} already exists (id {}, at '{}'); base names are \
                      unique within a dataset",
                     name, conflicting.id, conflicting.path
@@ -52,7 +52,7 @@ impl AddBase {
             }
         }
         if let Some(conflicting) = state.bases().find(|base| base.path == self.base.path) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "a base path at '{}' already exists (id {}, named {:?}); base locations \
                  are unique within a dataset",
                 self.base.path, conflicting.id, conflicting.name
@@ -70,14 +70,9 @@ impl AddBase {
         false
     }
 
-    /// The base id is minted, but the name and location are not: both must be
-    /// unique, so two operations claiming either collide. An unset name claims
-    /// nothing -- it is an optional alias, not a name to share.
+    /// The base id is minted, but the name and location are not.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        if let Some(name) = &self.base.name {
-            footprint.write(Coordinate::BaseName(name.clone()));
-        }
-        footprint.write(Coordinate::BaseLocation(self.base.path.clone()));
+        footprint.add_base(&self.base);
     }
 }
 

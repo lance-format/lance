@@ -149,8 +149,8 @@ fn validate_additional_fields(fields: &[i32], additional: &[i32]) -> Result<()> 
 mod tests {
     use std::sync::Arc;
 
-    use async_trait::async_trait;
     use lance_core::cache::LanceCache;
+    use lance_derive::async_trait;
     use lance_index::scalar::expression::ScalarQueryParser;
     use lance_index::scalar::{IndexStore, RowIdRemapper, ScalarIndex};
     use rstest::rstest;
@@ -168,6 +168,14 @@ mod tests {
 
         fn provides_exact_answer(&self) -> bool {
             true
+        }
+
+        fn current_minor_version(
+            &self,
+            _index_version: u32,
+            _index_details: &prost_types::Any,
+        ) -> Option<u32> {
+            Some(0)
         }
 
         fn version(&self) -> u32 {

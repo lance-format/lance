@@ -920,7 +920,7 @@ async fn test_custom_commit() {
         locked_version: Arc<Mutex<Option<u64>>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLock for CustomCommitHandler {
         type Lease = CustomCommitLease;
 
@@ -941,7 +941,7 @@ async fn test_custom_commit() {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLease for CustomCommitLease {
         async fn release(&self, _success: bool) -> std::result::Result<(), CommitError> {
             let mut locked_version = self.locked_version.lock().unwrap();
@@ -967,7 +967,7 @@ struct InjectForeignCommitHandler {
     foreign: Mutex<Option<(Manifest, lance_table::format::Transaction)>>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for InjectForeignCommitHandler {
     fn is_manifest_write_once(&self) -> bool {
         RenameCommitHandler.is_manifest_write_once()
@@ -1434,6 +1434,55 @@ async fn test_load_and_sort_new_transactions() {
     assert_eq!(versions.last(), Some(&101));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_catch_up_reuses_transaction_after_large_local_manifest_read() {
+    let directory = TempStrDir::default();
+    let uri = url::Url::from_directory_path(directory.as_str()).unwrap();
+    let mut writer = Arc::unwrap_or_clone(create_append_test_dataset(uri.as_str()).await);
+    writer
+        .update_config([("padding".to_owned(), "x".repeat(256 * 1024))])
+        .await
+        .unwrap();
+
+    let base = DatasetBuilder::from_uri(uri.as_str())
+        .with_metadata_cache_size_bytes(8 * 1024)
+        .load()
+        .await
+        .unwrap();
+    let store = &base.table_state.object_store;
+    assert!(store.has_direct_local_paths());
+    assert!(!Arc::ptr_eq(&writer.session, &base.session));
+
+    writer.update_config([("outside", "one")]).await.unwrap();
+    let historical = writer.manifest_location().clone();
+    assert!(historical.size.unwrap() > store.block_size() as u64);
+    writer.update_config([("outside", "two")]).await.unwrap();
+
+    for should_read_historical_manifest in [true, false] {
+        store.io_stats_incremental();
+        let (latest, transactions) =
+            load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
+                .await
+                .unwrap();
+        assert_eq!(latest.version_id(), writer.version_id());
+        assert_eq!(transactions.len(), 2);
+        assert_eq!(transactions[0].0, historical.version);
+        let reads = store.io_stats_incremental().requests;
+        let historical_bytes = reads
+            .iter()
+            .filter(|read| read.path == historical.path)
+            .filter_map(|read| read.range.as_ref())
+            .map(|range| range.end - range.start)
+            .sum::<u64>();
+        assert_eq!(
+            historical_bytes > 0,
+            should_read_historical_manifest,
+            "{reads:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_concurrent_writes() {
     // Test concurrent appends - all should succeed
@@ -1675,7 +1724,7 @@ async fn test_bad_concurrent_config_writes() {
 #[derive(Debug)]
 struct FailingCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for FailingCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
@@ -1856,7 +1905,7 @@ struct ConcurrentCommitHandler {
     barrier: tokio::sync::Barrier,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for ConcurrentCommitHandler {
     fn is_manifest_write_once(&self) -> bool {
         RenameCommitHandler.is_manifest_write_once()
@@ -1975,6 +2024,15 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
     let tmp = TempStrDir::default();
     let dataset = create_append_test_dataset(tmp.as_str()).await;
     let transaction = stage_append(dataset.clone(), 1, "job-a").await;
+    let Operation::Append {
+        fragments: original_fragments,
+    } = &transaction.operation
+    else {
+        unreachable!()
+    };
+    let original_artifacts = crate::dataset::write::CommitArtifacts::new()
+        .with_data_fragments(original_fragments.clone());
+    let retry_same = transaction.clone();
     let handler = Arc::new(crate::utils::test::AmbiguousCommitHandler::default());
     handler.fail_next(failure);
     let result = CommitBuilder::new(dataset.clone())
@@ -1994,8 +2052,18 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
     let advanced = CommitBuilder::new(dataset).execute(ordinary).await.unwrap();
     assert_eq!(advanced.version().version, 3);
 
-    // Use a fresh handle at the original base to stage different files.
+    // Retrying with the same prewritten artifacts must not reclaim the live
+    // files that the original attempt already published.
     let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
+    let same_duplicate = CommitBuilder::new(latest.clone())
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .with_artifacts(original_artifacts)
+        .execute(retry_same)
+        .await
+        .unwrap_err();
+    assert_eq!(same_duplicate.append_already_committed_version(), Some(2));
+
+    // Use a fresh handle at the original base to stage different files.
     let base = Arc::new(latest.checkout_version(1).await.unwrap());
     let replay = stage_append(base, 3, "job-a").await;
     let duplicate = CommitBuilder::new(latest)
@@ -2019,6 +2087,7 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
 async fn test_append_idempotency_after_recreate_at_same_uri(
     #[case] key: &str,
     #[case] is_duplicate: bool,
+    #[values(false, true)] spill: bool,
 ) {
     let tmp = TempStrDir::default();
     let uri = tmp.as_str();
@@ -2034,19 +2103,19 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
 
     let recreated = create_append_test_dataset(uri).await;
     let mut new_append = stage_append(recreated.clone(), 1, "new-job").await;
+    if spill {
+        Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
+            .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
+    }
     let new_uuid = new_append.uuid.clone();
     assert_ne!(old_append.uuid, new_uuid);
-    // The cold generation must read the spilled transaction from storage.
-    // Manifest loading cannot prefetch it.
-    Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
-        .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
     let recreated = CommitBuilder::new(recreated)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
         .execute(new_append)
         .await
         .unwrap();
     assert_eq!(recreated.version().version, 2);
-    assert!(recreated.manifest.transaction_section.is_none());
+    assert_eq!(recreated.manifest.transaction_section.is_none(), spill);
 
     let base = Arc::new(
         DatasetBuilder::from_uri(uri)
@@ -2056,22 +2125,25 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
             .await
             .unwrap(),
     );
-    let (current, cached) =
+    let (latest, cached) =
         load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
             .await
             .unwrap();
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].0, 2);
     assert_eq!(cached[0].1.uuid, new_uuid);
+    assert_eq!(latest.version().version, 2);
+    assert_eq!(
+        latest.read_transaction().await.unwrap().unwrap().uuid,
+        new_uuid
+    );
 
     // Even a conflicting entry under the current generation's key must not
     // affect idempotency, which makes its decision from the recorded history.
-    let cache_key = ManifestTransactionKey::new(
-        &current.table_state.object_store,
-        current.manifest_location(),
-    )
-    .unwrap();
-    current
+    let cache_key =
+        ManifestTransactionKey::new(&latest.table_state.object_store, latest.manifest_location())
+            .unwrap();
+    latest
         .table_state
         .metadata_cache
         .insert_with_key(&cache_key, Arc::new(old_append))
@@ -2139,9 +2211,16 @@ async fn test_append_idempotency_refuses_missing_history() {
         .await
         .unwrap();
 
+    let Operation::Append { fragments } = &transaction.operation else {
+        unreachable!()
+    };
+    let artifacts =
+        crate::dataset::write::CommitArtifacts::new().with_data_fragments(fragments.clone());
+
     let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
     let error = CommitBuilder::new(latest)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .with_artifacts(artifacts)
         .execute(transaction)
         .await
         .unwrap_err();
@@ -2150,6 +2229,101 @@ async fn test_append_idempotency_refuses_missing_history() {
     let latest = Dataset::open(tmp.as_str()).await.unwrap();
     assert_eq!(latest.version().version, 3);
     assert_eq!(latest.count_rows(None).await.unwrap(), 3);
+    assert_eq!(
+        latest.scan().try_into_batch().await.unwrap(),
+        simple_batch(&simple_schema(), vec![0, 1, 2]),
+    );
+}
+
+#[rstest::rstest]
+#[case::same_key("batch-a")]
+#[case::distinct_keys("batch-b")]
+#[tokio::test]
+async fn test_batch_append_idempotency_concurrent(#[case] second_key: &str) {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let first_tx1 = stage_append(dataset.clone(), 1, "batch-a").await;
+    let first_tx2 = stage_append(dataset.clone(), 2, "batch-a").await;
+    let second_tx1 = stage_append(dataset.clone(), 3, second_key).await;
+    let second_tx2 = stage_append(dataset.clone(), 4, second_key).await;
+
+    let handler = Arc::new(ConcurrentCommitHandler {
+        version: 2,
+        barrier: tokio::sync::Barrier::new(2),
+    });
+    let same_key = second_key == "batch-a";
+    let retries = if same_key { 0 } else { 4 };
+    let commit = |txs| {
+        CommitBuilder::new(dataset.clone())
+            .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+            .with_commit_handler(handler.clone())
+            .with_max_retries(retries)
+            .with_timeout(Some(Duration::from_secs(5)))
+            .execute_batch(txs)
+    };
+    let results = tokio::join!(
+        commit(vec![first_tx1, first_tx2]),
+        commit(vec![second_tx1, second_tx2])
+    );
+    let (expected_version, expected_rows) = if same_key {
+        let (winner, duplicate) = match results {
+            (Ok(winner), Err(duplicate)) | (Err(duplicate), Ok(winner)) => (winner, duplicate),
+            (Ok(_), Ok(_)) => panic!("expected one duplicate error, got two successes"),
+            (Err(a), Err(b)) => panic!("expected one success, got two errors: {a:?}, {b:?}"),
+        };
+        assert_eq!(winner.dataset.version().version, 2);
+        assert_eq!(duplicate.append_already_committed_version(), Some(2));
+        (2, 3)
+    } else {
+        let mut versions = [
+            results.0.unwrap().dataset.version().version,
+            results.1.unwrap().dataset.version().version,
+        ];
+        versions.sort_unstable();
+        assert_eq!(versions, [2, 3]);
+        (3, 5)
+    };
+
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, expected_version);
+    assert_eq!(latest.count_rows(None).await.unwrap(), expected_rows);
+}
+
+#[tokio::test]
+async fn test_batch_append_idempotency_refuses_missing_history() {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let tx1 = stage_append(dataset.clone(), 1, "batch-a").await;
+    let tx2 = stage_append(dataset.clone(), 2, "batch-a").await;
+    let builder =
+        CommitBuilder::new(dataset.clone()).with_append_idempotency_property(APPEND_KEY_PROPERTY);
+    let winner = builder
+        .clone()
+        .execute_batch(vec![tx1.clone(), tx2.clone()])
+        .await
+        .unwrap();
+    let other = stage_append(dataset.clone(), 3, "batch-b").await;
+    assert_eq!(builder.execute(other).await.unwrap().version().version, 3);
+    dataset
+        .table_state
+        .object_store
+        .delete(&winner.dataset.table_state.manifest_location.path)
+        .await
+        .unwrap();
+
+    let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
+    let Err(error) = CommitBuilder::new(latest)
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .execute_batch(vec![tx1, tx2])
+        .await
+    else {
+        panic!("expected missing history conflict error");
+    };
+    assert!(matches!(error, Error::CommitConflict { version: 3, .. }));
+    assert!(error.to_string().contains("missing at versions [2]"));
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, 3);
+    assert_eq!(latest.count_rows(None).await.unwrap(), 4);
 }
 
 /// A commit whose manifest lands but is reported as a conflict (the
@@ -2376,7 +2550,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
         lock_backed: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitHandler for CompetingCreate {
         fn is_manifest_write_once(&self) -> bool {
             self.pending.is_manifest_write_once()
@@ -2579,7 +2753,7 @@ struct TransactionIdRecordingCommitHandler {
     conflict_first_attempt: bool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for TransactionIdRecordingCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
@@ -2652,7 +2826,7 @@ struct ForwardingCommitHandler {
     inner: Arc<dyn CommitHandler>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for ForwardingCommitHandler {
     async fn commit(
         &self,
@@ -2844,7 +3018,7 @@ struct InlineRecordingCommitHandler {
     inline: Mutex<Vec<bool>>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for InlineRecordingCommitHandler {
     async fn commit(
         &self,
@@ -3144,6 +3318,8 @@ fn index_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMet
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 
@@ -3192,6 +3368,8 @@ fn test_frag_reuse_rewrite_own_commit_comparison_uses_durable_form() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let transaction = Transaction::new(
         42,
@@ -3403,7 +3581,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
 #[derive(Debug)]
 struct ConflictOnFailedWrite;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitLock for ConflictOnFailedWrite {
     type Lease = Self;
 
@@ -3412,7 +3590,7 @@ impl CommitLock for ConflictOnFailedWrite {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitLease for ConflictOnFailedWrite {
     async fn release(&self, success: bool) -> std::result::Result<(), CommitError> {
         if success {
@@ -3430,7 +3608,7 @@ fn delayed_manifest_path(path: &Path) -> Path {
 #[derive(Debug)]
 struct LockWithDelayedManifestWrite;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for LockWithDelayedManifestWrite {
     fn is_version_not_found_definitive(&self) -> bool {
         ConflictOnFailedWrite.is_version_not_found_definitive()
@@ -3601,4 +3779,123 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
             "the index directory of a verified-foreign attempt must be reclaimed"
         );
     }
+}
+
+#[rstest::rstest]
+#[case::dataset(true)]
+#[case::table(false)]
+#[tokio::test]
+async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] via_dataset: bool) {
+    use crate::dataset::write::{CommitArtifacts, CommitDecision, PreparedCommit};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let dataset = create_append_test_dataset(uri).await;
+    let target_version = dataset.manifest.version + 1;
+    let target = dataset
+        .table_state
+        .manifest_location
+        .naming_scheme
+        .manifest_path(&dataset.table_state.base, target_version);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let staged_data_path = Arc::new(std::sync::Mutex::new(None::<Path>));
+    let base_path = dataset.table_state.base.clone();
+    let handler: Arc<dyn CommitHandler> = Arc::new(LockWithDelayedManifestWrite);
+
+    let err = if via_dataset {
+        let attempts = attempts.clone();
+        let staged_data_path = staged_data_path.clone();
+        CommitBuilder::new(dataset.clone())
+            .with_commit_handler(handler)
+            .with_max_retries(3)
+            .execute_with_decision(move |current| {
+                let attempts = attempts.clone();
+                let staged_data_path = staged_data_path.clone();
+                let base_path = base_path.clone();
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let tx = stage_append(Arc::new(current), attempt as i32, "delayed-job").await;
+                    let Operation::Append { fragments } = &tx.operation else {
+                        unreachable!()
+                    };
+                    *staged_data_path.lock().unwrap() = Some(
+                        base_path
+                            .join("data")
+                            .join(fragments[0].files[0].path.as_str()),
+                    );
+                    let artifacts = CommitArtifacts::new().with_data_fragments(fragments.clone());
+                    Ok(CommitDecision::PinnedToReadVersion(
+                        PreparedCommit::new(tx).with_artifacts(artifacts),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err()
+    } else {
+        let attempts = attempts.clone();
+        let staged_data_path = staged_data_path.clone();
+        let base_dataset = dataset.clone();
+        lance_table_runtime::CommitBuilder::new(Arc::new(dataset.table_view().to_table()))
+            .with_commit_handler(handler)
+            .with_max_retries(3)
+            .execute_with_decision(move |_current| {
+                let attempts = attempts.clone();
+                let staged_data_path = staged_data_path.clone();
+                let base_dataset = base_dataset.clone();
+                let base_path = base_path.clone();
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let tx = stage_append(base_dataset, attempt as i32, "delayed-job").await;
+                    let Operation::Append { fragments } = &tx.operation else {
+                        unreachable!()
+                    };
+                    *staged_data_path.lock().unwrap() = Some(
+                        base_path
+                            .join("data")
+                            .join(fragments[0].files[0].path.as_str()),
+                    );
+                    let artifacts = CommitArtifacts::new().with_data_fragments(fragments.clone());
+                    Ok(CommitDecision::PinnedToReadVersion(
+                        PreparedCommit::new(tx).with_artifacts(artifacts),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err()
+    };
+
+    assert!(
+        err.is_commit_status_unknown(),
+        "delayed manifest write must report unknown commit status, got: {err}"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "decision callback must not rerun when publication status is unknown"
+    );
+    let data_path = staged_data_path.lock().unwrap().clone().unwrap();
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .exists(&data_path)
+            .await
+            .unwrap(),
+        "data file from an unknown-status pinned commit must not be reclaimed"
+    );
+
+    dataset
+        .table_state
+        .object_store
+        .rename_if_not_exists(&delayed_manifest_path(&target), &target)
+        .await
+        .unwrap();
+    let latest = Dataset::open(uri).await.unwrap();
+    assert_eq!(latest.version().version, target_version);
+    assert_eq!(
+        latest.scan().try_into_batch().await.unwrap(),
+        simple_batch(&simple_schema(), vec![0, 1]),
+    );
 }

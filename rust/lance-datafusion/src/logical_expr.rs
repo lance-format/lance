@@ -340,8 +340,8 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
             if let Some(inner_expr_type) = resolve_column_type(inner_expr.as_ref(), schema) {
                 Ok(Expr::Between(Between {
                     expr: inner_expr.clone(),
-                    low: Box::new(coerce_operand(low, &inner_expr_type, schema)?),
-                    high: Box::new(coerce_operand(high, &inner_expr_type, schema)?),
+                    low: Box::new(coerce_compared_operand(low, &inner_expr_type, schema)?),
+                    high: Box::new(coerce_compared_operand(high, &inner_expr_type, schema)?),
                     negated: *negated,
                 }))
             } else {
@@ -349,6 +349,11 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
             }
         }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let coerce = if is_comparison_expr(expr) {
+                coerce_compared_operand
+            } else {
+                coerce_operand
+            };
             if matches!(op, Operator::And | Operator::Or) {
                 Ok(Expr::BinaryExpr(BinaryExpr {
                     left: Box::new(resolve_expr(left.as_ref(), schema)?),
@@ -360,7 +365,7 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
                     Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
                         left: left.clone(),
                         op: *op,
-                        right: Box::new(coerce_operand(right, &left_type, schema)?),
+                        right: Box::new(coerce(right, &left_type, schema)?),
                     })),
                     // Let DataFusion coerce other expressions. Recursively resolving them
                     // can narrow literals to an inner column's type before arithmetic promotes
@@ -370,7 +375,7 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
             } else if let Some(right_type) = resolve_column_type(right.as_ref(), schema) {
                 match left.as_ref() {
                     Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: Box::new(coerce_operand(left, &right_type, schema)?),
+                        left: Box::new(coerce(left, &right_type, schema)?),
                         op: *op,
                         right: right.clone(),
                     })),
@@ -390,7 +395,7 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
                     .iter()
                     .map(|item| match item {
                         Expr::Literal(..) | Expr::Cast(_) => {
-                            coerce_operand(item, &resolved_type, schema)
+                            coerce_compared_operand(item, &resolved_type, schema)
                         }
                         _ => resolve_operand(item, schema),
                     })
@@ -446,6 +451,32 @@ fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &dyn ColumnTypes) -> Re
     resolve_operand(&coerce_expr(expr, dtype)?, schema)
 }
 
+/// Like `coerce_operand`, but leaves a string compared with a date or
+/// timestamp column for DataFusion to parse as a date or a nanosecond
+/// timestamp, as it does in a comparison nested in another expression.
+fn coerce_compared_operand(
+    expr: &Expr,
+    dtype: &DataType,
+    schema: &dyn ColumnTypes,
+) -> Result<Expr> {
+    let is_string = matches!(
+        expr,
+        Expr::Literal(
+            ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) | ScalarValue::Utf8View(_),
+            _
+        )
+    );
+    let is_temporal = matches!(
+        dtype,
+        DataType::Timestamp(..) | DataType::Date32 | DataType::Date64
+    );
+    if is_string && is_temporal {
+        Ok(expr.clone())
+    } else {
+        coerce_operand(expr, dtype, schema)
+    }
+}
+
 /// Resolves every comparison nested in `expr` as a standalone filter would be
 /// resolved, wherever it sits: in a CASE branch, a function argument or a
 /// comparison on a boolean. Nothing else is coerced: arithmetic and other
@@ -454,9 +485,9 @@ fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &dyn ColumnTypes) -> Re
 /// `uint8_col + 300`. `expr` itself is left to the caller.
 ///
 /// Narrowing a nested comparison is best effort. DataFusion parses function
-/// arguments itself, so `0.06` there is a double and `'2024-01-02'` a plain
-/// string, which may not convert to the column type the way Lance's own
-/// literals do. Such a comparison is left for DataFusion to coerce.
+/// arguments itself, so `0.06` there is a double, which may not convert to the
+/// column type the way Lance's own literals do. Such a comparison is left for
+/// DataFusion to coerce.
 fn resolve_nested(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
     Ok(expr
         .clone()

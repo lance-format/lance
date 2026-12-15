@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use futures::future::BoxFuture;
+use object_store::path::Path;
 use object_store::{PutMode, PutOptions};
 use tokio::task::JoinHandle;
 
@@ -193,10 +194,12 @@ impl MultipartUpdate {
     pub(in crate::object_store) async fn write_opendal(
         &self,
         operator: &opendal::Operator,
-        location: &object_store::path::Path,
+        location: &Path,
         payload: object_store::PutPayload,
     ) -> object_store::Result<object_store::PutResult> {
         use opendal::ErrorKind;
+
+        let path = decode_multipart_path(location)?;
         let map_error = |error: opendal::Error| match error.kind() {
             ErrorKind::ConditionNotMatch => object_store::Error::Precondition {
                 path: location.to_string(),
@@ -211,7 +214,6 @@ impl MultipartUpdate {
                 source: Box::new(error),
             },
         };
-        let path = opendal::raw::percent_decode_path(location.as_ref());
         // The bridge sends one write. Exact chunks carry If-Match through
         // OpenDAL's multipart writer to the final completion request.
         let writer = operator
@@ -241,6 +243,18 @@ impl MultipartUpdate {
             extensions: Default::default(),
         })
     }
+}
+
+fn decode_multipart_path(location: &Path) -> object_store::Result<String> {
+    let path = location.as_ref();
+    // Match the OpenDAL adapter: decoding a slash within a part would
+    // address a different object. A literal percent escape is encoded as %25.
+    if path.contains("%2F") || path.contains("%2f") {
+        return Err(object_store::Error::NotSupported {
+            source: format!("path {location} contains an encoded slash within a path part").into(),
+        });
+    }
+    Ok(opendal::raw::percent_decode_path(path))
 }
 
 // A cancelled caller must release staged parts even when no result is returned.
@@ -282,7 +296,31 @@ impl<T: Send + 'static> Drop for PendingUpload<T> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    #[rstest]
+    #[case::upper_case("data/a%2Fb")]
+    #[case::lower_case("data/a%2fb")]
+    fn multipart_path_rejects_encoded_slash(#[case] path: &str) {
+        let path = Path::parse(path).unwrap();
+        let error = decode_multipart_path(&path).unwrap_err();
+        assert!(matches!(error, object_store::Error::NotSupported { .. }));
+        assert!(error.to_string().contains("encoded slash"));
+    }
+
+    #[rstest]
+    #[case::nested("data/a/b", "data/a/b")]
+    #[case::literal_percent("data/a%252Fb", "data/a%2Fb")]
+    #[case::reserved("data/a%23b", "data/a#b")]
+    #[case::invalid_utf8("data/a%FF", "data/a%FF")]
+    fn multipart_path_decodes_supported_keys(#[case] path: &str, #[case] expected: &str) {
+        assert_eq!(
+            decode_multipart_path(&Path::parse(path).unwrap()).unwrap(),
+            expected
+        );
+    }
 
     #[test]
     fn drop_outside_runtime_still_aborts_upload() {

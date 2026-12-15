@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_table_runtime::InsertBuilder as RuntimeInsertBuilder;
+use lance_table_runtime::{InsertBuilder as RuntimeInsertBuilder, WrittenFragments};
 
 use crate::dataset::transaction::Transaction;
 use crate::io::commit::LanceCommitHook;
@@ -115,6 +115,34 @@ impl<'a> InsertBuilder<'a> {
         )
         .await?;
         Ok(Dataset::from_committed_table(table, session))
+    }
+
+    /// Write data files and return the physical [`WrittenFragments`] without
+    /// wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<WrittenFragments> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments(data),
+        )
+        .await
+    }
+
+    /// Write data files from a stream and return the physical
+    /// [`WrittenFragments`] without wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments_stream(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<WrittenFragments> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_stream(DataFusionWriteSource(source)),
+        )
+        .await
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -241,7 +269,7 @@ mod test {
     async fn insert_uses_custom_streaming_write_source_schema() {
         struct CustomWriteSource(DataFusionRecordBatchStream);
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl StreamingWriteSource for CustomWriteSource {
             fn arrow_schema(&self) -> SchemaRef {
                 self.0.schema()
@@ -1279,5 +1307,105 @@ mod test {
         let reopened = Dataset::open(tmp.as_str()).await.unwrap();
         assert_eq!(reopened.count_rows(None).await.unwrap(), 6);
         assert_eq!(dir_entries(&reopened, "data").await.len(), 2);
+    }
+
+    fn append_fragments_to_composite_tx(
+        read_version: u64,
+        fragments: Vec<lance_table::format::Fragment>,
+    ) -> Transaction {
+        use lance_table::transaction::action::{
+            Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
+            UserStep,
+        };
+
+        let mut actions = Vec::new();
+        for (idx, fragment) in fragments.into_iter().enumerate() {
+            let frag_ref = Ref::Local(idx as u32);
+            actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                AddFragmentParts {
+                    id: frag_ref,
+                    physical_rows: fragment.physical_rows.unwrap() as u64,
+                    row_id_meta: fragment.row_id_meta,
+                    last_updated_at_version_meta: fragment.last_updated_at_version_meta,
+                    created_at_version_meta: fragment.created_at_version_meta,
+                    data_change: true,
+                },
+            )));
+            for file in fragment.files {
+                let field_ids = file
+                    .fields
+                    .iter()
+                    .copied()
+                    .map(FieldRef::Committed)
+                    .collect();
+                let mut stripped = file;
+                stripped.fields = Arc::from([]);
+                stripped.base_id = None;
+                actions.push(Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(frag_ref, stripped, field_ids, None, true)
+                        .unwrap(),
+                ));
+            }
+        }
+        Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "append", actions,
+            )])),
+            None,
+        )
+    }
+
+    #[rstest]
+    #[case::batch(false)]
+    #[case::stream(true)]
+    #[tokio::test]
+    async fn write_uncommitted_fragments_on_dataset_and_commit_via_composite_operation(
+        #[case] streaming: bool,
+    ) {
+        let tmp = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [1, 2])).unwrap();
+        let dataset = Arc::new(
+            InsertBuilder::new(tmp.as_str())
+                .execute(vec![batch])
+                .await
+                .unwrap(),
+        );
+
+        let append_batch = record_batch!(("id", Int32, [3, 4, 5])).unwrap();
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            max_rows_per_file: 2,
+            ..Default::default()
+        };
+        let written = if streaming {
+            let stream = Box::pin(RecordBatchStreamAdapter::new(
+                append_batch.schema(),
+                futures::stream::iter([Ok(append_batch)]),
+            )) as DataFusionRecordBatchStream;
+            InsertBuilder::new(dataset.clone())
+                .with_params(&params)
+                .write_uncommitted_fragments_stream(stream)
+                .await
+                .unwrap()
+        } else {
+            InsertBuilder::new(dataset.clone())
+                .with_params(&params)
+                .write_uncommitted_fragments(vec![append_batch])
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(written.mode, WriteMode::Append);
+        assert_eq!(written.fragments.len(), 2);
+        assert_eq!(dataset.version().version, 1);
+
+        let tx = append_fragments_to_composite_tx(dataset.manifest.version, written.fragments);
+        let committed = CommitBuilder::new(dataset)
+            .with_experimental_composite_operations(true)
+            .execute(tx)
+            .await
+            .unwrap();
+        assert_eq!(committed.count_rows(None).await.unwrap(), 5);
     }
 }

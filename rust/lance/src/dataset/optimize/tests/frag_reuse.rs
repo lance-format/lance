@@ -3325,7 +3325,6 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
     #[values(FirstCommitSeenAs::InMemory, FirstCommitSeenAs::SeparateSession)]
     first_commit_seen_as: FirstCommitSeenAs,
 ) {
-    let is_in_memory = first_commit_seen_as == FirstCommitSeenAs::InMemory;
     let is_separate_session = first_commit_seen_as == FirstCommitSeenAs::SeparateSession;
     // How the rebase sees the compaction does not matter: an index rebasing
     // past it finds the moves recorded in the latest manifest's reuse index.
@@ -3429,15 +3428,15 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         )
         .await
         .map(|_| ());
-        let seen = dataset
-            .table_state
-            .metadata_cache
-            .get_with_key(&index_key)
-            .await
-            .expect("the rebase caches the index commit it read");
-        if let Some(committed_index) = committed_index {
-            assert_eq!(Arc::ptr_eq(&seen, &committed_index), is_in_memory);
-        }
+        assert_eq!(
+            dataset
+                .table_state
+                .metadata_cache
+                .get_with_key(&index_key)
+                .await,
+            committed_index,
+            "catch-up must leave the ordinary transaction cache alone"
+        );
         if matches!(expected, RaceOutcome::ConflictThenRejected) {
             assert!(
                 matches!(result, Err(Error::RetryableCommitConflict { .. })),
@@ -3484,7 +3483,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             ));
         } else {
             assert!(matches!(
-                cached_rewrite.unwrap().operation,
+                cached_rewrite.as_ref().unwrap().operation,
                 Operation::Rewrite {
                     frag_reuse_index: Some(_),
                     ..
@@ -3506,21 +3505,14 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             );
         }
         let result = create_index(&mut other).await;
-        let seen = other
-            .table_state
-            .metadata_cache
-            .get_with_key(&rewrite_key)
-            .await
-            .expect("the rebase caches the rewrite it read");
         assert_eq!(
-            matches!(
-                seen.operation,
-                Operation::Rewrite {
-                    frag_reuse_index: Some(_),
-                    ..
-                }
-            ),
-            is_in_memory
+            other
+                .table_state
+                .metadata_cache
+                .get_with_key(&rewrite_key)
+                .await,
+            cached_rewrite,
+            "catch-up must leave the ordinary transaction cache alone"
         );
         if matches!(expected, RaceOutcome::ConflictThenRejected) {
             assert!(

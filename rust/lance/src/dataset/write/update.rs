@@ -5,25 +5,31 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod staging;
+
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
+use super::{
+    CommitArtifacts, CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts,
+};
 use crate::dataset::blob::logical_blob_field;
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
 };
 use crate::dataset::transaction::UpdateMode::RewriteRows;
-use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
 use crate::dataset::utils::make_rowid_capture_stream;
 use crate::{Dataset, io::exec::Planner};
 use crate::{Error, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, LargeListArray, ListArray, RecordBatch, StructArray, new_null_array,
+    Array, ArrayRef, BooleanArray, LargeListArray, ListArray, RecordBatch, StructArray,
+    new_null_array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::CastOptions;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef};
+use arrow_select::nullif::nullif;
 use datafusion::common::DFSchema;
 use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -34,7 +40,9 @@ use futures::{StreamExt, TryStreamExt};
 use lance_arrow::FieldExt;
 use lance_arrow::json::{JsonArray, is_json_field};
 use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobHandling};
-use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
+use lance_core::datatypes::{
+    Field as LanceField, Schema as LanceSchema, format_field_path_minimal,
+};
 use lance_core::error::{InvalidInputSnafu, box_error};
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -43,10 +51,12 @@ use lance_datafusion::utils::from_datafusion_stream;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
+use lance_table::format::{Fragment, RowDatasetVersionMeta, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
-use roaring::RoaringTreemap;
+use lance_table_runtime::write::{
+    AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions,
+};
 use snafu::ResultExt;
 
 /// Collect a field id and all of its descendant field ids (pre-order). A struct
@@ -87,13 +97,16 @@ pub struct UpdateBuilder {
     dataset: Arc<Dataset>,
     /// The condition to apply to find matching rows to update. If None, all rows are updated.
     condition: Option<Expr>,
-    /// The updates to apply to matching rows.
-    updates: HashMap<String, Expr>,
+    /// Original SQL assignments by the resolved names of the assigned field's
+    /// path, replanned against each attempt's schema. No path is a prefix of
+    /// another.
+    updates: HashMap<Vec<String>, String>,
     /// Number of times to retry on commit conflicts.
     conflict_retries: u32,
     /// Total timeout for retries.
     retry_timeout: Duration,
     data_storage_version: Option<LanceFileVersion>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 impl UpdateBuilder {
@@ -105,6 +118,7 @@ impl UpdateBuilder {
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
             data_storage_version: None,
+            transaction_properties: None,
         }
     }
 
@@ -160,6 +174,13 @@ impl UpdateBuilder {
 
     /// Assign the SQL expression `value` to `column` in every matched row.
     ///
+    /// `column` may name a field nested in struct columns, such as `s.x`.
+    /// Quote a name that contains a dot with backticks. Assigning `s.x` keeps
+    /// the other fields of `s`. In a row where `s` is null, `s` becomes a
+    /// struct with `x` set and its other fields null, which fails if one of
+    /// them is not nullable. A field cannot be assigned in the same update as
+    /// a field nested in it.
+    ///
     /// A Blob v2 field, whether it is `column` itself or nested in its structs
     /// and lists, takes either bytes, stored as a new blob, or an external
     /// reference: a struct whose fields are exactly `uri`, or `uri`, `position`
@@ -174,81 +195,37 @@ impl UpdateBuilder {
     /// # fn example(dataset: Arc<Dataset>) -> Result<()> {
     /// let builder = UpdateBuilder::new(dataset)
     ///     .update_where("id = 1")?
-    ///     .set("payload", "named_struct('uri', 's3://bucket/media/clip.bin')")?;
+    ///     .set("payload", "named_struct('uri', 's3://bucket/media/clip.bin')")?
+    ///     .set("location.city", "'Lyon'")?;
     /// # Ok(())
     /// # }
     /// ```
     pub fn set(mut self, column: impl AsRef<str>, value: &str) -> Result<Self> {
-        let field = self
-            .dataset
-            .schema()
-            .field(column.as_ref())
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Column '{}' does not exist in dataset schema: {:?}",
-                    column.as_ref(),
-                    self.dataset.schema()
-                ))
-            })?;
+        let column = column.as_ref();
+        let schema = self.dataset.schema();
+        let fields = resolve_assigned_field(schema, column)?;
+        // Validate eagerly, but retain SQL because parsing and optimization can
+        // bake in types that a concurrent schema change invalidates on retry.
+        let Some(field) = fields.last() else {
+            return Err(Error::internal(format!("'{column}' resolved to no field")));
+        };
+        assignment_expr(schema, field, value)?;
 
-        // TODO: support nested column references. This is mostly blocked on the
-        // ability to insert them into the RecordBatch properly.
-        if column.as_ref().contains('.') {
-            return Err(Error::not_supported_source(
-                format!(
-                    "Nested column references are not yet supported. Referenced: {}",
-                    column.as_ref(),
-                )
-                .into(),
-            ));
+        // Key by the resolved names: `column` may be quoted.
+        let path = fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect::<Vec<_>>();
+        if let Some(assigned) = self.updates.keys().find(|assigned| {
+            **assigned != path && (assigned.starts_with(&path) || path.starts_with(assigned))
+        }) {
+            return Err(Error::invalid_input(format!(
+                "Cannot assign both '{}' and '{}' in one update, because one is nested in the other",
+                field_path(assigned),
+                field_path(&path)
+            )));
         }
-
-        let schema: Arc<ArrowSchema> = Arc::new(self.dataset.schema().into());
-        let planner = Planner::new(schema.clone());
-        let mut expr = planner
-            .parse_expr(value)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
-
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-        let src_type = expr
-            .get_type(&df_schema)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
-        // Cast expression to the column's data type if necessary. Blob v2 fields
-        // take bytes or an external reference struct, which `apply_updates` lays
-        // out in the logical layout.
-        let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
-            .data_type()
-            .clone();
-        // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
-        // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
-        let is_json_string = schema.field_with_name(&field.name).is_ok_and(is_json_field)
-            && matches!(
-                &src_type,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            );
-        if dest_type != src_type && !is_json_string {
-            // DataFusion rejects casting a nullable nested field to a non-nullable
-            // one at plan time, whatever the values. Cast to the column type with
-            // nested fields relaxed; `apply_updates` restores the declared type and
-            // Arrow rejects real nulls there.
-            expr = expr
-                .cast_to(&relax_nested_nullability(&dest_type), &df_schema)
-                .map_err(box_error)
-                .context(InvalidInputSnafu {})?;
-        }
-
-        // Optimize the expression. For example, this might apply the cast on
-        // literals. (Expr.cast_to() only wraps the expression in a Cast node,
-        // it doesn't actually apply the cast to the literals.)
-        let expr = planner
-            .optimize_expr(expr)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
-
-        // Key by the resolved name: `column` may be quoted.
-        self.updates.insert(field.name.clone(), expr);
+        self.updates.insert(path, value.to_owned());
         Ok(self)
     }
 
@@ -292,6 +269,12 @@ impl UpdateBuilder {
         self
     }
 
+    /// Set the properties stored on the committed update transaction.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
+
     // TODO: set write params
     // pub fn with_write_params(mut self, params: WriteParams) -> Self { ... }
 
@@ -319,6 +302,9 @@ impl UpdateBuilder {
             conflict_retries: self.conflict_retries,
             retry_timeout: self.retry_timeout,
             write_version,
+            carry_created_at: false,
+            deletion_options: DeletionWriteOptions::default(),
+            transaction_properties: self.transaction_properties,
         })
     }
 }
@@ -331,50 +317,149 @@ pub struct UpdateResult {
     pub rows_updated: u64,
 }
 
-#[derive(Debug)]
-pub struct UpdateData {
-    removed_fragment_ids: Vec<u64>,
-    old_fragments: Vec<Fragment>,
-    new_fragments: Vec<Fragment>,
-    affected_rows: RowAddrTreeMap,
-    num_updated_rows: u64,
+/// Physical update artifacts produced by [`UpdateJob::execute_uncommitted`]
+/// without wrapping them in a [`Transaction`].
+#[derive(Debug, Clone)]
+pub struct UncommittedUpdate {
+    /// Per-fragment deletion artifacts for the rewritten source rows.
+    pub deletions: DeletionArtifacts,
+    /// Newly written fragments holding the updated rows.
+    pub new_fragments: Vec<Fragment>,
+    /// Row addresses rewritten by this update, for conflict resolution on commit.
+    pub affected_rows: RowAddrTreeMap,
+    /// Number of rows matched and rewritten by this update.
+    pub rows_updated: u64,
+    /// Field IDs (including nested descendants) whose index fragment bitmaps
+    /// cannot be preserved across this rewrite.
+    pub fields_for_preserving_frag_bitmap: Vec<u32>,
+    /// Dataset version this update read from.
+    pub read_version: u64,
+}
+
+/// Deprecated compatibility alias for [`UncommittedUpdate`].
+#[deprecated(note = "Renamed to UncommittedUpdate")]
+pub type UpdateData = UncommittedUpdate;
+
+impl UncommittedUpdate {
+    /// Returns `true` when no rows matched the update.
+    pub fn is_noop(&self) -> bool {
+        self.deletions.is_empty() && self.new_fragments.is_empty()
+    }
+}
+
+fn build_update_transaction(
+    uncommitted: UncommittedUpdate,
+    view: lance_table_runtime::TableView<'_>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
+) -> Result<Option<Transaction>> {
+    if uncommitted.is_noop() {
+        return Ok(None);
+    }
+    if view.version_id() != uncommitted.read_version {
+        return Err(Error::invalid_input(format!(
+            "UncommittedUpdate was built from table version {} (expected {})",
+            uncommitted.read_version,
+            view.version_id()
+        )));
+    }
+    let AppliedDeletions {
+        updated_fragments,
+        removed_fragment_ids,
+    } = uncommitted.deletions.into_applied_deletions(view)?;
+    let operation = Operation::Update {
+        removed_fragment_ids,
+        updated_fragments,
+        new_fragments: uncommitted.new_fragments,
+        // In "rewrite rows" mode, the rows that are updated in the fragment
+        // are moved(deleted and appended).
+        // so we do not need to handle the frag bitmap of the index about it.
+        fields_modified: vec![],
+        mem_wal_dir_id: None,
+        compacted_sstables: Vec::new(),
+        fields_for_preserving_frag_bitmap: uncommitted.fields_for_preserving_frag_bitmap,
+        update_mode: Some(RewriteRows),
+        inserted_rows_filter: None,
+        updated_fragment_offsets: None,
+    };
+    Ok(Some(
+        TransactionBuilder::new(uncommitted.read_version, operation)
+            .transaction_properties(transaction_properties)
+            .build(),
+    ))
+}
+
+fn encode_created_at_meta(created_at: &RowDatasetVersionSequence) -> Result<RowDatasetVersionMeta> {
+    RowDatasetVersionMeta::from_sequence(created_at)
+        .map_err(|e| Error::internal(format!("Failed to encode carried created-at versions: {e}")))
 }
 
 #[derive(Debug, Clone)]
 pub struct UpdateJob {
     dataset: Arc<Dataset>,
     condition: Option<Expr>,
-    updates: Arc<HashMap<String, Expr>>,
+    updates: Arc<HashMap<Vec<String>, String>>,
     conflict_retries: u32,
     retry_timeout: Duration,
     write_version: ConcreteFileVersion,
+    carry_created_at: bool,
+    deletion_options: DeletionWriteOptions,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 /// An update planned against one dataset version, so a retry after a
 /// concurrent schema change reads and writes that version's columns.
 struct UpdatePlan {
-    /// Evaluated against batches of `scan_schema`.
-    updates: Arc<HashMap<String, Arc<dyn PhysicalExpr>>>,
+    /// The assignment to each assigned top-level column, evaluated against
+    /// batches of `scan_schema`.
+    updates: Arc<BTreeMap<String, Assignment>>,
     /// Assigned columns holding blob v2 fields, as the dataset schema declares them.
     blob_columns: Arc<HashMap<String, Arc<Field>>>,
-    /// The top-level columns the update reads: all but the assigned columns
-    /// no SET expression reads.
+    /// The top-level columns the update reads: all but the columns assigned
+    /// whole that no SET expression reads.
     scan_schema: LanceSchema,
 }
 
+/// What an update writes to a column or to a field nested in one.
+enum Assignment {
+    /// New values for the whole column or field.
+    Value(Arc<dyn PhysicalExpr>),
+    /// New values for some fields of a struct, by name. The struct keeps its
+    /// other fields.
+    Fields(BTreeMap<String, Self>),
+}
+
 impl UpdatePlan {
-    fn try_new(dataset: &Dataset, updates: &HashMap<String, Expr>) -> Result<Self> {
+    fn try_new(dataset: &Dataset, updates: &HashMap<Vec<String>, String>) -> Result<Self> {
+        let schema = dataset.schema();
+        let assignments = updates
+            .iter()
+            .map(|(path, value)| {
+                let fields = resolve_assigned_field(schema, &field_path(path))?;
+                let Some(field) = fields.last() else {
+                    return Err(Error::internal(format!(
+                        "'{}' resolved to no field",
+                        field_path(path)
+                    )));
+                };
+                Ok((path, assignment_expr(schema, field, value)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         // Blob fields come from the dataset schema: scans drop their extension
-        // metadata, so a scanned field cannot tell blob v2 apart.
-        let blob_columns = updates
-            .keys()
-            .filter_map(|column| {
-                let field = dataset.schema().field(column)?;
+        // metadata, so a scanned field cannot tell blob v2 apart. Only a whole
+        // column can hold them, see `resolve_assigned_field`.
+        let blob_columns = assignments
+            .iter()
+            .filter_map(|(path, _)| {
+                let [column] = path.as_slice() else {
+                    return None;
+                };
+                let field = schema.field(column)?;
                 crate::dataset::blob::field_contains_blob_v2(field)
                     .then(|| (column.clone(), Arc::new(Field::from(field))))
             })
             .collect::<HashMap<_, _>>();
-        for (column, expr) in updates {
+        for (path, expr) in &assignments {
             if let Some(read) = expr
                 .column_refs()
                 .into_iter()
@@ -382,7 +467,8 @@ impl UpdatePlan {
             {
                 return Err(Error::not_supported_source(
                     format!(
-                        "The update to column '{column}' reads blob v2 column '{}', which this update also assigns",
+                        "The update to column '{}' reads blob v2 column '{}', which this update also assigns",
+                        field_path(path),
                         read.name
                     )
                     .into(),
@@ -390,31 +476,41 @@ impl UpdatePlan {
             }
         }
 
-        // An assigned column is read only if a SET expression reads it; the
-        // scanner reads WHERE columns on its own.
-        let read_columns = updates
-            .values()
-            .flat_map(|expr| expr.column_refs())
-            .map(|column| column.name.as_str())
+        // A column assigned whole is read only if a SET expression reads it;
+        // the scanner reads WHERE columns on its own. A struct with assigned
+        // fields is always read, for the fields it keeps.
+        let assigned_columns = assignments
+            .iter()
+            .filter_map(|(path, _)| path.first().map(String::as_str))
+            .collect::<HashSet<_>>();
+        let read_columns = assignments
+            .iter()
+            .flat_map(|(path, expr)| {
+                let struct_column = path.first().filter(|_| path.len() > 1).map(String::as_str);
+                expr.column_refs()
+                    .into_iter()
+                    .map(|column| column.name.as_str())
+                    .chain(struct_column)
+            })
             .collect::<HashSet<_>>();
         let scan_schema = LanceSchema {
-            fields: dataset
-                .schema()
+            fields: schema
                 .fields
                 .iter()
                 .filter(|field| {
-                    !updates.contains_key(&field.name) || read_columns.contains(field.name.as_str())
+                    !assigned_columns.contains(field.name.as_str())
+                        || read_columns.contains(field.name.as_str())
                 })
                 .cloned()
                 .collect(),
-            metadata: dataset.schema().metadata.clone(),
+            metadata: schema.metadata.clone(),
         };
         let planner = Planner::new(Arc::new((&scan_schema).into()));
 
-        let updates = updates
-            .iter()
-            .map(|(column, expr)| Ok((column.clone(), planner.create_physical_expr(expr)?)))
-            .collect::<Result<HashMap<_, _>>>()?;
+        let mut updates = BTreeMap::new();
+        for (path, expr) in &assignments {
+            insert_assignment(&mut updates, path, planner.create_physical_expr(expr)?)?;
+        }
 
         Ok(Self {
             updates: Arc::new(updates),
@@ -422,6 +518,136 @@ impl UpdatePlan {
             scan_schema,
         })
     }
+}
+
+/// Adds the assignment of `values` to the field at `path` under `fields`.
+fn insert_assignment(
+    fields: &mut BTreeMap<String, Assignment>,
+    path: &[String],
+    values: Arc<dyn PhysicalExpr>,
+) -> Result<()> {
+    match path {
+        [] => Err(Error::internal("an update assigns an empty field path")),
+        [name] => {
+            fields.insert(name.clone(), Assignment::Value(values));
+            Ok(())
+        }
+        [name, nested @ ..] => match fields
+            .entry(name.clone())
+            .or_insert_with(|| Assignment::Fields(BTreeMap::new()))
+        {
+            Assignment::Fields(nested_fields) => insert_assignment(nested_fields, nested, values),
+            Assignment::Value(_) => Err(Error::internal(format!(
+                "an update assigns '{name}' and a field nested in it"
+            ))),
+        },
+    }
+}
+
+/// `path` quoted so that it resolves back to the same field.
+fn field_path(path: &[String]) -> String {
+    format_field_path_minimal(&path.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The fields on the path to the field `column` names, starting with its
+/// top-level column, if an update can assign that field.
+///
+/// A nested field must be reached through structs alone, since
+/// [`UpdateJob::apply_updates`] rebuilds each struct around the assigned field.
+/// Blob fields are laid out apart from the rest of their column and JSON
+/// strings are only encoded for whole columns, so a nested field cannot be
+/// assigned in a column that holds blobs, nor be or hold a JSON field.
+fn resolve_assigned_field<'a>(
+    schema: &'a LanceSchema,
+    column: &str,
+) -> Result<Vec<&'a LanceField>> {
+    let fields = schema.resolve(column).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "Column '{column}' does not exist in dataset schema: {schema:?}"
+        ))
+    })?;
+    let [top_level, parents @ .., field] = fields.as_slice() else {
+        return Ok(fields);
+    };
+    if let Some(parent) = std::iter::once(top_level)
+        .chain(parents)
+        .find(|parent| !matches!(parent.data_type(), DataType::Struct(_)))
+    {
+        return Err(Error::not_supported_source(
+            format!(
+                "Cannot assign '{column}': '{}' has type {}, and only fields nested in structs can be assigned",
+                parent.name,
+                parent.data_type()
+            )
+            .into(),
+        ));
+    }
+    fn holds(field: &LanceField, matches: &dyn Fn(&LanceField) -> bool) -> bool {
+        matches(field) || field.children.iter().any(|child| holds(child, matches))
+    }
+    if holds(top_level, &|field| field.is_blob() || field.is_blob_v2()) {
+        return Err(Error::not_supported_source(
+            format!(
+                "Cannot assign '{column}' because column '{}' holds a blob field. Assign the whole column instead",
+                top_level.name
+            )
+            .into(),
+        ));
+    }
+    if holds(field, &|field| is_json_field(&Field::from(field))) {
+        return Err(Error::not_supported_source(
+            format!(
+                "Cannot assign '{column}' because it is or holds a JSON field. Assign the whole column '{}' instead",
+                top_level.name
+            )
+            .into(),
+        ));
+    }
+    Ok(fields)
+}
+
+fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str) -> Result<Expr> {
+    let schema: Arc<ArrowSchema> = Arc::new(dataset_schema.into());
+    let planner = Planner::new(schema.clone());
+    let mut expr = planner
+        .parse_expr(value)
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})?;
+
+    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let src_type = expr
+        .get_type(&df_schema)
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})?;
+    // Cast expression to the column's data type if necessary. Blob v2 fields
+    // take bytes or an external reference struct, which `apply_updates` lays
+    // out in the logical layout.
+    let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
+        .data_type()
+        .clone();
+    // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
+    // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
+    let is_json_string = is_json_field(&Field::from(field))
+        && matches!(
+            &src_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        );
+    if dest_type != src_type && !is_json_string {
+        // DataFusion rejects casting a nullable nested field to a non-nullable
+        // one at plan time, whatever the values. Cast to the column type with
+        // nested fields relaxed; `apply_updates` restores the declared type and
+        // Arrow rejects real nulls there.
+        expr = expr
+            .cast_to(&relax_nested_nullability(&dest_type), &df_schema)
+            .map_err(box_error)
+            .context(InvalidInputSnafu {})?;
+    }
+
+    // Optimization applies casts to literals as well as coercing arithmetic.
+    planner
+        .optimize_expr(expr)
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})
 }
 
 /// `data_type` with every nested field made nullable.
@@ -444,18 +670,14 @@ fn relax_nested_nullability(data_type: &DataType) -> DataType {
     }
 }
 
-/// Cast `values` assigned to `column` back to the column's declared type when
-/// they only differ because `UpdateBuilder::set` relaxed nested nullability.
-/// Arrow validates the result, so a null in a non-nullable nested field fails.
+/// Cast `values` assigned to `column` back to its `declared` type when they
+/// only differ because `UpdateBuilder::set` relaxed nested nullability. Arrow
+/// validates the result, so a null in a non-nullable nested field fails.
 fn restore_nested_nullability(
     values: ArrayRef,
-    output_schema: &SchemaRef,
+    declared: &DataType,
     column: &str,
 ) -> DFResult<ArrayRef> {
-    let Ok(field) = output_schema.field_with_name(column) else {
-        return Ok(values);
-    };
-    let declared = field.data_type();
     if values.data_type() == declared
         || relax_nested_nullability(declared) != relax_nested_nullability(values.data_type())
     {
@@ -470,6 +692,13 @@ fn restore_nested_nullability(
 }
 
 impl UpdateJob {
+    /// Configure how deletion artifacts for source fragments are written.
+    pub fn with_deletion_options(mut self, deletion_options: DeletionWriteOptions) -> Self {
+        self.deletion_options = deletion_options;
+        self
+    }
+
+    /// Execute the update and commit it, retrying on concurrent conflicts.
     pub async fn execute(self) -> Result<UpdateResult> {
         let scope = OperationScope::start(ObservedOperation::Update, || None)?;
         let dataset = self.dataset.clone();
@@ -483,7 +712,24 @@ impl UpdateJob {
         Ok(result)
     }
 
-    async fn execute_impl(self) -> Result<UpdateData> {
+    /// Execute the update physically without committing or constructing a
+    /// [`Transaction`] envelope.
+    ///
+    /// On tables with stable row IDs, rewritten fragments carry per-row
+    /// `created_at_version_meta` even when row lineage stays inline, so
+    /// action-based callers (such as staged transactions publishing via
+    /// `AddFragment`) preserve original row creation versions.
+    pub async fn execute_uncommitted(mut self) -> Result<UncommittedUpdate> {
+        let scope = OperationScope::start(ObservedOperation::Update, || None)?;
+        let stage = scope.stages().start("execute");
+        self.carry_created_at = true;
+        let uncommitted = self.execute_impl().await?;
+        stage.complete();
+        scope.finish();
+        Ok(uncommitted)
+    }
+
+    async fn execute_impl(self) -> Result<UncommittedUpdate> {
         let plan = UpdatePlan::try_new(&self.dataset, &self.updates)?;
         // Resolved before any IO, so a malformed budget fails the update
         // before it rewrites the rows rather than after. Only a table with
@@ -505,25 +751,36 @@ impl UpdateJob {
         if !legacy_blob_ids.is_empty() {
             scanner.blob_handling(BlobHandling::SomeBlobsBinary(legacy_blob_ids));
         }
+        let use_row_addr_staging = self.dataset.manifest.uses_stable_row_ids()
+            && self.dataset.supports_physical_row_selection();
         let has_blob_v2_columns = self
             .dataset
             .schema()
             .fields_pre_order()
             .any(|field| field.is_blob_v2());
-        if has_blob_v2_columns {
-            scanner.with_row_address();
-        }
-        scanner.with_row_id();
-        // The rewritten rows keep their created-at versions. On a table that
-        // may spill, read them here, where the source rows are in hand: once
-        // their row ids spill the commit can no longer look them up. Elsewhere
-        // the commit looks them up from the inline row ids, and reading them
-        // would only build a column for every scanned row.
         let mut projection = plan.scan_schema.clone();
-        if spill_budget.is_some() {
-            projection
-                .fields
-                .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+        if use_row_addr_staging {
+            // Capture physical addresses directly from the matched scan so we
+            // avoid eager per-fragment lineage reads on unmatched fragments and
+            // skip the dataset-wide reverse row-ID index build for deletions.
+            scanner.with_row_address();
+        } else {
+            if has_blob_v2_columns {
+                scanner.with_row_address();
+            }
+            scanner.with_row_id();
+            // The rewritten rows keep their created-at versions. On a table that
+            // may spill, read them here, where the source rows are in hand: once
+            // their row ids spill the commit can no longer look them up. Elsewhere
+            // the commit looks them up from the inline row ids, and reading them
+            // would only build a column for every scanned row.
+            if self.dataset.manifest.uses_stable_row_ids()
+                && (spill_budget.is_some() || self.carry_created_at)
+            {
+                projection
+                    .fields
+                    .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
+            }
         }
         scanner.project_with_schema(&projection)?;
 
@@ -535,12 +792,25 @@ impl UpdateJob {
             .try_into_dfstream(scanner.execution_options())
             .await?;
 
-        // We keep track of seen row ids so we can delete them from the existing
-        // fragments and then set the row id segments in the new fragments.
-        let (stream, row_id_rx) = make_rowid_capture_stream(
-            from_datafusion_stream(stream),
-            self.dataset.manifest.uses_stable_row_ids(),
-        )?;
+        // Track matched row identities/addresses so we can delete them from the
+        // existing fragments and carry lineage onto the rewritten fragments.
+        enum CapturedUpdateRows {
+            RowAddrs(std::sync::mpsc::Receiver<staging::CapturedRowAddrs>),
+            RowIds(std::sync::mpsc::Receiver<crate::dataset::utils::CapturedRowIds>),
+        }
+        let (stream, captured_rx) = if use_row_addr_staging {
+            let (stream, rx) = staging::make_rowaddr_capture_stream(
+                from_datafusion_stream(stream),
+                has_blob_v2_columns,
+            )?;
+            (stream, CapturedUpdateRows::RowAddrs(rx))
+        } else {
+            let (stream, rx) = make_rowid_capture_stream(
+                from_datafusion_stream(stream),
+                self.dataset.manifest.uses_stable_row_ids(),
+            )?;
+            (stream, CapturedUpdateRows::RowIds(rx))
+        };
 
         let scan_schema = stream.schema();
         let expected_schema: ArrowSchema = (&plan.scan_schema).into();
@@ -666,36 +936,125 @@ impl UpdateJob {
         )
         .await?;
 
-        let removed_row_ids = row_id_rx
-            .try_recv()
-            .map_err(|err| Error::internal(format!("Failed to receive row ids: {}", err)))?;
+        let num_updated_rows = new_fragments
+            .iter()
+            .map(|f| f.physical_rows.unwrap() as u64)
+            .sum::<u64>();
 
-        if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
-            let placed = self
-                .place_rewritten_lineage(
-                    &mut new_fragments,
-                    row_id_sequence,
-                    removed_row_ids.created_at_sequence(),
-                    spill_budget,
-                )
+        let row_addrs = match captured_rx {
+            CapturedUpdateRows::RowAddrs(addr_rx) => {
+                let captured_addrs = match addr_rx.try_recv() {
+                    Ok(captured) => captured,
+                    Err(err) => {
+                        cleanup_data_fragments(
+                            &self.dataset.table_state.object_store,
+                            &self.dataset.table_state.base,
+                            None,
+                            &new_fragments,
+                        )
+                        .await;
+                        return Err(Error::internal(format!(
+                            "Failed to receive row addresses: {}",
+                            err
+                        )));
+                    }
+                };
+                let stage_result = async {
+                    let (row_addrs, touched_fragment_ids) =
+                        staging::resolve_captured_row_addrs(&captured_addrs, num_updated_rows)?;
+                    if row_addrs.is_empty() {
+                        return Ok(row_addrs);
+                    }
+                    let include_created_at = spill_budget.is_some() || self.carry_created_at;
+                    let loaded = staging::load_touched_fragment_lineage(
+                        &self.dataset,
+                        &touched_fragment_ids,
+                        include_created_at,
+                    )
+                    .await?;
+                    let (row_id_sequence, created_at_sequence) = staging::gather_carried_lineage(
+                        &captured_addrs,
+                        &loaded,
+                        include_created_at,
+                    )?;
+                    self.place_rewritten_lineage(
+                        &mut new_fragments,
+                        &row_id_sequence,
+                        created_at_sequence.as_ref(),
+                        spill_budget,
+                    )
+                    .await?;
+                    Ok(row_addrs)
+                }
                 .await;
-            if let Err(e) = placed {
-                cleanup_data_fragments(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                    None,
-                    &new_fragments,
-                )
-                .await;
-                return Err(e);
+                match stage_result {
+                    Ok(row_addrs) => row_addrs,
+                    Err(e) => {
+                        cleanup_data_fragments(
+                            &self.dataset.table_state.object_store,
+                            &self.dataset.table_state.base,
+                            None,
+                            &new_fragments,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
             }
+            CapturedUpdateRows::RowIds(row_id_rx) => {
+                let removed_row_ids = row_id_rx.try_recv().map_err(|err| {
+                    Error::internal(format!("Failed to receive row ids: {}", err))
+                })?;
+
+                if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
+                    let placed = self
+                        .place_rewritten_lineage(
+                            &mut new_fragments,
+                            row_id_sequence,
+                            removed_row_ids.created_at_sequence(),
+                            spill_budget,
+                        )
+                        .await;
+                    if let Err(e) = placed {
+                        cleanup_data_fragments(
+                            &self.dataset.table_state.object_store,
+                            &self.dataset.table_state.base,
+                            None,
+                            &new_fragments,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
+
+                // Apply deletions
+                let row_id_index = get_row_id_index(&self.dataset).await?;
+                removed_row_ids
+                    .row_addrs(row_id_index.as_deref())?
+                    .into_owned()
+            }
+        };
+
+        let read_version = self.dataset.manifest.version;
+
+        if row_addrs.is_empty() && new_fragments.is_empty() {
+            return Ok(UncommittedUpdate {
+                deletions: DeletionArtifacts::default(),
+                new_fragments,
+                affected_rows: RowAddrTreeMap::new(),
+                rows_updated: 0,
+                fields_for_preserving_frag_bitmap: Vec::new(),
+                read_version,
+            });
         }
 
-        // Apply deletions
-        let row_id_index = get_row_id_index(&self.dataset).await?;
-        let row_addrs = removed_row_ids.row_addrs(row_id_index.as_deref())?;
-        let deletions_result = self.apply_deletions(&row_addrs).await;
-        let (old_fragments, removed_fragment_ids) = match deletions_result {
+        let deletions = match write_deletions(
+            self.dataset.table_view(),
+            &row_addrs,
+            &self.deletion_options,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(e) => {
                 cleanup_data_fragments(
@@ -708,29 +1067,33 @@ impl UpdateJob {
                 return Err(e);
             }
         };
-        let affected_rows = RowAddrTreeMap::from(row_addrs.as_ref().clone());
+        let affected_rows = RowAddrTreeMap::from(row_addrs);
 
-        let num_updated_rows = new_fragments
-            .iter()
-            .map(|f| f.physical_rows.unwrap() as u64)
-            .sum::<u64>();
+        // Assigning a field rewrites all of its descendants. Collect the full field
+        // subtree so an index on a nested child field is recognized as modified and not
+        // wrongly extended over the rewritten fragment. An index on an ancestor of an
+        // assigned nested field depends on it too, while one on a sibling does not.
+        let mut fields_for_preserving_frag_bitmap = Vec::new();
+        for path in self.updates.keys() {
+            if let Some(field) = self.dataset.schema().field(&field_path(path)) {
+                collect_subtree_field_ids(field, &mut fields_for_preserving_frag_bitmap);
+            }
+        }
 
-        Ok(UpdateData {
-            removed_fragment_ids,
-            old_fragments,
+        Ok(UncommittedUpdate {
+            deletions,
             new_fragments,
             affected_rows,
-            num_updated_rows,
+            rows_updated: num_updated_rows,
+            fields_for_preserving_frag_bitmap,
+            read_version,
         })
     }
 
     /// Give each new fragment the row ids its rows carried before the rewrite
-    /// and, where the lineage spills under `spill_budget`, their created-at
-    /// versions too; see [`place_carried_row_lineage`]. The last-updated-at
-    /// version is the commit's to stamp.
-    ///
-    /// `created_at` is `None` when the scan did not read the created-at
-    /// versions, which it only does when the table may spill.
+    /// and, where the lineage spills under `spill_budget` (or `carry_created_at`
+    /// is enabled), their created-at versions too; see [`place_carried_row_lineage`].
+    /// The last-updated-at version is the commit's to stamp.
     async fn place_rewritten_lineage(
         &self,
         new_fragments: &mut [Fragment],
@@ -749,87 +1112,85 @@ impl UpdateJob {
                 e
             ))
         })?;
-        let (Some(limit), Some(created_at)) = (spill_budget, created_at) else {
-            // Nothing can spill: the row ids stay inline and the commit
-            // resolves the created-at versions from them, as it always has.
-            for (fragment, row_ids) in new_fragments.iter_mut().zip(row_ids) {
-                fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
-            }
-            return Ok(());
-        };
-        let created_at =
-            rechunk_version_sequences([created_at.clone()], fragment_sizes.iter().copied(), false)
+        let created_at_chunks = created_at
+            .map(|created_at| {
+                rechunk_version_sequences(
+                    [created_at.clone()],
+                    fragment_sizes.iter().copied(),
+                    false,
+                )
                 .map_err(|e| {
                     Error::internal(format!(
                         "Captured created-at versions not equal to number of rows written: {e}"
                     ))
-                })?;
-        for ((fragment, row_ids), created_at) in
-            new_fragments.iter_mut().zip(row_ids).zip(created_at)
-        {
-            place_carried_row_lineage(&self.dataset, limit, &row_ids, &created_at)
-                .await?
-                .apply(fragment);
+                })
+            })
+            .transpose()?;
+        match (spill_budget, created_at_chunks) {
+            (Some(limit), Some(created_at_chunks)) => {
+                for ((fragment, row_ids), created_at) in
+                    new_fragments.iter_mut().zip(row_ids).zip(created_at_chunks)
+                {
+                    place_carried_row_lineage(&self.dataset, limit, &row_ids, &created_at)
+                        .await?
+                        .apply(fragment);
+                    if self.carry_created_at && fragment.created_at_version_meta.is_none() {
+                        fragment.created_at_version_meta =
+                            Some(encode_created_at_meta(&created_at)?);
+                    }
+                }
+            }
+            (None, Some(created_at_chunks)) if self.carry_created_at => {
+                for ((fragment, row_ids), created_at) in
+                    new_fragments.iter_mut().zip(row_ids).zip(created_at_chunks)
+                {
+                    fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
+                    fragment.created_at_version_meta = Some(encode_created_at_meta(&created_at)?);
+                }
+            }
+            _ => {
+                // Nothing can spill and `carry_created_at` is disabled: the row
+                // ids stay inline and the commit resolves created-at versions
+                // from them, as it always has.
+                for (fragment, row_ids) in new_fragments.iter_mut().zip(row_ids) {
+                    fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
+                }
+            }
         }
         Ok(())
     }
 
-    /// Commit `update_data` against `dataset` as an `Update` transaction.
+    /// Commit `uncommitted` against `dataset` as an `Update` transaction.
     async fn commit_impl(
         &self,
         dataset: Arc<Dataset>,
-        update_data: UpdateData,
+        uncommitted: UncommittedUpdate,
     ) -> Result<UpdateResult> {
-        // Noop when no rows match so we don't bump the version or block other writers.
-        if update_data.removed_fragment_ids.is_empty()
-            && update_data.old_fragments.is_empty()
-            && update_data.new_fragments.is_empty()
-        {
+        let rows_updated = uncommitted.rows_updated;
+        let affected_rows = uncommitted.affected_rows.clone();
+        let cleanup_fragments = uncommitted.new_fragments.clone();
+        let Some(transaction) = build_update_transaction(
+            uncommitted,
+            dataset.table_view(),
+            self.transaction_properties.clone(),
+        )?
+        else {
             return Ok(UpdateResult {
                 new_dataset: dataset,
                 rows_updated: 0,
             });
-        }
-
-        // Updated columns are top-level (nested references are rejected by `set`), but a
-        // struct-column update rewrites all of its descendants. Collect the full field
-        // subtree so an index on a nested child field is recognized as modified and not
-        // wrongly extended over the rewritten fragment.
-        let mut fields_for_preserving_frag_bitmap = Vec::new();
-        for column_name in self.updates.keys() {
-            if let Some(field) = dataset.schema().field(column_name) {
-                collect_subtree_field_ids(field, &mut fields_for_preserving_frag_bitmap);
-            }
-        }
-
-        // Commit updated and new fragments
-        let operation = Operation::Update {
-            removed_fragment_ids: update_data.removed_fragment_ids,
-            updated_fragments: update_data.old_fragments,
-            new_fragments: update_data.new_fragments,
-            // In "rewrite rows" mode, the rows that are updated in the fragment
-            // are moved(deleted and appended).
-            // so we do not need to handle the frag bitmap of the index about it.
-            fields_modified: vec![],
-            mem_wal_dir_id: None,
-            compacted_sstables: Vec::new(),
-            fields_for_preserving_frag_bitmap,
-            update_mode: Some(RewriteRows),
-            inserted_rows_filter: None,
-            updated_fragment_offsets: None,
         };
 
-        let transaction = Transaction::new(dataset.manifest.version, operation, None);
-
         let new_dataset = CommitBuilder::new(dataset)
-            .with_affected_rows(update_data.affected_rows)
+            .with_affected_rows(affected_rows)
             .with_inserted_row_count(0)
+            .with_artifacts(CommitArtifacts::new().with_data_fragments(cleanup_fragments))
             .execute(transaction)
             .await?;
 
         Ok(UpdateResult {
             new_dataset: Arc::new(new_dataset),
-            rows_updated: update_data.num_updated_rows,
+            rows_updated,
         })
     }
 
@@ -837,43 +1198,64 @@ impl UpdateJob {
     /// results out as `output_schema`.
     fn apply_updates(
         batch: RecordBatch,
-        updates: &HashMap<String, Arc<dyn PhysicalExpr>>,
+        updates: &BTreeMap<String, Assignment>,
         blob_columns: &HashMap<String, Arc<Field>>,
         output_schema: &SchemaRef,
     ) -> DFResult<RecordBatch> {
         let mut assigned = HashMap::with_capacity(updates.len());
-        for (column, expr) in updates.iter() {
-            let new_values = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
-            let new_values: ArrayRef = if output_schema
-                .field_with_name(column)
-                .is_ok_and(is_json_field)
-                && matches!(
-                    new_values.data_type(),
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                ) {
-                let new_values = if new_values.data_type() == &DataType::Utf8View {
-                    arrow_cast::cast(new_values.as_ref(), &DataType::Utf8).map_err(|error| {
-                        DataFusionError::ArrowError(
-                            Box::new(error),
-                            Some(format!(
-                                "convert Utf8View update for JSON column '{column}'"
-                            )),
+        for (column, assignment) in updates.iter() {
+            let new_values = match assignment {
+                Assignment::Value(expr) => {
+                    let new_values = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+                    let output_field = output_schema.field_with_name(column).ok();
+                    if output_field.is_some_and(is_json_field)
+                        && matches!(
+                            new_values.data_type(),
+                            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                         )
-                    })?
-                } else {
-                    new_values
-                };
-                let json_array = JsonArray::try_from(new_values).map_err(|error| {
-                    DataFusionError::ArrowError(
-                        Box::new(error),
-                        Some(format!("encode update for JSON column '{column}'")),
-                    )
-                })?;
-                Arc::new(json_array.into_inner())
-            } else if let Some(declared) = blob_columns.get(column) {
-                map_blob_values(&new_values, declared, None, column)?
-            } else {
-                restore_nested_nullability(new_values, output_schema, column)?
+                    {
+                        let new_values = if new_values.data_type() == &DataType::Utf8View {
+                            arrow_cast::cast(new_values.as_ref(), &DataType::Utf8).map_err(
+                                |error| {
+                                    DataFusionError::ArrowError(
+                                        Box::new(error),
+                                        Some(format!(
+                                            "convert Utf8View update for JSON column '{column}'"
+                                        )),
+                                    )
+                                },
+                            )?
+                        } else {
+                            new_values
+                        };
+                        let json_array = JsonArray::try_from(new_values).map_err(|error| {
+                            DataFusionError::ArrowError(
+                                Box::new(error),
+                                Some(format!("encode update for JSON column '{column}'")),
+                            )
+                        })?;
+                        Arc::new(json_array.into_inner())
+                    } else if let Some(declared) = blob_columns.get(column) {
+                        map_blob_values(&new_values, declared, None, column)?
+                    } else if let Some(field) = output_field {
+                        restore_nested_nullability(new_values, field.data_type(), column)?
+                    } else {
+                        new_values
+                    }
+                }
+                Assignment::Fields(fields) => {
+                    let values = batch.column_by_name(column).ok_or_else(|| {
+                        DataFusionError::Internal(format!("update scan is missing '{column}'"))
+                    })?;
+                    let declared = output_schema.field_with_name(column)?.data_type();
+                    assign_fields(
+                        values,
+                        declared,
+                        fields,
+                        &batch,
+                        &format_field_path_minimal(&[column]),
+                    )?
+                }
             };
             assigned.insert(column.as_str(), new_values);
         }
@@ -894,59 +1276,10 @@ impl UpdateJob {
         }
         Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
     }
-
-    /// Use previous found rows ids to delete rows from existing fragments.
-    ///
-    /// Returns the set of modified fragments and removed fragments, if any.
-    async fn apply_deletions(
-        &self,
-        removed_row_addrs: &RoaringTreemap,
-    ) -> Result<(Vec<Fragment>, Vec<u64>)> {
-        let bitmaps = Arc::new(removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>());
-
-        enum FragmentChange {
-            Unchanged,
-            Modified(Box<Fragment>),
-            Removed(u64),
-        }
-
-        let mut updated_fragments = Vec::new();
-        let mut removed_fragments = Vec::new();
-
-        let mut stream = futures::stream::iter(self.dataset.get_fragments())
-            .map(move |fragment| {
-                let bitmaps_ref = bitmaps.clone();
-                async move {
-                    let fragment_id = fragment.id();
-                    if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                        match fragment.extend_deletions(*bitmap).await {
-                            Ok(Some(new_fragment)) => {
-                                Ok(FragmentChange::Modified(Box::new(new_fragment.into())))
-                            }
-                            Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        Ok(FragmentChange::Unchanged)
-                    }
-                }
-            })
-            .buffer_unordered(self.dataset.table_state.object_store.io_parallelism());
-
-        while let Some(res) = stream.next().await.transpose()? {
-            match res {
-                FragmentChange::Unchanged => {}
-                FragmentChange::Modified(fragment) => updated_fragments.push(*fragment),
-                FragmentChange::Removed(fragment_id) => removed_fragments.push(fragment_id),
-            }
-        }
-
-        Ok((updated_fragments, removed_fragments))
-    }
 }
 
 impl RetryExecutor<Dataset> for UpdateJob {
-    type Data = UpdateData;
+    type Data = UncommittedUpdate;
     type Result = UpdateResult;
 
     async fn execute_impl(&self) -> Result<Self::Data> {
@@ -966,6 +1299,80 @@ impl RetryExecutor<Dataset> for UpdateJob {
 /// Each blob v2 field beneath `field` takes bytes, or keeps the assigned type
 /// where that is an external reference struct. Struct children of `source` are
 /// matched by name and list items by position.
+/// The struct `values` at `path`, laid out as `declared`, with the fields
+/// `assignments` names replaced by their new values.
+///
+/// Every row comes out as a struct. A row where `values` is null gets the
+/// assigned fields and nulls in the others, as SQL assigns a field of a null
+/// composite value, so a non-nullable field left unassigned fails there.
+fn assign_fields(
+    values: &ArrayRef,
+    declared: &DataType,
+    assignments: &BTreeMap<String, Assignment>,
+    batch: &RecordBatch,
+    path: &str,
+) -> DFResult<ArrayRef> {
+    let (DataType::Struct(fields), Some(values)) = (declared, values.as_struct_opt()) else {
+        return Err(DataFusionError::Internal(format!(
+            "update of '{path}' expected a struct of type {declared}, got {}",
+            values.data_type()
+        )));
+    };
+    if values.num_columns() != fields.len() {
+        return Err(DataFusionError::Internal(format!(
+            "update of '{path}' expected {} struct fields, got {}",
+            fields.len(),
+            values.num_columns()
+        )));
+    }
+    // DataFusion and Arrow leave a child unmasked under a null struct, so mask
+    // the fields the struct keeps before it stops being null.
+    let null_rows = values
+        .nulls()
+        .filter(|nulls| nulls.null_count() > 0)
+        .map(|nulls| BooleanArray::new(!nulls.inner(), None));
+    let mask = |child: &ArrayRef| -> DFResult<ArrayRef> {
+        match &null_rows {
+            Some(null_rows) => Ok(nullif(child.as_ref(), null_rows)?),
+            None => Ok(child.clone()),
+        }
+    };
+    let columns = fields
+        .iter()
+        .zip(values.columns())
+        .map(|(field, child)| {
+            let field_path = format!("{path}.{}", format_field_path_minimal(&[field.name()]));
+            let new_values = match assignments.get(field.name()) {
+                Some(Assignment::Value(expr)) => restore_nested_nullability(
+                    expr.evaluate(batch)?.into_array(batch.num_rows())?,
+                    field.data_type(),
+                    &field_path,
+                )?,
+                Some(Assignment::Fields(nested)) => {
+                    assign_fields(&mask(child)?, field.data_type(), nested, batch, &field_path)?
+                }
+                None => mask(child)?,
+            };
+            if !field.is_nullable() && new_values.logical_null_count() > 0 {
+                return Err(DataFusionError::Execution(
+                    match assignments.contains_key(field.name()) {
+                        true => format!("Cannot assign null to non-nullable field '{field_path}'"),
+                        false => format!(
+                            "Cannot assign fields of '{path}' in a row where it is null, because its field '{field_path}' is not nullable"
+                        ),
+                    },
+                ));
+            }
+            Ok(new_values)
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    Ok(Arc::new(StructArray::try_new(
+        fields.clone(),
+        columns,
+        None,
+    )?))
+}
+
 fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> Result<Field> {
     if field.is_blob_v2() {
         let data_type = match source {
@@ -1202,7 +1609,7 @@ mod tests {
         INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
         read_spilled_row_ids, read_spilled_versions,
     };
-    use crate::dataset::{NewColumnTransform, WriteDestination, WriteMode};
+    use crate::dataset::{ColumnAlteration, NewColumnTransform, WriteDestination, WriteMode};
     use crate::index::CreateIndexBuilder;
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
@@ -2710,7 +3117,7 @@ mod tests {
             .count()
     }
 
-    /// Site 4 in PR #6320: when `UpdateJob::apply_deletions` fails after the new
+    /// Site 4 in PR #6320: when `write::apply_deletions` fails after the new
     /// rewrite fragments have been written, those new data files must be cleaned up.
     #[tokio::test]
     async fn test_update_cleans_up_data_on_apply_deletions_failure() {
@@ -3427,6 +3834,326 @@ mod tests {
             .unwrap()
             .as_primitive::<Int64Type>();
         assert_eq!(a.values(), &[0, 7]);
+    }
+
+    /// Four rows in two fragments of a struct column `s`. Row 2 has a null
+    /// `s` and row 3 a null `s.inner`, both over non-null child values, which
+    /// needs file version 2.1 or later to keep struct validity.
+    async fn write_nested_struct_dataset(version: LanceFileVersion) -> Arc<Dataset> {
+        let inner_fields: arrow_schema::Fields = vec![
+            Field::new("z", DataType::Int32, true),
+            Field::new("w", DataType::Int32, false),
+        ]
+        .into();
+        let inner = StructArray::try_new(
+            inner_fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            ],
+            Some(vec![true, true, true, false].into()),
+        )
+        .unwrap();
+        let fields: arrow_schema::Fields = vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Utf8, true),
+            Field::new("c.d", DataType::Int32, true),
+            Field::new("inner", DataType::Struct(inner_fields), true),
+        ]
+        .into();
+        let s = StructArray::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                    None,
+                ])),
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(inner),
+            ],
+            Some(vec![true, true, false, true].into()),
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Struct(fields), true),
+            Field::new("other", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(s),
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                "memory://",
+                Some(WriteParams {
+                    max_rows_per_file: 2,
+                    data_storage_version: Some(version),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    /// `column` of every row, in `id` order, as Arrow displays it. An update
+    /// moves the rows it rewrites to the end of the table.
+    async fn display_rows(dataset: &Dataset, column: &str) -> Vec<String> {
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let options = arrow_cast::display::FormatOptions::default().with_null("null");
+        let formatter =
+            arrow_cast::display::ArrayFormatter::try_new(batch[column].as_ref(), &options).unwrap();
+        let mut rows = (0..batch.num_rows())
+            .map(|row| (ids.value(row), formatter.value(row).to_string()))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows.into_iter().map(|(_, value)| value).collect()
+    }
+
+    const NESTED_ROWS: [&str; 4] = [
+        "{x: 0, y: a, c.d: 0, inner: {z: 0, w: 0}}",
+        "{x: 1, y: b, c.d: 1, inner: {z: 1, w: 1}}",
+        "null",
+        "{x: 3, y: null, c.d: 3, inner: null}",
+    ];
+
+    #[rstest]
+    #[case::leaf(Some("id = 1"), &[("s.x", "42")], &[(1, "{x: 42, y: b, c.d: 1, inner: {z: 1, w: 1}}")])]
+    #[case::reads_columns(
+        Some("id = 1"),
+        &[("s.y", "concat(s.y, '-', CAST(id AS STRING))")],
+        &[(1, "{x: 1, y: b-1, c.d: 1, inner: {z: 1, w: 1}}")]
+    )]
+    #[case::two_fields(
+        Some("id = 0"),
+        &[("s.x", "7"), ("s.y", "'q'")],
+        &[(0, "{x: 7, y: q, c.d: 0, inner: {z: 0, w: 0}}")]
+    )]
+    #[case::quoted_name(Some("id = 0"), &[("s.`c.d`", "5")], &[(0, "{x: 0, y: a, c.d: 5, inner: {z: 0, w: 0}}")])]
+    #[case::deep_leaf(
+        Some("id = 1"),
+        &[("s.inner.z", "s.inner.z + 10")],
+        &[(1, "{x: 1, y: b, c.d: 1, inner: {z: 11, w: 1}}")]
+    )]
+    #[case::nested_struct(
+        Some("id = 0"),
+        &[("s.inner", "named_struct('z', 5, 'w', 6)")],
+        &[(0, "{x: 0, y: a, c.d: 0, inner: {z: 5, w: 6}}")]
+    )]
+    #[case::null_struct(Some("id = 2"), &[("s.y", "'new'")], &[(2, "{x: null, y: new, c.d: null, inner: null}")])]
+    #[case::null_nested_struct(
+        Some("id = 3"),
+        &[("s.inner.w", "9")],
+        &[(3, "{x: 3, y: null, c.d: 3, inner: {z: null, w: 9}}")]
+    )]
+    #[case::every_row(
+        None,
+        &[("s.x", "id * 10")],
+        &[
+            (1, "{x: 10, y: b, c.d: 1, inner: {z: 1, w: 1}}"),
+            (2, "{x: 20, y: null, c.d: null, inner: null}"),
+            (3, "{x: 30, y: null, c.d: 3, inner: null}"),
+        ]
+    )]
+    #[case::same_field_twice(Some("id = 1"), &[("s.x", "5"), ("s.x", "6")], &[(1, "{x: 6, y: b, c.d: 1, inner: {z: 1, w: 1}}")])]
+    #[tokio::test]
+    async fn test_update_nested_field(
+        #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+        #[case] filter: Option<&str>,
+        #[case] assignments: &[(&str, &str)],
+        #[case] changed: &[(usize, &str)],
+    ) {
+        let dataset = write_nested_struct_dataset(version).await;
+        let mut builder = UpdateBuilder::new(dataset.clone());
+        if let Some(filter) = filter {
+            builder = builder.update_where(filter).unwrap();
+        }
+        for (column, value) in assignments {
+            builder = builder.set(column, value).unwrap();
+        }
+        let result = builder.build().unwrap().execute().await.unwrap();
+
+        let mut expected = NESTED_ROWS.map(String::from).to_vec();
+        for (row, value) in changed {
+            expected[*row] = value.to_string();
+        }
+        assert_eq!(display_rows(&result.new_dataset, "s").await, expected);
+        assert_eq!(result.rows_updated, filter.map_or(4, |_| 1));
+        assert_eq!(
+            display_rows(&result.new_dataset, "other").await,
+            ["0", "1", "2", "3"]
+        );
+    }
+
+    #[rstest]
+    #[case::null_nested_struct(
+        "id = 3",
+        "s.inner.z",
+        "1",
+        "Cannot assign fields of 's.inner' in a row where it is null, because its field 's.inner.w' is not nullable"
+    )]
+    #[case::null_struct(
+        "id = 2",
+        "s.inner.z",
+        "1",
+        "Cannot assign fields of 's.inner' in a row where it is null, because its field 's.inner.w' is not nullable"
+    )]
+    #[case::null_value(
+        "id = 0",
+        "s.inner.w",
+        "NULL",
+        "Cannot assign null to non-nullable field 's.inner.w'"
+    )]
+    #[tokio::test]
+    async fn test_update_nested_field_non_nullable(
+        #[case] filter: &str,
+        #[case] column: &str,
+        #[case] value: &str,
+        #[case] message: &str,
+    ) {
+        let dataset = write_nested_struct_dataset(LanceFileVersion::V2_2).await;
+        let err = UpdateBuilder::new(dataset.clone())
+            .update_where(filter)
+            .unwrap()
+            .set(column, value)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(display_rows(&dataset, "s").await, NESTED_ROWS);
+    }
+
+    #[tokio::test]
+    async fn test_update_nested_field_validation() {
+        let dataset = write_nested_struct_dataset(LanceFileVersion::V2_2).await;
+        let builder = UpdateBuilder::new(dataset.clone());
+
+        let err = builder.clone().set("s.missing", "1").unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("'s.missing'"),
+            "{err}"
+        );
+        for (first, second) in [
+            ("s", "s.x"),
+            ("s.x", "s"),
+            ("s.inner.z", "s.inner"),
+            ("s.inner", "s.inner.z"),
+        ] {
+            let value = |column: &str| match column {
+                "s" => {
+                    "named_struct('x', 1, 'y', 'v', 'c.d', 1, 'inner', named_struct('z', 1, 'w', 1))"
+                }
+                "s.inner" => "named_struct('z', 1, 'w', 1)",
+                _ => "1",
+            };
+            let err = builder
+                .clone()
+                .set(first, value(first))
+                .unwrap()
+                .set(second, value(second))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { .. })
+                    && err
+                        .to_string()
+                        .contains(&format!("Cannot assign both '{first}' and '{second}'")),
+                "{err}"
+            );
+        }
+
+        let list_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+            true,
+        ));
+        let json_fields: arrow_schema::Fields = vec![
+            Field::new("j", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::JSON_EXT_NAME.to_string(),
+            )])),
+            Field::new("k", DataType::Int32, true),
+        ]
+        .into();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("l", DataType::List(list_item), true),
+            Field::new("u", DataType::Struct(json_fields), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            schema
+                .fields()
+                .iter()
+                .map(|field| new_null_array(field.data_type(), 1))
+                .collect(),
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let err = UpdateBuilder::new(dataset.clone())
+            .set("l.item.a", "1")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. })
+                && err.to_string().contains("'l' has type List"),
+            "{err}"
+        );
+        let err = UpdateBuilder::new(dataset.clone())
+            .set("u.j", "'{}'")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }) && err.to_string().contains("JSON field"),
+            "{err}"
+        );
+        // A JSON field the update keeps is copied as stored.
+        let result = UpdateBuilder::new(dataset)
+            .set("u.k", "7")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let batch = result.new_dataset.scan().try_into_batch().await.unwrap();
+        let u = batch["u"].as_struct();
+        assert_eq!(
+            u.column_by_name("k")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .value(0),
+            7
+        );
+        assert!(u.column_by_name("j").unwrap().is_null(0));
+
+        let (_test_dir, dataset) = write_blob_dataset("struct", 2, 1, &|_| vec![1u8]).await;
+        let err = UpdateBuilder::new(dataset)
+            .set("col.blob", "X'00'")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. })
+                && err.to_string().contains("holds a blob field"),
+            "{err}"
+        );
     }
 
     #[rstest]
@@ -4191,6 +4918,8 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
+        let dataset =
+            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await);
         let ids = batch["id"].as_primitive::<Int64Type>();
         assert_eq!(batch.num_rows(), 2);
         for row in 0..batch.num_rows() {
@@ -4312,9 +5041,13 @@ mod tests {
     }
 
     /// A quoted column name assigns the field it resolves to.
+    #[rstest]
+    #[case::simple("a", "`a`")]
+    #[case::space("a b", "`a b`")]
+    #[case::backtick("a`b", "`a``b`")]
     #[tokio::test]
-    async fn update_quoted_column_name() {
-        let batch = record_batch!(("a", Int32, [1, 2]), ("b", Int32, [10, 20])).unwrap();
+    async fn update_quoted_column_name(#[case] column: &str, #[case] quoted_column: &str) {
+        let batch = record_batch!((column, Int32, [1, 2]), ("b", Int32, [10, 20])).unwrap();
         let ds = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             "memory://",
@@ -4323,17 +5056,24 @@ mod tests {
         .await
         .unwrap();
         let result = UpdateBuilder::new(Arc::new(ds))
-            .set("`a`", "b + 1")
+            .set(quoted_column, "b + 1")
             .unwrap()
             .build()
             .unwrap()
             .execute()
             .await
             .unwrap();
-        let actual = result.new_dataset.scan().try_into_batch().await.unwrap();
+        let actual = result
+            .new_dataset
+            .scan()
+            .project_with_schema(result.new_dataset.schema())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
         assert_eq!(
             actual,
-            record_batch!(("a", Int32, [11, 21]), ("b", Int32, [10, 20])).unwrap()
+            record_batch!((column, Int32, [11, 21]), ("b", Int32, [10, 20])).unwrap()
         );
     }
 
@@ -4387,6 +5127,63 @@ mod tests {
             record_batch!(("b", Int32, [10, 20]), ("c", Int32, [10, 20]))
         };
         assert_eq!(actual, expected.unwrap());
+    }
+
+    #[rstest]
+    #[case::null("NULL", vec![Some(1), None, None])]
+    #[case::literal("5", vec![Some(1), Some(5), Some(5)])]
+    #[case::arithmetic("x + 1", vec![Some(1), Some(3), None])]
+    #[case::explicit_cast("CAST(5 AS INT)", vec![Some(1), Some(5), Some(5)])]
+    #[tokio::test]
+    async fn update_retries_after_column_cast(
+        #[case] value: &str,
+        #[case] expected: Vec<Option<i64>>,
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let batch = record_batch!(
+            ("id", Int64, [1, 2, 3]),
+            ("x", Int32, [Some(1), Some(2), None])
+        )
+        .unwrap();
+        let mut ds = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(ds.get_fragments().len(), 2);
+        let job = UpdateBuilder::new(Arc::new(ds.clone()))
+            .update_where("id > 1")
+            .unwrap()
+            .set("x", value)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        ds.alter_columns(&[ColumnAlteration::new("x".into()).cast_to(DataType::Int64)])
+            .await
+            .unwrap();
+
+        let result = job.execute().await.unwrap();
+        assert_eq!(result.rows_updated, 2);
+        let actual = result
+            .new_dataset
+            .scan()
+            .scan_in_order(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            actual["id"].as_primitive::<Int64Type>().values(),
+            &[1, 2, 3]
+        );
+        assert_eq!(
+            actual["x"].as_primitive::<Int64Type>(),
+            &Int64Array::from(expected)
+        );
     }
 
     /// Assigning every column of a blob v2 table from literals scans only row ids.
@@ -4472,5 +5269,379 @@ mod tests {
             actual,
             record_batch!(("a", Int32, [1, 0, 0]), ("b", Utf8, ["x", "w", "w"])).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_update_execute_uncommitted_and_commit() {
+        let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let initial_version = ds.manifest.version;
+        let ds = Arc::new(ds);
+
+        let uncommitted = UpdateBuilder::new(ds.clone())
+            .update_where("a > 1")
+            .unwrap()
+            .set("b", "'w'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert_eq!(uncommitted.rows_updated, 2);
+        assert!(!uncommitted.is_noop());
+        assert_eq!(uncommitted.new_fragments.len(), 1);
+        assert_eq!(uncommitted.deletions.updated.len(), 1);
+        assert!(uncommitted.deletions.removed_fragment_ids.is_empty());
+        assert_eq!(
+            ds.manifest.version, initial_version,
+            "staging an update must not publish before CommitBuilder::execute"
+        );
+
+        let affected_rows = uncommitted.affected_rows.clone();
+        let tx = build_update_transaction(uncommitted, ds.table_view(), None)
+            .unwrap()
+            .expect("matching rows must produce a transaction");
+
+        let committed = CommitBuilder::new(ds)
+            .with_affected_rows(affected_rows)
+            .with_inserted_row_count(0)
+            .execute(tx)
+            .await
+            .unwrap();
+        assert_eq!(committed.manifest.version, initial_version + 1);
+        let mut scanner = committed.scan();
+        scanner.scan_in_order(true);
+        let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(
+            actual,
+            record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "w", "w"])).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_execute_uncommitted_noop() {
+        let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let ds_ref = ds.clone();
+
+        let uncommitted = UpdateBuilder::new(Arc::new(ds))
+            .update_where("a > 100")
+            .unwrap()
+            .set("b", "'w'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert!(uncommitted.is_noop());
+        assert_eq!(uncommitted.rows_updated, 0);
+        assert!(
+            build_update_transaction(uncommitted, ds_ref.table_view(), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn uncommitted_update_to_composite_tx(
+        read_version: u64,
+        uncommitted: UncommittedUpdate,
+    ) -> Transaction {
+        use lance_table::transaction::action::{
+            Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
+            RemoveFragment, SetDeletionFile, UserStep,
+        };
+
+        let mut actions = Vec::new();
+        for removed_id in uncommitted.deletions.removed_fragment_ids {
+            actions.push(Action::RemoveFragment(RemoveFragment::new_unchecked(
+                Ref::Committed(removed_id),
+                true,
+            )));
+        }
+        for updated in uncommitted.deletions.updated {
+            if let Some(deletion_file) = updated.deletion_file {
+                actions.push(Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        Ref::Committed(updated.fragment_id),
+                        deletion_file,
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ));
+            }
+        }
+        for (local_idx, fragment) in uncommitted.new_fragments.into_iter().enumerate() {
+            let local_ref = Ref::Local(local_idx as u32);
+            actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                AddFragmentParts {
+                    id: local_ref,
+                    physical_rows: fragment.physical_rows.unwrap() as u64,
+                    row_id_meta: fragment.row_id_meta,
+                    last_updated_at_version_meta: fragment.last_updated_at_version_meta,
+                    created_at_version_meta: fragment.created_at_version_meta,
+                    data_change: true,
+                },
+            )));
+            for file in fragment.files {
+                let field_ids = file
+                    .fields
+                    .iter()
+                    .copied()
+                    .map(FieldRef::Committed)
+                    .collect();
+                let mut stripped = file;
+                stripped.fields = Arc::from([]);
+                stripped.base_id = None;
+                actions.push(Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(local_ref, stripped, field_ids, None, true)
+                        .unwrap(),
+                ));
+            }
+        }
+
+        Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "update", actions,
+            )])),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_update_execute_uncommitted_carry_created_at_for_composite_operation() {
+        use arrow_array::types::UInt64Type;
+        use lance_core::ROW_LAST_UPDATED_AT_VERSION;
+
+        let dir = TempStrDir::default();
+        let v1_batch = record_batch!(("a", Int32, [1, 2]), ("b", Utf8, ["v1_a", "v1_b"])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(v1_batch.clone())], v1_batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let v2_batch = record_batch!(("a", Int32, [3]), ("b", Utf8, ["v2_c"])).unwrap();
+        let ds = Arc::new(
+            InsertBuilder::new(Arc::new(ds))
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                })
+                .execute(vec![v2_batch])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ds.manifest.version, 2);
+
+        // Update one row from v1 (a=2) and the row from v2 (a=3) via execute_uncommitted.
+        let uncommitted = UpdateBuilder::new(ds.clone())
+            .update_where("a >= 2")
+            .unwrap()
+            .set("b", "'updated'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert_eq!(uncommitted.rows_updated, 2);
+        assert_eq!(uncommitted.new_fragments.len(), 1);
+        let carried_created_at = uncommitted.new_fragments[0]
+            .created_at_version_meta
+            .as_ref()
+            .expect(
+                "execute_uncommitted must populate created_at_version_meta on rewritten fragments",
+            );
+        assert_eq!(
+            carried_created_at
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let affected_rows = uncommitted.affected_rows.clone();
+        let tx = uncommitted_update_to_composite_tx(ds.manifest.version, uncommitted);
+        let committed = CommitBuilder::new(ds)
+            .with_experimental_composite_operations(true)
+            .with_affected_rows(affected_rows)
+            .with_inserted_row_count(0)
+            .execute(tx)
+            .await
+            .unwrap();
+        assert_eq!(committed.manifest.version, 3);
+
+        let batch = committed
+            .scan()
+            .project(&[
+                "a",
+                "b",
+                lance_core::ROW_CREATED_AT_VERSION,
+                ROW_LAST_UPDATED_AT_VERSION,
+            ])
+            .unwrap()
+            .scan_in_order(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(batch["a"].as_primitive::<Int32Type>().values(), &[1, 2, 3]);
+        assert_eq!(
+            batch[lance_core::ROW_CREATED_AT_VERSION]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[1, 1, 2]
+        );
+        assert_eq!(
+            batch[ROW_LAST_UPDATED_AT_VERSION]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[1, 3, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_deletion_read_version_override_keeps_snapshot_version() {
+        let initial = record_batch!(("a", Int32, [1, 2]), ("b", Utf8, ["x", "y"])).unwrap();
+        let dir = TempStrDir::default();
+        let ds_v1 = Dataset::write(
+            RecordBatchIterator::new([Ok(initial.clone())], initial.schema()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds_v1.manifest.version, 1);
+
+        let extra = record_batch!(("a", Int32, [3]), ("b", Utf8, ["z"])).unwrap();
+        let ds_v2 = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                dir.as_str(),
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(ds_v2.manifest.version, 2);
+
+        let uncommitted = UpdateBuilder::new(ds_v2.clone())
+            .update_where("a = 1")
+            .unwrap()
+            .set("b", "'w'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .with_deletion_options(DeletionWriteOptions::default().with_read_version(1))
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert_eq!(uncommitted.read_version, 2);
+        assert_eq!(uncommitted.deletions.updated.len(), 1);
+        let del_file = uncommitted.deletions.updated[0]
+            .deletion_file
+            .as_ref()
+            .expect("partial-fragment update should write a deletion file");
+        assert_eq!(del_file.read_version, 1);
+
+        let affected_rows = uncommitted.affected_rows.clone();
+        let tx = build_update_transaction(uncommitted, ds_v2.table_view(), None)
+            .unwrap()
+            .expect("matching rows must produce a transaction");
+        assert_eq!(tx.read_version, 2);
+
+        let ds_v3 = Arc::new(
+            CommitBuilder::new(ds_v2)
+                .with_affected_rows(affected_rows)
+                .with_inserted_row_count(0)
+                .execute(tx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ds_v3.manifest.version, 3);
+
+        // Execute end-to-end with a deletion read_version override on a newer snapshot.
+        let result = UpdateBuilder::new(ds_v3)
+            .update_where("a = 1")
+            .unwrap()
+            .set("b", "'v'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .with_deletion_options(DeletionWriteOptions::default().with_read_version(1))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+        assert_eq!(result.new_dataset.manifest.version, 4);
+
+        let mut scanner = result.new_dataset.scan();
+        scanner.scan_in_order(true);
+        let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(
+            actual,
+            record_batch!(("a", Int32, [2, 3, 1]), ("b", Utf8, ["y", "z", "v"])).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn update_with_transaction_properties() {
+        let batch = record_batch!(("id", Int32, [1, 2, 3]), ("val", Int32, [10, 20, 30])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let props = HashMap::from([("reason".to_string(), "backfill".to_string())]);
+        let result = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id > 1")
+            .unwrap()
+            .set("val", "val + 1")
+            .unwrap()
+            .with_transaction_properties(props.clone())
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 2);
+        let txn = result
+            .new_dataset
+            .read_transaction()
+            .await
+            .unwrap()
+            .expect("expected update transaction");
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
     }
 }

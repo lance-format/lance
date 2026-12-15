@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use async_trait::async_trait;
 use lance_core::memory::{ObservedOperation, OperationScope, Stage, StageReporter};
+use lance_derive::async_trait;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::{BuiltinIndexType, LANCE_SCALAR_INDEX, ScalarIndexParams};
 use lance_index::{IndexParams, IndexType};

@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -469,6 +470,13 @@ pub struct MemWalIndexDetails {
     pub dir_id: String,
 }
 
+impl MemWalIndexDetails {
+    /// Whether anything has been compacted; until then no index can be behind.
+    pub fn tracks_coverage(&self) -> bool {
+        !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
+    }
+}
+
 impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
     fn from(details: &MemWalIndexDetails) -> Self {
         Self {
@@ -616,9 +624,21 @@ pub fn update_mem_wal_index_compacted_sstables(
     if new_compacted_sstables.is_empty() {
         return Ok(());
     }
+    check_distinct_compacted_shards(&new_compacted_sstables)?;
+    let pos = mem_wal_index_position_for_progress(indices)?;
+    // Validated against a copy so a rejected update leaves `indices` exactly as
+    // the caller passed it.
+    let mut details = load_mem_wal_index_details(indices[pos].clone())?;
+    advance_compacted_sstables(&mut details, new_compacted_sstables)?;
+    // Replaced in place so the index list keeps its order.
+    indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
+    Ok(())
+}
 
+/// Refuse an SSTable compaction update that advances one shard twice.
+pub fn check_distinct_compacted_shards(new_compacted_sstables: &[CompactedSsTable]) -> Result<()> {
     let mut seen_shards = HashSet::with_capacity(new_compacted_sstables.len());
-    for sstable in &new_compacted_sstables {
+    for sstable in new_compacted_sstables {
         if !seen_shards.insert(sstable.shard_id) {
             return Err(Error::invalid_input(format!(
                 "Duplicate shard {} in one SSTable compaction update; each shard \
@@ -627,11 +647,16 @@ pub fn update_mem_wal_index_compacted_sstables(
             )));
         }
     }
+    Ok(())
+}
 
+/// Where the MemWAL index sits in `indices`, which recording compaction
+/// progress requires.
+pub fn mem_wal_index_position_for_progress(indices: &[IndexMetadata]) -> Result<usize> {
     // Default details would describe a table with no MemWAL shards at all, so
     // the recorded generation would name a shard nothing can corroborate.
     // Refuse instead of inventing metadata.
-    let pos = indices
+    indices
         .iter()
         .position(|idx| idx.name == MEM_WAL_INDEX_NAME)
         .ok_or_else(|| {
@@ -640,12 +665,16 @@ pub fn update_mem_wal_index_compacted_sstables(
                  does not exist on this table",
                 MEM_WAL_INDEX_NAME
             ))
-        })?;
+        })
+}
 
-    // Validated against a copy so a rejected update leaves `indices` exactly as
-    // the caller passed it.
-    let mut details = load_mem_wal_index_details(indices[pos].clone())?;
-
+/// Record `new_compacted_sstables` in `details`, one generation per shard.
+/// The shards must already be distinct; see
+/// [`check_distinct_compacted_shards`].
+pub fn advance_compacted_sstables(
+    details: &mut MemWalIndexDetails,
+    new_compacted_sstables: Vec<CompactedSsTable>,
+) -> Result<()> {
     for new_sstable in new_compacted_sstables {
         match details
             .compacted_sstables
@@ -663,9 +692,6 @@ pub fn update_mem_wal_index_compacted_sstables(
             None => details.compacted_sstables.push(new_sstable),
         }
     }
-
-    // Replaced in place so the index list keeps its order.
-    indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
     Ok(())
 }
 
@@ -696,7 +722,112 @@ pub fn new_mem_wal_index_meta(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     })
+}
+
+/// A schema change a table with a MemWAL attached cannot take. Each is a
+/// change whose meaning depends on rows the commit cannot see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedSchemaChange {
+    /// A cast takes a new field id, which rows still in the WAL cannot be
+    /// matched to.
+    Retype,
+    /// Tightening a column to non-null is validated against the committed
+    /// fragments, and a row still in the MemWAL is not among them. Flushing
+    /// first does not close the window: a flush covers the generations open
+    /// when it starts, and writes keep arriving into the next one, so a null
+    /// can be accepted after the check and before the commit. That row is then
+    /// in a table whose schema forbids it, and every later merge of it fails.
+    Tightening,
+    /// Writers cache the primary key by name. A writer that has not seen the
+    /// rename can send a row to the wrong shard or store values under the
+    /// wrong field ids, and nothing later repairs it.
+    RenameKey,
+    /// Every LSM read and flush hashes the primary key to tell which version
+    /// of a row is the newest. Rows still in the WAL carry the key, and once
+    /// the base table has no such column they can no longer be matched to its
+    /// rows.
+    DropKey,
+}
+
+impl UnsupportedSchemaChange {
+    /// The change, if any, that going from `before` to `after` makes which a
+    /// table with a MemWAL attached cannot take.
+    ///
+    /// Judged from the schemas alone, so a commit replayed onto a version
+    /// that gained a MemWAL is refused as it is built. A change that removes
+    /// a field and adds one is taken for a cast, which may rename too.
+    pub fn between(before: &Schema, after: &Schema) -> Option<Self> {
+        let removes_a_field = before
+            .fields_pre_order()
+            .any(|field| after.field_by_id(field.id).is_none());
+        let adds_a_field = after
+            .fields_pre_order()
+            .any(|field| before.field_by_id(field.id).is_none());
+        let kept = |field: &Field| after.field_by_id(field.id);
+        let key = before.unenforced_primary_key();
+        if removes_a_field && adds_a_field {
+            Some(Self::Retype)
+        } else if key.iter().any(|field| kept(field).is_none()) {
+            Some(Self::DropKey)
+        } else if before
+            .fields_pre_order()
+            .any(|field| field.nullable && kept(field).is_some_and(|kept| !kept.nullable))
+        {
+            Some(Self::Tightening)
+        } else if key
+            .iter()
+            .any(|field| kept(field).is_some_and(|kept| kept.name != field.name))
+        {
+            Some(Self::RenameKey)
+        } else {
+            None
+        }
+    }
+
+    /// Why the change is refused, and what to do instead.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Retype => {
+                "cannot change a column's type on a table with a MemWAL attached: a cast takes a \
+                 new field id, which rows still in the WAL cannot be matched to. Drop the MemWAL, \
+                 or add a column of the new type and backfill it."
+            }
+            Self::Tightening => {
+                "cannot make a column non-nullable on a table with a MemWAL attached: the check \
+                 runs against the base table, and a write admitted into the WAL while it runs is \
+                 not there to be checked. Drop the MemWAL first."
+            }
+            Self::RenameKey => {
+                "cannot rename a primary key column on a table with a MemWAL attached: the key is \
+                 how a writer identifies a row, and one that has not yet seen the new name reads \
+                 the same batch differently. Drop the MemWAL first."
+            }
+            Self::DropKey => {
+                "cannot drop a primary key column on a table with a MemWAL attached: the key is \
+                 how rows still in the WAL are matched to rows in the base table. Drop the MemWAL \
+                 first."
+            }
+        }
+    }
+}
+
+/// Refuse a commit that takes a table with a MemWAL attached, as `indices`
+/// say, from `before` to `after` if the MemWAL cannot take the change.
+pub fn check_schema_change(
+    indices: &[IndexMetadata],
+    before: &Schema,
+    after: &Schema,
+) -> Result<()> {
+    if !indices.iter().any(|index| index.name == MEM_WAL_INDEX_NAME) {
+        return Ok(());
+    }
+    match UnsupportedSchemaChange::between(before, after) {
+        Some(change) => Err(Error::invalid_input(change.message())),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

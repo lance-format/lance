@@ -188,9 +188,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    use async_trait::async_trait;
     use bytes::Bytes;
     use futures::{TryStreamExt, stream};
+    use lance_derive::async_trait;
     use object_store::memory::InMemory;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStoreExt,

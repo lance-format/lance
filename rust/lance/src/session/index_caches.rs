@@ -21,6 +21,7 @@ use arrow_schema::DataType;
 use lance_core::ROW_ID;
 use lance_core::cache::{
     CacheKey, CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder, LanceCache,
+    UnsizedCacheKey,
 };
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_index::scalar::inverted::InvertedIndexParams;
@@ -111,6 +112,16 @@ impl QuantizedRefinementCache {
         original_query: &Query,
         options: QuantizedRefinementOptions,
     ) -> crate::Result<Option<Self>> {
+        Ok(Self::segment_identity(dataset, index, options)
+            .await?
+            .and_then(|segment| segment.for_query(original_query)))
+    }
+
+    pub async fn segment_identity(
+        dataset: &crate::Dataset,
+        index: &IndexMetadata,
+        options: QuantizedRefinementOptions,
+    ) -> crate::Result<Option<Self>> {
         let location = dataset.manifest_location();
         let manifest = dataset.manifest();
         // Transactions have unique names even after overwrite/recreation. A
@@ -161,13 +172,23 @@ impl QuantizedRefinementCache {
         // The authoritative manifest generation binds both FRI contents and
         // the segment's effective coverage. Never reuse rankings across snapshots,
         // even when the native immutable-data/translation caches remain reusable.
-        if !write_query_vector(&mut builder, original_query) {
-            return Ok(None);
-        }
         Ok(Some(Self {
             cache: dataset.index_cache.0.clone(),
             identity: builder.finish(),
         }))
+    }
+
+    pub fn for_query(&self, original_query: &Query) -> Option<Self> {
+        let mut builder = KeyBuilder::new(
+            CacheNamespace::root(),
+            QuantizedRefinementKey::type_name(),
+            QuantizedRefinementKey::schema(),
+        );
+        builder.write_fixed_bytes(self.identity.as_bytes());
+        write_query_vector(&mut builder, original_query).then(|| Self {
+            cache: self.cache.clone(),
+            identity: builder.finish(),
+        })
     }
 }
 
@@ -314,7 +335,7 @@ impl CacheKey for QuantizedRefinementKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.index.quantized-refinement-key", 2)
+        CacheKeySchema::new("lance.index.quantized-refinement-key", 3)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
@@ -486,7 +507,7 @@ pub(crate) struct RowIdFragmentDeletionKey {
     pub deletion: InternalCacheKey,
 }
 
-impl CacheKey for RowIdFragmentDeletionKey {
+impl UnsizedCacheKey for RowIdFragmentDeletionKey {
     type ValueType = lance_core::utils::deletion::DeletionVector;
 
     fn key(&self) -> Cow<'_, str> {

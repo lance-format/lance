@@ -331,19 +331,28 @@ impl DatasetBuilder {
         self
     }
 
-    /// Set runtime-only object store params for a specific registered base path.
+    /// Set runtime-only object store params for a registered base path or URI prefix.
     ///
-    /// These params are not persisted in the manifest. They are used as-is
-    /// whenever the dataset resolves an object store for the given
-    /// `BasePath.path`, taking precedence over `base_<id>.<key>` storage
-    /// options (see [`Self::with_storage_options`]). Dataset-level store params
-    /// remain the fallback for bases without an explicit binding.
+    /// These params are not persisted in the manifest. They are matched by
+    /// exact URI or longest matching URI prefix (within the same canonical
+    /// scheme and storage authority) whenever the dataset resolves a base
+    /// store, taking precedence over primary store reuse and `base_<id>.<key>`
+    /// storage options.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
         store_params: ObjectStoreParams,
     ) -> Self {
         self.table = self.table.with_base_store_params(base_path, store_params);
+        self
+    }
+
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
+    ///
+    /// Defaults to `false`. Independent of [`WriteParams::allow_external_blob_outside_bases`].
+    pub fn with_allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.table = self.table.with_allow_external_blob_outside_bases(allow);
         self
     }
 
@@ -365,6 +374,9 @@ impl DatasetBuilder {
         if let Some(file_reader_options) = read_params.file_reader_options {
             self.table = self.table.with_file_reader_options(file_reader_options);
         }
+        if read_params.allow_external_blob_outside_bases {
+            self.table = self.table.with_allow_external_blob_outside_bases(true);
+        }
         self
     }
 
@@ -372,6 +384,11 @@ impl DatasetBuilder {
     pub fn with_write_params(mut self, write_params: WriteParams) -> Self {
         if let Some(options) = write_params.store_params {
             self.table = self.table.with_store_params(options);
+        }
+        if let Some(base_store_params) = write_params.base_store_params {
+            for (base_path, store_params) in base_store_params {
+                self.table = self.table.with_base_store_params(base_path, store_params);
+            }
         }
         if let Some(commit_handler) = write_params.commit_handler {
             self.table = self.table.with_commit_handler(commit_handler);
@@ -461,6 +478,7 @@ impl DatasetBuilder {
             commit_handler,
             store_params,
             base_store_params,
+            false,
         )
         .await?;
         Ok(Dataset::from_table(table, session))

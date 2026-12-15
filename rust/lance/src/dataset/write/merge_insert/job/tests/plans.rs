@@ -1650,7 +1650,6 @@ async fn test_is_delete_only() {
 /// Tests that apply_deletions correctly handles an error when applying the row deletions.
 #[tokio::test]
 async fn test_apply_deletions_invalid_row_address() {
-    use crate::dataset::write::merge_insert::exec::apply_deletions;
     use roaring::RoaringTreemap;
 
     let test_uri = "memory://test_apply_deletions_error.lance";
@@ -1671,7 +1670,8 @@ async fn test_apply_deletions_invalid_row_address() {
         invalid_row_addrs.insert(base | row_offset);
     }
 
-    let result = apply_deletions(&ds, &invalid_row_addrs).await;
+    let result =
+        lance_table_runtime::write::apply_deletions(ds.table_view(), &invalid_row_addrs).await;
 
     assert!(result.is_err(), "Expected error for invalid row addresses");
     let err = result.unwrap_err();
@@ -2451,7 +2451,7 @@ async fn test_structured_analysis_failure_after_writing() {
     struct FailAfterFile {
         completed: AtomicU32,
     }
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl crate::dataset::progress::WriteFragmentProgress for FailAfterFile {
         async fn begin(&self, _: &Fragment) -> Result<()> {
             if self.completed.load(Ordering::Relaxed) > 0 {

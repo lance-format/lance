@@ -52,6 +52,7 @@ mod maxscore;
 mod phrase;
 mod posting;
 mod search;
+mod search_after;
 
 struct CostOnlyDocuments {
     total_docs: usize,

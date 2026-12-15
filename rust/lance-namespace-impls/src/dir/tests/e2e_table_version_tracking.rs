@@ -9,9 +9,13 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_io::object_store::ObjectStore;
+use lance_namespace::models::ListTableTagsResponse;
 use lance_table::io::commit::CommitHandler;
-use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+use lance_table::io::commit::external_manifest::{
+    ExternalManifestCommitHandler, ExternalManifestStore,
+};
 use object_store::path::Path;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -23,6 +27,11 @@ struct TrackingNamespace {
     list_table_versions_count: AtomicUsize,
     /// While set, `create_table_version` fails without reaching `inner`.
     fail_create_table_version: AtomicBool,
+    deny_list_table_versions: AtomicBool,
+    prune_v2: AtomicBool,
+    /// Optional sequence of catalog responses, independent of storage tags.
+    tag_responses: Mutex<Option<VecDeque<Result<ListTableTagsResponse>>>>,
+    registered_record: Mutex<Option<(DescribeTableVersionRequest, DescribeTableVersionResponse)>>,
 }
 
 impl TrackingNamespace {
@@ -33,6 +42,10 @@ impl TrackingNamespace {
             describe_table_version_count: AtomicUsize::new(0),
             list_table_versions_count: AtomicUsize::new(0),
             fail_create_table_version: AtomicBool::new(false),
+            deny_list_table_versions: AtomicBool::new(false),
+            prune_v2: AtomicBool::new(false),
+            tag_responses: Mutex::new(None),
+            registered_record: Mutex::new(None),
         }
     }
 
@@ -125,7 +138,27 @@ impl LanceNamespace for TrackingNamespace {
     ) -> Result<ListTableVersionsResponse> {
         self.list_table_versions_count
             .fetch_add(1, Ordering::SeqCst);
-        self.inner.list_table_versions(request).await
+        if self.deny_list_table_versions.load(Ordering::SeqCst) {
+            return Err(NamespaceError::PermissionDenied {
+                message: "version listing denied".into(),
+            }
+            .into());
+        }
+        let mut page = self.inner.list_table_versions(request.clone()).await?;
+        if self.prune_v2.load(Ordering::SeqCst) {
+            page.versions.retain(|v| v.version != 2);
+        }
+        if let Some((target, record)) = self.registered_record.lock().unwrap().as_ref()
+            && request.id == target.id
+            && request.branch == target.branch
+            && let Some(entry) = page
+                .versions
+                .iter_mut()
+                .find(|v| Some(v.version) == target.version)
+        {
+            *entry = *record.version.clone();
+        }
+        Ok(page)
     }
 
     async fn create_table_version(
@@ -149,6 +182,13 @@ impl LanceNamespace for TrackingNamespace {
     ) -> Result<DescribeTableVersionResponse> {
         self.describe_table_version_count
             .fetch_add(1, Ordering::SeqCst);
+        if let Some((target, record)) = self.registered_record.lock().unwrap().as_ref()
+            && request.id == target.id
+            && request.branch == target.branch
+            && request.version == target.version
+        {
+            return Ok(record.clone());
+        }
         self.inner.describe_table_version(request).await
     }
 
@@ -161,6 +201,16 @@ impl LanceNamespace for TrackingNamespace {
 
     fn namespace_id(&self) -> String {
         self.inner.namespace_id()
+    }
+
+    async fn list_table_tags(
+        &self,
+        request: ListTableTagsRequest,
+    ) -> Result<ListTableTagsResponse> {
+        if let Some(responses) = self.tag_responses.lock().unwrap().as_mut() {
+            return responses.pop_front().expect("unexpected extra tag listing");
+        }
+        self.inner.list_table_tags(request).await
     }
 }
 
@@ -211,10 +261,14 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
+    use futures::TryStreamExt;
     use lance::Dataset;
     use lance::dataset::builder::DatasetBuilder;
-    use lance::dataset::{WriteMode, WriteParams};
+    use lance::dataset::transaction::Operation;
+    use lance::dataset::{DatasetRuntimeConfig, WriteMode, WriteParams};
     use lance_namespace::models::CreateNamespaceRequest;
+    use lance_table::io::commit::RenameCommitHandler;
+    use std::collections::BTreeSet;
 
     let temp_dir = TempStdDir::default();
     let temp_path = temp_dir.to_str().unwrap();
@@ -270,6 +324,77 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
         1,
         "create_table_version should have been called once during initial write_into_namespace"
     );
+
+    // A storage-only handler would publish v2 without registering it in the catalog.
+    let store = dataset.object_store(None).await.unwrap();
+    let root = dataset.branch_location().path;
+    let files = || {
+        store
+            .inner
+            .list(Some(&root))
+            .map_ok(|file| file.location)
+            .try_collect::<BTreeSet<_>>()
+    };
+    let before = files().await.unwrap();
+    let storage: Option<Arc<dyn CommitHandler>> = Some(Arc::new(RenameCommitHandler));
+    let direct = Dataset::commit(
+        Arc::new(dataset.clone()),
+        Operation::Append { fragments: vec![] },
+        Some(1),
+        None,
+        storage.clone(),
+        dataset.session(),
+        true,
+    )
+    .await;
+    let insert = dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch)], arrow_schema.clone()),
+            Some(WriteParams {
+                commit_handler: storage.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let reconfigure = |commit_handler| {
+        dataset.reconfigure(DatasetRuntimeConfig {
+            commit_handler,
+            ..Default::default()
+        })
+    };
+    let managed = |id| -> Option<Arc<dyn CommitHandler>> {
+        Some(Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
+                ns.clone(),
+                id,
+                root.clone(),
+            )),
+        }))
+    };
+    for error in [
+        DatasetBuilder::from_namespace(ns.clone(), table_id.clone())
+            .await
+            .unwrap()
+            .with_commit_handler(Arc::new(RenameCommitHandler))
+            .load()
+            .await
+            .unwrap_err(),
+        direct.unwrap_err(),
+        insert.unwrap_err(),
+        reconfigure(storage).await.unwrap_err(),
+        reconfigure(managed(vec!["other".into()]))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("commit_handler"), "{error}");
+    }
+    assert_eq!(files().await.unwrap(), before);
+    assert_eq!(tracking_ns.create_table_version_calls(), 1);
+    dataset = reconfigure(managed(table_id.clone())).await.unwrap();
 
     // Append data - this should call create_table_version again
     let append_batch = RecordBatch::try_new(
@@ -333,6 +458,13 @@ struct RegisteredVersion {
 impl LanceNamespace for RegisteredVersion {
     fn namespace_id(&self) -> String {
         "registered-version".to_string()
+    }
+
+    async fn create_table_version(
+        &self,
+        _: CreateTableVersionRequest,
+    ) -> Result<CreateTableVersionResponse> {
+        panic!("a registered snapshot must not be published over")
     }
 
     async fn describe_table(&self, _: DescribeTableRequest) -> Result<DescribeTableResponse> {
@@ -467,6 +599,62 @@ async fn test_registered_manifest_size(
             }
         }
     }
+}
+
+#[tokio::test]
+async fn test_registered_manifest_missing_before_append() {
+    use arrow::array::record_batch;
+
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batches = || {
+        let rows = record_batch!(("id", Int32, [3, 6])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        max_rows_per_group: 1,
+        ..Default::default()
+    };
+    let written = Dataset::write(batches(), uri, Some(params)).await.unwrap();
+    let canonical = written.manifest_location();
+    let registered = written.branch_location().path.join("catalog.manifest");
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion {
+            manifest_size: Some(canonical.size.unwrap() as i64),
+            ..TableVersion::new(1, registered.to_string())
+        },
+        listed_path: None,
+    });
+    let id = vec!["t".to_string()];
+    let append = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let err = Dataset::write_into_namespace(batches(), namespace.clone(), id.clone(), Some(append))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.find_root(), lance_core::Error::CorruptFile { path, .. } if path == &registered),
+        "{err}"
+    );
+
+    written
+        .object_store(None)
+        .await
+        .unwrap()
+        .copy(&canonical.path, &registered)
+        .await
+        .unwrap();
+    let opened = DatasetBuilder::from_namespace(namespace, id)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(opened.manifest_location().path, registered);
+    assert_eq!(opened.count_rows(None).await.unwrap(), 2);
 }
 
 #[tokio::test]
@@ -689,6 +877,913 @@ async fn test_dataset_commit_with_external_manifest_store() {
     assert!(
         version_2_found,
         "Version 2 manifest should exist in versions directory"
+    );
+}
+
+// A one-commit decorator forwards the documented catalog identity and
+// publication methods. It does not implement its own history listing.
+#[derive(Debug)]
+struct ForwardCommit(Arc<dyn CommitHandler>);
+
+#[async_trait]
+impl CommitHandler for ForwardCommit {
+    fn version_tag_resolver(&self) -> Option<&dyn lance_table::io::commit::VersionTagResolver> {
+        self.0.version_tag_resolver()
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut lance_table::format::Manifest,
+        indices: Option<Vec<lance_table::format::IndexMetadata>>,
+        base_path: &Path,
+        store: &ObjectStore,
+        writer: lance_table::io::commit::ManifestWriter,
+        scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<
+        lance_table::io::commit::ManifestLocation,
+        lance_table::io::commit::CommitError,
+    > {
+        self.0
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                store,
+                writer,
+                scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+// A catalog adapter can delegate individual lookups but inherit the store's
+// default list_versions implementation.
+#[derive(Debug)]
+struct NoHistory(LanceNamespaceExternalManifestStore);
+
+#[async_trait]
+impl ExternalManifestStore for NoHistory {
+    fn version_tag_resolver(&self) -> Option<&dyn lance_table::io::commit::VersionTagResolver> {
+        self.0.version_tag_resolver()
+    }
+    async fn get(&self, base: &str, version: u64) -> Result<String> {
+        self.0.get(base, version).await
+    }
+    async fn get_latest_version(&self, base: &str) -> Result<Option<(u64, String)>> {
+        self.0.get_latest_version(base).await
+    }
+    async fn put_if_exists(
+        &self,
+        base: &str,
+        version: u64,
+        path: &str,
+        size: u64,
+        tag: Option<String>,
+    ) -> Result<()> {
+        self.0.put_if_exists(base, version, path, size, tag).await
+    }
+    async fn put_if_not_exists(
+        &self,
+        base: &str,
+        version: u64,
+        path: &str,
+        size: u64,
+        tag: Option<String>,
+    ) -> Result<()> {
+        self.0
+            .put_if_not_exists(base, version, path, size, tag)
+            .await
+    }
+}
+
+#[derive(Debug)]
+struct CommitStore(Arc<Mutex<ProxyObjectStorePolicy>>);
+
+impl lance_io::object_store::WrappingObjectStore for CommitStore {
+    fn wrap(
+        &self,
+        _: &str,
+        store: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(ProxyObjectStore::new(store, self.0.clone()))
+    }
+
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        store: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(store)
+    }
+}
+
+#[tokio::test]
+async fn managed_append_on_dictionary_writer() {
+    use arrow::array::{Int8Array, Int8DictionaryArray, StringArray};
+
+    let temp = TempStdDir::default();
+    let catalog = Arc::new(
+        DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+            .manifest_enabled(true)
+            .table_version_tracking_enabled(true)
+            .build()
+            .await
+            .unwrap(),
+    );
+    let id = vec!["t".to_string()];
+    let rows = |keys: Vec<i8>| {
+        let values = Arc::new(StringArray::from(vec!["a", "b"]));
+        let column = Int8DictionaryArray::try_new(Int8Array::from(keys), values).unwrap();
+        RecordBatch::try_from_iter([("label", Arc::new(column) as ArrayRef)]).unwrap()
+    };
+    let input = |batch: RecordBatch| RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut writer =
+        Dataset::write_into_namespace(input(rows(vec![0, 1])), catalog.clone(), id.clone(), None)
+            .await
+            .unwrap();
+    writer.append(input(rows(vec![1, 0])), None).await.unwrap();
+    let fresh = DatasetBuilder::from_namespace(catalog, id)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.scan().try_into_batch().await.unwrap(),
+        rows(vec![0, 1, 1, 0])
+    );
+}
+
+// The registered base is required to bind indices. Its transaction is only
+// needed when an older writer rebases through that version.
+#[rstest]
+#[case::learned_size(2, false)]
+#[case::external_base(2, true)]
+#[case::external_successor(1, true)]
+#[tokio::test]
+async fn managed_append_after_read(#[case] version: u64, #[case] deny_transaction: bool) {
+    use arrow::array::record_batch;
+
+    let temp = TempStdDir::default();
+    let catalog = Arc::new(
+        DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+            .manifest_enabled(true)
+            .table_version_tracking_enabled(true)
+            .build()
+            .await
+            .unwrap(),
+    );
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut writer = Dataset::write_into_namespace(batch(3), catalog, vec!["t".into()], None)
+        .await
+        .unwrap();
+    writer.append(batch(6), None).await.unwrap();
+    let mut manifest = writer.manifest().clone();
+    let transaction = manifest.transaction_file.clone().unwrap();
+    Arc::make_mut(&mut manifest.fragments)[0].files[0].file_size_bytes = Default::default();
+    let store = writer.object_store(None).await.unwrap();
+    lance_table::io::commit::write_manifest_file_to_path(
+        &store,
+        &mut manifest,
+        None,
+        &writer.manifest_location().path,
+        None,
+    )
+    .await
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut policy = ProxyObjectStorePolicy::new();
+    let count = reads.clone();
+    policy.set_before_policy(
+        "transaction",
+        Arc::new(move |_: &str, path: &Path| {
+            if path.filename() == Some(transaction.as_str()) {
+                count.fetch_add(1, Ordering::SeqCst);
+                if deny_transaction {
+                    return Err(lance_core::Error::internal(
+                        "transaction denied".to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        }),
+    );
+    let mut reader = DatasetBuilder::from_uri(writer.uri())
+        .with_commit_handler(writer.commit_handler())
+        .with_store_params(lance_io::object_store::ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(CommitStore(Arc::new(Mutex::new(policy))))),
+            ..Default::default()
+        })
+        .with_version(version)
+        .load()
+        .await
+        .unwrap();
+    if !deny_transaction {
+        assert!(
+            reader.manifest().fragments[0].files[0]
+                .file_size_bytes
+                .get()
+                .is_none()
+        );
+        reader
+            .take_rows(&[0], reader.schema().clone())
+            .await
+            .unwrap();
+        assert!(
+            reader.manifest().fragments[0].files[0]
+                .file_size_bytes
+                .get()
+                .is_some()
+        );
+    }
+    let base = reader.clone();
+    let result = reader.append(batch(4), None).await;
+    if version == 1 {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("transaction denied")
+        );
+        assert!(reads.load(Ordering::SeqCst) > 0);
+    } else {
+        result.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        // An explicit request in a callback must still read the bound sidecar.
+        use lance::dataset::write::{CommitBuilder, CommitDecision};
+        let current = CommitBuilder::new(Arc::new(base))
+            .execute_with_decision(|_| async { Ok(CommitDecision::NoOp) })
+            .await
+            .unwrap();
+        let tx = current.read_transaction().await;
+        if deny_transaction {
+            assert!(tx.unwrap_err().to_string().contains("transaction denied"));
+        } else {
+            assert!(tx.unwrap().is_some());
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reader.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [3, 6, 4])).unwrap()
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CommitHistory {
+    Managed,
+    Explicit,
+    Missing,
+    Denied,
+    Unregistered,
+    Reconfigured,
+    Unkeyed,
+    Republished,
+    Serialized,
+    Refreshed,
+    Pruned,
+    Warm,
+    Pinned,
+    Decorator,
+    NoReader,
+    SchemaMetadata,
+    Indexed,
+    Retry,
+    OlderHandle,
+    RowIds,
+    RetryRowIds,
+    StrictOverwrite,
+}
+
+#[rstest]
+#[tokio::test]
+async fn managed_commit_uses_registered_history(
+    #[values(
+        CommitHistory::Managed,
+        CommitHistory::Explicit,
+        CommitHistory::Missing,
+        CommitHistory::Denied,
+        CommitHistory::Unregistered,
+        CommitHistory::Reconfigured,
+        CommitHistory::Unkeyed,
+        CommitHistory::Republished,
+        CommitHistory::Serialized,
+        CommitHistory::Refreshed,
+        CommitHistory::Pruned,
+        CommitHistory::Warm,
+        CommitHistory::Pinned,
+        CommitHistory::Decorator,
+        CommitHistory::NoReader,
+        CommitHistory::SchemaMetadata,
+        CommitHistory::Indexed,
+        CommitHistory::Retry,
+        CommitHistory::OlderHandle,
+        CommitHistory::RowIds,
+        CommitHistory::RetryRowIds,
+        CommitHistory::StrictOverwrite
+    )]
+    history: CommitHistory,
+) {
+    use arrow::array::record_batch;
+    use lance::dataset::write::{CommitBuilder, CommitDecision, InsertBuilder, PreparedCommit};
+    use lance::dataset::{DatasetRuntimeConfig, WriteDestination};
+
+    let temp = TempStdDir::default();
+    let inner = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .manifest_enabled(true)
+        .table_version_tracking_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    let catalog = Arc::new(TrackingNamespace::new(inner));
+    let id = vec!["t".to_string()];
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let row_ids = matches!(
+        history,
+        CommitHistory::RowIds | CommitHistory::RetryRowIds | CommitHistory::StrictOverwrite
+    );
+    let params = row_ids.then(|| WriteParams {
+        enable_stable_row_ids: true,
+        ..Default::default()
+    });
+    let mut writer = Dataset::write_into_namespace(batch(3), catalog.clone(), id.clone(), params)
+        .await
+        .unwrap();
+    let managed = !matches!(
+        history,
+        CommitHistory::Explicit | CommitHistory::Retry | CommitHistory::OlderHandle
+    );
+    let base = if managed {
+        writer.clone()
+    } else {
+        Dataset::open(writer.uri()).await.unwrap()
+    };
+    let append = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let stage = async |base| {
+        let dest = WriteDestination::Dataset(Arc::new(base));
+        let staged = InsertBuilder::new(dest.clone())
+            .with_params(&append)
+            .execute_uncommitted(vec![record_batch!(("id", Int32, [4])).unwrap()])
+            .await
+            .unwrap();
+        (CommitBuilder::new(dest), staged)
+    };
+    let (mut commit, staged) = stage(base).await;
+    if !managed {
+        commit = commit.with_commit_handler(writer.commit_handler());
+    }
+
+    // Publish [3, 6] at a registered path and leave a different v2 under _versions.
+    let index = async |dataset: &mut Dataset| {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("idx".into()),
+                &lance_index::scalar::ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    };
+    if matches!(history, CommitHistory::Indexed) {
+        index(&mut writer).await;
+    } else if row_ids {
+        let rows = record_batch!(("id", Int32, [6, 7])).unwrap();
+        writer
+            .append(
+                RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+    } else {
+        writer.append(batch(6), None).await.unwrap();
+    }
+    let target = DescribeTableVersionRequest {
+        id: Some(id.clone()),
+        version: Some(2),
+        ..Default::default()
+    };
+    let mut record = catalog
+        .describe_table_version(target.clone())
+        .await
+        .unwrap();
+    let original = Path::parse(&record.version.manifest_path).unwrap();
+    let registered = writer
+        .branch_location()
+        .path
+        .join("registered")
+        .join(original.filename().unwrap());
+    let store = writer.object_store(None).await.unwrap();
+    store.rename(&original, &registered).await.unwrap();
+    record.version.manifest_path = registered.to_string();
+    if !matches!(history, CommitHistory::Republished) {
+        *catalog.registered_record.lock().unwrap() = Some((target, record));
+    }
+    let competing = if matches!(history, CommitHistory::Indexed) {
+        let mut other = Dataset::open(writer.uri()).await.unwrap();
+        index(&mut other).await;
+        other
+    } else {
+        Dataset::write(batch(99), writer.uri(), Some(append.clone()))
+            .await
+            .unwrap()
+    };
+    assert_eq!(competing.version().version, 2);
+
+    let assert_stale_base = |err: lance_core::Error| {
+        assert!(
+            matches!(
+                err.find_root(),
+                lance_core::Error::IncompatibleTransaction { .. }
+            ),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("registered version 2"), "{err}");
+        assert!(message.contains("rebuild the transaction"), "{err}");
+    };
+    let before = catalog.create_table_version_calls();
+    match history {
+        CommitHistory::Unregistered
+        | CommitHistory::Reconfigured
+        | CommitHistory::Unkeyed
+        | CommitHistory::Serialized
+        | CommitHistory::Refreshed
+        | CommitHistory::Republished => {
+            let mut parent = match history {
+                CommitHistory::Reconfigured => competing
+                    .reconfigure(DatasetRuntimeConfig {
+                        commit_handler: Some(writer.commit_handler()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap(),
+                // The registration still points at the original key, now containing [3, 99].
+                CommitHistory::Republished => writer.clone(),
+                CommitHistory::Serialized | CommitHistory::Refreshed => {
+                    DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+                        .await
+                        .unwrap()
+                        .with_serialized_manifest(&competing.manifest().serialized())
+                        .unwrap()
+                        .load()
+                        .await
+                        .unwrap()
+                }
+                _ => competing,
+            };
+            if matches!(history, CommitHistory::Refreshed) {
+                parent.checkout_latest().await.unwrap();
+            }
+            let (mut commit, mut wrong) = stage(parent).await;
+            if matches!(
+                history,
+                CommitHistory::Unkeyed | CommitHistory::Unregistered
+            ) {
+                commit = commit.with_commit_handler(writer.commit_handler());
+            }
+            if matches!(history, CommitHistory::Unkeyed) {
+                wrong.read_version = 0;
+            }
+            let err = commit.execute(wrong).await.unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::StrictOverwrite => {
+            assert_eq!(competing.manifest().next_row_id, 2);
+            assert_eq!(writer.manifest().next_row_id, 3);
+            let dest = WriteDestination::Dataset(Arc::new(competing));
+            let mut overwrite = InsertBuilder::new(dest.clone())
+                .with_params(&WriteParams {
+                    mode: WriteMode::Overwrite,
+                    ..Default::default()
+                })
+                .execute_uncommitted(vec![record_batch!(("id", Int32, [8])).unwrap()])
+                .await
+                .unwrap();
+            overwrite.read_version = 2;
+            let err = CommitBuilder::new(dest)
+                .with_commit_handler(writer.commit_handler())
+                .with_max_retries(0)
+                .execute(overwrite.clone())
+                .await
+                .unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            let result = CommitBuilder::new(Arc::new(writer))
+                .with_max_retries(0)
+                .execute(overwrite)
+                .await
+                .unwrap();
+            assert_eq!(result.manifest().next_row_id, 4);
+            assert_eq!(catalog.create_table_version_calls(), before + 1);
+            return;
+        }
+        CommitHistory::NoReader => {
+            let external = ExternalManifestCommitHandler {
+                external_manifest_store: Arc::new(NoHistory(
+                    LanceNamespaceExternalManifestStore::new(
+                        catalog.clone(),
+                        id,
+                        writer.branch_location().path,
+                    ),
+                )),
+            };
+            let handlers: [Arc<dyn CommitHandler>; 2] = [
+                Arc::new(ForwardCommit(writer.commit_handler())),
+                Arc::new(external),
+            ];
+            for handler in handlers {
+                let err = CommitBuilder::new(Arc::new(competing.clone()))
+                    .with_commit_handler(handler)
+                    .execute_with_decision(|_| async { Ok(CommitDecision::NoOp) })
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("must list registered"), "{err}");
+            }
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::SchemaMetadata => {
+            let mut supplied = writer.manifest().clone();
+            supplied
+                .schema
+                .metadata
+                .insert("stale".into(), "value".into());
+            let parent = DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+                .await
+                .unwrap()
+                .with_serialized_manifest(&supplied.serialized())
+                .unwrap()
+                .load()
+                .await
+                .unwrap();
+            let (commit, staged) = stage(parent).await;
+            let err = commit.execute(staged).await.unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Pruned | CommitHistory::OlderHandle => {
+            let competing = Arc::new(competing);
+            let deletion = lance::dataset::DeleteBuilder::new(competing.clone(), "id = 99")
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            assert_eq!(deletion.num_deleted_rows, 1);
+            if matches!(history, CommitHistory::OlderHandle) {
+                // The unmanaged destination holds v1, but the delete read physical v2.
+                let err = commit.execute(deletion.transaction).await.unwrap_err();
+                assert_stale_base(err);
+                assert_eq!(catalog.create_table_version_calls(), before);
+                return;
+            }
+            // The successor is complete, but fragment 1 means a different row on each v2.
+            commit.execute(staged).await.unwrap();
+            catalog.prune_v2.store(true, Ordering::SeqCst);
+            let err = CommitBuilder::new(competing)
+                .with_commit_handler(writer.commit_handler())
+                .execute(deletion.transaction)
+                .await
+                .unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before + 1);
+            return;
+        }
+        CommitHistory::Warm
+        | CommitHistory::Pinned
+        | CommitHistory::Indexed
+        | CommitHistory::RowIds
+        | CommitHistory::RetryRowIds => {
+            // ETags identify generations within one key. Both v2 keys return the same token.
+            let token = store.stat(&registered).await.unwrap().e_tag.unwrap();
+            let mut policy = ProxyObjectStorePolicy::new();
+            policy.set_obj_meta_policy(
+                "key-scoped-etag",
+                Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
+                    if meta.location == original {
+                        meta.e_tag = Some(token.clone());
+                    }
+                    Ok(meta)
+                }),
+            );
+            let wrapper = Arc::new(CommitStore(Arc::new(Mutex::new(policy))));
+            let open = || {
+                DatasetBuilder::from_uri(writer.uri())
+                    .with_commit_handler(writer.commit_handler())
+                    .with_store_params(lance_io::object_store::ObjectStoreParams {
+                        object_store_wrapper: Some(wrapper.clone()),
+                        ..Default::default()
+                    })
+                    .with_version(2)
+            };
+            let saved = catalog.registered_record.lock().unwrap().take();
+            // The initial lookup may fuse the manifest tail. A reopen in the
+            // same session does a HEAD and uses the key-scoped ETag.
+            let first = open().load().await.unwrap();
+            let mut prior = open().with_session(first.session()).load().await.unwrap();
+            *catalog.registered_record.lock().unwrap() = saved;
+            if row_ids {
+                let index = lance::dataset::rowids::get_row_id_index(&prior)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(index.get(2).unwrap().is_none());
+                let start = open().with_session(prior.session());
+                let start = if matches!(history, CommitHistory::RowIds) {
+                    start
+                        .with_serialized_manifest(&writer.manifest().serialized())
+                        .unwrap()
+                } else {
+                    start.with_version(1)
+                };
+                let expected = writer
+                    .take_rows(&[2], writer.schema().clone())
+                    .await
+                    .unwrap();
+                assert_eq!(expected.num_rows(), 1);
+                let result = CommitBuilder::new(Arc::new(start.load().await.unwrap()))
+                    .execute_with_decision(|current| {
+                        let staged = staged.clone();
+                        let expected = expected.clone();
+                        async move {
+                            if current.version().version == 1 {
+                                return Ok(CommitDecision::PinnedToReadVersion(
+                                    PreparedCommit::new(staged),
+                                ));
+                            }
+                            let actual = current.take_rows(&[2], current.schema().clone()).await?;
+                            assert_eq!(actual, expected);
+                            Ok(CommitDecision::NoOp)
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(result.version().version, 2);
+                assert_eq!(catalog.create_table_version_calls(), before);
+                return;
+            }
+            if matches!(history, CommitHistory::Indexed) {
+                let expected = writer.load_indices().await.unwrap();
+                let other = prior.load_indices().await.unwrap();
+                assert_ne!(other[0].uuid, expected[0].uuid);
+                let ipc = open()
+                    .with_session(prior.session())
+                    .with_serialized_manifest(&writer.manifest().serialized())
+                    .unwrap()
+                    .load()
+                    .await
+                    .unwrap();
+                let (commit, staged) = stage(ipc).await;
+                commit.execute(staged).await.unwrap();
+                let fresh = DatasetBuilder::from_namespace(catalog, id)
+                    .await
+                    .unwrap()
+                    .load()
+                    .await
+                    .unwrap();
+                let actual = fresh.load_indices().await.unwrap();
+                assert_eq!(actual[0].uuid, expected[0].uuid);
+                assert_eq!(actual[0].fragment_bitmap, expected[0].fragment_bitmap);
+                return;
+            }
+            assert_eq!(
+                prior.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 99])).unwrap()
+            );
+            let err = if matches!(history, CommitHistory::Warm) {
+                let warm = open().with_session(prior.session()).load().await.unwrap();
+                assert_eq!(
+                    warm.scan().try_into_batch().await.unwrap(),
+                    record_batch!(("id", Int32, [3, 99])).unwrap()
+                );
+                let (commit, staged) = stage(warm).await;
+                commit.execute(staged).await.unwrap_err()
+            } else {
+                prior
+                    .update_field_metadata()
+                    .update("id", [("key", "value")])
+                    .unwrap()
+                    .await
+                    .unwrap_err()
+            };
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Decorator => {
+            commit = commit.with_commit_handler(Arc::new(ForwardCommit(writer.commit_handler())));
+        }
+        CommitHistory::Retry => {
+            let result = commit
+                .execute_with_decision(|current| {
+                    let staged = staged.clone();
+                    async move {
+                        if current.version().version == 1 {
+                            return Ok(CommitDecision::PinnedToReadVersion(PreparedCommit::new(
+                                staged,
+                            )));
+                        }
+                        assert_eq!(
+                            current.scan().try_into_batch().await?,
+                            record_batch!(("id", Int32, [3, 6])).unwrap()
+                        );
+                        Ok(CommitDecision::NoOp)
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.version().version, 2);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Denied => {
+            catalog
+                .deny_list_table_versions
+                .store(true, Ordering::SeqCst);
+            let err = commit.execute(staged).await.unwrap_err();
+            assert!(
+                matches!(err.find_root(), lance_core::Error::Namespace { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().contains("version listing denied"), "{err}");
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Missing => {
+            store.delete(&registered).await.unwrap();
+            let err = commit.execute(staged).await.unwrap_err();
+            assert!(
+                matches!(err.find_root(), lance_core::Error::CorruptFile { path, .. } if path == &registered),
+                "{err}"
+            );
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Managed | CommitHistory::Explicit => {}
+    }
+    let committed = commit.execute(staged).await.unwrap();
+    assert_eq!(committed.version().version, 3);
+    assert_eq!(catalog.create_table_version_calls(), before + 1);
+    let fresh = DatasetBuilder::from_namespace(catalog, id)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.scan().try_into_batch().await.unwrap(),
+        record_batch!(("id", Int32, [3, 6, 4])).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn managed_cleanup_reads_tags_before_cascading() {
+    use arrow::array::record_batch;
+    use lance::dataset::cleanup::CleanupPolicyBuilder;
+    use lance_namespace::models::TagContents;
+
+    let temp = TempStdDir::default();
+    let inner = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .manifest_enabled(true)
+        .table_version_tracking_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    let catalog = Arc::new(TrackingNamespace::new(inner));
+    let id = vec!["t".to_string()];
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut main = Dataset::write_into_namespace(batch(1), catalog.clone(), id.clone(), None)
+        .await
+        .unwrap();
+    main.append(batch(2), None).await.unwrap();
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.append(batch(7), None).await.unwrap();
+    dev.update_config([
+        ("lance.auto_cleanup.interval", "4"),
+        ("lance.auto_cleanup.retain_versions", "1"),
+    ])
+    .await
+    .unwrap();
+    // Make v4 eligible for cascade cleanup without running it during setup.
+    dev.append(
+        batch(8),
+        Some(WriteParams {
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    main.append(batch(3), None).await.unwrap();
+
+    let main = DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+        .await
+        .unwrap()
+        .with_block_size(8192)
+        .with_commit_handler(main.commit_handler())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(main.object_store(None).await.unwrap().block_size(), 8192);
+
+    let mut tag = TagContents::new(2, 0);
+    tag.branch = Some("dev".into());
+    let page = ListTableTagsResponse::new(HashMap::from([("pin".into(), tag)]));
+    *catalog.tag_responses.lock().unwrap() = Some(VecDeque::from([
+        Err(lance_core::Error::not_supported("not implemented")),
+        Err(NamespaceError::Internal {
+            message: "tag inventory unavailable".into(),
+        }
+        .into()),
+        Ok(page.clone()),
+        Ok(page),
+    ]));
+    let cleanup = main.cleanup(
+        CleanupPolicyBuilder::default()
+            .clean_referenced_branches(true)
+            .delete_unverified(true)
+            .error_if_tagged_old_versions(false)
+            .build(),
+    );
+    let unsupported = cleanup.execute().await.unwrap_err();
+    assert!(matches!(
+        unsupported,
+        lance_core::Error::NotSupported { .. }
+    ));
+    assert!(unsupported.to_string().contains("list_table_tags"));
+    assert!(unsupported.to_string().contains(r#"["t"]"#));
+    let error = cleanup.execute().await.unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::Namespace { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("tag inventory unavailable"));
+    let versions = |branch| list_versions(&catalog.inner, "t", branch);
+    assert_eq!(versions(Some("dev")).await.unwrap().len(), 4);
+    assert_eq!(versions(None).await.unwrap().len(), 3);
+
+    // The pinned child snapshot is registered outside its versions directory.
+    // Parent cleanup also visits the index directory that holds the manifest.
+    let target = DescribeTableVersionRequest {
+        id: Some(id.clone()),
+        branch: Some("dev".into()),
+        version: Some(2),
+        ..Default::default()
+    };
+    let mut record = catalog
+        .describe_table_version(target.clone())
+        .await
+        .unwrap();
+    let original = Path::parse(&record.version.manifest_path).unwrap();
+    let registered = main
+        .indices_dir()
+        .join("tagged-snapshots")
+        .join(original.filename().unwrap());
+    main.object_store(None)
+        .await
+        .unwrap()
+        .rename(&original, &registered)
+        .await
+        .unwrap();
+    record.version.manifest_path = registered.to_string();
+    *catalog.registered_record.lock().unwrap() = Some((target, record));
+
+    let preview = cleanup.explain().await.unwrap();
+    assert_eq!(preview.stats, cleanup.execute().await.unwrap());
+    let responses = catalog.tag_responses.lock().unwrap().take().unwrap();
+    assert!(responses.is_empty());
+    let child = versions(Some("dev")).await.unwrap();
+    let parent = versions(None).await.unwrap();
+    assert!(!child.iter().any(|v| v.version == 3));
+    assert!(!parent.iter().any(|v| v.version == 2));
+    let kept = DatasetBuilder::from_namespace(catalog, id)
+        .await
+        .unwrap()
+        .with_branch("dev", Some(2))
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.scan().try_into_batch().await.unwrap(),
+        record_batch!(("id", Int32, [1, 7])).unwrap()
     );
 }
 

@@ -132,10 +132,11 @@ impl ArrayFieldEncodingStrategy {
 
     fn is_primitive_type(data_type: &DataType) -> bool {
         if let DataType::FixedSizeList(item, _) = data_type {
-            // The 2.0 reader cannot decode a fixed-size list of variable-width items.
+            // The 2.0 reader cannot decode a fixed-size list of variable-width or
+            // struct items.
             return match item.data_type() {
                 nested @ DataType::FixedSizeList(..) => Self::is_primitive_type(nested),
-                DataType::Dictionary(..) => false,
+                DataType::Dictionary(..) | DataType::Struct(_) => false,
                 item => !item.is_binary_like(),
             };
         }

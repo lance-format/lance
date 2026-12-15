@@ -29,7 +29,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::LanceCache;
@@ -40,6 +39,7 @@ use lance_core::utils::tokio::{
     get_global_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
 };
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
@@ -2568,8 +2568,36 @@ impl ScalarIndexPlugin for FMIndexPlugin {
         // Patterns containing spaces can match NUL values normalized during indexing.
         false
     }
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         FMINDEX_INDEX_VERSION
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        true
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
+        true
     }
     fn new_query_parser(
         &self,
@@ -2637,7 +2665,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexStore for FailNewFileStore {
         fn as_any(&self) -> &dyn std::any::Any {
             self

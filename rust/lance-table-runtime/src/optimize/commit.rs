@@ -95,8 +95,9 @@ pub(super) async fn publish_compaction(
     reclaim_on_loss: ReclaimOnLoss,
     phase: Option<(&mut CompactionPhaseOutcome, &CompactionMetrics)>,
 ) -> Result<Table> {
-    let mut builder = CommitBuilder::new(table).with_timeout(None);
-    builder.reclaim_on_loss = reclaim_on_loss;
+    let mut builder = CommitBuilder::new(table)
+        .with_timeout(None)
+        .with_reclaim_on_loss(reclaim_on_loss);
     if let Some(hook) = &hooks.commit_index {
         builder = builder.with_index_hook(hook.clone());
     }
@@ -675,6 +676,7 @@ async fn commit_rewrites(
                 new_index_details: rewritten.index_details,
                 new_index_version: rewritten.index_version,
                 new_index_files: rewritten.files,
+                new_minor_version: Some(rewritten.minor_version),
             })
             .collect()
     } else if !options.defer_index_remap && !has_address_style {

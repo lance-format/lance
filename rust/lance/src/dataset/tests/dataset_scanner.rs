@@ -2792,7 +2792,7 @@ async fn test_any_element_rejects_invalid_predicates(
     "`width` is outside the element"
 )]
 #[case::other_lambda_function(
-    "cardinality(array_filter(detections, d -> d.confidence > 0.5)) > 0",
+    "cardinality(array_transform(detections, d -> d.confidence > 0.5)) > 0",
     "only accept lambdas as array_any_match"
 )]
 #[tokio::test]
@@ -2808,6 +2808,101 @@ async fn test_lambda_filter_rejects_unsupported_forms(#[case] filter: &str, #[ca
         .await
         .unwrap_err();
     assert!(err.to_string().contains(reason), "{err}");
+}
+
+#[tokio::test]
+async fn test_filter_elements_projection_filter_and_update() {
+    let input = detection_batch(0..32);
+    let directory = tempfile::tempdir().unwrap();
+    let uri = directory.path().to_str().unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 8,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 4);
+    let cars = "filter_elements(detections, 'label = ''car'' AND confidence > 0.9')";
+    let expected_indices = |id| {
+        detection_row(id).1.map(|detections| {
+            detections
+                .iter()
+                .enumerate()
+                .filter_map(|(i, detection)| {
+                    detection
+                        .filter(|(label, confidence, _)| *label == "car" && *confidence > 0.9)
+                        .map(|_| i as u32)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let check = |output: &RecordBatch, updated: bool| {
+        let ids = output["id"].as_primitive::<Int32Type>();
+        let lists = output["detections"].as_list::<i32>();
+        let original = input["detections"].as_list::<i32>();
+        assert_eq!(output.num_rows(), 32);
+        for (row, id) in ids.values().iter().enumerate() {
+            let source = original.value(*id as usize);
+            if updated && *id >= 16 {
+                assert_eq!(lists.is_null(row), original.is_null(*id as usize));
+                assert_eq!(lists.value(row).as_ref(), source.as_ref());
+            } else if let Some(indices) = expected_indices(*id) {
+                assert!(lists.is_valid(row));
+                let expected =
+                    arrow_select::take::take(source.as_ref(), &UInt32Array::from(indices), None)
+                        .unwrap();
+                assert_eq!(lists.value(row).as_ref(), expected.as_ref());
+            } else {
+                assert!(lists.is_null(row));
+            }
+        }
+    };
+    let projected = dataset
+        .scan()
+        .project_with_transform(&[("id", "id"), ("detections", cars)])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    check(&projected, false);
+
+    let filtered = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .filter("array_length(array_filter(detections, d -> d.label = 'car' AND d.confidence > 0.9)) > 0")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected_ids = (0..32)
+        .filter(|id| expected_indices(*id).is_some_and(|indices| !indices.is_empty()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        filtered["id"].as_primitive::<Int32Type>().values().as_ref(),
+        expected_ids
+    );
+
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id < 16")
+        .unwrap()
+        .set("detections", cars)
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.version().version,
+        updated.new_dataset.version().version
+    );
+    check(&reopened.scan().try_into_batch().await.unwrap(), true);
 }
 
 /// A nested struct can be NULL in the scanner's input while one of its children
