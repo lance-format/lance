@@ -489,6 +489,7 @@ connector are not supported. To add columns and populate them from a source view
 <p>If a property already exists, its value is overwritten:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'env'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'staging'</span><span class="p">);</span>
 </span></code></pre></div>
+<p>SET follows the <a href="../create-table/#table-properties">same property rules as CREATE</a>.</p>
 <h2 id="unset-tblproperties">UNSET TBLPROPERTIES<a class="headerlink" href="#unset-tblproperties" title="Permanent link">&para;</a></h2>
 <p>Remove properties from a table:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="n">UNSET</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'env'</span><span class="p">);</span>
@@ -507,9 +508,6 @@ Once the column exists, SET rejects these keys, even when setting the current va
 <li><code>&lt;column&gt;.lance.encoding</code> and the supported <code>&lt;column&gt;.lance.*</code> encoding keys:
   <code>compression</code>, <code>compression-level</code>, <code>structural-encoding</code>, <code>rle-threshold</code>, and <code>bss</code>.</li>
 </ul>
-<p>For directory-backed tables, use <code>ALTER TABLE</code> to persist future-column properties because
-<code>CREATE TABLE</code> does not persist user properties. See <a href="../../dml/add-columns/">ADD COLUMNS</a>
-for a blob column example.</p>
 <p><code>UNSET TBLPROPERTIES</code> can remove legacy config without changing the stored schema or encoding.
 If a SET names any protected existing column, the entire statement is rejected.
 Concurrent column additions can cause a commit conflict. Retry only if the columns named by

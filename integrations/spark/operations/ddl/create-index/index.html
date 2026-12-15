@@ -560,8 +560,7 @@
 </tbody>
 </table>
 <h3 id="distributed-index-options">Distributed Index Options<a class="headerlink" href="#distributed-index-options" title="Permanent link">&para;</a></h3>
-<p>The distributed build used by <code>zonemap</code>, <code>bitmap</code>, <code>label_list</code>, <code>ngram</code>, <code>bloomfilter</code>,
-<code>rtree</code>, <code>fts</code> (or <code>inverted</code>), and <code>btree</code> with <code>build_mode = 'fragment'</code> supports:</p>
+<p>All supported index methods use the same distributed build option.</p>
 <table>
 <thead>
 <tr>
@@ -619,12 +618,10 @@ boundary, so <code>num_segments</code> also bounds how far compaction can get.</
 <tr>
 <td><code>build_mode</code></td>
 <td>String</td>
-<td>Index building mode: 'fragment' builds indexes in parallel by fragment; 'range' repartitions by fragment id, sorts each partition by the indexed column, and builds indexes in parallel by partition. Default is 'fragment'.</td>
+<td>Optional. The only supported value is <code>'fragment'</code> (the default).</td>
 </tr>
 </tbody>
 </table>
-<p><code>build_mode = 'range'</code> partitions on fragment id so each partition holds whole fragments, and takes
-its partition count from the fragment count. Range width is not configurable.</p>
 <h3 id="fts-inverted-options">FTS / Inverted Options<a class="headerlink" href="#fts-inverted-options" title="Permanent link">&para;</a></h3>
 <p>For the <code>fts</code> method (or its <code>inverted</code> alias), the following options are required:</p>
 <table>
@@ -926,12 +923,9 @@ it by re-running <code>CREATE INDEX</code> or calling <code>Dataset.optimizeIndi
 <li>Your queries involve point lookups or small range scans.</li>
 </ul>
 <h2 id="how-it-works">How It Works<a class="headerlink" href="#how-it-works" title="Permanent link">&para;</a></h2>
-<p>The <code>CREATE INDEX</code> command operates as follows:</p>
-<ol>
-<li><strong>Index Build Execution</strong>: Lance Spark chooses an execution path based on the index method. <code>zonemap</code>, <code>bitmap</code>, <code>label_list</code>, <code>ngram</code>, <code>bloomfilter</code>, <code>rtree</code>, <code>fts</code> (or <code>inverted</code>), and fragment-mode <code>btree</code> split source fragments into batches and build them in parallel. Range-mode <code>btree</code> uses Spark repartitioning and sorted preprocessed data.</li>
-<li><strong>Metadata Finalization</strong>: Lance Spark merges or commits the resulting index metadata on the driver so the new logical index becomes visible atomically.</li>
-<li><strong>Transactional Commit</strong>: A new table version is committed with the new index information. The operation is atomic and ensures that concurrent reads are not affected.</li>
-</ol>
+<p>For a trained index, Lance Spark splits the source fragments into contiguous batches.
+Each task builds one segment from its batch. The driver commits the segments together
+in a new table version so readers see the entire index atomically.</p>
 <h2 id="notes-and-limitations">Notes and Limitations<a class="headerlink" href="#notes-and-limitations" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Index Methods</strong>: The <code>zonemap</code>, <code>bitmap</code>, <code>label_list</code>, <code>ngram</code>, <code>bloomfilter</code>, <code>rtree</code>, <code>btree</code>, and <code>fts</code> (or <code>inverted</code>) methods are supported for index creation.</li>
