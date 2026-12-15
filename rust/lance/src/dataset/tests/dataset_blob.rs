@@ -1333,12 +1333,14 @@ async fn prepare_blob_descriptors_for_target_adopts_sstable_without_payload_io(
     std::fs::write(&external_path, b"0123456789").unwrap();
     let external_base_uri = format!("file://{}", external_dir.std_path().display());
 
+    let shared_session = Arc::new(crate::dataset::Session::default());
     let base_table = seed_blob_table(
         &base_uri,
         false,
         at,
         false,
         WriteParams {
+            session: Some(shared_session.clone()),
             store_params: Some(store_params.clone()),
             initial_bases: Some(vec![BasePath::new(
                 1,
@@ -1398,6 +1400,7 @@ async fn prepare_blob_descriptors_for_target_adopts_sstable_without_payload_io(
         RecordBatchIterator::new(vec![Ok(sstable_batch)], sstable_schema),
         &sstable_uri,
         Some(WriteParams {
+            session: Some(shared_session),
             store_params: Some(store_params.clone()),
             data_storage_version: Some(LanceFileVersion::V2_2),
             initial_bases: Some(vec![
@@ -7555,5 +7558,113 @@ async fn cross_dataset_adoption_enforces_unregistered_external_blob_policy() {
     assert_eq!(
         blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
         b"unregistered-ext"
+    );
+}
+
+/// Adopting managed blobs across two tables at the same URI with different
+/// path-rewriting `WrappingObjectStore`s (e.g. `PrefixStore` rooted in
+/// different directories) must be rejected rather than silently rebinding the
+/// URI to the target wrapper's root.
+#[tokio::test]
+async fn cross_dataset_adoption_rejects_distinct_store_wrappers_with_same_uri() {
+    use lance_io::object_store::WrappingObjectStore;
+    use lance_table_runtime::blob::prepared_blob_batch_to_descriptors;
+    use object_store::{ObjectStoreExt, prefix::PrefixStore};
+
+    #[derive(Debug)]
+    struct TenantWrapper {
+        root: object_store::path::Path,
+    }
+
+    impl WrappingObjectStore for TenantWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(PrefixStore::new(original, self.root.clone()))
+        }
+
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            _original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            None
+        }
+    }
+
+    let make_prepared = |with_row_addr: bool| {
+        let mut values = BlobDescriptorArrayBuilder::new("blob");
+        values
+            .push(BlobDescriptor::Managed {
+                base_id: None,
+                uri: "_blobs/same.blob".to_string(),
+                offset: 0,
+                size: 6,
+            })
+            .unwrap();
+        let (field, values) = values.finish().unwrap().into_parts();
+        let mut fields = vec![field];
+        let mut columns = vec![values];
+        if with_row_addr {
+            fields.push(Field::new(lance_core::ROW_ADDR, DataType::UInt64, false));
+            columns.push(Arc::new(UInt64Array::from(vec![0])) as ArrayRef);
+        }
+        RecordBatch::try_new(Arc::new(managed_blob_schema(fields)), columns).unwrap()
+    };
+
+    let create_wrapped = |root: object_store::path::Path, payload: &'static [u8]| async move {
+        let batch = make_prepared(false);
+        let schema = batch.schema();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "file-object-store:///table",
+            Some(WriteParams {
+                store_params: Some(ObjectStoreParams {
+                    object_store_wrapper: Some(Arc::new(TenantWrapper { root })),
+                    ..Default::default()
+                }),
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.table_state
+            .object_store
+            .inner
+            .put(
+                &ds.table_state.base.clone().join("_blobs").join("same.blob"),
+                payload.into(),
+            )
+            .await
+            .unwrap();
+        ds
+    };
+
+    let source_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let source = Arc::new(
+        create_wrapped(
+            object_store::path::Path::from_filesystem_path(source_dir.as_str()).unwrap(),
+            b"source",
+        )
+        .await,
+    );
+    let target = create_wrapped(
+        object_store::path::Path::from_filesystem_path(target_dir.as_str()).unwrap(),
+        b"TARGET",
+    )
+    .await;
+
+    let descriptors = prepared_blob_batch_to_descriptors(&make_prepared(true)).unwrap();
+    let err =
+        crate::dataset::prepare_blob_descriptors_for_target(&source, &target, descriptors, false)
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("not owned by or registered on"),
+        "expected distinct store wrapper rejection, got: {err}"
     );
 }

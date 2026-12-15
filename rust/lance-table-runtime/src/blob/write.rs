@@ -198,6 +198,7 @@ pub struct BlobPreprocessor {
     pack_file_size_override: Option<usize>,
     field_processors: Vec<BlobPreprocessField>,
     external_base_resolver: Option<Arc<ExternalBaseResolver>>,
+    unregistered_external_blob_policy: crate::session::UnregisteredExternalBlobPolicy,
     allow_external_blob_outside_bases: bool,
     external_blob_mode: ExternalBlobMode,
     source_store_registry: Arc<ObjectStoreRegistry>,
@@ -399,6 +400,10 @@ impl BlobPreprocessor {
             current_pack: None,
             pack_file_size_override,
             field_processors,
+            unregistered_external_blob_policy: external_base_resolver
+                .as_ref()
+                .map(|resolver| resolver.unregistered_external_blob_policy)
+                .unwrap_or(crate::session::UnregisteredExternalBlobPolicy::Allow),
             external_base_resolver,
             allow_external_blob_outside_bases,
             external_blob_mode,
@@ -445,6 +450,17 @@ impl BlobPreprocessor {
             processor.force_non_empty_inline_to_sidecar();
         }
         Ok(self)
+    }
+
+    /// Override the unregistered external blob policy when no external base
+    /// resolver is attached (such as MemWAL preprocessing).
+    #[doc(hidden)]
+    pub fn with_unregistered_external_blob_policy(
+        mut self,
+        policy: crate::session::UnregisteredExternalBlobPolicy,
+    ) -> Self {
+        self.unregistered_external_blob_policy = policy;
+        self
     }
 
     /// Create a preprocessor using a MemWAL generation's shared blob IDs.
@@ -905,13 +921,8 @@ impl BlobPreprocessor {
             return Ok((mapped.base_id, mapped.relative_path));
         }
 
-        if self
-            .external_base_resolver
-            .as_ref()
-            .is_some_and(|resolver| {
-                resolver.unregistered_external_blob_policy
-                    == crate::session::UnregisteredExternalBlobPolicy::Deny
-            })
+        if self.unregistered_external_blob_policy
+            == crate::session::UnregisteredExternalBlobPolicy::Deny
         {
             return Err(Error::invalid_input(
                 "Remote tables only support external blobs under registered storage bases",
@@ -934,13 +945,8 @@ impl BlobPreprocessor {
         field_name: &str,
         uri: &str,
     ) -> Result<()> {
-        if self
-            .external_base_resolver
-            .as_ref()
-            .is_some_and(|resolver| {
-                resolver.unregistered_external_blob_policy
-                    == crate::session::UnregisteredExternalBlobPolicy::Deny
-            })
+        if self.unregistered_external_blob_policy
+            == crate::session::UnregisteredExternalBlobPolicy::Deny
         {
             return Err(Error::invalid_input(
                 "Remote tables only support external blobs under registered storage bases",

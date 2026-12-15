@@ -254,6 +254,16 @@ impl StoreIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BaseLocationKey {
     store: StoreIdentity,
+    /// Exact `Arc` identity of `ObjectStoreParams::object_store_wrapper`.
+    /// Wrappers can rewrite paths (e.g. `PrefixStore`), so wrapped bases only
+    /// match when both sides use the same wrapper instance and store prefix.
+    wrapper_ptr: Option<usize>,
+    /// Exact `Arc` identity of `ObjectStoreParams::http_connector`, which can
+    /// route cloud requests to distinct endpoints.
+    http_connector_ptr: Option<usize>,
+    /// Store prefix passed to `WrappingObjectStore::wrap` whenever
+    /// `wrapper_ptr.is_some()`.
+    wrapper_store_prefix: Option<String>,
     path: Path,
 }
 
@@ -362,21 +372,56 @@ fn store_identity_for_uri(
     })
 }
 
+fn build_location_key(
+    registry: &Arc<ObjectStoreRegistry>,
+    uri: &str,
+    scheme: &str,
+    params: &ObjectStoreParams,
+    path: Path,
+) -> Option<BaseLocationKey> {
+    let store = store_identity_for_uri(registry, uri, scheme, params)?;
+    let wrapper_ptr = params
+        .object_store_wrapper
+        .as_ref()
+        .map(|w| Arc::as_ptr(w) as *const () as usize);
+    let wrapper_store_prefix = if wrapper_ptr.is_some() {
+        let scoped = params.scoped_to_base(None);
+        Some(
+            registry
+                .calculate_object_store_prefix(uri, scoped.as_ref().storage_options())
+                .ok()?,
+        )
+    } else {
+        None
+    };
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    let http_connector_ptr = params
+        .http_connector
+        .as_ref()
+        .map(|c| Arc::as_ptr(c) as *const () as usize);
+    #[cfg(not(any(feature = "aws", feature = "azure", feature = "gcp")))]
+    let http_connector_ptr = None;
+    Some(BaseLocationKey {
+        store,
+        wrapper_ptr,
+        http_connector_ptr,
+        wrapper_store_prefix,
+        path,
+    })
+}
+
 fn table_primary_location_key(
     table: &Table,
     registry: &Arc<ObjectStoreRegistry>,
 ) -> Option<BaseLocationKey> {
     let params = table.store_params_for_base(None);
-    let store = store_identity_for_uri(
+    build_location_key(
         registry,
         table.uri(),
         table.state.object_store.scheme(),
         &params,
-    )?;
-    Some(BaseLocationKey {
-        store,
-        path: table.state.base.clone(),
-    })
+        table.state.base.clone(),
+    )
 }
 
 fn registered_base_location_key(
@@ -387,8 +432,7 @@ fn registered_base_location_key(
     let url = uri_to_url(&base.path).ok()?;
     let path = base.extract_path(Arc::clone(registry)).ok()?;
     let params = table.store_params_for_base(Some(base));
-    let store = store_identity_for_uri(registry, &base.path, url.scheme(), &params)?;
-    Some(BaseLocationKey { store, path })
+    build_location_key(registry, &base.path, url.scheme(), &params, path)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -784,6 +828,87 @@ mod tests {
 
         let local = store_identity_for_uri(&reg, "file:///tmp/table", "file", &params).unwrap();
         assert!(!local.requires_runtime_store_ptr_eq());
+
+        // Different object_store_wrappers, wrapped vs unwrapped, and same wrapper
+        // on different store prefixes must produce distinct location keys.
+        #[derive(Debug)]
+        struct NoopWrapper;
+        impl lance_io::object_store::WrappingObjectStore for NoopWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn object_store::ObjectStore>,
+            ) -> Arc<dyn object_store::ObjectStore> {
+                original
+            }
+
+            fn wrap_paginated(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn object_store::list::PaginatedListStore>,
+            ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+                Some(original)
+            }
+        }
+        let wrapper_a = Arc::new(NoopWrapper);
+        let wrapper_b = Arc::new(NoopWrapper);
+        let path = Path::from("table");
+        let unwrapped_key = build_location_key(
+            &reg,
+            "file-object-store:///table",
+            "file-object-store",
+            &params,
+            path.clone(),
+        )
+        .unwrap();
+        let wrapped_a = build_location_key(
+            &reg,
+            "file-object-store:///table",
+            "file-object-store",
+            &ObjectStoreParams {
+                object_store_wrapper: Some(wrapper_a.clone()),
+                ..Default::default()
+            },
+            path.clone(),
+        )
+        .unwrap();
+        let wrapped_a_same = build_location_key(
+            &reg,
+            "file-object-store:///table",
+            "file-object-store",
+            &ObjectStoreParams {
+                object_store_wrapper: Some(wrapper_a.clone()),
+                ..Default::default()
+            },
+            path.clone(),
+        )
+        .unwrap();
+        let wrapped_a_file_scheme = build_location_key(
+            &reg,
+            "file:///table",
+            "file",
+            &ObjectStoreParams {
+                object_store_wrapper: Some(wrapper_a),
+                ..Default::default()
+            },
+            path.clone(),
+        )
+        .unwrap();
+        let wrapped_b = build_location_key(
+            &reg,
+            "file-object-store:///table",
+            "file-object-store",
+            &ObjectStoreParams {
+                object_store_wrapper: Some(wrapper_b),
+                ..Default::default()
+            },
+            path,
+        )
+        .unwrap();
+        assert_eq!(wrapped_a, wrapped_a_same);
+        assert_ne!(wrapped_a, unwrapped_key);
+        assert_ne!(wrapped_a, wrapped_b);
+        assert_ne!(wrapped_a, wrapped_a_file_scheme);
 
         // Different S3 endpoints for the same bucket must not match.
         let params_ep_a = ObjectStoreParams {
