@@ -64,9 +64,8 @@ async fn test_query_bool() {
     );
 }
 
-// The typed tests below shard the fragmentation × deletion states across their
-// value types: those states change row addressing, which is the same for every
-// type, so each index still meets every state while every type meets every index.
+// Fragmentation and deletion only change row addressing, which doesn't depend
+// on the value type, so these typed tests shard those states across types.
 #[tokio::test]
 #[rstest::rstest]
 #[case::int8(DataType::Int8, 0)]
@@ -275,8 +274,8 @@ async fn test_query_float(#[case] data_type: DataType, #[case] shard: usize) {
         .unwrap();
     // BloomFilter is left out for Float16 because that index rejects the type
     // outright. `test_bloom_filter_rejects_float16` pins the rejection so this
-    // skip cannot outlive it. The shorter combination list is also why Float32
-    // and Float64 hold the two shards and Float16 repeats one.
+    // skip cannot outlive it. Float32 and Float64 hold the two shards so
+    // BloomFilter meets every state; Float16 repeats shard 0.
     let mut index_types = vec![
         None,
         Some(IndexType::BTree),
@@ -397,7 +396,7 @@ async fn test_query_float_special_values(#[case] data_type: DataType, #[case] sh
 
     // BloomFilter is left out for Float16 for the reason
     // `test_bloom_filter_rejects_float16` pins: that index refuses the type.
-    // Float32 and Float64 hold the two shards for the same reason.
+    // Float32 and Float64 hold the two shards so BloomFilter meets every state.
     let mut index_types = vec![
         None,
         Some(IndexType::BTree),

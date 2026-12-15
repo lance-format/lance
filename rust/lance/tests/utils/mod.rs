@@ -48,7 +48,8 @@ const DATASET_STATES: [(Fragmentation, DeletionState); 6] = [
     (Fragmentation::MultiFragment, DeletionState::DeleteEven),
 ];
 
-/// Number of data files a `MultiFragment` dataset is split into.
+/// Target number of data files a `MultiFragment` dataset is split into (fewer
+/// for tiny inputs).
 const MULTI_FRAGMENT_FILES: usize = 4;
 
 pub struct DatasetTestCases {
@@ -68,17 +69,14 @@ impl DatasetTestCases {
         }
     }
 
-    /// Run only a share of the fragmentation × deletion states for each index
-    /// combination: combination `k` runs state `s` only when
+    /// Run only some of the fragmentation × deletion states for each index
+    /// combination: combination `k` runs state `s` when
     /// `(k + s) % num_shards == shard`.
     ///
-    /// Shards `0..num_shards` with the same index combinations together still
-    /// run every combination against every state, so splitting a matrix axis
-    /// that is independent of fragmentation and deletion (such as the value
-    /// type) into shards keeps that axis paired with every index while covering
-    /// each index × state once instead of once per shard. Every combination
-    /// still runs on at least one state, and each shard sees every state across
-    /// its combinations as long as there are enough of them.
+    /// Shards `0..num_shards` over the same index combinations run each
+    /// combination × state exactly once between them. Use this to split an axis
+    /// that doesn't affect row addressing, such as the value type, instead of
+    /// repeating every state for each value.
     pub fn with_shard(mut self, shard: usize, num_shards: usize) -> Self {
         assert!(
             (1..=DATASET_STATES.len()).contains(&num_shards) && shard < num_shards,
@@ -197,7 +195,7 @@ async fn build_dataset(
     let data_to_write = fill_deleted_rows(&original, deletion);
 
     // A handful of files is enough to exercise multi-fragment scans and indices;
-    // one file per few rows made writing the dataset dominate the test time.
+    // more files only add write time.
     let max_rows_per_file = if let Fragmentation::MultiFragment = fragmentation {
         data_to_write.num_rows().div_ceil(MULTI_FRAGMENT_FILES)
     } else {

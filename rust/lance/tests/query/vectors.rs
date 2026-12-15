@@ -21,9 +21,8 @@ fn date_as_i32(date: &str) -> i32 {
     (parsed_date - unix_epoch).num_days() as i32
 }
 
-// The BTree on `value` only changes how the prefilter mask is built, which the
-// vector index consumes the same way either way. So the two `value` cases split
-// the fragmentation × deletion states and each vector index still meets them all.
+// The vector index consumes the prefilter mask the same way whether or not
+// `value` has a BTree, so the two cases shard the dataset states.
 #[tokio::test]
 #[rstest::rstest]
 #[case::no_value_index(None, 0)]
