@@ -2077,6 +2077,48 @@ pub(crate) mod tests {
             err.to_string().contains("failed to decode"),
             "unexpected error message: {err}"
         );
+
+        // Case 3: a record this version cannot interpret refuses the trim
+        // rather than being dropped from the rewritten history.
+        let (mut dataset, indices, fri_entry) = deferred_dataset_with_fri().await;
+        let details = load_frag_reuse_index_details(&dataset, &fri_entry)
+            .await
+            .unwrap();
+        let mut content =
+            pb::fragment_reuse_index_details::InlineContent::from(details.as_ref()).encode_to_vec();
+        prost::encoding::bytes::encode(9, &Vec::<u8>::new(), &mut content);
+        let mut value = Vec::new();
+        prost::encoding::bytes::encode(1, &content, &mut value);
+        let unknown_record_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value,
+            })),
+            ..fri_entry
+        };
+        let patched = indices
+            .into_iter()
+            .map(|idx| {
+                if idx.name == FRAG_REUSE_INDEX_NAME {
+                    unknown_record_entry.clone()
+                } else {
+                    idx
+                }
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched).await;
+
+        let err = cleanup_frag_reuse_index(&mut dataset)
+            .await
+            .expect_err("an unknown record must refuse the trim");
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected Error::NotSupported, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("field 9"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[tokio::test]
