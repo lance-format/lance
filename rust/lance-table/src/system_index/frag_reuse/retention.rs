@@ -12,13 +12,10 @@ use std::collections::HashMap;
 
 use lance_core::{Error, Result};
 use log::warn;
-use prost::Message;
 use roaring::RoaringBitmap;
 
 use super::FragReuseVersion;
-use super::history::Record;
 use crate::format::IndexMetadata;
-use crate::format::pb::fragment_reuse_index_details as pb_fri;
 use crate::system_index::is_system_index;
 
 /// Every fragment the reuse chain touches (old + new) across all versions.
@@ -305,113 +302,16 @@ pub fn index_postdates_rewrite(
     }
 }
 
-/// One splice unit of the entry's content: a legacy version (field 1) or a
-/// transition (field 2), kept with its exact wire form so retained records
-/// are carried forward verbatim.
-#[deprecated(
-    since = "16.0.0",
-    note = "use `FragReuseHistory::decode`, whose `StoredRecord`s keep each record's bytes"
-)]
-pub enum TrimRecord {
-    LegacyVersion(FragReuseVersion),
-    Transition(pb_fri::Transition),
-}
-
-#[deprecated(
-    since = "16.0.0",
-    note = "use `FragReuseHistory::decode`, whose `StoredRecord`s keep each record's bytes"
-)]
-#[allow(deprecated)]
-pub struct TrimElement {
-    pub raw: Vec<u8>,
-    pub record: TrimRecord,
-}
-
-#[deprecated(
-    since = "16.0.0",
-    note = "use `FragReuseHistory::decode`, whose `StoredRecord`s keep each record's bytes"
-)]
-#[allow(deprecated)]
-pub fn split_trim_elements(content: &[u8]) -> Result<Vec<TrimElement>> {
-    use bytes::Buf;
-    use prost::encoding::{WireType, decode_key, decode_varint};
-
-    let corrupt = |message: String| Error::corrupt_file_named("FRI details", message);
-    let total = content.len();
-    let mut buf = bytes::Bytes::copy_from_slice(content);
-    let mut elements = Vec::new();
-    while buf.has_remaining() {
-        let start = total - buf.remaining();
-        let (tag, wire_type) = decode_key(&mut buf).map_err(|e| corrupt(e.to_string()))?;
-        // Fields 1 and 2 are the only known records and both are messages. An
-        // unknown record may participate in lineage in ways this client cannot
-        // reason about, so refuse to trim rather than silently dropping or
-        // blindly retaining it.
-        if wire_type != WireType::LengthDelimited || !matches!(tag, 1 | 2) {
-            return Err(Error::not_supported(format!(
-                "the tagged FRI history carries an unknown record (field {tag}); \
-                 upgrade to a newer version of Lance before trimming"
-            )));
-        }
-        let length = decode_varint(&mut buf).map_err(|e| corrupt(e.to_string()))?;
-        if length > buf.remaining() as u64 {
-            return Err(corrupt(format!(
-                "field {tag} length {length} exceeds remaining {} bytes",
-                buf.remaining()
-            )));
-        }
-        let payload = buf.split_to(length as usize);
-        let end = total - buf.remaining();
-        let record = match tag {
-            1 => TrimRecord::LegacyVersion(
-                pb_fri::Version::decode(payload)
-                    .map_err(|e| corrupt(e.to_string()))?
-                    .try_into()?,
-            ),
-            _ => TrimRecord::Transition(
-                pb_fri::Transition::decode(payload).map_err(|e| corrupt(e.to_string()))?,
-            ),
-        };
-        elements.push(TrimElement {
-            raw: content[start..end].to_vec(),
-            record,
-        });
-    }
-    Ok(elements)
-}
-
 /// Bitmaps hold u32 ids, so an id outside that range is in none of them.
 pub(super) fn bitmap_contains(bitmap: &RoaringBitmap, fragment: u64) -> bool {
     u32::try_from(fragment).is_ok_and(|id| bitmap.contains(id))
 }
 
-/// Which elements of a tagged history are still needed.
-#[deprecated(
-    since = "16.0.0",
-    note = "use `FragReuseHistory::retention` or `FragReuseHistory::trim`, which apply the \
-            rules of the history's format"
-)]
-#[allow(deprecated)]
-pub fn compute_tagged_retention(
-    elements: &[TrimElement],
-    indices: &[IndexMetadata],
-    live_fragments: &RoaringBitmap,
-    is_usable: impl Fn(&IndexMetadata) -> bool,
-) -> Vec<bool> {
-    let records: Vec<Record> = elements
-        .iter()
-        .map(|element| match &element.record {
-            TrimRecord::LegacyVersion(version) => Record::LegacyVersion(version.clone()),
-            TrimRecord::Transition(transition) => Record::Transition(transition.clone()),
-        })
-        .collect();
-    let records: Vec<&Record> = records.iter().collect();
-    super::impls::tagged::tagged_retention(&records, indices, live_fragments, &is_usable)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::pb::fragment_reuse_index_details as pb_fri;
+    use crate::system_index::frag_reuse::history::Record;
     use crate::system_index::frag_reuse::impls::legacy::compute_v0_retention;
     use crate::system_index::frag_reuse::impls::tagged::tagged_retention;
     use crate::system_index::frag_reuse::{FragDigest, FragReuseGroup};
