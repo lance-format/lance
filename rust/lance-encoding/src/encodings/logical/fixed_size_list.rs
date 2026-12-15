@@ -1191,8 +1191,8 @@ mod tests {
         #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
         encoding: TestEncoding,
         #[values(4096, 1024 * 1024)] page_size: u64,
-        // The FSL encoder handles each ingested array on its own, so one whole
-        // array and many sliced arrays cover its batch handling.
+        // Many sliced arrays already exercise accumulation across batches in the
+        // child encoders, so independently generated batches add nothing.
         #[values((false, 1), (true, 10))] ingest: (bool, u32),
     ) {
         let (use_slicing, ingest_batch_count) = ingest;
