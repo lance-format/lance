@@ -601,6 +601,12 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
+    // The lookup index on a single merge key, loaded by routing only for a
+    // merge it may send to the index join, and handed to the index join rule
+    // so both decide from the same state. Never carried into a retry, which
+    // may see a newer dataset.
+    key_lookup_index:
+        tokio::sync::OnceCell<Option<(Arc<crate::datafusion::lookup_index::LookupIndex>, u64)>>,
 }
 
 /// Build a merge insert operation.
@@ -1216,6 +1222,8 @@ pub enum MergeInsertJoinStrategy {
     Hash(PartitionMode),
     /// Merge of sorted inputs, which can spill while sorting.
     SortMerge,
+    /// Scalar index lookups with an in-memory map for uncovered rows.
+    Index,
 }
 
 /// A join in the analyzed physical plan, identified without parsing formatted text.
@@ -1238,6 +1246,9 @@ fn collect_merge_joins(plan: &dyn ExecutionPlan) -> Vec<MergeInsertJoin> {
                 MergeInsertJoinStrategy::Hash(*join.partition_mode()),
                 *join.join_type(),
             ))
+        } else if let Some(join) = plan.downcast_ref::<crate::io::exec::index_join::IndexJoinExec>()
+        {
+            Some((MergeInsertJoinStrategy::Index, join.join_type()))
         } else {
             plan.downcast_ref::<SortMergeJoinExec>()
                 .map(|join| (MergeInsertJoinStrategy::SortMerge, join.join_type()))

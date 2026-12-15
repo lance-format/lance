@@ -2017,12 +2017,20 @@ async fn test_analyze_plan_removes_written_blob_payloads(
         } else {
             job.analyze_plan_batches(vec![batch]).await.unwrap()
         };
+        // A full-schema indexed upsert joins through the index on the v2
+        // plan; only the partial-source insert runs indexed subplans.
+        let legacy_indexed = indexed && merge == BlobAnalysisMerge::PartialIndexedInsert;
         assert!(
-            analysis
-                .trim_start()
-                .starts_with(if indexed { "Subplan " } else { "MergeInsert:" }),
+            analysis.trim_start().starts_with(if legacy_indexed {
+                "Subplan "
+            } else {
+                "MergeInsert:"
+            }),
             "expected the full-schema write node:\n{analysis}"
         );
+        if indexed && !legacy_indexed {
+            assert!(analysis.contains("IndexJoin"), "{analysis}");
+        }
     }
 
     assert_eq!(list_dataset_files(&tempdir), files_before);

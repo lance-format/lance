@@ -418,6 +418,10 @@ async fn test_concurrent_insert_same_new_key(
             .unwrap()
     };
 
+    // A full-schema single-key merge joins through the index on the v2 plan;
+    // composite keys and partial sources keep the legacy indexed path.
+    let uses_v2_plan = |uses_index: bool| !uses_index || (!is_composite && !is_partial);
+
     // Both jobs read the same version, making the conflict deterministic.
     let b1 = build_job(first_uses_index, 0);
     let b2 = build_job(second_uses_index, conflict_retries);
@@ -425,13 +429,13 @@ async fn test_concurrent_insert_same_new_key(
         b1.can_use_create_plan(source_batch(1).schema().as_ref())
             .await
             .unwrap(),
-        !first_uses_index,
+        uses_v2_plan(first_uses_index),
     );
     assert_eq!(
         b2.can_use_create_plan(source_batch(2).schema().as_ref())
             .await
             .unwrap(),
-        !second_uses_index,
+        uses_v2_plan(second_uses_index),
     );
     let (_, stats) = b1.execute_batches(vec![source_batch(1)]).await.unwrap();
     assert_eq!(stats.num_inserted_rows, 1);

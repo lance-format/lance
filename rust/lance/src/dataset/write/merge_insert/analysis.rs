@@ -138,7 +138,6 @@ impl AnalysisScope {
     }
 
     // The uncovered scan runs inside IndexJoinExec, outside the plan tree.
-    #[cfg(test)]
     pub(crate) fn record_uncovered_reads(&self, summary: &ExecutionSummaryCounts) {
         let mut reads = self.target_reads.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rows) = summary.all_counts.get("rows_scanned") {
@@ -326,7 +325,10 @@ pub(super) fn join_measurements<'a>(
     let mut rows = None;
     for execution in executions {
         for node in &execution.operators {
-            if !matches!(node.name.as_str(), "HashJoinExec" | "SortMergeJoinExec") {
+            if !matches!(
+                node.name.as_str(),
+                "HashJoinExec" | "SortMergeJoinExec" | "IndexJoinExec"
+            ) {
                 continue;
             }
             for metric in &node.metrics {

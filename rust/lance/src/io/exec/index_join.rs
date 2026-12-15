@@ -119,6 +119,10 @@ pub struct IndexJoinExec {
 }
 
 impl IndexJoinExec {
+    pub(crate) fn join_type(&self) -> JoinType {
+        self.spec.join_type
+    }
+
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         spec: Arc<IndexJoinSpec>,

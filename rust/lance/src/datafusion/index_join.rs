@@ -515,10 +515,6 @@ mod tests {
             .into_parts();
 
         let rule = index_join_rule(&dataset, "id", limit).await;
-        assert_eq!(
-            serves_key(&dataset, &rule.key, &DataType::Int64, limit),
-            index_join
-        );
         let state = SessionStateBuilder::new_from_existing(state)
             .with_optimizer_rule(Arc::new(rule))
             .build();

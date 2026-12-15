@@ -75,7 +75,7 @@ class MergeInsertJoin(TypedDict):
 
     path: List[int]
     subplan_id: int
-    strategy: Literal["hash", "sort_merge"]
+    strategy: Literal["hash", "sort_merge", "index"]
     partition_mode: Optional[str]
     join_type: str
 
