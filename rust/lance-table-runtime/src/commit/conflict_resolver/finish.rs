@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
+use lance_table::transaction::action::SettledDeletions;
 
 impl<'a> TransactionRebase<'a> {
     /// Finish the rebase, writing merged deletion vectors when required.
@@ -435,13 +436,22 @@ impl<'a> TransactionRebase<'a> {
             .zip(u32::try_from(fragment_id).ok())
             .and_then(|(rows, id)| rows.get_fragment_bitmap(id));
         let merged = match rows.merge(affected) {
-            Ok(Some(merged)) => DeletionVector::from(merged),
+            Ok(Some(merged)) => merged,
             Ok(None) => return Ok(()),
             Err(reason) => return Err(self.preempted_on(dataset, fragment_id, reason)),
         };
-        let merged_file = if rows.physical_rows.is_some_and(|rows| merged.len() == rows) {
-            None
+        // An unchanged file needs no rewrite. This also keeps a file that
+        // deletes nothing, which would otherwise write no file at all.
+        if rows.written.as_ref() == Some(&merged) {
+            return Ok(());
+        }
+        let merged_deletions = if rows
+            .physical_rows
+            .is_some_and(|rows| merged.len() == rows as u64)
+        {
+            SettledDeletions::AllRows
         } else {
+            let merged = DeletionVector::from(merged);
             let deletion_file = write_deletion_file(
                 &dataset.state.base,
                 fragment_id,
@@ -450,26 +460,30 @@ impl<'a> TransactionRebase<'a> {
                 dataset.state.object_store.as_ref(),
                 inline_deletions_max_bytes(&dataset.manifest)?,
             )
-            .await?;
-            if let Some(deletion_file) = &deletion_file {
-                let key = crate::caches::DeletionFileKey::try_new(
-                    fragment_id,
-                    deletion_file,
-                    &dataset.manifest.base_paths,
-                )?;
-                dataset
-                    .state
-                    .metadata_cache
-                    .insert_with_key(&key, Arc::new(merged))
-                    .await;
-            }
-            deletion_file
+            .await?
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "merged deletions of fragment {fragment_id} are empty yet differ from the \
+                     file this transaction wrote"
+                ))
+            })?;
+            let key = crate::caches::DeletionFileKey::try_new(
+                fragment_id,
+                &deletion_file,
+                &dataset.manifest.base_paths,
+            )?;
+            dataset
+                .state
+                .metadata_cache
+                .insert_with_key(&key, Arc::new(merged))
+                .await;
+            SettledDeletions::File(deletion_file)
         };
         let Operation::CompositeOperation(composite_operation) = &mut self.transaction.operation
         else {
             return Err(wrong_operation_err(&self.transaction.operation));
         };
-        composite_operation.set_merged_deletions(fragment_id, merged_file)
+        composite_operation.set_merged_deletions(fragment_id, merged_deletions)
     }
 
     /// Verify no concurrent row-moving Update dropped the values of any cell
