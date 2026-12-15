@@ -112,7 +112,7 @@ fn retention(history: &FragReuseHistory, indices: &[IndexMetadata]) -> Vec<bool>
         .unwrap()
 }
 
-/// Bytes `10 05 "later"`: field 9, length 5. No released writer stores it.
+/// Field 9, length-delimited, holding `"later"`. No released writer stores it.
 fn with_unknown_record(mut content: Vec<u8>) -> Vec<u8> {
     prost::encoding::encode_key(9, prost::encoding::WireType::LengthDelimited, &mut content);
     prost::encoding::encode_varint(5, &mut content);

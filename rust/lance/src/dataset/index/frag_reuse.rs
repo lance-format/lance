@@ -166,8 +166,8 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
     let Some(trimmed) = history.trim(&RetentionContext::new(&indices, live_fragments))? else {
         return Ok(());
     };
-    // On a stable-row-id table the entry is kept even when every version is
-    // removed; the commit validates the trim against the manifest it publishes.
+    // The entry is kept even when every version is removed; the commit
+    // validates the trim against the manifest it publishes.
     let retained = FragReuseIndexDetails {
         versions: trimmed.legacy_versions().cloned().collect(),
     };

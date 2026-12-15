@@ -574,7 +574,7 @@ mod tests {
     }
 
     /// Which of `elements` a tagged history holding them retains, judged
-    /// with the dataset's own segment usability.
+    /// with the fixtures' [`is_usable`].
     fn tagged_retention(
         elements: &[HistoryRecord],
         indices: &[IndexMetadata],

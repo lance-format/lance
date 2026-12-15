@@ -149,9 +149,9 @@ impl StoredRecord {
     }
 }
 
-/// What deciding which records some index still needs reads besides the
-/// history. All of it comes from one manifest: the one whose indices pin
-/// records and whose fragments are live.
+/// The inputs, besides the history, that decide which records some index
+/// still needs. All come from one manifest: the one whose indices pin records
+/// and whose fragments are live.
 pub struct RetentionContext<'a> {
     /// Every index entry of the manifest. System indices, the FRI entry among
     /// them, need nothing.
