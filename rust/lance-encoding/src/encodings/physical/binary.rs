@@ -2541,7 +2541,7 @@ mod tests {
     }
 
     /// Binary and Utf8 take the same FSST path (Utf8 only adds validation on
-    /// decode), so only Utf8 is crossed with every encoding.
+    /// decode), so only Utf8 is crossed with every structural encoding.
     #[rstest]
     #[test_log::test(tokio::test)]
     async fn test_binary_fsst(
