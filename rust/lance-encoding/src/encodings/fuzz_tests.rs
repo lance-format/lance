@@ -16,6 +16,11 @@ use arrow_schema::{DataType, Field};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 
+use crate::constants::{
+    STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+};
+use crate::decoder::PageEncoding;
+use crate::format::metadata::page_layout::Layout;
 use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
 use lance_core::Result;
 use lance_datagen::{ArrayGenerator, ByteCount, Dimension, RowCount, Seed, array, gen_batch};
@@ -76,7 +81,14 @@ impl EncodingTestConfig {
     /// Create field based on configuration
     fn to_field(&self, name: &str) -> Field {
         let data_type = self.to_data_type();
-        Field::new(name, data_type, self.nullable)
+        let structural_encoding = match self.encoding_type {
+            EncodingType::Miniblock => STRUCTURAL_ENCODING_MINIBLOCK,
+            EncodingType::FullZip => STRUCTURAL_ENCODING_FULLZIP,
+        };
+        Field::new(name, data_type, self.nullable).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            structural_encoding.to_string(),
+        )]))
     }
 
     /// Get the Arrow data type for this configuration
@@ -284,12 +296,7 @@ fn test_encoding_round_trip(
                 let test_data = generate_test_data_for_config(&config, num_rows, seed)
                     .expect("Failed to generate test data");
 
-                let _field = config.to_field("test");
-
-                let mut metadata = HashMap::new();
-                if config.encoding_type == EncodingType::Miniblock {
-                    metadata.insert("encoding_hint".to_string(), "miniblock".to_string());
-                }
+                let field = config.to_field("test");
 
                 let test_cases = TestCases::default()
                     .with_encoding(encoding)
@@ -297,7 +304,12 @@ fn test_encoding_round_trip(
                     .with_range(0..num_rows.min(500) as u64)
                     .with_indices(vec![0, num_rows as u64 / 2, (num_rows - 1) as u64]);
 
-                check_round_trip_encoding_of_data(vec![test_data], &test_cases, metadata).await;
+                check_round_trip_encoding_of_data(
+                    vec![test_data],
+                    &test_cases,
+                    field.metadata().clone(),
+                )
+                .await;
             });
             Ok(())
         })
@@ -553,9 +565,31 @@ async fn test_all_valid_combinations() {
         let test_data =
             generate_test_data_for_config(&config, 100, 42).expect("Failed to generate test data");
 
-        let test_cases = TestCases::default().with_structural_encodings();
+        let field = config.to_field("test");
+        let encoding_type = config.encoding_type;
+        let test_cases = TestCases::default()
+            .with_structural_encodings()
+            .with_verify_column_pages(Arc::new(move |columns| {
+                assert_eq!(columns.len(), 1);
+                for page in columns[0].page_infos.iter() {
+                    let layout = match &page.encoding {
+                        PageEncoding::Structural(layout) => layout.as_ref().clone(),
+                        PageEncoding::Planar(layout) => layout.dense_execution_layout().unwrap(),
+                        PageEncoding::Legacy(_) => panic!("Expected structural encoding"),
+                    };
+                    assert!(
+                        matches!(
+                            (&encoding_type, &layout.layout),
+                            (EncodingType::Miniblock, Some(Layout::MiniBlockLayout(_)))
+                                | (EncodingType::FullZip, Some(Layout::FullZipLayout(_)))
+                        ),
+                        "Expected {encoding_type:?}, got {layout:?}"
+                    );
+                }
+            }));
 
-        check_round_trip_encoding_of_data(vec![test_data], &test_cases, HashMap::new()).await;
+        check_round_trip_encoding_of_data(vec![test_data], &test_cases, field.metadata().clone())
+            .await;
     }
 }
 
