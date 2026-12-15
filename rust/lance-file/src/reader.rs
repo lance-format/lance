@@ -2518,7 +2518,11 @@ impl DecodeEngine {
                     let data = fetched.into_iter().next().ok_or_else(|| {
                         Error::internal("single-GET range read returned no bytes".to_string())
                     })?;
-                    Arc::new(single_get::SliceEncodingsIo::new(span.start, data))
+                    Arc::new(single_get::SliceEncodingsIo::new(
+                        span.start,
+                        data,
+                        self.scheduler.scoped_io_stats(),
+                    ))
                 } else {
                     self.scheduler.clone()
                 }

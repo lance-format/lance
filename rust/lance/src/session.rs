@@ -424,6 +424,11 @@ impl Session {
     /// be exceeded by what that query needs at once. [`Dataset::take`] is
     /// charged without waiting, since its caller may hold a paused scan.
     ///
+    /// Budgeted scan units charge variable-width FullZip row indices before
+    /// allocation and release them with the page decoder. Like extra page
+    /// bytes discovered after admission, these bytes can exceed the limit
+    /// and count against subsequent read-ahead.
+    ///
     /// Readers belong to the query whose DataFusion task context they run
     /// with, and the readers of one query share its permission to go over the
     /// limit, so give each execution its own task context.
