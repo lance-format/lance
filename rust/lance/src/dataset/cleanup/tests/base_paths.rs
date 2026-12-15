@@ -592,16 +592,33 @@ fn external_descriptor_batch(uri: &str) -> RecordBatch {
     RecordBatch::try_new(schema, vec![column]).unwrap()
 }
 
-// Simulate an old writer by changing only the kind in a single packed V2.2 row.
+// Simulate a single packed V2.2 row written before blob reference summaries.
 async fn simulate_legacy_managed_reference(dataset: &Dataset) {
     use lance_core::datatypes::BlobKind;
+    use lance_file::reader::FileReader;
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::utils::CachedFileSize;
+
     assert!(dataset.manifest.has_managed_blobs());
     let store = &dataset.table_state.object_store;
     let path = dataset
         .data_dir()
         .join(dataset.fragments()[0].files[0].path.as_str());
     let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
-    let kind = &mut bytes[size_of::<u32>()];
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
+    let file = scheduler
+        .open_file(&path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let metadata = FileReader::read_all_metadata(&file).await.unwrap();
+    for buffer in &metadata.file_buffers {
+        let start = buffer.position as usize;
+        if bytes[start..start + buffer.size as usize].starts_with(b"LBRS") {
+            bytes[start] = 0;
+        }
+    }
+    let page = &metadata.column_metadatas[0].pages[0];
+    let kind = &mut bytes[page.buffer_offsets[0] as usize + size_of::<u32>()];
     assert_eq!(*kind, BlobKind::External as u8);
     *kind = BlobKind::ManagedWithBase as u8;
     store.put(&path, &bytes).await.unwrap();

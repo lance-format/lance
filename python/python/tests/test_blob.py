@@ -2561,6 +2561,11 @@ def test_prepared_managed_blob_sharing_lifecycle(tmp_path, version, nested, prep
 
     ds.tags.delete("shared")
     ds.cleanup_old_versions(retain_versions=1, delete_unverified=True)
+    # Deleted rows still reference the payload until compaction rewrites the file.
+    assert set(dataset_uri.glob("_blobs/*.blob")) == payload_files
+
+    ds.optimize.compact_files()
+    ds.cleanup_old_versions(retain_versions=1, delete_unverified=True)
     assert not list(dataset_uri.glob("_blobs/*.blob"))
     assert ds.take_blobs(blob_column, indices=[0]) == [None]
 
@@ -2568,7 +2573,7 @@ def test_prepared_managed_blob_sharing_lifecycle(tmp_path, version, nested, prep
 @pytest.mark.parametrize("base_id", [None, 7, 2**32 - 1])
 def test_managed_blob_writer_finish_column_and_commit_validation(tmp_path, base_id):
     dataset_uri = tmp_path / "prepared.lance"
-    payload_base = dataset_uri if base_id is None else dataset_uri / "payloads"
+    payload_base = dataset_uri if base_id is None else tmp_path / "payloads"
     writer = LanceFileSession(payload_base).open_managed_blob_writer(base_id=base_id)
     writer.write_blobs(pa.array([b"abc", b"", None]))
     field, values = writer.finish_column("blob")
@@ -2588,6 +2593,16 @@ def test_managed_blob_writer_finish_column_and_commit_validation(tmp_path, base_
     if base_id is not None:
         with pytest.raises(OSError, match=f"unknown base_id {base_id}"):
             lance.write_dataset(table, dataset_uri, data_storage_version="2.2")
+        nested_base = dataset_uri / "payloads"
+        with pytest.raises(
+            OSError, match=f"Managed blob base_id {base_id} .*nested inside table root"
+        ):
+            lance.write_dataset(
+                table,
+                dataset_uri,
+                data_storage_version="2.2",
+                initial_bases=[DatasetBasePath(nested_base.as_uri(), id=base_id)],
+            )
     table = table.take(pa.array([0, 0, 0, 1, 2]))
     ds = lance.write_dataset(
         table,
