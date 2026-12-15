@@ -72,13 +72,13 @@ impl DatasetTestCases {
     /// combination: combination `k` runs state `s` only when
     /// `(k + s) % num_shards == shard`.
     ///
-    /// Shards `0..num_shards` together still run every index combination against
-    /// every state, so splitting a matrix axis that is independent of
-    /// fragmentation and deletion (such as the value type) into shards keeps that
-    /// axis paired with every index while covering each index × state once
-    /// instead of once per shard. Every combination still runs on at least one
-    /// state, and each shard sees every state across its combinations as long as
-    /// there are enough of them.
+    /// Shards `0..num_shards` with the same index combinations together still
+    /// run every combination against every state, so splitting a matrix axis
+    /// that is independent of fragmentation and deletion (such as the value
+    /// type) into shards keeps that axis paired with every index while covering
+    /// each index × state once instead of once per shard. Every combination
+    /// still runs on at least one state, and each shard sees every state across
+    /// its combinations as long as there are enough of them.
     pub fn with_shard(mut self, shard: usize, num_shards: usize) -> Self {
         assert!(
             (1..=DATASET_STATES.len()).contains(&num_shards) && shard < num_shards,

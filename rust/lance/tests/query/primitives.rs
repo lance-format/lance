@@ -265,8 +265,8 @@ async fn test_or_with_refine_uses_scalar_index() {
 #[tokio::test]
 #[rstest::rstest]
 #[case::float16(DataType::Float16, 0)]
-#[case::float32(DataType::Float32, 1)]
-#[case::float64(DataType::Float64, 2)]
+#[case::float32(DataType::Float32, 0)]
+#[case::float64(DataType::Float64, 1)]
 async fn test_query_float(#[case] data_type: DataType, #[case] shard: usize) {
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
@@ -275,7 +275,8 @@ async fn test_query_float(#[case] data_type: DataType, #[case] shard: usize) {
         .unwrap();
     // BloomFilter is left out for Float16 because that index rejects the type
     // outright. `test_bloom_filter_rejects_float16` pins the rejection so this
-    // skip cannot outlive it.
+    // skip cannot outlive it. The shorter combination list is also why Float32
+    // and Float64 hold the two shards and Float16 repeats one.
     let mut index_types = vec![
         None,
         Some(IndexType::BTree),
@@ -286,7 +287,7 @@ async fn test_query_float(#[case] data_type: DataType, #[case] shard: usize) {
         index_types.push(Some(IndexType::BloomFilter));
     }
     DatasetTestCases::from_data(batch)
-        .with_shard(shard, 3)
+        .with_shard(shard, 2)
         .with_index_types("value", index_types)
         .run(|ds: Dataset, original: RecordBatch| async move {
             test_scan(&original, &ds).await;
@@ -342,8 +343,8 @@ async fn test_bloom_filter_rejects_float16() {
 #[tokio::test]
 #[rstest::rstest]
 #[case::float16(DataType::Float16, 0)]
-#[case::float32(DataType::Float32, 1)]
-#[case::float64(DataType::Float64, 2)]
+#[case::float32(DataType::Float32, 0)]
+#[case::float64(DataType::Float64, 1)]
 async fn test_query_float_special_values(#[case] data_type: DataType, #[case] shard: usize) {
     let value_array: Arc<dyn arrow_array::Array> = match data_type {
         DataType::Float16 => Arc::new(Float16Array::from(vec![
@@ -396,6 +397,7 @@ async fn test_query_float_special_values(#[case] data_type: DataType, #[case] sh
 
     // BloomFilter is left out for Float16 for the reason
     // `test_bloom_filter_rejects_float16` pins: that index refuses the type.
+    // Float32 and Float64 hold the two shards for the same reason.
     let mut index_types = vec![
         None,
         Some(IndexType::BTree),
@@ -407,7 +409,7 @@ async fn test_query_float_special_values(#[case] data_type: DataType, #[case] sh
     }
 
     DatasetTestCases::from_data(batch)
-        .with_shard(shard, 3)
+        .with_shard(shard, 2)
         .with_index_types("value", index_types)
         .run(|ds: Dataset, original: RecordBatch| async move {
             test_scan(&original, &ds).await;
