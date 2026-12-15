@@ -2037,7 +2037,7 @@ async fn test_merge_list_boolean_reproducer_bounded_hash_and_external() {
     use arrow_buffer::OffsetBuffer;
 
     let n = 32_768usize;
-    // At <= 16 rows per chunk this still spans 8 chunks, with deleted rows inside them.
+    // At <= 16 rows per chunk (asserted below) this spans 8 chunks, with deleted rows inside them.
     let num_left = 128usize;
     let list_bool_field = Field::new(
         "mask",
@@ -3041,7 +3041,9 @@ async fn test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(
     .await
     .unwrap();
     let page_count = reader.metadata().column_metadatas[0].pages.len();
-    let min_pages = num_lhs_rows * list_len * 2 * std::mem::size_of::<u16>() / (8 * 1024 * 1024);
+    // One `u16` repetition level and one definition level per boolean.
+    let rep_def_bytes = num_lhs_rows * list_len * 2 * std::mem::size_of::<u16>();
+    let min_pages = rep_def_bytes / (8 * 1024 * 1024);
     assert!(
         page_count >= min_pages,
         "expected List<Boolean> writer to flush >= {min_pages} bounded pages (<= 8 MiB rep/def each), got {page_count}"
