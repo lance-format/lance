@@ -426,6 +426,16 @@ impl BlobPreprocessor {
         self
     }
 
+    fn validate_managed_base(&self, base_id: Option<u32>) -> Result<()> {
+        if let Some(id) = base_id
+            && let Some(resolver) = &self.external_base_resolver
+            && let Some(reason) = resolver.nested_managed_bases.get(&id)
+        {
+            return Err(Error::invalid_input(reason.clone()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_managed_base(mut self, base_id: Option<u32>, root: Path) -> Self {
         self.managed_base = Some((base_id, root));
         self
@@ -497,6 +507,7 @@ impl BlobPreprocessor {
     /// does not, so callers can reserve in row order and upload concurrently.
     fn reserve_dedicated(&mut self) -> Result<DedicatedUpload> {
         let (target, path) = if let Some((base_id, root)) = &self.managed_base {
+            self.validate_managed_base(*base_id)?;
             let (location, path) = new_managed_payload(
                 *base_id,
                 root,
@@ -548,6 +559,7 @@ impl BlobPreprocessor {
                 pack.writer.finish().await?;
             }
             let (address, path) = if let Some((base_id, root)) = &self.managed_base {
+                self.validate_managed_base(*base_id)?;
                 let (location, path) = new_managed_payload(
                     *base_id,
                     root,
@@ -732,6 +744,9 @@ impl BlobPreprocessor {
                 relative_path,
                 size,
             } => {
+                if let Some((id, _)) = &self.managed_base {
+                    self.validate_managed_base(*id)?;
+                }
                 let path = root.parts().chain(relative_path.parts()).collect();
                 if !check_length_with_get {
                     let actual_size = self.object_store.size(&path).await?;
@@ -1104,19 +1119,37 @@ impl BlobPreprocessor {
                     .column_by_name("blob_id")
                     .expect("validated prepared base")
                     .as_primitive::<UInt32Type>();
+                let uris = values
+                    .column_by_name("uri")
+                    .expect("validated prepared URI")
+                    .as_string::<i32>();
                 for row in 0..values.len() {
                     if !values.is_null(row)
                         && matches!(
                             BlobKind::try_from(kinds.value(row))?,
                             BlobKind::Managed | BlobKind::ManagedWithBase
                         )
-                        && self.managed_base.is_none()
                     {
-                        return Err(Error::invalid_input(format!(
-                            "Managed blob field '{}' row {row} requires schema metadata {}=true",
-                            field.name(),
-                            MANAGED_BLOBS_META_KEY,
-                        )));
+                        let base_id = if kinds.value(row) == BlobKind::ManagedWithBase as u8 {
+                            Some(ids.value(row))
+                        } else {
+                            self.managed_base.as_ref().and_then(|(id, _)| *id)
+                        };
+                        self.validate_managed_base(base_id)?;
+                        let is_dataset_root = base_id.is_none_or(|id| {
+                            self.external_base_resolver.as_ref()
+                                .is_none_or(|resolver| resolver.is_dataset_root(id))
+                        });
+                        lance_core::utils::blob::validate_managed_payload_path(
+                            uris.value(row), Some(is_dataset_root),
+                        )?;
+                        if self.managed_base.is_none() {
+                            return Err(Error::invalid_input(format!(
+                                "Managed blob field '{}' row {row} requires schema metadata {}=true",
+                                field.name(),
+                                MANAGED_BLOBS_META_KEY,
+                            )));
+                        }
                     }
                     if !values.is_null(row)
                         && kinds.is_valid(row)

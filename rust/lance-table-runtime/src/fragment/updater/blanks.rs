@@ -11,7 +11,7 @@ use arrow_array::make_array;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeListArray, GenericListArray,
     LargeBinaryArray, LargeStringArray, MapArray, OffsetSizeTrait, RecordBatch, StringArray,
-    StringViewArray, StructArray, UInt32Array, new_empty_array, new_null_array,
+    StringViewArray, StructArray, UInt8Array, UInt32Array, new_empty_array, new_null_array,
 };
 use arrow_buffer::{NullBuffer, NullBufferBuilder, OffsetBuffer};
 use arrow_data::transform::MutableArrayData;
@@ -19,7 +19,7 @@ use arrow_schema::{ArrowError, DataType, Field as ArrowField};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use arrow_select::interleave::interleave;
 use lance_arrow::FieldExt;
-use lance_core::datatypes::Field as LanceField;
+use lance_core::datatypes::{BlobKind, BlobV2Layout, Field as LanceField};
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 
@@ -1035,27 +1035,22 @@ fn blank_plan(
 /// `data`/`uri` and never nulls the struct, so it satisfies the preprocessor's contract on
 /// every file version and regardless of the column's nullability.
 ///
-/// Three layouts must not take it. A *prepared* or stored *descriptor* struct carries a
-/// `kind` discriminant, and `validate_prepared_blob_array` rejects a row whose `kind`
-/// says inline while `data` is absent -- and the generic plan would `Take` `kind` from
-/// row zero while nulling `data`. A struct with a non-nullable non-`data` child (a
-/// `position`/`size` the schema pins as required) cannot be nulled down to `data` alone.
-/// Anything that is not the logical `{data, uri, ..}` shape falls back to copying row
-/// zero, which is what every blank did before this optimization and is always a valid
-/// descriptor.
+/// Prepared inputs also need an explicit Inline kind. Copying the first live
+/// kind or URI into a deleted slot could create another Managed reference.
+/// Stored descriptors and logical inputs with required range children cannot
+/// use this representation and fall back to copying a complete live row.
 fn blob_blank_plan(array: &ArrayRef, write_field: Option<&LanceField>) -> BlankPlan {
     let Some(fields) = array.as_struct_opt().map(|array| array.fields().clone()) else {
         return BlankPlan::Take;
     };
-    // Require a `data` child of `LargeBinary` and no `kind` discriminant. Anything else
-    // copies row zero.
+    let prepared = BlobV2Layout::classify(&fields) == Some(BlobV2Layout::Prepared);
     let Some(data_index) = fields
         .iter()
         .position(|field| field.name() == "data" && field.data_type() == &DataType::LargeBinary)
     else {
         return BlankPlan::Take;
     };
-    if fields.iter().any(|field| field.name() == "kind") {
+    if !prepared && fields.iter().any(|field| field.name() == "kind") {
         return BlankPlan::Take;
     }
     // The empty-inline descriptor is a valid blob row only when every non-`data` child is
@@ -1069,10 +1064,11 @@ fn blob_blank_plan(array: &ArrayRef, write_field: Option<&LanceField>) -> BlankP
         field.is_nullable()
             && write_child_field(write_field, field.name()).is_none_or(|f| f.nullable)
     };
-    if fields
-        .iter()
-        .enumerate()
-        .any(|(index, field)| index != data_index && !child_nullable(field))
+    if !prepared
+        && fields
+            .iter()
+            .enumerate()
+            .any(|(index, field)| index != data_index && !child_nullable(field))
     {
         return BlankPlan::Take;
     }
@@ -1080,7 +1076,9 @@ fn blob_blank_plan(array: &ArrayRef, write_field: Option<&LanceField>) -> BlankP
         .iter()
         .enumerate()
         .map(|(index, field)| {
-            if index == data_index {
+            if prepared && field.name() == "kind" {
+                BlankPlan::Interleave(Arc::new(UInt8Array::from(vec![BlobKind::Inline as u8])))
+            } else if index == data_index {
                 // Present and empty. Absent `data` together with absent `uri` is how the
                 // preprocessor spells a null blob, which this column cannot hold.
                 BlankPlan::Interleave(Arc::new(LargeBinaryArray::from(vec![&[] as &[u8]])))

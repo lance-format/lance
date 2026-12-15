@@ -3,7 +3,7 @@
 
 //! Physical table writers, streaming inserts, and host callbacks.
 
-mod bases;
+pub(crate) mod bases;
 mod deletions;
 #[doc(hidden)]
 pub mod dictionary_budget;

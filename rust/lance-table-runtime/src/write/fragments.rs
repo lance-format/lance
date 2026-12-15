@@ -26,7 +26,7 @@ use lance_table::format::Fragment;
 use object_store::path::Path;
 use tracing::info;
 
-use super::bases::blob_v2_external_base_resolver;
+use super::bases::blob_base_resolver;
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
 use super::schema::{
@@ -842,7 +842,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     };
     let external_base_resolver = match version {
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            blob_v2_external_base_resolver(dataset, &params, schema).await?
+            blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir))).await?
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };

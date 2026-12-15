@@ -120,6 +120,11 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     /// Schema of the reader
     fn projection(&self) -> &Arc<Schema>;
 
+    /// Whether the stored field has only legacy Inline descriptors.
+    fn is_legacy_blob(&self, _field_id: i32) -> bool {
+        false
+    }
+
     /// Get storage statistics for this file (ignored by v1 reader)
     fn storage_stats(&self) -> Result<Vec<(u32, u64)>>;
 

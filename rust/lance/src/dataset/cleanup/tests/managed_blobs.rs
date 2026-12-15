@@ -4,6 +4,12 @@
 //! Cleanup tests for managed blobs.
 
 use super::*;
+use crate::dataset::fragment::FragReadConfig;
+use arrow_array::{LargeBinaryArray, cast::AsArray};
+use lance_arrow::BLOB_META_KEY;
+use lance_core::datatypes::BlobHandling;
+use lance_file::writer::FileWriterOptions;
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 
 fn blob_v2_batch(blob_len: usize) -> Box<dyn RecordBatchReader + Send> {
     let mut blobs = BlobArrayBuilder::new(1);
@@ -84,6 +90,29 @@ async fn managed_cleanup_preserves_protected_rows(
         .execute()
         .await
         .unwrap();
+    if max_rows_per_file == 2 {
+        assert_eq!(fixture.count_blob_files().await.unwrap(), 2);
+        let mut scan = dataset.scan();
+        scan.with_row_id()
+            .include_deleted_rows()
+            .blob_handling(BlobHandling::AllBinary);
+        let rows = scan.try_into_batch().await.unwrap();
+        assert_eq!(rows.num_rows(), 2);
+        assert_eq!(rows["blob"].as_binary::<i64>().value(0), b"first");
+        compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(dataset.manifest.fragments[0].deletion_file.is_none());
+        dataset
+            .cleanup(CleanupPolicy {
+                before_version: Some(dataset.version_id()),
+                error_if_tagged_old_versions: false,
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+    }
     assert_eq!(
         fixture.count_blob_files().await.unwrap(),
         if protected.is_some() { 2 } else { 1 }
@@ -151,6 +180,10 @@ async fn managed_cleanup_distinguishes_column_projections(#[values(false, true)]
             .unwrap();
     }
     dataset.drop_columns(&["other"]).await.unwrap();
+    assert_eq!(
+        dataset.manifest.fragments[0].files[0].path,
+        old.manifest.fragments[0].files[0].path
+    );
     dataset.update_config([("after", "drop")]).await.unwrap();
     assert_eq!(fixture.count_blob_files().await.unwrap(), 4);
     if keep_old {
@@ -168,6 +201,7 @@ async fn managed_cleanup_distinguishes_column_projections(#[values(false, true)]
         task.inspect_managed_blobs(&old, true, &inspection)
             .await
             .unwrap();
+        assert_eq!(inspection.lock().unwrap().managed_scans.len(), 2);
         assert_eq!(
             inspection
                 .lock()
@@ -204,6 +238,423 @@ async fn managed_cleanup_distinguishes_column_projections(#[values(false, true)]
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn managed_cleanup_releases_replaced_column_in_shared_file() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let batch = managed_blob_batch();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(WriteParams {
+            store_params: Some(fixture.os_params()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let old = dataset.manifest.fragments[0].files[0].path.clone();
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    for _ in 0..2 {
+        values.push_inline(b"new".as_slice()).unwrap();
+    }
+    let (field, column) = values.finish().unwrap().into_parts();
+    let replacement =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![column]).unwrap();
+    let schema = dataset.schema().project(&["blob"]).unwrap();
+    let group = dataset.get_fragments()[0]
+        .write_columns_with_blob_sources(
+            stream::iter([Ok((replacement, Default::default()))]),
+            &schema,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let txn = Transaction::new(
+        dataset.version_id(),
+        Operation::DataReplacement {
+            replacements: vec![group],
+            data_change: true,
+        },
+        None,
+    );
+    let dataset = CommitBuilder::new(Arc::new(dataset))
+        .execute(txn)
+        .await
+        .unwrap();
+    assert_eq!(fixture.count_blob_files().await.unwrap(), 2);
+    dataset
+        .cleanup(expire_below(dataset.version_id(), false))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(fixture.count_blob_files().await.unwrap(), 0);
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .exists(&dataset.data_dir().join(old.as_str()))
+            .await
+            .unwrap()
+    );
+    let mut scan = dataset.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    assert_eq!(
+        scan.try_into_batch().await.unwrap()["blob"]
+            .as_binary::<i64>()
+            .value(0),
+        b"new"
+    );
+}
+
+#[rstest]
+#[case("data/values.lance")]
+#[case("_versions/10000000000000000000000000000000.blob")]
+#[case("_indices/10000000000000000000000000000000.blob")]
+#[case("_deletions/10000000000000000000000000000000.blob")]
+#[case("_transactions/10000000000000000000000000000000.blob")]
+#[case("_fri/10000000000000000000000000000000.blob")]
+#[case("_future/10000000000000000000000000000000.blob")]
+#[case("data/stem/00000000000000000000000000000000.blob")]
+#[case("data/stem/1234.blob")]
+#[case("_blobs/attempt/value.payload")]
+#[tokio::test]
+async fn managed_blob_write_rejects_non_payload_paths(
+    #[case] uri: &str,
+    #[values(None, Some(7))] base_id: Option<u32>,
+) {
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    values
+        .push(BlobDescriptor::Managed {
+            base_id,
+            uri: uri.into(),
+            offset: 0,
+            size: 1,
+        })
+        .unwrap();
+    let (field, column) = values.finish().unwrap().into_parts();
+    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+    let error = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://table",
+        Some(WriteParams {
+            initial_bases: base_id.map(|id| {
+                vec![BasePath::new(
+                    id,
+                    "memory://payloads".to_string(),
+                    None,
+                    false,
+                )]
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_contains!(error.to_string(), "outside the allowed payload namespace");
+}
+
+#[tokio::test]
+async fn managed_cleanup_ignores_legacy_metadata_from_another_store() {
+    let batch = managed_blob_batch();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://table",
+        Some(WriteParams {
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let (store, _) = ObjectStore::from_uri_and_params(
+        Arc::new(ObjectStoreRegistry::default()),
+        "memory://table",
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!Arc::ptr_eq(
+        &store.inner,
+        &dataset.table_state.object_store.inner
+    ));
+    let legacy = dataset.with_object_store(store, None);
+    let file = &dataset.fragments()[0].files[0];
+    let path = legacy.data_dir().join(file.path.as_str());
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("blob", DataType::LargeBinary, false)
+            .with_metadata(HashMap::from([(BLOB_META_KEY.into(), "true".into())])),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            batch["id"].clone(),
+            Arc::new(LargeBinaryArray::from(vec![b"old".as_slice(); 2])),
+        ],
+    )
+    .unwrap();
+    let mut writer = lance_file::versions::v2_2::create_writer(
+        legacy.table_state.object_store.create(&path).await.unwrap(),
+        crate::datatypes::Schema::try_from(schema.as_ref()).unwrap(),
+        FileWriterOptions::default(),
+    )
+    .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    writer.finish().await.unwrap();
+    // Prime the shared session through a real read of the other endpoint.
+    let mut legacy_file = file.clone();
+    legacy_file.file_size_bytes = Default::default();
+    let reader = legacy.get_fragments()[0]
+        .as_runtime()
+        .open_reader_with_full_metadata(&legacy_file, None, &FragReadConfig::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reader.is_legacy_blob(1));
+    let stats = dataset
+        .cleanup(expire_below(dataset.version_id(), true))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(stats.bytes_removed, 0);
+    let fresh = dataset
+        .reconfigure(crate::dataset::DatasetRuntimeConfig {
+            session: Some(Arc::new(Session::default())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut scan = fresh.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    let rows = scan.try_into_batch().await.unwrap();
+    let blobs = rows["blob"].as_binary::<i64>();
+    assert_eq!(blobs.value(0), b"first");
+    assert_eq!(blobs.value(1), b"second");
+}
+
+#[tokio::test]
+async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
+    let batch = managed_blob_batch();
+    let snapshot = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://table",
+        None,
+    )
+    .await
+    .unwrap();
+    // Independent stores with identical names model two endpoints serving the same bucket.
+    let (store, _) = ObjectStore::from_uri_and_params(
+        Arc::new(ObjectStoreRegistry::default()),
+        "memory://table",
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.store_prefix,
+        snapshot.table_state.object_store.store_prefix
+    );
+    assert!(!Arc::ptr_eq(
+        &store.inner,
+        &snapshot.table_state.object_store.inner
+    ));
+    let owner = snapshot.with_object_store(store, None);
+    let task = CleanupTask::new(
+        &owner.cleanup(CleanupPolicy::default()),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let inspection = Mutex::new(CleanupInspection::default());
+    task.inspect_managed_blobs(&snapshot, false, &inspection)
+        .await
+        .unwrap();
+    assert!(
+        inspection
+            .lock()
+            .unwrap()
+            .verified_files
+            .managed_blob_paths
+            .is_empty()
+    );
+    task.inspect_managed_blobs(&snapshot, true, &inspection)
+        .await
+        .unwrap();
+    assert_eq!(
+        inspection
+            .lock()
+            .unwrap()
+            .referenced_files
+            .managed_blob_paths
+            .len(),
+        2
+    );
+}
+
+#[rstest]
+#[case::current(false, false)]
+#[case::cascade_current(true, false)]
+#[case::cascade_expired_parent(true, true)]
+#[tokio::test]
+async fn managed_cleanup_aborts_on_legacy_non_payload_path(
+    #[case] cascade: bool,
+    #[case] expired_only: bool,
+) {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let batch = managed_blob_batch();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(WriteParams {
+            store_params: Some(fixture.os_params()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if cascade {
+        let mut child = fixture
+            .create_branch_and_load(&mut dataset, "child", (None, None))
+            .await
+            .unwrap();
+        child
+            .update_config([
+                ("lance.auto_cleanup.interval", "1"),
+                ("lance.auto_cleanup.retain_versions", "1"),
+            ])
+            .await
+            .unwrap();
+        child
+            .append(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                Some(WriteParams {
+                    skip_auto_cleanup: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        // Only the parent contains the malformed file. The child has an expirable history.
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+    } else {
+        dataset.update_config([("version", "2")]).await.unwrap();
+    }
+    // Simulate an older writer by changing one URI in place, preserving offsets.
+    let path = dataset.data_dir().join(
+        dataset.manifest.fragments.last().unwrap().files[0]
+            .path
+            .as_str(),
+    );
+    base_paths::patch_legacy_blob_page(&dataset, &path, 1, |buffer| {
+        let offset = buffer.windows(5).position(|w| w == b".blob").unwrap();
+        buffer[offset - 1..offset + 5].copy_from_slice(b".lance");
+    })
+    .await;
+    if expired_only {
+        dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            Arc::new(dataset),
+            Some(WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(dataset.fragments().iter().all(|fragment| {
+            fragment
+                .files
+                .iter()
+                .all(|file| dataset.data_dir().join(file.path.as_str()) != path)
+        }));
+    }
+    let before = fixture.count_files().await.unwrap();
+    let blobs = fixture.count_blob_files().await.unwrap();
+    let deletes = super::base_paths::count_deletes(&fixture);
+    let error = dataset
+        .cleanup(CleanupPolicy {
+            clean_referenced_branches: cascade,
+            ..expire_below(dataset.version_id(), true)
+        })
+        .execute()
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "outside the allowed payload namespace");
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.count_files().await.unwrap(), before);
+    assert_eq!(fixture.count_blob_files().await.unwrap(), blobs);
+    if !cascade {
+        let target = TempStrDir::default();
+        let error = dataset
+            .deep_clone(target.as_str(), dataset.version_id(), None)
+            .await
+            .unwrap_err();
+        assert_contains!(error.to_string(), "outside the allowed payload namespace");
+        assert!(Dataset::open(target.as_str()).await.is_err());
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn managed_cleanup_reads_base_and_overlay_columns(
+    #[values(false, true)] missing_mapping: bool,
+) {
+    let batch = managed_blob_batch();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = Arc::make_mut(&mut Arc::make_mut(&mut dataset.manifest).fragments);
+    let mut overlay = fragments.pop().unwrap().files.remove(0);
+    if missing_mapping {
+        let slot = overlay.fields.iter().position(|&id| id == 1).unwrap();
+        Arc::make_mut(&mut overlay.column_indices)[slot] = -1;
+    }
+    fragments[0].overlays.push(DataOverlayFile {
+        data_file: overlay,
+        coverage: OverlayCoverage::Shared(Arc::new([0_u32].into_iter().collect())),
+        committed_version: 1,
+    });
+    let task = CleanupTask::new(
+        &dataset.cleanup(CleanupPolicy::default()),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let inspection = Mutex::new(CleanupInspection::default());
+    let result = task
+        .inspect_managed_blobs(&dataset, true, &inspection)
+        .await;
+    if missing_mapping {
+        assert_contains!(
+            result.unwrap_err().to_string(),
+            "Missing physical column mapping"
+        );
+        return;
+    }
+    result.unwrap();
+    assert_eq!(
+        inspection
+            .lock()
+            .unwrap()
+            .referenced_files
+            .managed_blob_paths
+            .len(),
+        2
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -426,11 +877,13 @@ async fn managed_cleanup_cascade_shares_scan_budget(#[case] action: CleanupActio
 #[tokio::test]
 async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     let fixture = MockDatasetFixture::try_new().unwrap();
+    let sibling = TempStrDir::default();
     let batch = managed_blob_batch();
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
         &fixture.dataset_path,
         Some(WriteParams {
+            initial_bases: Some(vec![BasePath::new(7, sibling.to_string(), None, false)]),
             store_params: Some(fixture.os_params()),
             data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
             ..Default::default()
@@ -438,7 +891,6 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     )
     .await
     .unwrap();
-    dataset.update_config([("version", "2")]).await.unwrap();
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let read_count = reads.clone();
     fixture.mock_store.policy.lock().unwrap().set_before_policy(
@@ -450,37 +902,53 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
             Ok(())
         }),
     );
+    dataset.update_config([("version", "2")]).await.unwrap();
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "commit read descriptors for a sibling base"
+    );
     let mut task = CleanupTask::new(
         &dataset.cleanup(CleanupPolicy::default()),
         CleanupAction::Execute,
     )
     .unwrap();
     task.managed_scan_permits = Arc::new(Semaphore::new(1));
-    // Warm the session's file metadata cache, then measure one descriptor scan.
-    for _ in 0..2 {
-        reads.store(0, std::sync::atomic::Ordering::SeqCst);
-        task.inspect_managed_blobs(&dataset, false, &Mutex::new(CleanupInspection::default()))
-            .await
-            .unwrap();
-    }
+    task.inspect_managed_blobs(&dataset, false, &Mutex::new(CleanupInspection::default()))
+        .await
+        .unwrap();
     let single_scan_reads = reads.load(std::sync::atomic::Ordering::SeqCst);
     assert!(single_scan_reads > 0);
+    // Enabling cascade without any children must still scan this column once.
+    reads.store(0, Ordering::SeqCst);
+    dataset
+        .cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), single_scan_reads);
     for order in [[false, true], [true, false]] {
         let inspection = Mutex::new(CleanupInspection::default());
-        for retained in order {
+        for (index, retained) in order.into_iter().enumerate() {
             let before = reads.load(std::sync::atomic::Ordering::SeqCst);
             let scans = (0..8).map(|_| task.inspect_managed_blobs(&dataset, retained, &inspection));
             for result in futures::future::join_all(scans).await {
                 assert!(result.unwrap());
             }
             let after = reads.load(std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(after - before, single_scan_reads);
+            assert_eq!(
+                after - before,
+                if index == 0 { single_scan_reads } else { 0 }
+            );
             task.inspect_managed_blobs(&dataset, retained, &inspection)
                 .await
                 .unwrap();
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), after);
         }
-        assert_eq!(inspection.lock().unwrap().managed_scans.len(), 2);
+        assert_eq!(inspection.lock().unwrap().managed_scans.len(), 1);
         assert_eq!(
             inspection
                 .lock()
