@@ -681,6 +681,32 @@ impl DecodeMiniBlockTask {
         })
     }
 
+    fn chunk_payload_bound(&self, chunk: &LoadedChunk, bytes_per_offset: u64) -> Option<u64> {
+        let sections = Self::split_miniblock_chunk(
+            &chunk.data,
+            self.rep_decompressor.is_some(),
+            self.def_decompressor.is_some(),
+            self.num_buffers,
+            self.has_large_chunk,
+        )
+        .ok()?;
+        let decoded = self.value_decompressor.decoded_bytes_from_chunk(
+            &sections.value_buffers,
+            0,
+            chunk.items_in_chunk,
+        )?;
+        // The builder allocates offsets separately. A codec bound can include
+        // padding, but the offset table itself never belongs in the payload.
+        let offsets = chunk
+            .items_in_chunk
+            .checked_add(1)?
+            .checked_mul(bytes_per_offset)?;
+        let payload = decoded.checked_sub(offsets)?;
+        // Length prefixes are untrusted and some codecs return loose bounds.
+        // Never reserve more speculatively than one doubling of the stored size.
+        (payload <= (chunk.data.len() as u64).checked_mul(2)?).then_some(payload)
+    }
+
     fn builder_capacity(
         &self,
         first_block: &DataBlock,
@@ -713,6 +739,17 @@ impl DecodeMiniBlockTask {
             return Some(bytes);
         }
 
+        // Plain interleaved binary already fits in its stored size. For
+        // compressed binary, a small underestimate can double the final buffer.
+        let bytes_per_offset = first_block
+            .as_variable_width_ref()
+            .filter(|_| {
+                self.value_decompressor
+                    .interleaved_binary_offset_bits()
+                    .is_none()
+            })
+            .map(|values| u64::from(values.bits_per_offset / 8));
+
         // A partial range can omit nearly all payload bytes. Reserve only
         // complete chunks, once each, without pre-decoding compressed offsets.
         let mut bytes = 0_u64;
@@ -721,7 +758,10 @@ impl DecodeMiniBlockTask {
                 .iter()
                 .any(|inst| inst.rows_to_take == chunk.items_in_chunk)
             {
-                bytes = bytes.checked_add(chunk.data.len() as u64)?;
+                let capacity = bytes_per_offset
+                    .and_then(|width| self.chunk_payload_bound(chunk, width))
+                    .unwrap_or(chunk.data.len() as u64);
+                bytes = bytes.checked_add(capacity)?;
             }
         }
         // Stored headers and offsets can push a hint beyond the payload limit
@@ -3402,6 +3442,7 @@ mod tests {
     #[cfg(feature = "bitpacking")]
     use lance_bitpacking::BitPacking;
     use lance_core::cache::DeepSizeOf;
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
     use rstest::rstest;
 
     use crate::buffer::LanceBuffer;
@@ -3437,7 +3478,9 @@ mod tests {
     use crate::encodings::physical::fsst::{
         FsstBlockDecompressor, FsstBlockEncoder, FsstMiniBlockEncoder,
     };
-    use crate::encodings::physical::general::GeneralMiniBlockCompressor;
+    use crate::encodings::physical::general::{
+        GeneralMiniBlockCompressor, GeneralMiniBlockDecompressor,
+    };
     use crate::encodings::physical::rle::{RleDecompressor, RunLengthWidth};
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::{EncodingUtils, metadata};
@@ -5084,6 +5127,106 @@ mod tests {
             });
             assert_eq!(result.unwrap(), expected);
         }
+    }
+
+    #[rstest]
+    #[case::full(false)]
+    #[case::sparse(true)]
+    fn test_general_binary_builder_capacity(
+        #[case] sparse: bool,
+        #[values(CompressionScheme::Zstd, CompressionScheme::Lz4)] scheme: CompressionScheme,
+    ) {
+        let compression = CompressionConfig::new(scheme, None);
+        let compressor = GeneralBufferCompressor::get_compressor(compression).unwrap();
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut expected = Vec::new();
+        let chunks = (0..4)
+            .map(|index| {
+                // Leave just enough repetition to make the stored size fall
+                // slightly short of the payload when appending the last chunk.
+                let mut large = vec![0; 16384];
+                rng.fill_bytes(&mut large[512..]);
+                let rows: [&[u8]; 4] = [&[index], &large, b"last", b""];
+                let mut compressed = Vec::new();
+                compressor
+                    .compress(&binary_value_buffer(&rows, 32), &mut compressed)
+                    .unwrap();
+                let chunk = miniblock_chunk(&compressed, true);
+                assert!((large.len() * 9 / 10..large.len()).contains(&chunk.len()));
+                if sparse {
+                    expected.extend([rows[0].to_vec(), rows[2].to_vec()]);
+                } else {
+                    expected.extend(rows.map(<[u8]>::to_vec));
+                }
+                (chunk, 4)
+            })
+            .collect();
+        let mut decoder = binary_decoder(32, true, chunks);
+        decoder.value_decompressor = Arc::new(GeneralMiniBlockDecompressor::new(
+            Box::new(BinaryMiniBlockDecompressor::new(32).unwrap()),
+            compression,
+        ));
+        if sparse {
+            decoder.instructions = decoder
+                .instructions
+                .iter()
+                .flat_map(|inst| {
+                    [0, 2].map(|rows_to_skip| ChunkInstructions {
+                        rows_to_skip,
+                        rows_to_take: 1,
+                        ..inst.clone()
+                    })
+                })
+                .collect();
+        }
+        let expected = BinaryArray::from_iter_values(expected);
+        let decoded = decoder
+            .drain(expected.len() as u64)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .data;
+        let actual = BinaryArray::from(decoded.into_arrow(DataType::Binary, true).unwrap());
+        assert_eq!(actual, expected);
+        let capacity = actual.values().capacity();
+        let payload = expected.value_data().len();
+        assert!(
+            capacity <= payload + 64,
+            "retained {capacity} bytes for {payload} bytes of payload"
+        );
+    }
+
+    #[cfg(feature = "zstd")]
+    #[rstest]
+    fn test_general_binary_builder_capacity_rejects_oversized_prefix(
+        #[values(1_u64 << 40, u64::MAX - 7)] declared: u64,
+    ) {
+        let compression = CompressionConfig::new(CompressionScheme::Zstd, None);
+        let mut task = sparse_task(
+            miniblock_chunk(&[], false),
+            4,
+            Arc::new(GeneralMiniBlockDecompressor::new(
+                Box::new(BinaryMiniBlockDecompressor::new(64).unwrap()),
+                compression,
+            )),
+        );
+        // The first chunk is partially selected. Only the second, corrupt
+        // chunk contributes to the hint, which we inspect before allocation.
+        task.instructions.truncate(2);
+        task.instructions[1].chunk_instructions.chunk_idx = 1;
+        task.chunks.push(LoadedChunk {
+            data: miniblock_chunk(&declared.to_le_bytes(), false),
+            items_in_chunk: 1,
+            chunk_idx: 1,
+        });
+        let first = DataBlock::from_arrays(
+            &[Arc::new(LargeBinaryArray::from_iter_values([b"a", b"b"]))],
+            2,
+        );
+        assert_eq!(
+            task.builder_capacity(&first, std::iter::once(0..2)),
+            Some(task.chunks[1].data.len() as u64)
+        );
     }
 
     #[rstest]
