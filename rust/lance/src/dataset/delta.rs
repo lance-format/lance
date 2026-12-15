@@ -7,21 +7,22 @@ use crate::Result;
 use crate::dataset::fragment::FileFragment;
 use crate::dataset::rowids::load_row_id_sequence;
 use crate::dataset::scanner::{
-    BATCH_SIZE_FALLBACK, DatasetRecordBatchStream, get_default_batch_size,
+    BATCH_SIZE_FALLBACK, DatasetRecordBatchStream, Scanner, get_default_batch_size,
 };
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::SortOptions;
 use chrono::{DateTime, TimeDelta, Utc};
-use datafusion::common::NullEquality;
+use datafusion::common::{Column as LogicalColumn, NullEquality};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::JoinType;
+use datafusion::logical_expr::{Expr, JoinType};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_physical_expr::expressions::Column;
 use futures::Stream;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -30,16 +31,15 @@ use lance_core::ROW_CREATED_AT_VERSION;
 use lance_core::ROW_ID;
 use lance_core::ROW_ID_FIELD;
 use lance_core::ROW_LAST_UPDATED_AT_VERSION;
-use lance_core::WILDCARD;
-use lance_core::datatypes::escape_field_path_for_project;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_table::format::Fragment;
 use lance_table::rowids::RowIdSequence;
 use lance_table::rowids::segment::U64Segment;
 use lance_table::rowids::version::{RowDatasetVersionMeta, read_dataset_versions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -336,6 +336,7 @@ pub struct DeltaScanOptions {
 
 impl DeltaScanOptions {
     /// Select user columns from the end snapshot in the requested order.
+    /// Exact top-level names take precedence over interpreted field paths.
     /// An empty selection returns only `_rowid`, `_row_created_at_version`,
     /// and `_row_last_updated_at_version`.
     ///
@@ -817,33 +818,60 @@ impl DatasetDelta {
             }
         });
 
-        let mut scanner = dataset.scan();
+        let dataset = Arc::new(dataset);
+        let mut scanner = Scanner::new(dataset.clone());
         if let Some(fragments) = fragments {
             scanner.with_fragments(fragments);
         }
         let system_columns = [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
-        let mut projection =
-            Vec::with_capacity(options.columns.as_ref().map_or(1, Vec::len) + system_columns.len());
-        if let Some(columns) = &options.columns {
+        let mut plan = if let Some(columns) = &options.columns {
+            let schema = dataset.schema();
+            let mut names = HashSet::with_capacity(columns.len());
+            let mut field_ids = Vec::with_capacity(columns.len());
+            let mut output = Vec::with_capacity(columns.len() + system_columns.len());
             for column in columns {
-                if dataset.schema().field(column).is_none() {
+                let fields = schema
+                    .fields
+                    .iter()
+                    .find(|field| field.name == *column)
+                    .map(|field| vec![field])
+                    .or_else(|| schema.resolve(column));
+                let Some([root, children @ ..]) = fields.as_deref() else {
                     return Err(Error::invalid_input(format!(
                         "Column '{column}' not found in dataset version {end_version}"
                     )));
-                }
-                // The projection planner expands a bare `*` expression as a wildcard.
-                let expression = if column == WILDCARD {
-                    "`*`".to_owned()
-                } else {
-                    escape_field_path_for_project(column)
                 };
-                projection.push((column.as_str(), expression));
+                if !names.insert(column.as_str()) {
+                    return Err(Error::invalid_input(format!(
+                        "Duplicate column name: {column}"
+                    )));
+                }
+                field_ids.push(children.last().unwrap_or(root).id);
+                let expr = children.iter().fold(
+                    Expr::Column(LogicalColumn::from_name(&root.name)),
+                    |expr, field| expr.field(field.name.as_str()),
+                );
+                output.push(OutputColumn {
+                    expr,
+                    name: column.clone(),
+                });
             }
+            let projection = dataset
+                .empty_projection()
+                .union_schema(&schema.project_by_ids(&field_ids, true));
+            ProjectionPlan::from_physical_projection(projection, output)
         } else {
-            projection.push((WILDCARD, WILDCARD.to_owned()));
-        }
-        projection.extend(system_columns.map(|column| (column, column.to_owned())));
-        scanner.project_with_transform(&projection)?;
+            ProjectionPlan::full(dataset)?
+        };
+        plan.physical_projection.with_row_id = true;
+        plan.physical_projection.with_row_created_at_version = true;
+        plan.physical_projection.with_row_last_updated_at_version = true;
+        plan.requested_output_expr
+            .extend(system_columns.map(|column| OutputColumn {
+                expr: Expr::Column(LogicalColumn::from_name(column)),
+                name: column.to_owned(),
+            }));
+        scanner.set_projection_plan(plan);
 
         // Fragment pruning is conservative; the row filter determines the exact result.
         scanner.filter(&filter)?;
@@ -1500,6 +1528,7 @@ mod tests {
             lance_datagen::gen_batch()
                 .col("key", array::step_custom::<Int32Type>(start_key, 1))
                 .col("*", array::step_custom::<Int32Type>(100 + start_key, 1))
+                .col("`*`", array::step_custom::<Int32Type>(200 + start_key, 1))
                 .col("value", array::fill_utf8(value.into()))
                 .into_reader_rows(RowCount::from(4), BatchCount::from(batches))
         };
@@ -1587,7 +1616,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             collect_stream(projected).await,
-            expected.project(&[1, 3, 4, 5]).unwrap()
+            expected.project(&[1, 4, 5, 6]).unwrap()
         );
         assert_eq!(take_read_data_files(&dataset), expected_files);
         assert_eq!(collect_changes(&delta).await, expected);

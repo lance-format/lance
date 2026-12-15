@@ -60,7 +60,9 @@ def test_delta_rows_projection(tmp_path, method, expected_ids, expected_created)
             {
                 "id": [1, 2],
                 "*": ["first", "second"],
+                "`*`": ["quoted first", "quoted second"],
                 "val": ["a", "b"],
+                "details": [{"label": 10, "other": 1}, {"label": 20, "other": 2}],
                 "payload": [random_bytes.randbytes(payload_size), b"b"],
             }
         ),
@@ -73,7 +75,9 @@ def test_delta_rows_projection(tmp_path, method, expected_ids, expected_created)
             {
                 "id": [3],
                 "*": ["third"],
+                "`*`": ["quoted third"],
                 "val": ["c"],
+                "details": [{"label": 30, "other": 3}],
                 "payload": [random_bytes.randbytes(payload_size)],
             }
         )
@@ -92,15 +96,24 @@ def test_delta_rows_projection(tmp_path, method, expected_ids, expected_created)
     assert full_bytes >= payload_size * len(expected_ids), full_bytes
 
     full = full.sort_by("_rowid")
-    assert full.column_names == ["id", "*", "val", "payload", *system]
+    assert full.column_names == ["id", "*", "`*`", "val", "details", "payload", *system]
     assert full["id"].to_pylist() == expected_ids
     assert full["val"].to_pylist() == ["updated"] * len(expected_ids)
     assert full["_row_created_at_version"].to_pylist() == expected_created
     assert full["_row_last_updated_at_version"].to_pylist() == [3] * len(expected_ids)
-    assert projected.sort_by("_rowid").equals(full.select(["*", *system]))
+    projected = projected.sort_by("_rowid")
+    assert projected["*"].to_pylist() == [
+        ["first", "second", "third"][row_id - 1] for row_id in expected_ids
+    ]
+    assert projected.equals(full.select(["*", *system]))
 
-    reordered = read_rows(columns=["*", "id"]).read_all().sort_by("_rowid")
-    assert reordered.equals(full.select(["*", "id", *system]))
+    reordered = read_rows(columns=["`*`", "*", "id"]).read_all().sort_by("_rowid")
+    assert reordered.equals(full.select(["`*`", "*", "id", *system]))
+    nested = read_rows(columns=["details.label"]).read_all().sort_by("_rowid")
+    assert nested.column_names == ["details.label", *system]
+    assert nested["details.label"].to_pylist() == [
+        row_id * 10 for row_id in expected_ids
+    ]
     assert (
         read_rows(columns=[]).read_all().sort_by("_rowid").equals(full.select(system))
     )
