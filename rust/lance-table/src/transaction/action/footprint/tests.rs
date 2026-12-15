@@ -187,6 +187,46 @@ fn replace(field: i32, fragment: u64) -> Operation {
     ])
 }
 
+/// A legacy merge that rebinds `c` in fragment 0 to a file of its own.
+fn merge_rewriting_c() -> Operation {
+    let mut fragments = table().fragments.as_ref().clone();
+    for file in &mut fragments[0].files {
+        if file.fields.as_ref() == [C] {
+            *file = field_file("c-merged-0", C);
+        }
+    }
+    Operation::Merge {
+        fragments,
+        schema: table().schema,
+        preserves_nullability: true,
+    }
+}
+
+/// A legacy merge that leaves `c` in the schema but unbinds its file in
+/// fragment 0, so it reads as null there.
+fn merge_unbinding_c() -> Operation {
+    let mut fragments = table().fragments.as_ref().clone();
+    fragments[0]
+        .files
+        .retain(|file| file.fields.as_ref() != [C]);
+    Operation::Merge {
+        fragments,
+        schema: table().schema,
+        preserves_nullability: true,
+    }
+}
+
+/// A legacy merge that overlays `c` in fragment 0.
+fn merge_overlaying_c() -> Operation {
+    let mut fragments = table().fragments.as_ref().clone();
+    fragments[0].overlays = vec![overlay_with_field(C, 0)];
+    Operation::Merge {
+        fragments,
+        schema: table().schema,
+        preserves_nullability: true,
+    }
+}
+
 fn deletion_file(deleted: u64) -> DeletionFile {
     DeletionFile {
         read_version: 2,
@@ -433,7 +473,7 @@ fn outcome_at(read: &Manifest, ours: &Operation, theirs: &Operation) -> Outcome 
     let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), read);
     let window = Window::new(read, &latest, vec![Footprint::of(&committed, read)]);
     match pending.check(&window) {
-        Verdict::Compatible => Outcome::Lands,
+        Verdict::Compatible(_) => Outcome::Lands,
         Verdict::Conflict(_) => Outcome::Conflicts,
     }
 }
@@ -496,7 +536,7 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::a_drop_and_a_rewrite_of_another_field(drop_c(), replace(A, 0), Lands, Lands)]
 #[case::a_drop_and_a_delete(drop_c(), delete_rows(0), Lands, Lands)]
 #[case::a_drop_and_an_append_without_it(drop_c(), append_of(&[A]), Lands, Lands)]
-#[case::a_drop_and_an_append_of_a_child(drop_s(), append_of(&[S + 1]), Lands, Conflicts)]
+#[case::a_drop_and_an_append_of_a_child(drop_s(), append_of(&[S + 1]), Lands, Lands)]
 #[case::a_struct_drop_and_a_field_added_elsewhere(
     drop_s(),
     set(vec![Action::AddField(AddField::new(0, added_field("y", true)))]),
@@ -563,8 +603,8 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts
 )]
 // A drop tombstones the field out of every fragment it finds; data written
-// for it into new fragments needs it to still be there.
-#[case::a_drop_and_an_append(drop_c(), append(), Lands, Conflicts)]
+// for it into new fragments is left out after the check.
+#[case::a_drop_and_an_append(drop_c(), append(), Lands, Lands)]
 #[case::a_drop_and_a_rewrite(drop_c(), replace_c(0), Lands, Conflicts)]
 #[case::a_drop_and_an_overlay(drop_c(), overlay(0), Lands, Conflicts)]
 #[case::a_drop_and_a_rename(drop_c(), alter_c(|alter| alter.with_name("d")), Conflicts, Conflicts)]
@@ -594,6 +634,20 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     alter_c(|alter| alter.with_nullable(false)),
     replace(A, 0),
     Lands,
+    Conflicts
+)]
+#[case::a_tightening_and_a_merge_rewriting_it(
+    alter_c(|alter| alter.with_nullable(false)),
+    merge_rewriting_c(),
+    Conflicts,
+    Conflicts
+)]
+// A merge that unbinds a field's file, or overlays it, changes its values too.
+#[case::a_cast_and_a_merge_unbinding_it(action_cast_c(), merge_unbinding_c(), Conflicts, Conflicts)]
+#[case::a_cast_and_a_merge_overlaying_it(
+    action_cast_c(),
+    merge_overlaying_c(),
+    Conflicts,
     Conflicts
 )]
 #[case::a_tightening_and_a_delete(
@@ -796,6 +850,38 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts,
     Conflicts
 )]
+#[case::a_projection_and_an_append(
+    Operation::Project { schema: table().schema.project(&["a", "s"]).unwrap(), preserves_nullability: true },
+    append(),
+    Lands,
+    Lands
+)]
+#[case::a_projection_and_a_schema_metadata_edit(
+    Operation::Project { schema: table().schema.project(&["a", "s"]).unwrap(), preserves_nullability: true },
+    schema_metadata("k"),
+    Conflicts,
+    Lands
+)]
+#[case::a_merge_and_an_append(
+    Operation::Merge {
+        fragments: table().fragments.as_ref().clone(),
+        schema: table().schema,
+        preserves_nullability: true,
+    },
+    append(),
+    Conflicts,
+    Lands
+)]
+#[case::a_merge_and_an_index(
+    Operation::Merge {
+        fragments: table().fragments.as_ref().clone(),
+        schema: table().schema,
+        preserves_nullability: true,
+    },
+    index_over(&[0]),
+    Lands,
+    Lands
+)]
 // A compaction carries the indices over the rows it moves through a remap
 // computed when it read; a segment over them since is left stale.
 #[case::a_compaction_and_a_segment_over_it(legacy_rewrite(0), index_over(&[0]), Conflicts, Lands)]
@@ -881,6 +967,139 @@ fn test_a_column_replacement_over_a_replacement_moving_it_to_another_base() {
     assert_eq!(outcome_at(&read, &replace_c(0), &replacement), Conflicts);
 }
 
+/// A stale append may write a struct packed without a child a merge added
+/// under it since, whatever the child's nullability, and the rows would not
+/// decode. A nullable column added at the top level leaves the rows' existing
+/// columns as they were.
+#[rstest]
+#[case::a_nullable_child_under_the_struct(true, Conflicts)]
+#[case::a_nullable_top_level_column(false, Lands)]
+fn test_an_append_over_a_merge_adding_a_nullable_field(
+    #[case] under_the_struct: bool,
+    #[case] expected: Outcome,
+) {
+    let read = table();
+    let added = ArrowField::new("y", DataType::Int32, true);
+    let struct_children = std::iter::once(ArrowField::new("x", DataType::Int32, true))
+        .chain(under_the_struct.then(|| added.clone()))
+        .collect::<Vec<_>>();
+    let mut fields = vec![
+        ArrowField::new("a", DataType::Int32, true),
+        ArrowField::new("c", DataType::Int32, true),
+        ArrowField::new("s", DataType::Struct(Fields::from(struct_children)), true),
+    ];
+    if !under_the_struct {
+        fields.push(added);
+    }
+    // Ids are assigned in pre-order, so the committed fields keep theirs and
+    // `y` is minted after them.
+    let schema = Schema::try_from(&ArrowSchema::new(fields)).unwrap();
+    let merge = Operation::Merge {
+        fragments: read.fragments.as_ref().clone(),
+        schema,
+        preserves_nullability: true,
+    };
+
+    assert_eq!(outcome(&append(), &merge), expected);
+}
+
+/// The verdict on `ours`, read at `read`, once each of `theirs` has
+/// committed over the one before it. Each is planned against the manifest it
+/// lands on, as a writer that read it would.
+fn verdict_over(
+    read: &Manifest,
+    ours: &Operation,
+    theirs: &[fn(&Manifest) -> Operation],
+) -> Verdict {
+    let mut latest = read.clone();
+    let mut committed = vec![];
+    for plan in theirs {
+        let transaction = Transaction::new(latest.version, plan(&latest), None);
+        latest = transaction
+            .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
+            .unwrap_or_else(|error| panic!("{transaction:?} does not apply: {error}"))
+            .0;
+        committed.push(Footprint::of(&transaction, read));
+    }
+    let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), read);
+    pending.check(&Window::new(read, &latest, committed))
+}
+
+/// A legacy merge adding a nullable column `d` with the next free id, as
+/// `add_columns` does.
+fn legacy_add_d(at: &Manifest) -> Operation {
+    let mut schema = at.schema.clone();
+    let mut added = added_field("d", true);
+    added.id = at.max_field_id() + 1;
+    schema.fields.push(added);
+    Operation::Merge {
+        fragments: at.fragments.as_ref().clone(),
+        schema,
+        preserves_nullability: true,
+    }
+}
+
+/// A legacy projection dropping `c`, as `drop_columns` does.
+fn legacy_drop_c(at: &Manifest) -> Operation {
+    let kept: Vec<&str> = at
+        .schema
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .filter(|name| *name != "c")
+        .collect();
+    Operation::Project {
+        schema: at.schema.project(&kept).unwrap(),
+        preserves_nullability: true,
+    }
+}
+
+/// A plain drop is adapted to, not taken for a cast, whatever else the window
+/// holds. Committed footprints are stated against what the pending
+/// transaction read, so a column added earlier in the window shows in a later
+/// legacy commit's schema too; it is not that commit's own. A column an
+/// action set added has no id to tell it by, so a legacy drop after one is
+/// still taken for a cast, which fails safe.
+#[rstest]
+#[case::a_drop_then_a_legacy_add(&[|_: &Manifest| drop_c(), legacy_add_d], Lands)]
+#[case::a_legacy_add_then_a_legacy_drop(&[legacy_add_d, legacy_drop_c], Lands)]
+#[case::a_legacy_add_then_an_action_drop(&[legacy_add_d, |_: &Manifest| drop_c()], Lands)]
+#[case::an_action_add_then_a_legacy_drop(&[|_: &Manifest| add_column(true), legacy_drop_c], Conflicts)]
+fn test_an_append_over_a_drop_and_an_add(
+    #[case] theirs: &[fn(&Manifest) -> Operation],
+    #[case] expected: Outcome,
+) {
+    let verdict = verdict_over(&table(), &append(), theirs);
+    let outcome = match verdict {
+        Verdict::Compatible(_) => Lands,
+        Verdict::Conflict(_) => Conflicts,
+    };
+    assert_eq!(outcome, expected);
+}
+
+/// A field added after a drop may reuse the dropped field's id, so the
+/// pending set is told what was dropped by the commits that dropped it, not
+/// by which ids the latest schema lacks.
+#[test]
+fn test_a_compatible_verdict_names_a_dropped_field_whose_id_was_reused() {
+    let add_reusing_c = |at: &Manifest| {
+        let mut schema = at.schema.clone();
+        let mut added = added_field("y", true);
+        added.id = C;
+        schema.fields.push(added);
+        Operation::Merge {
+            fragments: at.fragments.as_ref().clone(),
+            schema,
+            preserves_nullability: true,
+        }
+    };
+    let verdict = verdict_over(&table(), &append(), &[legacy_drop_c, add_reusing_c]);
+    let Verdict::Compatible(rebase) = verdict else {
+        panic!("{verdict:?}");
+    };
+    assert_eq!(rebase.dropped_fields, HashSet::from([C]));
+}
+
 /// Row ids a named operation's new fragments arrive carrying are claimed as
 /// an `AddFragment`'s are: two writers that spend the same reserved ids would
 /// leave one row id live in two fragments. Ids that do not decode, or that
@@ -923,7 +1142,7 @@ fn test_named_new_fragments_claim_their_row_ids(
         let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read);
         let committed = Footprint::of(&Transaction::new(read.version, theirs.clone(), None), &read);
         match pending.check(&Window::new(&read, &read, vec![committed])) {
-            Verdict::Compatible => Lands,
+            Verdict::Compatible(_) => Lands,
             Verdict::Conflict(_) => Conflicts,
         }
     };
@@ -962,7 +1181,7 @@ fn test_reserved_row_ids_are_claimed_once() {
     ));
     assert!(matches!(
         supplying(&RoaringTreemap::from_iter([3u64])).check(&window),
-        Verdict::Compatible
+        Verdict::Compatible(_)
     ));
 }
 
@@ -1013,7 +1232,7 @@ fn test_a_window_of_several_commits() {
         .check(&window)
     };
 
-    assert!(matches!(pending(&replace_c(0)), Verdict::Compatible));
+    assert!(matches!(pending(&replace_c(0)), Verdict::Compatible(_)));
     assert!(matches!(pending(&replace_c(1)), Verdict::Conflict(_)));
     // The append is a fact of the window, not of the latest manifest alone.
     assert!(matches!(
@@ -1051,7 +1270,7 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
             &Transaction::new(read.version, pending.clone(), None),
             &read,
         );
-        let verdict = matches!(footprint.check(&window), Verdict::Compatible);
+        let verdict = matches!(footprint.check(&window), Verdict::Compatible(_));
         (verdict, window.fragment_lookups())
     };
 
@@ -1280,8 +1499,78 @@ fn by_footprints(ours: &Operation, theirs: &Operation) -> Outcome {
     let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read);
     let committed = Footprint::of(&Transaction::new(read.version, theirs.clone(), None), &read);
     match pending.check(&Window::new(&read, &read, vec![committed])) {
-        Verdict::Compatible => Lands,
+        Verdict::Compatible(_) => Lands,
         Verdict::Conflict(_) => Conflicts,
+    }
+}
+
+/// A cast replaces a field by one of the same name with a new id. A writer
+/// that bound the old id in a fragment of its own would have its values read
+/// back as null under the new one, so it conflicts rather than being adapted
+/// as it is to a plain drop, whichever form the cast and the write take.
+#[rstest]
+#[case::an_action_append_over_a_legacy_cast(append(), legacy_cast_c(), Conflicts)]
+#[case::an_action_append_over_a_legacy_cast_and_rename(append(), legacy_cast_c_to("d"), Conflicts)]
+#[case::an_action_append_over_an_action_cast(append(), action_cast_c(), Conflicts)]
+#[case::a_named_append_over_an_action_cast(named_append(), action_cast_c(), Conflicts)]
+#[case::an_action_append_over_a_drop(append(), drop_c(), Lands)]
+fn test_a_write_into_a_new_fragment_over_a_cast(
+    #[case] ours: Operation,
+    #[case] theirs: Operation,
+    #[case] expected: Outcome,
+) {
+    assert_eq!(outcome(&ours, &theirs), expected);
+}
+
+/// A MemWAL attached or advanced holds rows matched to fields by id and
+/// definition as it read them, so it cannot land over a field removed or
+/// redefined since. A column added redefines nothing. The other way round
+/// the footprint lets the change land: the manifest build refuses the ones a
+/// MemWAL cannot take.
+#[rstest]
+#[case::a_legacy_cast(legacy_cast_c(), Conflicts)]
+#[case::a_legacy_drop(legacy_drop_c(&table()), Conflicts)]
+#[case::an_action_cast(action_cast_c(), Conflicts)]
+#[case::an_action_drop(drop_c(), Conflicts)]
+#[case::an_action_rename(alter_c(|alter| alter.with_name("d")), Conflicts)]
+#[case::an_action_add(add_column(true), Lands)]
+fn test_a_memwal_over_a_schema_change(
+    #[case] change: Operation,
+    #[case] expected: Outcome,
+    #[values(memwal_segment(), compacted_sstables())] memwal: Action,
+) {
+    let memwal = set(vec![memwal]);
+    assert_eq!(by_footprints(&memwal, &change), expected);
+    assert_eq!(by_footprints(&change, &memwal), Lands);
+}
+
+/// `c` replaced by a nullable field of the same name and a new id, as a
+/// legacy merge casting it installs.
+fn legacy_cast_c() -> Operation {
+    legacy_cast_c_to("c")
+}
+
+/// `c` replaced by a nullable field named `name` with a new id, as a legacy
+/// merge casting and renaming it installs.
+fn legacy_cast_c_to(name: &str) -> Operation {
+    let read = table();
+    let mut schema = read.schema.clone();
+    let field = schema.mut_field_by_id(C).unwrap();
+    field.id = read.schema.max_field_id().unwrap() + 1;
+    field.name = name.to_string();
+    let fragments = read
+        .fragments
+        .iter()
+        .map(|fragment| {
+            let mut fragment = fragment.clone();
+            fragment.files.retain(|file| file.fields.as_ref() != [C]);
+            fragment
+        })
+        .collect();
+    Operation::Merge {
+        fragments,
+        schema,
+        preserves_nullability: true,
     }
 }
 
@@ -1290,6 +1579,15 @@ fn action_cast_c() -> Operation {
         Action::DropField(DropField::new(FieldRef::Committed(C))),
         Action::AddField(AddField::new(0, added_field("c", true))),
     ])
+}
+
+/// A named append of one fragment backing `a` and `c`.
+fn named_append() -> Operation {
+    let mut fragment = table().fragments[0].clone();
+    fragment.id = 7;
+    Operation::Append {
+        fragments: vec![fragment],
+    }
 }
 
 fn compacted_sstables() -> Action {
@@ -1331,7 +1629,7 @@ fn test_interleaved_row_ids_do_not_collide() {
     let window = Window::new(&read, &read, vec![supplying(&[10, 30])]);
     assert!(matches!(
         supplying(&[20, 40]).check(&window),
-        Verdict::Compatible
+        Verdict::Compatible(_)
     ));
 }
 
@@ -1412,6 +1710,24 @@ fn test_a_compaction_over_a_drop_of_an_overlaid_field() {
         false,
     ))]);
     assert_eq!(outcome_at(&read, &move_out, &drop_c()), Lands);
+}
+
+/// A merge that drops an overlay of `c` changes its values, as one adding it
+/// does.
+#[test]
+fn test_a_cast_over_a_merge_removing_an_overlay() {
+    let mut read = table();
+    let mut fragments = read.fragments.as_ref().clone();
+    fragments[0].overlays = vec![overlay_with_field(C, 0)];
+    read.fragments = Arc::new(fragments.clone());
+
+    fragments[0].overlays.clear();
+    let merge = Operation::Merge {
+        fragments,
+        schema: read.schema.clone(),
+        preserves_nullability: true,
+    };
+    assert_eq!(outcome_at(&read, &action_cast_c(), &merge), Conflicts);
 }
 
 fn schema_metadata(key: &str) -> Operation {
@@ -1767,16 +2083,21 @@ fn conflict(ours: &Operation, committed: &[Operation]) -> Conflict {
     let mut footprints = vec![];
     for theirs in committed {
         let theirs = Transaction::new(latest.version, theirs.clone(), None);
-        latest = theirs
-            .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
-            .unwrap()
-            .0;
-        footprints.push(Footprint::of(&theirs, &read));
+        let footprint = Footprint::of(&theirs, &read);
+        // What an opaque commit changed cannot matter: nothing it did is
+        // read. Its fixture is not built, as it needs a MemWAL to land on.
+        if !footprint.is_opaque() {
+            latest = theirs
+                .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
+                .unwrap()
+                .0;
+        }
+        footprints.push(footprint);
     }
     let window = Window::new(&read, &latest, footprints);
     match Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read).check(&window) {
         Verdict::Conflict(conflict) => conflict,
-        Verdict::Compatible => panic!("{ours:?} lands after {committed:?}"),
+        Verdict::Compatible(_) => panic!("{ours:?} lands after {committed:?}"),
     }
 }
 
@@ -1851,12 +2172,11 @@ fn test_a_collision_names_the_commit_that_tripped_it(#[case] committed: Vec<Oper
     assert_eq!(found.committed, Some(committed.len() - 1));
 }
 
-/// A named operation that cannot state what it did: a projection, here onto
-/// the schema [`table`] already has.
-fn opaque_projection() -> Operation {
-    Operation::Project {
-        schema: table().schema,
-        preserves_nullability: true,
+/// A named operation that cannot state what it did.
+fn opaque_operation() -> Operation {
+    Operation::UpdateMemWalState {
+        compacted_sstables: vec![],
+        dir_id: String::new(),
     }
 }
 
@@ -1866,7 +2186,7 @@ fn opaque_projection() -> Operation {
 #[rstest]
 #[case::two_offenders(vec![append(), append()])]
 #[case::changed_part_beside_an_offender(vec![steps_writing(&["t"]), append()])]
-#[case::offender_beside_an_opaque_commit(vec![opaque_projection(), append()])]
+#[case::offender_beside_an_opaque_commit(vec![opaque_operation(), append()])]
 fn test_an_uncertain_commit_is_not_named(#[case] committed: Vec<Operation>) {
     let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
         UserStep::new("tag", config_actions("t")),
@@ -1920,7 +2240,7 @@ fn test_a_reset_names_the_resetting_commit() {
 fn test_an_opaque_commit_names_itself_when_nothing_else_explains() {
     let found = conflict(
         &steps_writing(&["a"]),
-        &[steps_writing(&["x"]), opaque_projection()],
+        &[steps_writing(&["x"]), opaque_operation()],
     );
 
     assert!(found.steps.is_empty());
@@ -1932,7 +2252,7 @@ fn test_an_opaque_commit_names_itself_when_nothing_else_explains() {
 /// operation's, whether its footprint is stated or not.
 #[rstest]
 #[case::stated(legacy_delete())]
-#[case::opaque(opaque_projection())]
+#[case::opaque(opaque_operation())]
 fn test_a_named_operation_conflicts_as_a_whole(#[case] ours: Operation) {
     let found = conflict(&ours, &[delete_rows(0)]);
 

@@ -9323,6 +9323,34 @@ def test_update_pyarrow_expression(tmp_path: Path, where):
     assert dataset.to_table().sort_by("id")["n"].to_pylist() == [1, 0, 0]
 
 
+@pytest.mark.parametrize(
+    ("where", "expected_updated", "expected_values"),
+    [
+        pytest.param("id = 1", 1, [10, 21, 30], id="sql"),
+        pytest.param(pc.field("id") == 1, 1, [10, 21, 30], id="arrow"),
+        pytest.param(None, 3, [11, 21, 31], id="all_rows"),
+    ],
+)
+def test_update_commit_message(
+    tmp_path: Path, where, expected_updated: int, expected_values: list[int]
+):
+    data = pa.table({"id": [0, 1, 2], "val": [10, 20, 30]})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+
+    assert dataset.update(
+        {"val": "val + 1"},
+        where=where,
+        commit_message="Increment val",
+    ) == {"num_rows_updated": expected_updated}
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.to_table().sort_by("id")["val"].to_pylist() == expected_values
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Increment val"
+    }
+
+
 def test_update_dataset_scanner_after_stable_row_id_update(tmp_path: Path):
     dataset = lance.write_dataset(
         pa.table(
@@ -11451,6 +11479,23 @@ def test_sharded_iterator_batches(tmp_path: Path):
             for j in range(i, i + BATCH_SIZE)
         ]
     )
+
+
+def test_sharded_iterator_batches_with_column_expressions(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"a": range(10)}), tmp_path, max_rows_per_file=4)
+
+    shard_datast = ShardedBatchIterator(
+        ds,
+        0,
+        2,
+        columns={"a2": "a * 2"},
+        batch_size=3,
+        granularity="batch",
+    )
+    batches = list(shard_datast)
+    assert all(b.schema.names == ["a2"] for b in batches)
+    values = pa.concat_arrays([b["a2"] for b in batches]).to_pylist()
+    assert values == [2 * a for a in [0, 1, 2, 6, 7, 8]]
 
 
 def test_sharded_iterator_non_full_batch(tmp_path: Path):

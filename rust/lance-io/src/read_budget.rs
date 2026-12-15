@@ -33,6 +33,16 @@ use tokio::sync::Notify;
 /// Identifies the query a reader belongs to. It holds the object that
 /// identifies the query, so no other query can take its place while a reader
 /// of it is alive. Internal to Lance's readers; not part of the stable API.
+///
+/// DataFusion plan executions may attach an `Arc<QueryId>` to a per-query
+/// `TaskContext`'s `SessionConfig` extensions so derived `TaskContext`s
+/// constructed during execution inherit the same overdraft identity. Prefer
+/// [`QueryId::unique`] on root `TaskContext`s so derived contexts and
+/// reservations do not retain parent `TaskContext` allocations unnecessarily.
+/// Attach a `QueryId` only to a single query's context, never to a
+/// `SessionContext` shared across concurrent or independent queries. When no
+/// extension is set, Lance's DataFusion readers fall back to
+/// `QueryId::of(task_context)`.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct QueryId(Arc<dyn Any + Send + Sync>);
@@ -109,7 +119,7 @@ pub struct ReadBudgetStats {
     /// exceed the elapsed time.
     pub waited: std::time::Duration,
     /// Bytes reservations grew by after they were admitted, without waiting:
-    /// what reads loaded or decoded beyond what was reserved for them.
+    /// extra page bytes, decoded output, and intermediate allocations.
     pub grown_bytes: u64,
     /// Bytes admitted over the limit through the overdraft.
     pub overdrawn_bytes: u64,
@@ -752,6 +762,30 @@ impl std::fmt::Debug for Reservation {
 impl Reservation {
     pub fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Reserve additional scratch for work already admitted. Waiting here
+    /// could block the very decoder that must release the parent reservation.
+    /// Both reservations share the same overdraft but can drop independently.
+    ///
+    /// ```
+    /// # use lance_io::read_budget::Reservation;
+    /// # fn example(unit: &Reservation) {
+    /// let scratch = unit.reserve_intermediate(1024);
+    /// assert_eq!(scratch.bytes(), 1024);
+    /// drop(scratch);
+    /// # }
+    /// ```
+    pub fn reserve_intermediate(&self, bytes: u64) -> Self {
+        let reader = &self.reader.0;
+        let mut state = reader.budget.state.lock().unwrap();
+        let mut queue = reader.queue.lock().unwrap();
+        reader
+            .budget
+            .grown_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.reader
+            .reserve_locked(&mut state, &mut queue, bytes, self.overdraft)
     }
 
     /// A reservation of `bytes`, such as an output batch decoded from this

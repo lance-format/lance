@@ -146,7 +146,8 @@ pub fn validate_stable_fsl(mut list: &pb21::FixedSizeList) -> Result<()> {
             .and_then(|values| values.compression.as_ref())
         {
             Some(Compression::FixedSizeList(inner)) => list = inner,
-            Some(Compression::Flat(_) | Compression::Constant(_)) => return Ok(()),
+            Some(Compression::Flat(flat)) if flat.data.is_none() => return Ok(()),
+            Some(Compression::Constant(_)) => return Ok(()),
             _ => {
                 return Err(Error::invalid_input(
                     "Stable fixed-size list values require a Flat or Constant leaf",
@@ -705,7 +706,7 @@ impl ReadProjection for StructuralReadProjection {
         validate_indexed_opaque_fields(projection, metadata_index)
     }
 
-    fn indexed_column_decoder(&self) -> Option<DecodeColumn> {
+    fn structural_column_decoder(&self) -> Option<DecodeColumn> {
         Some(self.decode_column)
     }
 

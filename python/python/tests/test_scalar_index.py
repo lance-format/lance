@@ -1226,6 +1226,48 @@ def test_code_analyzer_exact_identifier_survives_grouped_top_k(tmp_path):
     assert results["path"].to_pylist() == ["exact.rs"]
 
 
+@pytest.mark.parametrize("is_phrase", [False, True], ids=["and", "phrase"])
+def test_code_analyzer_grouped_top_k_matches_unlimited(tmp_path, is_phrase):
+    # `new` starts an identifier on most rows and `new_dataset` is on few, so
+    # the top 10 are found while the group's frequent member is stepped over.
+    rng = random.Random(0)
+    names = ["new_value", "new_table", "new_index", "load_dataset", "make_data"]
+    texts = [" ".join(rng.choices(names, k=3)) for _ in range(2000)]
+    for row in range(0, 2000, 40):
+        texts[row] += " new_dataset"
+    for row in range(1, 2000, 97):
+        texts[row] = None if row % 2 else ""
+    table = pa.table({"id": range(2000), "code": texts})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=1000)
+    assert len(ds.get_fragments()) == 2
+    ds.create_scalar_index(
+        "code",
+        "INVERTED",
+        analyzer="code",
+        split_identifiers=True,
+        preserve_original=True,
+        with_position=True,
+    )
+    if is_phrase:
+        query = PhraseQuery("new_dataset", "code")
+    else:
+        query = MatchQuery("new_dataset", "code", operator=FullTextOperator.AND)
+
+    def top(limit):
+        rows = ds.to_table(columns=["id", "_score"], full_text_query=query, limit=limit)
+        hits = zip(rows["_score"].to_pylist(), rows["id"].to_pylist())
+        return sorted(hits, key=lambda hit: (-hit[0], hit[1]))
+
+    unlimited, top_10 = top(None), top(10)
+    assert len(top_10) == 10 < len(unlimited)
+    # Rows tied with the tenth score may be cut either way.
+    cut = top_10[-1][0]
+    assert [hit for hit in top_10 if hit[0] > cut] == [
+        hit for hit in unlimited[:10] if hit[0] > cut
+    ]
+    assert [hit[0] for hit in top_10] == [hit[0] for hit in unlimited[:10]]
+
+
 def test_code_analyzer_flags_require_code_analyzer(tmp_path):
     table = pa.table({"text": ["getUserName"]})
     ds = lance.write_dataset(table, tmp_path)

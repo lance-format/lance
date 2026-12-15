@@ -189,9 +189,10 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
         .await
         .unwrap();
     assert!(cached.config.contains_key("other"));
-    let parent = super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
-        .await
-        .unwrap();
+    let (parent, _) =
+        super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
+            .await
+            .unwrap();
     assert_eq!(
         parent.config.get("touch").map(String::as_str),
         Some("value")
@@ -538,6 +539,54 @@ async fn standalone_v1_commit_lists_history_once(
         pages.load(Ordering::Relaxed),
         3,
         "five V1 manifests need one scan of three pages"
+    );
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn standalone_managed_writer_requires_its_catalog_reader(
+    #[values(false, true)] pinned: bool,
+) {
+    use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
+    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+
+    #[derive(Debug)]
+    struct Catalog;
+    #[lance_derive::async_trait]
+    impl lance_namespace::LanceNamespace for Catalog {
+        fn namespace_id(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let table = test_commit_table(2, 1).await;
+    let handler = ExternalManifestCommitHandler {
+        external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
+            Arc::new(Catalog),
+            vec!["t".to_string()],
+            table.state.base.clone(),
+        )),
+    };
+    let transaction = append_transaction(&table, "extra.lance", &[3]).await;
+    let build = ManifestBuildConfig::default();
+    let config = CommitConfig::default();
+    let mut options =
+        CommitTransactionOptions::new(&build, &config, table.manifest_location().naming_scheme);
+    options.expected_latest_version = pinned.then_some(table.version_id());
+    let err = commit_transaction(
+        &table,
+        &table.state.object_store,
+        &handler,
+        &transaction,
+        options,
+        CommitHooks::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("managed commit requires a catalog reader"),
+        "{err}"
     );
 }
 
@@ -1663,9 +1712,8 @@ async fn standalone_conflict_counts_the_steps_its_cause_does_not_explain() {
     );
 }
 
-/// A named operation that loses to an action set without a cause to give,
-/// here because a projection's footprint cannot be stated, names the action
-/// set's step, not `CompositeOperation`.
+/// A named operation that loses to an action set names the action set's
+/// step, not `CompositeOperation`.
 #[tokio::test]
 async fn standalone_named_operation_conflict_names_the_concurrent_step() {
     let read = test_commit_table(4, 2).await;
@@ -1692,8 +1740,8 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Project. \
-         Retry the operation."
+        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Project: \
+         the schema changed. Retry the operation."
     );
 }
 

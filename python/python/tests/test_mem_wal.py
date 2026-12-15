@@ -931,11 +931,17 @@ def _vector_search_table(ids):
     )
 
 
-def test_lsm_vector_search_filter_binding(tmp_path):
+@pytest.mark.parametrize("pk_columns", [None, ["id"]])
+@pytest.mark.parametrize("distance_type", [None, "l2"])
+def test_lsm_vector_search_filter_binding(tmp_path, pk_columns, distance_type):
     ds_path = str(tmp_path / "vec")
     ds = lance.write_dataset(
-        _vector_search_table(range(400)), ds_path, schema=_vector_search_schema()
+        _vector_search_table(range(400)),
+        ds_path,
+        schema=_vector_search_schema(),
+        max_rows_per_file=200,
     )
+    assert len(ds.get_fragments()) == 2
     ds.create_index(
         "vector",
         index_type="IVF_PQ",
@@ -945,7 +951,14 @@ def test_lsm_vector_search_filter_binding(tmp_path):
     )
     ds.initialize_mem_wal(maintained_indexes=["vector_idx"])
 
-    planner = LsmVectorSearchPlanner(ds, [], "vector", filter="id >= 200")
+    planner = LsmVectorSearchPlanner(
+        ds,
+        [],
+        "vector",
+        pk_columns=pk_columns,
+        distance_type=distance_type,
+        filter="id >= 200",
+    )
     query_id = 250
     query = pa.array([25.0, 25.1, 25.2, 25.3], type=pa.float32())
     table = planner.plan_search(query, k=20, nprobes=2, columns=["id"]).to_table()
@@ -954,6 +967,17 @@ def test_lsm_vector_search_filter_binding(tmp_path):
     assert ids, "filtered vector search should return at least one row"
     assert min(ids) >= 200
     assert query_id in ids, f"filtered vector search recall missed id={query_id}: {ids}"
+    expected_ids = set(
+        ds.to_table(
+            nearest={"column": "vector", "q": query, "k": 20, "use_index": False},
+            filter="id >= 200",
+            columns=["id"],
+        )
+        .column("id")
+        .to_pylist()
+    )
+    recall = len(expected_ids.intersection(ids)) / len(expected_ids)
+    assert recall >= 0.5
 
     with pytest.raises(ValueError, match="k must be positive"):
         planner.plan_search(query, k=0, nprobes=2, columns=["id"])

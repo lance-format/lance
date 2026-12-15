@@ -221,10 +221,7 @@ impl FsstBlockDecompressor {
         else {
             return Err(Error::invalid_input("FSST block requires Flat offsets"));
         };
-        if variable.values.is_some()
-            || flat.data.is_some()
-            || !matches!(flat.bits_per_value, 32 | 64)
-        {
+        if !matches!(flat.bits_per_value, 32 | 64) {
             return Err(Error::invalid_input(
                 "FSST block requires plain 32 or 64-bit offsets and no nested compression",
             ));
@@ -789,10 +786,7 @@ mod tests {
         table[..8].copy_from_slice(&0x46535354_01000001_u64.to_le_bytes());
         table[8] = b'x';
         table[16] = 1;
-        let encoding = EncodingUtils::fsst(
-            EncodingUtils::variable(EncodingUtils::flat(32, None), None),
-            table,
-        );
+        let encoding = EncodingUtils::fsst(EncodingUtils::variable(EncodingUtils::flat(32)), table);
         let base = DefaultDecompressionStrategy::default();
         let decoder = PlanarDecompressionStrategy::new(&base)
             .create_block_decompressor(&encoding)
@@ -844,7 +838,6 @@ mod tests {
             &metadata::Fsst::default(),
             Box::new(ValueDecompressor::from_flat(&metadata::Flat {
                 bits_per_value: 32,
-                data: None,
             })),
         );
         assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[64], 0, 1), None);

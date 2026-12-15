@@ -1006,7 +1006,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let matched = if slop == 0 {
                             self.check_exact_positions_bulk()?
                         } else {
-                            self.check_positions(slop as i32)?
+                            self.check_positions(slop)?
                         };
                         if !matched {
                             continue;

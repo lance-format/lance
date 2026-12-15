@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::cell::Cell;
+
+use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
 use super::*;
+use crate::scalar::inverted::FtsSearchMemory;
+use crate::scalar::inverted::wand::conjunction::member_split_may_shorten;
 
 struct CandidateOnlyBm25ShapeScorer {
     norm_calls: Arc<AtomicUsize>,
@@ -1661,4 +1667,389 @@ fn score_first_and_selection_stays_within_modern_four_or_five_clause_path() {
         )
         .score_first_and_enabled
     );
+}
+
+// The member split of a same-position group (`wand/posting/member_split.rs`).
+
+/// Documents and, for term `t{i}`, its documents and frequencies.
+struct SplitCorpus {
+    docs: DocSet,
+    lengths: Vec<u32>,
+    terms: Vec<(Vec<u32>, Vec<u32>)>,
+}
+
+/// `(modulus, is_rare, max_frequency)`: a term on the documents whose draw is
+/// a multiple of `modulus` (if rare, else on the others). `t0` and `t1` are a
+/// strong rare and a weak common alternative, `t4` and `t5` another such pair.
+const SPLIT_TERMS: [(u64, bool, u32); 6] = [
+    (25, true, 4),
+    (10, false, 2),
+    (20, false, 3),
+    (2, true, 3),
+    (30, true, 4),
+    (8, false, 2),
+];
+
+#[cfg_attr(coverage, coverage(off))]
+fn split_corpus(seed: u64) -> SplitCorpus {
+    let mut state = seed; // SplitMix64
+    let mut draw = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    };
+    let num_docs = 6 * BLOCK_SIZE as u32;
+    let lengths: Vec<u32> = (0..num_docs).map(|_| 1 + (draw() % 24) as u32).collect();
+    let terms = (SPLIT_TERMS.iter())
+        .map(|&(modulus, is_rare, max_frequency)| {
+            (0..num_docs)
+                .filter_map(|doc| {
+                    let d = draw();
+                    let frequency = 1 + (d >> 8) as u32 % max_frequency;
+                    ((d % modulus == 0) == is_rare).then_some((doc, frequency))
+                })
+                .unzip()
+        })
+        .collect();
+    let mut docs = DocSet::default();
+    for (doc, length) in lengths.iter().enumerate() {
+        docs.append(doc as u64, *length);
+    }
+    SplitCorpus {
+        docs,
+        lengths,
+        terms,
+    }
+}
+
+/// The AND of `clauses` (terms of `corpus`; two or more form a same-position
+/// group), each group with or without its member split.
+#[cfg_attr(coverage, coverage(off))]
+fn split_conjunction<'a>(
+    corpus: &'a SplitCorpus,
+    clauses: &[&[usize]],
+    is_split_enabled: bool,
+) -> Wand<'a, MemBM25Scorer, DocSet> {
+    let num_docs = corpus.lengths.len();
+    let total_length = corpus.lengths.iter().map(|length| u64::from(*length)).sum();
+    let token_docs = corpus.terms.iter().enumerate();
+    let token_docs = token_docs.map(|(id, (docs, _))| (format!("t{id}"), docs.len()));
+    let scorer = MemBM25Scorer::new(total_length, num_docs, token_docs.collect());
+    // A member records its frequency under a term index past every position.
+    let all_lengths = &corpus.lengths;
+    let posting = |id: usize, term_index: usize| {
+        let (docs, frequencies) = corpus.terms[id].clone();
+        let lengths = docs.iter().map(|doc| all_lengths[*doc as usize]).collect();
+        let list = generate_impact_posting_list_with_freqs(docs, frequencies, lengths);
+        let (token, weight) = (format!("t{id}"), scorer.query_weight(&format!("t{id}")));
+        let term_index = term_index as u32;
+        PostingIterator::with_query_weight(token, id as u32, term_index, weight, list, num_docs)
+    };
+    let postings = (clauses.iter().enumerate())
+        .map(|(position, terms)| {
+            let id = terms[0];
+            if terms.len() == 1 {
+                return posting(id, position);
+            }
+            let members = terms.iter().map(|id| posting(*id, clauses.len() + id));
+            let (token, position) = (format!("t{id}"), position as u32);
+            let members = members.collect();
+            let group = PostingIterator::same_position_union(token, id as u32, position, members);
+            let group = group.unwrap();
+            if is_split_enabled {
+                group
+            } else {
+                group.without_member_split()
+            }
+        })
+        .collect::<Vec<_>>();
+    Wand::new(Operator::And, postings.into_iter(), &corpus.docs, scorer)
+}
+
+/// Each candidate's document, `(term_index, frequency)` pairs and length, the
+/// number of candidates scored, and the floor left shared with siblings.
+type SplitSearch = (Vec<(u64, Vec<(u32, u32)>, u32)>, usize, Option<u32>);
+
+/// Search `clauses` at `limit`, sharing a floor with sibling partitions from
+/// `shared_floor` when one is given; also returns the window stats and the
+/// number of clause bound slots.
+#[cfg_attr(coverage, coverage(off))]
+fn split_search(
+    corpus: &SplitCorpus,
+    clauses: &[&[usize]],
+    limit: Option<usize>,
+    is_split_enabled: bool,
+    shared_floor: Option<f32>,
+) -> (SplitSearch, AndWindowStats, usize) {
+    let mut wand = split_conjunction(corpus, clauses, is_split_enabled);
+    let shared = shared_floor.map(|floor| Arc::new(AtomicU32::new(floor.to_bits())));
+    if let Some(shared) = &shared {
+        wand = wand.with_shared_threshold(shared.clone());
+    }
+    let metrics = LocalMetricsCollector::default();
+    let hits = wand.search(&FtsSearchParams::new().with_limit(limit), &metrics);
+    let hits = hits
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.document, hit.freqs, hit.doc_length));
+    let comparisons = metrics.comparisons.load(Ordering::Relaxed);
+    let floor_bits = shared.map(|shared| shared.load(Ordering::Relaxed));
+    let stats = std::mem::take(&mut wand.and_window_stats);
+    let num_bounds = wand.and_clause_bounds.len();
+    ((hits.collect(), comparisons, floor_bits), stats, num_bounds)
+}
+
+/// The floor a search of `clauses` at limit 10 publishes to its siblings.
+#[cfg_attr(coverage, coverage(off))]
+fn published_floor(corpus: &SplitCorpus, clauses: &[&[usize]]) -> f32 {
+    let ((_, _, floor_bits), _, _) =
+        split_search(corpus, clauses, Some(10), false, Some(f32::NEG_INFINITY));
+    f32::from_bits(floor_bits.unwrap())
+}
+
+/// The split returns what the unsplit group returns: candidates, order, pairs,
+/// lengths and the number scored, alone and under a sibling's floor (a
+/// matching document's score, tied while inclusive, then taken over by the
+/// search's own k-th).
+#[rstest]
+#[case::group_follows_a_plain_clause(&[&[0, 1][..], &[3]], true)]
+#[case::group_leads_a_dense_clause(&[&[0, 3][..], &[2]], true)]
+#[case::two_groups_and_a_plain_clause(&[&[0, 1][..], &[4, 5], &[3]], true)]
+#[case::group_of_four_and_two_plain_clauses(&[&[0, 1, 4, 5][..], &[2], &[3]], true)]
+// `t0` is longer than `t4`: no split can shorten the conjunction.
+#[case::ruled_out(&[&[0, 1][..], &[4]], false)]
+fn test_member_split_matches_unsplit_group(
+    #[case] clauses: &[&[usize]],
+    #[case] is_split_expected: bool,
+) {
+    let corpus = split_corpus(0);
+    let sibling_floor = published_floor(&corpus, clauses);
+    for shared_floor in [None, Some(sibling_floor)] {
+        for limit in [None, Some(100), Some(10), Some(3), Some(1)] {
+            let search = |is_split| split_search(&corpus, clauses, limit, is_split, shared_floor);
+            let ((split, stats, num_bounds), (unsplit, unsplit_stats, _)) =
+                (search(true), search(false));
+            assert_eq!(split, unsplit, "{limit:?} {shared_floor:?}");
+            assert_eq!(unsplit_stats.windows_with_non_essential_members, 0);
+            assert_eq!(num_bounds > 0, is_split_expected);
+            if limit != Some(10) || shared_floor.is_some() {
+                continue;
+            }
+            if is_split_expected {
+                // In use, and stepping over documents instead of rejecting them.
+                assert!(stats.windows_with_non_essential_members > 0 && stats.member_catch_ups > 0);
+                assert!(stats.per_document_rejections < unsplit_stats.per_document_rejections);
+            } else {
+                assert_eq!(stats.groups_read_for_a_split, 0);
+            }
+        }
+    }
+}
+
+/// Split a group of members `(documents, block bounds)` for a window ending at
+/// `up_to`; returns it, whether it split and how often the rule was asked.
+#[cfg_attr(coverage, coverage(off))]
+fn split_in_window(
+    members: &[(Vec<u32>, Vec<f32>)],
+    up_to: u64,
+    cannot_compete: impl Fn(f32) -> bool,
+) -> (PostingIterator, bool, usize) {
+    let members = (members.iter().zip(0..))
+        .map(|((docs, bounds), id)| {
+            let max = bounds.iter().copied().fold(0.0, f32::max);
+            let frequencies = vec![1; docs.len()];
+            let bounds = Some(bounds.clone());
+            let list =
+                generate_posting_list_with_freqs(docs.clone(), frequencies, max, bounds, true);
+            PostingIterator::with_query_weight(format!("t{id}"), id, 1 + id, 1.0, list, 10_000)
+        })
+        .collect();
+    let mut group = PostingIterator::same_position_union("t0".to_owned(), 0, 0, members).unwrap();
+    group.shallow_next(0);
+    let num_asked = Cell::new(0);
+    let is_split = group.split_members(&UnitScorer, up_to, |bound| {
+        num_asked.set(num_asked.get() + 1);
+        cannot_compete(bound)
+    });
+    (group, is_split, num_asked.get())
+}
+
+/// A member's bound holds only to its block's end, so a window ending past the
+/// block of a would-be non-essential member keeps the group whole.
+#[test]
+fn test_member_split_needs_the_window_within_the_non_essential_members_blocks() {
+    let size = BLOCK_SIZE as u32;
+    let blocks = |start| (0..size).chain(start..start + size).collect::<Vec<_>>();
+    // `t1` is weak in its first block, strong in its second.
+    let members = |t0_start, t1_start| {
+        [
+            (blocks(t0_start), vec![5.0, 5.0]),
+            (blocks(t1_start), vec![1.0, 9.0]),
+        ]
+    };
+    let lists = Some((&[0_usize][..], &[1_usize][..]));
+    let (group, is_split, num_asked) = split_in_window(&members(2_000, 1_000), 1_000, |_| true);
+    assert_eq!(group.block_end_doc(), 999);
+    assert_eq!((is_split, num_asked), (false, 1));
+    let (group, is_split, _) = split_in_window(&members(2_000, 1_000), 999, |bound| bound < 1.5);
+    assert!(is_split && group.member_split_lists() == lists);
+    // `t0`, essential, starts its next block at 1,000, inside the window.
+    let (group, is_split, _) = split_in_window(&members(1_000, 2_000), 1_000, |bound| bound < 1.5);
+    assert!(is_split && group.member_split_lists() == lists);
+}
+
+/// Where the other clauses' bounds alone can compete (under a floor below
+/// every block bound of `t3`), the members are not even read for a split.
+#[test]
+fn test_member_split_reads_no_member_where_the_other_clauses_alone_can_compete() {
+    let corpus = split_corpus(0);
+    let clauses: &[&[usize]] = &[&[0, 1], &[3]];
+    let stats_under = |floor| split_search(&corpus, clauses, Some(1_000), true, Some(floor)).1;
+    let stats = stats_under(f32::MIN_POSITIVE);
+    let num_split = stats.windows_with_non_essential_members;
+    assert_eq!((stats.groups_read_for_a_split, num_split), (0, 0));
+    let stats = stats_under(published_floor(&corpus, clauses));
+    assert!(stats.groups_read_for_a_split > 0 && stats.windows_with_non_essential_members > 0);
+}
+
+/// The candidates with score bits, how many came before the seek, and the
+/// seek's candidate and target.
+type SeekRun = (Vec<(u64, u32)>, usize, (u64, u64));
+
+/// Step the AND of `t0 | t1` and `t3` under `floor` to the `n`-th candidate
+/// with the group split (or, unsplit, to `unsplit_at`) and `seek` from there,
+/// inside the window or, with the group moved past the target by its
+/// essential members, to the next document.
+#[cfg_attr(coverage, coverage(off))]
+fn seek_in_a_split_window(
+    corpus: &SplitCorpus,
+    floor: f32,
+    is_group_past_the_target: bool,
+    n: usize,
+    unsplit_at: Option<(u64, u64)>,
+) -> Option<SeekRun> {
+    let mut wand = split_conjunction(corpus, &[&[0, 1], &[3]], unsplit_at.is_none());
+    wand.threshold = floor;
+    // `t3` is shorter than the group, so the group is the second clause.
+    assert_eq!(wand.lead[1].member_doc_ids().len(), 2);
+    let mut candidates = Vec::new();
+    let mut next_candidate = |wand: &mut Wand<'_, MemBM25Scorer, DocSet>| {
+        let (doc, _) = wand.next().unwrap()?;
+        let score = wand.score_in_query_order(wand.documents.doc_length(&doc));
+        candidates.push((doc.doc_id(), score.to_bits()));
+        Some((doc.doc_id(), candidates.len()))
+    };
+    let mut num_split_passed = 0;
+    let (candidate, target, num_before) = loop {
+        let (doc, num_before) = next_candidate(&mut wand)?;
+        let is_split = wand.lead[1].member_split_lists().is_some();
+        match unsplit_at {
+            Some((candidate, target)) if candidate == doc => break (candidate, target, num_before),
+            None if is_split && num_split_passed == n => {
+                let target = if is_group_past_the_target {
+                    doc + 1
+                } else {
+                    doc + 1 + (wand.up_to?.max(doc) - doc) / 2
+                };
+                break (doc, target, num_before);
+            }
+            None if is_split => num_split_passed += 1,
+            _ => {}
+        }
+    };
+    if is_group_past_the_target {
+        wand.lead[1].next_doc_id(candidate + 1, false);
+        let group_doc = wand.lead[1].current_doc_id();
+        let member_docs = wand.lead[1].member_doc_ids();
+        let is_behind =
+            |index: &&usize| member_docs[**index].is_some_and(|doc| Some(doc) < group_doc);
+        if unsplit_at.is_none() {
+            let (_, non_essential) = wand.lead[1].member_split_lists()?;
+            non_essential.iter().find(is_behind)?;
+        }
+    }
+    wand.seek(target);
+    let group = &wand.lead[1];
+    assert!(group.member_split_lists().is_none());
+    let member_docs = group.member_doc_ids();
+    let (lowest_member_doc, group_doc) =
+        (member_docs.iter().flatten().min(), group.current_doc_id());
+    assert!(lowest_member_doc.copied() >= group_doc, "{member_docs:?}");
+    while next_candidate(&mut wand).is_some() {}
+    Some((candidates, num_before, (candidate, target)))
+}
+
+/// `seek` ends a split in force, with the group behind the target or past it
+/// (its non-essential members must come up); candidates and scores around it
+/// are the unsplit group's.
+#[rstest]
+#[case::group_behind_the_target(false)]
+#[case::group_past_the_target(true)]
+fn test_member_split_ends_at_seek(#[case] is_group_past_the_target: bool) {
+    let corpus = split_corpus(0);
+    let floor = published_floor(&corpus, &[&[0, 1], &[3]]);
+    let seek = |n, at| seek_in_a_split_window(&corpus, floor, is_group_past_the_target, n, at);
+    let split = (0..64)
+        .filter_map(|n| seek(n, None))
+        .find(|(candidates, num_before, _)| candidates.len() > *num_before)
+        .expect("a split window with candidates after the seek");
+    assert_eq!(seek(0, Some(split.2)), Some(split));
+}
+
+/// Only finite, non-negative bounds can be non-essential; `NaN` sorts last.
+#[rstest]
+#[case::nan_stays_essential(
+    [5.0, f32::NAN, 4.0, 1.0],
+    (true, 2),
+    Some((&[0, 1, 2][..], &[3][..]))
+)]
+#[case::negative([5.0, -1.0, 4.0, 1.0], (false, 0), None)]
+#[case::infinite_or_nan([f32::INFINITY, f32::NAN, f32::INFINITY, f32::INFINITY], (false, 0), None)]
+fn test_member_split_non_finite_and_negative_member_bounds(
+    #[case] bounds: [f32; 4],
+    #[case] is_split_and_num_asked: (bool, usize),
+    #[case] lists: Option<(&[usize], &[usize])>,
+) {
+    let members = bounds.map(|bound| (vec![0, 10, 20], vec![bound]));
+    let (group, is_split, num_asked) = split_in_window(&members, 100, |bound| bound < 4.5);
+    assert_eq!((is_split, num_asked), is_split_and_num_asked);
+    assert_eq!(group.member_split_lists(), lists);
+}
+
+/// The cut: the shortest member may hold two thirds of the shortest clause.
+#[rstest]
+#[case::two_thirds(2, 3, true)]
+#[case::just_below(66, 100, true)]
+#[case::just_above(67, 100, false)]
+#[case::equal(5, 5, false)]
+#[case::saturated(usize::MAX, usize::MAX, true)]
+fn test_member_split_may_shorten_up_to_two_thirds(
+    #[case] least_member_cost: usize,
+    #[case] shortest_clause_cost: usize,
+    #[case] expected: bool,
+) {
+    assert_eq!(
+        member_split_may_shorten(least_member_cost, shortest_clause_cost),
+        expected
+    );
+}
+
+/// The clause bound slots of a splittable conjunction are charged.
+#[test]
+fn test_member_split_clause_bounds_are_reserved() -> Result<()> {
+    let corpus = split_corpus(0);
+    let clauses: &[&[usize]] = &[&[0, 1], &[2], &[3]];
+    let wand = split_conjunction(&corpus, clauses, true);
+    assert_eq!(wand.and_clause_bounds.len(), clauses.len());
+    let reserved_bytes = wand.head.capacity() * size_of::<HeadPosting>()
+        + wand.lead.capacity() * size_of::<Box<PostingIterator>>()
+        + clauses.len() * (size_of::<PostingIterator>() + size_of::<f32>());
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let wand = wand.with_memory(Some(&memory), None)?;
+    assert_eq!(pool.reserved(), reserved_bytes);
+    drop(wand);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

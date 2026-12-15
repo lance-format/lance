@@ -61,7 +61,7 @@ pub use all_null::{
 };
 pub use field::{
     PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
-    StructuralPrimitiveFieldScheduler,
+    StructuralPrimitiveFieldScheduler, StructuralSelection,
 };
 pub use fullzip_decode::FullZipScheduler;
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};

@@ -321,6 +321,7 @@ message Manifest {
 
   /* Immutable definitions referenced by fragment and index segment clustering_id.
    * IDs are unique and non-zero. Keep every referenced definition in this snapshot.
+   * Allocating the first definition activates non-reusable field IDs in the same commit.
    * Requires writer flag 1 << 17; no clustering reader flag.
    */
   repeated Clustering clustering = 25;
@@ -329,6 +330,8 @@ message Manifest {
    * Allocate max_clustering_id + 1 and update this value in the same commit.
    * Never decreases, including after definition removal or restore.
    * u32::MAX exhausts the ID space. A nonzero value requires FLAG_OBJECT_METADATA.
+   * A manifest with a nonzero value must also set max_allocated_field_id and
+   * FLAG_NON_REUSABLE_FIELD_IDS, even after all definitions have been removed.
    */
   uint32 max_clustering_id = 26;
 
