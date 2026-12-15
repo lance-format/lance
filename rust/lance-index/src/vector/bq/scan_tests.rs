@@ -694,19 +694,17 @@ const SIGN_STAGE_ROWS: [usize; 14] = [0, 1, 5, 15, 16, 17, 31, 32, 33, 63, 64, 6
 /// Stage 1 reproduces the eager full store's binary inner products and native
 /// lower bounds bit for bit, across SIMD block boundaries, padded dims, every
 /// native width, both LUT precisions and the exact-dequantization fallback.
+// The longest prefix only adds more 32-row SIMD blocks, whose handling does
+// not depend on the dim, so it runs at the cheapest dim.
 #[rstest]
+#[case::dim_64(64, 2158)]
+#[case::dim_96(96, 100)]
 fn sign_stage_matches_full_store(
-    #[values(64, 96)] dim: usize,
+    #[case] dim: usize,
+    #[case] max_rows: usize,
     #[values(2, 3, 4, 5, 6, 7, 8, 9)] bits: u8,
 ) {
-    // The longest prefix only adds more 32-row SIMD blocks, whose handling
-    // does not depend on the dim, so it runs at the cheapest dim.
-    let rows = if dim == 64 {
-        &SIGN_STAGE_ROWS[..]
-    } else {
-        &SIGN_STAGE_ROWS[..SIGN_STAGE_ROWS.len() - 1]
-    };
-    assert_sign_stage_matches_full_store(dim, bits, rows);
+    assert_sign_stage_matches_full_store(dim, bits, max_rows);
 }
 
 /// Dim 1,024 packs `SAFE_U16_CODE_LEN` code bytes, the longest code that still
@@ -716,14 +714,13 @@ fn sign_stage_matches_full_store(
 fn sign_stage_matches_full_store_at_u16_code_len(#[values(2, 9)] bits: u8) {
     const DIM: usize = 1024;
     assert_eq!(rabit_binary_code_bytes(DIM), SAFE_U16_CODE_LEN);
-    let up_to_65 = SIGN_STAGE_ROWS.partition_point(|&rows| rows <= 65);
-    assert_sign_stage_matches_full_store(DIM, bits, &SIGN_STAGE_ROWS[..up_to_65]);
+    assert_sign_stage_matches_full_store(DIM, bits, 65);
 }
 
-fn assert_sign_stage_matches_full_store(dim: usize, bits: u8, rows: &[usize]) {
+fn assert_sign_stage_matches_full_store(dim: usize, bits: u8, max_rows: usize) {
     let mut rng = SplitMix64(dim as u64 * 131 + bits as u64);
     let fixture = Fixture::new(dim, bits, DistanceType::L2, &mut rng);
-    let all_rows = fixture.random_partition(rows[rows.len() - 1], 0, &mut rng);
+    let all_rows = fixture.random_partition(max_rows, 0, &mut rng);
     let query = fixture
         .query
         .as_any()
@@ -756,7 +753,10 @@ fn assert_sign_stage_matches_full_store(dim: usize, bits: u8, rows: &[usize]) {
         DistTableDequant::Exact
     );
 
-    for &rows in rows {
+    for rows in SIGN_STAGE_ROWS
+        .into_iter()
+        .take_while(|&rows| rows <= max_rows)
+    {
         let partition = all_rows.prefix(rows);
         for fixture in [&fixture, &exact_fixture] {
             let full = fixture.full_storage(&partition);
