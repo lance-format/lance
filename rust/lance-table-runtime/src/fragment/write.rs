@@ -181,9 +181,39 @@ impl<'a> FragmentCreateBuilder<'a> {
         source: impl StreamingWriteSource,
     ) -> Result<PreparedFragmentWrite> {
         let mut params = self.write_params.cloned().unwrap_or_default();
-        let (existing_dataset, version, stream, target_schema) =
+        let (mut existing_dataset, version, stream, target_schema) =
             self.resolve_destination(source, &params).await?;
-        let (stream, schema) = Self::prepare_input(version, stream, target_schema, &params)?;
+        let (stream, mut schema) = Self::prepare_input(version, stream, target_schema, &params)?;
+        let needs_managed_check = matches!(
+            version,
+            ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+        ) && !schema
+            .metadata
+            .contains_key(lance_table::feature_flags::MANAGED_BLOBS_META_KEY)
+            && schema.fields_pre_order().any(|field| field.is_blob_v2());
+        if needs_managed_check {
+            if existing_dataset.is_none() {
+                existing_dataset = self.existing_dataset(&params).await?;
+            }
+            if let Some(dataset) = &existing_dataset {
+                if matches!(params.mode, WriteMode::Append)
+                    && let Some(value) = dataset
+                        .schema()
+                        .metadata
+                        .get(lance_table::feature_flags::MANAGED_BLOBS_META_KEY)
+                {
+                    schema.metadata.insert(
+                        lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                        value.clone(),
+                    );
+                }
+            } else if matches!(params.mode, WriteMode::Create | WriteMode::Overwrite) {
+                lance_table::feature_flags::enable_managed_blobs_for_new_table(
+                    &mut schema,
+                    version,
+                )?;
+            }
+        }
         params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
         let (object_store, base_path) = self.open_store(&params).await?;
         Ok(PreparedFragmentWrite {

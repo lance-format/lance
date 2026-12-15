@@ -364,7 +364,10 @@ class LanceFileSession:
 
         Open this session at the table root, or at a registered base's root and
         supply its ``base_id``. The dataset write must use the same base registry
-        and must not opt out via ``lance.blob.managed=false``. With ``base_id=None``,
+        and have Managed Blobs enabled (automatic for newly created v2.2+ Blob v2
+        tables unless opted out via ``lance.blob.managed=false``; existing
+        unflagged tables must opt in with ``lance.blob.managed=true``). With
+        ``base_id=None``,
         write the referencing data files in primary storage. Supply a registered
         payload base ID when writing data files to other bases. This method does not
         register bases or commit a dataset version. Finish the upload before

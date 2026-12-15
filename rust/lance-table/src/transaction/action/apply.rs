@@ -25,11 +25,12 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions, apply_index_object_metadata_flag,
-    apply_managed_blobs_feature_flag, apply_zone_write_seeds_version_config,
-    inherit_sticky_feature_flags, settings_with_prefix, validate_auto_cleanup_config,
-    validate_non_reusable_field_id_flags, validate_paired_feature_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions,
+    apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
+    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    validate_paired_feature_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
@@ -922,8 +923,10 @@ impl WorkingManifest {
         apply_range_segments(&mut manifest, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
         // A value the set wrote was checked when its ConfigUpdate applied.
-        apply_managed_blobs_feature_flag(&mut manifest, Some(current_manifest), true)
-            .map_err(ApplyError::Internal)?;
+        if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Internal)? {
+            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
+            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
+        }
         apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
             .map_err(ApplyError::rejection)?;
 

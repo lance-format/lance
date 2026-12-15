@@ -231,7 +231,7 @@ def _add_columns_blob_v2_values(tmp_path):
 def _assert_blob_v2_add_columns_result(dataset, column, payloads):
     desc = dataset.to_table(columns=[column]).column(column).chunk(0)
 
-    assert desc.field("kind").to_pylist() == [0, 4, 4, 3]
+    assert desc.field("kind").to_pylist() == [0, 1, 2, 3]
     assert desc.field("blob_id").to_pylist()[3] == 1
     assert desc.field("blob_uri").to_pylist()[3] == "external_blob.bin"
 
@@ -2361,12 +2361,7 @@ def test_blob_extension_add_columns_record_batch_reader_failure_cleans_files(
     assert ds.version == 1
     files_after = _dataset_file_set(dataset_path)
     assert files_before <= files_after
-    orphans = files_after - files_before
-    assert orphans and all(
-        p.parts[0] == "_blobs" and p.suffix == ".blob" for p in orphans
-    )
-    # Independent payloads from failed writes follow the existing orphan policy.
-    # No concurrent writer is running here, so immediate unverified GC is safe.
+    assert files_after == files_before
     ds.cleanup_old_versions(delete_unverified=True)
     assert _dataset_file_set(dataset_path) == files_before
     assert external_blob_path.exists()
@@ -2400,12 +2395,7 @@ def test_blob_extension_add_columns_batch_udf_failure_cleans_files(tmp_path):
     assert ds.version == 1
     files_after = _dataset_file_set(dataset_path)
     assert files_before <= files_after
-    orphans = files_after - files_before
-    assert orphans and all(
-        p.parts[0] == "_blobs" and p.suffix == ".blob" for p in orphans
-    )
-    # Independent payloads from failed writes follow the existing orphan policy.
-    # No concurrent writer is running here, so immediate unverified GC is safe.
+    assert files_after == files_before
     ds.cleanup_old_versions(delete_unverified=True)
     assert _dataset_file_set(dataset_path) == files_before
     assert external_blob_path.exists()
@@ -2594,7 +2584,9 @@ def test_managed_blob_writer_finish_column_and_commit_validation(tmp_path, base_
         [values],
         schema=pa.schema([field], metadata={"lance.blob.managed": "false"}),
     )
-    with pytest.raises(OSError, match="requires managed blobs to be enabled"):
+    with pytest.raises(
+        OSError, match="requires schema metadata lance.blob.managed=true"
+    ):
         lance.write_dataset(table, dataset_uri, data_storage_version="2.2")
     table = pa.Table.from_arrays([values], schema=pa.schema([field]))
     if base_id is not None:
@@ -2648,6 +2640,34 @@ def test_blob_descriptor_array_builder_managed(base_id):
     ]
     with pytest.raises(ValueError, match="already finished"):
         builder.append_managed("_blobs/existing.blob", 0, 1)
+
+
+def test_new_blob_v2_table_enables_managed_blobs_by_default(tmp_path):
+    field = lance.blob_field("blob", inline_size_threshold=4)
+    payload = b"0123456789"
+
+    default_table = pa.table(
+        {"blob": lance.blob_array([payload])}, schema=pa.schema([field])
+    )
+    default_ds = lance.write_dataset(
+        default_table, tmp_path / "default.lance", data_storage_version="2.2"
+    )
+    assert default_ds.schema.metadata == {b"lance.blob.managed": b"true"}
+    assert default_ds.to_table().column("blob").chunk(0).field("kind").to_pylist() == [
+        4
+    ]
+
+    opt_out_schema = pa.schema([field], metadata={"lance.blob.managed": "false"})
+    opt_out_table = pa.table(
+        {"blob": lance.blob_array([payload])}, schema=opt_out_schema
+    )
+    opt_out_ds = lance.write_dataset(
+        opt_out_table, tmp_path / "opt_out.lance", data_storage_version="2.2"
+    )
+    assert opt_out_ds.schema.metadata == {b"lance.blob.managed": b"false"}
+    assert opt_out_ds.to_table().column("blob").chunk(0).field("kind").to_pylist() == [
+        1
+    ]
 
 
 @pytest.mark.parametrize(

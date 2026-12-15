@@ -3,7 +3,7 @@
 
 //! Feature flags
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
 use crate::format::{IndexMetadata, Manifest};
@@ -115,9 +115,10 @@ pub const FLAG_INDEPENDENT_COVERING_FIELDS: u64 = 1 << 13;
 pub const FLAG_MANAGED_BLOBS: u64 = 1 << 14;
 
 /// Schema metadata controlling Managed blob storage for Blob v2 writes and compaction.
-/// Absent or `"true"` enables Managed blobs; `"false"` opts out and keeps
-/// Packed/Dedicated sidecars. Explicitly committing `"true"` immediately activates
-/// [`FLAG_MANAGED_BLOBS`], even without new blob files.
+/// Newly created v2.2+ tables containing Blob v2 fields set this to `"true"` by
+/// default unless `"false"` is explicitly supplied. On existing tables, absent or
+/// `"false"` keeps Packed/Dedicated sidecars, while committing `"true"` immediately
+/// activates [`FLAG_MANAGED_BLOBS`], even without new blob files.
 pub const MANAGED_BLOBS_META_KEY: &str = "lance.blob.managed";
 
 /// Field IDs are allocated from a persistent high-water mark and are never reused.
@@ -870,15 +871,16 @@ pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifes
     Ok(())
 }
 
-/// Whether a schema enables Managed blob storage. Absent or `true` enables
-/// Managed blobs; `false` opts out and keeps Inline/Packed/Dedicated storage.
+/// Whether a schema enables Managed blob storage. `"true"` enables Managed
+/// blobs; absent or `"false"` keeps Inline/Packed/Dedicated storage. Newly
+/// created v2.2+ Blob v2 tables automatically set `lance.blob.managed = "true"`
+/// via [`enable_managed_blobs_for_new_table`] unless the caller explicitly sets
+/// `"false"`.
 ///
 /// ```
 /// use lance_core::datatypes::Schema;
 /// use lance_table::feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled};
 /// let mut schema = Schema::default();
-/// assert!(managed_blobs_enabled(&schema)?);
-/// schema.metadata.insert(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string());
 /// assert!(!managed_blobs_enabled(&schema)?);
 /// schema.metadata.insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
 /// assert!(managed_blobs_enabled(&schema)?);
@@ -890,81 +892,31 @@ pub fn managed_blobs_enabled(schema: &Schema) -> Result<bool> {
         .get(MANAGED_BLOBS_META_KEY)
         .map(String::as_str)
     {
-        None | Some("true") => Ok(true),
-        Some("false") => Ok(false),
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
         Some(value) => Err(Error::invalid_input(format!(
             "Schema metadata {MANAGED_BLOBS_META_KEY} must be true or false, got {value:?}"
         ))),
     }
 }
 
-/// Activate [`FLAG_MANAGED_BLOBS`] when a commit either explicitly sets
-/// `lance.blob.managed = "true"` or publishes a newly added v2.2+ data/overlay
-/// file carrying a Blob v2 field while Managed blobs are enabled.
-///
-/// Non-Blob tables, metadata-only or deletion-only commits on unflagged tables,
-/// restores of unflagged snapshots (`publishes_new_files = false`), and tables
-/// opted out with `lance.blob.managed = "false"` do not activate the flag.
-pub fn apply_managed_blobs_feature_flag(
-    manifest: &mut Manifest,
-    current_manifest: Option<&Manifest>,
-    publishes_new_files: bool,
+/// Enable Managed blob storage by default on a newly created v2.2+ table whose
+/// schema contains Blob v2 fields, unless the caller already specified
+/// [`MANAGED_BLOBS_META_KEY`] (for example `"false"` to opt out).
+pub fn enable_managed_blobs_for_new_table(
+    schema: &mut Schema,
+    version: ConcreteFileVersion,
 ) -> Result<()> {
-    if !managed_blobs_enabled(&manifest.schema)? {
-        return Ok(());
-    }
-    if manifest.has_managed_blobs() {
-        manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-        manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
-        return Ok(());
-    }
-    let explicit_opt_in = manifest
-        .schema
-        .metadata
-        .get(MANAGED_BLOBS_META_KEY)
-        .map(String::as_str)
-        == Some("true");
-    if explicit_opt_in {
-        manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-        manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
-        return Ok(());
-    }
-    if !publishes_new_files {
-        return Ok(());
-    }
-    let blob_fields: HashSet<i32> = manifest
-        .schema
-        .fields_pre_order()
-        .filter(|field| field.is_blob_v2())
-        .map(|field| field.id)
-        .collect();
-    if blob_fields.is_empty() {
-        return Ok(());
-    }
-    let old_files: HashSet<(Option<u32>, &str)> = current_manifest
-        .into_iter()
-        .flat_map(|m| m.fragments.iter())
-        .flat_map(|fragment| fragment.referenced_lance_files())
-        .map(|file| (file.base_id, file.path.as_str()))
-        .collect();
-    for file in manifest
-        .fragments
-        .iter()
-        .flat_map(|fragment| fragment.referenced_lance_files())
+    let _ = managed_blobs_enabled(schema)?;
+    if matches!(
+        version,
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+    ) && !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY)
+        && schema.fields_pre_order().any(|field| field.is_blob_v2())
     {
-        if old_files.contains(&(file.base_id, file.path.as_str()))
-            || !file.fields.iter().any(|id| blob_fields.contains(id))
-        {
-            continue;
-        }
-        if matches!(
-            file.file_version()?,
-            ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
-        ) {
-            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
-            break;
-        }
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
     }
     Ok(())
 }
@@ -1378,10 +1330,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::absent(None, true)]
+    #[case::absent(None, false)]
     #[case::disabled(Some("false"), false)]
     #[case::enabled(Some("true"), true)]
-    fn managed_blobs_enabled_defaults_to_true(#[case] value: Option<&str>, #[case] enabled: bool) {
+    fn managed_blobs_enabled_parses_schema_metadata(
+        #[case] value: Option<&str>,
+        #[case] enabled: bool,
+    ) {
         let mut schema = empty_manifest().schema;
         if let Some(value) = value {
             schema
@@ -1407,8 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_managed_blobs_feature_flag_activation_rules() {
-        use crate::format::Fragment;
+    fn enable_managed_blobs_for_new_table_sets_default_only_for_new_v2_2_blob_v2_tables() {
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
         use lance_core::datatypes::BLOB_V2_DESC_FIELDS;
@@ -1423,76 +1377,53 @@ mod tests {
             Schema::try_from(&ArrowSchema::new(vec![field])).unwrap()
         };
 
-        // 1. Non-Blob table with new v2.2 file does not activate FLAG_MANAGED_BLOBS.
-        let mut non_blob = empty_manifest();
-        non_blob.fragments = Arc::new(vec![Fragment::new(0).with_file(
-            "plain.lance",
-            vec![0],
-            vec![0],
-            ConcreteFileVersion::V2_2,
-            None,
-        )]);
-        apply_managed_blobs_feature_flag(&mut non_blob, None, true).unwrap();
-        assert!(!non_blob.has_managed_blobs());
-        assert_eq!(non_blob.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        // 1. Non-Blob table stays untouched.
+        let mut non_blob = empty_manifest().schema;
+        enable_managed_blobs_for_new_table(&mut non_blob, ConcreteFileVersion::V2_2).unwrap();
+        assert!(!non_blob.metadata.contains_key(MANAGED_BLOBS_META_KEY));
 
-        // 2. Explicit "true" activates immediately even on a non-Blob table with no files.
-        let mut explicit = empty_manifest();
-        explicit
-            .schema
-            .metadata
-            .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
-        apply_managed_blobs_feature_flag(&mut explicit, None, true).unwrap();
-        assert!(explicit.has_managed_blobs());
-        assert_ne!(explicit.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        // 2. New v2.2 / v2.3 Blob v2 table gets lance.blob.managed = "true".
+        for version in [ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3] {
+            let mut schema = blob_schema();
+            enable_managed_blobs_for_new_table(&mut schema, version).unwrap();
+            assert_eq!(
+                schema
+                    .metadata
+                    .get(MANAGED_BLOBS_META_KEY)
+                    .map(String::as_str),
+                Some("true")
+            );
+            assert!(managed_blobs_enabled(&schema).unwrap());
+        }
 
-        // 3. New v2.2 Blob v2 file activates by default when metadata is absent.
-        let mut blob_manifest = empty_manifest();
-        blob_manifest.schema = blob_schema();
-        blob_manifest.fragments = Arc::new(vec![Fragment::new(0).with_file(
-            "blob_v22.lance",
-            vec![0],
-            vec![0],
-            ConcreteFileVersion::V2_2,
-            None,
-        )]);
-        let unflagged_existing = blob_manifest.clone();
-        apply_managed_blobs_feature_flag(&mut blob_manifest, None, true).unwrap();
-        assert!(blob_manifest.has_managed_blobs());
-        assert_ne!(blob_manifest.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        // 3. v2.1 stays untouched.
+        let mut v21 = blob_schema();
+        enable_managed_blobs_for_new_table(&mut v21, ConcreteFileVersion::V2_1).unwrap();
+        assert!(!v21.metadata.contains_key(MANAGED_BLOBS_META_KEY));
 
-        // 4. Metadata-only / DV update reusing existing files does not activate.
-        let mut metadata_only = unflagged_existing.clone();
-        apply_managed_blobs_feature_flag(&mut metadata_only, Some(&unflagged_existing), true)
-            .unwrap();
-        assert!(!metadata_only.has_managed_blobs());
-
-        // 5. Restore (publishes_new_files = false) of an unflagged snapshot does not activate.
-        let mut restored = unflagged_existing.clone();
-        apply_managed_blobs_feature_flag(&mut restored, None, false).unwrap();
-        assert!(!restored.has_managed_blobs());
-
-        // 6. New v2.1 file does not activate FLAG_MANAGED_BLOBS.
-        let mut v21 = empty_manifest();
-        v21.schema = blob_schema();
-        v21.fragments = Arc::new(vec![Fragment::new(0).with_file(
-            "blob_v21.lance",
-            vec![0],
-            vec![0],
-            ConcreteFileVersion::V2_1,
-            None,
-        )]);
-        apply_managed_blobs_feature_flag(&mut v21, None, true).unwrap();
-        assert!(!v21.has_managed_blobs());
-
-        // 7. Explicit opt-out ("false") does not activate even with new v2.2 Blob v2 file.
-        let mut opted_out = unflagged_existing;
+        // 4. Explicit opt-out ("false") is preserved.
+        let mut opted_out = blob_schema();
         opted_out
-            .schema
             .metadata
             .insert(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string());
-        apply_managed_blobs_feature_flag(&mut opted_out, None, true).unwrap();
-        assert!(!opted_out.has_managed_blobs());
+        enable_managed_blobs_for_new_table(&mut opted_out, ConcreteFileVersion::V2_2).unwrap();
+        assert_eq!(
+            opted_out
+                .metadata
+                .get(MANAGED_BLOBS_META_KEY)
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!managed_blobs_enabled(&opted_out).unwrap());
+
+        // 5. Invalid metadata value is rejected.
+        let mut invalid = blob_schema();
+        invalid
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "maybe".to_string());
+        assert!(
+            enable_managed_blobs_for_new_table(&mut invalid, ConcreteFileVersion::V2_2).is_err()
+        );
     }
 
     #[test]

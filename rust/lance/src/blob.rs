@@ -9,13 +9,14 @@
 //! must be set together. Every non-null row must set exactly one of `data` and `uri`. File-level
 //! blob preparation produces a kind-aware writer intermediate with `blob_id` and range fields.
 //!
-//! Managed blob writes and compaction reuse are enabled by default for file
-//! versions 2.2 and later. Publishing a new Blob v2 data file activates
-//! `FLAG_MANAGED_BLOBS`, which permanently requires Managed-aware readers and
-//! maintenance clients. Set Arrow schema metadata `lance.blob.managed` to
-//! `false` to opt out and keep Inline, Packed, and Dedicated sidecars (prepared
-//! Managed descriptors are rejected while opted out); setting `true` explicitly
-//! activates the table flag immediately even without new blob files.
+//! Newly created Blob v2 tables in file versions 2.2 and later enable Managed
+//! Blobs by default by recording Arrow schema metadata `lance.blob.managed` as
+//! `true` and activating `FLAG_MANAGED_BLOBS`. Set `lance.blob.managed` to
+//! `false` when creating a table to opt out and keep Inline, Packed, and
+//! Dedicated sidecars. Existing unflagged tables keep file-relative sidecars
+//! when `lance.blob.managed` is absent until they explicitly opt in by
+//! committing `lance.blob.managed = "true"`. Prepared Managed descriptors
+//! require `lance.blob.managed = "true"` (automatic on new v2.2+ tables).
 
 pub use lance_table_runtime::blob::{
     BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, BlobDescriptorColumn,
