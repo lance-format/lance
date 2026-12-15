@@ -2527,7 +2527,7 @@ impl BTreeIndex {
             ));
 
             let mut files =
-                train_btree_index(remapped_stream, dest_store, self.batch_size, None, part_id)
+                write_btree_index(remapped_stream, dest_store, self.batch_size, None, part_id)
                     .await?;
             remapped_files.append(&mut files);
         }
@@ -2882,7 +2882,7 @@ impl ScalarIndex for BTreeIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let params = serde_json::to_value(BTreeParameters {
             zone_size: Some(self.batch_size),
-            range_id: None,
+            ..Default::default()
         })?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::BTree).with_params(&params))
     }
@@ -3006,8 +3006,37 @@ fn btree_stats_as_batch(stats: Vec<EncodedBatch>, value_type: &DataType) -> Resu
     Ok(RecordBatch::try_new(schema, columns)?)
 }
 
-/// Train a btree index from a stream of sorted page-size batches of values and row ids
+/// Train a BTree index from sorted values and row addresses.
+///
+/// Passing `Some(range_id)` is deprecated. It still writes range-partitioned files
+/// for existing callers. For new distributed builds, pass `None` and build
+/// independent segments over disjoint sets of fragments.
 pub async fn train_btree_index(
+    batches_source: SendableRecordBatchStream,
+    index_store: &dyn IndexStore,
+    batch_size: u64,
+    fragment_ids: Option<Vec<u32>>,
+    range_id: Option<u32>,
+) -> Result<Vec<IndexFile>> {
+    if range_id.is_some() {
+        warn!(
+            "Passing range_id to train_btree_index is deprecated and will be removed in a \
+             future release. Build independent BTree segments and publish them with \
+             commit_existing_index_segments(...)."
+        );
+    }
+    write_btree_index(
+        batches_source,
+        index_store,
+        batch_size,
+        fragment_ids,
+        range_id,
+    )
+    .await
+}
+
+// Remapping preserves the existing layout without requesting a deprecated build.
+async fn write_btree_index(
     batches_source: SendableRecordBatchStream,
     index_store: &dyn IndexStore,
     batch_size: u64,
@@ -3793,7 +3822,7 @@ pub(crate) fn part_lookup_file_path(partition_id: u64) -> String {
 }
 
 /// Parameters for a btree index
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct BTreeParameters {
     /// The number of rows to include in each zone
     pub zone_size: Option<u64>,
@@ -3801,6 +3830,7 @@ pub struct BTreeParameters {
     /// Deprecated range partition ID. A supplied ID triggers a warning and is ignored.
     /// Build one segment per worker, optionally merge segments with
     /// `merge_existing_index_segments`, then commit with `commit_existing_index_segments`.
+    #[deprecated(note = "omit range_id and build independent BTree segments")]
     pub range_id: Option<u32>,
 }
 
@@ -3870,6 +3900,7 @@ impl BasicTrainer for BTreeIndexPlugin {
             .as_any()
             .downcast_ref::<BTreeTrainingRequest>()
             .unwrap();
+        #[allow(deprecated)]
         if request.parameters.range_id.is_some() {
             // `range_id` is deprecated and now ignored. A pre-sorted data stream is
             // still supported (pass it as the training data), but `range_id` no longer
@@ -6551,7 +6582,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Merge the fragment files
+        // Both workers share a store. Their page and lookup files must coexist until merge.
         let part_page_files = vec![
             part_page_data_file_path(0 << 32),
             part_page_data_file_path(1 << 32),
@@ -6561,6 +6592,15 @@ mod tests {
             part_lookup_file_path(0 << 32),
             part_lookup_file_path(1 << 32),
         ];
+
+        let files = range_store.list_files_with_sizes().await.unwrap();
+        assert_eq!(files.len(), 4);
+        for path in part_page_files.iter().chain(&part_lookup_files) {
+            assert!(
+                files.iter().any(|file| &file.path == path),
+                "missing {path}"
+            );
+        }
 
         super::merge_metadata_files(
             range_store.as_ref(),

@@ -36,6 +36,9 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   failure. `datagen.py` regenerates it with pylance 14.0.2 and asserts that the
   released reader still rejects the footer.
 
+* `v7.1.0/btree_range.lance`: A range-partitioned BTree written by Lance 7.1.0.
+  Two page files share one lookup. The value 2 spans the partition boundary.
+
 * `v6.0.1/wrapped_bitpacked_levels.lance`: Synthetic nullable half-float lists
   with a dense prefix and a long null run. The legacy writer wraps a mini-block
   structural count at 65,536; its out-of-line bitpacked buffers retain all levels.
