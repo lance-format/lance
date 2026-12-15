@@ -87,9 +87,11 @@ public class LanceSchema {
    * lance:field_id} metadata, the inverse of {@link #asArrowSchemaWithFieldIds()}.
    *
    * <p>An Arrow {@link Schema} is not {@link java.io.Serializable} either, but it serializes to
-   * Arrow IPC bytes with {@link Schema#serialize()} and {@link Schema#serializeAsMessage()}, which
-   * is how a distributed writer can resolve the schema of a pinned version on the driver and ship
-   * it to its tasks instead of reopening the dataset at each one.
+   * Arrow IPC bytes with {@link Schema#toByteArray()} and {@link Schema#serializeAsMessage()}, and
+   * {@link Schema#deserialize(java.nio.ByteBuffer)} and {@link
+   * Schema#deserializeMessage(java.nio.ByteBuffer)} read it back, which is how a distributed writer
+   * can resolve the schema of a pinned version on the driver and ship it to its tasks instead of
+   * reopening the dataset at each one.
    *
    * @param schema the Arrow schema, with a Lance field ID in the metadata of every field
    * @return the equivalent Lance schema
@@ -183,6 +185,14 @@ public class LanceSchema {
     ArrowType type = item.getType();
     if (type instanceof ArrowType.Struct) {
       return "struct";
+    }
+    if (type instanceof ArrowType.FixedSizeList) {
+      // Mirrors LogicalType::try_from in lance-core, where a fixed-size list item may itself be a
+      // fixed-size list: "fixed_size_list:fixed_size_list:float:3:4".
+      return "fixed_size_list:"
+          + itemLogicalType(item.getChildren().get(0), path)
+          + ":"
+          + ((ArrowType.FixedSizeList) type).getListSize();
     }
     if (type instanceof ArrowType.FixedSizeBinary) {
       Map<String, String> extension =

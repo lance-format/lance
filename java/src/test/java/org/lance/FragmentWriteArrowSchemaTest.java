@@ -202,6 +202,46 @@ public class FragmentWriteArrowSchemaTest {
     }
   }
 
+  /**
+   * A fixed-size list of fixed-size lists, whose item field the Arrow exporter synthesizes
+   * recursively, survives the same round trip instead of being rejected as an unsupported item
+   * type.
+   */
+  @Test
+  public void keptANestedFixedSizeListColumnUnchanged() throws Exception {
+    String uri = createTable("nested-vector-ids");
+    try (Dataset dataset = Dataset.open().uri(uri).build()) {
+      dataset.addColumns(
+          new Schema(
+              Arrays.asList(
+                  new Field(
+                      "m",
+                      FieldType.nullable(new ArrowType.FixedSizeList(2)),
+                      Arrays.asList(
+                          new Field(
+                              "item",
+                              FieldType.nullable(new ArrowType.FixedSizeList(3)),
+                              Arrays.asList(
+                                  Field.nullable(
+                                      "item",
+                                      new ArrowType.FloatingPoint(
+                                          FloatingPointPrecision.SINGLE))))))),
+              null));
+    }
+
+    try (Dataset dataset = Dataset.open().uri(uri).build()) {
+      LanceSchema expected = dataset.getLanceSchema();
+      Schema overTheWire =
+          Schema.deserializeMessage(
+              ByteBuffer.wrap(expected.asArrowSchemaWithFieldIds().serializeAsMessage()));
+
+      LanceSchema actual = LanceSchema.fromArrowSchemaWithFieldIds(overTheWire);
+
+      assertEquals(ids(expected), ids(actual));
+      assertEquals(expected.asArrowSchemaWithFieldIds(), actual.asArrowSchemaWithFieldIds());
+    }
+  }
+
   private static Schema intSchema(String... names) {
     return new Schema(
         Arrays.stream(names)

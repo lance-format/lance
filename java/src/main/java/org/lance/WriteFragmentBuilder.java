@@ -170,7 +170,7 @@ public class WriteFragmentBuilder {
    *
    * <p>Use this instead of {@link #schema(LanceSchema)} when the schema is resolved on a driver and
    * the write runs on other workers. {@link LanceSchema} is not serializable, while an Arrow {@link
-   * Schema} serializes to Arrow IPC bytes with {@link Schema#serialize()} or {@link
+   * Schema} serializes to Arrow IPC bytes with {@link Schema#toByteArray()} or {@link
    * Schema#serializeAsMessage()}, so the driver can read the schema of the pinned version once and
    * pass those bytes to every task, instead of reopening the dataset at each one.
    *
