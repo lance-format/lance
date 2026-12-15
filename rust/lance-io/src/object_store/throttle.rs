@@ -65,6 +65,11 @@ const DELETE_CONCURRENCY: usize = 10;
 /// Native cloud stores wrap HTTP errors in a private `RetryError`. Inspect the
 /// underlying error message for a 503, including responses without a body or
 /// retry count. Keep the existing message checks for other store implementations.
+///
+/// Retry metadata (`after N retries, max_retries: ...`) is not a throttle signal:
+/// `RetryError` adds it to every error that was retried, including 5xx responses
+/// and transport timeouts. Treating those as throttles would cut the rate and
+/// restart the retry loop without any evidence of throttling.
 pub fn is_throttle_error(err: &object_store::Error) -> bool {
     // Only Generic errors can carry throttle responses
     if let object_store::Error::Generic { source, .. } = err {
@@ -76,7 +81,6 @@ pub fn is_throttle_error(err: &object_store::Error) -> bool {
         let message = source.to_string();
         let lowercase = message.to_ascii_lowercase();
         is_service_unavailable
-            || lowercase.contains("retries, max_retries")
             || lowercase.contains("serverbusy")
             || lowercase.contains("server busy")
             || lowercase.contains("egress is over the account limit")
@@ -2107,7 +2111,7 @@ mod tests {
         }
     }
 
-    const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id";
+    const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: ServerBusy: x-ms-request-id: azure-request-id";
 
     fn make_generic_error(msg: &str) -> object_store::Error {
         object_store::Error::Generic {
@@ -2185,10 +2189,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::retry_error("Error after 10 retries, max_retries: 10, retry_timeout: 180s", true)]
+    #[case::retry_metadata_only(
+        "Error after 10 retries, max_retries: 10, retry_timeout: 180s",
+        false
+    )]
     #[case::retries_in_message(
         "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s",
+        false
+    )]
+    // object_store's RetryError appends retry metadata to every error that was
+    // retried at least once, whatever the cause. Only the status decides.
+    #[case::server_error_after_retries(
+        "Error performing GET s3://bucket/key in 3.2s, after 10 retries, max_retries: 10, retry_timeout: 180s  - Server returned non-2xx status code: 500 Internal Server Error: ",
+        false
+    )]
+    #[case::timeout_after_retries(
+        "Error performing GET s3://bucket/key in 30.1s, after 10 retries, max_retries: 10, retry_timeout: 180s  - HTTP error: error sending request",
+        false
+    )]
+    #[case::too_many_requests_after_retries(
+        "Error performing GET s3://bucket/key in 3.2s, after 10 retries, max_retries: 10, retry_timeout: 180s  - Server returned non-2xx status code: 429 Too Many Requests: ",
         true
+    )]
+    // A bare 503 in the message is an outage, not a throttle: namespace callers
+    // map it to ServiceUnavailable. Real object_store 503s are still caught
+    // through the RetryError cause chain.
+    #[case::service_unavailable_message_only(
+        "Error performing list request: 503 Service Unavailable",
+        false
     )]
     #[case::not_found("Object not found", false)]
     #[case::permission_denied("Access denied", false)]
@@ -2539,7 +2567,7 @@ mod tests {
             self.requests.fetch_add(1, Ordering::SeqCst);
             if self
                 .failures_remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()
@@ -3140,8 +3168,7 @@ mod tests {
             let errors = futures::stream::iter((0..n).map(|_| {
                 Err(object_store::Error::Generic {
                     store: "ThrottlingListMock",
-                    source: "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s"
-                        .into(),
+                    source: THROTTLE_ERROR_RESPONSE.into(),
                 })
             }));
             errors.chain(inner_stream).boxed()

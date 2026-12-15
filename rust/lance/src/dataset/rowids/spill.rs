@@ -98,9 +98,10 @@ mod tests {
     };
     use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
     use lance_table::format::{
-        Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+        Fragment, ManifestBuildConfig, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
         ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowIdMeta,
     };
+    use lance_table::rowids::write_row_ids;
     use rstest::rstest;
     use std::sync::Arc;
 
@@ -802,17 +803,30 @@ mod tests {
     /// with the user data: the task appends the lineage columns itself, and a
     /// second copy would clash by name.
     #[rstest]
-    #[case::keep_spilling(true)]
-    #[case::disable_spilling(false)]
+    #[case::keep_spilling(true, None)]
+    #[case::disable_spilling(false, None)]
+    #[case::one_byte_over_budget(true, Some(false))]
+    #[case::exactly_at_budget(true, Some(true))]
     #[tokio::test]
-    async fn compact_twice_reads_back_in_file_lineage(#[case] keep_spilling: bool) {
+    async fn compact_twice_reads_back_in_file_lineage(
+        #[case] keep_spilling: bool,
+        #[case] at_inline_budget: Option<bool>,
+    ) {
+        const CHUNK_ROWS: i32 = 49_152;
+        const ROWS: i32 = 4 * CHUNK_ROWS;
         let dir = TempStrDir::default();
         let uri = dir.as_str();
-        let mut dataset = appended_dataset(uri, 4, 250).await;
+        let mut dataset = appended_dataset(uri, 4, CHUNK_ROWS).await;
+        let options = CompactionOptions {
+            target_rows_per_fragment: ROWS as usize,
+            ..one_fragment()
+        };
         spill_everything(&mut dataset).await;
-        compact_files(&mut dataset, one_fragment(), None)
+        compact_files(&mut dataset, options.clone(), None)
             .await
             .unwrap();
+        assert_eq!(dataset.manifest.fragments.len(), 1);
+        let first_compaction_version = dataset.version().version;
         if !keep_spilling {
             let before = collect_rows(&dataset).await;
             dataset
@@ -829,14 +843,41 @@ mod tests {
                 0
             );
         }
-        // Deleting every seventh row makes the compacted fragment compact
-        // again on its own, which masks the sequences read back from its file.
-        dataset.delete("i % 7 = 0").await.unwrap();
-        let before = collect_rows(&dataset).await;
-
-        let metrics = compact_files(&mut dataset, one_fragment(), None)
+        // Include both sides of a 64K lineage decode boundary.
+        dataset
+            .delete("i % 7 = 0 OR i = 65535 OR i = 65536")
             .await
             .unwrap();
+        let before = collect_rows(&dataset).await;
+        let expected = (0..ROWS).filter(|key| key % 7 != 0 && ![65_535, 65_536].contains(key));
+        assert!(
+            before
+                .iter()
+                .map(|row| (row.0, row.1))
+                .eq(expected.map(|key| (key, key as u64)))
+        );
+        let encoded_bytes = if let Some(at_budget) = at_inline_budget {
+            // The pre-spill input has one contiguous range. Derive the exact
+            // inline size from that range and the known deletions.
+            let mut expected_row_ids = RowIdSequence::from(0..ROWS as u64);
+            expected_row_ids
+                .mask((0..ROWS as u32).filter(|key| key % 7 == 0 || [65_535, 65_536].contains(key)))
+                .unwrap();
+            let bytes = write_row_ids(&expected_row_ids).len();
+            let limit = bytes - usize::from(!at_budget);
+            dataset
+                .update_config([(
+                    INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY.to_owned(),
+                    limit.to_string(),
+                )])
+                .await
+                .unwrap();
+            Some(bytes)
+        } else {
+            None
+        };
+
+        let metrics = compact_files(&mut dataset, options, None).await.unwrap();
         assert_eq!(metrics.fragments_removed, 1);
 
         let fragments = dataset.get_fragments();
@@ -844,7 +885,10 @@ mod tests {
         let metadata = fragments[0].metadata();
         assert_eq!(metadata.physical_rows, Some(before.len()));
         assert_eq!(metadata.files.len(), 1, "{metadata:?}");
-        let expected_fields: &[i32] = if keep_spilling {
+        let expected_spill = keep_spilling && at_inline_budget != Some(true);
+        let expected_fields: &[i32] = if at_inline_budget == Some(false) {
+            &[0, ROW_ID_FIELD_ID]
+        } else if expected_spill {
             &[
                 0,
                 ROW_ID_FIELD_ID,
@@ -855,18 +899,118 @@ mod tests {
             &[0]
         };
         assert_eq!(metadata.files[0].fields.as_ref(), expected_fields);
-        assert_eq!(metadata.has_spilled_row_lineage(), keep_spilling);
+        assert_eq!(metadata.has_spilled_row_lineage(), expected_spill);
+        if at_inline_budget == Some(true) {
+            let Some(RowIdMeta::Inline(row_ids)) = &metadata.row_id_meta else {
+                panic!("row IDs at the inline limit should remain inline");
+            };
+            assert_eq!(Some(row_ids.len()), encoded_bytes);
+        }
         for flags in [
             dataset.manifest.reader_feature_flags,
             dataset.manifest.writer_feature_flags,
         ] {
-            assert_eq!(flags & FLAG_SPILLED_ROW_LINEAGE != 0, keep_spilling);
+            assert_eq!(flags & FLAG_SPILLED_ROW_LINEAGE != 0, expected_spill);
         }
         assert_eq!(collect_rows(&dataset).await, before);
         dataset.validate().await.unwrap();
 
         let reopened = Dataset::open(uri).await.unwrap();
         assert_eq!(collect_rows(&reopened).await, before);
+        for size in [1, 100, 10_000] {
+            let expected_keys: Vec<_> = before.iter().rev().take(size).map(|row| row.0).collect();
+            let ids: Vec<_> = expected_keys.iter().map(|key| *key as u64).collect();
+            let projection =
+                crate::dataset::ProjectionRequest::from_columns(["i"], reopened.schema());
+            let batch = reopened.take_rows(&ids, projection).await.unwrap();
+            assert_eq!(
+                batch["i"].as_primitive::<Int32Type>().values().as_ref(),
+                expected_keys.as_slice()
+            );
+        }
+        let last_key = before.last().unwrap().0;
+        let projection = crate::dataset::ProjectionRequest::from_columns(["i"], reopened.schema());
+        let batch = reopened
+            .take_rows(
+                &[last_key as u64, 65_535, ROWS as u64, last_key as u64],
+                projection,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["i"].as_primitive::<Int32Type>().values().as_ref(),
+            &[last_key, last_key]
+        );
+        let previous = reopened
+            .checkout_version(first_compaction_version)
+            .await
+            .unwrap();
+        assert!(
+            collect_rows(&previous)
+                .await
+                .into_iter()
+                .map(|row| (row.0, row.1))
+                .eq((0..ROWS).map(|key| (key, key as u64)))
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_unsorted_spilled_ids_after_deletion() {
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let mut dataset = tiny_dataset_with_version(uri, LanceFileVersion::V2_2).await;
+        spill_everything(&mut dataset).await;
+
+        let lineage = RowLineage {
+            row_ids: RowIdSequence::from([10, 70_000, 12, 11].as_slice()),
+            created_at: RowDatasetVersionSequence::from_uniform_row_count(4, 1),
+            last_updated_at: RowDatasetVersionSequence::from_uniform_row_count(4, 1),
+        };
+        let placed = place_row_lineage(&dataset, &lineage).await.unwrap();
+        assert!(matches!(placed.row_ids, RowIdMeta::Column));
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.version += 1;
+        manifest.next_row_id = 70_001;
+        placed.apply(&mut Arc::make_mut(&mut manifest.fragments)[0]);
+        crate::dataset::write_manifest_file(
+            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.commit_handler.as_ref(),
+            &dataset.table_state.base,
+            &mut manifest,
+            None,
+            &ManifestBuildConfig::default(),
+            dataset.manifest_location().naming_scheme,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut dataset = Dataset::open(uri).await.unwrap();
+        dataset.delete("i = 3").await.unwrap();
+        let metrics = compact_files(&mut dataset, one_fragment(), None)
+            .await
+            .unwrap();
+        assert_eq!(metrics.fragments_removed, 1);
+
+        let reopened = Dataset::open(uri).await.unwrap();
+        assert!(reopened.manifest.fragments[0].has_spilled_row_lineage());
+        assert!(
+            collect_rows(&reopened)
+                .await
+                .into_iter()
+                .map(|(key, id, _, _)| (key, id))
+                .eq([(1, 10), (2, 70_000), (4, 11)])
+        );
+        let projection = crate::dataset::ProjectionRequest::from_columns(["i"], reopened.schema());
+        let batch = reopened
+            .take_rows(&[70_000, 10, 12, 11, 4_464], projection)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["i"].as_primitive::<Int32Type>().values().as_ref(),
+            &[2, 1, 4]
+        );
     }
 
     /// Cleanup decides what to delete by walking
@@ -2311,14 +2455,8 @@ mod tests {
         }
         assert!(spilled_anything, "the scenario never spilled any lineage");
 
-        let reopened_spilled = crate::utils::test::reopen_with_base_bindings(&spilled.dataset)
-            .load()
-            .await
-            .unwrap();
-        let reopened_inline = crate::utils::test::reopen_with_base_bindings(&inline.dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened_spilled = Dataset::open(spilled.dataset.uri()).await.unwrap();
+        let reopened_inline = Dataset::open(inline.dataset.uri()).await.unwrap();
         assert_twins_agree(&reopened_spilled, &reopened_inline, "a cold reopen").await;
 
         let mut kept = Vec::with_capacity(2);

@@ -42,6 +42,9 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.beans.Introspector;
 import java.nio.file.Path;
@@ -199,6 +202,51 @@ public class TransactionTest {
             assertTrue(operation.getInitialBases().isEmpty());
             assertTrue(operation.configUpsertValues().isEmpty());
           }
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testAppendIdempotency(boolean useUri, @TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("append_idempotency").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset = new TestUtils.SimpleTestDataset(allocator, path);
+      try (Dataset base = testDataset.createEmptyDataset();
+          Transaction first =
+              new Transaction.Builder()
+                  .readVersion(base.version())
+                  .operation(
+                      Append.builder().fragments(List.of(testDataset.createNewFragment(2))).build())
+                  .transactionProperties(Map.of("job_id", "a"))
+                  .build();
+          Transaction second =
+              new Transaction.Builder()
+                  .readVersion(base.version())
+                  .operation(
+                      Append.builder().fragments(List.of(testDataset.createNewFragment(3))).build())
+                  .transactionProperties(Map.of("job_id", "b"))
+                  .build()) {
+        CommitBuilder builder =
+            useUri ? new CommitBuilder(path, allocator) : new CommitBuilder(base);
+        builder.appendIdempotencyProperty("missing");
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> builder.execute(first));
+        assertTrue(error.getMessage().contains("missing"));
+
+        builder.appendIdempotencyProperty("job_id");
+        try (Dataset a = builder.execute(first);
+            Dataset b = builder.execute(second)) {
+          assertEquals(2, a.version());
+          assertEquals(3, b.version());
+        }
+        AppendAlreadyCommittedException replay =
+            assertThrows(AppendAlreadyCommittedException.class, () -> builder.execute(first));
+        assertEquals(2, replay.getCommittedVersion());
+        try (Dataset latest = Dataset.open(path, allocator)) {
+          assertEquals(3, latest.version());
+          assertEquals(5, latest.countRows());
         }
       }
     }
@@ -385,37 +433,32 @@ public class TransactionTest {
     }
   }
 
-  @Test
-  public void testUpdateBasesRoundTrip(@TempDir Path tempDir) {
+  @ParameterizedTest
+  @CsvSource({"0, 1", "-1, 4294967295"})
+  public void testUpdateBasesRoundTrip(int baseId, long registeredBaseId, @TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("update_bases").toString();
     String basePath = tempDir.resolve("external_base").toString();
+    UpdateBases update =
+        UpdateBases.builder()
+            .newBases(
+                Collections.singletonList(
+                    new BasePath(baseId, Optional.of("external"), basePath, false)))
+            .build();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       try (Dataset dataset = testDataset.createEmptyDataset();
           Transaction transaction =
-              new Transaction.Builder()
-                  .readVersion(dataset.version())
-                  .operation(
-                      UpdateBases.builder()
-                          .newBases(
-                              Collections.singletonList(
-                                  new BasePath(0, Optional.of("external"), basePath, false)))
-                          .build())
-                  .build();
+              new Transaction.Builder().readVersion(dataset.version()).operation(update).build();
           Dataset committed = new CommitBuilder(dataset).execute(transaction);
           Transaction read = committed.readTransaction().orElseThrow()) {
         UpdateBases operation = assertInstanceOf(UpdateBases.class, read.operation());
-        assertEquals(
-            UpdateBases.builder()
-                .newBases(
-                    Collections.singletonList(
-                        new BasePath(0, Optional.of("external"), basePath, false)))
-                .build(),
-            operation);
-        assertEquals(1, operation.getNewBases().size());
-        assertEquals("external", operation.getNewBases().get(0).getName().orElseThrow());
-        assertEquals(basePath, operation.getNewBases().get(0).getPath());
+        assertEquals(update, operation);
+        List<BasePath> bases = committed.getBasePaths();
+        assertEquals(1, bases.size());
+        assertEquals(registeredBaseId, Integer.toUnsignedLong(bases.get(0).getId()));
+        assertEquals("external", bases.get(0).getName().orElseThrow());
+        assertEquals(basePath, bases.get(0).getPath());
       }
     }
   }
@@ -1078,23 +1121,6 @@ public class TransactionTest {
               assertTrue(error.getMessage().contains("[0]"));
             }
           }
-        }
-
-        try (Transaction transaction =
-            new Transaction.Builder()
-                .readVersion(dataset.version())
-                .operation(
-                    UpdateBases.builder()
-                        .newBases(
-                            Collections.singletonList(
-                                new BasePath(-1, Optional.empty(), "invalid", false)))
-                        .build())
-                .build()) {
-          IllegalArgumentException error =
-              assertThrows(
-                  IllegalArgumentException.class,
-                  () -> new CommitBuilder(dataset).execute(transaction));
-          assertTrue(error.getMessage().contains("non-negative"));
         }
 
         org.lance.fragment.DataFile dataFile =

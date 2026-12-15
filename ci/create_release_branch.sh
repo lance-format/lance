@@ -171,13 +171,8 @@ else
     # Check for breaking changes
     BREAKING_CHANGES="false"
     if [ -n "${COMPARE_TAG}" ]; then
-        if python3 "${SELF_DIR}/check_breaking_changes.py" --detect-only "${COMPARE_TAG}" "HEAD"; then
-            echo "No breaking changes detected"
-            BREAKING_CHANGES="false"
-        else
-            echo "Breaking changes detected"
-            BREAKING_CHANGES="true"
-        fi
+        # A failed comparison must stop the release before any version bump.
+        BREAKING_CHANGES=$(python3 "${SELF_DIR}/check_breaking_changes.py" --print-result "${COMPARE_TAG}" HEAD)
     fi
 
     # Determine RC version based on breaking changes

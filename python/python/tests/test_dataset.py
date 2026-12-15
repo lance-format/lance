@@ -18,11 +18,12 @@ import textwrap
 import threading
 import time
 import uuid
+from array import array
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import List, Optional
+from typing import Any, List, Optional
 from unittest import mock
 
 import lance
@@ -222,6 +223,329 @@ def test_pydantic_inferred_schema_uses_field_names(tmp_path: Path, entry_point):
         assert explicit.to_table().to_pydict() == {"points": [7, None, 9]}
 
     assert ds.to_table().to_pydict() == {"score": [7, None, 9]}
+
+
+@pytest.mark.parametrize(
+    ("dtype", "pair"),
+    [
+        (pa.list_(pa.float64()), (7, 0.875)),
+        (pa.list_(pa.int64(), 2), (2**53 + 1, 7.0)),
+        (pa.list_(pa.uint64()), (2**63, 1.0)),
+    ],
+)
+def test_from_pydantic_model_append_mixed_tuple(tmp_path: Path, dtype, pair):
+    class Prediction(BaseModel):
+        result: tuple[int, float]
+
+    schema = pa.schema([("result", dtype)])
+    ds = lance.write_dataset(pa.table({"result": [[1, 2]]}, schema=schema), tmp_path)
+    ds = lance.LanceDataset.from_pydantic_model(
+        Prediction,
+        [Prediction(result=pair)],
+        uri=tmp_path,
+        mode="append",
+        schema=ds.schema,
+    )
+    assert ds.to_table()["result"].to_pylist() == [[1, 2], list(pair)]
+
+
+def test_from_pydantic_model_explicit_nested_tuple_schema(tmp_path: Path):
+    from lance.pydantic import Vector
+
+    class Reading(BaseModel):
+        pairs: list[tuple[float, int]]
+        vector: Vector(1)
+
+    class Record(BaseModel):
+        reading: Reading | None
+
+    schema = pa.schema(
+        [
+            (
+                "reading",
+                pa.struct(
+                    [
+                        ("vector", pa.list_(pa.float64())),
+                        ("pairs", pa.list_(pa.list_(pa.float64()))),
+                    ]
+                ),
+            )
+        ]
+    )
+    rows = [
+        Record(reading=Reading(pairs=[(0.875, 7)], vector=[1.00000001])),
+        Record(reading=None),
+    ]
+    ds = lance.LanceDataset.from_pydantic_model(
+        Record, rows, uri=tmp_path, schema=schema
+    )
+    assert ds.to_table()["reading"].to_pylist() == [
+        {"vector": [1.0], "pairs": [[0.875, 7.0]]},
+        None,
+    ]
+
+
+def test_from_pydantic_model_tuple_with_explicit_struct_names(tmp_path: Path):
+    class Row(BaseModel):
+        pair: tuple[tuple[str, _Priority], tuple[str, float]]
+
+    left = pa.struct([("label", pa.string()), ("value", pa.int64())])
+    right = pa.struct([("label", pa.string()), ("value", pa.float64())])
+    schema = pa.schema([("pair", pa.struct([("left", left), ("right", right)]))])
+    row = Row(pair=(("a", _Priority.LOW), ("b", 0.875)))
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], uri=tmp_path, schema=schema)
+    assert ds.to_table()["pair"][0].as_py() == {
+        "left": {"label": "a", "value": 1},
+        "right": {"label": "b", "value": 0.875},
+    }
+
+
+@pytest.mark.parametrize("wrap", [MappingProxyType, pa.scalar])
+def test_from_pydantic_model_read_only_rows(tmp_path: Path, wrap):
+    from pydantic import model_serializer
+
+    class Row(BaseModel):
+        count: int
+
+        @model_serializer
+        def serialize(self):
+            return wrap({"count": self.count})
+
+    ds = lance.LanceDataset.from_pydantic_model(Row, [Row(count=3)], tmp_path)
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(count=7)], tmp_path, schema=ds.schema, mode="append"
+    )
+    assert ds.to_table()["count"].to_pylist() == [3, 7]
+
+
+def test_from_pydantic_model_nested_tuple_iterator(tmp_path: Path):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        pairs: list[tuple[int, float]]
+
+        @field_serializer("pairs")
+        def as_iterator(self, pairs):
+            return iter(pairs)
+
+    schema = pa.schema([("pairs", pa.list_(pa.list_(pa.float64())))])
+    rows = [Row(pairs=[(7, 0.875)]), Row(pairs=[]), Row(pairs=[(3, 2.5), (1, 0.5)])]
+    ds = lance.LanceDataset.from_pydantic_model(Row, rows, tmp_path, schema=schema)
+    assert ds.to_table()["pairs"].to_pylist() == [
+        [[7, 0.875]],
+        [],
+        [[3, 2.5], [1, 0.5]],
+    ]
+
+
+def test_from_pydantic_model_mixed_tuple_duplicate_struct_key(tmp_path: Path):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        pair: tuple[int, float]
+
+        @field_serializer("pair")
+        def as_struct(self, pair):
+            return {"count": pair[0], b"count": pair[1]}
+
+    schema = pa.schema([("pair", pa.struct([("count", pa.int64())]))])
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(pair=(7, 0.875))], tmp_path, schema=schema
+    )
+    assert ds.to_table()["pair"].to_pylist() == [{"count": 7}]
+
+
+@pytest.mark.parametrize(
+    ("tz", "expected"),
+    [(None, date(2024, 1, 2)), ("America/New_York", date(2024, 1, 1))],
+)
+@pytest.mark.parametrize("other", [datetime, date, int])
+def test_from_pydantic_model_timestamp_tuple_to_dates(
+    tmp_path: Path, tz, expected, other
+):
+    from pydantic import Field
+
+    class Row(BaseModel):
+        pair: tuple[datetime, other | None] = Field(json_schema_extra={"tz": tz})
+
+    stamp = datetime(2024, 1, 1, 23, 30, tzinfo=timezone(-timedelta(hours=5)))
+    schema = pa.schema([("pair", pa.list_(pa.date32()))])
+    original = pa.table(
+        {"pair": [[stamp, None]]},
+        schema=pa.schema([("pair", pa.list_(pa.timestamp("us", tz=tz)))]),
+    )
+    ds = lance.write_dataset(original.cast(schema), tmp_path)
+    item = 0 if other is int else None
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(pair=(stamp, item))], tmp_path, schema=ds.schema, mode="append"
+    )
+    day = date(1970, 1, 1) if other is int else None
+    assert ds.to_table()["pair"].to_pylist() == [[expected, None], [expected, day]]
+
+
+def test_from_pydantic_model_nested_tuple_to_dates(tmp_path: Path):
+    from pydantic import Field
+
+    class LocalEvent(BaseModel):
+        ts: datetime = Field(json_schema_extra={"tz": "America/New_York"})
+
+    class UtcEvent(BaseModel):
+        ts: datetime
+
+    class Row(BaseModel):
+        pairs: tuple[tuple[LocalEvent], tuple[UtcEvent, UtcEvent | None]]
+
+    stamp = datetime(2024, 1, 1, 23, 30, tzinfo=timezone(-timedelta(hours=5)))
+    dates = pa.struct([("ts", pa.date32())])
+    schema = pa.schema([("pairs", pa.list_(pa.list_(dates)))])
+    row = Row(pairs=((LocalEvent(ts=stamp),), (UtcEvent(ts=stamp), None)))
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], tmp_path, schema=schema)
+    assert ds.to_table()["pairs"][0].as_py() == [
+        [{"ts": date(2024, 1, 1)}],
+        [{"ts": date(2024, 1, 2)}, None],
+    ]
+
+
+def test_from_pydantic_model_timestamp_tuple_precision(tmp_path: Path):
+    class Row(BaseModel):
+        pair: tuple[datetime, datetime | None]
+
+    schema = pa.schema([("pair", pa.list_(pa.timestamp("s")))])
+    stamp = datetime(2024, 1, 1)
+    ds = lance.LanceDataset.from_pydantic_model(
+        Row, [Row(pair=(stamp, None))], tmp_path, schema=schema
+    )
+    with pytest.raises(pa.ArrowInvalid):
+        lance.LanceDataset.from_pydantic_model(
+            Row,
+            [Row(pair=(stamp.replace(microsecond=875000), None))],
+            tmp_path,
+            schema=ds.schema,
+            mode="append",
+        )
+    assert lance.dataset(tmp_path).version == ds.version
+
+
+def test_write_dataset_pydantic_tuple_of_field_values(tmp_path: Path):
+    class Row(BaseModel):
+        pair: tuple[tuple[str, int], tuple[str, float]]
+
+    dtype = pa.struct([("count", pa.int64()), ("confidence", pa.float64())])
+    row = Row(pair=(("count", 7), ("confidence", 0.875)))
+    ds = lance.write_dataset([row], tmp_path, schema=pa.schema([("pair", dtype)]))
+    assert ds.to_table()["pair"][0].as_py() == {"count": 7, "confidence": 0.875}
+
+
+@pytest.mark.parametrize("output", ["positional", "named", "arrow"])
+def test_from_pydantic_model_nested_serializer(tmp_path: Path, output):
+    from pydantic import model_serializer
+
+    class Reading(BaseModel):
+        a: int
+        b: int
+        pair: tuple[int, float]
+
+        @model_serializer
+        def serialize(self):
+            if output == "arrow":
+                return pa.scalar({"a": self.a, "b": self.b, "pair": self.pair})
+            if output == "named":
+                return (("a", self.a), ("b", self.b), ("pair", self.pair))
+            return self.a, self.b, self.pair
+
+    class Row(BaseModel):
+        reading: Reading
+
+    dtype = pa.struct(
+        [("b", pa.int64()), ("a", pa.int64()), ("pair", pa.list_(pa.int64()))]
+    )
+    schema = pa.schema([("reading", dtype)])
+    row = Row(reading=Reading(a=1, b=2, pair=(3, 4.0)))
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], tmp_path, schema=schema)
+    assert ds.to_table()["reading"][0].as_py() == {"b": 2, "a": 1, "pair": [3, 4]}
+
+
+@pytest.mark.parametrize(
+    ("name", "dtype"), [("score", pa.int64()), ("other", pa.float64())]
+)
+def test_from_pydantic_model_rejects_incompatible_schema(tmp_path: Path, name, dtype):
+    class Reading(BaseModel):
+        score: float
+
+    schema = pa.schema([(name, dtype)])
+    ds = lance.write_dataset(pa.table({name: [1]}, schema=schema), tmp_path)
+    with pytest.raises(ValueError):
+        lance.LanceDataset.from_pydantic_model(
+            Reading,
+            [Reading(score=0.875)],
+            uri=tmp_path,
+            mode="append",
+            schema=ds.schema,
+        )
+    assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "dtype"),
+    [
+        (Any, 0.875, pa.int64()),
+        (int | float, 0.875, pa.int64()),
+        (list[Any], [0.875], pa.list_(pa.int64())),
+        (dict[str, Any], {"x": 0.875}, pa.struct([("x", pa.int64())])),
+    ],
+)
+def test_from_pydantic_model_append_unsupported_annotation(
+    tmp_path: Path, annotation, value, dtype
+):
+    class Row(BaseModel):
+        score: annotation
+
+    ds = lance.write_dataset(
+        pa.table({"score": pa.array([None], type=dtype)}), tmp_path
+    )
+    with pytest.raises(TypeError, match="unsupported type"):
+        lance.LanceDataset.from_pydantic_model(
+            Row, [Row(score=value)], tmp_path, mode="append", schema=ds.schema
+        )
+    assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize(
+    ("serialized", "dtype"),
+    [
+        ((1.0, 7.875), pa.list_(pa.int64())),
+        ((0.875, 2), pa.fixed_shape_tensor(pa.int64(), [2])),
+        ((0.875, 2), pa.list_(pa.timestamp("s"))),
+        (array("d", [7.875, 2.0]), pa.list_(pa.int64())),
+        ([float(2**63)], pa.list_(pa.int64())),
+        (np.array([float(2**63)]), pa.list_(pa.int64())),
+        (([1], [float(2**63)]), pa.list_(pa.list_(pa.int64()))),
+        (
+            ([(b"count", 0.875)], 7),
+            pa.struct(
+                [("stats", pa.struct([("count", pa.int64())])), ("id", pa.int64())]
+            ),
+        ),
+        ((False, 7), pa.list_(pa.bool_())),
+    ],
+)
+def test_from_pydantic_model_rejects_lossy_tuple_cast(
+    tmp_path: Path, serialized, dtype
+):
+    from pydantic import field_serializer
+
+    class Prediction(BaseModel):
+        result: tuple[float, int]
+
+        @field_serializer("result")
+        def serialize_result(self, value):
+            return serialized
+
+    schema = pa.schema([("result", dtype)])
+    with pytest.raises(ValueError):
+        lance.LanceDataset.from_pydantic_model(
+            Prediction, [Prediction(result=(1.0, 7))], uri=tmp_path, schema=schema
+        )
 
 
 def test_from_pydantic_model_rejects_non_model_class(tmp_path: Path):
@@ -624,6 +948,12 @@ def test_schema_metadata(tmp_path: Path):
     assert ds.schema.metadata == {b"foo": b"bar", b"baz": b"qux"}
     assert ds.schema.field("a").metadata == {b"thisis": b"a"}
     assert ds.schema.field("b").metadata == {b"thisis": b"b"}
+
+    with pytest.raises(NotImplementedError) as exc:
+        ds.replace_schema(schema.with_metadata({b"foo": b"baz"}))
+    assert "update_schema_metadata" in str(exc.value)
+    assert "update_field_metadata" in str(exc.value)
+    assert "replace=True" in str(exc.value)
 
     # Replace schema metadata (using new unified API)
     ds.update_schema_metadata({"foo": "baz"}, replace=True)
@@ -4121,6 +4451,67 @@ def test_append_with_commit(tmp_path: Path):
         }
     )
     assert tbl == expected
+
+
+@pytest.mark.parametrize("property_name", [None, "job_id"])
+def test_commit_rejects_mismatched_read_version(tmp_path: Path, property_name):
+    txn = lance.Transaction(
+        1, lance.LanceOperation.Append([]), transaction_properties={"job_id": "a"}
+    )
+    with pytest.raises(ValueError, match=r"read_version .* does not match Transaction"):
+        lance.LanceDataset.commit(
+            tmp_path, txn, read_version=0, append_idempotency_property=property_name
+        )
+
+
+def test_append_idempotency(tmp_path: Path):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+
+    def stage(value, job_id):
+        fragments = lance.fragment.write_fragments(pa.table({"id": [value]}), base)
+        return lance.Transaction(
+            base.version,
+            lance.LanceOperation.Append(fragments),
+            transaction_properties={"job_id": job_id},
+        )
+
+    first = stage(1, "a")
+    second = stage(2, "b")
+    commit = lance.LanceDataset.commit
+    assert commit(base, first, append_idempotency_property="job_id").version == 2
+    assert commit(base, second, append_idempotency_property="job_id").version == 3
+
+    with pytest.raises(lance.AppendAlreadyCommittedError) as exc:
+        commit(
+            tmp_path,
+            stage(3, "a"),
+            read_version=base.version,
+            append_idempotency_property="job_id",
+        )
+    assert exc.value.committed_version == 2
+    latest = lance.dataset(tmp_path)
+    assert latest.version == 3
+    assert sorted(latest.to_table()["id"].to_pylist()) == [0, 1, 2]
+
+
+def test_append_idempotency_requires_transaction_property(tmp_path: Path):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    fragments = lance.fragment.write_fragments(pa.table({"id": [1]}), base)
+    append = lance.LanceOperation.Append(fragments)
+    with pytest.raises(ValueError, match="requires a Transaction"):
+        lance.LanceDataset.commit(
+            base,
+            append,
+            read_version=base.version,
+            append_idempotency_property="job_id",
+        )
+    with pytest.raises(OSError, match="nonempty transaction property"):
+        lance.LanceDataset.commit(
+            base,
+            lance.Transaction(base.version, append),
+            append_idempotency_property="job_id",
+        )
+    assert lance.dataset(tmp_path).version == 1
 
 
 def test_commit_batch_append():
@@ -8932,6 +9323,34 @@ def test_update_pyarrow_expression(tmp_path: Path, where):
     assert dataset.to_table().sort_by("id")["n"].to_pylist() == [1, 0, 0]
 
 
+@pytest.mark.parametrize(
+    ("where", "expected_updated", "expected_values"),
+    [
+        pytest.param("id = 1", 1, [10, 21, 30], id="sql"),
+        pytest.param(pc.field("id") == 1, 1, [10, 21, 30], id="arrow"),
+        pytest.param(None, 3, [11, 21, 31], id="all_rows"),
+    ],
+)
+def test_update_commit_message(
+    tmp_path: Path, where, expected_updated: int, expected_values: list[int]
+):
+    data = pa.table({"id": [0, 1, 2], "val": [10, 20, 30]})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+
+    assert dataset.update(
+        {"val": "val + 1"},
+        where=where,
+        commit_message="Increment val",
+    ) == {"num_rows_updated": expected_updated}
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.to_table().sort_by("id")["val"].to_pylist() == expected_values
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Increment val"
+    }
+
+
 def test_update_dataset_scanner_after_stable_row_id_update(tmp_path: Path):
     dataset = lance.write_dataset(
         pa.table(
@@ -9381,21 +9800,13 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
         copied = dataset.create_branch("copy", snapshot)
     else:
         copied = getattr(dataset, copy_kind)(tmp_path / "copy", snapshot)
-
-    def reopen_copy():
-        if copy_kind == "branch":
-            return lance.dataset(uri).checkout_version(("copy", None))
-        if copy_kind == "shallow_clone":
-            return lance.dataset(copied.uri, base_store_params={str(uri): {}})
-        return lance.dataset(copied.uri)
-
-    _assert_mixed_version_reads(reopen_copy(), expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), expected)
 
     copied.update({"value": "999"}, where="id = 3", data_storage_version="2.1")
     copy_rows = expected.to_pylist()
     copy_rows[3]["value"] = 999
     copy_expected = pa.Table.from_pylist(copy_rows, schema=expected.schema)
-    _assert_mixed_version_reads(reopen_copy(), copy_expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
     _assert_mixed_version_reads(lance.dataset(uri), expected)
 
     dataset.delete("id IN (0, 7)")
@@ -9404,7 +9815,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
     changed = expected.slice(1, 6)
     _assert_mixed_version_reads(lance.dataset(uri), changed)
     _assert_mixed_version_reads(lance.dataset(uri, version=snapshot), expected)
-    _assert_mixed_version_reads(reopen_copy(), copy_expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
 
     restored = dataset.checkout_version(snapshot)
     restored.restore()
@@ -9415,7 +9826,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
     _assert_mixed_version_reads(
         lance.dataset(uri), pa.concat_tables([expected, appended])
     )
-    _assert_mixed_version_reads(reopen_copy(), copy_expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
 
 
 @pytest.mark.parametrize("operation", ["update", "merge_insert", "compaction"])
@@ -11068,6 +11479,23 @@ def test_sharded_iterator_batches(tmp_path: Path):
             for j in range(i, i + BATCH_SIZE)
         ]
     )
+
+
+def test_sharded_iterator_batches_with_column_expressions(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"a": range(10)}), tmp_path, max_rows_per_file=4)
+
+    shard_datast = ShardedBatchIterator(
+        ds,
+        0,
+        2,
+        columns={"a2": "a * 2"},
+        batch_size=3,
+        granularity="batch",
+    )
+    batches = list(shard_datast)
+    assert all(b.schema.names == ["a2"] for b in batches)
+    values = pa.concat_arrays([b["a2"] for b in batches]).to_pylist()
+    assert values == [2 * a for a in [0, 1, 2, 6, 7, 8]]
 
 
 def test_sharded_iterator_non_full_batch(tmp_path: Path):
@@ -13546,12 +13974,34 @@ def test_commit_message_and_get_properties(tmp_path):
     )
 
 
+@pytest.mark.parametrize("method", ["read_transaction", "get_transactions"])
+def test_concurrent_transaction_history_reads(tmp_path, method):
+    from concurrent.futures import ThreadPoolExecutor
+
+    table = pa.table({"id": [0, 1]})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    ds.insert(pa.table({"id": [2]}))
+    version = ds.version
+    expected = ds.read_transaction(version).uuid
+    start = threading.Barrier(4)
+
+    def read_history():
+        start.wait()
+        if method == "read_transaction":
+            return ds.read_transaction(version).uuid
+        return ds.get_transactions(1)[0].uuid
+
+    with ThreadPoolExecutor(max_workers=start.parties) as pool:
+        reads = [pool.submit(read_history) for _ in range(start.parties)]
+        assert [read.result() for read in reads] == [expected] * start.parties
+
+
 def test_get_transactions_on_branch(tmp_path):
     table = pa.table({"a": [1]})
     dataset = lance.write_dataset(table, tmp_path)
-    dataset.create_branch("dev")
-    branch = lance.dataset(tmp_path).checkout_version(("dev", None))
-    branch = lance.write_dataset(table, branch, mode="append")
+    branch = dataset.create_branch("dev")
+
+    branch = lance.write_dataset(table, branch.uri, mode="append")
     transactions = branch.get_transactions(2)
 
     assert len(transactions) == 2
@@ -14076,43 +14526,21 @@ def test_shallow_clone(tmp_path: Path):
     clone_v2_dir = tmp_path / "clone_v2"
     ds_clone_v2 = ds.shallow_clone(clone_v2_dir, 2)
     assert ds_clone_v2.to_table() == table_v2
-    with pytest.raises(ValueError, match="base_store_params"):
-        lance.dataset(clone_v2_dir)
-    assert (
-        lance.dataset(clone_v2_dir, base_store_params={str(src_dir): {}}).to_table()
-        == table_v2
-    )
-    assert (
-        lance.dataset(
-            clone_v2_dir, read_params={"allow_external_blob_outside_bases": True}
-        ).to_table()
-        == table_v2
-    )
+    assert lance.dataset(clone_v2_dir).to_table() == table_v2
 
     # Clone by tag (v1) and assert equality
     clone_v1_tag_dir = tmp_path / "clone_v1_tag"
     ds_clone_v1_tag = ds.shallow_clone(clone_v1_tag_dir, "v1")
     assert ds_clone_v1_tag.to_table() == table_v1
-    assert (
-        lance.dataset(
-            clone_v1_tag_dir, base_store_params={src_dir.as_uri(): {}}
-        ).to_table()
-        == table_v1
-    )
+    assert lance.dataset(clone_v1_tag_dir).to_table() == table_v1
 
     table_v3 = pa.table({"a": [7, 8, 9], "b": [40, 50, 60]})
-    ds.create_branch("branch", 2)
-    branch = lance.dataset(src_dir).checkout_version(("branch", 2))
-    branch = lance.write_dataset(table_v3, branch, mode="overwrite")
+    branch = ds.create_branch("branch", 2)
+    lance.write_dataset(table_v3, branch.uri, mode="overwrite")
     clone_branch_v3 = tmp_path / "clone_branch_v3"
     cloned_by_branch = branch.shallow_clone(clone_branch_v3, 3)
     assert cloned_by_branch.to_table() == table_v3
-    assert (
-        lance.dataset(
-            clone_branch_v3, base_store_params={src_dir.as_uri(): {}}
-        ).to_table()
-        == table_v3
-    )
+    assert lance.dataset(clone_branch_v3).to_table() == table_v3
 
 
 def test_shallow_clone_cross_store_returns_readable_dataset():
@@ -14497,20 +14925,6 @@ def test_branch_storage_options_survive_pickle(
     assert parent_mode == "best_effort"
 
 
-def test_restore_branch_pickle_without_table_root(tmp_path):
-    table = pa.table({"id": [1, 2]})
-    parent = lance.write_dataset(table, tmp_path)
-    branch = parent.create_branch("dev")
-    state = branch.__getstate__()
-    assert state[-1] == (parent.uri, "dev")
-    restored = pickle.loads(pickle.dumps(branch))
-    assert restored.to_table() == table
-    assert restored.checkout_version(("main", 1)).uri == parent.uri
-
-    with pytest.raises(ValueError, match="base_store_params"):
-        type(branch).__deserialize__(*state[:7])
-
-
 @pytest.mark.parametrize(
     "source_branch,target_branch,selection",
     [
@@ -14540,18 +14954,14 @@ def test_branch_snapshot_uri(tmp_path: Path, source_branch, target_branch, selec
         if selection == "tag":
             snapshot = source.checkout_version("snapshot")
         else:
-            snapshot = lance.dataset(main.uri, version="snapshot")
+            snapshot = lance.dataset(source.uri, version="snapshot")
 
     expected = target.to_table()
     assert snapshot.to_table() == expected
     assert snapshot.version == target.version
     assert snapshot._ds.uri == target.uri
     assert snapshot.uri == target.uri
-    if target_branch == "main":
-        assert lance.dataset(main.uri, version=snapshot.version).to_table() == expected
-    else:
-        with pytest.raises(ValueError, match="base_store_params"):
-            lance.dataset(snapshot.uri, version=snapshot.version)
+    assert lance.dataset(snapshot.uri, version=snapshot.version).to_table() == expected
     restored = pickle.loads(pickle.dumps(snapshot))
     assert restored.uri == target.uri
     assert restored.to_table() == expected

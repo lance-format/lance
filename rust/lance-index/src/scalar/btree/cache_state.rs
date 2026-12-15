@@ -112,7 +112,7 @@ impl PageKeySlots {
             chunk
         } else if self
             .allocated_chunks
-            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |count| {
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |count| {
                 (count < MAX_PAGE_KEY_CHUNKS).then_some(count + 1)
             })
             .is_ok()

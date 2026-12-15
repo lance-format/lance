@@ -18,7 +18,7 @@ use lance_core::{Error, Result};
 ///   (`sum_live_output + deleted * row0_output`), max single-column `take` workspace, and
 ///   top-level `take_indices` (skipped entirely when `deleted_in_group == 0` since `add_blanks`
 ///   returns immediately).
-pub(super) fn legacy_v1_peak_bytes(
+pub(in crate::dataset) fn legacy_v1_peak_bytes(
     sum_live_output: usize,
     sum_live_interleave_ws: usize,
     row0_output: usize,
@@ -49,13 +49,13 @@ pub(super) fn legacy_v1_peak_bytes(
     phase1_interleave.max(phase2_restored_take)
 }
 
-pub(super) fn schema_null_physical_row_bytes(schema: &ArrowSchema) -> usize {
+pub(in crate::dataset) fn schema_null_physical_row_bytes(schema: &ArrowSchema) -> usize {
     schema.fields().iter().fold(0usize, |acc, field| {
         acc.saturating_add(null_physical_row_bytes(field.data_type()))
     })
 }
 
-pub(super) fn check_legacy_v1_hash_budget(
+pub(in crate::dataset) fn check_legacy_v1_hash_budget(
     batches: &[RecordBatch],
     indices: &[(usize, usize)],
     deleted_in_group: u32,
@@ -145,7 +145,7 @@ pub(super) fn check_legacy_v1_hash_budget(
     )
 }
 
-pub(super) fn check_legacy_v1_restored_budget(
+pub(in crate::dataset) fn check_legacy_v1_restored_budget(
     total_restored: usize,
     sum_32bit_col_bytes: &[u64],
     row0_32bit_col_bytes: &[u64],
@@ -177,7 +177,7 @@ pub(super) fn check_legacy_v1_restored_budget(
     Ok(())
 }
 
-pub(super) fn schema_null_output_row_bytes(schema: &ArrowSchema) -> usize {
+pub(in crate::dataset) fn schema_null_output_row_bytes(schema: &ArrowSchema) -> usize {
     schema
         .fields()
         .iter()
@@ -358,7 +358,7 @@ pub(super) fn hash_entry_bytes(
     full_batch_row_bytes(&batches[batch_i], row_i).max(null_row_bytes)
 }
 
-pub(super) fn full_batch_row_bytes(batch: &RecordBatch, row: usize) -> usize {
+pub(in crate::dataset) fn full_batch_row_bytes(batch: &RecordBatch, row: usize) -> usize {
     batch
         .columns()
         .iter()
@@ -367,7 +367,40 @@ pub(super) fn full_batch_row_bytes(batch: &RecordBatch, row: usize) -> usize {
         })
 }
 
-pub(super) fn batch_row_bytes(batch: &RecordBatch, indices: &[usize], row: usize) -> usize {
+/// Exact per-column output row bytes when merging `lhs` at `lhs_row` with an optional
+/// matched `rhs` at `rhs_row`, respecting `skip_null` per column so wide columns on
+/// opposite sides are summed rather than taking only `max(lhs_row, rhs_row)`.
+pub(in crate::dataset) fn merged_output_row_bytes(
+    lhs: &RecordBatch,
+    lhs_col_indices: &[usize],
+    lhs_row: usize,
+    rhs: Option<(&RecordBatch, &[usize], usize)>,
+    skip_null: bool,
+) -> usize {
+    lhs_col_indices.iter().enumerate().fold(
+        std::mem::size_of::<(usize, usize)>(),
+        |acc, (pos, &lhs_ci)| {
+            let lhs_col = lhs.column(lhs_ci);
+            let cell_bytes = if let Some((rhs_batch, rhs_col_indices, rhs_row)) = rhs {
+                let rhs_col = rhs_batch.column(rhs_col_indices[pos]);
+                if skip_null && rhs_col.is_null(rhs_row) {
+                    array_range_peak_bytes(lhs_col.as_ref(), lhs_row, 1)
+                } else {
+                    array_range_peak_bytes(rhs_col.as_ref(), rhs_row, 1)
+                }
+            } else {
+                array_range_peak_bytes(lhs_col.as_ref(), lhs_row, 1)
+            };
+            acc.saturating_add(cell_bytes)
+        },
+    )
+}
+
+pub(in crate::dataset) fn batch_row_bytes(
+    batch: &RecordBatch,
+    indices: &[usize],
+    row: usize,
+) -> usize {
     indices
         .iter()
         .fold(std::mem::size_of::<(usize, usize)>(), |acc, &col_idx| {
@@ -872,7 +905,7 @@ pub(super) fn array_range_bytes(array: &dyn Array, start: usize, len: usize) -> 
 /// `[start, start + len)` (accounting for dictionary/run-end expansion, per-boolean 2-byte
 /// encoding, and `arrow_row`'s variable-length block framing for lists/maps/bytes) without
 /// allocating encoded rows or value-sized caches.
-pub(super) fn expanded_key_bytes(array: &dyn Array) -> usize {
+pub(in crate::dataset) fn expanded_key_bytes(array: &dyn Array) -> usize {
     expanded_key_range_bytes(array, 0, array.len())
 }
 

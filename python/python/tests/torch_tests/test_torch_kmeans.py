@@ -35,6 +35,54 @@ def test_kmeans():
     assert len(cnts) == 4  # all cluster has data
 
 
+@pytest.mark.parametrize(
+    "centroids,expected",
+    [
+        (None, [[4.5, 0.5]]),
+        (torch.tensor([[0.0, 2.0], [8.0, 0.0]]), [[0, 1], [9, 0]]),
+    ],
+    ids=["random", "preset"],
+)
+def test_kmeans_fit_reversed_numpy_vectors(centroids, expected):
+    data = np.array([[0, 0], [0, 2], [8, 0], [10, 0]], dtype="f")[::-1]
+    model = KMeans(
+        len(expected), centroids=centroids, seed=1, max_iters=1, device="cpu"
+    )
+    model.fit(data)
+    assert model.centroids.tolist() == expected
+
+
+def test_kmeans_transform_reversed_numpy_vectors():
+    data = np.eye(2, dtype="f")[::-1]
+    model = KMeans(2, centroids=torch.eye(2), device="cpu")
+    assert model.transform(data).tolist() == [1, 0]
+    # Even a C-contiguous single row can retain a negative stride.
+    assert model.transform(data[:1]).tolist() == [1]
+
+
+def test_kmeans_fit_sliced_fixed_size_list():
+    data = np.array([[-10, 0], [0, 0], [0, 2], [8, 0], [10, 0], [20, 0]], dtype="f")
+    vectors = pa.FixedSizeListArray.from_arrays(data.ravel(), 2)
+    model = KMeans(
+        2, centroids=torch.from_numpy(data[[1, 3]]), device="cpu", max_iters=1
+    )
+
+    model.fit(vectors.slice(1, 4))
+
+    assert model.centroids.tolist() == [[0, 1], [9, 0]]
+
+
+def test_kmeans_float16_total_distance():
+    # Each squared distance fits in float16, but their sum does not.
+    data = torch.tensor([[128, 0], [-128, 0], [0, 128], [0, -128]], dtype=torch.float16)
+    model = KMeans(1, centroids=torch.zeros_like(data[:1]), max_iters=3, device="cpu")
+
+    model.fit(data)
+
+    assert model.total_distance == 65536
+    assert model.centroids.dtype == torch.float16
+
+
 def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
     # For vectors with norm > 1 the dot distance (1 - x.y) sums to a negative
     # value, which must not be treated as converged before the first update.
@@ -166,14 +214,63 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[idx] != -1
 
 
-def test_kmeans_transform_sliced_fixed_size_list():
+@pytest.mark.gpu
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_cpu_centroids_on_accelerator(metric):
+    centroids = torch.eye(2, device="cpu")
+    model = KMeans(2, metric=metric, centroids=centroids)
+
+    ids = model.transform(centroids.flip(0))
+
+    assert ids.device.type == preferred_device().type
+    assert ids.tolist() == [1, 0]
+    assert model.centroids is centroids
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_masked_vectors(metric):
+    # The child values under a null list can still be valid embeddings.
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([1, 0, 0, 1, 1, 0, 0, 1], type=pa.float32()),
+        2,
+        mask=pa.array([False, True, True, False]),
+    )
+    model = KMeans(2, metric=metric, centroids=torch.eye(2), device="cpu")
+
+    assert model.transform(vectors.slice(1)).tolist() == [-1, -1, 1]
+    assert model.transform(vectors.slice(1, 2)).tolist() == [-1, -1]
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_kmeans_transform_sliced_arrow_vectors(as_tensor):
     data = np.arange(80, dtype=np.float32).reshape(10, 8)
-    fsl = pa.FixedSizeListArray.from_arrays(pa.array(data.reshape(-1)), 8)
+    if as_tensor:
+        vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(data)
+    else:
+        vectors = pa.FixedSizeListArray.from_arrays(pa.array(data.reshape(-1)), 8)
     kmeans = KMeans(3, centroids=torch.from_numpy(data[[0, 4, 8]]), device="cpu")
 
     expected = kmeans.transform(torch.from_numpy(data[4:7]))
     assert len(expected) == 3
-    assert torch.equal(kmeans.transform(fsl.slice(4, 3)), expected)
+    assert torch.equal(kmeans.transform(vectors.slice(4, 3)), expected)
+
+
+@pytest.mark.parametrize("shape, values", [([2, 2], [[1, 2, 3, 4]]), ([2], [None])])
+def test_kmeans_transform_rejects_matrix_or_null_tensor(shape, values):
+    dtype = pa.fixed_shape_tensor(pa.float32(), shape)
+    vectors = pa.FixedShapeTensorArray.from_storage(
+        dtype, pa.array(values, type=dtype.storage_type)
+    )
+    model = KMeans(2, centroids=torch.eye(2), device="cpu")
+    with pytest.raises(ValueError, match="non-null vectors"):
+        model.transform(vectors)
+
+
+def test_kmeans_rejects_unsupported_initialization():
+    data = torch.tensor([[0.0], [1.0]])
+    model = KMeans(2, init="kmeans++", max_iters=1, device="cpu")
+    with pytest.raises(ValueError, match=r"kmeans\+\+.*random"):
+        model.fit(data)
 
 
 def test_kmeans_random_init_is_seeded():

@@ -4,9 +4,10 @@
 use crate::fragment::generate_random_filename;
 use crate::{Table, WriteParams, WriteSeedHook};
 use bytes::Bytes;
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageInfo as DecPageInfo};
-use lance_file::reader::FileReader as LFReader;
+use lance_file::reader::{CachedFileMetadata, FileReader as LFReader};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions as file_versions;
 use lance_file::writer::{FileWriter, FileWriterOptions};
@@ -18,8 +19,72 @@ use prost_types::Any;
 
 pub(super) mod seed_carry;
 use seed_carry::{OutputSeed, OutputSeedAccumulator};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
+
+pub(super) struct BinaryCopyInput {
+    pub(super) scheduler: FileScheduler,
+    pub(super) metadata: CachedFileMetadata,
+}
+
+impl BinaryCopyInput {
+    pub(super) async fn open(dataset: &Table, file: &DataFile) -> Result<Self> {
+        let (store, path) = dataset.view().resolve_data_file_location(file).await?;
+        let scan = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let scheduler = scan
+            .open_file_with_priority(&path, 0, &file.file_size_bytes)
+            .await?;
+        let metadata = LFReader::read_all_metadata(&scheduler).await?;
+        Ok(Self {
+            scheduler,
+            metadata,
+        })
+    }
+}
+
+/// Preflight and copy visit the same borrowed files in order. Keep the reader
+/// with its metadata so a later open cannot pair a different object with it.
+pub(super) struct BinaryCopyInputs<'a> {
+    pub(super) fragments: &'a [Fragment],
+    buffered: VecDeque<(&'a DataFile, BinaryCopyInput)>,
+    remaining_bytes: usize,
+}
+
+impl<'a> BinaryCopyInputs<'a> {
+    pub(super) fn new(fragments: &'a [Fragment], budget: usize) -> Self {
+        Self {
+            fragments,
+            buffered: VecDeque::new(),
+            remaining_bytes: budget.min(1024 * 1024),
+        }
+    }
+
+    pub(super) fn retain(&mut self, file: &'a DataFile, input: BinaryCopyInput) {
+        // Each retained reader also keeps a scan scheduler alive. Bound both
+        // their count and the estimated bytes per task, independent of fan-in.
+        const MAX_READERS: usize = 16;
+        let size = input.metadata.file_size_bytes;
+        // open_with_size_u64 buffers a complete object up to one block.
+        // A ranged reader could fetch pages from a later object generation.
+        if self.buffered.len() >= MAX_READERS
+            || size > self.remaining_bytes as u64
+            || size > input.scheduler.block_size()
+        {
+            return;
+        }
+        // The whole GET body can be larger than the cached file size.
+        let bytes = input
+            .scheduler
+            .reader()
+            .deep_size_of()
+            .saturating_add(input.metadata.deep_size_of());
+        if bytes <= self.remaining_bytes {
+            self.remaining_bytes -= bytes;
+            self.buffered.push_back((file, input));
+        }
+    }
+}
 
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -196,19 +261,20 @@ async fn finalize_current_output_file(
 ///
 /// Parameters:
 /// - `dataset`: target dataset (for storage/config and schema).
-/// - `fragments`: fragments to merge via binary copy (assumed consistent versions).
+/// - `inputs`: validated fragments and any fully buffered source files.
 /// - `params`: write parameters (uses `max_rows_per_file`).
 /// - `read_batch_bytes_opt`: optional I/O batch size when coalescing page reads.
 #[allow(clippy::too_many_arguments)]
-pub async fn rewrite_files_binary_copy(
+pub(super) async fn rewrite_files_binary_copy(
     version: ConcreteFileVersion,
     dataset: &Table,
-    fragments: &[Fragment],
+    mut inputs: BinaryCopyInputs<'_>,
     params: &WriteParams,
     read_batch_bytes_opt: Option<usize>,
     col_buffer_batch_bytes_opt: Option<usize>,
     seed_hook: Option<&dyn WriteSeedHook>,
 ) -> Result<Vec<Fragment>> {
+    let fragments = inputs.fragments;
     if fragments.is_empty() || fragments.iter().any(|fragment| fragment.files.is_empty()) {
         return Err(Error::invalid_input(
             "binary copy requires at least one data file",
@@ -261,15 +327,16 @@ pub async fn rewrite_files_binary_copy(
     // Visit each fragment and all of its data files (a fragment may contain multiple files)
     for frag in fragments.iter() {
         for df in frag.files.iter() {
-            let (object_store, full_path) = dataset.view().resolve_data_file_location(df).await?;
-            let scan_scheduler = ScanScheduler::new(
-                object_store.clone(),
-                SchedulerConfig::max_bandwidth(&object_store),
-            );
-            let file_scheduler = scan_scheduler
-                .open_file_with_priority(&full_path, 0, &df.file_size_bytes)
-                .await?;
-            let file_meta = LFReader::read_all_metadata(&file_scheduler).await?;
+            let BinaryCopyInput {
+                scheduler: file_scheduler,
+                metadata: file_meta,
+            } = match inputs
+                .buffered
+                .pop_front_if(|(file, _)| std::ptr::eq(*file, df))
+            {
+                Some((_, input)) => input,
+                None => BinaryCopyInput::open(dataset, df).await?,
+            };
             let src_column_infos = file_meta.column_infos.clone();
             // Initialize current_page_table
             if current_page_table.is_empty() {

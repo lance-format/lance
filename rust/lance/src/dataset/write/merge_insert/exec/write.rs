@@ -31,6 +31,7 @@ use lance_datafusion::utils::from_datafusion_stream;
 use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
+use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
 use roaring::RoaringTreemap;
 
 use crate::dataset::blob::BlobPayloadInventory;
@@ -58,8 +59,6 @@ use crate::{
         },
     },
 };
-
-use super::apply_deletions;
 
 /// Consumers own the producer task so cancelling a merge also stops polling
 /// its source, including when the producer is waiting on a full output queue.
@@ -1393,22 +1392,24 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 None
             };
 
-            let (updated_fragments, removed_fragment_ids) =
-                match apply_deletions(&dataset, &delete_row_addrs_clone).await {
-                    Ok(result) => result,
-                    Err(e) => {
-                        // The new data files are not committed; remove them (including
-                        // ones routed to target bases) before surfacing the error.
-                        cleanup_data_fragments(
-                            &dataset.table_state.object_store,
-                            &dataset.table_state.base,
-                            cleanup_bases.as_deref(),
-                            &new_fragments,
-                        )
-                        .await;
-                        return Err(e.into());
-                    }
-                };
+            let AppliedDeletions {
+                updated_fragments,
+                removed_fragment_ids,
+            } = match apply_deletions(dataset.table_view(), &delete_row_addrs_clone).await {
+                Ok(result) => result,
+                Err(e) => {
+                    // The new data files are not committed; remove them (including
+                    // ones routed to target bases) before surfacing the error.
+                    cleanup_data_fragments(
+                        &dataset.table_state.object_store,
+                        &dataset.table_state.base,
+                        cleanup_bases.as_deref(),
+                        &new_fragments,
+                    )
+                    .await;
+                    return Err(e.into());
+                }
+            };
 
             // Step 4: Create the transaction operation
             let operation = Operation::Update {

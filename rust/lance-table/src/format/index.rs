@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZero;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -148,6 +148,36 @@ pub struct IndexMetadata {
     pub minor_version: u32,
 }
 
+/// Capabilities of an index details type inspected by table-layer maintenance
+/// and feature flags without opening index files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexDetailsCapabilities {
+    /// Minimum `index_version` at which segments store physical row addresses
+    /// instead of stable row IDs. `None` fails closed for address-domain checks.
+    pub row_address_version: Option<i32>,
+    /// Whether segments at or above `row_address_version` support eager remapping
+    /// in place during compaction/rewrite.
+    pub supports_eager_remap: bool,
+}
+
+static PLUGIN_CAPABILITIES_LOOKUP: OnceLock<fn(&str) -> Option<IndexDetailsCapabilities>> =
+    OnceLock::new();
+
+/// Register a capability resolver for index details types known to the plugin
+/// registry without duplicating plugin lists in [`IndexDetailsType`].
+#[doc(hidden)]
+pub fn register_plugin_details_capabilities_lookup(
+    lookup: fn(&str) -> Option<IndexDetailsCapabilities>,
+) {
+    let _ = PLUGIN_CAPABILITIES_LOOKUP.set(lookup);
+}
+
+fn plugin_details_capabilities(type_url: &str) -> Option<IndexDetailsCapabilities> {
+    PLUGIN_CAPABILITIES_LOOKUP
+        .get()
+        .and_then(|lookup| lookup(type_url))
+}
+
 /// Built-in index details identities used by readers and rewrite operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndexDetailsType {
@@ -239,6 +269,31 @@ impl IndexDetailsType {
             Vector => None,
         }
     }
+
+    fn supports_eager_remap(self) -> bool {
+        matches!(
+            self,
+            Self::BTree
+                | Self::Bitmap
+                | Self::Fm
+                | Self::LabelList
+                | Self::ListElement
+                | Self::NGram
+                | Self::RTree
+                | Self::MinHashLsh
+                | Self::Inverted
+        )
+    }
+}
+
+fn details_capabilities(details: &prost_types::Any) -> Option<IndexDetailsCapabilities> {
+    if let Some(kind) = IndexDetailsType::from_url(&details.type_url) {
+        return Some(IndexDetailsCapabilities {
+            row_address_version: kind.row_address_version(),
+            supports_eager_remap: kind.supports_eager_remap(),
+        });
+    }
+    plugin_details_capabilities(&details.type_url)
 }
 
 /// Extract the complete protobuf message name from an index details type URL.
@@ -273,11 +328,21 @@ fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDo
             return None;
         }
         let current = target.as_ref().unwrap_or(details);
-        let kind = IndexDetailsType::from_url(&current.type_url)?;
-        if kind != IndexDetailsType::Json || version != 0 {
+        let kind = IndexDetailsType::from_url(&current.type_url);
+        if kind != Some(IndexDetailsType::Json) || version != 0 {
+            let caps = match kind {
+                Some(kind) => IndexDetailsCapabilities {
+                    row_address_version: kind.row_address_version(),
+                    supports_eager_remap: kind.supports_eager_remap(),
+                },
+                None => plugin_details_capabilities(&current.type_url)?,
+            };
+            if kind.is_none() && caps.row_address_version.is_none() {
+                return None;
+            }
             return Some(
-                if kind
-                    .row_address_version()
+                if caps
+                    .row_address_version
                     .is_some_and(|start| version >= start)
                 {
                     RowIdDomain::Addresses
@@ -288,14 +353,17 @@ fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDo
         }
         let decoded = JsonTargetFormat::decode(current.value.as_slice()).ok()?;
         let next = decoded.target_details?;
-        let next_kind = IndexDetailsType::from_url(&next.type_url)?;
-        if next_kind == IndexDetailsType::Vector {
+        let next_kind = IndexDetailsType::from_url(&next.type_url);
+        if next_kind == Some(IndexDetailsType::Vector) {
+            return None;
+        }
+        if next_kind.is_none() && plugin_details_capabilities(&next.type_url).is_none() {
             return None;
         }
         version = i32::try_from(
             decoded
                 .target_index_version
-                .or_else(|| next_kind.legacy_json_target_version())
+                .or_else(|| next_kind.and_then(IndexDetailsType::legacy_json_target_version))
                 .unwrap_or(0),
         )
         .ok()?;
@@ -310,8 +378,8 @@ fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDo
 /// index (e.g. JSON) can classify the target index it holds, which has details and
 /// a version but no [`IndexMetadata`] of its own.
 pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i32) -> bool {
-    IndexDetailsType::from_url(&details.type_url)
-        .and_then(IndexDetailsType::row_address_version)
+    details_capabilities(details)
+        .and_then(|caps| caps.row_address_version)
         .is_some_and(|version| index_version >= version)
 }
 
@@ -409,7 +477,7 @@ impl IndexMetadata {
     /// row rewrite without remapping. Unknown plugin types must lose coverage
     /// of rewritten rows instead of being assumed to store stable row IDs.
     /// Missing details retain the historical native-index behavior.
-    pub(crate) fn can_follow_stable_row_ids(&self) -> bool {
+    pub fn can_follow_stable_row_ids(&self) -> bool {
         let Some(details) = &self.index_details else {
             return true;
         };
@@ -446,23 +514,12 @@ impl IndexMetadata {
     /// This gate recognizes those formats without opening index files.
     pub fn supports_eager_remap(&self) -> bool {
         self.index_details.as_ref().is_some_and(|details| {
-            let kind = IndexDetailsType::from_url(&details.type_url);
-            matches!(
-                kind,
-                Some(
-                    IndexDetailsType::BTree
-                        | IndexDetailsType::Bitmap
-                        | IndexDetailsType::Fm
-                        | IndexDetailsType::LabelList
-                        | IndexDetailsType::ListElement
-                        | IndexDetailsType::NGram
-                        | IndexDetailsType::RTree
-                        | IndexDetailsType::MinHashLsh
-                        | IndexDetailsType::Inverted
-                )
-            ) && kind
-                .and_then(IndexDetailsType::row_address_version)
-                .is_some_and(|version| self.index_version >= version)
+            details_capabilities(details).is_some_and(|caps| {
+                caps.supports_eager_remap
+                    && caps
+                        .row_address_version
+                        .is_some_and(|version| self.index_version >= version)
+            })
         })
     }
 

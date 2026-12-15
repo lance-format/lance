@@ -70,8 +70,8 @@ use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,
 };
 
-mod accounting;
-mod spill;
+pub(in crate::dataset) mod accounting;
+pub(in crate::dataset) mod spill;
 pub(super) use accounting::interleave_selection_workspace_bytes;
 use accounting::{
     array_range_bytes, array_range_peak_bytes, batch_row_bytes, check_legacy_v1_hash_budget,
@@ -85,6 +85,7 @@ use accounting::{null_output_row_bytes, selection_workspace_bytes};
 use spill::{
     build_stage6_runtime_env, maybe_trim_allocator_after_wide_chunk,
     release_new_fragment_data_files_page_cache, release_spill_file_page_cache_async,
+    should_sync_dirty_page_cache,
 };
 
 /// Row count used by scans, DataFusion operators, and the fragment updater.
@@ -96,7 +97,7 @@ const MIN_CGROUP_POOL_SIZE: u64 = 32 * 1024 * 1024;
 /// Estimated per-row heap and bucket overhead inside `HashJoiner`'s
 /// `DashMap<OwnedRow, (usize, usize)>` (separate `Box<[u8]>` allocation per key,
 /// key/value slot, and hashbrown load/resize slack).
-const HASH_JOINER_ROW_OVERHEAD_BYTES: usize = 112;
+pub(in crate::dataset) const HASH_JOINER_ROW_OVERHEAD_BYTES: usize = 112;
 /// Upper bound on Auto's hash byte threshold even when a larger memory pool is configured.
 const DEFAULT_MAX_HASH_BYTES_CAP: usize = 1024 * 1024 * 1024;
 /// Upper bound for each sort's non-spillable merge reservation.
@@ -137,7 +138,7 @@ pub(super) struct MergeJoinOptions {
 ///
 /// Under constrained cgroups (`< 2 GiB`), scales down to `limit / 4` clamped to `[32 MiB, 256 MiB]`
 /// so default `Dataset::merge` survives tight containers without manual `LANCE_MEM_POOL_SIZE` tuning.
-fn cgroup_default_pool_size(cgroup_limit: Option<u64>) -> u64 {
+pub(in crate::dataset) fn cgroup_default_pool_size(cgroup_limit: Option<u64>) -> u64 {
     match constrained_cgroup_limit_bytes(cgroup_limit) {
         Some(limit) => (limit / 4).clamp(
             MIN_CGROUP_POOL_SIZE,
@@ -210,13 +211,13 @@ enum LocalStreamStorage {
     },
 }
 
-struct LocalMaterializedStream {
+pub(in crate::dataset) struct LocalMaterializedStream {
     schema: SchemaRef,
     storage: LocalStreamStorage,
 }
 
 impl LocalMaterializedStream {
-    fn into_stream(self) -> DataFusionResult<SendableRecordBatchStream> {
+    pub(in crate::dataset) fn into_stream(self) -> DataFusionResult<SendableRecordBatchStream> {
         let schema = self.schema;
         match self.storage {
             LocalStreamStorage::Memory(batches) => {
@@ -270,12 +271,12 @@ impl LocalMaterializedStream {
     }
 }
 
-struct SplitRhsResult {
-    narrow_keys: LocalMaterializedStream,
-    payloads: LocalMaterializedStream,
-    max_payload_row_bytes: usize,
-    narrow_metrics: ExecutionPlanMetricsSet,
-    payload_metrics: ExecutionPlanMetricsSet,
+pub(in crate::dataset) struct SplitRhsResult {
+    pub(in crate::dataset) narrow_keys: LocalMaterializedStream,
+    pub(in crate::dataset) payloads: LocalMaterializedStream,
+    pub(in crate::dataset) max_payload_row_bytes: usize,
+    pub(in crate::dataset) narrow_metrics: ExecutionPlanMetricsSet,
+    pub(in crate::dataset) payload_metrics: ExecutionPlanMetricsSet,
 }
 
 enum MergeTarget<'a> {
@@ -953,6 +954,7 @@ async fn merge_single_fragment_hash(
                 fragment,
                 &updated_fragment,
                 fragment_bytes_written,
+                should_sync_dirty_page_cache(Some(pool_size)),
             )
             .await;
             Ok(updated_fragment)
@@ -1099,6 +1101,7 @@ async fn run_external_merge_inner(
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     // Stage 2: Single-pass lazy slicing & split RHS materialization.
+    let sync_dirty = should_sync_dirty_page_cache(Some(pool_size));
     let SplitRhsResult {
         narrow_keys,
         payloads,
@@ -1114,6 +1117,7 @@ async fn run_external_merge_inner(
         task_context.runtime_env(),
         input_batch_cap,
         materialization_memory_limit,
+        sync_dirty,
     )
     .await?;
 
@@ -1290,8 +1294,11 @@ async fn run_external_merge_inner(
     })?;
     let flush_interval_bytes =
         materialization_memory_limit.clamp(16 * 1024 * 1024, 32 * 1024 * 1024);
-    let stage6_runtime =
-        build_stage6_runtime_env(&task_context.runtime_env(), flush_interval_bytes)?;
+    let stage6_runtime = build_stage6_runtime_env(
+        &task_context.runtime_env(),
+        flush_interval_bytes,
+        sync_dirty,
+    )?;
     let wide_sort_task_context = SessionStateBuilder::new_from_existing(wide_sort_state)
         .with_runtime_env(stage6_runtime)
         .build()
@@ -1511,6 +1518,7 @@ async fn write_fragment_external(
                 fragment,
                 &updated_fragment,
                 fragment_bytes_written,
+                should_sync_dirty_page_cache(Some(pool_size)),
             )
             .await;
             Ok(updated_fragment)
@@ -1668,7 +1676,7 @@ pub(super) fn compact_key_dictionaries(array: ArrayRef) -> Result<ArrayRef> {
     }
 }
 
-fn encode_key_column(column: &ArrayRef) -> Result<ArrayRef> {
+pub(in crate::dataset) fn encode_key_column(column: &ArrayRef) -> Result<ArrayRef> {
     let column = compact_key_dictionaries(column.clone())?;
     let converter = RowConverter::new(vec![SortField::new(column.data_type().clone())])?;
     let rows = converter.convert_columns(std::slice::from_ref(&column))?;
@@ -1683,7 +1691,7 @@ fn encode_key_column(column: &ArrayRef) -> Result<ArrayRef> {
 /// Lazily slices each incoming RHS batch one piece at a time (never allocating a `Vec` of all
 /// slices simultaneously) and splits it into narrow encoded keys + wide payload spill buffers.
 #[allow(clippy::too_many_arguments)]
-async fn materialize_split_rhs_stream(
+pub(in crate::dataset) async fn materialize_split_rhs_stream(
     mut right_stream: SendableRecordBatchStream,
     right_key_index: usize,
     payload_indices: &[usize],
@@ -1692,6 +1700,7 @@ async fn materialize_split_rhs_stream(
     runtime: Arc<RuntimeEnv>,
     input_batch_cap: usize,
     materialization_memory_limit: usize,
+    sync_dirty: bool,
 ) -> Result<SplitRhsResult> {
     let right_schema = right_stream.schema();
     let narrow_schema = Arc::new(ArrowSchema::new(vec![
@@ -1736,7 +1745,7 @@ async fn materialize_split_rhs_stream(
                 }
                 if $is_spilled && $spill_chunk_bytes >= spill_roll_bytes {
                     if let Some(finished) = $spill_file.finish()? {
-                        release_spill_file_page_cache_async(finished.clone()).await;
+                        release_spill_file_page_cache_async(finished.clone(), sync_dirty).await;
                         $spill_files.push_back(finished);
                     }
                     $spill_file = $spill_manager.create_in_progress_file($desc)?;
@@ -1862,7 +1871,7 @@ async fn materialize_split_rhs_stream(
 
     let narrow_storage = if narrow_is_spilled {
         if let Some(file) = narrow_spill_file.finish()? {
-            release_spill_file_page_cache_async(file.clone()).await;
+            release_spill_file_page_cache_async(file.clone(), sync_dirty).await;
             narrow_spill_files.push_back(file);
         }
         if narrow_spill_files.is_empty() {
@@ -1878,7 +1887,7 @@ async fn materialize_split_rhs_stream(
     };
     let payload_storage = if payload_is_spilled {
         if let Some(file) = payload_spill_file.finish()? {
-            release_spill_file_page_cache_async(file.clone()).await;
+            release_spill_file_page_cache_async(file.clone(), sync_dirty).await;
             payload_spill_files.push_back(file);
         }
         if payload_spill_files.is_empty() {

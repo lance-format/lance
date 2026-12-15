@@ -38,10 +38,16 @@ struct HeadBarrier {
 }
 
 #[derive(Debug)]
-struct RangeBarrier {
-    start: u64,
+struct GetBarrier {
+    request: HeldGet,
     started: oneshot::Sender<()>,
     resume: oneshot::Receiver<bool>,
+}
+
+#[derive(Debug)]
+enum HeldGet {
+    RangeStart(u64),
+    FullObject(Path),
 }
 
 /// Knobs controlling injected failures, shared with the test.
@@ -72,7 +78,7 @@ pub struct FailControls {
     /// Every location read through this store.
     get_paths: StdMutex<Vec<String>>,
     next_head: StdMutex<Option<HeadBarrier>>,
-    range_barriers: StdMutex<Vec<RangeBarrier>>,
+    get_barriers: StdMutex<Vec<GetBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
     /// Hold only writes to the selected object path until released.
@@ -128,7 +134,7 @@ impl FailControls {
         }
         if self
             .sstable_put_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
             return Err(object_store::Error::Generic {
@@ -222,10 +228,21 @@ impl FailControls {
         &self,
         start: u64,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::RangeStart(start))
+    }
+
+    pub(crate) fn hold_next_full_get(
+        &self,
+        path: Path,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::FullObject(path))
+    }
+
+    fn hold_get(&self, request: HeldGet) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         let (started, entered) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        self.range_barriers.lock().unwrap().push(RangeBarrier {
-            start,
+        self.get_barriers.lock().unwrap().push(GetBarrier {
+            request,
             started,
             resume,
         });
@@ -384,12 +401,18 @@ impl OSObjectStore for FailingObjectStore {
                 let _ = barrier.resume.await;
             }
         }
-        if let Some(GetRange::Bounded(range)) = &options.range {
+        if !options.head {
             let barrier = {
-                let mut barriers = self.controls.range_barriers.lock().unwrap();
+                let mut barriers = self.controls.get_barriers.lock().unwrap();
                 barriers
                     .iter()
-                    .position(|barrier| barrier.start == range.start)
+                    .position(|barrier| match (&barrier.request, &options.range) {
+                        (HeldGet::RangeStart(start), Some(GetRange::Bounded(range))) => {
+                            *start == range.start
+                        }
+                        (HeldGet::FullObject(path), None) => path == location,
+                        _ => false,
+                    })
                     .map(|position| barriers.swap_remove(position))
             };
             if let Some(barrier) = barrier {

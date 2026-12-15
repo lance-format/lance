@@ -32,6 +32,7 @@ use lance_arrow::{
 use lance_core::datatypes::{
     Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
+    format_field_path_minimal,
 };
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::constants::{
@@ -47,6 +48,7 @@ use lance_table::format::{
     Fragment, apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID,
     plan_metadata_alter_columns,
 };
+use lance_table::system_index::mem_wal::UnsupportedSchemaChange;
 
 pub use lance_table::format::ColumnAlteration;
 
@@ -221,7 +223,7 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
     }
 
     // An overlay only shadows a base value on read; the base file keeps it.
-    if let Some(base) = overlaid_fragments_without_overlays(dataset)? {
+    if let Some(base) = overlaid_fragments_without_overlays(dataset) {
         let mut null_in_base = false;
         scan_with_deleted_rows(&base, path, |column, _| {
             null_in_base |= column.null_count() > 0;
@@ -270,7 +272,7 @@ async fn has_unmasked_null(dataset: &Dataset, field: &Field, path: &str) -> Resu
 
 /// A view of `dataset` holding only its fragments that carry overlays, with the
 /// overlays removed, or `None` when no fragment carries one.
-fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Result<Option<Dataset>> {
+fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Option<Dataset> {
     let fragments: Vec<Fragment> = dataset
         .manifest
         .fragments
@@ -282,11 +284,11 @@ fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Result<Option<Datas
         })
         .collect();
     if fragments.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.fragments = Arc::new(fragments);
-    dataset.with_manifest_view(Arc::new(manifest)).map(Some)
+    Some(dataset.with_manifest_view(Arc::new(manifest)))
 }
 
 /// Scan `path`, deleted rows included, and hand each batch's column and row ids to `f`.
@@ -538,7 +540,14 @@ pub(super) async fn add_columns_to_fragments(
             };
             let mapper = Box::new(mapper);
 
-            let read_columns = Some(read_schema.field_names().into_iter().cloned().collect());
+            // The updater takes field paths, so quote names that contain a backtick.
+            let read_columns = Some(
+                read_schema
+                    .field_names()
+                    .into_iter()
+                    .map(|name| format_field_path_minimal(&[name]))
+                    .collect(),
+            );
             let result =
                 add_columns_impl(fragments, read_columns, mapper, batch_size, None, None).await?;
             Ok((output_schema, result.fragments, result.fragments_to_cleanup))
@@ -676,40 +685,19 @@ pub(super) async fn add_columns(
         .await
 }
 
-/// What `alter_columns` and `drop_columns` refuse on a table with a MemWAL, and
-/// why.
-///
-/// Each is a change whose meaning depends on rows the commit cannot see.
-enum Unsupported {
-    /// A cast takes a new field id, which rows still in the WAL cannot be
-    /// matched to.
-    Retype,
-    /// Tightening a column to non-null is validated against the committed
-    /// fragments, and a row still in the MemWAL is not among them. Flushing
-    /// first does not close the window: a flush covers the generations open
-    /// when it starts, and writes keep arriving into the next one, so a null
-    /// can be accepted after the check and before the commit. That row is then
-    /// in a table whose schema forbids it, and every later merge of it fails.
-    Tightening,
-    /// Writers cache the primary key by name. A writer that has not seen the
-    /// rename can send a row to the wrong shard or store values under the
-    /// wrong field ids, and nothing later repairs it.
-    RenameKey,
-    /// Every LSM read and flush hashes the primary key to tell which version
-    /// of a row is the newest. Rows still in the WAL carry the key, and once
-    /// the base table has no such column they can no longer be matched to its
-    /// rows.
-    DropKey,
-}
-
 /// Refuse `unsupported` when the table has a MemWAL attached.
 ///
 /// A table without one is unaffected: the presence of a MemWAL is the only
-/// thing this looks at.
+/// thing this looks at. The manifest build refuses the same changes, judged
+/// from the schemas, against whatever version the commit lands on; this
+/// refuses them before any data is written.
 ///
 /// Takes the decision already made rather than the request itself: a
 /// reference to it held across the await would have to be `Sync`.
-async fn reject_on_mem_wal(dataset: &Dataset, unsupported: Option<Unsupported>) -> Result<()> {
+async fn reject_on_mem_wal(
+    dataset: &Dataset,
+    unsupported: Option<UnsupportedSchemaChange>,
+) -> Result<()> {
     let Some(unsupported) = unsupported else {
         return Ok(());
     };
@@ -717,28 +705,7 @@ async fn reject_on_mem_wal(dataset: &Dataset, unsupported: Option<Unsupported>) 
         return Ok(());
     }
 
-    Err(Error::invalid_input(match unsupported {
-        Unsupported::Retype => {
-            "cannot change a column's type on a table with a MemWAL attached: a cast takes a \
-             new field id, which rows still in the WAL cannot be matched to. Drop the MemWAL, \
-             or add a column of the new type and backfill it."
-        }
-        Unsupported::Tightening => {
-            "cannot make a column non-nullable on a table with a MemWAL attached: the check \
-             runs against the base table, and a write admitted into the WAL while it runs is \
-             not there to be checked. Drop the MemWAL first."
-        }
-        Unsupported::RenameKey => {
-            "cannot rename a primary key column on a table with a MemWAL attached: the key is \
-             how a writer identifies a row, and one that has not yet seen the new name reads \
-             the same batch differently. Drop the MemWAL first."
-        }
-        Unsupported::DropKey => {
-            "cannot drop a primary key column on a table with a MemWAL attached: the key is \
-             how rows still in the WAL are matched to rows in the base table. Drop the MemWAL \
-             first."
-        }
-    }))
+    Err(Error::invalid_input(unsupported.message()))
 }
 
 /// Whether `transforms` gives every row the same null.
@@ -1200,7 +1167,7 @@ pub(super) async fn alter_columns(
     alterations: &[ColumnAlteration],
 ) -> Result<()> {
     let unsupported = if alterations.iter().any(|a| a.data_type.is_some()) {
-        Some(Unsupported::Retype)
+        Some(UnsupportedSchemaChange::Retype)
     } else if alterations.iter().any(|a| {
         // Only a column that can currently hold a null is being tightened.
         // Restating `nullable: false` on one that already forbids them asks
@@ -1211,7 +1178,7 @@ pub(super) async fn alter_columns(
                 .field(&a.path)
                 .is_none_or(|field| field.nullable)
     }) {
-        Some(Unsupported::Tightening)
+        Some(UnsupportedSchemaChange::Tightening)
     } else if alterations.iter().any(|a| {
         a.rename.is_some()
             && dataset
@@ -1219,7 +1186,7 @@ pub(super) async fn alter_columns(
                 .field(&a.path)
                 .is_some_and(|field| field.is_unenforced_primary_key())
     }) {
-        Some(Unsupported::RenameKey)
+        Some(UnsupportedSchemaChange::RenameKey)
     } else {
         None
     };
@@ -1573,7 +1540,11 @@ pub(super) async fn drop_columns(dataset: &mut Dataset, columns: &[&str]) -> Res
         .unenforced_primary_key()
         .iter()
         .any(|key| new_schema.field_by_id(key.id).is_none());
-    reject_on_mem_wal(dataset, drops_key.then_some(Unsupported::DropKey)).await?;
+    reject_on_mem_wal(
+        dataset,
+        drops_key.then_some(UnsupportedSchemaChange::DropKey),
+    )
+    .await?;
 
     let transaction = Transaction::new(
         dataset.manifest.version,
@@ -2522,6 +2493,43 @@ mod test {
             "{err}"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_add_columns_sql_reads_literal_column_names() -> Result<()> {
+        let batch = arrow_array::record_batch!(
+            ("a`b", Int64, [1, 2, 3, 4]),
+            ("`c`", Int64, [10, 20, 30, 40])
+        )?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "total".into(),
+                    "`a``b` + ```c```".into(),
+                )]),
+                None,
+                None,
+            )
+            .await?;
+
+        let actual = dataset.scan().try_into_batch().await?;
+        let expected = arrow_array::record_batch!(
+            ("a`b", Int64, [1, 2, 3, 4]),
+            ("`c`", Int64, [10, 20, 30, 40]),
+            ("total", Int64, [11, 22, 33, 44])
+        )?;
+        assert_eq!(actual, expected);
         Ok(())
     }
 

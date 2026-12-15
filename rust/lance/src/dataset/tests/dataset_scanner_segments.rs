@@ -1809,9 +1809,10 @@ async fn test_vector_search_fragment_batch(
         scan.with_row_id_prefilter(RowAddrMask::from_allowed(allowed));
     }
     let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(plan.contains("ANNIvfBatch"), !has_mask, "{plan}");
     assert_eq!(
-        plan.contains("ANNIvfBatch"),
-        is_fast || fully_covered,
+        plan.contains("KNNVectorDistance: queries=2"),
+        !is_fast && !fully_covered,
         "{plan}"
     );
     let batch = scan.try_into_batch().await.unwrap();

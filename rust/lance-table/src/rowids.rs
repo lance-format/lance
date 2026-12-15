@@ -442,6 +442,23 @@ impl RowIdSequence {
 
     /// Delete row ids by position.
     pub fn mask(&mut self, positions: impl IntoIterator<Item = u32>) -> Result<()> {
+        if let [segment] = self.0.as_mut_slice() {
+            // The physical offset starts at zero. Collecting the accepted
+            // prefix directly can reuse an owned input vector's allocation.
+            let cutoff = segment.len() as u32;
+            let local_positions: Vec<_> = positions
+                .into_iter()
+                .take_while(|&position| position < cutoff)
+                .collect();
+            if !local_positions.is_empty() {
+                segment.mask(&local_positions);
+            }
+            if segment.is_empty() {
+                self.0.clear();
+            }
+            return Ok(());
+        }
+
         let mut local_positions = Vec::new();
         let mut positions_iter = positions.into_iter();
         let mut curr_position = positions_iter.next();
@@ -1775,6 +1792,43 @@ mod test {
         sequence.mask(0..sequence.len() as u32).unwrap();
         let expected = RowIdSequence(vec![]);
         assert_eq!(sequence, expected);
+    }
+
+    #[test]
+    fn single_segment_mask_keeps_physical_order_and_encoding() {
+        const ROWS: u32 = 3 * 65_536;
+        const FIRST_ID: u64 = 100;
+        let removed = |offset| offset % 11 == 0 || matches!(offset, 65_535 | 65_536);
+        let offsets: Vec<_> = (0..ROWS).filter(|&offset| removed(offset)).collect();
+        let expected: Vec<_> = (0..ROWS)
+            .filter(|&offset| !removed(offset))
+            .map(|offset| FIRST_ID + u64::from(offset))
+            .collect();
+
+        let mut sequence = RowIdSequence::from(FIRST_ID..FIRST_ID + u64::from(ROWS));
+        sequence.mask(offsets).unwrap();
+        assert!(sequence.iter().eq(expected.iter().copied()));
+        assert_eq!(
+            write_row_ids(&sequence),
+            write_row_ids(&RowIdSequence::from(expected.as_slice()))
+        );
+    }
+
+    #[test]
+    fn single_segment_mask_consumes_only_through_the_cutoff() {
+        for (mut sequence, input, expected, consumed) in [
+            (RowIdSequence::new(), [0, 1, 0], vec![], 1),
+            (RowIdSequence::from(7..7), [0, 1, 0], vec![], 1),
+            (RowIdSequence::from(7..9), [0, 1, 2], vec![], 3),
+            (RowIdSequence::from(7..10), [1, 3, 2], vec![7, 9], 2),
+        ] {
+            let mut read_count = 0;
+            sequence
+                .mask(input.into_iter().inspect(|_| read_count += 1))
+                .unwrap();
+            assert!(sequence.iter().eq(expected));
+            assert_eq!(read_count, consumed);
+        }
     }
 
     #[test]

@@ -887,9 +887,8 @@ impl KNNVectorDistanceExec {
         } = config;
         let query_dim = query.len() / query_count;
         let needs_slim_batch = stored_schema.fields().iter().any(|f| f.name() != ROW_ID);
-        let mut heaps = (0..query_count)
-            .map(|_| BinaryHeap::<BatchKnnCandidate>::with_capacity(k))
-            .collect::<Vec<_>>();
+        // k can exceed the number of rows in the entire scan.
+        let mut heaps = vec![BinaryHeap::<BatchKnnCandidate>::new(); query_count];
         let mut input = input;
 
         while let Some(batch) = input.next().await {
@@ -4228,6 +4227,8 @@ impl ExecutionPlan for MultivectorScoringExec {
         let k = self.query.k;
         let refactor = self.query.refine_factor.unwrap_or(1) as usize;
         let num_queries = self.inputs.len() as f32;
+        let lower_bound = self.query.lower_bound;
+        let upper_bound = self.query.upper_bound;
         let stream = stream::once(async move {
             // at most, we will have k * refine_factor results for each query
             let mut results = HashMap::with_capacity(k * refactor);
@@ -4252,12 +4253,17 @@ impl ExecutionPlan for MultivectorScoringExec {
                 missed_sim_sum += min_sim;
             }
 
-            let (row_ids, sims): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-            let dists = sims
+            let (dists, row_ids): (Vec<_>, Vec<_>) = results
                 .into_iter()
-                // it's similarity, so we need to convert it back to distance
-                .map(|sim| num_queries - sim)
-                .collect::<Vec<_>>();
+                .filter_map(|(row_id, sim)| {
+                    // it's similarity, so we need to convert it back to distance
+                    let dist = num_queries - sim;
+                    let in_range = !dist.is_nan()
+                        && lower_bound.is_none_or(|lower| dist >= lower)
+                        && upper_bound.is_none_or(|upper| dist < upper);
+                    in_range.then_some((dist, row_id))
+                })
+                .unzip();
             let row_ids = UInt64Array::from(row_ids);
             let dists = Float32Array::from(dists);
             let batch = RecordBatch::try_new(

@@ -40,7 +40,7 @@ metrics = { workspace = true, optional = true }
 moka.workspace = true
 pin-project.workspace = true
 prost.workspace = true
-quick-xml = { workspace = true, optional = true }
+quick-xml = { workspace = true, features = ["serialize"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time"] }
@@ -63,10 +63,10 @@ io-uring.workspace = true
 io-uring = { workspace = true, features = ["bindgen"] }
 
 [target.'cfg(target_family = "unix")'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["dir", "fs"] }
+nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
 [target.'cfg(target_family = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 serde_json.workspace = true

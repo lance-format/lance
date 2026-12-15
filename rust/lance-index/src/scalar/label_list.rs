@@ -7,6 +7,7 @@ use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_addrs_tree_map_async};
 use std::{
     any::Any,
+    collections::HashSet,
     fmt::Debug,
     sync::{Arc, Mutex},
 };
@@ -49,11 +50,14 @@ use super::{
 };
 use super::{BuiltinIndexType, SargableQuery, ScalarIndexParams};
 use super::{MetricsCollector, SearchResult};
+use crate::metrics::reserve_index_load;
 use crate::pbold;
 use crate::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+#[cfg(test)]
+use crate::scalar::bitmap::new_bitmap_batch_writer;
 use crate::scalar::bitmap::{
     BitmapIndexState, OldSegment, PostingRemap, build_index_map, merge_index_maps,
-    merge_source_entry_count, new_bitmap_batch_writer, remap_index_map,
+    merge_source_entry_count, new_bounded_bitmap_batch_writer, remap_index_map,
 };
 use crate::scalar::expression::{LabelListQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
@@ -66,6 +70,10 @@ use crate::{Index, IndexType};
 pub const BITMAP_LOOKUP_NAME: &str = "bitmap_page_lookup.lance";
 pub const LABEL_LIST_NULLS_METADATA_KEY: &str = "lance:label_list_nulls";
 pub const LABEL_LIST_NULLS_MIN_VERSION: i32 = 1;
+/// Limit speculative work on an intersection whose next posting can empty it.
+const INTERSECTION_POSTING_READS: usize = 8;
+/// A wide union can benefit from the storage scheduler's I/O parallelism.
+const UNION_POSTING_READS: usize = 64;
 /// LabelList index format version 1: the underlying bitmap stores row ids
 /// (`_rowid`). Also the version floor for list-null metadata support (see
 /// [`LABEL_LIST_NULLS_MIN_VERSION`]); row-address-domain support came later,
@@ -214,9 +222,127 @@ impl Index for LabelListIndex {
 }
 
 impl LabelListIndex {
+    fn can_resolve_labels(&self, labels: &[ScalarValue]) -> bool {
+        labels.len() > 1
+            && labels.iter().all(|value| {
+                !value.is_null() && value.data_type() == *self.values_index.value_type()
+            })
+    }
+
+    async fn search_all_labels(
+        &self,
+        labels: &[ScalarValue],
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
+        if !self.can_resolve_labels(labels) {
+            return self
+                .set_intersection(self.search_values(labels, metrics), labels.len() == 1)
+                .await;
+        }
+
+        // An absent key rules out every positive match in this segment.
+        // Resolve all keys before loading any posting. The caller adds NULL lists.
+        let offsets: Option<Vec<_>> = labels
+            .iter()
+            .map(|value| {
+                self.values_index
+                    .bitmap_offset(&OrderableScalarValue(value.clone()))
+            })
+            .collect();
+        let Some(offsets) = offsets else {
+            return Ok(NullableRowAddrSet::empty());
+        };
+
+        // Keep the first two reads serial, so a disjoint pair doesn't open a
+        // window of speculative reads. The initial posting can also be empty.
+        let mut result = self
+            .values_index
+            .search_exact_at(offsets[0], metrics, true)
+            .await?;
+        if !result.is_empty() {
+            result &= &self
+                .values_index
+                .search_exact_at(offsets[1], metrics, true)
+                .await?;
+        }
+        if result.is_empty() || offsets.len() == 2 {
+            return Ok(result);
+        }
+
+        let mut seen = HashSet::from([offsets[0], offsets[1]]);
+        let remaining: Vec<_> = offsets[2..]
+            .iter()
+            .copied()
+            .filter(|row| seen.insert(*row))
+            .collect();
+        self.combine_label_postings(remaining, Some(result), metrics)
+            .await
+    }
+
+    async fn search_any_labels(
+        &self,
+        labels: &[ScalarValue],
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
+        if !self.can_resolve_labels(labels) {
+            return self
+                .set_union(self.search_values(labels, metrics), labels.len() == 1)
+                .await;
+        }
+        let mut offsets: Vec<_> = labels
+            .iter()
+            .filter_map(|label| {
+                self.values_index
+                    .bitmap_offset(&OrderableScalarValue(label.clone()))
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        metrics.record_comparisons(labels.len() - offsets.len());
+        self.combine_label_postings(offsets, None, metrics).await
+    }
+
+    async fn combine_label_postings(
+        &self,
+        offsets: Vec<usize>,
+        intersection: Option<NullableRowAddrSet>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
+        let cap = if intersection.is_some() {
+            INTERSECTION_POSTING_READS
+        } else {
+            UNION_POSTING_READS
+        };
+        let parallel = self
+            .values_index
+            .parallel_posting_reads(&offsets, cap, metrics)
+            .await?;
+        // Reserve one window outside all point-cache loads. If admission isn't
+        // bounded we use each point's ordinary reservation and consume serially.
+        let _window = match parallel {
+            Some((_, bytes)) => reserve_index_load(metrics, || async { Ok(bytes) }).await,
+            None => None,
+        };
+        let mut postings = futures::stream::iter(offsets)
+            .map(|row| {
+                self.values_index
+                    .search_exact_at(row, metrics, parallel.is_none())
+            })
+            .buffer_unordered(parallel.map_or(1, |(width, _)| width));
+        let Some(mut result) = intersection else {
+            return self.set_union(postings, false).await;
+        };
+        while !result.is_empty()
+            && let Some(posting) = postings.try_next().await?
+        {
+            result &= &posting;
+        }
+        Ok(result)
+    }
+
     fn search_values<'a>(
         &'a self,
-        values: &'a Vec<ScalarValue>,
+        values: &'a [ScalarValue],
         metrics: &'a dyn MetricsCollector,
     ) -> BoxStream<'a, Result<NullableRowAddrSet>> {
         futures::stream::iter(values)
@@ -232,7 +358,9 @@ impl LabelListIndex {
         mut sets: impl TryStream<Ok = NullableRowAddrSet, Error = Error> + 'a + Unpin,
         single_set: bool,
     ) -> Result<NullableRowAddrSet> {
-        let mut union_bitmap = sets.try_next().await?.unwrap();
+        let Some(mut union_bitmap) = sets.try_next().await? else {
+            return Ok(NullableRowAddrSet::empty());
+        };
         if single_set {
             return Ok(union_bitmap);
         }
@@ -278,10 +406,11 @@ impl LabelListIndex {
     ) -> Result<CreatedIndex> {
         let mut mapping = PostingRemap::new(mapping);
         let remapped_nulls = mapping.apply(&self.list_nulls).await?;
-        let mut writer = new_bitmap_batch_writer(
+        let mut writer = new_bounded_bitmap_batch_writer(
             dest_store,
             BITMAP_LOOKUP_NAME,
             self.values_index.value_type(),
+            cgroup_memory_limit_bytes(),
         )
         .await?;
         writer
@@ -437,8 +566,13 @@ impl LabelListIndex {
                 .stage_start("merge_label_list_segments", Some(entry_count), "entries")
                 .await?;
 
-            let mut writer =
-                new_bitmap_batch_writer(dest_store, BITMAP_LOOKUP_NAME, value_type).await?;
+            let mut writer = new_bounded_bitmap_batch_writer(
+                dest_store,
+                BITMAP_LOOKUP_NAME,
+                value_type,
+                cgroup_memory_limit_bytes(),
+            )
+            .await?;
             writer
                 .add_global_buffer(
                     LABEL_LIST_NULLS_METADATA_KEY.to_string(),
@@ -491,15 +625,8 @@ impl ScalarIndex for LabelListIndex {
         let query = query.as_any().downcast_ref::<LabelListQuery>().unwrap();
 
         let row_ids = match query {
-            LabelListQuery::HasAllLabels(labels) => {
-                let values_results = self.search_values(labels, metrics);
-                self.set_intersection(values_results, labels.len() == 1)
-                    .await
-            }
-            LabelListQuery::HasAnyLabel(labels) => {
-                let values_results = self.search_values(labels, metrics);
-                self.set_union(values_results, labels.len() == 1).await
-            }
+            LabelListQuery::HasAllLabels(labels) => self.search_all_labels(labels, metrics).await,
+            LabelListQuery::HasAnyLabel(labels) => self.search_any_labels(labels, metrics).await,
         }?;
         let row_ids = if !options.track_nulls() || self.list_nulls.as_ref().is_empty() {
             row_ids
@@ -1078,24 +1205,11 @@ async fn write_label_list_index(
     memory_limit: Option<u64>,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
-    // The sort is still streaming when postings start to accumulate. A flush
-    // also allocates the Arrow columns and overlaps the file encoder's cache.
-    let bitmap_buffer = memory_limit.map(|limit| (limit / 64).max(1));
-    // The lookup file has two columns with a default cache of 8 MiB each.
-    let bounded_store = if let Some(bytes) = bitmap_buffer.filter(|bytes| *bytes < (16 << 20)) {
-        match store.with_write_buffer_size(bytes) {
-            Ok(store) => Some(store),
-            Err(Error::NotSupported { .. }) => None,
-            Err(err) => return Err(err),
-        }
-    } else {
-        None
-    };
-    let store = bounded_store.as_deref().unwrap_or(store);
-    let mut writer = new_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type).await?;
-    if let Some(bytes) = bitmap_buffer {
-        writer = writer.with_max_buffered_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
-    }
+    // The sort is still streaming when postings start to accumulate. Tightening
+    // writer staging and encoder cache under small cgroups avoids overlapping peaks.
+    let mut writer =
+        new_bounded_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type, memory_limit)
+            .await?;
     build_index_map(sorted_labels, old_segments, &mut writer, ROW_ADDR).await?;
     writer
         .add_global_buffer(
@@ -1470,6 +1584,18 @@ impl ScalarIndexPlugin for LabelListIndexPlugin {
         true
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(LABEL_LIST_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -1543,7 +1669,7 @@ mod tests {
     use lance_core::utils::row_addr_remap::RowAddrRemap;
     use std::collections::BTreeMap;
 
-    use std::sync::atomic::Ordering;
+    use std::{ops::Range, sync::atomic::Ordering, time::Duration};
 
     use arrow_array::builder::{GenericListBuilder, LargeListBuilder, ListBuilder, StringBuilder};
     use arrow_schema::SchemaRef;
@@ -1551,6 +1677,7 @@ mod tests {
     use lance_core::cache::CacheCodec;
     use lance_core::utils::address::RowAddress;
     use rstest::rstest;
+    use tokio::{sync::Notify, time::timeout};
 
     use super::super::bitmap::BitmapIndexState;
     use super::super::btree::OrderableScalarValue;
@@ -1558,6 +1685,7 @@ mod tests {
     use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
     use crate::progress::NoopIndexBuildProgress;
     use crate::scalar::bitmap::test_util::{self, row_addrs};
+    use crate::scalar::{IndexReader, budget_test_util::budgeted};
     use lance_core::utils::tempfile::TempObjDir;
 
     #[rstest]
@@ -2127,6 +2255,248 @@ mod tests {
             2,
             "the search must stop after the label that empties the intersection"
         );
+    }
+
+    #[rstest]
+    #[case::missing_last(["a", "missing"])]
+    #[case::missing_first(["missing", "a"])]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_has_all_missing_key_skips_postings(#[case] labels: [&str; 2]) {
+        let rows = [
+            (0, Some(vec![Some("a".into()), None])),
+            (1, None),
+            (2, Some(vec![])),
+        ];
+        let (_dir, index) = build_label_list_segment(&rows).await;
+        let query = LabelListQuery::HasAllLabels(
+            labels
+                .map(|label| ScalarValue::Utf8(Some(label.into())))
+                .to_vec(),
+        );
+        for track_nulls in [false, true] {
+            let metrics = LocalMetricsCollector::default();
+            let SearchResult::Exact(found) = index
+                .search_with_options(
+                    &query,
+                    SearchOptions::default().with_track_nulls(track_nulls),
+                    &metrics,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("label-list search must be exact");
+            };
+            assert!(found.true_rows().is_empty());
+            assert_eq!(
+                row_addrs(found.null_rows()),
+                if track_nulls { vec![1] } else { vec![] }
+            );
+            assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_has_any_labels_unions_distinct_postings_with_a_budget() {
+        let rows = [
+            (0, Some(vec![Some("a".into()), None])),
+            (1, Some(vec![Some("b".into())])),
+            (2, Some(vec![Some("a".into()), Some("b".into())])),
+            (3, None),
+            (4, Some(vec![Some("other".into())])),
+        ];
+        let (_dir, index) = build_label_list_segment(&rows).await;
+        let query = LabelListQuery::HasAnyLabel(
+            ["b", "a", "missing", "a"]
+                .map(|label| ScalarValue::Utf8(Some(label.into())))
+                .to_vec(),
+        );
+        let (budget, metrics) = budgeted();
+        let SearchResult::Exact(found) =
+            timeout(Duration::from_secs(5), index.search(&query, &metrics))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![0, 1, 2]);
+        assert_eq!(row_addrs(found.null_rows()), vec![3]);
+        assert!(budget.stats().peak_reserved_bytes > 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_parallel_labels_release_the_read_window() {
+        use arrow_array::Int32Array;
+
+        use crate::scalar::budget_test_util::PausedBitmapLoads;
+
+        let postings = [17u64, 23].map(|row| {
+            let mut result = RowAddrTreeMap::default();
+            result.insert(row);
+            result
+        });
+        let (_directory, store) =
+            test_util::full_zip_posting_store(Arc::new(Int32Array::from(vec![7, 9])), &postings)
+                .await;
+        let paused = Arc::new(PausedBitmapLoads::new());
+        let cache = LanceCache::with_backend(paused.clone());
+        let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+        let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
+        let (budget, metrics) = budgeted();
+        let (width, charge) = index
+            .values_index
+            .parallel_posting_reads(&[0, 1], UNION_POSTING_READS, &metrics)
+            .await
+            .unwrap()
+            .expect("the native fixture must qualify for parallel reads");
+        assert_eq!(width, 2);
+        let query = LabelListQuery::HasAnyLabel(vec![7.into(), 9.into()]);
+        let mut search = Box::pin(index.search(&query, &metrics));
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("label reads completed before cancellation: {result:?}"),
+                started = paused.started.acquire_many(2) => started.unwrap().forget(),
+            }
+        })
+        .await
+        .expect("both label reads must be in flight");
+        assert_eq!(budget.reserved_bytes(), charge);
+        drop(search);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        paused.resume.add_permits(2);
+        let SearchResult::Exact(found) =
+            timeout(Duration::from_secs(5), index.search(&query, &metrics))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![17, 23]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_has_all_present_posting_error_and_cancellation_release_budget() {
+        #[derive(Clone, Copy)]
+        enum PostingRead {
+            Pause,
+            Fail,
+            Pass,
+        }
+
+        struct ControlledReader {
+            inner: Arc<dyn IndexReader>,
+            mode: Mutex<PostingRead>,
+            started: Notify,
+        }
+
+        #[async_trait]
+        impl IndexReader for ControlledReader {
+            async fn read_record_batch(&self, n: u64, size: u64) -> Result<RecordBatch> {
+                self.inner.read_record_batch(n, size).await
+            }
+            async fn estimate_read(
+                &self,
+                ranges: &[Range<usize>],
+                columns: Option<&[&str]>,
+            ) -> Result<u64> {
+                self.inner.estimate_read(ranges, columns).await
+            }
+            async fn read_range(
+                &self,
+                range: Range<usize>,
+                columns: Option<&[&str]>,
+            ) -> Result<RecordBatch> {
+                assert_eq!(columns, Some(["bitmaps"].as_slice()));
+                let mode = *self.mode.lock().unwrap();
+                match mode {
+                    PostingRead::Pause => {
+                        self.started.notify_one();
+                        std::future::pending().await
+                    }
+                    PostingRead::Fail => Err(Error::io("injected posting read failure")),
+                    PostingRead::Pass => self.inner.read_range(range, columns).await,
+                }
+            }
+            async fn num_batches(&self, size: u64) -> u32 {
+                self.inner.num_batches(size).await
+            }
+            fn num_rows(&self) -> usize {
+                self.inner.num_rows()
+            }
+            fn schema(&self) -> &lance_core::datatypes::Schema {
+                self.inner.schema()
+            }
+        }
+
+        let (_dir, store) = test_util::index_store();
+        let rows = [(0, Some(vec![Some("a".into()), Some("b".into())]))];
+        train_label_list_index(
+            sample_rows_to_stream(&rows),
+            store.as_ref(),
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        let index = LabelListIndex::load(store.clone(), None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        // Intercept the posting read itself, even if the file reader can satisfy
+        // that range from bytes it already prefetched while opening the file.
+        let reader = Arc::new(ControlledReader {
+            inner: store.open_index_file(BITMAP_LOOKUP_NAME).await.unwrap(),
+            mode: Mutex::new(PostingRead::Pause),
+            started: Notify::new(),
+        });
+        test_util::set_posting_reader(&index.values_index, reader.clone()).await;
+        let query = LabelListQuery::HasAllLabels(
+            ["a", "b"]
+                .map(|label| ScalarValue::Utf8(Some(label.into())))
+                .to_vec(),
+        );
+        let (budget, metrics) = budgeted();
+        let mut search = Box::pin(index.search(&query, &metrics));
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("posting completed before cancellation: {result:?}"),
+                _ = reader.started.notified() => {},
+            }
+        })
+        .await
+        .expect("posting did not start");
+        assert!(budget.reserved_bytes() > 0);
+        drop(search);
+        assert_eq!(budget.reserved_bytes(), 0);
+        *reader.mode.lock().unwrap() = PostingRead::Fail;
+        let failure = timeout(Duration::from_secs(5), index.search(&query, &metrics))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(failure, Error::IO { .. }), "{failure}");
+        assert!(
+            failure
+                .to_string()
+                .contains("injected posting read failure"),
+            "{failure}"
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+        *reader.mode.lock().unwrap() = PostingRead::Pass;
+        let SearchResult::Exact(found) =
+            timeout(Duration::from_secs(5), index.search(&query, &metrics))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&found.true_rows()), vec![0]);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     /// `remap` carries `list_nulls` in a global buffer written through the

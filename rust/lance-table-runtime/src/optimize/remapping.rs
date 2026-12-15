@@ -90,14 +90,14 @@ struct MissingAddrs<'a, I: Iterator<Item = u64>> {
     expected_row_addr: u64,
     current_fragment_idx: usize,
     last: Option<u64>,
-    fragments: &'a Vec<FragDigest>,
+    fragments: &'a [FragDigest],
 }
 
 impl<'a, I: Iterator<Item = u64>> MissingAddrs<'a, I> {
     /// row_addrs must be sorted in the same order in which the rows would be
     /// found by scanning fragments in the order they are presented in.
     /// fragments is not guaranteed to be sorted by id.
-    fn new(row_addrs: I, fragments: &'a Vec<FragDigest>) -> Self {
+    fn new(row_addrs: I, fragments: &'a [FragDigest]) -> Self {
         assert!(!fragments.is_empty());
         let first_frag = &fragments[0];
         Self {
@@ -153,6 +153,8 @@ impl<I: Iterator<Item = u64>> Iterator for MissingAddrs<'_, I> {
     }
 }
 
+/// Map captured rows from the source fragments in read order to the output
+/// fragments in write order. See [`transpose_row_ids_from_digest`] for an example.
 pub fn transpose_row_addrs(
     row_addrs: RoaringTreemap,
     old_fragments: &[Fragment],
@@ -163,6 +165,25 @@ pub fn transpose_row_addrs(
     transpose_row_ids_from_digest(row_addrs, &old_frag_digests, &new_frag_digests)
 }
 
+/// Map rewritten rows using fragment digests in read and write order.
+///
+/// A deleted row maps to `None`. The fragment lists preserve read and write
+/// order even when their IDs are not ascending.
+///
+/// ```
+/// use lance_core::utils::address::RowAddress;
+/// use lance_table::system_index::frag_reuse::FragDigest;
+/// use lance_table_runtime::optimize::remapping::transpose_row_ids_from_digest;
+///
+/// let old = [1, 0].map(|id| FragDigest { id, physical_rows: 1, num_deleted_rows: 0 }).to_vec();
+/// let new = [FragDigest { id: 2, physical_rows: 2, num_deleted_rows: 0 }];
+/// let address = |id, offset| u64::from(RowAddress::new_from_parts(id, offset));
+/// let captured = [address(0, 0), address(1, 0)].into_iter().collect();
+/// let mapping = transpose_row_ids_from_digest(captured, &old, &new);
+/// assert_eq!(mapping[&address(1, 0)], Some(address(2, 0)));
+/// assert_eq!(mapping[&address(0, 0)], Some(address(2, 1)));
+/// ```
+#[allow(clippy::ptr_arg, reason = "preserve the public signature")]
 pub fn transpose_row_ids_from_digest(
     row_addrs: RoaringTreemap,
     old_fragments: &Vec<FragDigest>,
@@ -187,11 +208,36 @@ pub fn transpose_row_ids_from_digest(
     // The default hasher is designed to be resistance to DoS attacks, which is
     // more than we need for this use case.
     let mut mapping: HashMap<u64, Option<u64>> = HashMap::with_capacity(expected_size);
-    mapping.extend(row_addrs.iter().zip(new_addrs));
-    MissingAddrs::new(row_addrs.into_iter(), old_fragments).for_each(|addr| {
-        mapping.insert(addr, None);
-    });
+    if old_fragments.windows(2).all(|pair| pair[0].id < pair[1].id) {
+        extend_ordered_mapping(&mut mapping, old_fragments, row_addrs.iter(), new_addrs);
+    } else {
+        // A binary copy can read fragments in caller-supplied order. Roaring
+        // groups addresses by numeric ID, so borrow each bitmap in read order.
+        let bitmaps = row_addrs.bitmaps().collect::<HashMap<_, _>>();
+        let old_addrs = old_fragments.iter().flat_map(|fragment| {
+            let fragment_id = fragment.id as u32;
+            bitmaps
+                .get(&fragment_id)
+                .into_iter()
+                .flat_map(move |bitmap| {
+                    bitmap.iter().map(move |offset| {
+                        u64::from(RowAddress::new_from_parts(fragment_id, offset))
+                    })
+                })
+        });
+        extend_ordered_mapping(&mut mapping, old_fragments, old_addrs, new_addrs);
+    }
     mapping
+}
+
+fn extend_ordered_mapping(
+    mapping: &mut HashMap<u64, Option<u64>>,
+    old_fragments: &[FragDigest],
+    old_addrs: impl Iterator<Item = u64> + Clone,
+    new_addrs: impl Iterator<Item = Option<u64>>,
+) {
+    mapping.extend(old_addrs.clone().zip(new_addrs));
+    mapping.extend(MissingAddrs::new(old_addrs, old_fragments).map(|addr| (addr, None)));
 }
 
 #[cfg(test)]
@@ -272,5 +318,33 @@ mod tests {
             .map(|(frag, offset)| RowAddress::new_from_parts(frag, offset).into())
             .collect::<Vec<u64>>();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_transpose_keeps_fragment_order_and_marks_deleted_rows() {
+        let old_fragments = [3, 1]
+            .map(|id| FragDigest {
+                id,
+                physical_rows: 2,
+                num_deleted_rows: 1,
+            })
+            .to_vec();
+        let new_fragments = [8, 7].map(|id| FragDigest {
+            id,
+            physical_rows: 1,
+            num_deleted_rows: 0,
+        });
+        let address = |id, offset| u64::from(RowAddress::new_from_parts(id, offset));
+        let row_addrs = [address(3, 1), address(1, 0)].into_iter().collect();
+        let expected = HashMap::from([
+            (address(3, 0), None),
+            (address(3, 1), Some(address(8, 0))),
+            (address(1, 0), Some(address(7, 0))),
+            (address(1, 1), None),
+        ]);
+        assert_eq!(
+            transpose_row_ids_from_digest(row_addrs, &old_fragments, &new_fragments),
+            expected
+        );
     }
 }

@@ -68,6 +68,7 @@ rustc-hash = "2.1"
 fst.workspace = true
 itertools.workspace = true
 moka.workspace = true
+metrics = { workspace = true, optional = true }
 num-traits.workspace = true
 object_store = { workspace = true }
 pin-project.workspace = true
@@ -183,8 +184,8 @@ tos = ["lance-io/tos", "lance-table-runtime/tos"]
 huggingface = ["lance-io/huggingface", "lance-table-runtime/huggingface"]
 tls-aws-lc-rs = ["lance-io/tls-aws-lc-rs"]
 tls-no-provider = ["lance-io/tls-no-provider"]
-# Publish object store and memory metrics via the `metrics` crate.
-metrics = ["lance-core/metrics", "lance-io/metrics"]
+# Publish object store, memory and cleanup metrics via the `metrics` crate.
+metrics = ["dep:metrics", "lance-core/metrics", "lance-io/metrics"]
 geo = ["dep:lance-geo", "lance-datafusion/geo"]
 # Enable slow integration tests (disabled by default in CI)
 slow_tests = []
