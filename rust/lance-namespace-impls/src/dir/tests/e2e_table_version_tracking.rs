@@ -1303,6 +1303,18 @@ async fn managed_commit_uses_registered_history(
     };
     assert_eq!(competing.version().version, 2);
 
+    let assert_stale_base = |err: lance_core::Error| {
+        assert!(
+            matches!(
+                err.find_root(),
+                lance_core::Error::IncompatibleTransaction { .. }
+            ),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("registered version 2"), "{err}");
+        assert!(message.contains("rebuild the transaction"), "{err}");
+    };
     let before = catalog.create_table_version_calls();
     match history {
         CommitHistory::Unregistered
@@ -1347,11 +1359,7 @@ async fn managed_commit_uses_registered_history(
                 wrong.read_version = 0;
             }
             let err = commit.execute(wrong).await.unwrap_err();
-            assert!(
-                matches!(err.find_root(), lance_core::Error::CommitConflict { .. }),
-                "{err}"
-            );
-            assert!(err.to_string().contains("registered version 2"), "{err}");
+            assert_stale_base(err);
             assert_eq!(catalog.create_table_version_calls(), before);
             return;
         }
@@ -1374,7 +1382,7 @@ async fn managed_commit_uses_registered_history(
                 .execute(overwrite.clone())
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("registered version 2"), "{err}");
+            assert_stale_base(err);
             assert_eq!(catalog.create_table_version_calls(), before);
             let result = CommitBuilder::new(Arc::new(writer))
                 .with_max_retries(0)
@@ -1426,7 +1434,7 @@ async fn managed_commit_uses_registered_history(
                 .unwrap();
             let (commit, staged) = stage(parent).await;
             let err = commit.execute(staged).await.unwrap_err();
-            assert!(err.to_string().contains("registered version 2"), "{err}");
+            assert_stale_base(err);
             assert_eq!(catalog.create_table_version_calls(), before);
             return;
         }
@@ -1440,7 +1448,7 @@ async fn managed_commit_uses_registered_history(
             if matches!(history, CommitHistory::OlderHandle) {
                 // The unmanaged destination holds v1, but the delete read physical v2.
                 let err = commit.execute(deletion.transaction).await.unwrap_err();
-                assert!(err.to_string().contains("registered version 2"), "{err}");
+                assert_stale_base(err);
                 assert_eq!(catalog.create_table_version_calls(), before);
                 return;
             }
@@ -1452,7 +1460,7 @@ async fn managed_commit_uses_registered_history(
                 .execute(deletion.transaction)
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("registered version 2"), "{err}");
+            assert_stale_base(err);
             assert_eq!(catalog.create_table_version_calls(), before + 1);
             return;
         }
@@ -1573,7 +1581,7 @@ async fn managed_commit_uses_registered_history(
                     .await
                     .unwrap_err()
             };
-            assert!(err.to_string().contains("registered version 2"), "{err}");
+            assert_stale_base(err);
             assert_eq!(catalog.create_table_version_calls(), before);
             return;
         }
