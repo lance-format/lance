@@ -799,6 +799,18 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     /// The metric type of this vector index.
     fn metric_type(&self) -> DistanceType;
 
+    /// Optional per-segment vector L2 norm bounds and distribution moments
+    /// persisted in the index file metadata.
+    fn vector_norm_stats(&self) -> Option<&ivf::storage::VectorNormStats> {
+        None
+    }
+
+    /// Whether this segment is a `DistanceType::Dot` index whose vectors and
+    /// IVF centroids are both certified within `1.0 ± UNIT_NORM_TOLERANCE`.
+    fn is_certified_unit_norm_dot(&self) -> bool {
+        false
+    }
+
     fn ivf_model(&self) -> &IvfModel;
     fn quantizer(&self) -> Quantizer;
     fn partition_size(&self, part_id: usize) -> usize;

@@ -84,8 +84,12 @@ pub(in crate::index::vector) enum VectorInput {
     Shuffled {
         source: RawVectorSource,
         reader: Arc<dyn ShuffleReader>,
+        norm_stats: Option<VectorNormStats>,
     },
-    Prepared(Arc<dyn ShuffleReader>),
+    Prepared {
+        reader: Arc<dyn ShuffleReader>,
+        norm_stats: Option<VectorNormStats>,
+    },
 }
 
 /// Explicit models and selected rows, retained by the caller across a retry.
@@ -206,7 +210,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 ))
                 && !matches!(
                     vectors,
-                    VectorInput::Prepared(_) | VectorInput::Shuffled { .. }
+                    VectorInput::Prepared { .. } | VectorInput::Shuffled { .. }
                 ) =>
         {
             SplitShuffleBudget::acquire().await?
@@ -223,8 +227,8 @@ pub(in crate::index::vector) async fn build_ivf_index<
     )
     .boxed()
     .await?;
-    let reader = match selected {
-        ShuffleInput::Prepared(reader) => reader,
+    let (reader, shuffled_norm_stats) = match selected {
+        ShuffleInput::Prepared { reader, norm_stats } => (reader, norm_stats),
         ShuffleInput::Vectors { data, source } => {
             let final_shuffler = if update.merges_all()
                 || (options.shuffler.is_none() && options.optimize_options.is_some())
@@ -241,7 +245,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 .as_deref()
                 .or(options.shuffler.as_deref())
                 .ok_or_else(|| Error::invalid_input("shuffler not set before shuffle data"))?;
-            let reader = shuffle_and_quantize(
+            let (reader, norm_stats) = shuffle_and_quantize(
                 options,
                 ivf,
                 quantizer,
@@ -257,11 +261,15 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 Some(source) => VectorInput::Shuffled {
                     source,
                     reader: reader.clone(),
+                    norm_stats: norm_stats.clone(),
                 },
-                None => VectorInput::Prepared(reader.clone()),
+                None => VectorInput::Prepared {
+                    reader: reader.clone(),
+                    norm_stats: norm_stats.clone(),
+                },
             };
             progress.stage_complete("shuffle").await?;
-            reader
+            (reader, norm_stats)
         }
     };
     drop(split_budget);
@@ -281,6 +289,8 @@ pub(in crate::index::vector) async fn build_ivf_index<
         ivf,
         quantizer,
         reader,
+        shuffled_norm_stats,
+        num_vectors_shuffled,
         existing_sources,
         reassign_ids,
         &update.old_partition_ids(ivf.num_partitions()),
@@ -331,7 +341,7 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
                 "IVF input was consumed; supply a new input stream before retrying",
             ));
         }
-        VectorInput::Prepared(_) => {
+        VectorInput::Prepared { .. } => {
             return Err(Error::invalid_input(
                 "automatic IVF updates require raw vectors, not a prepared shuffle",
             ));
@@ -349,7 +359,10 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
 }
 
 enum ShuffleInput {
-    Prepared(Arc<dyn ShuffleReader>),
+    Prepared {
+        reader: Arc<dyn ShuffleReader>,
+        norm_stats: Option<VectorNormStats>,
+    },
     Vectors {
         data: BatchStream,
         /// Preserve the original selection if a setter invalidates the shuffle.
@@ -368,8 +381,15 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
     split_budget: Option<&SplitShuffleBudget>,
 ) -> Result<ShuffleInput> {
     // The update retains exclusions even when its completed shuffle is reused.
-    if let VectorInput::Prepared(reader) | VectorInput::Shuffled { reader, .. } = input {
-        return Ok(ShuffleInput::Prepared(reader.clone()));
+    if let VectorInput::Prepared { reader, norm_stats }
+    | VectorInput::Shuffled {
+        reader, norm_stats, ..
+    } = input
+    {
+        return Ok(ShuffleInput::Prepared {
+            reader: reader.clone(),
+            norm_stats: norm_stats.clone(),
+        });
     }
     let reassign_ids = update.reassign_ids();
     if reassign_ids.is_empty()
@@ -382,8 +402,12 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
         *input = VectorInput::Shuffled {
             source: RawVectorSource::Empty,
             reader: reader.clone(),
+            norm_stats: None,
         };
-        return Ok(ShuffleInput::Prepared(reader));
+        return Ok(ShuffleInput::Prepared {
+            reader,
+            norm_stats: None,
+        });
     }
     if let Some(reader) = open_precomputed_partition_artifact(
         options,
@@ -404,9 +428,15 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
             .stage_start("shuffle", Some(reader.num_rows() as u64), "rows")
             .await?;
         let reader: Arc<dyn ShuffleReader> = Arc::new(reader);
-        *input = VectorInput::Prepared(reader.clone());
+        *input = VectorInput::Prepared {
+            reader: reader.clone(),
+            norm_stats: None,
+        };
         options.progress.stage_complete("shuffle").await?;
-        return Ok(ShuffleInput::Prepared(reader));
+        return Ok(ShuffleInput::Prepared {
+            reader,
+            norm_stats: None,
+        });
     }
     options
         .progress
@@ -445,7 +475,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
                 "IVF input recording has not completed",
             ));
         }
-        VectorInput::Prepared(_) | VectorInput::Shuffled { .. } => {
+        VectorInput::Prepared { .. } | VectorInput::Shuffled { .. } => {
             return Err(Error::internal("prepared IVF input was not handled"));
         }
     };
@@ -566,11 +596,14 @@ pub(super) fn select_vectors(
 /// Read both sources, build each sub-index and write the resulting partitions.
 /// The exclusion applies to old codes and graph nodes in every partition before
 /// adding newly quantized records, including rows reassigned to the same centroid.
+#[allow(clippy::too_many_arguments)]
 async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     options: &BuildOptions<'_, S, Q>,
     ivf: &IvfModel,
     quantizer: &Q,
     reader: Arc<dyn ShuffleReader>,
+    shuffled_norm_stats: Option<VectorNormStats>,
+    num_vectors_shuffled: usize,
     existing_sources: Vec<ExistingIndex>,
     reassign_ids: RoaringTreemap,
     old_partition_ids: &[Option<usize>],
@@ -582,6 +615,18 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             ivf.num_partitions(),
         )));
     }
+    let mut norm_sources: Vec<Option<VectorNormStats>> = existing_sources
+        .iter()
+        .filter(|src| src.index.num_rows() > 0)
+        .map(|src| src.index.vector_norm_stats().cloned())
+        .collect();
+    if num_vectors_shuffled > 0 {
+        norm_sources.push(shuffled_norm_stats);
+    }
+    let norm_stats_input = NormStatsMergeInput {
+        sources: norm_sources,
+        allow_exact_moments: reassign_ids.is_empty(),
+    };
     let params = options.sub_index_params.clone().ok_or_else(|| {
         Error::invalid_input("sub index params not set before building partition")
     })?;
@@ -697,7 +742,15 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             })
             .boxed()
     };
-    write_partition_stream(options, ivf, quantizer, reader.total_loss(), build_stream).await
+    write_partition_stream(
+        options,
+        ivf,
+        quantizer,
+        reader.total_loss(),
+        norm_stats_input,
+        build_stream,
+    )
+    .await
 }
 
 pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
@@ -705,6 +758,7 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
     ivf: &IvfModel,
     quantizer: &Q,
     shuffle_loss: Option<f64>,
+    norm_stats_input: NormStatsMergeInput,
     build_stream: BuildStream,
 ) -> Result<Vec<IndexFile>> {
     let target = MergeTarget {
@@ -716,6 +770,7 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
         progress: options.progress.clone(),
         shuffle_loss: Some(shuffle_loss),
         write_pipeline_depth: options.merge_write_pipeline_depth,
+        norm_stats_input,
     };
     let layout = merge_layout::<S, Q>(
         quantizer,
@@ -1261,11 +1316,13 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
     data: BatchStream,
     shuffler: &dyn Shuffler,
     split_budget: Option<Arc<SplitShuffleBudget>>,
-) -> Result<Arc<dyn ShuffleReader>> {
+) -> Result<(Arc<dyn ShuffleReader>, Option<VectorNormStats>)> {
     let code_column = quantizer.column();
+    let norm_observer =
+        (options.distance_type == DistanceType::Dot).then(|| Arc::new(NormStatsAccumulator::new()));
 
     let transformer = Arc::new(
-        lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
+        lance_index::vector::ivf::new_ivf_transformer_with_quantizer_and_observer(
             ivf.centroids
                 .clone()
                 .ok_or_else(|| Error::invalid_input("IVF centroids not set before shuffling"))?,
@@ -1273,6 +1330,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
             &options.column,
             quantizer.clone().into(),
             None,
+            norm_observer.clone(),
         )?,
     );
 
@@ -1283,9 +1341,11 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
         options.ivf_params.as_ref(),
         shuffler,
         split_budget,
+        norm_observer.clone(),
     )
     .await?;
-    Ok(match shuffle_reader {
+    let norm_stats = norm_observer.and_then(|obs| obs.finish());
+    let reader: Arc<dyn ShuffleReader> = match shuffle_reader {
         Some(reader) => reader.into(),
         None => {
             log::info!("no data to shuffle");
@@ -1296,7 +1356,8 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
                 0.0,
             ))
         }
-    })
+    };
+    Ok((reader, norm_stats))
 }
 
 pub(super) fn build_partition_fn<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
@@ -1994,7 +2055,7 @@ mod tests {
             reassign.clone(),
             None,
         )?;
-        let reader = shuffle_and_quantize(
+        let (reader, norm_stats) = shuffle_and_quantize(
             &options,
             &model(),
             &quantizer,
@@ -2009,6 +2070,8 @@ mod tests {
             &model(),
             &quantizer,
             reader,
+            norm_stats,
+            3,
             vec![source],
             reassign,
             &[Some(0), Some(1)],
@@ -3282,6 +3345,8 @@ mod tests {
             &model(),
             &FlatQuantizer::new(1, DistanceType::L2),
             Arc::new(MissingPartition),
+            None,
+            0,
             Vec::new(),
             RoaringTreemap::new(),
             &[Some(0), Some(1)],
@@ -3362,6 +3427,7 @@ mod tests {
                 None,
                 shuffler.as_ref(),
                 Some(budget),
+                None,
             );
             tokio::pin!(shuffle_fut);
             tokio::select! {

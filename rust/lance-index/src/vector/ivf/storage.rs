@@ -22,6 +22,12 @@ use crate::pb::Ivf as PbIvf;
 pub const IVF_METADATA_KEY: &str = "lance:ivf";
 pub const IVF_PARTITION_KEY: &str = "lance:ivf:partition";
 
+pub use super::norm_stats::{
+    IVF_VECTOR_NORM_STATS_KEY, NormStatsAccumulator, UNIT_NORM_TOLERANCE,
+    VECTOR_NORM_STATS_VERSION, VectorNormStats, VectorNormStatsObserver, are_centroids_unit_norm,
+    certify_unit_norm_dot, reconcile_vector_norm_stats,
+};
+
 /// Ivf Model
 #[derive(Debug, Clone, PartialEq)]
 pub struct IvfModel {

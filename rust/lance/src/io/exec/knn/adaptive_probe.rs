@@ -32,6 +32,12 @@
 
 use std::env;
 
+use arrow_array::{
+    Array,
+    cast::AsArray,
+    types::{Float16Type, Float32Type, Float64Type},
+};
+use arrow_schema::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::{Query, VectorIndex};
@@ -64,6 +70,34 @@ pub struct AutoProbePrefilterContext {
     pub segment_allowed: Option<u64>,
 }
 
+/// Index geometry hints used by adaptive probing.
+///
+/// Separate from [`AutoProbePrefilterContext`] so callers with `prefilter: None`
+/// (such as unfiltered `k <= 10_000` queries) can still supply certified
+/// per-segment geometry without altering existing prefilter structs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoProbeGeometry {
+    /// True when the segment is a `DistanceType::Dot` IVF index whose indexed
+    /// vectors and centroids are all certified unit-norm (`1.0 ± 1e-3`).
+    pub certified_unit_norm_dot: bool,
+}
+
+impl AutoProbeGeometry {
+    /// Construct geometry hints with an explicit unit-norm `Dot` certification flag.
+    pub const fn new(certified_unit_norm_dot: bool) -> Self {
+        Self {
+            certified_unit_norm_dot,
+        }
+    }
+
+    /// Set whether the segment is a certified unit-norm `Dot` IVF index.
+    pub const fn with_certified_unit_norm_dot(mut self, certified: bool) -> Self {
+        self.certified_unit_norm_dot = certified;
+        self
+    }
+}
+
 /// Compute Lance's initial IVF probe budget for `query` over ranked centroid
 /// distances (`centroid_distances` sorted ascending) without requiring an
 /// opened [`VectorIndex`].
@@ -77,7 +111,31 @@ pub fn compute_auto_probe_nprobes(
     metric: DistanceType,
     prefilter: Option<AutoProbePrefilterContext>,
 ) -> DataFusionResult<usize> {
-    let policy = AutoProbePolicy::from_env_with_context(query, metric, prefilter)?;
+    compute_auto_probe_nprobes_with_geometry(
+        query,
+        centroid_distances,
+        metric,
+        prefilter,
+        AutoProbeGeometry::default(),
+    )
+}
+
+/// Compute Lance's initial IVF probe budget for `query` over ranked centroid
+/// distances (`centroid_distances` sorted ascending) using explicit segment
+/// [`AutoProbeGeometry`] hints.
+///
+/// Returns the resolved initial probe budget clamped to
+/// `min(query.maximum_nprobes.unwrap_or(len), len)` (or `0` when
+/// `centroid_distances` is empty).
+pub fn compute_auto_probe_nprobes_with_geometry(
+    query: &Query,
+    centroid_distances: &[f32],
+    metric: DistanceType,
+    prefilter: Option<AutoProbePrefilterContext>,
+    geometry: AutoProbeGeometry,
+) -> DataFusionResult<usize> {
+    let policy =
+        AutoProbePolicy::from_env_with_context_and_geometry(query, metric, prefilter, geometry)?;
     if centroid_distances.is_empty() {
         return Ok(0);
     }
@@ -97,6 +155,13 @@ pub(super) enum AutoProbePolicy {
     Fixed,
     Legacy,
     Adaptive(AutoProbeConfig),
+    /// Certified near-unit-norm `Dot` segment aligned to `Cosine`'s calibrated
+    /// profile, with pre-resolved shipped `Dot` fallback when an individual
+    /// query has an unsupported/invalid norm or out-of-bounds best inner product.
+    AdaptiveUnitNormDot {
+        cosine: AutoProbeConfig,
+        fallback_dot: AutoProbeConfig,
+    },
     DeletionsL2(AutoProbeConfig),
 }
 
@@ -108,6 +173,7 @@ impl AutoProbePolicy {
         segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Self> {
         let metric = index.metric_type();
+        let geometry = AutoProbeGeometry::new(index.is_certified_unit_norm_dot());
         let prefilter_ctx = if query.k > PREVIOUS_CALIBRATED_K
             && query.maximum_nprobes != Some(query.minimum_nprobes)
             && metric != DistanceType::Hamming
@@ -132,28 +198,38 @@ impl AutoProbePolicy {
         } else {
             None
         };
-        Self::from_env_with_context(query, metric, prefilter_ctx)
+        Self::from_env_with_context_and_geometry(query, metric, prefilter_ctx, geometry)
     }
 
-    pub(super) fn from_env_with_context(
+    pub(super) fn from_env_with_context_and_geometry(
         query: &Query,
         metric: DistanceType,
         prefilter: Option<AutoProbePrefilterContext>,
+        geometry: AutoProbeGeometry,
     ) -> DataFusionResult<Self> {
-        Self::select_with_context(query, metric, prefilter, AutoProbeConfig::from_env, || {
-            [MARGIN_ENV, MIN_INITIAL_NPROBES_ENV, MAX_INITIAL_NPROBES_ENV]
-                .iter()
-                .all(|key| env::var_os(key).is_none())
-        })
+        Self::select_with_context(
+            query,
+            metric,
+            prefilter,
+            geometry,
+            AutoProbeConfig::from_env,
+            || {
+                [MARGIN_ENV, MIN_INITIAL_NPROBES_ENV, MAX_INITIAL_NPROBES_ENV]
+                    .iter()
+                    .all(|key| env::var_os(key).is_none())
+            },
+        )
     }
 
     fn select_with_context(
         query: &Query,
         metric: DistanceType,
         prefilter: Option<AutoProbePrefilterContext>,
-        read_config: impl FnOnce(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
-        allow_deletions_l2_env: impl FnOnce() -> bool,
+        geometry: AutoProbeGeometry,
+        mut read_config: impl FnMut(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
+        no_env_overrides: impl FnOnce() -> bool,
     ) -> DataFusionResult<Self> {
+        let allow_env_dependent_modes = no_env_overrides();
         if query.k > PREVIOUS_CALIBRATED_K
             && query.maximum_nprobes != Some(query.minimum_nprobes)
             && metric != DistanceType::Hamming
@@ -163,34 +239,54 @@ impl AutoProbePolicy {
         {
             let mut profile_query = query.clone();
             profile_query.k = extrapolated_demand(query.k, ctx.index_rows, ctx.segment_allowed);
-            let policy = Self::select_with_metric(&profile_query, metric, read_config)?;
+            let policy = Self::select_with_metric_and_geometry(
+                &profile_query,
+                metric,
+                geometry,
+                allow_env_dependent_modes,
+                &mut read_config,
+            )?;
             // Approach the previous L2 centroid radius for a deletions-only
             // mask. The density-based policy may still require more probes.
             if ctx.deletions_only
                 && metric == DistanceType::L2
                 && let Self::Adaptive(config) = policy
-                && allow_deletions_l2_env()
+                && allow_env_dependent_modes
             {
                 return Ok(Self::DeletionsL2(config));
             }
             return Ok(policy);
         }
-        Self::select_with_metric(query, metric, read_config)
+        Self::select_with_metric_and_geometry(
+            query,
+            metric,
+            geometry,
+            allow_env_dependent_modes,
+            &mut read_config,
+        )
     }
 
     #[cfg(test)]
     pub(super) fn select_with_config(
         query: &Query,
         index: &dyn VectorIndex,
-        read_config: impl FnOnce(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
+        mut read_config: impl FnMut(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
     ) -> DataFusionResult<Self> {
-        Self::select_with_metric(query, index.metric_type(), read_config)
+        Self::select_with_metric_and_geometry(
+            query,
+            index.metric_type(),
+            AutoProbeGeometry::new(index.is_certified_unit_norm_dot()),
+            true,
+            &mut read_config,
+        )
     }
 
-    fn select_with_metric(
+    fn select_with_metric_and_geometry(
         query: &Query,
         metric: DistanceType,
-        read_config: impl FnOnce(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
+        geometry: AutoProbeGeometry,
+        allow_unit_norm_dot: bool,
+        read_config: &mut impl FnMut(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
     ) -> DataFusionResult<Self> {
         query.validate_search_effort()?;
         if query.maximum_nprobes == Some(query.minimum_nprobes) {
@@ -202,15 +298,44 @@ impl AutoProbePolicy {
         ) {
             return Ok(Self::Legacy);
         }
+        if metric == DistanceType::Dot && geometry.certified_unit_norm_dot && allow_unit_norm_dot {
+            let Some(cosine) = read_config(query, DistanceType::Cosine)? else {
+                return Ok(Self::Fixed);
+            };
+            let Some(fallback_dot) = read_config(query, DistanceType::Dot)? else {
+                return Ok(Self::Fixed);
+            };
+            return Ok(Self::AdaptiveUnitNormDot {
+                cosine,
+                fallback_dot,
+            });
+        }
         Ok(read_config(query, metric)?.map_or(Self::Fixed, Self::Adaptive))
     }
 
     pub(super) fn apply(self, query: &mut Query, distances: &[f32], metric: DistanceType) {
         let caller_minimum = query.minimum_nprobes;
-        match self {
-            Self::Fixed => {}
-            Self::Legacy => apply_legacy_probes(query, distances),
-            Self::Adaptive(config) => config.apply(query, distances, metric),
+        let effective_metric = match self {
+            Self::Fixed => metric,
+            Self::Legacy => {
+                apply_legacy_probes(query, distances);
+                metric
+            }
+            Self::Adaptive(config) => {
+                config.apply(query, distances, metric);
+                metric
+            }
+            Self::AdaptiveUnitNormDot {
+                cosine,
+                fallback_dot,
+            } => {
+                if apply_unit_norm_dot_probes(cosine, query, distances) {
+                    DistanceType::Cosine
+                } else {
+                    fallback_dot.apply(query, distances, DistanceType::Dot);
+                    DistanceType::Dot
+                }
+            }
             Self::DeletionsL2(config) => {
                 config.apply(query, distances, metric);
                 let endpoint = legacy_prefix(query.k, distances);
@@ -225,8 +350,9 @@ impl AutoProbePolicy {
                     .max(floor)
                     .min(query.maximum_nprobes.unwrap_or(distances.len()))
                     .min(distances.len());
+                metric
             }
-        }
+        };
         // Preserve the original budget exactly, including legacy rounding and
         // clipping behavior, when the new option is omitted or set to default.
         if query.search_effort == 0.5 {
@@ -252,8 +378,11 @@ impl AutoProbePolicy {
             // Keep the existing metric/k-dependent shape and calibrate only the
             // fraction of its budget. Ordered anchors make probing monotone for
             // each query, including queries clipped by explicit caller bounds.
-            let scales = if matches!(self, Self::Adaptive(_) | Self::DeletionsL2(_)) {
-                effort_scales(query.k, metric)
+            let scales = if matches!(
+                self,
+                Self::Adaptive(_) | Self::AdaptiveUnitNormDot { .. } | Self::DeletionsL2(_)
+            ) {
+                effort_scales(query.k, effective_metric)
             } else {
                 None
             };
@@ -645,6 +774,90 @@ impl AutoProbeConfig {
         // Keep maximum_nprobes unchanged: late search needs the remaining
         // candidates when filters or deletions exhaust the initial budget.
     }
+}
+
+/// Compute the positive finite L2 norm of a single-query float key array
+/// (`Float16`, `Float32`, or `Float64`). Returns `None` for unsupported dtypes
+/// (e.g., `BFloat16`, integer/binary), empty/null keys, or non-positive/non-finite
+/// norms. Called strictly inside [`AutoProbePolicy::apply`] after per-query
+/// batch slicing so every batch query uses its own norm.
+fn query_l2_norm(key: &dyn Array) -> Option<f64> {
+    if key.is_empty() || key.null_count() > 0 {
+        return None;
+    }
+    let norm_sq: f64 = match key.data_type() {
+        DataType::Float32 => key
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .map(|&v| {
+                let vf = f64::from(v);
+                vf * vf
+            })
+            .sum(),
+        DataType::Float16 => key
+            .as_primitive::<Float16Type>()
+            .values()
+            .iter()
+            .map(|&v| {
+                let vf = f64::from(v.to_f32());
+                vf * vf
+            })
+            .sum(),
+        DataType::Float64 => key
+            .as_primitive::<Float64Type>()
+            .values()
+            .iter()
+            .map(|&v| v * v)
+            .sum(),
+        _ => return None,
+    };
+    let norm = norm_sq.sqrt();
+    (norm.is_finite() && norm > 0.0).then_some(norm)
+}
+
+/// Apply `Cosine`-aligned adaptive probing on a certified unit-norm `Dot`
+/// segment using `scale = (||q|| - dot_0).max(0.0)`.
+///
+/// Returns `true` if the unit-norm `Dot` formula applied, or `false` when the
+/// caller should fall back to the shipped `Dot` policy (unsupported/invalid
+/// query norm or out-of-bounds `|dot_0| > ||q|| * 1.01`).
+fn apply_unit_norm_dot_probes(
+    cosine_config: AutoProbeConfig,
+    query: &mut Query,
+    distances: &[f32],
+) -> bool {
+    if query.maximum_nprobes == Some(query.minimum_nprobes) {
+        return true;
+    }
+    let Some(q_norm) = query_l2_norm(query.key.as_ref()) else {
+        return false;
+    };
+    let selected = match distances.first().copied() {
+        Some(nearest) if nearest.is_finite() => {
+            let nearest = f64::from(nearest);
+            let dot_0 = 1.0 - nearest;
+            if dot_0.abs() > q_norm * 1.01 {
+                return false;
+            }
+            let scale = (q_norm - dot_0).max(0.0);
+            let allowed_gap = f64::from(cosine_config.margin) * scale;
+            distances.partition_point(|distance| {
+                distance.is_finite() && f64::from(*distance) - nearest <= allowed_gap
+            })
+        }
+        Some(_) => distances.len(),
+        None => 0,
+    };
+    let selected = selected
+        .max(cosine_config.min_initial_nprobes)
+        .min(cosine_config.max_initial_nprobes.unwrap_or(distances.len()));
+    query.minimum_nprobes = query
+        .minimum_nprobes
+        .max(selected)
+        .min(query.maximum_nprobes.unwrap_or(distances.len()))
+        .min(distances.len());
+    true
 }
 
 #[cfg(test)]
@@ -1811,6 +2024,7 @@ mod tests {
             &q,
             DistanceType::L2,
             ctx,
+            AutoProbeGeometry::default(),
             |pq, m| {
                 seen_profile_k = pq.k;
                 AutoProbeConfig::parse(pq, m, None, None, None)
@@ -1829,6 +2043,7 @@ mod tests {
             &q,
             DistanceType::L2,
             ctx,
+            AutoProbeGeometry::default(),
             |pq, m| AutoProbeConfig::parse(pq, m, Some("0.5"), None, None),
             || false,
         )
@@ -2006,5 +2221,281 @@ mod tests {
             via_helper, expected_clamped,
             "mismatch for metric={metric:?} scenario={scenario} k={k} effort={effort}"
         );
+    }
+
+    #[test]
+    fn test_unit_norm_dot_ranking_reversal_and_scale_invariance() {
+        // Near-unit ranking reversal: q = (1, 0), x = (1, 0), y = (1.0003, 0.03).
+        // ||y|| = sqrt(1.0003^2 + 0.03^2) = 1.00075 <= 1.001 (within tolerance),
+        // yet Dot ranks y ahead of x because dot(q, y) = 1.0003 > dot(q, x) = 1.0.
+        let mut q = query();
+        q.key = Arc::new(Float32Array::from(vec![1.0_f32, 0.0]));
+        q.k = 10;
+        let dot_y = 1.0003_f32;
+        let dot_x = 1.0_f32;
+        let mut distances = vec![1.0 - dot_y, 1.0 - dot_x];
+        for i in 2..128 {
+            // Decreasing dot product from 0.99 down to -0.2
+            let dot_i = 0.99_f32 - (i as f32) * 0.008;
+            distances.push(1.0 - dot_i);
+        }
+        assert!(distances[0] < distances[1], "y must rank ahead of x in Dot");
+
+        let geom = AutoProbeGeometry::default().with_certified_unit_norm_dot(true);
+        let budget =
+            compute_auto_probe_nprobes_with_geometry(&q, &distances, DistanceType::Dot, None, geom)
+                .unwrap();
+        // dot_0 = 1.0003 <= 1.01, so scale = (1.0 - 1.0003).max(0.0) = 0.0 -> Cosine floor (8).
+        assert_eq!(budget, 8);
+
+        // Exact q -> lambda*q scale invariance across lambda in {0.1, 1.0, 10.0, 100.0},
+        // matching Cosine's exact budget on identical angular centroid distances,
+        // including cos_0 < 0 (d_0 > 1.0).
+        for (name, cos_vals) in [
+            (
+                "positive_cos",
+                (0..256)
+                    .map(|i| 0.85_f64 - (i as f64) * 0.004)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "negative_cos",
+                (0..256)
+                    .map(|i| -0.20_f64 - (i as f64) * 0.003)
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            let cos_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
+            let mut q_cos = query();
+            q_cos.k = 10;
+            let expected_cos =
+                compute_auto_probe_nprobes(&q_cos, &cos_dists, DistanceType::Cosine, None).unwrap();
+            let shipped_dot =
+                compute_auto_probe_nprobes(&q_cos, &cos_dists, DistanceType::Dot, None).unwrap();
+            assert_ne!(
+                expected_cos, shipped_dot,
+                "{name}: fixture must distinguish Cosine from shipped Dot"
+            );
+
+            for &lambda in &[0.1_f32, 1.0, 10.0, 100.0] {
+                let mut q_scaled = query();
+                q_scaled.k = 10;
+                q_scaled.key = Arc::new(Float32Array::from(vec![lambda * 0.6, lambda * 0.8]));
+                let dot_dists: Vec<f32> = cos_vals
+                    .iter()
+                    .map(|&c| (1.0 - f64::from(lambda) * c) as f32)
+                    .collect();
+                let got = compute_auto_probe_nprobes_with_geometry(
+                    &q_scaled,
+                    &dot_dists,
+                    DistanceType::Dot,
+                    None,
+                    geom,
+                )
+                .unwrap();
+                assert_eq!(
+                    got, expected_cos,
+                    "{name}: certified unit-norm Dot at lambda={lambda} must match Cosine"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_unit_norm_dot_filtered_large_k_and_bounds() {
+        let geom = AutoProbeGeometry::new(true);
+        let cos_vals: Vec<f64> = (0..2048).map(|i| 0.90 - (i as f64) * 0.0005).collect();
+        let dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
+
+        // Filtered k > 10_000 density extrapolation matches Cosine's extrapolated profile
+        // and uses Cosine's effort_scales at original query.k.
+        let mut q = query();
+        q.k = 20_000;
+        q.search_effort = 0.25;
+        let ctx = Some(AutoProbePrefilterContext {
+            index_rows: 1_000_000,
+            filter_active: true,
+            deletions_only: false,
+            global_allowed: Some(200_000),
+            segment_allowed: Some(100_000),
+        });
+        let got_dot_unit =
+            compute_auto_probe_nprobes_with_geometry(&q, &dists, DistanceType::Dot, ctx, geom)
+                .unwrap();
+        let expected_cos =
+            compute_auto_probe_nprobes(&q, &dists, DistanceType::Cosine, ctx).unwrap();
+        let shipped_dot = compute_auto_probe_nprobes(&q, &dists, DistanceType::Dot, ctx).unwrap();
+        assert_eq!(got_dot_unit, expected_cos);
+        assert_ne!(got_dot_unit, shipped_dot);
+
+        // Bounded probes (maximum_nprobes in {16, 32, 64, 128}) match Cosine exactly.
+        for max_np in [16, 32, 64, 128] {
+            let mut qb = query();
+            qb.k = 100;
+            qb.maximum_nprobes = Some(max_np);
+            let got = compute_auto_probe_nprobes_with_geometry(
+                &qb,
+                &dists,
+                DistanceType::Dot,
+                None,
+                geom,
+            )
+            .unwrap();
+            let exp = compute_auto_probe_nprobes(&qb, &dists, DistanceType::Cosine, None).unwrap();
+            assert_eq!(got, exp, "bounded max_nprobes={max_np} mismatch");
+        }
+
+        // Caller minimum_nprobes exceeding Cosine cap (77 at k=10) takes precedence.
+        let mut qmin = query();
+        qmin.k = 10;
+        qmin.minimum_nprobes = 100;
+        let got_min =
+            compute_auto_probe_nprobes_with_geometry(&qmin, &dists, DistanceType::Dot, None, geom)
+                .unwrap();
+        assert_eq!(got_min, 100);
+    }
+
+    #[test]
+    fn test_unit_norm_dot_runtime_fallbacks_and_dot_effort_scales() {
+        let geom = AutoProbeGeometry::new(true);
+        let dists: Vec<f32> = (0..512).map(|i| 0.2 + (i as f32) * 0.002).collect();
+
+        // Unsupported dtype (UInt8), zero-norm, NaN-norm, and out-of-bounds |dot_0| > ||q|| * 1.01
+        // must all fall back to shipped Dot config AND DistanceType::Dot effort_scales.
+        let mut q_base = query();
+        q_base.k = 10;
+        q_base.search_effort = 0.25;
+        let expected_dot =
+            compute_auto_probe_nprobes(&q_base, &dists, DistanceType::Dot, None).unwrap();
+        let cosine_at_025 =
+            compute_auto_probe_nprobes(&q_base, &dists, DistanceType::Cosine, None).unwrap();
+        assert_ne!(expected_dot, cosine_at_025);
+
+        // 1. Unsupported dtype (e.g. UInt8 / BFloat16)
+        let mut q_u8 = q_base.clone();
+        q_u8.key = Arc::new(arrow_array::UInt8Array::from(vec![1u8, 0]));
+        assert_eq!(
+            compute_auto_probe_nprobes_with_geometry(&q_u8, &dists, DistanceType::Dot, None, geom)
+                .unwrap(),
+            expected_dot
+        );
+
+        // 2. Zero-norm query
+        let mut q_zero = q_base.clone();
+        q_zero.key = Arc::new(Float32Array::from(vec![0.0_f32, 0.0]));
+        assert_eq!(
+            compute_auto_probe_nprobes_with_geometry(
+                &q_zero,
+                &dists,
+                DistanceType::Dot,
+                None,
+                geom
+            )
+            .unwrap(),
+            expected_dot
+        );
+
+        // 3. Non-finite query
+        let mut q_nan = q_base.clone();
+        q_nan.key = Arc::new(Float32Array::from(vec![f32::NAN, 1.0]));
+        assert_eq!(
+            compute_auto_probe_nprobes_with_geometry(&q_nan, &dists, DistanceType::Dot, None, geom)
+                .unwrap(),
+            expected_dot
+        );
+
+        // 4. Out-of-bounds dot_0 (e.g., custom non-unit centroid c_0=(0.8, 1.6) with q=(0.5, 0.866):
+        // dot_0 = 0.4 + 1.3856 = 1.7856 > ||q|| * 1.01 = 1.01 => d_0 = 1 - 1.7856 = -0.7856).
+        let oob_dists: Vec<f32> = (0..512).map(|i| -0.7856 + (i as f32) * 0.005).collect();
+        let mut q_oob = q_base.clone();
+        q_oob.key = Arc::new(Float32Array::from(vec![0.5_f32, 0.8660254]));
+        let expected_oob_dot =
+            compute_auto_probe_nprobes(&q_oob, &oob_dists, DistanceType::Dot, None).unwrap();
+        assert_eq!(
+            compute_auto_probe_nprobes_with_geometry(
+                &q_oob,
+                &oob_dists,
+                DistanceType::Dot,
+                None,
+                geom
+            )
+            .unwrap(),
+            expected_oob_dot
+        );
+    }
+
+    #[test]
+    fn test_unit_norm_dot_batch_query_slicing_distinct_norms() {
+        // Simulates batch_probe.rs:177 & batch_quantized.rs:502:
+        // Policy is resolved once on the concatenated batch key ([q0, q1]) with
+        // ||q0|| = 0.5 and ||q1|| = 10.0, then applied to each sliced single query.
+        let dim = 2;
+        let batch_key = Arc::new(Float32Array::from(vec![0.3_f32, 0.4, 6.0, 8.0]));
+        let mut batch_q = query();
+        batch_q.k = 10;
+        batch_q.key = batch_key.clone();
+
+        let policy = AutoProbePolicy::from_env_with_context_and_geometry(
+            &batch_q,
+            DistanceType::Dot,
+            None,
+            AutoProbeGeometry::new(true),
+        )
+        .unwrap();
+        assert!(matches!(
+            policy,
+            AutoProbePolicy::AdaptiveUnitNormDot { .. }
+        ));
+
+        let cos_vals: Vec<f64> = (0..256).map(|i| 0.80 - (i as f64) * 0.005).collect();
+        let cos_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
+        let expected_cos =
+            compute_auto_probe_nprobes(&batch_q, &cos_dists, DistanceType::Cosine, None).unwrap();
+
+        for (qi, &norm) in [0.5_f64, 10.0_f64].iter().enumerate() {
+            let mut single = batch_q.clone();
+            single.key = Arc::new(batch_key.slice(qi * dim, dim));
+            let dot_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - norm * c) as f32).collect();
+            policy.apply(&mut single, &dot_dists, DistanceType::Dot);
+            assert_eq!(
+                single.minimum_nprobes, expected_cos,
+                "batch slice {qi} (||q||={norm}) must use its own sliced norm, not batch norm"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::no_overrides(None, None, None, 20)]
+    #[case::min_100_above_cosine_cap(None, Some("100"), None, 100)]
+    #[case::margin_dot_default(Some("0.055"), None, None, 144)]
+    #[case::min_dot_default(None, Some("144"), None, 144)]
+    #[case::max_dot_default(None, None, Some("432"), 144)]
+    fn test_each_env_override_disables_unit_norm_dot_alignment_in_production_env(
+        #[case] margin: Option<&str>,
+        #[case] min_np: Option<&str>,
+        #[case] max_np: Option<&str>,
+        #[case] expected: usize,
+    ) {
+        if crate::utils::test::rerun_in_child_process(&[
+            (MARGIN_ENV, margin),
+            (MIN_INITIAL_NPROBES_ENV, min_np),
+            (MAX_INITIAL_NPROBES_ENV, max_np),
+        ]) {
+            return;
+        }
+        let mut q = query();
+        q.k = 10;
+        let dists: Vec<f32> = (0..512).map(|i| 0.2 + (i as f32) * 0.003).collect();
+        let geom = AutoProbeGeometry::new(true);
+        let got =
+            compute_auto_probe_nprobes_with_geometry(&q, &dists, DistanceType::Dot, None, geom)
+                .unwrap();
+        assert_eq!(got, expected);
+        // When any override is set, certified unit-norm Dot must match uncertified Dot exactly.
+        if margin.is_some() || min_np.is_some() || max_np.is_some() {
+            let uncertified =
+                compute_auto_probe_nprobes(&q, &dists, DistanceType::Dot, None).unwrap();
+            assert_eq!(got, uncertified);
+        }
     }
 }

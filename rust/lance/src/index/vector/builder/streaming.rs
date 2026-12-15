@@ -23,6 +23,7 @@ use lance_file::writer::{FileWriter, FileWriterOptions};
 use lance_index::frag_reuse::{CompactFragReuseIndex, CompactFragReuseIndexHandle};
 use lance_index::scalar::{RowAddrTranslator, RowIdRemapper};
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
+use lance_index::vector::ivf::storage::IVF_VECTOR_NORM_STATS_KEY;
 use lance_index::vector::quantizer::{Quantization, QuantizationType, Quantizer};
 use lance_index::vector::shared::partition_writer::{
     DEFAULT_MERGE_READ_BATCH_ROWS, PackedRqStreamUnpacker, RQ_PACK_BLOCK_ROWS,
@@ -346,8 +347,9 @@ pub(super) fn make_fresh_flat_stream_writer<Q: Quantization + 'static>(
                                 )?;
                             }
                             if storage_writer.is_none() {
-                                let storage_schema: Schema =
+                                let mut storage_schema: Schema =
                                     batch.schema_ref().as_ref().try_into()?;
+                                storage_schema.metadata.remove(IVF_VECTOR_NORM_STATS_KEY);
                                 storage_writer = Some(file_versions::create_writer(
                                     config.format_version,
                                     config.store.create(&config.storage_path).await?,
@@ -807,6 +809,7 @@ mod tests {
             progress: Arc::new(lance_index::progress::NoopIndexBuildProgress),
             shuffle_loss: Some(None),
             write_pipeline_depth: 0,
+            norm_stats_input: Default::default(),
         };
         merge_partitions(&ivf, target, layout, build_stream)
             .await
@@ -1557,6 +1560,7 @@ mod tests {
                 progress: lance_index::progress::noop_progress(),
                 shuffle_loss: Some(None),
                 write_pipeline_depth: 0,
+                norm_stats_input: Default::default(),
             };
             let err = merge_partitions(&ivf, target, layout, build_stream)
                 .await
@@ -1692,6 +1696,7 @@ mod tests {
                 progress: lance_index::progress::noop_progress(),
                 shuffle_loss: Some(None),
                 write_pipeline_depth: 0,
+                norm_stats_input: Default::default(),
             };
             let err = merge_partitions(&bad_ivf, target, layout, build_stream)
                 .await
@@ -2144,6 +2149,7 @@ mod tests {
             progress: lance_index::progress::noop_progress(),
             shuffle_loss: Some(None),
             write_pipeline_depth: 0,
+            norm_stats_input: Default::default(),
         };
         merge_partitions(&ivf, target, layout, build_stream)
             .await
@@ -2719,6 +2725,7 @@ mod tests {
                 progress: lance_index::progress::noop_progress(),
                 shuffle_loss: Some(None),
                 write_pipeline_depth: 0,
+                norm_stats_input: Default::default(),
             };
             merge_partitions(&ivf, target, layout, build_stream)
                 .await
@@ -2899,6 +2906,7 @@ mod tests {
                 progress: lance_index::progress::noop_progress(),
                 shuffle_loss: Some(None),
                 write_pipeline_depth: 0,
+                norm_stats_input: Default::default(),
             };
             merge_partitions(ivf, target, layout, build_stream)
                 .await
@@ -3244,6 +3252,7 @@ mod tests {
                 progress: lance_index::progress::noop_progress(),
                 shuffle_loss: Some(None),
                 write_pipeline_depth: 0,
+                norm_stats_input: Default::default(),
             };
             merge_partitions(&ivf, target, layout, build_stream)
                 .await

@@ -10828,6 +10828,7 @@ mod native_resident_tests;
 mod native_scan_tests;
 mod native_share_tests;
 mod native_storage_tests;
+mod norm_stats_tests;
 
 struct BudgetedMetrics(lance_io::read_budget::BudgetReader);
 

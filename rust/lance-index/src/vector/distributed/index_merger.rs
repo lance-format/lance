@@ -39,7 +39,10 @@ use crate::vector::bq::transform::{
 };
 use crate::vector::bq::validate_rq_num_bits;
 use crate::vector::flat::index::FlatMetadata;
-use crate::vector::ivf::storage::{IVF_METADATA_KEY, IvfModel as IvfStorageModel};
+use crate::vector::ivf::storage::{
+    IVF_METADATA_KEY, IVF_VECTOR_NORM_STATS_KEY, IvfModel as IvfStorageModel, VectorNormStats,
+    reconcile_vector_norm_stats,
+};
 use crate::vector::pq::storage::{PQ_METADATA_KEY, ProductQuantizationMetadata};
 use crate::vector::quantizer::QuantizerMetadata;
 use crate::vector::sq::storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata};
@@ -1208,6 +1211,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
     // Track per-shard readers, IVF lengths, and precomputed partition offsets.
     // This avoids reopening each shard file for every partition during merge.
     let mut shard_infos: Vec<ShardInfo> = Vec::new();
+    let mut shard_norm_stats: Vec<Option<VectorNormStats>> = Vec::new();
 
     progress
         .stage_start(
@@ -1306,12 +1310,35 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         if current_centroids.is_none() {
             if !idx_reader_checked {
                 idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+                idx_reader_checked = true;
             }
             if let Some(idx_reader) = idx_reader.as_ref()
                 && let Some(index_ivf) = try_read_ivf_proto(idx_reader).await?
             {
                 current_centroids = ivf_centroids_from_proto(&index_ivf)?;
             }
+        }
+        // For Dot shards with rows, require matching certificates in BOTH
+        // `auxiliary.idx` and sibling `index.idx` so stale `auxiliary.idx`
+        // metadata left by older writers fails closed.
+        let shard_rows: u64 = lengths.iter().map(|&l| l as u64).sum();
+        if dt == DistanceType::Dot && shard_rows > 0 {
+            let aux_stats = VectorNormStats::try_parse_metadata(&meta.file_schema.metadata);
+            let verified = if let Some(aux_stats) = aux_stats {
+                if !idx_reader_checked {
+                    idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+                }
+                let idx_stats = idx_reader.as_ref().and_then(|r| {
+                    VectorNormStats::try_parse_metadata(&r.metadata().file_schema.metadata)
+                });
+                idx_stats
+                    .as_ref()
+                    .is_some_and(|s| s.approx_eq(&aux_stats))
+                    .then_some(aux_stats)
+            } else {
+                None
+            };
+            shard_norm_stats.push(verified);
         }
         if nlist_opt.is_none() {
             nlist_opt = Some(nlist);
@@ -1887,6 +1914,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         .await?;
     let mut merged_rows = 0u64;
     let mut merged_lengths = vec![0u32; nlist];
+    let has_any_row_filter = shard_infos.iter().any(|s| s.row_filter.is_some());
 
     match idx_type_final {
         SupportedIvfIndexType::IvfPq | SupportedIvfIndexType::IvfHnswPq => {
@@ -2158,6 +2186,15 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         }
         let dt2 = distance_type.ok_or_else(|| Error::index("Distance type missing".to_string()))?;
         write_unified_ivf_and_index_metadata(w, &ivf_model, dt2, idx_type_final).await?;
+        if dt2 == DistanceType::Dot
+            && let Some(merged_stats) = reconcile_vector_norm_stats(
+                &shard_norm_stats,
+                ivf_model.num_rows(),
+                !has_any_row_filter,
+            )
+        {
+            w.add_schema_metadata(IVF_VECTOR_NORM_STATS_KEY, merged_stats.to_metadata_json()?);
+        }
         let result = w.finish_with_metadata_size().await?;
         progress.stage_progress("write_auxiliary_index", 1).await?;
         progress.stage_complete("write_auxiliary_index").await?;

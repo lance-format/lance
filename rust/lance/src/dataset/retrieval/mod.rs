@@ -31,7 +31,8 @@ pub use crate::index::prefilter::DatasetPreFilter;
 pub use crate::index::vector::ivf::VectorQueryContract;
 pub use crate::io::exec::fts::FtsFilterDocumentBinding;
 pub use crate::io::exec::knn::adaptive_probe::{
-    AutoProbePrefilterContext, compute_auto_probe_nprobes,
+    AutoProbeGeometry, AutoProbePrefilterContext, compute_auto_probe_nprobes,
+    compute_auto_probe_nprobes_with_geometry,
 };
 pub use crate::io::exec::knn::{
     apply_auto_probe_policy, find_partitions_on_cpu, normalize_batch_query_for_index,

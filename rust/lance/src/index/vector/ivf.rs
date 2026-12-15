@@ -98,8 +98,13 @@ use lance_index::{
         Query, VectorIndex,
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
         ivf::{
-            IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset,
-            storage::IVF_PARTITION_KEY,
+            IvfBuildParams,
+            builder::load_precomputed_partitions,
+            shuffler::shuffle_dataset,
+            storage::{
+                IVF_PARTITION_KEY, IVF_VECTOR_NORM_STATS_KEY, VectorNormStats,
+                reconcile_vector_norm_stats,
+            },
         },
         pq::{PQBuildParams, ProductQuantizer},
         quantizer::{Quantization, QuantizationMetadata, Quantizer, QuantizerStorage},
@@ -3057,7 +3062,7 @@ async fn reset_final_segment_dir(object_store: &ObjectStore, final_dir: &Path) -
     Ok(())
 }
 
-async fn write_root_vector_index_from_auxiliary(
+pub(crate) async fn write_root_vector_index_from_auxiliary(
     object_store: &ObjectStore,
     index_dir: &Path,
     requested_index_type: Option<IndexType>,
@@ -3228,6 +3233,23 @@ async fn write_root_vector_index_from_auxiliary(
         v2_writer.write_batch(&empty_batch).await?;
     }
 
+    // Propagate vector norm stats onto the synthesized root `index.idx` (both
+    // HNSW and flat-based variants) ONLY when `auxiliary.idx` carries valid
+    // stats AND every source shard `index.idx` verifies matching bounds/moments.
+    if idx_meta.distance_type.eq_ignore_ascii_case("dot")
+        && let Some(aux_stats) = VectorNormStats::try_parse_metadata(&meta.file_schema.metadata)
+        && verify_root_norm_stats_against_sources(
+            object_store,
+            &scheduler,
+            centroid_source_index_paths,
+            &aux_stats,
+            ivf_model.num_rows(),
+        )
+        .await?
+    {
+        v2_writer.add_schema_metadata(IVF_VECTOR_NORM_STATS_KEY, aux_stats.to_metadata_json()?);
+    }
+
     let result = v2_writer.finish_with_metadata_size().await?;
     progress.stage_progress("write_root_index", 1).await?;
     progress.stage_complete("write_root_index").await?;
@@ -3237,6 +3259,45 @@ async fn write_root_vector_index_from_auxiliary(
         size_bytes: result.summary().size_bytes,
         file_metadata_size_bytes: Some(result.metadata_size_bytes()),
     })
+}
+
+async fn verify_root_norm_stats_against_sources(
+    object_store: &ObjectStore,
+    scheduler: &Arc<ScanScheduler>,
+    source_index_paths: &[Path],
+    aux_stats: &VectorNormStats,
+    final_rows: u64,
+) -> Result<bool> {
+    if source_index_paths.is_empty() || final_rows == 0 {
+        return Ok(false);
+    }
+    let mut source_stats: Vec<Option<VectorNormStats>> =
+        Vec::with_capacity(source_index_paths.len());
+    for partial_index_path in source_index_paths {
+        if !object_store.exists(partial_index_path).await? {
+            return Ok(false);
+        }
+        let fh = scheduler
+            .open_file(partial_index_path, &CachedFileSize::unknown())
+            .await?;
+        let partial_reader = V2Reader::try_open(
+            fh,
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await?;
+        let stats =
+            VectorNormStats::try_parse_metadata(&partial_reader.metadata().file_schema.metadata);
+        source_stats.push(stats);
+    }
+    let Some(expected) =
+        reconcile_vector_norm_stats(&source_stats, final_rows, aux_stats.count.is_some())
+    else {
+        return Ok(false);
+    };
+    Ok(expected.approx_eq(aux_stats))
 }
 
 async fn read_hnsw_index_metadata_from_sources(
