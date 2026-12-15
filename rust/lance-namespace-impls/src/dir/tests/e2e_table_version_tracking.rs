@@ -434,6 +434,13 @@ impl LanceNamespace for RegisteredVersion {
         "registered-version".to_string()
     }
 
+    async fn create_table_version(
+        &self,
+        _: CreateTableVersionRequest,
+    ) -> Result<CreateTableVersionResponse> {
+        panic!("a registered snapshot must not be published over")
+    }
+
     async fn describe_table(&self, _: DescribeTableRequest) -> Result<DescribeTableResponse> {
         Ok(DescribeTableResponse {
             location: Some(self.table_uri.clone()),
@@ -566,6 +573,62 @@ async fn test_registered_manifest_size(
             }
         }
     }
+}
+
+#[tokio::test]
+async fn test_registered_manifest_missing_before_append() {
+    use arrow::array::record_batch;
+
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batches = || {
+        let rows = record_batch!(("id", Int32, [3, 6])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        max_rows_per_group: 1,
+        ..Default::default()
+    };
+    let written = Dataset::write(batches(), uri, Some(params)).await.unwrap();
+    let canonical = written.manifest_location();
+    let registered = written.branch_location().path.join("catalog.manifest");
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion {
+            manifest_size: Some(canonical.size.unwrap() as i64),
+            ..TableVersion::new(1, registered.to_string())
+        },
+        listed_path: None,
+    });
+    let id = vec!["t".to_string()];
+    let append = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let err = Dataset::write_into_namespace(batches(), namespace.clone(), id.clone(), Some(append))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.find_root(), lance_core::Error::CorruptFile { path, .. } if path == &registered),
+        "{err}"
+    );
+
+    written
+        .object_store(None)
+        .await
+        .unwrap()
+        .copy(&canonical.path, &registered)
+        .await
+        .unwrap();
+    let opened = DatasetBuilder::from_namespace(namespace, id)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(opened.manifest_location().path, registered);
+    assert_eq!(opened.count_rows(None).await.unwrap(), 2);
 }
 
 #[tokio::test]
