@@ -1111,7 +1111,7 @@ allowed compositions are interchangeable.</p>
 </tr>
 <tr>
 <td>Sparse</td>
-<td>All terminal slots, including null slots</td>
+<td>All terminal slots or only materialized leaf values</td>
 <td>Only materialized leaf values</td>
 <td>All terminal slot indices; addressed dictionary items</td>
 <td>Scalar at materialized leaf positions</td>
@@ -1198,12 +1198,14 @@ packed structs can compose with sparse structure. Codec selection is a writer po
 </span><span id="__span-13-9"><a id="__codelineno-13-9" name="__codelineno-13-9" href="#__codelineno-13-9"></a><span class="w">  </span><span class="c1">// Number of value buffers per chunk, excluding repetition and definition.</span>
 </span><span id="__span-13-10"><a id="__codelineno-13-10" name="__codelineno-13-10" href="#__codelineno-13-10"></a><span class="w">  </span><span class="kt">uint64</span><span class="w"> </span><span class="na">num_buffers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">4</span><span class="p">;</span>
 </span><span id="__span-13-11"><a id="__codelineno-13-11" name="__codelineno-13-11" href="#__codelineno-13-11"></a><span class="w">  </span><span class="cm">/* Number of dense value-plane slots, including visible nulls. A fixed-size</span>
-</span><span id="__span-13-12"><a id="__codelineno-13-12" name="__codelineno-13-12" href="#__codelineno-13-12"></a><span class="cm">   * list in the value plane occupies one slot. Must be zero for sparse</span>
-</span><span id="__span-13-13"><a id="__codelineno-13-13" name="__codelineno-13-13" href="#__codelineno-13-13"></a><span class="cm">   * structure, which supplies the terminal slot count including nulls.</span>
-</span><span id="__span-13-14"><a id="__codelineno-13-14" name="__codelineno-13-14" href="#__codelineno-13-14"></a><span class="cm">   */</span>
-</span><span id="__span-13-15"><a id="__codelineno-13-15" name="__codelineno-13-15" href="#__codelineno-13-15"></a><span class="w">  </span><span class="kt">uint64</span><span class="w"> </span><span class="na">num_items</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5</span><span class="p">;</span>
-</span><span id="__span-13-16"><a id="__codelineno-13-16" name="__codelineno-13-16" href="#__codelineno-13-16"></a>
-</span><span id="__span-13-17"><a id="__codelineno-13-17" name="__codelineno-13-17" href="#__codelineno-13-17"></a><span class="p">}</span>
+</span><span id="__span-13-12"><a id="__codelineno-13-12" name="__codelineno-13-12" href="#__codelineno-13-12"></a><span class="cm">   * list in the value plane occupies one slot. For sparse structure, zero</span>
+</span><span id="__span-13-13"><a id="__codelineno-13-13" name="__codelineno-13-13" href="#__codelineno-13-13"></a><span class="cm">   * selects the full terminal slot domain (including nulls), and a positive</span>
+</span><span id="__span-13-14"><a id="__codelineno-13-14" name="__codelineno-13-14" href="#__codelineno-13-14"></a><span class="cm">   * count must equal the number of materialized leaf positions and be strictly</span>
+</span><span id="__span-13-15"><a id="__codelineno-13-15" name="__codelineno-13-15" href="#__codelineno-13-15"></a><span class="cm">   * smaller than the terminal slot count.</span>
+</span><span id="__span-13-16"><a id="__codelineno-13-16" name="__codelineno-13-16" href="#__codelineno-13-16"></a><span class="cm">   */</span>
+</span><span id="__span-13-17"><a id="__codelineno-13-17" name="__codelineno-13-17" href="#__codelineno-13-17"></a><span class="w">  </span><span class="kt">uint64</span><span class="w"> </span><span class="na">num_items</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5</span><span class="p">;</span>
+</span><span id="__span-13-18"><a id="__codelineno-13-18" name="__codelineno-13-18" href="#__codelineno-13-18"></a>
+</span><span id="__span-13-19"><a id="__codelineno-13-19" name="__codelineno-13-19" href="#__codelineno-13-19"></a><span class="p">}</span>
 </span></code></pre></div>
 <div class="language-protobuf highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="kd">message</span><span class="w"> </span><span class="nc">ChunkedDictionary</span><span class="w"> </span><span class="p">{</span>
 </span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="w">  </span><span class="c1">// Encoding of the dictionary items in the shared buffer.</span>
@@ -1278,9 +1280,9 @@ lengths) for both dense and sparse structures:</p>
 <li><strong>Buffer 0 (Chunk Metadata):</strong> A sequence of little-endian <code>u32</code> words, one per chunk. Each word describes a
   chunk of <code>8 * ((word &gt;&gt; 4) + 1)</code> bytes (including alignment padding). For every non-final chunk of <code>n</code> values,
   the low 4 bits store <code>log2(n)</code> and must be nonzero. The final chunk gets its value count from the page total
-  (<code>ChunkedValues.num_items</code> for dense pages, or the terminal sparse slot domain for sparse pages) minus the
-  preceding chunk counts; if its low 4 bits are nonzero, they must agree with that count. The sum of chunk byte
-  lengths must equal the size of Buffer 1.</li>
+  (<code>ChunkedValues.num_items</code>, or the terminal sparse slot domain for sparse pages when <code>ChunkedValues.num_items</code> is
+  zero) minus the preceding chunk counts; if its low 4 bits are nonzero, they must agree with that count. The sum of
+  chunk byte lengths must equal the size of Buffer 1.</li>
 <li><strong>Buffer 1 (Mini-Block Chunks):</strong> Each chunk starts with an outer header followed by its buffers, with the end
   of the outer header and the end of each buffer padded to an 8-byte boundary using <code>0xFE</code> bytes:</li>
 <li><code>u16</code> (little-endian) <code>num_levels</code>: the number of repetition/definition <strong>events</strong> in the chunk (<code>0</code> when
@@ -1341,8 +1343,8 @@ value descriptor against their respective portions of the schema path.</p>
 <p>In <code>ChunkedValues</code>, each mini-block contains whole value-plane rows. The chunk count in Buffer 0
 counts those rows, so a chunk with <code>N</code> rows decodes <code>N * D</code> leaf items. With dense structure,
 <code>num_items</code> counts the value-plane rows across the page, excluding structural events with no value.
-With sparse structure, chunks cover all terminal slots including null placeholders. The terminal domain
-determines the count and <code>num_items</code> is zero. Each chunk stores the validity buffers in
+With sparse structure, each stored fixed-size list occupies one slot under the sparse chunk counting
+rules below. Each chunk stores the validity buffers in
 outermost-to-innermost order, followed by the leaf codec's buffers. Each validity buffer occupies
 <code>ceil(N * c_i / 8)</code> bytes, with the least significant bit of the first byte describing the first child.
 <code>ChunkedValues.num_buffers</code> is the number of present validity buffers plus the number of leaf buffers.</p>
@@ -1490,10 +1492,14 @@ Descriptors are required even for empty sequences; encoding and payload rules fo
 <p>Value buffers precede structural buffers:</p>
 <ul>
 <li>Chunked uses the shared u32 mini-block grammar: chunk metadata, chunk data, then an optional dictionary.
-  Chunk metadata uses the same packed size/count words as dense mini-blocks. The value count equals
-  the terminal slot domain. There are no repetition/definition streams or repetition index.
-  <code>num_buffers</code> describes the value codec's buffers per chunk; <code>num_items</code> is zero because structure
-  determines the count. The optional dictionary is shared by all value chunks.</li>
+  Chunk metadata uses the same packed size/count words as dense mini-blocks. There are no
+  repetition/definition streams or repetition index. <code>num_buffers</code> describes the value codec's buffers
+  per chunk. The optional dictionary is shared by all value chunks.
+  When <code>num_items</code> is zero, chunks contain one value or dictionary key per terminal slot, including
+  null placeholders. A positive <code>num_items</code> must equal the number of materialized leaf positions and
+  be smaller than the terminal slot count. Chunks then store only those values or keys in increasing
+  position order. Readers map each materialized position to its zero-based rank in that order and
+  restore omitted slots from the sparse structure.</li>
 <li>Fixed-width zipped uses one value buffer. Each materialized value occupies <code>bits_per_value / 8</code>
   bytes. The buffer length must equal that width times <code>num_items</code>.</li>
 <li>Variable-width zipped uses the full-zip value buffer and byte index. There are no control words;
