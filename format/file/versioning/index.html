@@ -546,7 +546,7 @@
 major number is changed when the file format itself is modified while the minor number is changed when only the encoding
 strategy is modified. Newer versions will typically have better performance and compression but may not be readable
 by older versions of Lance.</p>
-<p>Any version explicitly labeled unstable, including the current 2.3 format and the <code>next</code> alias, should not be used for
+<p>Any version explicitly labeled unstable, including the <code>next</code> alias, should not be used for
 production use cases. Unstable formats have no compatibility guarantee: breaking encoding changes may make files
 written by one Lance build unreadable by later builds. They should only be used for experimentation and benchmarking
 upcoming features.</p>
@@ -588,10 +588,10 @@ upcoming features.</p>
 <td>Adds support for newer nested type/encoding capabilities (including map support) and 2.2-era storage features.</td>
 </tr>
 <tr>
-<td>2.3 (unstable)</td>
+<td>2.3</td>
 <td>None</td>
-<td>Unspecified</td>
-<td>Adds sparse structural pages and other experimental encodings, and the <code>decimal:32</code> and <code>decimal:64</code> logical types.</td>
+<td>Any</td>
+<td>Introduces the independent planar page layout (dense and sparse structural planes), generic block/offset compression, ALP, Pcodec, AxisDelta, IntegerBitpacking, 128-bit bitpacking, FixedSizeList leaf compression, packed dense repetition indices, per-value constant/range/fixed-width packed struct compositions, and the <code>decimal:32</code> and <code>decimal:64</code> logical types.</td>
 </tr>
 <tr>
 <td>legacy</td>
