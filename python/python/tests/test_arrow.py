@@ -11,7 +11,7 @@ import lance.arrow
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-import pytest  # pyright: ignore[reportMissingImports]
+import pytest
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
@@ -400,7 +400,7 @@ def test_image_tensor_arrays(tmp_path: Path, png_uris):
     def png_encoder(images):
         import io
 
-        from PIL import Image  # pyright: ignore[reportMissingImports]
+        from PIL import Image
 
         encoded_images = []
         for image in images:

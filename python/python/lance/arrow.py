@@ -330,9 +330,7 @@ class ImageURIArray(ImageArray):
             if parsed_uri.scheme in ("http", "https"):
                 images.append(download(uri))
             else:
-                filesystem, path = fs.FileSystem.from_uri(  # pyright: ignore[reportPrivateImportUsage]
-                    uri
-                )
+                filesystem, path = fs.FileSystem.from_uri(uri)
                 with filesystem.open_input_stream(path) as f:
                     images.append(f.read())
 
@@ -360,7 +358,7 @@ class EncodedImageArray(ImageArray):
         def pillow_metadata_decoder(image):
             import io
 
-            from PIL import Image  # pyright: ignore[reportMissingImports]
+            from PIL import Image
 
             return Image.open(io.BytesIO(image))
 
@@ -422,7 +420,7 @@ class EncodedImageArray(ImageArray):
             def pillow_decoder(images) -> "np.ndarray":
                 import io
 
-                from PIL import Image  # pyright: ignore[reportMissingImports]
+                from PIL import Image
 
                 return np.stack(
                     [
@@ -535,7 +533,7 @@ class FixedShapeImageTensorArray(ImageArray):
         def pillow_encoder(x):
             import io
 
-            from PIL import Image  # pyright: ignore[reportMissingImports]
+            from PIL import Image
 
             encoded_images = []
             for y in x:

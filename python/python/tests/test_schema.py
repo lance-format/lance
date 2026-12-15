@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import lance
 import pyarrow as pa
-import pytest  # pyright: ignore[reportMissingImports]
+import pytest
 from lance.schema import LanceSchema
 
 if TYPE_CHECKING:
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
         ``LanceField`` exists only as a stub type -- ``lance.lance`` is a
         compiled extension that re-exports ``LanceSchema`` alone -- so these
-        assertions cannot run, but pyright checks them.
+        assertions cannot run, but ty checks them.
         """
         assert_type(schema.field("x"), Optional[LanceField])
         assert_type(schema.field_case_insensitive("x"), Optional[LanceField])

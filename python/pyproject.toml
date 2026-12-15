@@ -62,7 +62,7 @@ tests = [
     "tqdm",
     "datafusion>=55,<56",
 ]
-dev = ["ruff==0.11.2", "pyright"]
+dev = ["ruff==0.11.2", "ty==1.4.0"]
 benchmarks = ["pytest-benchmark"]
 otel = ["opentelemetry-api", "opentelemetry-sdk"]
 torch = ["torch>=2.0"]
@@ -90,7 +90,7 @@ tests = [
 ]
 dev = [
     "maturin==1.13.3",
-    "pyright==1.1.406",
+    "ty==1.4.0",
     "ruff==0.11.2",
 ]
 benchmarks = [
@@ -106,8 +106,15 @@ lint.select = ["F", "E", "W", "I", "G", "TCH", "PERF", "B019"]
 [tool.ruff.lint.per-file-ignores]
 "*.pyi" = ["E301", "E302"]
 
-[tool.pyright]
-pythonVersion = "3.14"
+[tool.ty.environment]
+python-version = "3.14"
+root = ["python"]
+
+[tool.ty.analysis]
+# Torch is optional and is not installed by the default development groups.
+allowed-unresolved-imports = ["torch"]
+
+[tool.ty.src]
 # TODO: expand this list as we fix more files.
 include = [
     "python/lance/util.py",
@@ -117,7 +124,6 @@ include = [
     "python/lance/schema.py",
     "python/tests/test_schema.py",
     "python/lance/file.py",
-    "python/lance/util.py",
     "python/lance/arrow.py",
     "python/lance/mem_wal.py",
     "python/tests/test_arrow.py",
@@ -126,12 +132,10 @@ include = [
     "python/tests/test_optional_types_typing.py",
     "python/tests/test_udf.py",
 ]
-# Dependencies like pyarrow make this difficult to enforce strictly.
-reportMissingTypeStubs = "warning"
-reportImportCycles = "error"
-reportUnusedImport = "error"
-reportPropertyTypeMismatch = "error"
-reportUnnecessaryCast = "error"
+
+[tool.ty.rules]
+redundant-cast = "error"
+unused-ignore-comment = "error"
 
 
 [tool.pytest.ini_options]
