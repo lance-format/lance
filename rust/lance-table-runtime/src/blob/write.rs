@@ -1148,6 +1148,16 @@ impl BlobPreprocessor {
                                 )));
                             }
                         }
+                        BlobKind::External if ids.value(row) == 0 => {
+                            let uris = values
+                                .column_by_name("uri")
+                                .expect("validated prepared uri")
+                                .as_string::<i32>();
+                            self.ensure_prepared_unregistered_external_allowed(
+                                field.name(),
+                                uris.value(row),
+                            )?;
+                        }
                         kind @ (BlobKind::Packed | BlobKind::Dedicated)
                             if !self.preassigned_data_file
                                 && self.sidecar_rewrite.is_none()

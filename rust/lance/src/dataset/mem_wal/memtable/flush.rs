@@ -572,6 +572,10 @@ impl MemTableFlusher {
         let write_params = WriteParams {
             max_rows_per_file: u32::MAX as usize,
             data_storage_version: Some(storage_version.to_selector()),
+            // MemWAL `BlobPreprocessor::for_mem_wal` already validated and
+            // prepared any external blob references (including unregistered
+            // `base_id = 0` references) when the batch entered the WAL.
+            allow_external_blob_outside_bases: true,
             // Write the generation through the base's store params + session so it
             // uses the same store the base was opened with. Adapted for the
             // generation URI: a path-bound store binding would send this write at
