@@ -301,6 +301,17 @@ def test_num_partitions(small_float32_dataset):
     assert ivf.num_partitions == 10
 
 
+def test_num_partitions_float_is_converted(small_float32_dataset):
+    builder = IndicesBuilder(small_float32_dataset, "vectors")
+    with pytest.warns(UserWarning, match="num_partitions is float"):
+        ivf = builder.train_ivf(
+            sample_rate=TRAINING_SAMPLE_RATE,
+            max_iters=TRAINING_MAX_ITERS,
+            num_partitions=10.0,
+        )
+    assert ivf.num_partitions == 10
+
+
 @pytest.fixture
 def small_rand_ivf(small_rand_dataset):
     dtype = small_rand_dataset.schema.field("vectors").type.value_type.to_pandas_dtype()
