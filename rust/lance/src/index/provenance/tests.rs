@@ -15,8 +15,6 @@ use lance_datagen::{array, gen_batch};
 use lance_index::IndexType;
 use lance_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseIndexDetails};
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_index::vector::ivf::IvfBuildParams;
-use lance_linalg::distance::MetricType;
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{DataStorageFormat, DeletionFileType};
@@ -37,7 +35,7 @@ use crate::index::frag_reuse_with_stable_row_ids::history::tests::{
 };
 use crate::index::lifecycle::build_index_metadata_from_segments;
 use crate::index::loading::load_all_indices;
-use crate::index::vector::VectorIndexParams;
+use crate::index::vector::ivf::v2::tests::create_row_id_domain_vector_index;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, compact_into_two};
 
 /// A compaction's commit is the version after its reuse record, and only if
@@ -1136,17 +1134,11 @@ async fn write_stable_row_id_vector_fixture(uri: &str) -> (Dataset, u64) {
     )
     .await
     .unwrap();
-    let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, IvfBuildParams::new(2));
-    dataset
-        .create_index(
-            &["vec"],
-            IndexType::Vector,
-            Some("vec_idx".into()),
-            &params,
-            false,
-        )
-        .await
-        .unwrap();
+    // The tests below are about a row-id-domain segment following its rows
+    // through a fragment move, which a fresh build no longer produces: since
+    // the row-address migration only a build fed row ids from elsewhere stays
+    // in that domain.
+    create_row_id_domain_vector_index(&mut dataset, "vec", "vec_idx").await;
     let build_version = dataset
         .load_index_by_name("vec_idx")
         .await
@@ -1929,27 +1921,10 @@ async fn test_prune_stale_segment_coverage_shared_history_isolates_multiple_segm
         .await
         .unwrap();
 
-    let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
-    dataset
-        .create_index(
-            &["vec_a"],
-            IndexType::Vector,
-            Some("vec_a_idx".to_string()),
-            &params,
-            true,
-        )
-        .await
-        .unwrap();
-    dataset
-        .create_index(
-            &["vec_b"],
-            IndexType::Vector,
-            Some("vec_b_idx".to_string()),
-            &params,
-            true,
-        )
-        .await
-        .unwrap();
+    // Both segments must be row-id-domain: the shared `History` path they
+    // exercise is what traces such a segment's rows across a fragment move.
+    create_row_id_domain_vector_index(&mut dataset, "vec_a", "vec_a_idx").await;
+    create_row_id_domain_vector_index(&mut dataset, "vec_b", "vec_b_idx").await;
 
     // Update `vec_a` via RewriteRows: produces pure-update fragment 2 where
     // `vec_a` changed (stale for `vec_a_idx`) while `vec_b` is unchanged

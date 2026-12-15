@@ -5037,6 +5037,69 @@ async fn write_legacy_v1_dataset(uri: &str) -> Dataset {
 /// Writes a legacy IVF_HNSW_PQ index, a v1 Lance file (0,2), over all rows of
 /// `dataset` and describes it as a segment of `shared` covering `fragments`,
 /// with the blank details the releases that wrote this format left.
+/// Create a vector index on `column` that stores row ids, on a dataset that
+/// uses stable row ids and would otherwise get an address-domain one.
+///
+/// A precomputed partition map is keyed by the logical row ids its producer
+/// scanned, so a build that consumes one stays in the row-id domain: see
+/// `vector_build_stores_row_addrs`. It is the only way to reach a genuine
+/// row-id-domain segment in process -- relabelling a fresh build produces a
+/// segment that stores addresses while claiming ids, which is the wrong
+/// fixture for anything that reads what it stores.
+///
+/// Every row lands in one partition, which is what a caller that cares about
+/// the domain rather than about recall wants.
+pub async fn create_row_id_domain_vector_index(dataset: &mut Dataset, column: &str, name: &str) {
+    use lance_index::vector::ivf::IvfBuildParams;
+
+    let rows = dataset.count_rows(None).await.unwrap() as u64;
+    let map = RecordBatch::try_from_iter(vec![
+        (
+            "row_id",
+            Arc::new(UInt64Array::from_iter_values(0..rows)) as ArrayRef,
+        ),
+        (
+            "partition",
+            Arc::new(UInt32Array::from(vec![0u32; rows as usize])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let map_schema = map.schema();
+    let map_dir = TempStrDir::default();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(map)], map_schema),
+        map_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let sample = dataset
+        .scan()
+        .project(&[column])
+        .unwrap()
+        .limit(Some(1), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let centroids = Arc::new(sample[column].as_fixed_size_list().slice(0, 1));
+    let mut ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    ivf.precomputed_partitions_file = Some(map_dir.as_str().to_owned());
+    let mut params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+    params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);
+    dataset
+        .create_index(
+            &[column],
+            IndexType::Vector,
+            Some(name.to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+}
+
 pub async fn build_legacy_v1_segment(
     dataset: &Dataset,
     metric: DistanceType,
@@ -5077,7 +5140,9 @@ pub async fn build_legacy_v1_segment(
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(fragments.into_iter().collect()),
         index_details: Some(Arc::new(vector_index_details_default())),
-        index_version: IndexType::Vector.version(),
+        // The v1 writer above scans `_rowid`, so the segment must announce the
+        // domain it actually stores rather than the migration's version.
+        index_version: IndexType::Vector.row_id_domain_version(),
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: None,
