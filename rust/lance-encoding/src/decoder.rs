@@ -262,7 +262,9 @@ use crate::encodings::logical::fixed_size_list::{
 use crate::encodings::logical::list::{ReusableListScheduler, StructuralListScheduler};
 use crate::encodings::logical::map::{ReusableMapScheduler, StructuralMapScheduler};
 pub use crate::encodings::logical::primitive::PageSchedulerPool as StructuralPageSchedulerPool;
-use crate::encodings::logical::primitive::{PageSchedulerPool, StructuralPrimitiveFieldScheduler};
+use crate::encodings::logical::primitive::{
+    PageSchedulerPool, StructuralPrimitiveFieldScheduler, StructuralSelection,
+};
 use crate::encodings::logical::r#struct::{
     ReusableStructScheduler, StructuralStructDecoder, StructuralStructScheduler,
 };
@@ -3582,6 +3584,28 @@ fn schedule_structural_ranges(
     }
 }
 
+/// A scattered take can decode many more input rows than it returns. Aim
+/// for one normal scan's worth of input per task, but require enough disjoint
+/// ranges to amortize dispatch and limit repeated work at chunk boundaries.
+fn scattered_take_batch_size(ranges: &[Range<u64>], num_rows: u64, batch_size: u32) -> u32 {
+    const INPUT_ROWS_PER_TASK: u64 = 16 * 1024;
+    const MIN_RANGES_PER_TASK: usize = 1024;
+    if num_rows <= u64::from(batch_size)
+        || batch_size == 0
+        || ranges.len() < 2 * MIN_RANGES_PER_TASK
+    {
+        return batch_size;
+    }
+    let span = ranges[ranges.len() - 1].end - ranges[0].start;
+    let tasks = span
+        .div_ceil(INPUT_ROWS_PER_TASK)
+        .min((ranges.len() / MIN_RANGES_PER_TASK) as u64);
+    if tasks <= num_rows.div_ceil(u64::from(batch_size)) {
+        return batch_size;
+    }
+    num_rows.div_ceil(tasks) as u32
+}
+
 fn should_spawn_structural_batch_decode_tasks(
     is_range_request: bool,
     num_rows: u64,
@@ -3730,6 +3754,11 @@ impl ReusableStructuralScheduler {
         );
 
         let requested_ranges = requested_rows.into_ranges()?;
+        let batch_size = if !is_range_request && spawn_batch_decode_tasks {
+            scattered_take_batch_size(&requested_ranges, num_rows, batch_size)
+        } else {
+            batch_size
+        };
         let pinned = self
             .ensure_initialized(&requested_ranges, &filter, &io)
             .await?;
@@ -3959,6 +3988,11 @@ async fn create_scheduler_decoder(
     // multiple files.  We pass the rows we are about to schedule so that the
     // structural path only initializes the pages those rows touch.
     let requested_ranges = requested_rows.into_ranges()?;
+    let batch_size = if is_structural && !is_range_request && spawn_structural_batch_decode_tasks {
+        scattered_take_batch_size(&requested_ranges, num_rows, config.batch_size)
+    } else {
+        config.batch_size
+    };
     let v20_admission = if !is_structural {
         config.batch_size_bytes.map(|target| {
             V20AdmissionController::new(V20BudgetConfig::from_batch_and_pool(
@@ -4017,7 +4051,7 @@ async fn create_scheduler_decoder(
         .with_column_contexts(root_column_contexts(&target_schema));
         return Ok(StructuralBatchDecodeStream::with_context(
             DecoderContext::from_inline(messages),
-            config.batch_size,
+            batch_size,
             num_rows,
             structural_decoder,
             spawn_structural_batch_decode_tasks,
@@ -4032,7 +4066,7 @@ async fn create_scheduler_decoder(
     let decode_stream = create_decode_stream_with_options(
         &target_schema,
         num_rows,
-        config.batch_size,
+        batch_size,
         is_structural,
         config.decoder_config.validate_on_decode,
         spawn_structural_batch_decode_tasks,
@@ -5002,6 +5036,28 @@ pub trait StructuralFieldScheduler: Send + std::fmt::Debug {
         ranges: &[Range<u64>],
         filter: &FilterExpression,
     ) -> Result<Box<dyn StructuralSchedulingJob + 'a>>;
+
+    /// Initialize a child with ranges already validated by its parent.
+    #[doc(hidden)]
+    fn initialize_selection<'a>(
+        &'a mut self,
+        selection: &StructuralSelection<'a, '_>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.initialize(Some(selection.ranges), filter, context)
+    }
+
+    /// Schedule sibling fields in the same row coordinates. Schedulers that
+    /// transform coordinates keep using their own range mapping.
+    #[doc(hidden)]
+    fn schedule_selection<'a>(
+        &'a self,
+        selection: &mut StructuralSelection<'_, 'a>,
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        self.schedule_ranges(selection.ranges, filter)
+    }
 }
 
 /// Active strong references keeping pooled page schedulers alive during a
@@ -7799,6 +7855,24 @@ mod tests {
                 .unwrap()
                 .value(0),
             42
+        );
+    }
+
+    #[test]
+    fn scattered_takes_split_only_multi_batch_decode_work() {
+        let indices = (0..524_288).step_by(10).collect::<Vec<_>>();
+        let ranges = RequestedRows::indices_to_ranges(&indices).unwrap();
+        let rows = indices.len() as u64;
+        let size = super::scattered_take_batch_size(&ranges, rows, 16_384);
+        assert_eq!(rows.div_ceil(u64::from(size)), 32);
+        assert_eq!(super::scattered_take_batch_size(&ranges, rows, 512), 512);
+        assert_eq!(
+            super::scattered_take_batch_size(&ranges, rows, 65_536),
+            65_536
+        );
+        assert_eq!(
+            super::scattered_take_batch_size(&[0..rows], rows, 16_384),
+            16_384
         );
     }
 

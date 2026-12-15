@@ -8,8 +8,10 @@ use std::{
 };
 
 use super::{
-    fixed_size_list::StructuralFixedSizeListDecoder, list::StructuralListDecoder,
-    map::StructuralMapDecoder, primitive::StructuralPrimitiveFieldDecoder,
+    fixed_size_list::StructuralFixedSizeListDecoder,
+    list::StructuralListDecoder,
+    map::StructuralMapDecoder,
+    primitive::{StructuralPrimitiveFieldDecoder, StructuralSelection},
 };
 use crate::{
     decoder::{
@@ -235,24 +237,47 @@ impl StructuralStructScheduler {
     }
 }
 
+// Both scheduler trees share row coordinates across struct children.
+// Build page mappings only during scheduling, after metadata is available.
+async fn initialize_children<S: StructuralFieldScheduler + ?Sized>(
+    children: &mut [Box<S>],
+    ranges: Option<&[Range<u64>]>,
+    filter: &FilterExpression,
+    context: &SchedulerContext,
+) -> Result<()> {
+    let selection = ranges.map(StructuralSelection::try_new).transpose()?;
+    let mut pending = children
+        .iter_mut()
+        .map(|child| match &selection {
+            Some(selection) => child.initialize_selection(selection, filter, context),
+            None => child.initialize(None, filter, context),
+        })
+        .collect::<FuturesUnordered<_>>();
+    while pending.try_next().await?.is_some() {}
+    Ok(())
+}
+
+fn schedule_children<'a, S: StructuralFieldScheduler + ?Sized>(
+    children: &'a [Box<S>],
+    ranges: &[Range<u64>],
+    filter: &FilterExpression,
+) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+    let mut selection = StructuralSelection::try_new(ranges)?;
+    let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
+    let jobs = children
+        .iter()
+        .map(|child| child.schedule_selection(&mut selection, filter))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Box::new(RepDefStructSchedulingJob::new(jobs, num_rows)))
+}
+
 impl StructuralFieldScheduler for StructuralStructScheduler {
     fn schedule_ranges<'a>(
         &'a self,
         ranges: &[Range<u64>],
         filter: &FilterExpression,
     ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
-        let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
-
-        let child_schedulers = self
-            .children
-            .iter()
-            .map(|child| child.schedule_ranges(ranges, filter))
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(Box::new(RepDefStructSchedulingJob::new(
-            child_schedulers,
-            num_rows,
-        )))
+        schedule_children(&self.children, ranges, filter)
     }
 
     fn initialize<'a>(
@@ -261,21 +286,7 @@ impl StructuralFieldScheduler for StructuralStructScheduler {
         filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<()>> {
-        // Struct children share the parent's row coordinates 1:1 (see
-        // `schedule_ranges`), so every child gets the same ranges.
-        let children_initialization = self
-            .children
-            .iter_mut()
-            .map(|child| child.initialize(requested_ranges, filter, context))
-            .collect::<FuturesUnordered<_>>();
-        async move {
-            children_initialization
-                .map(|res| res.map(|_| ()))
-                .try_collect::<Vec<_>>()
-                .await?;
-            Ok(())
-        }
-        .boxed()
+        initialize_children(&mut self.children, requested_ranges, filter, context).boxed()
     }
 }
 
@@ -303,18 +314,7 @@ impl StructuralFieldScheduler for ReusableStructScheduler {
         ranges: &[Range<u64>],
         filter: &FilterExpression,
     ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
-        let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
-
-        let child_schedulers = self
-            .children
-            .iter()
-            .map(|child| child.schedule_ranges(ranges, filter))
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(Box::new(RepDefStructSchedulingJob::new(
-            child_schedulers,
-            num_rows,
-        )))
+        schedule_children(&self.children, ranges, filter)
     }
 
     fn initialize<'a>(
@@ -323,19 +323,7 @@ impl StructuralFieldScheduler for ReusableStructScheduler {
         filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<()>> {
-        let children_initialization = self
-            .children
-            .iter_mut()
-            .map(|child| child.initialize(requested_ranges, filter, context))
-            .collect::<FuturesUnordered<_>>();
-        async move {
-            children_initialization
-                .map(|res| res.map(|_| ()))
-                .try_collect::<Vec<_>>()
-                .await?;
-            Ok(())
-        }
-        .boxed()
+        initialize_children(&mut self.children, requested_ranges, filter, context).boxed()
     }
 }
 
@@ -359,6 +347,11 @@ impl crate::decoder::ReusableFieldScheduler for ReusableStructScheduler {
         filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        if let Some(ranges) = requested_ranges
+            && let Err(err) = StructuralSelection::validate(ranges)
+        {
+            return futures::future::ready(Err(err)).boxed();
+        }
         let mut pinned = crate::decoder::PinnedPages::new();
         let pending = FuturesUnordered::new();
         for child in &self.children {

@@ -229,7 +229,6 @@ impl DecodeMiniBlockTask {
         }
         let mut output = Vec::<T>::with_capacity(capacity);
         let mut scratch = Vec::<T>::new();
-        let mut cached_chunk_idx = None;
         let mut defbuf: Option<LevelBuffer> = None;
 
         if let Some(def_decompressor) = &self.def_decompressor {
@@ -237,7 +236,6 @@ impl DecodeMiniBlockTask {
                 def_decompressor.as_ref(),
                 &mut output,
                 &mut scratch,
-                &mut cached_chunk_idx,
                 &mut defbuf,
             )?;
         } else {
@@ -282,28 +280,14 @@ impl DecodeMiniBlockTask {
                 let group_rows = group
                     .iter()
                     .fold(0_u64, |acc, inst| acc.saturating_add(inst.rows_to_take));
-                let cache_chunk = InlineBitpacking::should_cache_chunk(group.len(), group_rows);
-                for inst in group {
-                    let start = inst
-                        .rows_to_skip
-                        .checked_add(inst.chunk_instructions.rows_to_skip)
-                        .ok_or_else(|| {
-                            Error::corrupt_file_named("mini-block", "selection start overflow")
-                        })?;
-                    let end = start.checked_add(inst.rows_to_take).ok_or_else(|| {
-                        Error::corrupt_file_named("mini-block", "selection end overflow")
-                    })?;
-                    InlineBitpacking::append_selected::<T>(
-                        payload,
-                        chunk.items_in_chunk,
-                        start..end,
-                        chunk.chunk_idx,
-                        cache_chunk,
-                        &mut output,
-                        &mut scratch,
-                        &mut cached_chunk_idx,
-                    )?;
-                }
+                InlineBitpacking::append_selected_ranges(
+                    payload,
+                    chunk.items_in_chunk,
+                    group.iter().map(Self::bitpacked_selection),
+                    group_rows,
+                    &mut output,
+                    &mut scratch,
+                )?;
             }
         }
 
@@ -323,6 +307,18 @@ impl DecodeMiniBlockTask {
             DataBlock::FixedWidth(fixed)
         };
         Ok(DecodedPage { data, repdef })
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn bitpacked_selection(instruction: &ChunkDrainInstructions) -> Result<Range<u64>> {
+        let start = instruction
+            .rows_to_skip
+            .checked_add(instruction.chunk_instructions.rows_to_skip)
+            .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection start overflow"))?;
+        let end = start
+            .checked_add(instruction.rows_to_take)
+            .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection end overflow"))?;
+        Ok(start..end)
     }
 
     #[cfg(feature = "bitpacking")]
@@ -353,7 +349,6 @@ impl DecodeMiniBlockTask {
         def_decompressor: &dyn BlockDecompressor,
         output: &mut Vec<T>,
         scratch: &mut Vec<T>,
-        cached_chunk_idx: &mut Option<usize>,
         defbuf: &mut Option<LevelBuffer>,
     ) -> Result<()> {
         let has_large_chunk = self.has_large_chunk;
@@ -403,15 +398,13 @@ impl DecodeMiniBlockTask {
                     let payload = sections.value_buffers.into_iter().next().ok_or_else(|| {
                         Error::corrupt_file_named("mini-block", "missing inline bitpacking buffer")
                     })?;
-                    InlineBitpacking::append_selected::<T>(
+                    InlineBitpacking::append_selected_ranges(
                         &payload,
                         chunk.items_in_chunk,
-                        start..start + 1,
-                        chunk.chunk_idx,
-                        false,
+                        std::iter::once(Ok(start..start + 1)),
+                        1,
                         output,
                         scratch,
-                        cached_chunk_idx,
                     )?;
                     continue;
                 }
@@ -428,18 +421,8 @@ impl DecodeMiniBlockTask {
             let group_rows = group
                 .iter()
                 .fold(0_u64, |acc, inst| acc.saturating_add(inst.rows_to_take));
-            let cache_chunk = InlineBitpacking::should_cache_chunk(group.len(), group_rows);
-
-            for instruction in group {
-                let start = instruction
-                    .rows_to_skip
-                    .checked_add(instruction.chunk_instructions.rows_to_skip)
-                    .ok_or_else(|| {
-                        Error::corrupt_file_named("mini-block", "selection start overflow")
-                    })?;
-                let end = start.checked_add(instruction.rows_to_take).ok_or_else(|| {
-                    Error::corrupt_file_named("mini-block", "selection end overflow")
-                })?;
+            let selections = group.iter().map(|instruction| {
+                let Range { start, end } = Self::bitpacked_selection(instruction)?;
                 if let Some(def_buf) = &def
                     && (end as usize) > def_buf.len()
                 {
@@ -455,17 +438,16 @@ impl DecodeMiniBlockTask {
                 }
                 Self::extend_levels(start..end, defbuf, &def, level_offset);
                 level_offset += (end - start) as usize;
-                InlineBitpacking::append_selected::<T>(
-                    &payload,
-                    chunk.items_in_chunk,
-                    start..end,
-                    chunk.chunk_idx,
-                    cache_chunk,
-                    output,
-                    scratch,
-                    cached_chunk_idx,
-                )?;
-            }
+                Ok(start..end)
+            });
+            InlineBitpacking::append_selected_ranges(
+                &payload,
+                chunk.items_in_chunk,
+                selections,
+                group_rows,
+                output,
+                scratch,
+            )?;
         }
         Ok(())
     }
@@ -3447,7 +3429,7 @@ mod tests {
         BinaryMiniBlockDecompressor, BinaryMiniBlockEncoder, VariableEncoder,
     };
     #[cfg(feature = "bitpacking")]
-    use crate::encodings::physical::bitpacking::InlineBitpacking;
+    use crate::encodings::physical::bitpacking::{CHUNK_PARSES, InlineBitpacking};
     use crate::encodings::physical::block::{
         CompressionConfig, CompressionScheme, GeneralBufferCompressor,
     };
@@ -6217,9 +6199,11 @@ mod tests {
             ],
             has_large_chunk,
         };
+        CHUNK_PARSES.set(0);
         let direct = Box::new(make_task(Arc::new(InlineBitpacking::new(32))))
             .decode()
             .unwrap();
+        assert_eq!(CHUNK_PARSES.get(), 2, "one header per touched chunk");
         let generic = Box::new(make_task(Arc::new(GenericBitpacking(
             InlineBitpacking::new(32),
         ))))
@@ -6346,9 +6330,11 @@ mod tests {
             has_large_chunk: false,
         };
 
+        CHUNK_PARSES.set(0);
         let direct = Box::new(make_task(Arc::new(InlineBitpacking::new(32))))
             .decode()
             .unwrap();
+        assert_eq!(CHUNK_PARSES.get(), 2, "one header per touched chunk");
         let generic = Box::new(make_task(Arc::new(GenericBitpacking(
             InlineBitpacking::new(32),
         ))))
