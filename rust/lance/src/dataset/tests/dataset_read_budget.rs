@@ -2667,7 +2667,7 @@ async fn fullzip_row_index_is_charged_until_decoder_drop(#[case] indexed: bool) 
         decoded_bytes: 256,
         unknown_bytes: 0,
     };
-    let unit = scan.admission().reserve(4, estimate).await;
+    let unit = scan.admission().reserve(4, estimate).await.unwrap();
     let mut batches = reader
         .with_io_stats(unit.clone())
         .read_ranges(Arc::from([0..4]), 2)
