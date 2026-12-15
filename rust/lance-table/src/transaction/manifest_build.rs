@@ -1278,6 +1278,7 @@ impl Transaction {
                             fragment,
                             &offsets,
                             new_version,
+                            crate::rowids::version::DEFAULT_ROW_VERSION,
                             config.spilled_row_lineage(),
                         )?;
                     }
@@ -1868,6 +1869,7 @@ impl Transaction {
                                     &mut fragment,
                                     &covered_offsets,
                                     new_version,
+                                    crate::rowids::version::DEFAULT_ROW_VERSION,
                                     config.spilled_row_lineage(),
                                 )?;
                             }

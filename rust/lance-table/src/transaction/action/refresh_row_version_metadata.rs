@@ -8,7 +8,7 @@ use super::row_selection::{reject_repeated_fragments, row_selections_from_proto}
 use super::{Footprint, Ref, RowSelection, SelectedRows};
 use crate::format::pb_actions;
 use crate::rowids::version::{
-    refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
+    DEFAULT_ROW_VERSION, refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
     refresh_row_latest_update_meta_for_partial_frag_rewrite_cols,
 };
 use lance_core::deepsize::DeepSizeOf;
@@ -123,6 +123,7 @@ impl RefreshRowVersionMetadata {
                         fragment,
                         &offsets,
                         new_version,
+                        DEFAULT_ROW_VERSION,
                         &spilled,
                     )
                     // Fails only when the kept lineage is stored outside the

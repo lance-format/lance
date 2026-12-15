@@ -759,7 +759,7 @@ pub fn refresh_row_latest_update_meta_for_full_frag_rewrite_cols(
 ///
 /// `updated_offsets` are local row offsets (within the fragment) that have been updated.
 /// Existing version metadata is preserved and only the updated positions are set to `current_version`.
-/// Missing positions default to [`DEFAULT_ROW_VERSION`].
+/// If no existing metadata is present, positions default to `prev_version`.
 ///
 /// A fragment whose existing versions are spilled has them read from
 /// `spilled`; the refreshed sequence is placed inline.
@@ -767,6 +767,7 @@ pub fn refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
     fragment: &mut Fragment,
     updated_offsets: &[usize],
     current_version: u64,
+    prev_version: u64,
     spilled: &SpilledRowLineage,
 ) -> Result<()> {
     // Determine row count for fragment
@@ -815,12 +816,12 @@ pub fn refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
             };
             if let Some(base_seq) = base_seq {
                 base_versions.extend(base_seq.versions().take(row_count_u64 as usize));
-                base_versions.resize(row_count_u64 as usize, DEFAULT_ROW_VERSION);
+                base_versions.resize(row_count_u64 as usize, prev_version);
             } else {
-                base_versions.resize(row_count_u64 as usize, DEFAULT_ROW_VERSION);
+                base_versions.resize(row_count_u64 as usize, prev_version);
             }
         } else {
-            base_versions.resize(row_count_u64 as usize, DEFAULT_ROW_VERSION);
+            base_versions.resize(row_count_u64 as usize, prev_version);
         }
 
         // Apply updates to updated positions
@@ -956,6 +957,7 @@ mod tests {
             &mut fragment,
             &[ROWS - 1],
             3,
+            DEFAULT_ROW_VERSION,
             &Default::default(),
         )
         .unwrap();

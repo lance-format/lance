@@ -378,6 +378,7 @@ impl MergeInsertJob {
                             &mut metadata,
                             &updated_offsets,
                             current_version,
+                            lance_table::rowids::version::DEFAULT_ROW_VERSION,
                             &spilled_lineage,
                         )?;
                     }
@@ -565,6 +566,7 @@ impl MergeInsertJob {
                             &mut updated_fragment,
                             &updated_offsets,
                             current_version,
+                            lance_table::rowids::version::DEFAULT_ROW_VERSION,
                             &spilled_lineage,
                         )?;
                     }

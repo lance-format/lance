@@ -9,7 +9,9 @@ use super::{FieldRef, Footprint, Ref};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::pb;
 use crate::format::pb_actions;
-use crate::rowids::version::refresh_row_latest_update_meta_for_partial_frag_rewrite_cols;
+use crate::rowids::version::{
+    DEFAULT_ROW_VERSION, refresh_row_latest_update_meta_for_partial_frag_rewrite_cols,
+};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
@@ -120,6 +122,7 @@ impl AddOverlays {
             fragment,
             &offsets,
             committed_version,
+            DEFAULT_ROW_VERSION,
             &spilled,
         )
         // Fails only when the kept lineage is stored outside the manifest and
