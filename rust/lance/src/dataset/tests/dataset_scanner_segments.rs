@@ -1484,7 +1484,20 @@ fn scores_match(actual: &[f32], expected: &[f32]) -> bool {
 #[rstest]
 #[tokio::test]
 async fn test_fts_fragment_split_merges_to_whole_scan_top_k(
-    #[values(
+    #[values(false, true)] has_unindexed_tail: bool,
+    #[values(false, true)] has_overlay: bool,
+    #[values(false, true)] use_stable_row_ids: bool,
+) {
+    const TOP_K: usize = 5;
+    let dataset = split_merge_dataset(has_unindexed_tail, has_overlay, use_stable_row_ids).await;
+    let fragments = dataset.fragments();
+    // The subsets, as fragment positions, split the {0, 1} segment and join fragments of
+    // different segments; with an unindexed tail, {3, 4} also joins an indexed and an
+    // unindexed fragment.
+    let subsets = [0..1, 1..3, 3..5, 5..6];
+    let position = |id: i32| id as usize / SPLIT_ROWS_PER_FRAGMENT;
+    // The query shape does not change the dataset, so one fixture serves every shape.
+    for shape in [
         SplitQuery::ExactOr,
         SplitQuery::ExactAnd,
         SplitQuery::AutoFuzziness,
@@ -1492,103 +1505,92 @@ async fn test_fts_fragment_split_merges_to_whole_scan_top_k(
         SplitQuery::Phrase,
         SplitQuery::BooleanShould,
         SplitQuery::BooleanMustNot,
-        SplitQuery::MultiMatch
-    )]
-    shape: SplitQuery,
-    #[values(false, true)] has_unindexed_tail: bool,
-    #[values(false, true)] has_overlay: bool,
-    #[values(false, true)] use_stable_row_ids: bool,
-) {
-    const TOP_K: usize = 5;
-    let dataset = split_merge_dataset(has_unindexed_tail, has_overlay, use_stable_row_ids).await;
-    let query = shape.query();
-    let fragments = dataset.fragments();
-    // The subsets, as fragment positions, split the {0, 1} segment and join fragments of
-    // different segments; with an unindexed tail, {3, 4} also joins an indexed and an
-    // unindexed fragment.
-    let subsets = [0..1, 1..3, 3..5, 5..6];
-    let position = |id: i32| id as usize / SPLIT_ROWS_PER_FRAGMENT;
-    for fast_search in [false, true] {
-        // Fast search scores only committed index segments, so no selection moves a
-        // score. Without it, the unindexed rows of the shapes `has_global_unindexed_corpus`
-        // excludes score with statistics that depend on the selection, and with an
-        // overlay every shape here scores some rows differently depending on the selection
-        // (https://github.com/lance-format/lance/issues/9058).
-        let depends_on_selection =
-            has_overlay || (has_unindexed_tail && !shape.has_global_unindexed_corpus());
-        if !fast_search && depends_on_selection {
-            continue;
-        }
-        // `id < 270` is served by the BTree and ends inside fragment 4.
-        for filter in [None, Some("id % 3 <> 0"), Some("id < 270")] {
-            let context = format!(
-                "{shape:?}, has_unindexed_tail={has_unindexed_tail}, has_overlay={has_overlay}, \
-                 stable_row_ids={use_stable_row_ids}, fast_search={fast_search}, \
-                 filter={filter:?}"
-            );
-            let whole = split_scores(&dataset, &query, None, fast_search, filter, None).await;
-            assert!(
-                whole.len() > TOP_K,
-                "only {} matches: {context}",
-                whole.len()
-            );
-            let whole_scores: HashMap<i32, f32> = whole.iter().copied().collect();
-            let mut merged = Vec::with_capacity(subsets.len() * TOP_K);
-            for positions in subsets.clone() {
-                let rows = split_scores(
-                    &dataset,
-                    &query,
-                    Some(&fragments[positions.clone()]),
-                    fast_search,
-                    filter,
-                    Some(TOP_K as i64),
-                )
-                .await;
-                assert!(
-                    rows.len() <= TOP_K,
-                    "fragments {positions:?} return {} rows for limit {TOP_K}: {context}",
-                    rows.len()
-                );
-                for (id, score) in &rows {
-                    assert!(
-                        positions.contains(&position(*id)),
-                        "row {id} is outside fragments {positions:?}: {context}"
-                    );
-                    let whole_score = whole_scores.get(id).unwrap_or_else(|| {
-                        panic!(
-                            "row {id} from fragments {positions:?} is not in the whole scan: \
-                             {context}"
-                        )
-                    });
-                    assert!(
-                        (score - whole_score).abs() < 1e-4,
-                        "row {id} scores {score} in fragments {positions:?} but {whole_score} \
-                         in the whole scan: {context}"
-                    );
-                }
-                let subset_top = top_scores(rows.iter().map(|(_, score)| *score).collect(), TOP_K);
-                let expected_top = top_scores(
-                    whole
-                        .iter()
-                        .filter(|(id, _)| positions.contains(&position(*id)))
-                        .map(|(_, score)| *score)
-                        .collect(),
-                    TOP_K,
-                );
-                assert!(
-                    scores_match(&subset_top, &expected_top),
-                    "fragments {positions:?} return top {TOP_K} {subset_top:?} but their rows \
-                     in the whole scan are {expected_top:?}: {context}"
-                );
-                merged.extend(subset_top);
+        SplitQuery::MultiMatch,
+    ] {
+        let query = shape.query();
+        for fast_search in [false, true] {
+            // Fast search scores only committed index segments, so no selection moves a
+            // score. Without it, the unindexed rows of the shapes `has_global_unindexed_corpus`
+            // excludes score with statistics that depend on the selection, and with an
+            // overlay every shape here scores some rows differently depending on the selection
+            // (https://github.com/lance-format/lance/issues/9058).
+            let depends_on_selection =
+                has_overlay || (has_unindexed_tail && !shape.has_global_unindexed_corpus());
+            if !fast_search && depends_on_selection {
+                continue;
             }
-            let whole_top = top_scores(whole.iter().map(|(_, score)| *score).collect(), TOP_K);
-            let merged_top = top_scores(merged, TOP_K);
-            assert!(
-                scores_match(&merged_top, &whole_top),
-                "merged top {TOP_K} {merged_top:?} differs from the whole scan {whole_top:?}: \
-                 {context}"
-            );
+            // `id < 270` is served by the BTree and ends inside fragment 4.
+            for filter in [None, Some("id % 3 <> 0"), Some("id < 270")] {
+                let context = format!(
+                    "{shape:?}, has_unindexed_tail={has_unindexed_tail}, has_overlay={has_overlay}, \
+                     stable_row_ids={use_stable_row_ids}, fast_search={fast_search}, \
+                     filter={filter:?}"
+                );
+                let whole = split_scores(&dataset, &query, None, fast_search, filter, None).await;
+                assert!(
+                    whole.len() > TOP_K,
+                    "only {} matches: {context}",
+                    whole.len()
+                );
+                let whole_scores: HashMap<i32, f32> = whole.iter().copied().collect();
+                let mut merged = Vec::with_capacity(subsets.len() * TOP_K);
+                for positions in subsets.clone() {
+                    let rows = split_scores(
+                        &dataset,
+                        &query,
+                        Some(&fragments[positions.clone()]),
+                        fast_search,
+                        filter,
+                        Some(TOP_K as i64),
+                    )
+                    .await;
+                    assert!(
+                        rows.len() <= TOP_K,
+                        "fragments {positions:?} return {} rows for limit {TOP_K}: {context}",
+                        rows.len()
+                    );
+                    for (id, score) in &rows {
+                        assert!(
+                            positions.contains(&position(*id)),
+                            "row {id} is outside fragments {positions:?}: {context}"
+                        );
+                        let whole_score = whole_scores.get(id).unwrap_or_else(|| {
+                            panic!(
+                                "row {id} from fragments {positions:?} is not in the whole scan: \
+                                 {context}"
+                            )
+                        });
+                        assert!(
+                            (score - whole_score).abs() < 1e-4,
+                            "row {id} scores {score} in fragments {positions:?} but {whole_score} \
+                             in the whole scan: {context}"
+                        );
+                    }
+                    let subset_top =
+                        top_scores(rows.iter().map(|(_, score)| *score).collect(), TOP_K);
+                    let expected_top = top_scores(
+                        whole
+                            .iter()
+                            .filter(|(id, _)| positions.contains(&position(*id)))
+                            .map(|(_, score)| *score)
+                            .collect(),
+                        TOP_K,
+                    );
+                    assert!(
+                        scores_match(&subset_top, &expected_top),
+                        "fragments {positions:?} return top {TOP_K} {subset_top:?} but their rows \
+                         in the whole scan are {expected_top:?}: {context}"
+                    );
+                    merged.extend(subset_top);
+                }
+                let whole_top = top_scores(whole.iter().map(|(_, score)| *score).collect(), TOP_K);
+                let merged_top = top_scores(merged, TOP_K);
+                assert!(
+                    scores_match(&merged_top, &whole_top),
+                    "merged top {TOP_K} {merged_top:?} differs from the whole scan {whole_top:?}: \
+                     {context}"
+                );
+            }
         }
     }
 }

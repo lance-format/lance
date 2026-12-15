@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::Int32Type;
@@ -12,8 +13,8 @@ use arrow_array::{
     RecordBatchIterator, StringArray,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use futures::TryStreamExt;
 use futures::stream::StreamExt;
+use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, ByteCount, Dimension, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
@@ -474,15 +475,15 @@ impl ScalarIndexTestFixture {
 
 // There are many different ways that a query can be run and they all have slightly different
 // effects on the plan that gets built.  This test attempts to run the same queries in various
-// different configurations to ensure that we get consistent results
+// different configurations to ensure that we get consistent results.  Only the file version and
+// row id mode change the fixture; every other parameter is a dataset version or scan option, so
+// they share one fixture.
 #[rstest]
 #[tokio::test]
 async fn test_secondary_index_scans(
     #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)]
     data_storage_version: LanceFileVersion,
     #[values(false, true)] use_stable_row_ids: bool,
-    #[values(false, true)] use_index: bool,
-    #[values(false, true)] use_projection: bool,
 ) {
     let fixture = Box::pin(ScalarIndexTestFixture::new(
         data_storage_version,
@@ -508,7 +509,9 @@ async fn test_secondary_index_scans(
                     vec![false, true]
                 };
                 for use_updated in updated_choices {
-                    for with_row_id in [false, true] {
+                    for (with_row_id, use_index, use_projection) in
+                        itertools::iproduct!([false, true], [false, true], [false, true])
+                    {
                         let params = ScalarTestParams {
                             use_index,
                             use_projection,
@@ -518,8 +521,16 @@ async fn test_secondary_index_scans(
                             use_compaction,
                             use_updated,
                         };
-                        fixture.check_vector_queries(&params).await;
-                        fixture.check_simple_queries(&params).await;
+                        // The checks' own messages do not name the parameters.
+                        let checked = AssertUnwindSafe(async {
+                            fixture.check_vector_queries(&params).await;
+                            fixture.check_simple_queries(&params).await;
+                        })
+                        .catch_unwind()
+                        .await;
+                        if checked.is_err() {
+                            panic!("failed with {params:?}");
+                        }
                     }
                 }
             }

@@ -2037,7 +2037,8 @@ async fn test_merge_list_boolean_reproducer_bounded_hash_and_external() {
     use arrow_buffer::OffsetBuffer;
 
     let n = 32_768usize;
-    let num_left = 1024usize;
+    // At <= 16 rows per chunk this still spans 8 chunks, with deleted rows inside them.
+    let num_left = 128usize;
     let list_bool_field = Field::new(
         "mask",
         DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
@@ -2949,12 +2950,12 @@ async fn test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(
     #[values(MergeJoinStrategy::Hash, MergeJoinStrategy::SortMerge)] strategy: MergeJoinStrategy,
 ) {
     // Reproduces the `lance-gatekeeper` writer-page accumulation scenario: 1 RHS row of
-    // 32,768 `List<Boolean>` values (4,108 B) matched to 2,048 LHS rows (= 67,108,864 booleans,
-    // only 8 MiB of packed bits, which previously buffered into a single page and allocated >512 MiB
-    // of `u16` rep/def levels during serialization).
+    // 32,768 `List<Boolean>` values (4,108 B) matched to every LHS row. The packed bits are
+    // small, but the `u16` rep/def levels are 4 B per boolean, and they previously buffered
+    // into a single page. 256 rows (32 MiB of rep/def levels) already need several bounded pages.
     let dir = TempStrDir::default();
 
-    let num_lhs_rows = 2_048usize;
+    let num_lhs_rows = 256usize;
     let list_len = 32_768usize;
     let lhs_schema = Arc::new(ArrowSchema::new(vec![Field::new(
         "id",
@@ -3040,8 +3041,9 @@ async fn test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(
     .await
     .unwrap();
     let page_count = reader.metadata().column_metadatas[0].pages.len();
+    let min_pages = num_lhs_rows * list_len * 2 * std::mem::size_of::<u16>() / (8 * 1024 * 1024);
     assert!(
-        page_count >= 16,
-        "expected List<Boolean> writer to flush multiple bounded pages (<= 8 MiB rep/def each), got {page_count}"
+        page_count >= min_pages,
+        "expected List<Boolean> writer to flush >= {min_pages} bounded pages (<= 8 MiB rep/def each), got {page_count}"
     );
 }
