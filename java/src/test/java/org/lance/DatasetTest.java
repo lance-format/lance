@@ -39,6 +39,7 @@ import org.lance.merge.MergeInsertParams;
 import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.operation.Append;
 import org.lance.operation.Overwrite;
+import org.lance.operation.Project;
 import org.lance.operation.ReserveFragments;
 import org.lance.operation.Update;
 import org.lance.operation.UpdateConfig;
@@ -58,17 +59,23 @@ import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.LargeVarBinaryVector;
+import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.UInt1Vector;
 import org.apache.arrow.vector.UInt8Vector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.dictionary.Dictionary;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.DictionaryUtility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -91,6 +98,7 @@ import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.ClosedChannelException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -1737,6 +1745,423 @@ public class DatasetTest {
           new TestUtils.ComplexTestDataset(allocator, datasetPath);
       dataset = testDataset.createEmptyDataset();
       assertEquals(testDataset.getSchema(), dataset.getLanceSchema().asArrowSchema());
+    }
+  }
+
+  private static void writeDictionaryDataset(BufferAllocator allocator, String path)
+      throws IOException {
+    ArrowType.Int int16 = new ArrowType.Int(16, true);
+    DictionaryEncoding encoding = new DictionaryEncoding(0, false, int16);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    VarCharVector values = new VarCharVector("values", allocator);
+    try (DictionaryProvider.MapDictionaryProvider provider =
+            new DictionaryProvider.MapDictionaryProvider(new Dictionary(values, encoding));
+        VectorSchemaRoot root =
+            VectorSchemaRoot.of(
+                new SmallIntVector("plain", allocator),
+                new SmallIntVector("category", new FieldType(true, int16, encoding), allocator));
+        ArrowStreamWriter writer = new ArrowStreamWriter(root, provider, out)) {
+      values.setSafe(0, "red".getBytes(StandardCharsets.UTF_8));
+      values.setSafe(1, "blue".getBytes(StandardCharsets.UTF_8));
+      values.setValueCount(2);
+      SmallIntVector plain = (SmallIntVector) root.getVector("plain");
+      SmallIntVector category = (SmallIntVector) root.getVector("category");
+      for (int i = 0; i < 4; i++) {
+        plain.setSafe(i, i + 1);
+        category.setSafe(i, i % 2);
+      }
+      category.setNull(3);
+      root.setRowCount(4);
+      writer.start();
+      writer.writeBatch();
+      writer.end();
+    }
+    try (ArrowStreamReader reader =
+            new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+        Dataset written =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(path)
+                .reader(reader)
+                .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+                .maxRowsPerFile(2)
+                .execute()) {
+      assertEquals(2, written.getFragments().size());
+    }
+  }
+
+  @Test
+  void testDictionarySchema(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("dictionary").toString();
+    ArrowType.Int int16 = new ArrowType.Int(16, true);
+    try (RootAllocator allocator = new RootAllocator()) {
+      writeDictionaryDataset(allocator, path);
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        assertEquals(2, dataset.countRows("category = 'red'"));
+        assertEquals(1, dataset.countRows("category IS NULL"));
+        Schema schema = dataset.getSchema();
+        assertEquals(int16, schema.findField("plain").getType());
+        assertNull(schema.findField("plain").getDictionary());
+        Field category = schema.findField("category");
+        assertEquals(new DictionaryEncoding(0, false, int16), category.getDictionary());
+        assertEquals(ArrowType.Utf8.INSTANCE, category.getType());
+        LanceSchema lanceSchema = dataset.getLanceSchema();
+        assertEquals(1, lanceSchema.fields().get(1).getId());
+        assertEquals(schema, lanceSchema.asArrowSchema());
+
+        DataFile file = dataset.getFragments().get(0).metadata().getFiles().get(0);
+        try (LanceFileReader reader =
+            LanceFileReader.open(Path.of(path, "data", file.getPath()).toString(), allocator)) {
+          assertEquals(category, reader.schema().findField("category"));
+        }
+      }
+    }
+  }
+
+  @Test
+  void testProjectedDictionarySchema(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("projected").toString();
+    ScanOptions options = new ScanOptions.Builder().columns(List.of("category")).build();
+    try (RootAllocator allocator = new RootAllocator()) {
+      writeDictionaryDataset(allocator, path);
+      try (Dataset dataset = Dataset.open(path, allocator);
+          LanceScanner scanner = dataset.newScan(options);
+          AsyncScanner async = AsyncScanner.create(dataset, options, allocator);
+          ArrowReader batches = scanner.scanBatches()) {
+        Field category = dataset.getSchema().findField("category");
+        Schema projected = new Schema(List.of(category));
+        assertEquals(projected, scanner.schema());
+        assertEquals(projected, async.schema());
+        // Record batches keep the index vector and supply values through the reader.
+        assertTrue(batches.loadNextBatch());
+        Field indices = batches.getVectorSchemaRoot().getSchema().findField("category");
+        assertEquals(category.getDictionary(), indices.getDictionary());
+        assertEquals(category.getDictionary().getIndexType(), indices.getType());
+        assertEquals(
+            category.getType(), batches.lookup(indices.getDictionary().getId()).getVectorType());
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testWriteDictionaryFragments(boolean supplySchema, @TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("dictionary").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      writeDictionaryDataset(allocator, path);
+      try (Dataset original = Dataset.open(path, allocator)) {
+        List<FragmentMetadata> fragments = new ArrayList<>();
+        try (LanceScanner scanner = original.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          WriteFragmentBuilder writer =
+              Fragment.write()
+                  .datasetUri(path)
+                  .allocator(allocator)
+                  .mode(WriteParams.WriteMode.APPEND);
+          if (supplySchema) {
+            writer.schema(original.getLanceSchema());
+          }
+          while (reader.loadNextBatch()) {
+            fragments.addAll(writer.data(reader.getVectorSchemaRoot(), reader).execute());
+          }
+        }
+        try (SourcedTransaction txn =
+                original
+                    .newTransactionBuilder()
+                    .operation(Append.builder().fragments(fragments).build())
+                    .build();
+            Dataset appended = txn.commit()) {
+          assertEquals(8, appended.countRows());
+          assertEquals(4, appended.countRows("category = 'red'"));
+          assertEquals(2, appended.countRows("plain = 2 AND category = 'blue'"));
+          assertEquals(2, appended.countRows("plain = 4 AND category IS NULL"));
+        }
+      }
+    }
+  }
+
+  private static Field dictionaryIndexField(String name, long id) {
+    ArrowType.Int indexType = new ArrowType.Int(16, true);
+    DictionaryEncoding encoding = new DictionaryEncoding(id, false, indexType);
+    return new Field(name, new FieldType(true, indexType, encoding), null);
+  }
+
+  private static Dictionary stringDictionary(
+      BufferAllocator allocator, Field field, String... values) {
+    VarCharVector vector = new VarCharVector(field.getName(), allocator);
+    for (int i = 0; i < values.length; i++) {
+      vector.setSafe(i, values[i].getBytes(StandardCharsets.UTF_8));
+    }
+    vector.setValueCount(values.length);
+    return new Dictionary(vector, field.getDictionary());
+  }
+
+  // Replay the same indices with each batch's provider, then commit all fragments together.
+  private static Dataset writeDictionaryBatches(
+      BufferAllocator allocator, Path dir, VectorSchemaRoot root, DictionaryProvider... providers) {
+    String path = dir.resolve("dictionary").toString();
+    List<Field> fields = new ArrayList<>();
+    Set<Long> ids = new HashSet<>();
+    for (Field field : root.getSchema().getFields()) {
+      fields.add(DictionaryUtility.toMessageFormat(field, providers[0], ids));
+    }
+    try (Dataset empty =
+        Dataset.write()
+            .allocator(allocator)
+            .uri(path)
+            .schema(new Schema(fields))
+            .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+            .execute()) {
+      WriteFragmentBuilder writer =
+          Fragment.write()
+              .allocator(allocator)
+              .datasetUri(path)
+              .mode(WriteParams.WriteMode.APPEND)
+              .maxRowsPerFile(2);
+      List<FragmentMetadata> fragments = new ArrayList<>();
+      for (DictionaryProvider provider : providers) {
+        fragments.addAll(writer.data(root, provider).execute());
+      }
+      try (SourcedTransaction txn =
+          empty
+              .newTransactionBuilder()
+              .operation(Append.builder().fragments(fragments).build())
+              .build()) {
+        return txn.commit();
+      }
+    }
+  }
+
+  @ParameterizedTest(name = "shared dictionary = {0}")
+  @ValueSource(booleans = {false, true})
+  void testWriteMultipleDictionaryColumns(boolean shared, @TempDir Path dir) {
+    Field departure = dictionaryIndexField("departure", 42);
+    Field arrival = dictionaryIndexField("arrival", shared ? 42 : 73);
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider provider =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, departure, "Beijing", "Shanghai"));
+        VectorSchemaRoot root =
+            VectorSchemaRoot.create(new Schema(List.of(departure, arrival)), allocator)) {
+      if (!shared) {
+        provider.put(stringDictionary(allocator, arrival, "Paris", "London"));
+      }
+      SmallIntVector from = (SmallIntVector) root.getVector("departure");
+      SmallIntVector to = (SmallIntVector) root.getVector("arrival");
+      from.setSafe(0, 0);
+      from.setSafe(1, 1);
+      from.setSafe(2, 0);
+      to.setSafe(0, 1);
+      to.setSafe(1, 0);
+      to.setNull(2);
+      root.setRowCount(3);
+      try (Dataset written = writeDictionaryBatches(allocator, dir, root, provider)) {
+        assertEquals(2, written.getFragments().size());
+        assertEquals(3, written.countRows());
+        String first = shared ? "Shanghai" : "London";
+        String second = shared ? "Beijing" : "Paris";
+        assertEquals(1, written.countRows("departure = 'Beijing' AND arrival = '" + first + "'"));
+        assertEquals(1, written.countRows("departure = 'Shanghai' AND arrival = '" + second + "'"));
+        assertEquals(1, written.countRows("departure = 'Beijing' AND arrival IS NULL"));
+      }
+    }
+  }
+
+  @Test
+  void testWriteNestedDictionaryColumn(@TempDir Path dir) {
+    Field label = dictionaryIndexField("label", 17);
+    Field id = Field.notNullable("id", new ArrowType.Int(32, true));
+    Field info =
+        new Field("info", FieldType.nullable(ArrowType.Struct.INSTANCE), List.of(id, label));
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider provider =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, label, "red", "blue"));
+        VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(info)), allocator)) {
+      root.allocateNew();
+      StructVector parent = (StructVector) root.getVector("info");
+      IntVector ids = (IntVector) parent.getChild("id");
+      SmallIntVector child = (SmallIntVector) parent.getChild("label");
+      for (int i = 0; i < 3; i++) {
+        parent.setIndexDefined(i);
+        ids.setSafe(i, i);
+      }
+      child.setSafe(0, 1);
+      child.setNull(1);
+      child.setSafe(2, 0);
+      root.setRowCount(3);
+      try (Dataset written = writeDictionaryBatches(allocator, dir, root, provider)) {
+        assertEquals(3, written.countRows());
+        assertEquals(1, written.countRows("info.id = 0 AND info.label = 'blue'"));
+        assertEquals(1, written.countRows("info.id = 1 AND info.label IS NULL"));
+        assertEquals(1, written.countRows("info.id = 2 AND info.label = 'red'"));
+      }
+    }
+  }
+
+  @Test
+  void testDictionaryValuesChangeBetweenBatches(@TempDir Path dir) throws Exception {
+    Field category = dictionaryIndexField("category", 42);
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider first =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, category, "red", "blue"));
+        DictionaryProvider.MapDictionaryProvider second =
+            new DictionaryProvider.MapDictionaryProvider(
+                stringDictionary(allocator, category, "green", "red"));
+        VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(category)), allocator)) {
+      SmallIntVector indices = (SmallIntVector) root.getVector("category");
+      indices.setSafe(0, 0);
+      indices.setSafe(1, 1);
+      root.setRowCount(2);
+      try (Dataset written = writeDictionaryBatches(allocator, dir, root, first, second);
+          LanceScanner scanner = written.newScan();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(2, written.getFragments().size());
+        List<String> decoded = new ArrayList<>();
+        while (reader.loadNextBatch()) {
+          SmallIntVector keys = (SmallIntVector) reader.getVectorSchemaRoot().getVector("category");
+          Dictionary dictionary = reader.lookup(keys.getField().getDictionary().getId());
+          for (int i = 0; i < keys.getValueCount(); i++) {
+            decoded.add(dictionary.getVector().getObject(keys.get(i)).toString());
+          }
+        }
+        assertEquals(List.of("red", "blue", "green", "red"), decoded);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testFragmentRequiresDictionaryProvider(boolean supplyEmptyProvider, @TempDir Path tempDir) {
+    Field plain = Field.nullable("plain", new ArrowType.Int(16, true));
+    Field category = dictionaryIndexField("category", 42);
+    try (RootAllocator allocator = new RootAllocator();
+        DictionaryProvider.MapDictionaryProvider empty =
+            new DictionaryProvider.MapDictionaryProvider();
+        VectorSchemaRoot root =
+            VectorSchemaRoot.create(new Schema(List.of(plain, category)), allocator)) {
+      WriteFragmentBuilder writer =
+          Fragment.write().datasetUri(tempDir.toString()).allocator(allocator);
+      if (supplyEmptyProvider) {
+        writer.data(root, empty);
+      } else {
+        writer.data(root);
+      }
+      IllegalArgumentException error =
+          assertThrows(IllegalArgumentException.class, writer::execute);
+      assertTrue(error.getMessage().contains("dictionary ID 42"));
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
+  @Test
+  void testDictionarySchemaOverride(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("source").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      writeDictionaryDataset(allocator, path);
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        // The dictionary now has field ID 1 at position 0.
+        dataset.dropColumns(List.of("plain"));
+        try (LanceScanner scanner = dataset.newScan();
+            ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+          scanner.exportArrowStream(stream.memoryAddress());
+          List<FragmentMetadata> fragments =
+              Fragment.write()
+                  .datasetUri(path)
+                  .allocator(allocator)
+                  .data(stream)
+                  .schema(dataset.getLanceSchema())
+                  .mode(WriteParams.WriteMode.APPEND)
+                  .execute();
+          assertArrayEquals(new int[] {1}, fragments.get(0).getFiles().get(0).getFields());
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testNestedDictionarySchema(boolean includeTopLevelDictionary, @TempDir Path tempDir) {
+    DictionaryEncoding first = new DictionaryEncoding(0, false, new ArrowType.Int(8, true));
+    DictionaryEncoding second = new DictionaryEncoding(1, false, new ArrowType.Int(32, true));
+    Field child =
+        new Field(
+            "label",
+            new FieldType(true, ArrowType.Utf8.INSTANCE, first, Map.of("key", "value")),
+            null);
+    Field parent = new Field("info", FieldType.nullable(ArrowType.Struct.INSTANCE), List.of(child));
+    Field score =
+        new Field("score", new FieldType(true, new ArrowType.Int(64, true), second), null);
+    List<Field> fields = includeTopLevelDictionary ? List.of(parent, score) : List.of(parent);
+    Schema schema = new Schema(fields, Map.of("source", "test"));
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(tempDir.resolve("nested").toString())
+                .schema(schema)
+                .execute()) {
+      assertEquals(0, dataset.countRows());
+      assertEquals(schema, dataset.getSchema());
+      assertEquals(schema, dataset.getLanceSchema().asArrowSchema());
+      try (Dataset copy =
+          Dataset.write()
+              .allocator(allocator)
+              .uri(tempDir.resolve("copy").toString())
+              .schema(dataset.getSchema())
+              .execute()) {
+        assertEquals(schema, copy.getSchema());
+      }
+    }
+  }
+
+  @Test
+  void testInvalidDictionaryIndexReleasesSchema() {
+    DictionaryEncoding invalid = new DictionaryEncoding(0, false, new ArrowType.Int(24, true));
+    Field category =
+        new Field("category", new FieldType(true, ArrowType.Utf8.INSTANCE, invalid), null);
+    Schema schema = new Schema(List.of(Field.nullable("plain", ArrowType.Utf8.INSTANCE), category));
+    try (RootAllocator allocator = new RootAllocator()) {
+      UnsupportedOperationException error =
+          assertThrows(UnsupportedOperationException.class, () -> Utils.toFfi(schema, allocator));
+      assertTrue(error.getMessage().contains("24"));
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
+  @Test
+  void testConflictingDictionaryValueTypes() {
+    DictionaryEncoding encoding = new DictionaryEncoding(0, false, new ArrowType.Int(16, true));
+    Field a = new Field("a", new FieldType(true, ArrowType.Utf8.INSTANCE, encoding), null);
+    Field b = new Field("b", new FieldType(true, new ArrowType.Int(64, true), encoding), null);
+    Schema schema = new Schema(List.of(a, b));
+    try (RootAllocator allocator = new RootAllocator()) {
+      IllegalArgumentException error =
+          assertThrows(IllegalArgumentException.class, () -> Utils.toFfi(schema, allocator));
+      assertTrue(error.getMessage().contains("dictionary ID 0"));
+    }
+  }
+
+  @Test
+  void testDictionarySchemaTransaction(@TempDir Path tempDir) throws IOException {
+    String path = tempDir.resolve("project").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      writeDictionaryDataset(allocator, path);
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        Schema projected = new Schema(List.of(dataset.getSchema().findField("category")));
+        try (SourcedTransaction txn =
+                dataset
+                    .newTransactionBuilder()
+                    .operation(Project.builder().schema(projected).build())
+                    .build();
+            Dataset committed = txn.commit();
+            Transaction readBack = committed.readTransaction().orElseThrow()) {
+          assertEquals(projected, committed.getSchema());
+          assertEquals(projected, ((Project) readBack.operation()).schema());
+          assertEquals(1, committed.getLanceSchema().fields().get(0).getId());
+        }
+      }
     }
   }
 

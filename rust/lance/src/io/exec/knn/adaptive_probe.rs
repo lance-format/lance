@@ -45,6 +45,52 @@ const MARGIN_ENV: &str = "LANCE_AUTO_PROBE_MARGIN";
 const MIN_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MIN_INITIAL_NPROBES";
 const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
 
+/// Metadata-only prefilter summary used by adaptive probing when `k > 10_000`.
+///
+/// Mirrors `AutoProbePolicy::from_env` without requiring an opened
+/// [`VectorIndex`], allowing distributed coordinators to share Lance's exact
+/// initial probe policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoProbePrefilterContext {
+    /// Physical indexed rows in this segment (`VectorIndex::num_rows()`).
+    pub index_rows: u64,
+    /// Equivalent to `!prefilter.is_empty()`.
+    pub filter_active: bool,
+    /// Equivalent to `prefilter.deletions_only()`.
+    pub deletions_only: bool,
+    /// Equivalent to `prefilter.mask().max_len()` (`None` for uncountable blocklists).
+    pub global_allowed: Option<u64>,
+    /// Equivalent to `segment_prefilter.mask().max_len()`.
+    pub segment_allowed: Option<u64>,
+}
+
+/// Compute Lance's initial IVF probe budget for `query` over ranked centroid
+/// distances (`centroid_distances` sorted ascending) without requiring an
+/// opened [`VectorIndex`].
+///
+/// Returns the resolved initial probe budget clamped to
+/// `min(query.maximum_nprobes.unwrap_or(len), len)` (or `0` when
+/// `centroid_distances` is empty).
+pub fn compute_auto_probe_nprobes(
+    query: &Query,
+    centroid_distances: &[f32],
+    metric: DistanceType,
+    prefilter: Option<AutoProbePrefilterContext>,
+) -> DataFusionResult<usize> {
+    let policy = AutoProbePolicy::from_env_with_context(query, metric, prefilter)?;
+    if centroid_distances.is_empty() {
+        return Ok(0);
+    }
+    let mut effective = query.clone();
+    policy.apply(&mut effective, centroid_distances, metric);
+    let upper = centroid_distances.len().min(
+        effective
+            .maximum_nprobes
+            .unwrap_or(centroid_distances.len()),
+    );
+    Ok(effective.minimum_nprobes.min(upper))
+}
+
 /// Select the probing behavior once, before interpreting experimental overrides.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum AutoProbePolicy {
@@ -61,48 +107,89 @@ impl AutoProbePolicy {
         prefilter: &dyn PreFilter,
         segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Self> {
-        if query.k > PREVIOUS_CALIBRATED_K
+        let metric = index.metric_type();
+        let prefilter_ctx = if query.k > PREVIOUS_CALIBRATED_K
             && query.maximum_nprobes != Some(query.minimum_nprobes)
-            && index.metric_type() != DistanceType::Hamming
+            && metric != DistanceType::Hamming
             && !prefilter.is_empty()
         {
             prefilter.wait_for_ready().await?;
-            if prefilter
-                .mask()
-                .max_len()
-                .is_none_or(|rows| rows > query.k as u64)
-            {
+            let global_allowed = prefilter.mask().max_len();
+            if global_allowed.is_none_or(|rows| rows > query.k as u64) {
                 // Late search can emit a small global mask directly. Otherwise
                 // estimate the pass rate in the same segment as the row count.
                 segment_prefilter.wait_for_ready().await?;
-                let mut profile_query = query.clone();
-                profile_query.k = extrapolated_demand(
-                    query.k,
-                    index.num_rows(),
-                    segment_prefilter.mask().max_len(),
-                );
-                let policy =
-                    Self::select_with_config(&profile_query, index, AutoProbeConfig::from_env)?;
-                // Approach the previous L2 centroid radius for a deletions-only
-                // mask. The density-based policy may still require more probes.
-                if prefilter.deletions_only()
-                    && index.metric_type() == DistanceType::L2
-                    && let Self::Adaptive(config) = policy
-                    && [MARGIN_ENV, MIN_INITIAL_NPROBES_ENV, MAX_INITIAL_NPROBES_ENV]
-                        .iter()
-                        .all(|key| env::var_os(key).is_none())
-                {
-                    return Ok(Self::DeletionsL2(config));
-                }
-                return Ok(policy);
+                Some(AutoProbePrefilterContext {
+                    index_rows: index.num_rows(),
+                    filter_active: true,
+                    deletions_only: prefilter.deletions_only(),
+                    global_allowed,
+                    segment_allowed: segment_prefilter.mask().max_len(),
+                })
+            } else {
+                None
             }
-        }
-        Self::select_with_config(query, index, AutoProbeConfig::from_env)
+        } else {
+            None
+        };
+        Self::from_env_with_context(query, metric, prefilter_ctx)
     }
 
+    pub(super) fn from_env_with_context(
+        query: &Query,
+        metric: DistanceType,
+        prefilter: Option<AutoProbePrefilterContext>,
+    ) -> DataFusionResult<Self> {
+        Self::select_with_context(query, metric, prefilter, AutoProbeConfig::from_env, || {
+            [MARGIN_ENV, MIN_INITIAL_NPROBES_ENV, MAX_INITIAL_NPROBES_ENV]
+                .iter()
+                .all(|key| env::var_os(key).is_none())
+        })
+    }
+
+    fn select_with_context(
+        query: &Query,
+        metric: DistanceType,
+        prefilter: Option<AutoProbePrefilterContext>,
+        read_config: impl FnOnce(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
+        allow_deletions_l2_env: impl FnOnce() -> bool,
+    ) -> DataFusionResult<Self> {
+        if query.k > PREVIOUS_CALIBRATED_K
+            && query.maximum_nprobes != Some(query.minimum_nprobes)
+            && metric != DistanceType::Hamming
+            && let Some(ctx) = prefilter
+            && ctx.filter_active
+            && ctx.global_allowed.is_none_or(|rows| rows > query.k as u64)
+        {
+            let mut profile_query = query.clone();
+            profile_query.k = extrapolated_demand(query.k, ctx.index_rows, ctx.segment_allowed);
+            let policy = Self::select_with_metric(&profile_query, metric, read_config)?;
+            // Approach the previous L2 centroid radius for a deletions-only
+            // mask. The density-based policy may still require more probes.
+            if ctx.deletions_only
+                && metric == DistanceType::L2
+                && let Self::Adaptive(config) = policy
+                && allow_deletions_l2_env()
+            {
+                return Ok(Self::DeletionsL2(config));
+            }
+            return Ok(policy);
+        }
+        Self::select_with_metric(query, metric, read_config)
+    }
+
+    #[cfg(test)]
     pub(super) fn select_with_config(
         query: &Query,
         index: &dyn VectorIndex,
+        read_config: impl FnOnce(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
+    ) -> DataFusionResult<Self> {
+        Self::select_with_metric(query, index.metric_type(), read_config)
+    }
+
+    fn select_with_metric(
+        query: &Query,
+        metric: DistanceType,
         read_config: impl FnOnce(&Query, DistanceType) -> DataFusionResult<Option<AutoProbeConfig>>,
     ) -> DataFusionResult<Self> {
         query.validate_search_effort()?;
@@ -110,12 +197,12 @@ impl AutoProbePolicy {
             return Ok(Self::Fixed);
         }
         if !matches!(
-            index.metric_type(),
+            metric,
             DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
         ) {
             return Ok(Self::Legacy);
         }
-        Ok(read_config(query, index.metric_type())?.map_or(Self::Fixed, Self::Adaptive))
+        Ok(read_config(query, metric)?.map_or(Self::Fixed, Self::Adaptive))
     }
 
     pub(super) fn apply(self, query: &mut Query, distances: &[f32], metric: DistanceType) {
@@ -1240,5 +1327,684 @@ mod tests {
         config.apply(&mut actual, distances, metric);
         assert_eq!(actual.minimum_nprobes, expected.minimum_nprobes);
         assert_eq!(actual.maximum_nprobes, expected.maximum_nprobes);
+    }
+
+    use lance_core::deepsize::DeepSizeOf;
+
+    #[derive(Debug, DeepSizeOf)]
+    struct StubVectorIndex {
+        metric: DistanceType,
+        num_rows: u64,
+    }
+
+    #[lance_derive::async_trait]
+    impl lance_index::Index for StubVectorIndex {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_index(self: Arc<Self>) -> Arc<dyn lance_index::Index> {
+            self
+        }
+
+        fn statistics(&self) -> lance_core::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn prewarm(&self) -> lance_core::Result<()> {
+            Ok(())
+        }
+
+        fn index_type(&self) -> lance_index::IndexType {
+            lance_index::IndexType::Vector
+        }
+
+        async fn calculate_included_frags(&self) -> lance_core::Result<roaring::RoaringBitmap> {
+            Ok(roaring::RoaringBitmap::new())
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl VectorIndex for StubVectorIndex {
+        async fn search(
+            &self,
+            _query: &Query,
+            _pre_filter: Arc<dyn PreFilter>,
+            _metrics: &dyn lance_index::metrics::MetricsCollector,
+        ) -> lance_core::Result<arrow_array::RecordBatch> {
+            unimplemented!()
+        }
+
+        fn find_partitions(
+            &self,
+            _query: &Query,
+        ) -> lance_core::Result<(arrow_array::UInt32Array, Float32Array)> {
+            unimplemented!()
+        }
+
+        fn total_partitions(&self) -> usize {
+            0
+        }
+
+        async fn search_in_partition(
+            &self,
+            _partition_id: usize,
+            _query: &Query,
+            _pre_filter: Arc<dyn PreFilter>,
+            _metrics: &dyn lance_index::metrics::MetricsCollector,
+        ) -> lance_core::Result<arrow_array::RecordBatch> {
+            unimplemented!()
+        }
+
+        fn is_loadable(&self) -> bool {
+            false
+        }
+
+        fn use_residual(&self) -> bool {
+            false
+        }
+
+        async fn load(
+            &self,
+            _reader: Arc<dyn lance_io::traits::Reader>,
+            _offset: usize,
+            _length: usize,
+        ) -> lance_core::Result<Box<dyn VectorIndex>> {
+            unimplemented!()
+        }
+
+        fn num_rows(&self) -> u64 {
+            self.num_rows
+        }
+
+        fn row_ids(&self) -> Box<dyn Iterator<Item = &'_ u64> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        async fn remap(
+            &mut self,
+            _mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+        ) -> lance_core::Result<()> {
+            Ok(())
+        }
+
+        async fn to_batch_stream(
+            &self,
+            _with_vector: bool,
+        ) -> lance_core::Result<datafusion::execution::SendableRecordBatchStream> {
+            unimplemented!()
+        }
+
+        fn ivf_model(&self) -> &lance_index::vector::ivf::storage::IvfModel {
+            unimplemented!()
+        }
+
+        fn quantizer(&self) -> lance_index::vector::quantizer::Quantizer {
+            unimplemented!()
+        }
+
+        fn partition_size(&self, _part_id: usize) -> usize {
+            unimplemented!()
+        }
+
+        fn sub_index_type(
+            &self,
+        ) -> (
+            lance_index::vector::v3::subindex::SubIndexType,
+            lance_index::vector::quantizer::QuantizationType,
+        ) {
+            (
+                lance_index::vector::v3::subindex::SubIndexType::Flat,
+                lance_index::vector::quantizer::QuantizationType::Flat,
+            )
+        }
+
+        fn metric_type(&self) -> DistanceType {
+            self.metric
+        }
+    }
+
+    struct TrackingPreFilter {
+        empty: bool,
+        deletions_only: bool,
+        mask: Arc<lance_select::RowAddrMask>,
+        allow_wait: bool,
+        wait_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TrackingPreFilter {
+        fn new(
+            empty: bool,
+            deletions_only: bool,
+            mask: lance_select::RowAddrMask,
+            allow_wait: bool,
+        ) -> Self {
+            Self {
+                empty,
+                deletions_only,
+                mask: Arc::new(mask),
+                allow_wait,
+                wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn wait_calls(&self) -> usize {
+            self.wait_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl PreFilter for TrackingPreFilter {
+        async fn wait_for_ready(&self) -> lance_core::Result<()> {
+            self.wait_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.allow_wait {
+                return Err(lance_core::Error::internal(
+                    "unexpected wait_for_ready() call".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn is_empty(&self) -> bool {
+            self.empty
+        }
+
+        fn deletions_only(&self) -> bool {
+            self.deletions_only
+        }
+
+        fn mask(&self) -> Arc<lance_select::RowAddrMask> {
+            self.mask.clone()
+        }
+
+        fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+            row_ids
+                .copied()
+                .filter(|id| self.mask.selected(*id))
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_from_env_preserves_two_stage_lazy_wait_for_ready() {
+        let index = StubVectorIndex {
+            metric: DistanceType::L2,
+            num_rows: 1_000_000,
+        };
+        let block_mask =
+            lance_select::RowAddrMask::from_block(lance_select::RowAddrTreeMap::from_iter([0_u64]));
+        let allow_mask = |n: u64| {
+            lance_select::RowAddrMask::from_allowed(lance_select::RowAddrTreeMap::from_iter(0..n))
+        };
+
+        // 1. k <= 10_000: neither prefilter may be awaited.
+        let mut q = query();
+        q.k = PREVIOUS_CALIBRATED_K;
+        let g = TrackingPreFilter::new(false, false, allow_mask(500_000), false);
+        let s = TrackingPreFilter::new(false, false, allow_mask(100_000), false);
+        AutoProbePolicy::from_env(&q, &index, &g, &s).await.unwrap();
+        assert_eq!((g.wait_calls(), s.wait_calls()), (0, 0));
+
+        // 2. Fixed mode at k > 10_000: neither prefilter may be awaited.
+        let mut q_fixed = query();
+        q_fixed.k = 50_000;
+        q_fixed.minimum_nprobes = 8;
+        q_fixed.maximum_nprobes = Some(8);
+        let g = TrackingPreFilter::new(false, false, allow_mask(500_000), false);
+        let s = TrackingPreFilter::new(false, false, allow_mask(100_000), false);
+        AutoProbePolicy::from_env(&q_fixed, &index, &g, &s)
+            .await
+            .unwrap();
+        assert_eq!((g.wait_calls(), s.wait_calls()), (0, 0));
+
+        // 3. Hamming at k > 10_000: neither prefilter may be awaited.
+        let hamming = StubVectorIndex {
+            metric: DistanceType::Hamming,
+            num_rows: 1_000_000,
+        };
+        let mut q_ham = query();
+        q_ham.k = 50_000;
+        let g = TrackingPreFilter::new(false, false, allow_mask(500_000), false);
+        let s = TrackingPreFilter::new(false, false, allow_mask(100_000), false);
+        AutoProbePolicy::from_env(&q_ham, &hamming, &g, &s)
+            .await
+            .unwrap();
+        assert_eq!((g.wait_calls(), s.wait_calls()), (0, 0));
+
+        // 4. Empty prefilter at k > 10_000: neither prefilter may be awaited.
+        let g = TrackingPreFilter::new(true, false, lance_select::RowAddrMask::all_rows(), false);
+        let s = TrackingPreFilter::new(true, false, lance_select::RowAddrMask::all_rows(), false);
+        AutoProbePolicy::from_env(&q_ham, &index, &g, &s)
+            .await
+            .unwrap();
+        assert_eq!((g.wait_calls(), s.wait_calls()), (0, 0));
+
+        // 5. Second-stage guard: global_allowed <= k awaits global ONLY, never segment.
+        for allowed in [50_000_u64, 49_999] {
+            let g = TrackingPreFilter::new(false, false, allow_mask(allowed), true);
+            let s = TrackingPreFilter::new(false, false, allow_mask(10_000), false);
+            AutoProbePolicy::from_env(&q_ham, &index, &g, &s)
+                .await
+                .unwrap();
+            assert_eq!((g.wait_calls(), s.wait_calls()), (1, 0));
+        }
+
+        // 6. global_allowed > k and global_allowed == None (BlockList) await both.
+        for mask in [allow_mask(50_001), block_mask] {
+            let g = TrackingPreFilter::new(false, false, mask, true);
+            let s = TrackingPreFilter::new(false, false, allow_mask(25_000), true);
+            AutoProbePolicy::from_env(&q_ham, &index, &g, &s)
+                .await
+                .unwrap();
+            assert_eq!((g.wait_calls(), s.wait_calls()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn test_compute_auto_probe_nprobes_independent_golden() {
+        let d_pos: Vec<f32> = (0..4096).map(|i| 1.0 + i as f32 * 0.02).collect();
+        let d_neg: Vec<f32> = (0..4096).map(|i| -5.0 + i as f32 * 0.02).collect();
+        let d_steep: Vec<f32> = (0..1024).map(|i| 1.0 + i as f32 * 10.0).collect();
+
+        let make_q = |k: usize, effort: f64, min_np: usize, max_np: Option<usize>| {
+            let mut q = query();
+            q.k = k;
+            q.search_effort = effort;
+            q.minimum_nprobes = min_np;
+            q.maximum_nprobes = max_np;
+            q
+        };
+
+        let ctx = |index_rows, filter_active, deletions_only, global_allowed, segment_allowed| {
+            Some(AutoProbePrefilterContext {
+                index_rows,
+                filter_active,
+                deletions_only,
+                global_allowed,
+                segment_allowed,
+            })
+        };
+
+        // Hardcoded golden expected values computed independently before refactoring.
+        assert_eq!(
+            compute_auto_probe_nprobes(&make_q(10, 0.5, 1, None), &d_pos, DistanceType::L2, None)
+                .unwrap(),
+            14
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(&make_q(10, 0.1, 1, None), &d_pos, DistanceType::L2, None)
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(&make_q(10, 0.25, 1, None), &d_pos, DistanceType::L2, None)
+                .unwrap(),
+            9
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(&make_q(10, 0.75, 1, None), &d_pos, DistanceType::L2, None)
+                .unwrap(),
+            240
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(100, 0.5, 1, None),
+                &d_pos,
+                DistanceType::Cosine,
+                None
+            )
+            .unwrap(),
+            20
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(&make_q(10, 0.5, 1, None), &d_pos, DistanceType::Dot, None)
+                .unwrap(),
+            144
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(&make_q(10, 0.5, 1, None), &d_neg, DistanceType::Dot, None)
+                .unwrap(),
+            144
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(250_000, 0.25, 1, None),
+                &d_neg,
+                DistanceType::Dot,
+                None
+            )
+            .unwrap(),
+            672
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(50_000, 0.25, 1, None),
+                &d_pos,
+                DistanceType::L2,
+                ctx(1_000_000, true, false, Some(200_000), Some(100_000))
+            )
+            .unwrap(),
+            336
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(50_000, 0.5, 1, None),
+                &d_pos,
+                DistanceType::L2,
+                ctx(1_000_000, true, false, Some(50_000), Some(10_000))
+            )
+            .unwrap(),
+            463
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(50_000, 0.5, 1, None),
+                &d_pos,
+                DistanceType::L2,
+                ctx(1_000_000, true, true, Some(950_000), Some(950_000))
+            )
+            .unwrap(),
+            1711
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(50_000, 0.5, 1, None),
+                &d_pos,
+                DistanceType::L2,
+                ctx(1_000_000, true, false, None, None)
+            )
+            .unwrap(),
+            463
+        );
+        // Density extrapolation at k=20_000 with 144k index rows and 12k segment rows:
+        // global 24k > 20k => demand 130_000 => 524 vs global 12k <= 20k => 463.
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(20_000, 0.5, 1, None),
+                &d_steep,
+                DistanceType::L2,
+                ctx(144_000, true, false, Some(24_000), Some(12_000))
+            )
+            .unwrap(),
+            524
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(20_000, 0.5, 1, None),
+                &d_steep,
+                DistanceType::L2,
+                ctx(144_000, true, false, Some(12_000), Some(12_000))
+            )
+            .unwrap(),
+            463
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(10, 0.5, 1, None),
+                &d_pos,
+                DistanceType::Hamming,
+                None
+            )
+            .unwrap(),
+            301
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(10, 0.5, 5, Some(5)),
+                &d_pos,
+                DistanceType::L2,
+                None
+            )
+            .unwrap(),
+            5
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(
+                &make_q(1000, 0.5, 5, Some(50)),
+                &d_pos,
+                DistanceType::Cosine,
+                None
+            )
+            .unwrap(),
+            34
+        );
+        // Empty distances returns 0; invalid search_effort still fails first even for fixed/Hamming/empty.
+        assert_eq!(
+            compute_auto_probe_nprobes(&make_q(10, 0.5, 1, None), &[], DistanceType::L2, None)
+                .unwrap(),
+            0
+        );
+        for (metric, min_np, max_np) in [
+            (DistanceType::L2, 5, Some(5)),
+            (DistanceType::Hamming, 1, None),
+            (DistanceType::Dot, 1, None),
+        ] {
+            let err = compute_auto_probe_nprobes(
+                &make_q(10, f64::NAN, min_np, max_np),
+                &[],
+                metric,
+                None,
+            );
+            assert!(
+                err.is_err(),
+                "invalid search_effort must error for {metric:?} ({min_np}, {max_np:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_select_with_context_env_overrides_and_original_k_semantics() {
+        let mut q = query();
+        q.k = 50_000;
+        q.search_effort = 0.25;
+        let ctx = Some(AutoProbePrefilterContext {
+            index_rows: 1_000_000,
+            filter_active: true,
+            deletions_only: true,
+            global_allowed: Some(950_000),
+            segment_allowed: Some(500_000),
+        });
+
+        let mut seen_profile_k = 0;
+        let del_policy = AutoProbePolicy::select_with_context(
+            &q,
+            DistanceType::L2,
+            ctx,
+            |pq, m| {
+                seen_profile_k = pq.k;
+                AutoProbeConfig::parse(pq, m, None, None, None)
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            seen_profile_k,
+            extrapolated_demand(50_000, 1_000_000, Some(500_000))
+        );
+        assert!(matches!(del_policy, AutoProbePolicy::DeletionsL2(_)));
+
+        // Any env override disables DeletionsL2 while preserving extrapolated profile selection.
+        let override_policy = AutoProbePolicy::select_with_context(
+            &q,
+            DistanceType::L2,
+            ctx,
+            |pq, m| AutoProbeConfig::parse(pq, m, Some("0.5"), None, None),
+            || false,
+        )
+        .unwrap();
+        assert!(matches!(override_policy, AutoProbePolicy::Adaptive(_)));
+
+        // Verify apply uses original query.k (50_000) for effort_scales & DeletionsL2 interpolation,
+        // NOT extrapolated_demand (90_000).
+        let d_pos: Vec<f32> = (0..4096).map(|i| 1.0 + i as f32 * 0.02).collect();
+        let mut q_orig = q.clone();
+        del_policy.apply(&mut q_orig, &d_pos, DistanceType::L2);
+        let mut q_extrap = q.clone();
+        q_extrap.k = seen_profile_k;
+        del_policy.apply(&mut q_extrap, &d_pos, DistanceType::L2);
+        assert_ne!(
+            q_orig.minimum_nprobes, q_extrap.minimum_nprobes,
+            "DeletionsL2 & effort_scales must use original query.k, not extrapolated_demand"
+        );
+    }
+
+    #[rstest]
+    #[case::no_overrides(None, None, None, 1711)]
+    #[case::margin_override(Some("0.75"), None, None, 463)]
+    #[case::min_override(None, Some("463"), None, 463)]
+    #[case::max_override(None, None, Some("704"), 463)]
+    fn test_each_env_override_disables_deletions_l2_in_production_env(
+        #[case] margin: Option<&str>,
+        #[case] min_np: Option<&str>,
+        #[case] max_np: Option<&str>,
+        #[case] expected: usize,
+    ) {
+        if crate::utils::test::rerun_in_child_process(&[
+            (MARGIN_ENV, margin),
+            (MIN_INITIAL_NPROBES_ENV, min_np),
+            (MAX_INITIAL_NPROBES_ENV, max_np),
+        ]) {
+            return;
+        }
+        let d_pos: Vec<f32> = (0..4096).map(|i| 1.0 + i as f32 * 0.02).collect();
+        let mut q = query();
+        q.k = 50_000;
+        let ctx = Some(AutoProbePrefilterContext {
+            index_rows: 1_000_000,
+            filter_active: true,
+            deletions_only: true,
+            global_allowed: Some(950_000),
+            segment_allowed: Some(950_000),
+        });
+        assert_eq!(
+            compute_auto_probe_nprobes(&q, &d_pos, DistanceType::L2, ctx).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_compute_auto_probe_nprobes_matches_apply_auto_probe_policy(
+        #[values(
+            DistanceType::L2,
+            DistanceType::Cosine,
+            DistanceType::Dot,
+            DistanceType::Hamming
+        )]
+        metric: DistanceType,
+        #[values(
+            "unfiltered",
+            "fixed",
+            "explicit_bounds",
+            "countable_filter_10pct",
+            "uncountable_filter",
+            "global_mask_le_k",
+            "deletions_only_5pct"
+        )]
+        scenario: &str,
+        #[values(1, 10, 100, 10_000, 50_000, 100_000, 100_001, 250_000)] k: usize,
+        #[values(0.0, 0.1, 0.25, 0.5, 0.75, 1.0)] effort: f64,
+    ) {
+        let index = StubVectorIndex {
+            metric,
+            num_rows: 1_000_000,
+        };
+        let distances: Vec<f32> = if metric == DistanceType::Dot {
+            (0..2048).map(|i| -2.5 + i as f32 * 0.01).collect()
+        } else {
+            (0..2048).map(|i| 1.0 + i as f32 * 0.02).collect()
+        };
+
+        let mut q = query();
+        q.k = k;
+        q.search_effort = effort;
+        if scenario == "fixed" {
+            q.minimum_nprobes = 12;
+            q.maximum_nprobes = Some(12);
+        } else if scenario == "explicit_bounds" {
+            q.minimum_nprobes = 5;
+            q.maximum_nprobes = Some(50);
+        }
+
+        let allow = |n: u64| {
+            lance_select::RowAddrMask::from_allowed(lance_select::RowAddrTreeMap::from_iter(0..n))
+        };
+        let block =
+            lance_select::RowAddrMask::from_block(lance_select::RowAddrTreeMap::from_iter([0_u64]));
+
+        let (global_pf, seg_pf, ctx) = match scenario {
+            "unfiltered" | "fixed" | "explicit_bounds" => (
+                TrackingPreFilter::new(true, false, lance_select::RowAddrMask::all_rows(), true),
+                TrackingPreFilter::new(true, false, lance_select::RowAddrMask::all_rows(), true),
+                None,
+            ),
+            "countable_filter_10pct" => (
+                TrackingPreFilter::new(false, false, allow(400_000), true),
+                TrackingPreFilter::new(false, false, allow(100_000), true),
+                Some(AutoProbePrefilterContext {
+                    index_rows: 1_000_000,
+                    filter_active: true,
+                    deletions_only: false,
+                    global_allowed: Some(400_000),
+                    segment_allowed: Some(100_000),
+                }),
+            ),
+            "uncountable_filter" => (
+                TrackingPreFilter::new(false, false, block.clone(), true),
+                TrackingPreFilter::new(false, false, block, true),
+                Some(AutoProbePrefilterContext {
+                    index_rows: 1_000_000,
+                    filter_active: true,
+                    deletions_only: false,
+                    global_allowed: None,
+                    segment_allowed: None,
+                }),
+            ),
+            "global_mask_le_k" => (
+                TrackingPreFilter::new(false, false, allow(k as u64), true),
+                TrackingPreFilter::new(false, false, allow(10_000), true),
+                Some(AutoProbePrefilterContext {
+                    index_rows: 1_000_000,
+                    filter_active: true,
+                    deletions_only: false,
+                    global_allowed: Some(k as u64),
+                    segment_allowed: Some(10_000),
+                }),
+            ),
+            "deletions_only_5pct" => (
+                TrackingPreFilter::new(false, true, allow(950_000), true),
+                TrackingPreFilter::new(false, true, allow(950_000), true),
+                Some(AutoProbePrefilterContext {
+                    index_rows: 1_000_000,
+                    filter_active: true,
+                    deletions_only: true,
+                    global_allowed: Some(950_000),
+                    segment_allowed: Some(950_000),
+                }),
+            ),
+            _ => unreachable!(),
+        };
+
+        let mut via_apply = q.clone();
+        crate::io::exec::knn::apply_auto_probe_policy(
+            &mut via_apply,
+            &index,
+            &global_pf,
+            &seg_pf,
+            &distances,
+        )
+        .await
+        .unwrap();
+        let expected_clamped = via_apply
+            .minimum_nprobes
+            .min(via_apply.maximum_nprobes.unwrap_or(distances.len()))
+            .min(distances.len());
+
+        let via_helper = compute_auto_probe_nprobes(&q, &distances, metric, ctx).unwrap();
+        assert_eq!(
+            via_helper, expected_clamped,
+            "mismatch for metric={metric:?} scenario={scenario} k={k} effort={effort}"
+        );
     }
 }

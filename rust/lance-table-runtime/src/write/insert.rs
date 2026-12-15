@@ -9,8 +9,8 @@ use humantime::format_duration;
 use lance_core::datatypes::{NullabilityComparison, Schema};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
-use lance_core::{Error, Result, is_system_column};
-use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_core::{Error, Result};
+use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
@@ -22,20 +22,35 @@ use tracing::info;
 
 use crate::blob::{BlobPayloadInventory, prepared_to_logical_blob_schema};
 use crate::commit::{
-    CommitDestination, CommitIndexHook, CommitLifecycleHook, ManifestPublication,
+    CommitArtifacts, CommitDestination, CommitIndexHook, CommitLifecycleHook,
     validate_commit_handler_override,
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
-use super::representation::TableRepresentation;
-use super::schema::{blob_write_comparison_schemas, schema_compare_options};
+use super::schema::{
+    check_write_schema_compatible, convert_stream_to_table_representation,
+    resolve_effective_write_version, schema_compare_options, validate_v1_v2_append_compatibility,
+    validate_write_input_schema,
+};
 use super::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook,
     WriteStats,
 };
-use super::{
-    cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
-};
+use super::{validate_and_resolve_target_bases_with_primary, write_fragments};
+
+/// Physical fragments and schema written by [`InsertBuilder`] without
+/// wrapping them in a [`Transaction`].
+#[derive(Debug, Clone)]
+pub struct WrittenFragments {
+    /// Newly written data fragments.
+    pub fragments: Vec<Fragment>,
+    /// Resolved write schema (including assigned field IDs and any blob promotion).
+    pub schema: Schema,
+    /// Effective file format version used to write the fragments.
+    pub storage_version: ConcreteFileVersion,
+    /// Effective write mode resolved against the destination.
+    pub mode: WriteMode,
+}
 
 /// Insert or create a new dataset.
 ///
@@ -174,7 +189,8 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
-        let (transaction, context) = self.write_uncommitted_impl(data, false).await?;
+        let (written, context) = self.write_uncommitted_fragments_impl(data, false).await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         let table = self.do_commit(&context, transaction, &stages).await?;
         scope.finish();
@@ -191,13 +207,45 @@ impl<'a> InsertBuilder<'a> {
         // first batch.
         let write_stage = stages.start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (transaction, context) = self
-            .write_uncommitted_stream_impl(stream, schema, false)
+        let (written, context) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, false)
             .await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         let table = self.do_commit(&context, transaction, &stages).await?;
         scope.finish();
         Ok(table)
+    }
+
+    /// Write data files and return the physical [`WrittenFragments`] without
+    /// wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<WrittenFragments> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (written, _) = self.write_uncommitted_fragments_impl(data, true).await?;
+        write_stage.complete();
+        scope.finish();
+        Ok(written)
+    }
+
+    /// Write data files from a stream and return the physical
+    /// [`WrittenFragments`] without wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments_stream(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<WrittenFragments> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (written, _) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, true)
+            .await?;
+        write_stage.complete();
+        scope.finish();
+        Ok(written)
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -227,7 +275,8 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (transaction, _) = self.write_uncommitted_impl(data, true).await?;
+        let (written, context) = self.write_uncommitted_fragments_impl(data, true).await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
@@ -283,43 +332,34 @@ impl<'a> InsertBuilder<'a> {
 
         // A MemWAL retry may promote or reuse the same fixed name. Either
         // attempt's manifest can reference that file and its blob payloads.
-        let cleanup = self
-            .preassigned_data_file_name
-            .is_none()
-            .then(|| CommitCleanup::new(&transaction, context));
+        if self.preassigned_data_file_name.is_none() {
+            let fragments = match &transaction.operation {
+                Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
+                    fragments.clone()
+                }
+                _ => Vec::new(),
+            };
+            let artifacts = CommitArtifacts::new()
+                .with_data_fragments(fragments)
+                .with_target_bases(context.target_bases.clone())
+                .with_blob_payloads(context.created_blob_payloads.clone());
+            commit_builder = commit_builder.with_artifacts(artifacts);
+        }
 
         let stage = stages.start("commit");
-        let mut publication = ManifestPublication::NotPublished;
-        let result = Box::pin(commit_builder.execute_with_publication(
-            transaction,
-            self.lifecycle_hook.as_deref(),
-            Some(&mut publication),
-        ))
-        .await;
-        match result {
-            Ok(table) => {
-                stage.complete();
-                Ok(table)
-            }
-            Err(err) => {
-                // Only a conclusive verdict may reclaim: an unknown outcome may
-                // have landed, and so may a commit that landed and still
-                // reported an error.
-                if publication == ManifestPublication::NotPublished
-                    && let Some(cleanup) = cleanup
-                {
-                    cleanup.reclaim(context).await;
-                }
-                Err(err)
-            }
-        }
+        let table = Box::pin(
+            commit_builder.execute_with_lifecycle(transaction, self.lifecycle_hook.as_deref()),
+        )
+        .await?;
+        stage.complete();
+        Ok(table)
     }
 
-    async fn write_uncommitted_impl(
+    async fn write_uncommitted_fragments_impl(
         &self,
         data: Vec<RecordBatch>,
         staged: bool,
-    ) -> Result<(Transaction, WriteContext<'_>)> {
+    ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         // TODO: This should be able to split the data up based on max_rows_per_file
         // and write in parallel. https://github.com/lance-format/lance/issues/1980
         if data.is_empty() {
@@ -335,7 +375,7 @@ impl<'a> InsertBuilder<'a> {
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
         let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_stream_impl(stream, schema, staged)
+        self.write_uncommitted_fragments_stream_impl(stream, schema, staged)
             .await
     }
 
@@ -349,20 +389,21 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (transaction, _) = self
-            .write_uncommitted_stream_impl(stream, schema, true)
+        let (written, context) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, true)
             .await?;
+        let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
     }
 
-    async fn write_uncommitted_stream_impl(
+    async fn write_uncommitted_fragments_stream_impl(
         &self,
         stream: SendableRecordBatchStream,
         schema: Schema,
         staged: bool,
-    ) -> Result<(Transaction, WriteContext<'_>)> {
+    ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         let mut context = Box::pin(self.resolve_context()).await?;
 
         info!(
@@ -422,20 +463,30 @@ impl<'a> InsertBuilder<'a> {
         ))
         .await?;
 
-        let transaction = Self::build_transaction(written_schema, written_fragments, &context)?;
+        let written = WrittenFragments {
+            fragments: written_fragments,
+            schema: written_schema,
+            storage_version: context.storage_version,
+            mode: context.params.mode,
+        };
 
         context.target_bases = target_base_info;
         context.created_blob_payloads = created_blob_payloads;
 
-        Ok((transaction, context))
+        Ok((written, context))
     }
 
     fn build_transaction(
-        schema: Schema,
-        fragments: Vec<Fragment>,
+        written: WrittenFragments,
         context: &WriteContext<'_>,
     ) -> Result<Transaction> {
-        let operation = match context.params.mode {
+        let WrittenFragments {
+            fragments,
+            schema,
+            mode,
+            ..
+        } = written;
+        let operation = match mode {
             WriteMode::Create => {
                 let mut upsert_values = HashMap::new();
                 if let Some(auto_cleanup_params) = context.params.auto_cleanup.as_ref() {
@@ -502,15 +553,12 @@ impl<'a> InsertBuilder<'a> {
         else {
             return Ok((stream, schema));
         };
-        let Some(representation) = TableRepresentation::try_new(
-            stream.schema().as_ref(),
+        let (stream, converted_schema) = convert_stream_to_table_representation(
+            stream,
             table.schema(),
             context.storage_version,
-        ) else {
-            return Ok((stream, schema));
-        };
-        let schema = Schema::try_from(representation.schema().as_ref())?;
-        Ok((representation.convert_stream(stream), schema))
+        )?;
+        Ok((stream, converted_schema.unwrap_or(schema)))
     }
 
     fn validate_write(&self, context: &mut WriteContext, data_schema: &Schema) -> Result<()> {
@@ -542,44 +590,23 @@ impl<'a> InsertBuilder<'a> {
             }
 
             let version = dataset.manifest.data_storage_format.lance_file_format();
-            if (version == ConcreteFileVersion::V1)
-                != (context.storage_version == ConcreteFileVersion::V1)
-            {
-                return Err(Error::invalid_input(format!(
-                    "Cannot append data files in version {} to a dataset with default version {version}: V1 and V2 storage versions cannot be mixed",
-                    context.storage_version
-                )));
-            }
+            validate_v1_v2_append_compatibility(version, context.storage_version)?;
             let mut schema_cmp_opts = schema_compare_options(version);
             schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
             schema_cmp_opts.allow_missing_if_nullable = true;
             schema_cmp_opts.ignore_field_order = true;
 
             let normalized_data_schema = prepared_to_logical_blob_schema(data_schema)?;
-            if normalized_data_schema
-                .check_compatible(dataset.schema(), &schema_cmp_opts)
-                .is_err()
-            {
-                let (comparison_schema, dataset_schema) = blob_write_comparison_schemas(
-                    &normalized_data_schema,
-                    dataset.schema(),
-                    context.storage_version,
-                )?;
-                comparison_schema.check_compatible(&dataset_schema, &schema_cmp_opts)?;
-            }
+            check_write_schema_compatible(
+                &normalized_data_schema,
+                dataset.schema(),
+                context.storage_version,
+                &schema_cmp_opts,
+                false,
+            )?;
         }
 
-        for field in data_schema.fields.iter() {
-            if is_system_column(&field.name) {
-                return Err(Error::invalid_input_source(
-                    format!(
-                        "The column {} is a reserved name and cannot be used in a Lance dataset",
-                        field.name
-                    )
-                    .into(),
-                ));
-            }
-        }
+        validate_write_input_schema(data_schema, true)?;
 
         // Feature flags
         if let CommitDestination::Table(dataset) = &context.dest
@@ -669,14 +696,7 @@ impl<'a> InsertBuilder<'a> {
             }
         };
 
-        let storage_version = match &dest {
-            CommitDestination::Table(dataset) => params
-                .data_storage_version
-                .map(LanceFileVersion::resolve)
-                .unwrap_or_else(|| dataset.manifest.data_storage_format.lance_file_format()),
-            // Otherwise (no existing dataset) fallback to the default if the user didn't specify
-            CommitDestination::Uri(_) => params.storage_version_or_default(),
-        };
+        let storage_version = resolve_effective_write_version(dest.table(), &params);
 
         Ok(WriteContext {
             params,
@@ -703,48 +723,6 @@ struct WriteContext<'a> {
     target_bases: Option<Vec<TargetBaseInfo>>,
     /// The `_blobs/` payloads this write created; no fragment lists them.
     created_blob_payloads: Option<BlobPayloadInventory>,
-}
-
-/// The files one insert wrote, held so a commit that did not land can delete
-/// them. Nothing else names them once the write returns an error: the
-/// fragments are only in the transaction, and the `_blobs/` payloads are not
-/// part of any fragment's file list.
-struct CommitCleanup {
-    fragments: Vec<Fragment>,
-    target_bases: Option<Vec<TargetBaseInfo>>,
-    created_blob_payloads: Option<BlobPayloadInventory>,
-}
-
-impl CommitCleanup {
-    fn new(transaction: &Transaction, context: &WriteContext<'_>) -> Self {
-        let fragments = match &transaction.operation {
-            Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
-                fragments.clone()
-            }
-            _ => Vec::new(),
-        };
-        Self {
-            fragments,
-            target_bases: context.target_bases.clone(),
-            created_blob_payloads: context.created_blob_payloads.clone(),
-        }
-    }
-
-    /// Best effort: both helpers log their own failures and return nothing, so
-    /// the commit error stays the one the caller sees. A file left behind is
-    /// still unreferenced, and ordinary garbage collection reclaims it.
-    async fn reclaim(self, context: &WriteContext<'_>) {
-        cleanup_data_fragments(
-            &context.object_store,
-            &context.base_path,
-            self.target_bases.as_deref(),
-            &self.fragments,
-        )
-        .await;
-        if let Some(payloads) = self.created_blob_payloads {
-            payloads.delete_all().await;
-        }
-    }
 }
 
 /// A staged create returns a transaction, which cannot carry the

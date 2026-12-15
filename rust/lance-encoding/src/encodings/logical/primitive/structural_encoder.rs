@@ -296,7 +296,10 @@ fn fixed_width_chunk_size_is_configurable(encoding: &metadata::CompressiveEncodi
     use metadata::compressive_encoding::Compression;
     match encoding.compression.as_ref() {
         Some(
-            Compression::Flat(_) | Compression::FixedSizeList(_) | Compression::ByteStreamSplit(_),
+            Compression::Flat(_)
+            | Compression::FixedSizeList(_)
+            | Compression::ByteStreamSplit(_)
+            | Compression::Pcodec(_),
         ) => true,
         Some(Compression::General(general)) => general
             .values

@@ -865,6 +865,13 @@ impl UnitReservation {
 }
 
 impl IoStatsRecorder for UnitReservation {
+    fn reserve_intermediate(&self, bytes: u64) -> Option<Box<dyn std::fmt::Debug + Send + Sync>> {
+        // Keep all page and output bytes in the parent. A separate charge
+        // survives output transfers and first-batch resizing, and shares
+        // the unit's overdraft even if cancellation drops the unit first.
+        Some(Box::new(self.reservation.reserve_intermediate(bytes)))
+    }
+
     /// Grows the reservation once the unit has requested more than it
     /// reserved for its pages, with their expected decoded size until the
     /// first batch has measured it. Never waits: the requests are already
@@ -960,6 +967,51 @@ mod tests {
         assert_eq!(scan.memory(estimates, 100).round() as u64, 1000 + decoded);
         let _next = scan.admission().reserve(100, estimates).await;
         assert_eq!(budget.reserved_bytes(), 2 * (1000 + decoded));
+    }
+
+    #[tokio::test]
+    async fn intermediate_blocks_read_ahead_until_released() {
+        let budget = Arc::new(ReadMemoryBudget::new(1024));
+        let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
+        let unit = scan.admission().reserve(3, estimate(32, 32, 0)).await;
+        let scratch = unit.reserve_intermediate(1024).unwrap();
+        let batch = small_batch();
+        unit.observe_decoded(&batch);
+        let decoded = batch.get_array_memory_size() as u64;
+        let output = unit.charge_output(decoded);
+        assert_eq!(budget.reserved_bytes(), 32 + decoded + 1024);
+        let next = scan.admission().reserve(3, estimate(32, 32, 0));
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(scratch);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+            .await
+            .unwrap();
+        assert_eq!(budget.reserved_bytes(), 32 + decoded + 64);
+        drop((unit, output, second));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn intermediate_keeps_overdraft_after_unit_cancellation() {
+        let budget = Arc::new(ReadMemoryBudget::new(1));
+        let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
+        let unit = scan.admission().reserve(1, estimate(2, 0, 0)).await;
+        let scratch = unit.reserve_intermediate(16).unwrap();
+        drop(unit);
+        assert_eq!(budget.reserved_bytes(), 16);
+        let other = budget.reader(QueryId::unique());
+        let next = other.admission().reserve(2);
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(scratch);
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+            .await
+            .unwrap();
+        assert_eq!(budget.reserved_bytes(), 2);
+        drop(admitted);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.waiting_readers(), 0);
     }
 
     fn small_batch() -> RecordBatch {

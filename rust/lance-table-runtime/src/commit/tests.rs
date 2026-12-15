@@ -121,9 +121,11 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
             None,
         )
     };
+    // The protobuf width of timestamp.nanos can change between commits.
+    let clock = publication::fixed_clock();
     let first_transaction = update_config("other");
     let first_update = CommitBuilder::new(Arc::new(first.clone()))
-        .execute(first_transaction.clone())
+        .execute_with_lifecycle(first_transaction.clone(), Some(&clock))
         .await
         .unwrap();
     let mut second_transaction = update_config("touch");
@@ -131,7 +133,7 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
         second_transaction.uuid.clone_from(&first_transaction.uuid);
     }
     let second_update = CommitBuilder::new(Arc::new(second.clone()))
-        .execute(second_transaction.clone())
+        .execute_with_lifecycle(second_transaction.clone(), Some(&clock))
         .await
         .unwrap();
     let first_location = first_update.manifest_location();
@@ -187,9 +189,10 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
         .await
         .unwrap();
     assert!(cached.config.contains_key("other"));
-    let parent = super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
-        .await
-        .unwrap();
+    let (parent, _) =
+        super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
+            .await
+            .unwrap();
     assert_eq!(
         parent.config.get("touch").map(String::as_str),
         Some("value")
@@ -536,6 +539,54 @@ async fn standalone_v1_commit_lists_history_once(
         pages.load(Ordering::Relaxed),
         3,
         "five V1 manifests need one scan of three pages"
+    );
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn standalone_managed_writer_requires_its_catalog_reader(
+    #[values(false, true)] pinned: bool,
+) {
+    use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
+    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+
+    #[derive(Debug)]
+    struct Catalog;
+    #[lance_derive::async_trait]
+    impl lance_namespace::LanceNamespace for Catalog {
+        fn namespace_id(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let table = test_commit_table(2, 1).await;
+    let handler = ExternalManifestCommitHandler {
+        external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
+            Arc::new(Catalog),
+            vec!["t".to_string()],
+            table.state.base.clone(),
+        )),
+    };
+    let transaction = append_transaction(&table, "extra.lance", &[3]).await;
+    let build = ManifestBuildConfig::default();
+    let config = CommitConfig::default();
+    let mut options =
+        CommitTransactionOptions::new(&build, &config, table.manifest_location().naming_scheme);
+    options.expected_latest_version = pinned.then_some(table.version_id());
+    let err = commit_transaction(
+        &table,
+        &table.state.object_store,
+        &handler,
+        &transaction,
+        options,
+        CommitHooks::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("managed commit requires a catalog reader"),
+        "{err}"
     );
 }
 
@@ -1679,10 +1730,9 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
     );
     let ours = Transaction::new_from_version(
         read.version_id(),
-        Operation::Delete {
-            updated_fragments: vec![],
-            deleted_fragment_ids: vec![1],
-            predicate: "a >= 2".into(),
+        Operation::Project {
+            schema: read.manifest.schema.clone(),
+            preserves_nullability: true,
         },
     );
 
@@ -1690,9 +1740,79 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Delete. \
-         Retry the operation."
+        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Project: \
+         the schema changed. Retry the operation."
     );
+}
+
+/// A named operation is checked against an action set over the whole window,
+/// so a key a later named commit changed is not blamed on the action set, and
+/// a key nobody else changed lands.
+#[rstest::rstest]
+#[case::changed_by_the_named_commit(
+    "k",
+    Some(
+        "Commit conflict with concurrent commits (versions 2–3) in this UpdateConfig: config key 'k' changed. Retry the operation."
+    )
+)]
+#[case::changed_by_nobody("j", None)]
+#[tokio::test]
+async fn standalone_named_operation_over_a_mixed_window(
+    #[case] named_key: &str,
+    #[case] expected: Option<&str>,
+) {
+    let update_config = |table: &Table, key: &str| {
+        Transaction::new_from_version(
+            table.version_id(),
+            Operation::UpdateConfig {
+                config_updates: Some(translate_config_updates(
+                    &HashMap::from([(key.to_owned(), "value".to_owned())]),
+                    &[],
+                )),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: Default::default(),
+            },
+        )
+    };
+    let read = Arc::new(test_commit_table(4, 2).await);
+    let theirs = action_set(
+        &read,
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![("a", Some("1")).into()],
+                replace: false,
+            },
+        ))],
+    );
+    let after_theirs = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(theirs)
+        .await
+        .unwrap();
+    CommitBuilder::new(Arc::new(after_theirs.clone()))
+        .execute(update_config(&after_theirs, named_key))
+        .await
+        .unwrap();
+
+    let result = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(update_config(&read, "k"))
+        .await;
+
+    match expected {
+        Some(message) => {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+                "{error:?}"
+            );
+            assert_eq!(conflict_message(&error), message);
+        }
+        None => {
+            result.unwrap();
+        }
+    }
 }
 
 /// A set that fails at the version it read too was malformed to begin with: a

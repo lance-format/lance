@@ -323,12 +323,6 @@ pub(super) fn sequence_identity(
             )
         })?;
         write_base_identity(dataset, file.base_id, &mut builder)?;
-        // The same file may be projected through a different physical column.
-        for (field, column) in file.fields.iter().zip(file.column_indices.iter()) {
-            if *field == ROW_ID_FIELD_ID {
-                builder.write_u32(*column as u32);
-            }
-        }
     }
     Ok(builder.finish())
 }

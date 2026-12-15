@@ -147,8 +147,7 @@ use crate::dataset::refs::{BranchContents, BranchIdentifier, BranchReservation, 
 use crate::dataset::sql::SqlQueryBuilder;
 use crate::datatypes::Schema;
 use crate::io::commit::{
-    CommitTransactionOptions, ReclaimOnLoss, commit_transaction, detect_overlapping_fragments,
-    fix_schema,
+    CommitTransactionOptions, commit_transaction, detect_overlapping_fragments, fix_schema,
 };
 use crate::session::Session;
 use crate::utils::temporal::utc_now;
@@ -178,12 +177,12 @@ pub use write::merge_insert::{
     WhenNotMatched, WhenNotMatchedBySource,
 };
 
-pub use write::update::{UpdateBuilder, UpdateJob};
+pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResult};
 #[allow(deprecated)]
 pub use write::{
     AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
     ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode, WriteParams,
-    WriteProgressFn, WriteStats, write_fragments,
+    WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
 };
 
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
@@ -558,6 +557,7 @@ impl Dataset {
         session: Arc<Session>,
         index_cache: Arc<DSIndexCache>,
     ) -> Self {
+        lance_index::registry::ensure_table_details_capabilities_registered();
         let (table_state, manifest, refs) = table.into_parts();
         Self {
             table_state,
@@ -1582,28 +1582,6 @@ impl Dataset {
                 self.table_state.manifest_location.naming_scheme,
             )
             .with_tagged_frag_reuse_trim(),
-        )
-        .await
-    }
-
-    /// Commit a transaction and reclaim the `_indices/{uuid}` directories it
-    /// minted if the commit is verified not to have landed. Only for callers
-    /// that rebuild those directories on a retry; a caller replaying the same
-    /// transaction must use [`Self::apply_commit`] instead.
-    pub(crate) async fn apply_commit_reclaiming_minted_index_dirs(
-        &mut self,
-        transaction: Transaction,
-        build_config: &ManifestBuildConfig,
-        commit_config: &CommitConfig,
-    ) -> Result<()> {
-        self.apply_commit_with_options(
-            transaction,
-            CommitTransactionOptions::new(
-                build_config,
-                commit_config,
-                self.table_state.manifest_location.naming_scheme,
-            )
-            .with_reclaim_on_loss(ReclaimOnLoss::MintedIndexDirs),
         )
         .await
     }

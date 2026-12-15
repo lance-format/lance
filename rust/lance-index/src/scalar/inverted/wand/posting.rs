@@ -35,6 +35,10 @@ use crate::scalar::inverted::{
 use super::TERMINATED_DOC_ID;
 use super::bounds::conservative_score_sum;
 
+mod member_split;
+
+pub(in crate::scalar::inverted) use member_split::MemberSplit;
+
 const LINEAR_BLOCK_SKIP_LIMIT: usize = 8;
 
 /// First index in `[pos, end)` where `docs[index] >= target` (scalar).
@@ -318,6 +322,11 @@ pub struct PostingIterator {
     // groups off the bulk AND and score-first paths, which read `list` directly.
     // `None` for an ordinary posting list, an eagerly merged union included.
     members: Option<Box<[Self]>>,
+    // A group's member split for the current conjunction window; `None` for a
+    // posting that is not a group.
+    member_split: Option<Box<MemberSplit>>,
+    // Whether a split is in force: the one flag a group's step tests.
+    has_non_essential_members: bool,
     // Position cursors temporarily own this buffer and return it on drop. This
     // keeps repeated cursor creation allocation-free without lending a slice
     // out of the interior-mutable compressed state.
@@ -836,6 +845,8 @@ impl PostingIterator {
             use_scorer_upper_bound: false,
             grouped_terms: None,
             members: None,
+            member_split: None,
+            has_non_essential_members: false,
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
             memory: None,
@@ -854,12 +865,17 @@ impl PostingIterator {
                 let state = state.get_mut();
                 (state.doc_ids.capacity() + state.freqs.capacity()) * size_of::<u32>()
             });
-            // A same-position group owns the slice that holds its members;
-            // each member reserved its own buffers when it was created.
+            // A same-position group owns the slice that holds its members and
+            // the state of their split; each member reserved its own buffers
+            // when it was created.
             let member_bytes = self.members.as_deref().map_or(0, size_of_val);
+            let split_bytes = self
+                .member_split
+                .as_deref()
+                .map_or(0, MemberSplit::retained_bytes);
             reserve_bytes(
                 Some(&reservation),
-                block_bytes + member_bytes + self.token.capacity(),
+                block_bytes + member_bytes + split_bytes + self.token.capacity(),
             )?;
             self.memory = Some(reservation);
         }
@@ -902,6 +918,8 @@ impl PostingIterator {
             ),
             use_scorer_upper_bound: false,
             grouped_terms: None,
+            member_split: Some(Box::new(MemberSplit::new(members.len()))),
+            has_non_essential_members: false,
             members: Some(members),
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed: None,
@@ -951,6 +969,8 @@ impl PostingIterator {
                 use_scorer_upper_bound: false,
                 grouped_terms: None,
                 members: Some(members.iter().map(Self::fork_from_start).collect()),
+                member_split: Some(Box::new(MemberSplit::new(members.len()))),
+                has_non_essential_members: false,
                 position_scratch: RefCell::new(Some(Vec::new())),
                 compressed: None,
                 memory: None,
@@ -977,6 +997,8 @@ impl PostingIterator {
             use_scorer_upper_bound: self.use_scorer_upper_bound,
             grouped_terms: self.grouped_terms.clone(),
             members: None,
+            member_split: None,
+            has_non_essential_members: false,
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
             memory: None,
@@ -1591,6 +1613,24 @@ impl PostingIterator {
     /// intersection uses this until a document survives every required list.
     pub(super) fn next_doc_id(&mut self, least_id: u64, is_vectorized_search_enabled: bool) {
         if let Some(members) = self.members.as_deref_mut() {
+            if self.has_non_essential_members
+                && let Some(split) = self.member_split.as_deref()
+            {
+                let doc_id = Self::next_essential_doc_id(
+                    members,
+                    split,
+                    &mut self.has_non_essential_members,
+                    least_id,
+                    is_vectorized_search_enabled,
+                );
+                self.current_doc = doc_id.map(|doc_id| {
+                    DocInfo::Raw(RawDocInfo {
+                        doc_id: doc_id as u32,
+                        frequency: 0,
+                    })
+                });
+                return;
+            }
             for member in members {
                 if member
                     .current_doc_id()

@@ -50,7 +50,7 @@ use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
     CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
-    check_mem_wal_dir_id, load_mem_wal_index_details, new_mem_wal_index_meta,
+    check_mem_wal_dir_id, check_schema_change, load_mem_wal_index_details, new_mem_wal_index_meta,
     update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
@@ -1014,6 +1014,14 @@ impl Transaction {
                     "OVERWRITE mode cannot register new bases. This should have been caught by validation.",
                 ));
             }
+        }
+
+        if let (
+            Operation::Merge { schema, .. } | Operation::Project { schema, .. },
+            Some(current),
+        ) = (&self.operation, current_manifest)
+        {
+            check_schema_change(&original_indices, &current.schema, schema)?;
         }
 
         // Get the schema and the final fragment list

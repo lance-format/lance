@@ -23,6 +23,9 @@ use lance_table::io::commit::{
     CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
     ManifestNamingScheme, ManifestWriter,
 };
+use lance_table::transaction::action::{
+    Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref, UserStep,
+};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1883,6 +1886,10 @@ impl GateNextCommitHandler {
 
 #[lance_derive::async_trait]
 impl CommitHandler for GateNextCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        self.inner.is_manifest_write_once()
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         self.inner.is_version_not_found_definitive()
     }
@@ -2719,6 +2726,155 @@ async fn test_append_conflicts_with_concurrent_schema_change(
     }
 }
 
+/// `batch` appended as an action set over `read`, staged but not committed.
+async fn stage_action_append(read: &Arc<Dataset>, batch: RecordBatch) -> Transaction {
+    let Operation::Append { fragments } = InsertBuilder::new(read.clone())
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap()
+        .operation
+    else {
+        unreachable!("an uncommitted append stages Operation::Append");
+    };
+    let mut actions = Vec::new();
+    for (token, fragment) in (0u32..).zip(fragments) {
+        actions.push(Action::AddFragment(AddFragment::new_unchecked(
+            AddFragmentParts {
+                id: Ref::Local(token),
+                physical_rows: fragment.physical_rows.unwrap() as u64,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                data_change: true,
+            },
+        )));
+        for mut file in fragment.files {
+            let fields = file
+                .fields
+                .iter()
+                .copied()
+                .map(FieldRef::Committed)
+                .collect();
+            file.fields = Default::default();
+            actions.push(Action::AddDataFile(
+                AddDataFile::try_new_unchecked(Ref::Local(token), file, fields, None, true)
+                    .unwrap(),
+            ));
+        }
+    }
+    Transaction::new_from_version(
+        read.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "append", actions,
+        )])),
+    )
+}
+
+/// On a table whose field ids are reusable, a column added after a drop may
+/// take the dropped field's id. An action append that read before both is
+/// adapted to the drop: its values for the dropped field never show up in
+/// the column that took its id.
+#[tokio::test]
+async fn test_action_append_over_a_drop_then_an_add_reusing_the_id() {
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    // A data file of its own, so the drop removes it and nothing references
+    // the id any more.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("x".into(), "id * 10".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let read = Arc::new(dataset.clone());
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let append = stage_action_append(&read, append_batch).await;
+
+    let x_id = dataset.schema().field("x").unwrap().id;
+    dataset.drop_columns(&["x"]).await.unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("y".into(), "CAST(NULL AS BIGINT)".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.schema().field("y").unwrap().id, x_id);
+
+    let committed = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(append)
+        .await
+        .unwrap();
+    let reopened = read
+        .checkout_version(committed.version().version)
+        .await
+        .unwrap();
+    let rows = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_ref(), &Int64Array::from(vec![1, 2, 3]));
+    assert_eq!(
+        rows["y"].as_ref(),
+        &Int64Array::from(vec![None, None, None])
+    );
+}
+
+/// An action set appending values for a field that a cast replaces since it
+/// read cannot be adapted as it is to a drop: the cast field would read its
+/// rows as null. A cast that also renames the field is still a replacement.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_action_append_conflicts_with_concurrent_cast(#[values(false, true)] rename: bool) {
+    let batch = record_batch!(("id", Int64, [1, 2]), ("x", Int64, [Some(5), None])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let read = Arc::new(dataset.clone());
+
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let append = stage_action_append(&read, append_batch).await;
+
+    let mut cast = ColumnAlteration::new("x".into()).cast_to(DataType::Int32);
+    if rename {
+        cast = cast.rename("y".into());
+    }
+    dataset.alter_columns(&[cast]).await.unwrap();
+
+    let error = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(append)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+
+    let reopened = read
+        .checkout_version(dataset.version().version)
+        .await
+        .unwrap();
+    let name = if rename { "y" } else { "x" };
+    let rows = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows[name].as_ref(), &Int32Array::from(vec![Some(5), None]));
+}
+
 #[rstest::rstest]
 #[case::rename("rename")]
 #[case::nullable_add("add")]
@@ -3497,7 +3653,7 @@ mod composite {
     use lance_table::format::key_existence::{FilterType, KeyExistenceFilter};
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::format::{
-        BasePath, DataFile, DeletionFile, DeletionFileType, IndexMetadata, RowIdMeta,
+        BasePath, DataFile, DeletionFile, DeletionFileType, Fragment, IndexMetadata, RowIdMeta,
     };
     use lance_table::rowids::{RowIdSequence, write_row_ids};
     use lance_table::system_index::mem_wal::{
@@ -6190,6 +6346,56 @@ mod composite {
                 .unwrap();
             assert_eq!(landed.fragments().len(), committed.fragments().len() + 1);
         }
+    }
+
+    /// A key assertion is a precondition on its own commit, as legacy merge
+    /// insert's inserted-key filter is: a legacy append that landed first fails
+    /// it, since the append does not say which keys it inserted, and one that
+    /// lands after it is not held to it.
+    #[tokio::test]
+    async fn test_a_key_assertion_against_a_concurrent_legacy_append() {
+        fn asserting(dataset: &Dataset) -> Vec<Action> {
+            let mut actions = append_with_field_zero(dataset);
+            actions.push(Action::AssertUniqueKeys(
+                AssertUniqueKeys::try_new_unchecked(
+                    vec![FieldRef::Committed(0)],
+                    KeyExistenceFilter {
+                        field_ids: vec![0],
+                        filter: FilterType::ExactSet([11u64].into_iter().collect()),
+                    },
+                )
+                .unwrap(),
+            ));
+            actions
+        }
+        fn legacy_append(dataset: &Dataset) -> Transaction {
+            let mut fragment = Fragment::new(0);
+            fragment.physical_rows = Some(5);
+            fragment.files.push(existing_overlay_file(dataset, 0));
+            Transaction::new(
+                dataset.version().version,
+                Operation::Append {
+                    fragments: vec![fragment],
+                },
+                None,
+            )
+        }
+
+        let original = test_dataset(false).await;
+        let appended = CommitBuilder::new(Arc::new(original.clone()))
+            .execute(legacy_append(&original))
+            .await
+            .unwrap();
+        commit_expecting_conflict(&appended, original.version().version, asserting(&original))
+            .await;
+
+        let original = test_dataset(false).await;
+        let asserted = commit(original.clone(), asserting(&original)).await;
+        let landed = CommitBuilder::new(Arc::new(asserted))
+            .execute(legacy_append(&original))
+            .await
+            .unwrap();
+        assert_eq!(landed.fragments().len(), original.fragments().len() + 2);
     }
 
     fn overlay_action(dataset: &Dataset, fragment: u64) -> Action {

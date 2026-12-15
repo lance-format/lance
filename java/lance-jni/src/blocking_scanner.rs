@@ -11,7 +11,7 @@ use crate::traits::{FromJObjectWithEnv, import_vec_from_method, import_vec_to_ru
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
 use arrow::{ffi::FFI_ArrowSchema, ffi_stream::FFI_ArrowArrayStream};
 use arrow_schema::{DataType, Field, SchemaRef};
-use jni::objects::{JClass, JLongArray, JObject, JString, JValueGen};
+use jni::objects::{JByteArray, JClass, JLongArray, JObject, JString, JValueGen};
 use jni::sys::{JNI_TRUE, jboolean, jint};
 use jni::{JNIEnv, sys::jlong};
 use lance::dataset::scanner::{
@@ -30,6 +30,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_io::ffi::to_ffi_arrow_array_stream;
 use lance_linalg::distance::DistanceType;
+use lance_select::RowAddrTreeMap;
 use uuid::Uuid;
 
 use crate::{
@@ -305,6 +306,7 @@ fn get_document_granularity(
 pub(crate) struct ScannerOptions<'a> {
     pub fragment_ids_obj: JObject<'a>,
     pub fragment_slices_obj: JObject<'a>,
+    pub physical_row_addresses_obj: JObject<'a>,
     pub index_segments_obj: JObject<'a>,
     pub columns_obj: JObject<'a>,
     pub substrait_filter_obj: JObject<'a>,
@@ -367,6 +369,18 @@ fn parse_fragment_slices(
     })
 }
 
+fn parse_physical_row_addresses(
+    env: &mut JNIEnv<'_>,
+    physical_row_addresses_obj: &JObject<'_>,
+) -> Result<Option<RowAddrTreeMap>> {
+    env.get_optional(physical_row_addresses_obj, |env, byte_array_obj| {
+        let bytes = env.convert_byte_array(JByteArray::from(byte_array_obj))?;
+        RowAddrTreeMap::deserialize_from(bytes.as_slice()).map_err(|e| {
+            Error::input_error(format!("Failed to deserialize physicalRowAddresses: {e}"))
+        })
+    })
+}
+
 pub(crate) fn get_ordered_index_mode(env: &mut JNIEnv, name: &JString) -> Result<OrderedIndexMode> {
     let name: String = env.get_string(name)?.into();
     Ok(name.parse()?)
@@ -398,8 +412,19 @@ pub(crate) fn build_scanner_with_options<'a>(
         scanner.with_fragments(fragments);
     }
 
-    if let Some(slices) = parse_fragment_slices(env, &options.fragment_slices_obj)? {
+    let fragment_slices = parse_fragment_slices(env, &options.fragment_slices_obj)?;
+    let physical_row_addresses =
+        parse_physical_row_addresses(env, &options.physical_row_addresses_obj)?;
+    if fragment_slices.is_some() && physical_row_addresses.is_some() {
+        return Err(Error::input_error(
+            "Cannot set both fragmentSlices and physicalRowAddresses".to_string(),
+        ));
+    }
+    if let Some(slices) = fragment_slices {
         block_on(scanner.with_fragment_slices(&slices))?;
+    }
+    if let Some(rows) = physical_row_addresses {
+        scanner.with_physical_row_addr_prefilter(rows);
     }
 
     env.get_optional(&options.index_segments_obj, |env, java_segments| {
@@ -691,6 +716,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,    // Optional<List<Integer>>
     fragment_slices_obj: JObject<'local>, // Optional<List<FragmentSlice>>
+    physical_row_addresses_obj: JObject<'local>, // Optional<byte[]>
     index_segments_obj: JObject<'local>,  // Optional<List<UUID>>
     columns_obj: JObject<'local>,         // Optional<List<String>>
     substrait_filter_obj: JObject<'local>, // Optional<ByteBuffer>
@@ -728,6 +754,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             jdataset,
             fragment_ids_obj,
             fragment_slices_obj,
+            physical_row_addresses_obj,
             index_segments_obj,
             columns_obj,
             substrait_filter_obj,
@@ -767,6 +794,7 @@ fn inner_create_scanner<'local>(
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,
     fragment_slices_obj: JObject<'local>,
+    physical_row_addresses_obj: JObject<'local>,
     index_segments_obj: JObject<'local>,
     columns_obj: JObject<'local>,
     substrait_filter_obj: JObject<'local>,
@@ -805,6 +833,7 @@ fn inner_create_scanner<'local>(
     let options = ScannerOptions {
         fragment_ids_obj,
         fragment_slices_obj,
+        physical_row_addresses_obj,
         index_segments_obj,
         columns_obj,
         substrait_filter_obj,
@@ -1098,6 +1127,34 @@ impl IntoJava for &ExecutionSummaryCounts {
         )?;
         Ok(obj)
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativeSerializeRowAddresses<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass,
+    jaddresses: JLongArray,
+) -> JByteArray<'local> {
+    ok_or_throw_with_return!(
+        env,
+        inner_serialize_row_addresses(&mut env, jaddresses),
+        JByteArray::default()
+    )
+}
+
+fn inner_serialize_row_addresses<'local>(
+    env: &mut JNIEnv<'local>,
+    jaddresses: JLongArray,
+) -> Result<JByteArray<'local>> {
+    let len = env.get_array_length(&jaddresses)?;
+    let mut addrs = vec![0_i64; len as usize];
+    if len > 0 {
+        env.get_long_array_region(&jaddresses, 0, &mut addrs)?;
+    }
+    let rows = RowAddrTreeMap::from_iter(addrs.into_iter().map(|addr| addr as u64));
+    let mut buf = Vec::new();
+    rows.serialize_into(&mut buf)?;
+    Ok(env.byte_array_from_slice(&buf)?)
 }
 
 #[unsafe(no_mangle)]

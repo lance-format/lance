@@ -452,6 +452,89 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             .transpose()
     }
 
+    async fn list_versions(
+        &self,
+        base_uri: &str,
+        since: Option<u64>,
+    ) -> Result<Option<Vec<ManifestLocation>>> {
+        // Only commit catch-up needs registered history. A full inventory is
+        // also used for storage maintenance, which must still see physical files.
+        let Some(since) = since else {
+            return Ok(None);
+        };
+        let mut request = ListTableVersionsRequest {
+            id: Some(self.table_id.clone()),
+            branch: self.branch_for_base(base_uri)?,
+            descending: Some(true),
+            // An up-to-date V2 writer needs only the head.
+            limit: Some(1),
+            ..Default::default()
+        };
+        let mut seen = HashSet::new();
+        let mut locations = Vec::new();
+        let mut previous = None;
+        loop {
+            let page = self
+                .namespace_client
+                .list_table_versions(request.clone())
+                .await?;
+            for record in page.versions {
+                if record.version <= 0 || previous.is_some_and(|p| record.version >= p) {
+                    return Err(Error::invalid_input(format!(
+                        "Expected descending version history for {base_uri}, got version {} after {previous:?}",
+                        record.version
+                    )));
+                }
+                let version = record.version as u64;
+                if previous.is_none() && version < since {
+                    return Err(Error::invalid_input(format!(
+                        "Managed head {version} for {base_uri} is behind version {since}"
+                    )));
+                }
+                let head = previous.is_none();
+                previous = Some(record.version);
+                if !head && version <= since {
+                    continue;
+                }
+                let location = Self::manifest_location(version, record)?;
+                if !location.path.prefix_matches(&self.table_root)
+                    || location.path.extension() != Some("manifest")
+                {
+                    return Err(Error::invalid_input(format!(
+                        "Expected a committed manifest under {} for version {version}, got {}",
+                        self.table_root, location.path
+                    )));
+                }
+                if version > since {
+                    locations.push(location);
+                }
+            }
+            if previous.is_some_and(|v| v as u64 <= since.saturating_add(1)) {
+                break;
+            }
+            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+                break;
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Error::invalid_input(format!(
+                    "Repeated version page token for {base_uri}"
+                )));
+            }
+            request.page_token = Some(next);
+            // Directory namespaces restart the listing on each page. Request
+            // the remaining window at once, honoring any server-side cap.
+            if let Some(last) = previous {
+                request.limit = Some(i32::try_from(last as u64 - since - 1).unwrap_or(i32::MAX));
+            }
+        }
+        if previous.is_none() {
+            return Err(Error::invalid_input(format!(
+                "No registered versions for {base_uri} while checking commits since version {since}"
+            )));
+        }
+        Ok(Some(locations))
+    }
+
     /// Put the manifest to the namespace store.
     async fn put(
         &self,
@@ -627,6 +710,109 @@ mod tests {
         )
     }
 
+    #[derive(Debug)]
+    struct History {
+        pages: std::sync::Mutex<std::collections::VecDeque<ListTableVersionsResponse>>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for History {
+        fn namespace_id(&self) -> String {
+            "history".into()
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: ListTableVersionsRequest,
+        ) -> Result<ListTableVersionsResponse> {
+            assert_eq!(request.id, Some(vec!["t".to_string()]));
+            assert_eq!(request.branch.as_deref(), Some("dev"));
+            assert_eq!(request.descending, Some(true));
+            let mut pages = self.pages.lock().unwrap();
+            if request.page_token.is_none() {
+                assert_eq!(request.limit, Some(1));
+            } else {
+                assert_eq!(request.page_token.as_deref(), Some("cursor"));
+                assert_eq!(request.limit, Some(2));
+            }
+            Ok(pages.pop_front().unwrap())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::pruned(5, None, None)]
+    #[case::at_bound(4, Some("unused"), None)]
+    #[case::cycle(6, Some("cursor"), Some("page token"))]
+    #[case::duplicate(7, None, Some("descending"))]
+    #[case::ascending(8, None, Some("descending"))]
+    #[case::invalid(-1, None, Some("version -1"))]
+    #[tokio::test]
+    async fn managed_commit_window(
+        #[case] older: i64,
+        #[case] token: Option<&str>,
+        #[case] error: Option<&str>,
+    ) {
+        let version = |n| TableVersion::new(n, format!("data/t.lance/registered/{n}.manifest"));
+        let mut first = ListTableVersionsResponse::new(vec![version(7)]);
+        first.page_token = Some("cursor".into());
+        let mut second = ListTableVersionsResponse::new(vec![version(older)]);
+        second.page_token = token.map(str::to_string);
+        let catalog = Arc::new(History {
+            pages: std::sync::Mutex::new([first, second].into()),
+        });
+        let store = LanceNamespaceExternalManifestStore::new(
+            catalog.clone(),
+            vec!["t".into()],
+            Path::from("data/t.lance"),
+        );
+        let branch = "data/t.lance/tree/dev";
+        assert!(store.list_versions(branch, None).await.unwrap().is_none());
+        let result = store.list_versions(branch, Some(4)).await;
+        assert!(catalog.pages.lock().unwrap().is_empty());
+        if let Some(message) = error {
+            let err = result.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(err.to_string().contains(message), "{err}");
+        } else {
+            let versions = result.unwrap().unwrap();
+            let expected = if older == 4 { vec![7] } else { vec![7, 5] };
+            assert_eq!(
+                versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::empty(None, "No registered versions")]
+    #[case::regressed(Some((3, "data/t.lance/3.manifest")), "behind version 4")]
+    #[case::sibling(Some((4, "data/t.lance.other/4.manifest")), "under data/t.lance")]
+    #[case::staging(Some((5, "data/t.lance/5.manifest-temp")), "committed manifest")]
+    #[tokio::test]
+    async fn managed_commit_rejects_invalid_head(
+        #[case] record: Option<(i64, &str)>,
+        #[case] message: &str,
+    ) {
+        let versions = record
+            .into_iter()
+            .map(|(v, path)| TableVersion::new(v, path.into()))
+            .collect();
+        let catalog = Arc::new(History {
+            pages: std::sync::Mutex::new([ListTableVersionsResponse::new(versions)].into()),
+        });
+        let store = LanceNamespaceExternalManifestStore::new(
+            catalog,
+            vec!["t".into()],
+            Path::from("data/t.lance"),
+        );
+        let err = store
+            .list_versions("data/t.lance/tree/dev", Some(4))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+
     /// A chain that does not exist (missing table or branch) has no latest
     /// version and no record of any version, and a missing version has no
     /// record. Everything else is a real failure and must propagate so an
@@ -703,6 +889,11 @@ mod tests {
             ),
         ];
         for (store, is_expected_error) in failures {
+            let history = store.list_versions("data/t.lance", Some(42)).await;
+            assert!(
+                history.as_ref().is_err_and(is_expected_error),
+                "{history:?}"
+            );
             let latest = store.get_latest_version("data/t.lance/tree/dev").await;
             assert!(
                 latest.as_ref().is_err_and(is_expected_error),

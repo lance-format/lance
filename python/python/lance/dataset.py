@@ -322,9 +322,9 @@ class LanceDataset(pa.dataset.Dataset):
         """Create a LanceDataset from a Pydantic model class and a list of instances.
 
         The table name is inferred from the model class name converted to snake_case.
-        The schema is inferred from the model class's field annotations, not from
-        the data, so optional fields are typed correctly even if every value in a
-        given batch happens to be None.
+        Unless you pass an Arrow schema, Lance infers the schema from the model's
+        field annotations, so optional fields keep their type even when all values
+        in a batch are None.
 
         Parameters
         ----------
@@ -338,7 +338,8 @@ class LanceDataset(pa.dataset.Dataset):
         mode : str, optional
             The write mode. One of "create", "overwrite", or "append".
         **kwargs
-            Additional arguments passed to write_dataset().
+            Additional arguments for write_dataset(). Pass ``schema=dataset.schema``
+            to append a mixed tuple whose values fit the existing column.
         """
         if not _is_pydantic_base_model_class(model_class):
             raise TypeError(
@@ -352,11 +353,14 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import pydantic_to_schema
+        from .pydantic import _pydantic_table_with_schema, pydantic_to_schema
 
-        dicts = [model_to_dict(item, use_field_names=True) for item in data]
-        schema = pydantic_to_schema(model_class)
-        table = pa.Table.from_pylist(dicts, schema=schema)
+        schema = kwargs.pop("schema", None)
+        if schema is None:
+            dicts = [model_to_dict(item, use_field_names=True) for item in data]
+            table = pa.Table.from_pylist(dicts, schema=pydantic_to_schema(model_class))
+        else:
+            table = _pydantic_table_with_schema(model_class, data, schema)
         return write_dataset(table, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
@@ -3083,6 +3087,8 @@ class LanceDataset(pa.dataset.Dataset):
         conflict_retries: int = 10,
         retry_timeout: timedelta = timedelta(seconds=30),
         data_storage_version: Optional[str] = None,
+        *,
+        commit_message: Optional[str] = None,
     ) -> UpdateResult:
         """
         Update column values for rows matching where.
@@ -3109,6 +3115,9 @@ class LanceDataset(pa.dataset.Dataset):
             Output data file version, such as "2.2", "stable", or "next". If
             omitted, use the dataset's default write version without changing it.
             V1/V2 cross-family targets are rejected.
+        commit_message : str, optional
+            Message to store on the update transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Returns
         -------
@@ -3141,6 +3150,7 @@ class LanceDataset(pa.dataset.Dataset):
             conflict_retries,
             retry_timeout,
             data_storage_version,
+            commit_message,
         )
 
     def versions(
@@ -5347,6 +5357,27 @@ class LanceDataset(pa.dataset.Dataset):
         return base_store_params
 
     @staticmethod
+    def _inherit_connection(ds: LanceDataset, source: Optional[LanceDataset]) -> None:
+        """Fill connection settings the caller left unset from the source dataset.
+
+        The native handle of a dataset committed onto ``source`` keeps the
+        source's object store and commit handler. Pickling and clones rebuild
+        from these Python fields instead, so a restored copy would otherwise
+        lose the source's credentials and commit straight to storage instead
+        of through its namespace.
+        """
+        if source is None:
+            return
+        if ds._storage_options is None:
+            ds._storage_options = source._storage_options
+        if ds._namespace_client is None and ds._table_id is None:
+            ds._namespace_client = source._namespace_client
+            ds._table_id = source._table_id
+            ds._namespace_client_managed_versioning = (
+                source._namespace_client_managed_versioning
+            )
+
+    @staticmethod
     def _commit(
         base_uri: Union[str, Path],
         operation: LanceOperation.BaseOperation,
@@ -5516,6 +5547,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params = LanceDataset._inherit_base_store_params(
             base_uri, base_store_params
         )
+        source = base_uri if isinstance(base_uri, LanceDataset) else None
 
         if isinstance(base_uri, Path):
             base_uri = str(base_uri)
@@ -5605,6 +5637,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._namespace_client = namespace_client
         ds._table_id = table_id
         ds._namespace_client_managed_versioning = namespace_client_managed_versioning
+        LanceDataset._inherit_connection(ds, source)
         ds._ds = new_ds
         ds._uri = new_ds.uri
         ds._default_scan_options = None
@@ -5682,6 +5715,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params = LanceDataset._inherit_base_store_params(
             dest, base_store_params
         )
+        source = dest if isinstance(dest, LanceDataset) else None
 
         if isinstance(dest, Path):
             dest = str(dest)
@@ -5717,6 +5751,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds._namespace_client = None
         ds._table_id = None
         ds._namespace_client_managed_versioning = False
+        LanceDataset._inherit_connection(ds, source)
         ds._default_scan_options = None
         ds._read_params = None
         return BulkCommitResult(

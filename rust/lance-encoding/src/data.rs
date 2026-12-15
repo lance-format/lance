@@ -16,7 +16,7 @@
 
 use std::{
     ops::Range,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use arrow_array::{
@@ -686,12 +686,52 @@ pub struct VariableWidthBlock {
 /// its target data type (offsets buffer long enough, offsets monotonic and
 /// within the data buffer, values valid UTF-8 where required).
 ///
-/// Only [`VariableWidthBlock::validate_layout`] can construct it, which ties the
-/// unchecked Arrow build below to an actual validation pass instead of a
-/// caller-controlled flag.
+/// A shared dictionary can reuse a proof only for the same offset and payload
+/// views, value count and offset width. UTF-8 additionally requires valid bytes
+/// and character boundaries at every offset.
+#[derive(Clone, Copy, Debug)]
 struct ValidVariableWidthLayout;
 
+// The offsets own this state. Retain the exact payload view too, so replacing a
+// public block field (even after allocator address reuse) cannot reuse a proof.
+#[derive(Debug)]
+pub(crate) struct DictionaryValidation {
+    data: Buffer,
+    num_values: u64,
+    bits_per_offset: u8,
+    valid_offsets: OnceLock<bool>,
+    utf8: OnceLock<Option<ValidVariableWidthLayout>>,
+}
+
 impl VariableWidthBlock {
+    fn dictionary_validation(&self) -> Option<&DictionaryValidation> {
+        self.offsets.dictionary_validation().filter(|state| {
+            state.num_values == self.num_values
+                && state.bits_per_offset == self.bits_per_offset
+                && state.data.len() == self.data.len()
+                && state.data.as_ptr() == self.data.as_ptr()
+        })
+    }
+
+    fn dictionary_layout(&self, data_type: &DataType) -> Option<ValidVariableWidthLayout> {
+        if Self::expected_bits_per_offset(data_type) != Some(self.bits_per_offset) {
+            return None;
+        }
+        let validate = || self.validate_layout(data_type).ok();
+        let Some(state) = self.dictionary_validation() else {
+            return validate();
+        };
+        match data_type {
+            DataType::Utf8 | DataType::LargeUtf8 => *state.utf8.get_or_init(validate),
+            DataType::Binary | DataType::LargeBinary
+                if state.valid_offsets.get() == Some(&true) =>
+            {
+                Some(ValidVariableWidthLayout)
+            }
+            _ => validate(),
+        }
+    }
+
     /// Maximum value length from normalized offsets, or `None` for an invalid layout.
     pub(crate) fn max_value_length(&self) -> Option<u64> {
         match self.bits_per_offset {
@@ -819,7 +859,15 @@ impl VariableWidthBlock {
             // Cold path; Arrow handles the empty-offsets special cases.
             return self.into_arrow_checked(data_type);
         }
-        let proof = self.validate_layout(&data_type)?;
+        let proof = match self.offsets.dictionary_validation() {
+            // Retained dictionaries need the full diagnostic if expansion previously
+            // cached a failed proof and fell back to selected entries.
+            Some(_) => match self.dictionary_layout(&data_type) {
+                Some(proof) => proof,
+                None => self.validate_layout(&data_type)?,
+            },
+            None => self.validate_layout(&data_type)?,
+        };
         Ok(self.into_arrow_unchecked(data_type, proof))
     }
 
@@ -905,11 +953,18 @@ impl VariableWidthBlock {
         let offsets: &[T] = offsets.as_ref();
         let data = self.data.as_ref();
 
-        if let Some(detail) = Self::offset_violation_detail(offsets, data.len(), 0) {
+        let violation = || Self::offset_violation_detail(offsets, data.len(), 0);
+        let detail = match self.dictionary_validation() {
+            Some(state) if *state.valid_offsets.get_or_init(|| violation().is_none()) => None,
+            _ => violation(),
+        };
+        if let Some(detail) = detail {
             return Err(self.layout_error(data_type, detail));
         }
 
         if validate_utf8 {
+            #[cfg(test)]
+            tests::UTF8_SCANS.set(tests::UTF8_SCANS.get() + 1);
             let (first, last) = (offsets[0].as_usize(), offsets[num_offsets - 1].as_usize());
             let values = std::str::from_utf8(&data[first..last])
                 .map_err(|utf8_err| self.layout_error(data_type, utf8_err))?;
@@ -938,6 +993,8 @@ impl VariableWidthBlock {
         data_size: usize,
         position_base: usize,
     ) -> Option<String> {
+        #[cfg(test)]
+        tests::OFFSET_SCANS.set(tests::OFFSET_SCANS.get() + 1);
         // A monotonic sequence with a non-negative first offset and an
         // in-bounds last offset is entirely within [0, data_size].  Keep this
         // valid path branchless so it vectorizes, and only rescan on failure.
@@ -1250,10 +1307,22 @@ impl DictionaryDataBlock {
         T: OffsetSizeTrait + bytemuck::Pod,
         I: ArrowNativeType,
     {
-        if dictionary
-            .validate_offsets_for_append::<T>(&(0..dictionary.num_values))
-            .is_err()
+        // Arrow allows trailing padding, but the typed gather borrows the entire buffer.
+        if dictionary.bits_per_offset != T::get_byte_width() as u8 * 8
+            || !dictionary.offsets.len().is_multiple_of(size_of::<T>())
         {
+            return None;
+        }
+        let validate = || {
+            dictionary
+                .validate_offsets_for_append::<T>(&(0..dictionary.num_values))
+                .is_ok()
+        };
+        let valid = match dictionary.dictionary_validation() {
+            Some(state) => *state.valid_offsets.get_or_init(validate),
+            None => validate(),
+        };
+        if !valid {
             return None;
         }
         let Ok(dict_len) = usize::try_from(dictionary.num_values) else {
@@ -1281,7 +1350,7 @@ impl DictionaryDataBlock {
                     dictionary.num_values,
                 )));
             }
-            // SAFETY: `validate_offsets_for_append` proved `dict_offsets.len() > dict_len` and
+            // SAFETY: Both validation paths proved `dict_offsets.len() > dict_len` and
             // that all offsets in `0..=dict_len` are non-negative and monotonically non-decreasing.
             let len = unsafe {
                 (*dict_offsets.get_unchecked(idx + 1)).as_usize()
@@ -1311,7 +1380,7 @@ impl DictionaryDataBlock {
         let num_indices = indices.len();
         let mut out_offsets = Vec::<T>::with_capacity(num_indices + 1);
         let mut out_bytes = Vec::<u8>::with_capacity(total_bytes);
-        // SAFETY: `validate_offsets_for_append(0..dict_len)` proved `dict_offsets.len()` exceeds
+        // SAFETY: Both validation paths proved `dict_offsets.len()` exceeds
         // `dict_len` and that offsets in `0..=dict_len` are non-negative, non-decreasing, and at
         // most `dict_data.len()`. Pass 1 proved every index converts to `usize`, so `as_usize`
         // agrees, and that `idx < dict_len`: the unchecked reads stay within `0..=dict_len` and
@@ -2134,13 +2203,13 @@ impl DictionaryDataBlock {
                 DataBlock::VariableWidth(dict)
                     if dict.num_values > 0 && dict.bits_per_offset == expected_bits =>
                 {
-                    dict.validate_layout(&data_type).ok()
+                    dict.dictionary_layout(&data_type)
                 }
                 DataBlock::Nullable(nullable) => match nullable.data.as_ref() {
                     DataBlock::VariableWidth(dict)
                         if dict.num_values > 0 && dict.bits_per_offset == expected_bits =>
                     {
-                        dict.validate_layout(&data_type).ok()
+                        dict.dictionary_layout(&data_type)
                     }
                     _ => None,
                 },
@@ -2246,6 +2315,44 @@ pub enum DataBlock {
 }
 
 impl DataBlock {
+    /// Share one immutable dictionary across drains. The Arrow buffers, including
+    /// any externally owned bytes, must remain immutable for all surviving clones.
+    /// Only exact offset clones carry the proof. Payload identity, length, count
+    /// and offset width are checked again because callers can replace public fields.
+    /// Keys and validity are specific to each gather and are never certified here.
+    pub(crate) fn into_shared_dictionary(mut self) -> Arc<Self> {
+        let values = match &mut self {
+            Self::Nullable(nullable) => nullable.data.as_mut(),
+            other => other,
+        };
+        if let Self::VariableWidth(block) = values {
+            block
+                .offsets
+                .enable_dictionary_validation(DictionaryValidation {
+                    data: block.data.clone().into_buffer(),
+                    num_values: block.num_values,
+                    bits_per_offset: block.bits_per_offset,
+                    valid_offsets: OnceLock::new(),
+                    utf8: OnceLock::new(),
+                });
+        }
+        Arc::new(self)
+    }
+
+    pub(crate) fn dictionary_validation_size(&self) -> usize {
+        let values = match self {
+            Self::Nullable(nullable) => nullable.data.as_ref(),
+            other => other,
+        };
+        match values {
+            // The payload is shared with the block and already charged by data_size.
+            Self::VariableWidth(block) if block.offsets.dictionary_validation().is_some() => {
+                size_of::<DictionaryValidation>() + 2 * size_of::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
     /// Convert self into an Arrow ArrayData with full layout validation.
     ///
     /// The `validate` argument is retained for API compatibility. Conversion is
@@ -3424,7 +3531,7 @@ impl DataBlockBuilder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{cell::Cell, sync::Arc};
 
     use arrow_array::{
         ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int8Array, LargeBinaryArray,
@@ -4912,10 +5019,98 @@ mod tests {
         }
     }
 
+    thread_local! {
+        pub(super) static OFFSET_SCANS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static UTF8_SCANS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn shared_dictionary_validates_once_across_drains() {
+        // The unused offset suffix describes a different view splitting 'é'.
+        let mut block = variable_width_block(&[0, 2, 3, 4, 0, 1, 3], b"\xc3\xa9x\xff");
+        block.num_values = 2;
+        let dictionary = DataBlock::VariableWidth(block).into_shared_dictionary();
+        let decode = |values: &DataBlock, data_type| {
+            DictionaryDataBlock::from_parts(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::from(vec![0_u8]),
+                    bits_per_value: 8,
+                    num_values: 1,
+                    block_info: BlockInfo::new(),
+                },
+                values.clone(),
+            )
+            .into_arrow(data_type, false)
+        };
+        OFFSET_SCANS.set(0);
+        UTF8_SCANS.set(0);
+        decode(&dictionary, DataType::Binary).unwrap();
+        for _ in 0..3 {
+            let array = StringArray::from(decode(&dictionary, DataType::Utf8).unwrap());
+            assert_eq!(array.value(0), "é");
+        }
+        assert_eq!((OFFSET_SCANS.get(), UTF8_SCANS.get()), (1, 1));
+
+        let mut changed = dictionary.as_ref().clone();
+        // Extending the prefix exposes an invalid entry in the same buffers.
+        changed.as_variable_width_ref_mut().unwrap().num_values = 3;
+        let err = changed.into_arrow(DataType::Utf8, false).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("utf-8"), "{err}");
+
+        let mut changed = dictionary.as_ref().clone();
+        changed.as_variable_width_ref_mut().unwrap().data = LanceBuffer::copy_slice(b"\xffxxx");
+        let err = decode(&changed, DataType::Utf8).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("utf-8"), "{err}");
+
+        let mut changed = dictionary.as_ref().clone();
+        let values = changed.as_variable_width_ref_mut().unwrap();
+        // A shorter view keeps the same address but no longer covers the last offset.
+        values.data = values.data.slice_with_length(0, 2);
+        let err = changed.into_arrow(DataType::Utf8, false).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("out of bounds"), "{err}");
+
+        let mut changed = dictionary.as_ref().clone();
+        let values = changed.as_variable_width_ref_mut().unwrap();
+        values.offsets = values
+            .offsets
+            .slice_with_length(4 * size_of::<i32>(), 3 * size_of::<i32>());
+        let err = decode(&changed, DataType::Utf8).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("utf-8"), "{err}");
+    }
+
+    #[test]
+    fn shared_nullable_large_utf8_validates_once_across_drains() {
+        let values = LargeStringArray::from(vec![Some("é"), None, Some("水")]);
+        let data_type = values.data_type().clone();
+        let dictionary = DataBlock::from_decoded_array(Arc::new(values)).into_shared_dictionary();
+        OFFSET_SCANS.set(0);
+        UTF8_SCANS.set(0);
+        for (keys, expected) in [([1_u8, 2], [None, Some("水")]), ([0, 1], [Some("é"), None])] {
+            let block = DictionaryDataBlock::from_parts(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::from(keys.to_vec()),
+                    bits_per_value: 8,
+                    num_values: 2,
+                    block_info: BlockInfo::new(),
+                },
+                dictionary.as_ref().clone(),
+            );
+            let array = LargeStringArray::from(block.into_arrow(data_type.clone(), false).unwrap());
+            assert_eq!(array, LargeStringArray::from(expected.to_vec()));
+        }
+        assert_eq!((OFFSET_SCANS.get(), UTF8_SCANS.get()), (1, 1));
+    }
+
     #[test]
     fn dictionary_utf8_single_pass_validation_preserves_partial_ref_semantics() {
         // Dictionary entry 1 contains invalid UTF-8 (`0xff`), while entries 0 and 2 are valid UTF-8.
-        let dict = DataBlock::VariableWidth(variable_width_block(&[0, 2, 3, 6], b"ok\xffend"));
+        let dict = DataBlock::VariableWidth(variable_width_block(&[0, 2, 3, 6], b"ok\xffend"))
+            .into_shared_dictionary();
+        let dict = dict.as_ref().clone();
 
         // Referencing only valid entries (0 and 2) must still succeed via fallback validation.
         let valid_only = DataBlock::Dictionary(DictionaryDataBlock {

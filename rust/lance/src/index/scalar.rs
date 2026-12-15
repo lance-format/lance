@@ -626,6 +626,7 @@ pub(crate) async fn load_fts_training_data(
 // first default registry is built, and code outside `lance` can build one at any time.
 pub(crate) static SCALAR_INDEX_PLUGIN_REGISTRY: LazyLock<Arc<IndexPluginRegistry>> =
     LazyLock::new(|| {
+        lance_index::registry::ensure_table_details_capabilities_registered();
         #[cfg(feature = "geo")]
         {
             IndexPluginRegistry::with_default_plugins_and(|registry| {
@@ -1672,7 +1673,17 @@ pub(crate) async fn infer_scalar_index_details(
     } else if has_index_file("nulls.lance").await? {
         prost_types::Any::from_msg(&RTreeIndexDetails::default()).unwrap()
     } else {
-        prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap()
+        let mut matched = None;
+        for plugin in SCALAR_INDEX_PLUGIN_REGISTRY.plugins() {
+            if let Some((marker_file, default_details)) = plugin.legacy_index_file_marker()
+                && has_index_file(marker_file).await?
+            {
+                matched = Some(default_details);
+                break;
+            }
+        }
+        matched
+            .unwrap_or_else(|| prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap())
     };
 
     let index_details = Arc::new(index_details);
@@ -2532,7 +2543,7 @@ mod tests {
 
         let btree_params = BTreeParameters {
             zone_size: Some(50),
-            range_id: None,
+            ..Default::default()
         };
         let params_json = serde_json::to_value(&btree_params).unwrap();
         let index_params =
@@ -2631,7 +2642,7 @@ mod tests {
 
         let btree_params = BTreeParameters {
             zone_size: Some(50),
-            range_id: None,
+            ..Default::default()
         };
         let params_json = serde_json::to_value(&btree_params).unwrap();
         let index_params =

@@ -318,7 +318,7 @@ def test_randomization_effect(seed, epoch, preserve_random_state):
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
-def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls):
+def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls, preserve_random_state):
     ds = lance.write_dataset(
         pa.table({"id": range(2000)}), tmp_path / "data.lance", max_rows_per_file=100
     )
@@ -328,12 +328,14 @@ def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls):
         batches = sampler(ds, columns=["id"], batch_size=100)
         return [batch["id"][0].as_py() for batch in batches]
 
+    state = random.getstate()
     sampler.set_epoch(1)
     epoch1 = first_ids()
     sampler.set_epoch(2)
     epoch2 = first_ids()
 
     assert epoch1 != epoch2, "Different epochs should produce different orders"
+    assert random.getstate() == state
 
 
 def test_set_epoch_does_not_import_torch():
@@ -398,6 +400,21 @@ def test_sharded_batch_sampler_filter_small_batches(tmp_path: Path, world_size):
         batches = sampler(ds, columns=["id"], filter="id >= 0", batch_size=2)
         seen.append([i for b in batches for i in b["id"].to_pylist()])
     assert seen == [list(range(rank, 10, world_size)) for rank in range(world_size)]
+
+
+def test_filtered_shard_varying_match_counts(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(24)}), tmp_path, max_rows_per_file=8)
+    # The three fragments have 3, 8 and 3 matches, so the index prefix grows
+    # and then shrinks while the rank offset carries across fragments.
+    sampler = ShardedBatchSampler(rank=1, world_size=2)
+    batches = sampler(
+        ds, columns=["id"], filter="id < 3 OR id BETWEEN 8 AND 18", batch_size=3
+    )
+    assert [batch["id"].to_pylist() for batch in batches] == [
+        [1, 8, 10],
+        [12, 14, 16],
+        [18],
+    ]
 
 
 def test_filtered_shard_yields_full_batch_on_demand(tmp_path, monkeypatch):

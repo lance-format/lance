@@ -2288,7 +2288,7 @@ impl Dataset {
         Ok(dict.into())
     }
 
-    #[pyo3(signature=(updates, predicate=None, conflict_retries=None, retry_timeout=None, data_storage_version=None))]
+    #[pyo3(signature=(updates, predicate=None, conflict_retries=None, retry_timeout=None, data_storage_version=None, commit_message=None))]
     fn update(
         &mut self,
         updates: &Bound<'_, PyDict>,
@@ -2296,6 +2296,7 @@ impl Dataset {
         conflict_retries: Option<u32>,
         retry_timeout: Option<std::time::Duration>,
         data_storage_version: Option<&str>,
+        commit_message: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let mut builder = UpdateBuilder::new(self.ds.clone());
         if let Some(predicate) = predicate {
@@ -2322,6 +2323,13 @@ impl Dataset {
 
         if let Some(version) = data_storage_version {
             builder = builder.data_storage_version(version.parse().infer_error()?);
+        }
+
+        if let Some(message) = commit_message {
+            builder = builder.with_transaction_properties(HashMap::from([(
+                LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                message,
+            )]));
         }
 
         for (key, value) in updates {

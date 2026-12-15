@@ -50,6 +50,7 @@ mod managed_blobs;
 mod mem_wal;
 mod policy;
 pub mod retention;
+mod telemetry;
 
 use branches::cascade_branch_task;
 pub(crate) use deletion::calculate_duration;
@@ -730,6 +731,9 @@ impl<'a> CleanupTask<'a> {
     }
 
     async fn run_with_tags(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {
+        #[cfg(feature = "metrics")]
+        telemetry::describe_metrics();
+        let _total = telemetry::PhaseTimer::start("total");
         self.tags = tags;
         let now = utc_now();
         // Measure unverified file age at the start of manifest discovery so
@@ -755,10 +759,15 @@ impl<'a> CleanupTask<'a> {
         )?;
         let mut final_result = CleanupRunResult::default();
         let candidate_file_limit = self.action.candidate_file_limit();
-        let referenced_branches = self.find_referenced_branches().await?;
-        let expiring_sources = self
-            .expiring_branch_sources(&referenced_branches, &expiry)
-            .await?;
+        let referenced_branches = {
+            let _phase = telemetry::PhaseTimer::start("branch_discovery");
+            self.find_referenced_branches().await?
+        };
+        let expiring_sources = {
+            let _phase = telemetry::PhaseTimer::start("branch_sources");
+            self.expiring_branch_sources(&referenced_branches, &expiry)
+                .await?
+        };
         if self.include_referenced_branches || self.policy.clean_referenced_branches {
             // Keep the descendant-first traversal order for cascaded cleanup.
             let cascade_candidates: Vec<_> = referenced_branches
@@ -777,6 +786,7 @@ impl<'a> CleanupTask<'a> {
                     .collect();
             }
             if self.policy.clean_referenced_branches {
+                let _phase = telemetry::PhaseTimer::start("cascade");
                 final_result.merge(
                     self.clean_referenced_branches(&cascade_candidates).await?,
                     candidate_file_limit,
@@ -803,6 +813,7 @@ impl<'a> CleanupTask<'a> {
                 .union(&self.ignored_manifests)
                 .cloned()
                 .collect();
+            let _phase = telemetry::PhaseTimer::start("branch_lineage");
             inspection = self
                 .retain_branch_lineage_files(
                     inspection,
@@ -825,7 +836,10 @@ impl<'a> CleanupTask<'a> {
         let inspection = self
             .inspect_mem_wal_managed_blobs(&initial_mem_wal_dir_ids, inspection)
             .await;
-        let mut inspection = self.process_manifests(&expiry, inspection).await?;
+        let mut inspection = {
+            let _phase = telemetry::PhaseTimer::start("manifest_sweep");
+            self.process_manifests(&expiry, inspection).await?
+        };
         inspection.late_discovered_mem_wal_dir_ids = inspection
             .retained_mem_wal_dir_ids
             .difference(&initial_mem_wal_dir_ids)
@@ -839,11 +853,12 @@ impl<'a> CleanupTask<'a> {
             ));
         }
 
-        final_result.merge(
+        let deleted = {
+            let _phase = telemetry::PhaseTimer::start("delete");
             self.delete_unreferenced_files(inspection, verification_threshold)
-                .await?,
-            candidate_file_limit,
-        );
+                .await?
+        };
+        final_result.merge(deleted, candidate_file_limit);
         Ok(final_result)
     }
 }

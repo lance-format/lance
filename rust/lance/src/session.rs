@@ -88,6 +88,7 @@ pub struct Session {
     /// that is also in the key prefix. This prevents collisions between different
     /// datasets and indices.
     pub(crate) index_cache: GlobalIndexCache,
+    pub(crate) vector_index_opens: Arc<crate::index::loading::VectorIndexOpens>,
 
     /// Speculative document column reads across all FTS queries sharing this session.
     /// Resident payloads are charged separately to the existing index cache.
@@ -424,6 +425,11 @@ impl Session {
     /// be exceeded by what that query needs at once. [`Dataset::take`] is
     /// charged without waiting, since its caller may hold a paused scan.
     ///
+    /// Budgeted scan units charge variable-width FullZip row indices before
+    /// allocation and release them with the page decoder. Like extra page
+    /// bytes discovered after admission, these bytes can exceed the limit
+    /// and count against subsequent read-ahead.
+    ///
     /// Readers belong to the query whose DataFusion task context they run
     /// with, and the readers of one query share its permission to go over the
     /// limit, so give each execution its own task context.
@@ -547,6 +553,7 @@ impl Session {
         }
         Self {
             index_cache,
+            vector_index_opens: Default::default(),
             fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
             row_id_fragment_registry: Default::default(),

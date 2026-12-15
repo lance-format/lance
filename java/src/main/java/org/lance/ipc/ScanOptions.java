@@ -20,6 +20,7 @@ import org.apache.arrow.util.Preconditions;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -53,6 +54,7 @@ public class ScanOptions {
 
   private final Optional<List<Integer>> fragmentIds;
   private final Optional<List<FragmentSlice>> fragmentSlices;
+  private final Optional<byte[]> physicalRowAddresses;
   private final Optional<List<UUID>> indexSegments;
   private final Optional<Long> batchSize;
   private final Optional<Long> batchSizeBytes;
@@ -255,6 +257,7 @@ public class ScanOptions {
     this(
         fragmentIds,
         Optional.empty(),
+        Optional.empty(),
         indexSegments,
         batchSize,
         Optional.empty(),
@@ -289,6 +292,7 @@ public class ScanOptions {
   private ScanOptions(
       Optional<List<Integer>> fragmentIds,
       Optional<List<FragmentSlice>> fragmentSlices,
+      Optional<byte[]> physicalRowAddresses,
       Optional<List<UUID>> indexSegments,
       Optional<Long> batchSize,
       Optional<Long> batchSizeBytes,
@@ -340,8 +344,12 @@ public class ScanOptions {
     Preconditions.checkArgument(
         !(strictBatchSize && batchSizeBytes.isPresent()),
         "strictBatchSize=true cannot be combined with batchSizeBytes");
+    Preconditions.checkArgument(
+        !(fragmentSlices.isPresent() && physicalRowAddresses.isPresent()),
+        "Cannot set both fragmentSlices and physicalRowAddresses");
     this.fragmentIds = fragmentIds;
     this.fragmentSlices = fragmentSlices;
+    this.physicalRowAddresses = physicalRowAddresses;
     this.indexSegments = indexSegments;
     this.batchSize = batchSize;
     this.batchSizeBytes = batchSizeBytes;
@@ -401,6 +409,20 @@ public class ScanOptions {
    */
   public Optional<List<FragmentSlice>> getFragmentSlices() {
     return fragmentSlices;
+  }
+
+  /**
+   * Get the serialized physical row-address prefilter ({@code RowAddrTreeMap} binary format).
+   *
+   * <p>Addresses are physical {@code (fragment_id, row_offset)} pairs, including on datasets with
+   * stable row IDs. During scan planning, the set is intersected with fragment scope, deletion
+   * vectors, and any scalar-index result.
+   *
+   * @return Optional containing a defensive copy of the serialized bytes if specified, otherwise
+   *     empty.
+   */
+  public Optional<byte[]> getPhysicalRowAddresses() {
+    return physicalRowAddresses.map(bytes -> Arrays.copyOf(bytes, bytes.length));
   }
 
   /**
@@ -661,6 +683,8 @@ public class ScanOptions {
     return MoreObjects.toStringHelper(this)
         .add("fragmentIds", fragmentIds.orElse(null))
         .add("fragmentSlices", fragmentSlices.orElse(null))
+        .add(
+            "physicalRowAddresses", physicalRowAddresses.map(b -> b.length + " bytes").orElse(null))
         .add("indexSegments", indexSegments.orElse(null))
         .add("batchSize", batchSize.orElse(null))
         .add("batchSizeBytes", batchSizeBytes.orElse(null))
@@ -701,6 +725,7 @@ public class ScanOptions {
   public static class Builder {
     private Optional<List<Integer>> fragmentIds = Optional.empty();
     private Optional<List<FragmentSlice>> fragmentSlices = Optional.empty();
+    private Optional<byte[]> physicalRowAddresses = Optional.empty();
     private Optional<List<UUID>> indexSegments = Optional.empty();
     private Optional<Long> batchSize = Optional.empty();
     private Optional<Long> batchSizeBytes = Optional.empty();
@@ -741,6 +766,7 @@ public class ScanOptions {
     public Builder(ScanOptions options) {
       this.fragmentIds = options.getFragmentIds();
       this.fragmentSlices = options.getFragmentSlices();
+      this.physicalRowAddresses = options.getPhysicalRowAddresses();
       this.indexSegments = options.getIndexSegments();
       this.batchSize = options.getBatchSize();
       this.batchSizeBytes = options.getBatchSizeBytes();
@@ -798,6 +824,28 @@ public class ScanOptions {
      */
     public Builder fragmentSlices(List<FragmentSlice> fragmentSlices) {
       this.fragmentSlices = Optional.of(fragmentSlices);
+      return this;
+    }
+
+    /**
+     * Restrict the scan to an arbitrary set of physical row addresses serialized in the {@code
+     * RowAddrTreeMap} binary format (little-endian).
+     *
+     * <p>Addresses are always interpreted as physical {@code (fragment_id, row_offset)} pairs,
+     * including on datasets with stable row IDs. During scan planning, the set is intersected with
+     * {@link #fragmentIds(List)}, deletion vectors, and any scalar-index result. Results follow the
+     * scanner's fragment and physical-row order.
+     *
+     * <p>Cannot be combined with {@link #fragmentSlices(List)}. Requires V2 storage and cannot be
+     * combined with nearest-neighbor, full-text, or MinHash search.
+     *
+     * @param physicalRowAddresses serialized {@code RowAddrTreeMap} bytes (must not be null)
+     * @return Builder instance for method chaining.
+     */
+    public Builder physicalRowAddresses(byte[] physicalRowAddresses) {
+      Preconditions.checkNotNull(physicalRowAddresses, "physicalRowAddresses must not be null");
+      this.physicalRowAddresses =
+          Optional.of(Arrays.copyOf(physicalRowAddresses, physicalRowAddresses.length));
       return this;
     }
 
@@ -1199,9 +1247,14 @@ public class ScanOptions {
      * @return LanceScanOptions instance with the specified parameters.
      */
     public ScanOptions build() {
+      if (fragmentSlices.isPresent() && physicalRowAddresses.isPresent()) {
+        throw new IllegalArgumentException(
+            "Cannot set both fragmentSlices and physicalRowAddresses");
+      }
       return new ScanOptions(
           fragmentIds,
           fragmentSlices,
+          physicalRowAddresses,
           indexSegments,
           batchSize,
           batchSizeBytes,

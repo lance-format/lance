@@ -295,6 +295,11 @@ impl FixedWidthGeneralPerValueDecompressor {
 }
 
 impl VariablePerValueDecompressor for FixedWidthGeneralPerValueDecompressor {
+    fn allocates_output(&self) -> bool {
+        // The child only sees freshly decoded rows, even when it returns a view of them.
+        true
+    }
+
     fn decompressed_size(&self, _data: &[u8], offsets: &[u8], bits_per_offset: u8) -> Option<u64> {
         let width = match bits_per_offset {
             32 => 4,
@@ -1323,7 +1328,7 @@ mod tests {
                 assert!(cm.values.is_some());
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmZstd
+                    metadata::CompressionScheme::Zstd
                 );
                 assert_eq!(cm.compression.as_ref().unwrap().level, Some(3));
 
@@ -1426,7 +1431,7 @@ mod tests {
                 // Check compression is LZ4
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmLz4
+                    metadata::CompressionScheme::Lz4
                 );
             }
             Some(Compression::Rle(_)) => {
@@ -1485,7 +1490,7 @@ mod tests {
                 // Check compression is LZ4
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmLz4
+                    metadata::CompressionScheme::Lz4
                 );
             }
             Some(Compression::Rle(_)) => {
@@ -1719,7 +1724,7 @@ mod tests {
         };
         let err = GeneralMiniBlockCompressor::compress_inner_with_compressor_async(
             inner,
-            EncodingUtils::flat(32, None),
+            EncodingUtils::flat(32),
             CompressionConfig::new(CompressionScheme::Lz4, None),
             failing,
         )

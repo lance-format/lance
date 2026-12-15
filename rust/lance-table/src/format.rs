@@ -26,8 +26,9 @@ pub use clustering::{
 };
 pub use fragment::*;
 pub use index::{
-    IndexDetailsType, IndexFile, IndexMetadata, index_details_are_row_addrs,
-    index_details_type_name, index_metadata_codec, list_index_files_with_sizes,
+    IndexDetailsCapabilities, IndexDetailsType, IndexFile, IndexMetadata,
+    index_details_are_row_addrs, index_details_type_name, index_metadata_codec,
+    list_index_files_with_sizes, register_plugin_details_capabilities_lookup,
 };
 
 pub(crate) use manifest::pb_manifest_without_fragments;
@@ -42,6 +43,7 @@ pub use row_ids::{
 };
 #[doc(hidden)]
 pub use schema_evolution::apply_column_metadata_alteration;
+pub(crate) use schema_evolution::validate_packed_struct_drop;
 pub use schema_evolution::{ColumnAlteration, plan_drop_columns, plan_metadata_alter_columns};
 pub use transaction::{Transaction, operation_may_change_schema};
 
